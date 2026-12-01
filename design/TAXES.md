@@ -764,22 +764,22 @@ The Shop's order follows in its TAXES.md section 7.
 
 ## 20. Open decisions
 
-1. **Remove `provider` from `PhisPaymentTaxHandling`?** With `stated`, a Provider computing tax inside its own
+1. **Remove `provider` from `PhisPaymentTaxHandling`?** -- *Decided (owner, 2026-12-01): as recommended.* With `stated`, a Provider computing tax inside its own
    checkout is a second path whose transactions never reach Core's ledger and which cannot tax a stored charge or an
    invoice. *Recommendation: remove it in the same release; sweep phisys's destinations to `rates` or `none` by
    hand; `@phis/stripe` drops `automatic_tax` from the payment adapter.*
-2. **Core records the tax at capture (and calculates each subscription period), or the consumer does after
+2. *Decided (owner, 2026-12-01): Core, as recommended.* **Core records the tax at capture (and calculates each subscription period), or the consumer does after
    `payment.changed`?** *Recommendation: Core (section 11): it alone knows the moment for every collection mode, and
    a forgotten record is unreported tax.*
-3. **Registry checks of tax ids in Core** (outbound calls to VIES and the UID register)? *Recommendation: yes, as
+3. *Decided (owner, 2026-12-01): yes, in Core, configured by an administrator in Core's Settings -- whether registry checks run and which registry answers for which countries (VIES for EU ids, the Swiss UID register for CHE ids, later others); the tax profile's level reads that setting.* **Registry checks of tax ids in Core** (outbound calls to VIES and the UID register)? *Recommendation: yes, as
    the profile's level `registry`, default where a row is `ReverseChargeEligible`; `format` stays available for an
    operator who checks by hand.*
-4. **A registry that does not answer at checkout:** charge the tax, or accept the id on its format and check
+4. *Decided (owner, 2026-12-01): charge the tax, as recommended.* **A registry that does not answer at checkout:** charge the tax, or accept the id on its format and check
    again later? *Recommendation: charge the tax and say so on the Review step; the business can ask for a
    corrected invoice (credit note and a new invoice). No sale is then taxed wrongly in the seller's disfavour.*
-5. **Rate presets shipped with Core** (`ch`, `eu-oss`), imported by hand and never updated by Core?
+5. *Decided (owner, 2026-12-01): yes, as recommended.* **Rate presets shipped with Core** (`ch`, `eu-oss`), imported by hand and never updated by Core?
    *Recommendation: yes; every preset carries its date and Core's release notes name changed rates.*
-6. **When the tax of an invoice on account arises:** recorded when the invoice is issued (agreed consideration),
+6. *Decided (owner, 2026-12-01): at issue, as recommended.* **When the tax of an invoice on account arises:** recorded when the invoice is issued (agreed consideration),
    reversed on write-off? *Recommendation: yes, at issue; Swiss settlement by received consideration
    ("vereinnahmte Entgelte") becomes a second view of the report later, not a second recording.*
 7. **Under a tax service, tax shown from the Review step only** (the cart and the country-only quote show "tax
