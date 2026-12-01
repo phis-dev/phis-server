@@ -15,6 +15,7 @@ import {
   PHIS_PAYMENT_MAX_LINE_QUANTITY, PHIS_PAYMENT_MAX_PROVIDER_TAX_CODES, PHIS_PAYMENT_MAX_REFUNDS, PHIS_PAYMENT_MAX_TAX_IDS,
   PHIS_PAYMENT_TAX_CATEGORIES, PHIS_PAYMENT_TEXT_LENGTH,
 } from "../constants/payments.ts";
+import { isPhiEmailAddress } from "../helpers/normalize.ts";
 import { parsePhiSecretReference } from "../secrets/reference.ts";
 import type { PhisPaymentProfile, PhisStoredPayment } from "./types.ts";
 
@@ -224,19 +225,40 @@ function requireList(value: unknown, max: number): asserts value is readonly unk
   if (!Array.isArray(value) || value.length > max) invalid();
 }
 
+/**
+ * Who a payment is taxed and documented for, the same shape both ways (`PhisPaymentCustomerDetails`): every
+ * key is required, `name`, the address lines and `city` as `null` where the stating side does not know them.
+ */
 export function validatePhisPaymentCustomerDetails(value: unknown, exact = true): PhisPaymentCustomerDetails | null {
   if (value === null) return null;
-  requireKeys(value, ["country", "postalCode", "region", "addressSource", "taxIds"], exact);
+  requireKeys(value, ["country", "postalCode", "region", "addressSource", "taxIds", "name", "line1", "line2", "city"], exact);
   if (typeof value.country !== "string" || !/^[A-Z]{2}$/.test(value.country)) invalid();
   if (value.postalCode !== null) requireText(value.postalCode, 32);
   if (value.region !== null) requireText(value.region, 64);
+  if (value.name !== null) requireText(value.name, 200);
+  if (value.line1 !== null) requireText(value.line1, 200);
+  if (value.line2 !== null) requireText(value.line2, 200);
+  if (value.city !== null) requireText(value.city, 100);
   requireOneOf(value.addressSource, ["billing", "shipping"]);
   requireList(value.taxIds, PHIS_PAYMENT_MAX_TAX_IDS);
   const taxIds = value.taxIds.map(id => {
     requireKeys(id, ["type", "value"], exact); requireText(id.type, 32); requireText(id.value, 64);
     return { type: id.type, value: id.value };
   });
-  return { country: value.country, postalCode: value.postalCode as string | null, region: value.region as string | null, addressSource: value.addressSource, taxIds };
+  return { country: value.country, postalCode: value.postalCode as string | null, region: value.region as string | null, addressSource: value.addressSource, taxIds,
+    name: value.name as string | null, line1: value.line1 as string | null, line2: value.line2 as string | null, city: value.city as string | null };
+}
+
+/**
+ * Where the payer is reached (`PhisPaymentCreateInput.customerEmail`), as Core stores and sends it: the
+ * consumer's spelling, of the one shape every form takes (`isPhiEmailAddress`); `null` where none is stated.
+ * Handed to the Provider only, never read back.
+ */
+export function validatePhisPaymentCustomerEmail(value: unknown): string | null {
+  if (value === undefined || value === null) return null;
+  requireText(value, 320);
+  if (!isPhiEmailAddress(value)) invalid();
+  return value;
 }
 
 /** Normalizes a consumer's pricing policy and checks that `amount` is exactly what its lines agree to. */

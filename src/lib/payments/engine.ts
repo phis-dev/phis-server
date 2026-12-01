@@ -37,7 +37,7 @@ import {
 } from "../constants/payments.ts";
 import { choosePhisPaymentCollection, phisPaymentMethodCollects, probePhisPaymentProfileCurrency, readPhisPaymentProfileFeatures } from "./profile-features.ts";
 import { PhisPaymentError, copyPhisPaymentAdditions, normalizePhisPaymentTotals, phisPaymentMethodSupports, phisPaymentPricingSelector,
-  phisPaymentReturnUrl, requirePhisPaymentCurrency, requirePhisPaymentMinor, requirePhisPaymentReference, validatePhisPaymentExpiresAt, validatePhisPaymentMoney, validatePhisPaymentObservation,
+  phisPaymentReturnUrl, requirePhisPaymentCurrency, requirePhisPaymentMinor, requirePhisPaymentReference, validatePhisPaymentCustomerEmail, validatePhisPaymentExpiresAt, validatePhisPaymentMoney, validatePhisPaymentObservation,
   validatePhisPaymentPricing, validatePhisPaymentPricingSelector, validatePhisPaymentProviderProbe, validatePhisPaymentProviderStoredMethod } from "./validation.ts";
 import type {
   PhisPaymentProfile, PhisPaymentReceipt, PhisPaymentScope, PhisStoredPayment, PhisStoredPaymentCommand, PhisStoredPaymentMethod,
@@ -527,13 +527,14 @@ export class PhisPaymentEngine implements PhisPaymentsCapabilityV1 {
     const store = input.store == null ? null : { payerReference: input.store.payerReference };
     if (store) requirePhisPaymentReference(store.payerReference);
     const expiresAt = validatePhisPaymentExpiresAt(input.expiresAt);
+    const customerEmail = validatePhisPaymentCustomerEmail(input.customerEmail);
     const documents = this.validateDocumentOwner(input.documentSubject, input.documentLabel);
     const profile = await this.profile(input.profileKey, "create");
     // Storing a method is a right of its own: a grant to take a payment does not include keeping the means.
     if (store) await this.profile(input.profileKey, "method-store");
     const request = { profileKey: input.profileKey, reference: input.reference, amount: { currency: input.amount.currency, minor: input.amount.minor }, pricing,
       description: input.description, captureMode: input.captureMode, methodKey: input.methodKey, checkoutKind: input.checkoutKind, returnPath: input.returnPath,
-      ...(store ? { store } : {}), ...(expiresAt ? { expiresAt } : {}),
+      ...(store ? { store } : {}), ...(expiresAt ? { expiresAt } : {}), ...(customerEmail ? { customerEmail } : {}),
       ...(documents.subject !== null ? { documentSubject: documents.subject } : {}), ...(documents.label !== null ? { documentLabel: documents.label } : {}) };
     // Idempotent retries are checked before a live availability probe; completed requests do not depend on the PSP answering.
     const previous = await withPoolTransaction(this.pool, db => findPhisPaymentIdempotency(db, this.scope, "create", input.idempotencyKey));
@@ -581,7 +582,8 @@ export class PhisPaymentEngine implements PhisPaymentsCapabilityV1 {
       record: { id: operationId, paymentId: id, action: "create", state: "reserved", errorCode: null }, request,
       command: { action: "create", operationId, paymentId: id, providerIdempotencyKey: operationId, amount: request.amount, pricing,
         description: input.description, captureMode: input.captureMode, methodKey: input.methodKey, checkoutKind: input.checkoutKind, returnUrl, notificationUrl,
-        ...(store ? { store } : {}), ...(expiresAt ? { expiresAt } : {}) },
+        // Only where stated, and kept with the operation like the rest of the command: a retry sends what the first attempt did.
+        ...(store ? { store } : {}), ...(expiresAt ? { expiresAt } : {}), ...(customerEmail ? { customerEmail } : {}) },
     };
     const reservation = await withPoolTransaction(this.pool, async db => {
       const found = await findPhisPaymentIdempotency(db, this.scope, "create", input.idempotencyKey);

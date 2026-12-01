@@ -2705,6 +2705,15 @@ there is no product purge command. Fixture teardown in database tests is not an 
 - `record JSONB NOT NULL`: `PhisPayment`; identity matches `id`, the base minor amount is positive and
   bounded, `pricing` is an object, captured amount cannot exceed the validated total when `totals` is
   present and the base amount otherwise, and successful refunds cannot exceed captured funds.
+- Every customer object stored with a payment (`PhisPaymentCustomerDetails`: `record.pricing.customer`,
+  `record.totals.customer`, and the same policy in `payment_operations`, `payment_subscriptions` and
+  `payment_subscription_changes`) spells all nine keys. `name`, `line1`, `line2` and `city` were added on
+  2026-12-01 (phis-contracts, payments:v1) and are `null` where the stating side does not know them; no
+  reader completes an older object. An existing database completes them by hand, as the serving role, with
+  one guarded transaction that adds each missing key as `null` in every JSONB column of schema `phis` that
+  holds a customer object (`addressSource` and `country`), checks that the count rewritten is the count
+  found, and finds nothing on a second run (prepared as `/var/tmp/payments-customer-fields-prod.sql`; the
+  development database `phi_server_dev` received it so and held no payment then).
 - `generation SMALLINT NOT NULL DEFAULT 0`, `lease_token UUID NULL`, `lease_until TIMESTAMPTZ NULL`:
   a bounded execution/observation claim. Token/time are either both present or both absent.
 - `notified_generation SMALLINT NULL`: a verified Provider notification arrived while another call held the
@@ -2877,6 +2886,9 @@ the capture, a refund (also a refund that failed and came back), a dispute.
   `charge` is a stored method charged without the customer; like `create` it brings the payment into being.
 - `request JSONB`: canonical consumer arguments; `command JSONB`: exact Provider command, including
   stable provider idempotency key and canonical callback URLs, excluding the transient AbortSignal.
+  A `create`'s `customerEmail` is kept in both, and only where the consumer stated one: a retry sends the
+  Provider what the first attempt did, and a different address under the same key conflicts. It is kept
+  nowhere else and never answered.
 - `record JSONB`: `PhisPaymentOperation`; checked state `reserved`, `pending`, `succeeded`, `failed`,
   or `indeterminate`. `first_possible_submission_at TIMESTAMPTZ NOT NULL DEFAULT NOW()` precedes HTTP.
 - Unique `(site_id, consumer_addon_id, action, idempotency_key)`; a changed canonical request conflicts.

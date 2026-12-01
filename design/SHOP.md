@@ -219,7 +219,8 @@ browser cart -> address -> destination -> priced order -> payment created -> hos
    calls `payments.create` with
    `reference = order number`, `idempotencyKey = order number + attempt`, the policy from the
    destination, the lines with their tax categories, the shipping line, the stated discounts,
-   `customer` (country, postal code, `addressSource: "shipping"`, tax ids) and a `returnPath` on the
+   `customer` (country, postal code, `addressSource: "shipping"`, tax ids; name, address lines and city
+   where the Shop collected them, `null` otherwise) and a `returnPath` on the
    Shop's order page, then inserts the `payment_attempts` row. The answer to the browser is the order
    number, the access token and the checkout plan. The browser sends an `attempt` id of its own, so a
    repeated submit reaches the same payment through Core's idempotency rather than creating a second.

@@ -434,7 +434,8 @@ describe("durable Payment execution", () => {
     const result = await api.create(input({ amount: { currency: "CHF", minor: "2000" }, pricing }));
     expect(result.payment.totals).toBeNull(); expect(result.payment.pricing).toEqual(pricing);
     const state = remote.states.get(result.payment.id)!; const id = result.payment.id;
-    const customer = { country: "CH", postalCode: "8000", region: null, addressSource: "billing" as const, taxIds: [] };
+    const customer = { country: "CH", postalCode: "8000", region: null, addressSource: "billing" as const, taxIds: [],
+      name: "Ada Muster", line1: "Bahnhofstrasse 1", line2: null, city: "Zürich" };
     state.totals = { total: { currency: "CHF", minor: "2162" }, customer, additions: [
       addition("tax", "162", { label: "MwSt", rate: "8.1", jurisdiction: "CH" }), addition("shipping", "500"), addition("discount", "500", { code: "promo-spring" }),
     ], presentment: null };
@@ -446,6 +447,10 @@ describe("durable Payment execution", () => {
     state.totals = { ...state.totals, total: { currency: "CHF", minor: "2161" }, additions: [addition("tax", "161"), addition("shipping", "500"), addition("discount", "500", { code: "promo-spring" })] };
     await expect(api.refresh(id)).rejects.toMatchObject({ code: "provider_unavailable" });
     expect((await api.get(id))!.totals!.total.minor).toBe("2162");
+    // The customer details are bound with it, the name and address lines included.
+    state.totals = captured.totals && { total: captured.totals.total, additions: captured.totals.additions, customer: { ...customer, city: "Bern" }, presentment: null };
+    await expect(api.refresh(id)).rejects.toMatchObject({ code: "provider_unavailable" });
+    expect((await api.get(id))!.totals!.customer).toEqual(customer);
     // What the customer saw in their own currency may arrive after the total bound: informational, never compared.
     state.totals = captured.totals && { total: captured.totals.total, additions: captured.totals.additions, customer: captured.totals.customer, presentment: { currency: "EUR", minor: "2290" } };
     await api.refresh(id);
@@ -504,6 +509,27 @@ describe("durable Payment execution", () => {
       await api.create(input());
       expect(remote.lastCreate).not.toHaveProperty("expiresAt");
     } finally { remote.checkoutExpiry = null; remote.lastCreate = null; }
+  });
+  it("hands the payer's e-mail to the Provider only where the consumer stated one, and keeps it in the idempotent request", async () => {
+    const api = await service(); remote.lastCreate = null;
+    try {
+      for (const customerEmail of ["", "ada", "ada muster@example.ch", `${"a".repeat(309)}@example.com`, 7]) {
+        await expect(api.create(input({ customerEmail }))).rejects.toMatchObject({ code: "invalid_input" });
+      }
+      expect(remote.lastCreate).toBeNull();
+      const args = input({ customerEmail: "Ada.Muster@example.ch" });
+      const result = await api.create(args);
+      expect(remote.lastCreate).toMatchObject({ paymentId: result.payment.id, customerEmail: "Ada.Muster@example.ch" });
+      expect((await api.create(args)).operation.id).toBe(result.operation.id);
+      await expect(api.create({ ...args, customerEmail: "other@example.ch" })).rejects.toMatchObject({ code: "idempotency_conflict" });
+      await expect(api.create({ ...args, customerEmail: null })).rejects.toMatchObject({ code: "idempotency_conflict" });
+      // Never read back: the payment the consumer is answered carries no e-mail.
+      expect(JSON.stringify(result.payment)).not.toContain("Ada.Muster");
+      for (const customerEmail of [undefined, null]) {
+        await api.create(input({ customerEmail }));
+        expect(remote.lastCreate).not.toHaveProperty("customerEmail");
+      }
+    } finally { remote.lastCreate = null; }
   });
   it("records each currency per declared policy beside the others, reads the features from the recording and asks again at most once a minute", async () => {
     const pool = await requirePhiTestDatabase();

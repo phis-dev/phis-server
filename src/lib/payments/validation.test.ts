@@ -1,8 +1,8 @@
 import { describe, expect, it, vi } from "vitest";
 import type { PhisAddonManifestV1 } from "@phis/contracts/addon";
 import { buildPhisPaymentProviderContext } from "./provider.ts";
-import { phisPaymentMethodSupports, phisPaymentPricingSelector, phisPaymentReturnUrl, validatePhisPaymentMoney, validatePhisPaymentPricing,
-  validatePhisPaymentExpiresAt, validatePhisPaymentProfileDraft, validatePhisPaymentProviderProbe } from "./validation.ts";
+import { normalizePhisPaymentTotals, phisPaymentMethodSupports, phisPaymentPricingSelector, phisPaymentReturnUrl, validatePhisPaymentCustomerDetails,
+  validatePhisPaymentCustomerEmail, validatePhisPaymentMoney, validatePhisPaymentPricing, validatePhisPaymentExpiresAt, validatePhisPaymentProfileDraft, validatePhisPaymentProviderProbe } from "./validation.ts";
 import type { PhisPaymentProfile } from "./types.ts";
 import { TEST_ALL_METHOD_FLAGS, TEST_CURRENCY_FEATURES } from "../../../test/payment-features.ts";
 
@@ -104,7 +104,39 @@ describe("Payment authority inputs", () => {
     expect(() => validatePhisPaymentPricing({ ...policy, discounts: [{ reference: "d1", label: "Deal", minor: "4000" }] }, { currency: "CHF", minor: "1" })).toThrow();
     expect(() => validatePhisPaymentPricing({ ...policy, lineItems: [{ ...line, taxCategory: "luxury" }] }, { currency: "CHF", minor: "3250" })).toThrow();
     expect(() => validatePhisPaymentPricing({ ...policy, lineItems: [{ ...line, quantity: 1.5 }] }, { currency: "CHF", minor: "1750" })).toThrow();
-    expect(() => validatePhisPaymentPricing({ ...policy, customer: { country: "ch", postalCode: null, region: null, addressSource: "billing", taxIds: [] } }, { currency: "CHF", minor: "3250" })).toThrow();
+    const customer = { country: "CH", postalCode: "8000", region: null, addressSource: "billing", taxIds: [], name: "Ada Muster", line1: "Bahnhofstrasse 1", line2: null, city: "Zürich" };
+    expect(validatePhisPaymentPricing({ ...policy, customer }, { currency: "CHF", minor: "3250" })).toEqual({ ...policy, customer });
+    expect(() => validatePhisPaymentPricing({ ...policy, customer: { ...customer, country: "ch" } }, { currency: "CHF", minor: "3250" })).toThrow();
+  });
+  it("requires every key of the customer details, the name and address lines as text or null", () => {
+    const customer = { country: "DE", postalCode: "10115", region: "BE", addressSource: "shipping" as const, taxIds: [{ type: "eu_vat", value: "DE123456789" }],
+      name: "Ada Muster", line1: "Invalidenstrasse 1", line2: "Hinterhaus", city: "Berlin" };
+    expect(validatePhisPaymentCustomerDetails(customer)).toEqual(customer);
+    expect(validatePhisPaymentCustomerDetails({ ...customer, name: null, line1: null, line2: null, city: null }))
+      .toEqual({ ...customer, name: null, line1: null, line2: null, city: null });
+    // A consumer spells every key; a stored or stated object from before the four keys is refused, never completed.
+    for (const key of ["name", "line1", "line2", "city"]) {
+      const { [key as keyof typeof customer]: _dropped, ...missing } = customer;
+      expect(() => validatePhisPaymentCustomerDetails(missing)).toThrow();
+      expect(() => validatePhisPaymentCustomerDetails(missing, false)).toThrow();
+    }
+    for (const wrong of [{ name: "" }, { name: 7 }, { line1: "x".repeat(201) }, { line2: "a\nb" }, { city: "x".repeat(101) }]) {
+      expect(() => validatePhisPaymentCustomerDetails({ ...customer, ...wrong })).toThrow();
+    }
+    expect(validatePhisPaymentCustomerDetails({ ...customer, city: "x".repeat(100), name: "x".repeat(200) })).toMatchObject({ city: "x".repeat(100) });
+    // A Provider's report may carry more; only the contract's keys are copied.
+    expect(validatePhisPaymentCustomerDetails({ ...customer, phone: "+41" }, false)).toEqual(customer);
+    expect(() => validatePhisPaymentCustomerDetails({ ...customer, phone: "+41" })).toThrow();
+    expect(normalizePhisPaymentTotals({ total: { currency: "EUR", minor: "100" }, additions: [], customer, presentment: null }, null).customer).toEqual(customer);
+  });
+  it("takes the payer's e-mail as stated, or none", () => {
+    expect(validatePhisPaymentCustomerEmail(undefined)).toBeNull();
+    expect(validatePhisPaymentCustomerEmail(null)).toBeNull();
+    expect(validatePhisPaymentCustomerEmail("Ada.Muster@Example.ch")).toBe("Ada.Muster@Example.ch");
+    expect(validatePhisPaymentCustomerEmail(`${"a".repeat(308)}@example.com`)).toHaveLength(320);
+    for (const wrong of ["", "ada", "ada@example", "ada muster@example.ch", " ada@example.ch", "ada@exa\u0000mple.ch", `${"a".repeat(309)}@example.com`, 7, {}]) {
+      expect(() => validatePhisPaymentCustomerEmail(wrong)).toThrow();
+    }
   });
   it("matches a policy against a method's pricing features", () => {
     const features = { bases: ["final", "net"] as const, tax: ["none", "provider"] as const, maxDiscounts: 1, promotionCodes: "alone" as const, flags: 3, merchantOfRecord: null };

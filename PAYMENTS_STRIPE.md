@@ -168,6 +168,12 @@ outside Stripe's window with `invalid_input`; a recovery of that create is not j
 set comes back as the checkout's `expiresAt`, and the Session's expiry as status `expired`
 (`checkout.session.expired`).
 
+**Payer's e-mail.** A create that carries `customerEmail` sets the Session's `customer_email`, so the page's
+e-mail field starts from it; nothing reads it back. No payment Session passes `customer`, which Stripe
+refuses beside `customer_email`: one that stores a method lets Stripe create the Customer
+(`customer_creation: "always"`). Set-up Sessions take none, as `setupMethod` carries no e-mail. Whether
+Managed Payments accepts `customer_email` awaits a live Session.
+
 The opaque Provider binding uses the Core payment identity as its stable reference and records the
 Session id, then the associated PaymentIntent id when available. The adapter uses those identifiers
 for authenticated reads. Core need not understand Stripe object prefixes. Metadata on a verified
@@ -436,7 +442,9 @@ Session has Managed Payments enabled; an enabled calculation without any rate re
 addition labelled "Not collecting". `shipping_cost.amount_subtotal` becomes the `shipping` addition with `Inclusive`
 addition. Each `breakdown.discounts` entry becomes a `discount` addition whose `code` is the stated
 reference or, for a customer code, the promotion code's `code` (retrieved by id when not expanded).
-`customer_details.address` and `tax_ids` fill the customer details. Totals are `null` while
+`customer_details.address` (`country`, `postal_code`, `state`, `line1`, `line2`, `city`),
+`customer_details.name` and `tax_ids` fill the customer details; a part the page did not collect, or
+left empty, is `null`. Totals are `null` while
 `automatic_tax.status` is `requires_location_inputs`; a `failed` calculation is an availability
 failure. Under the fixed-total policy any tax, discount or shipping on the Session is an
 inconsistency. The adapter checks that `amount_total` equals the base amount plus exclusive tax minus

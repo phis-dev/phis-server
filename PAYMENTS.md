@@ -189,6 +189,14 @@ the end too, and a different `expiresAt` under the same key is an `idempotency_c
 `createSubscription`, `settleSubscription` and `setupMethod` take no end: they hold nothing for the customer
 that runs out, and gain one when a consumer needs it.
 
+**Payer's e-mail.** `create` takes an optional `customerEmail`: where the payer is reached, as the consumer
+knows it. Core requires it to be the shape of an e-mail address (`isPhiEmailAddress`, at most 320
+characters, no control characters; anything else answers `invalid_input`), keeps it as the consumer spelled
+it in the operation's request and command, and sends it as the create command's `customerEmail` only where
+it was stated. A Provider whose page asks for an e-mail address starts from it. It is never read back: no
+observation carries it, the payment does not answer it, and the consumer's own address stays what counts.
+A different `customerEmail` under the same idempotency key is an `idempotency_conflict`.
+
 Provider UI plans select a statically installed Module/adapter contribution. Parameters are explicitly
 client-safe, short-lived checkout values; no merchant or webhook secret is permitted. There is no
 remote script, arbitrary HTML or dynamic package import in a plan. The first Provider can implement
@@ -621,6 +629,13 @@ additions and enforces the rules below. The Provider translates; its method feat
 declare which bases, tax handlings, how many stated discounts and which promotion-code arrangement it
 supports, and `listMethods` filters by them. On the Medusa path totals already contain tax and arrive
 under `final`/`none` (design/COMMERCE_AND_PAYMENTS.md section 7).
+
+**Customer details** (`PhisPaymentCustomerDetails`) are the same shape both ways: what a consumer that
+collected the address itself states as the policy's `customer`, and what the Provider's page collected as
+the totals' `customer`. Every key is required: `country` (ISO alpha-2, upper case), `postalCode` (32),
+`region` (64), `addressSource`, `taxIds` (at most 8), and `name` (200), `line1` (200), `line2` (200) and
+`city` (100), each of the latter `null` where its side does not know it. A consumer spells exactly these
+keys; of a Provider's report only these are copied.
 
 **Create.** Core validates the policy's shape and bounds (at most 200 lines, 20 discounts, 8 tax ids,
 8 Provider code overrides per line, texts of 200 characters), requires the selected method's features
