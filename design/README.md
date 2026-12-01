@@ -46,6 +46,9 @@ design is built, its settled parts move into the owning contract and leave this 
 - [SUPPORT.md](./SUPPORT.md) -- the requester route and the types it offers, how a Module declares rows
   a Site needs written rather than made available, and how a Site administers them afterwards -- all
   built; what a submission brings with it, and who pays for it, is not.
+- [TAXES.md](./TAXES.md) -- `taxes:v1`, a tax capability beside payments: four tax handlings per destination,
+  Core's own rate table with exchangeable rate sources, tax services such as Stripe Tax as Providers, calculate,
+  record and reverse, the payment policy `stated`, reverse charge, reports, and the operator configurations.
 - [THREADS.md](./THREADS.md) -- threads beyond Support: Staff, group and cross-group threads on Site
   groups, message confidentiality, attachments and who may read one, actorless Add-on access through
   owned and linked threads, verified hooks, events to Add-ons, and the two-way GitHub Add-on.
