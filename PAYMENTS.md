@@ -112,7 +112,7 @@ flag object named beside it, never a boolean (13.1 item 28 of the Shop's PLANS.m
 | `PhisPayment.flags` | `PhisPaymentFlag` | `ReconciliationRequired` |
 | `PhisPaymentFeatures.flags` | `PhisPaymentFeatureFlag` | `PartialCapture`, `Cancel`, `Refund`, `PartialRefund` (only with `Refund`) |
 | `PhisPaymentStoredFeatures.flags` | `PhisPaymentStoredFeatureFlag` | `Expires` |
-| `PhisPaymentPricingFeatures.flags` | `PhisPaymentPricingFeatureFlag` | `CollectsCustomerDetails`, `CollectsTaxIds` |
+| `PhisPaymentPricingFeatures.flags` | `PhisPaymentPricingFeatureFlag` | `CollectsCustomerDetails`, `CollectsTaxIds`, `TakesCustomerDetails` |
 | `PhisPaymentAddition.flags` | `PhisPaymentAdditionFlag` | `Inclusive` (never on a `discount`) |
 | `PhisPaymentSubscription.flags` | `PhisPaymentSubscriptionFlag` | `CustomerActionRequired`, `CancelAtPeriodEnd` |
 | `PhisPaymentScheduleFeatures.flags` | `PhisPaymentScheduleFeatureFlag` | `IntervalChange`, `ChangedOutside` (prepared) |
@@ -635,7 +635,9 @@ collected the address itself states as the policy's `customer`, and what the Pro
 the totals' `customer`. Every key is required: `country` (ISO alpha-2, upper case), `postalCode` (32),
 `region` (64), `addressSource`, `taxIds` (at most 8), and `name` (200), `line1` (200), `line2` (200) and
 `city` (100), each of the latter `null` where its side does not know it. A consumer spells exactly these
-keys; of a Provider's report only these are copied.
+keys; of a Provider's report only these are copied. A method that declares `TakesCustomerDetails`
+starts its page from the stated customer and `customerEmail`; what the page finally taxed by still comes
+back in the totals' `customer`.
 
 **Create.** Core validates the policy's shape and bounds (at most 200 lines, 20 discounts, 8 tax ids,
 8 Provider code overrides per line, texts of 200 characters), requires the selected method's features

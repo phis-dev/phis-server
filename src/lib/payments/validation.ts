@@ -466,7 +466,8 @@ function validatePricingFeatures(value: unknown): PhisPaymentPricingFeatures {
   for (const tax of value.tax) requireOneOf(tax, PRICING_TAX);
   if (!value.bases.includes("final") || !value.tax.includes("none") || new Set(value.bases).size !== value.bases.length || new Set(value.tax).size !== value.tax.length
     || !Number.isInteger(value.maxDiscounts) || (value.maxDiscounts as number) < 0 || (value.maxDiscounts as number) > PHIS_PAYMENT_MAX_DISCOUNTS) invalid();
-  const flags = requireFlags(value.flags, PhisPaymentPricingFeatureFlag.CollectsCustomerDetails | PhisPaymentPricingFeatureFlag.CollectsTaxIds);
+  const flags = requireFlags(value.flags, PhisPaymentPricingFeatureFlag.CollectsCustomerDetails | PhisPaymentPricingFeatureFlag.CollectsTaxIds
+    | PhisPaymentPricingFeatureFlag.TakesCustomerDetails);
   requireOneOf(value.promotionCodes, ["none", "alone", "with-discounts"]);
   // Present exactly when the method sells as Merchant of Record: a consumer offers no more than it states.
   const merchantOfRecord = value.tax.includes("merchant-of-record")

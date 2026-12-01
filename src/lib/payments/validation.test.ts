@@ -41,6 +41,8 @@ describe("Payment authority inputs", () => {
     expect(read.collection).toEqual({ automatic: every, paymentRequest: { units: ["year"], maxDays: 366 }, providerManaged: null });
     expect(read.documents!.issuer.name).toBe("Sold through Link, LLC");
     expect(probe(base).collection).toBeNull();
+    // Every pricing bit is known: collects the details, collects tax ids, takes the stated customer.
+    expect(probe({ ...base, pricing: { ...pricing, flags: 7 } }).pricing.flags).toBe(7);
     for (const bad of [
       { ...base, flags: 16 },
       { ...base, flags: 8 },                                          // a partial refund without a refund
@@ -48,7 +50,7 @@ describe("Payment authority inputs", () => {
       { ...base, currency: undefined },
       { ...base, currency: { ...TEST_CURRENCY_FEATURES, conversionCurrencies: ["EUR"] } }, // a conversion currency without a conversion
       { ...base, currency: { ...TEST_CURRENCY_FEATURES, flags: 2 } },
-      { ...base, pricing: { ...pricing, flags: 4 } },
+      { ...base, pricing: { ...pricing, flags: 8 } },
       { ...base, stored: { ...stored, flags: true } },
       { ...base, collection: { automatic: every, paymentRequest: null, providerManaged: null } }, // automatic without stored
       { ...base, stored, collection: { automatic: { units: [], maxDays: null }, paymentRequest: null, providerManaged: null } },

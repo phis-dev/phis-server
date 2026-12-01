@@ -168,11 +168,28 @@ outside Stripe's window with `invalid_input`; a recovery of that create is not j
 set comes back as the checkout's `expiresAt`, and the Session's expiry as status `expired`
 (`checkout.session.expired`).
 
-**Payer's e-mail.** A create that carries `customerEmail` sets the Session's `customer_email`, so the page's
-e-mail field starts from it; nothing reads it back. No payment Session passes `customer`, which Stripe
-refuses beside `customer_email`: one that stores a method lets Stripe create the Customer
-(`customer_creation: "always"`). Set-up Sessions take none, as `setupMethod` carries no e-mail. Whether
-Managed Payments accepts `customer_email` awaits a live Session.
+**Payer's e-mail and stated customer.** Every hosted method declares `TakesCustomerDetails`. A line-item
+policy whose `pricing.customer` is set gets a Stripe Customer created before the Session, under the create
+operation's idempotency key with `-customer` appended and the payment id in its metadata: `email` from
+`customerEmail`, `name`, and `address` with `country`, `postal_code`, `state` (the region), `city`, `line1`
+and `line2`, each part that is `null` left out. The Session passes it as `customer` and therefore neither
+`customer_email` nor `customer_creation`, which Stripe refuses beside it; a stored method is attached to that
+Customer and read from the Session's `customer` as before. Under Managed Payments no `customer_update` is
+sent (Stripe refuses `address` and `name` there): in the sandbox on 2026-12-01 a complete address stood as
+given and was taxed by at once, a country alone stayed open and could be changed. Under Stripe Tax the
+Session sends `customer_update: { address: "auto", name: "auto" }`: with `billing_address_collection:
+"required"` Stripe documents `auto` as calculating "taxes using the collected billing address" and `never` as
+using the Customer's saved one (docs.stripe.com/tax/checkout/page, "Calculate tax for existing customers"),
+so the tax follows what the customer finally entered and `customer_details` reports; `name: "auto"` keeps a
+business name entered with a tax id (docs.stripe.com/tax/checkout/tax-ids, "Existing customers"). Untaxed,
+no `customer_update` is sent. The stated `taxIds` are not passed, since a Customer with a saved tax id hides
+the page's tax id field.
+
+Without `pricing.customer` (the fixed-total policy, or a line-item policy that states none) a create that
+carries `customerEmail` sets the Session's `customer_email`, so the page's e-mail field starts from it, and
+Stripe creates the Customer where one is needed (`customer_creation: "always"`): for a stored method and
+under Stripe Tax. Managed Payments accepts `customer_email` (sandbox, 2026-12-01). Nothing reads either back.
+Set-up Sessions take none, as `setupMethod` carries no e-mail.
 
 The opaque Provider binding uses the Core payment identity as its stable reference and records the
 Session id, then the associated PaymentIntent id when available. The adapter uses those identifiers
@@ -376,7 +393,7 @@ implied by this implementation design.
 The policy's `basis:tax` is written into the Session's and the PaymentIntent's metadata so that an
 observation can read the Session's totals without the stored command. The adapter advertises
 `pricing: { bases: ["final", "net"], tax: ["none", "provider", "merchant-of-record"], maxDiscounts: 1,
-promotionCodes: "alone", flags: CollectsCustomerDetails | CollectsTaxIds, merchantOfRecord }` on every method that
+promotionCodes: "alone", flags: CollectsCustomerDetails | CollectsTaxIds | TakesCustomerDetails, merchantOfRecord }` on every method that
 Managed Payments admits (TWINT and stored methods state `merchantOfRecord: null`): one
 Checkout Session carries one coupon, which is either the stated discount or the customer's promotion
 code, and a create that asks for both is refused with `method_unavailable` before any Stripe call.
@@ -397,8 +414,9 @@ Create, line-item policy:
   with the discount's reference in its metadata, applied through `discounts[]`;
   `allow_promotion_codes` is true exactly under `promotionCodes: "provider"`;
 - `automatic_tax.enabled` when tax handling is not `none`, then `billing_address_collection:
-  "required"`; under `provider` also `tax_id_collection` with `customer_creation: "always"` so a
-  business customer's VAT id reaches the calculation for reverse charge;
+  "required"`; under `provider` also `tax_id_collection` with `customer_creation: "always"`, or with the
+  stated customer's Customer and `customer_update` (above), so a business customer's VAT id reaches the
+  calculation for reverse charge;
 - `managed_payments.enabled` under `merchant-of-record`, admitted only when every line is a
   `digital-goods` or `digital-service` category, since Managed Payments sells digital products only.
 
