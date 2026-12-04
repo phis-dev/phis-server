@@ -1,5 +1,5 @@
 import { execFileSync } from "node:child_process";
-import { accessSync, constants, statfsSync, unlinkSync, writeFileSync } from "node:fs";
+import { accessSync, constants, existsSync, statfsSync, unlinkSync, writeFileSync } from "node:fs";
 import os from "node:os";
 import path from "node:path";
 
@@ -47,12 +47,23 @@ function ensureReadable(configPath: string) {
 
 function verifyPhisCli() {
   const appRoot = getPhiAppRoot();
-  const cliPath = resolvePhiAppPath("phis");
+  // What the `phis` launcher does, without the launcher: it is a shell script, which only a Unix can run as a program.
+  const bundle = resolvePhiAppPath("dist", "phis.mjs");
+  const cliPath = existsSync(bundle) ? bundle : resolvePhiAppPath("src", "cli", "phis.mts");
+  const nodeArguments = cliPath === bundle
+    ? [cliPath]
+    : [
+        "--disable-warning=ExperimentalWarning",
+        "--disable-warning=MODULE_TYPELESS_PACKAGE_JSON",
+        "--experimental-strip-types",
+        cliPath,
+      ];
 
-  accessSync(cliPath, constants.R_OK | constants.X_OK);
-  const output = execFileSync(cliPath, ["config", "validate"], {
+  accessSync(cliPath, constants.R_OK);
+  const output = execFileSync(process.execPath, [...nodeArguments, "config", "validate"], {
     cwd: appRoot,
     encoding: "utf-8",
+    env: { ...process.env, PHIS_ROOT: process.env.PHIS_ROOT || appRoot, PHIS_APP_ROOT: process.env.PHIS_APP_ROOT || appRoot },
   }).trim();
 
   return output || cliPath;

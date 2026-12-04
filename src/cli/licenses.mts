@@ -56,6 +56,13 @@ const ACKNOWLEDGED: readonly { prefix: string; reason: string }[] = [
       "See THIRD-PARTY-NOTICES.md.",
   },
   {
+    prefix: "@img/sharp-win32-",
+    reason:
+      "The Windows build of sharp carries the same libvips, under the same LGPLv3, inside the platform package " +
+      "itself instead of a separate one: unmodified, loaded dynamically by sharp, replaceable by installing another " +
+      "build. See THIRD-PARTY-NOTICES.md.",
+  },
+  {
     prefix: "caniuse-lite",
     reason:
       "Browser support data under CC-BY-4.0, a production dependency of next and browserslist. " +

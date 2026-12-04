@@ -23,7 +23,10 @@ import {
 } from "./config-core.ts";
 import staticConfig from "../../config/phis-config.json" with { type: "json" };
 
-const self = { uid: process.getuid!(), gid: process.getgid!() };
+// Windows has no numeric accounts: stat reports 0:0 there and nothing can be owned by someone else, so what
+// tests ownership or Unix modes runs only where the platform has them.
+const posix = typeof process.getuid === "function";
+const self = { uid: process.getuid?.() ?? 0, gid: process.getgid?.() ?? 0 };
 
 function scratch() {
   return mkdtempSync(path.join(tmpdir(), "phis-directories-"));
@@ -40,8 +43,9 @@ describe("the configured directories", () => {
   it("default to the host layout, in the code and in the shipped static file alike", () => {
     expect([PHIS_DEFAULT_MEDIA_ROOT, PHIS_DEFAULT_SITE_SOURCE_ROOT, PHIS_DEFAULT_SITE_INSTANCE_ROOT])
       .toEqual(["/srv/phis/media", "/srv/phis/sites", "/srv/phis/instances"]);
+    // The listing resolves a path, which on Windows gives a rooted one the current drive.
     expect(listPhiConfiguredDirectories(DEFAULT_CONFIG).map((entry) => entry.path))
-      .toEqual(["/srv/phis/media", "/srv/phis/sites", "/srv/phis/instances"]);
+      .toEqual(["/srv/phis/media", "/srv/phis/sites", "/srv/phis/instances"].map((entry) => path.resolve(entry)));
     expect(staticConfig.media.local.rootDir).toBe(PHIS_DEFAULT_MEDIA_ROOT);
     expect(staticConfig.sites.sourcePathRoot).toBe(PHIS_DEFAULT_SITE_SOURCE_ROOT);
     expect(staticConfig.sites.instancePathRoot).toBe(PHIS_DEFAULT_SITE_INSTANCE_ROOT);
@@ -53,7 +57,7 @@ describe("the configured directories", () => {
       sites: { sourcePathRoot: "relative/sites", instancePathRoot: "/srv/x/../phis/instances/" },
     });
     expect(listed).toEqual([
-      { key: "instances", setting: "sites.instancePathRoot", path: "/srv/phis/instances", mode: PHI_SITE_ROOT_MODE },
+      { key: "instances", setting: "sites.instancePathRoot", path: path.resolve("/srv/phis/instances"), mode: PHI_SITE_ROOT_MODE },
     ]);
   });
 
@@ -66,8 +70,10 @@ describe("the configured directories", () => {
       ["sources", true, true],
       ["instances", true, true],
     ]);
-    expect(statSync(path.join(root, "media")).mode & 0o777).toBe(PHI_MEDIA_ROOT_MODE);
-    expect(statSync(path.join(root, "sites")).mode & 0o777).toBe(PHI_SITE_ROOT_MODE);
+    if (posix) {
+      expect(statSync(path.join(root, "media")).mode & 0o777).toBe(PHI_MEDIA_ROOT_MODE);
+      expect(statSync(path.join(root, "sites")).mode & 0o777).toBe(PHI_SITE_ROOT_MODE);
+    }
     expect(statSync(path.join(root, "nested", "instances")).isDirectory()).toBe(true);
 
     const second = ensurePhiConfiguredDirectories(directories, self);
@@ -75,7 +81,7 @@ describe("the configured directories", () => {
     expect(describePhiConfiguredDirectoryProblems(second)).toEqual([]);
   });
 
-  it("are not created for another account by one that is not root", () => {
+  it.runIf(posix)("are not created for another account by one that is not root", () => {
     if (self.uid === 0) return;
     const root = scratch();
     const other = { uid: self.uid + 1, gid: self.gid + 1 };
@@ -97,14 +103,20 @@ describe("the configured directories", () => {
     expect(file.detail).toMatch(/is not a directory/u);
 
     mkdirSync(sources!.path, { mode: 0o555 });
-    const readOnly = checkPhiConfiguredDirectory(sources!, self);
-    if (self.uid !== 0) {
+    // Windows does not honour a read-only mode on a directory.
+    if (posix && self.uid !== 0) {
+      const readOnly = checkPhiConfiguredDirectory(sources!, self);
       expect(readOnly.ok).toBe(false);
       expect(readOnly.writable).toBe(false);
       expect(readOnly.detail).toMatch(/not writable by the service account/u);
     }
+  });
 
-    const foreign = checkPhiConfiguredDirectory(sources!, { uid: self.uid + 1, gid: self.gid + 1 });
+  it.runIf(posix)("report a directory owned by another account", () => {
+    const root = scratch();
+    const [, sources] = listPhiConfiguredDirectories(configFor(root));
+    mkdirSync(sources!.path);
+    const foreign =checkPhiConfiguredDirectory(sources!, { uid: self.uid + 1, gid: self.gid + 1 });
     expect(foreign.ok).toBe(false);
     expect(foreign.detail).toMatch(new RegExp(`owned by ${self.uid}:${self.gid}, not the service account`, "u"));
   });

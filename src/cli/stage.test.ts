@@ -5,6 +5,7 @@ import path from "node:path";
 
 import { describe, expect, it } from "vitest";
 
+import { CAN_LINK_FILES } from "../../test/symlinks";
 import { readPhiDatabaseNamesFromUris } from "./db-bootstrap.mts";
 import {
   mergePhiServerProxyRecord,
@@ -59,7 +60,8 @@ describe("the proxy record", () => {
   });
 });
 
-describe("removing a recorded proxy", () => {
+// sites-enabled/ holds links to files, which Windows lets only an administrator or Developer Mode create.
+describe.skipIf(!CAN_LINK_FILES)("removing a recorded proxy", () => {
   function recordFor(directory: string, content: string): PhiServerProxyRecord {
     const available = path.join(directory, "sites-available", "phis.conf");
     const enabled = path.join(directory, "sites-enabled", "phis.conf");
@@ -132,7 +134,8 @@ describe("a stage", () => {
     const target = path.join(mkdtempSync(path.join(tmpdir(), "phis-backup-")), "prod.tar.gz");
     const archive = archivePhiStageConfig(root, target);
     expect(archive.entries).toEqual(["config", ".env"]);
-    expect(statSync(target).mode & 0o777).toBe(0o600);
+    // Windows has no Unix modes: the archive is not restricted to its owner there.
+    if (process.platform !== "win32") expect(statSync(target).mode & 0o777).toBe(0o600);
     const listing = spawnSync("tar", ["-tzf", target], { encoding: "utf8" }).stdout;
     expect(listing).toContain("config/phis-runtime.json");
     expect(listing).toContain(".env");

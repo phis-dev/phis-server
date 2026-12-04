@@ -86,7 +86,10 @@ export function resolvePhiServiceAccount(configDirectory: string): PhiServiceAcc
   return { uid: stats.uid, gid: stats.gid };
 }
 
-/** The account this process runs as: what the operator UI, which is the server itself, writes with. */
+/**
+ * The account this process runs as: what the operator UI, which is the server itself, writes with. Null
+ * where the platform has no numeric accounts (Windows), where a file's owner is no uid:gid pair either.
+ */
 export function currentPhiProcessAccount(): PhiServiceAccount | null {
   const uid = process.getuid?.();
   const gid = process.getgid?.();
@@ -109,7 +112,8 @@ function statOrNull(target: string): Stats | null {
  */
 function isWritableBy(target: string, stats: Stats, account: PhiServiceAccount) {
   const self = currentPhiProcessAccount();
-  if (self && self.uid === account.uid) {
+  // Without numeric accounts the process is the only account there is, and the system is the one to ask.
+  if (!self || self.uid === account.uid) {
     try {
       accessSync(target, constants.W_OK | constants.X_OK);
       return true;
@@ -164,7 +168,8 @@ export function checkPhiConfiguredDirectory(
     };
   }
   const writable = isWritableBy(directory.path, stats, account);
-  const owned = stats.uid === account.uid && stats.gid === account.gid;
+  // Where the platform has no uid:gid, stat reports 0:0 for everything and there is nothing to compare.
+  const owned = currentPhiProcessAccount() === null || (stats.uid === account.uid && stats.gid === account.gid);
   const problems = [
     owned ? null : `owned by ${formatOwner(stats)}, not the service account ${account.uid}:${account.gid}`,
     writable ? null : "not writable by the service account",
@@ -195,7 +200,8 @@ export function ensurePhiConfiguredDirectories(
 ): PhiConfiguredDirectoryResult[] {
   const self = currentPhiProcessAccount();
   const asRoot = self?.uid === 0;
-  const asAccount = self !== null && self.uid === account.uid;
+  // Without numeric accounts the process cannot be an account other than the service account.
+  const asAccount = self === null || self.uid === account.uid;
   return directories.map((directory) => {
     let created = false;
     let error: string | null = null;

@@ -841,7 +841,7 @@ export async function reconcilePhiSiteScaffold(root: string, context: PhiSiteSca
 
 export function runPhiSitePackageCommand(root: string, manager: PhiSiteScaffoldPackageManager, args: string[]) {
   return new Promise<void>((resolve, reject) => {
-    const child = spawn(manager, args, { cwd: root, stdio: "inherit", env: { ...process.env, NEXT_TELEMETRY_DISABLED: "1" } });
+    const child = spawn(manager, args, { cwd: root, stdio: "inherit", env: { ...process.env, NEXT_TELEMETRY_DISABLED: "1" }, shell: process.platform === "win32" });
     child.on("error", reject);
     child.on("exit", (code) => code === 0 ? resolve() : reject(new Error(`${manager} ${args.join(" ")} failed with exit code ${code ?? "unknown"}.`)));
   });

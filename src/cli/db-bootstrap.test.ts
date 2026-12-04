@@ -311,7 +311,8 @@ describe("bootstrapping a database", () => {
 });
 
 describe("bootstrapping the local cluster as postgres", () => {
-  it("runs psql as postgres and writes loopback URIs on the cluster's port", async () => {
+  // runuser and root exist on Unix only; Windows has no process.getuid to stand in for.
+  it.runIf(typeof process.getuid === "function")("runs psql as postgres and writes loopback URIs on the cluster's port", async () => {
     psql.calls.length = 0;
     const uid = vi.spyOn(process as unknown as { getuid: () => number }, "getuid").mockReturnValue(0);
     try {

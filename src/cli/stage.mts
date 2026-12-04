@@ -26,7 +26,7 @@ export const PHI_STAGES_ROOT = "/srv/phis/stages";
 
 /** `prod` for `/srv/phis/stages/prod`; null for any root that is not a stage of this host's layout. */
 export function resolvePhiStageName(root: string) {
-  const match = /^\/srv\/phis\/stages\/([a-z0-9_-]+)\/?$/u.exec(path.resolve(root));
+  const match = /^\/srv\/phis\/stages\/([a-z0-9_-]+)\/?$/u.exec(path.posix.resolve(root));
   return match ? match[1]! : null;
 }
 

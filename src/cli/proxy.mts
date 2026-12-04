@@ -199,7 +199,7 @@ export function readPhiStagePorts(root: string): number[] {
 
 /** `phis@<stage>.service` for a root under `/srv/phis/stages/<stage>`; null for any other root. */
 export function resolvePhiStageUnit(root: string) {
-  const match = /^\/srv\/phis\/stages\/([a-z0-9_-]+)\/?$/u.exec(path.resolve(root));
+  const match = /^\/srv\/phis\/stages\/([a-z0-9_-]+)\/?$/u.exec(path.posix.resolve(root));
   return match ? `phis@${match[1]}.service` : null;
 }
 

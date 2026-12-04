@@ -19,20 +19,22 @@ describe("writePhiRuntimeConfigSync", () => {
   });
 
   const modeOf = (file: string) => statSync(file).mode & 0o777;
+  // Windows has no Unix modes, so a file there is not restricted to its owner and these cannot hold.
+  const unixModes = process.platform !== "win32";
 
-  it("creates the runtime file readable by its owner alone", () => {
+  it.runIf(unixModes)("creates the runtime file readable by its owner alone", () => {
     writePhiRuntimeConfigSync(paths, DEFAULT_CONFIG);
     expect(modeOf(paths.runtime)).toBe(0o600);
   });
 
-  it("leaves a world-readable runtime file owner-only after the next write", () => {
+  it.runIf(unixModes)("leaves a world-readable runtime file owner-only after the next write", () => {
     writeFileSync(paths.runtime, "{}\n");
     chmodSync(paths.runtime, 0o644);
     writePhiRuntimeConfigSync(paths, DEFAULT_CONFIG);
     expect(modeOf(paths.runtime)).toBe(0o600);
   });
 
-  it("does not inherit the mode of a temp file an interrupted write left behind", () => {
+  it.runIf(unixModes)("does not inherit the mode of a temp file an interrupted write left behind", () => {
     writeFileSync(`${paths.runtime}.tmp`, "{}\n");
     chmodSync(`${paths.runtime}.tmp`, 0o644);
     writePhiRuntimeConfigSync(paths, DEFAULT_CONFIG);

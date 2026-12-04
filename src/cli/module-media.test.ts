@@ -5,6 +5,7 @@ import { tmpdir } from "node:os";
 import path from "node:path";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
 
+import { CAN_LINK_FILES } from "../../test/symlinks";
 import { listModuleMedia, readModuleMediaPackages, syncModuleMedia } from "./module-media.mts";
 
 const PKG = "@acme/pictures";
@@ -60,18 +61,19 @@ describe("reading the media a package declares from the Site's node_modules", ()
       ],
     });
     writeFileSync(path.join(outside, "secret.png"), "secret");
-    symlinkSync(path.join(outside, "secret.png"), path.join(dir, "dist", "link.png"));
-    symlinkSync(outside, path.join(dir, "dist", "linkdir"));
+    // A link to a file needs rights Windows does not give by default; a junction to a directory needs none.
+    if (CAN_LINK_FILES) symlinkSync(path.join(outside, "secret.png"), path.join(dir, "dist", "link.png"));
+    symlinkSync(outside, path.join(dir, "dist", "linkdir"), "junction");
     const [entry] = readModuleMediaPackages(root, [PKG]);
     const text = entry!.issues.join("\n");
     expect(text).toMatch(/file "gone".*does not exist/);
     expect(text).toMatch(/file "dir".*not a regular file/);
-    expect(text).toMatch(/file "link".*outside the package root/);
+    if (CAN_LINK_FILES) expect(text).toMatch(/file "link".*outside the package root/);
     expect(text).toMatch(/file "dirlink".*outside the package root/);
     expect(entry!.files).toEqual([]);
   });
 
-  it("accepts a symlink that stays inside the package", () => {
+  it.runIf(CAN_LINK_FILES)("accepts a symlink that stays inside the package", () => {
     const dir = writePackage({ files });
     symlinkSync(path.join(dir, "dist", "icon.png"), path.join(dir, "alias.png"));
     writePackageMediaOverride(dir, [{ key: "alias", file: "alias.png", alt: "x" }]);

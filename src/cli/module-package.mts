@@ -260,6 +260,11 @@ function resolveRelative(fromFile: string, specifier: string) {
   return null;
 }
 
+/** A file's path inside the package as the package writes it (`dist/a.js`), whatever the platform's separator. */
+function packageRelative(root: string, file: string) {
+  return path.relative(root, file).split(path.sep).join("/");
+}
+
 /**
  * The first server-only door a Client-reachable file opens, and how it was reached.
  *
@@ -291,7 +296,7 @@ function findServerOnlyReach(root: string, siteRoot: string, manifest: PackageMa
       if (specifier.startsWith(".")) {
         const next = resolveRelative(file, specifier);
         if (next) {
-          queue.push({ file: next, trail: [...trail, path.relative(root, next)] });
+          queue.push({ file: next, trail: [...trail, packageRelative(root, next)] });
         }
         continue;
       }
@@ -409,7 +414,7 @@ function findClientInServerGraph(root: string, siteRoot: string, manifest: Packa
       if (specifier.startsWith(".")) {
         const next = resolveRelative(file, specifier);
         if (next) {
-          queue.push({ file: next, trail: [...trail, path.relative(root, next)], dynamic: false });
+          queue.push({ file: next, trail: [...trail, packageRelative(root, next)], dynamic: false });
         }
       }
     }
@@ -418,7 +423,7 @@ function findClientInServerGraph(root: string, siteRoot: string, manifest: Packa
       if (specifier.startsWith(".")) {
         const next = resolveRelative(file, specifier);
         if (next) {
-          queue.push({ file: next, trail: [...trail, path.relative(root, next)], dynamic: true });
+          queue.push({ file: next, trail: [...trail, packageRelative(root, next)], dynamic: true });
         }
       }
     }

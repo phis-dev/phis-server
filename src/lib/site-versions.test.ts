@@ -144,8 +144,9 @@ describe("Site versions", () => {
     await writeFile(file, "");
     expect((await resolvePhiNpmViewEnvironment({}, file)).npm_config_cache).toBeUndefined();
 
-    // Nor is a directory this process cannot write to (root writes anywhere, so it cannot show this).
-    if (process.getuid?.() !== 0) {
+    // Nor is a directory this process cannot write to (root writes anywhere, so it cannot show this, and
+    // Windows has no read-only mode on a directory, so it cannot either).
+    if (process.platform !== "win32" && process.getuid?.() !== 0) {
       await chmod(cache, 0o555);
       try {
         expect((await resolvePhiNpmViewEnvironment({}, cache)).npm_config_cache).toBeUndefined();

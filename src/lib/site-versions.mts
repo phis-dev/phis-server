@@ -197,6 +197,8 @@ function runNpmView(args: readonly string[], cwd: string, timeoutMs: number, env
       // Next's types demand NODE_ENV of every ProcessEnv; npm needs none of it.
       env: env as NodeJS.ProcessEnv,
       stdio: ["ignore", "pipe", "pipe"],
+      // npm is npm.cmd on Windows, which Node only starts through a shell; the arguments are package names and versions.
+      shell: process.platform === "win32",
     });
     let stdout = "";
     let stderr = "";

@@ -3,6 +3,7 @@ import { tmpdir } from "node:os";
 import path from "node:path";
 import { afterEach, describe, expect, it } from "vitest";
 
+import { CAN_LINK_FILES } from "../../test/symlinks";
 import {
   buildPhiSiteReleaseArtifact,
   buildPhiSiteScaffoldFiles,
@@ -414,7 +415,8 @@ describe("site scaffold", () => {
    * The file holds `phis.internalToken`. Written with the umask's mode it was 0644 on a clean install, and
    * any account on the host could read the token (phisys test, 2026-11-25).
    */
-  it("writes the runtime config readable by its owner alone, and keeps it so", async () => {
+  // Windows has no Unix modes: the file is not restricted to its owner there.
+  it.runIf(process.platform !== "win32")("writes the runtime config readable by its owner alone, and keeps it so", async () => {
     const root = await scaffoldRoot();
     await reconcilePhiSiteScaffold(root, context, "init");
     const runtimeFile = path.join(root, "config/site-runtime.json");
@@ -516,7 +518,8 @@ describe("site scaffold", () => {
    * A release is build output next to the Site's repository. The token belongs to the instance, and a
    * release that carried it was one `git add .` or one copied directory away from publishing it.
    */
-  it("builds a release that holds no runtime config and still reads the Site's", async () => {
+  // The release links the Site's runtime config, a file, and Windows lets only an administrator or Developer Mode make that.
+  it.runIf(CAN_LINK_FILES)("builds a release that holds no runtime config and still reads the Site's", async () => {
     const root = await scaffoldRoot();
     await reconcilePhiSiteScaffold(root, context, "init");
     await fakeStandaloneBuild(root, "");
@@ -534,7 +537,7 @@ describe("site scaffold", () => {
     expect(await readlink(path.join(release.path, "node_modules/next"))).toBe(".pnpm/next/node_modules/next");
   });
 
-  it("finds server.js where Next nests it inside a workspace, and starts it from the release root", async () => {
+  it.runIf(CAN_LINK_FILES)("finds server.js where Next nests it inside a workspace, and starts it from the release root", async () => {
     const workspace = await scaffoldRoot();
     const root = path.join(workspace, "sites", "acme");
     await reconcilePhiSiteScaffold(root, context, "init");
