@@ -217,6 +217,28 @@ In `phis-config.json`, check at least:
 | `sites.sourcePathRoot`, `sites.instancePathRoot`, `sites.basePort` | Default Site source path, instance path and port (`basePort + site id`). |
 | `media.local.rootDir` | Where the Local Storage Profile writes media; default `/srv/phis/media`. |
 | `email.from`, `email.fromName`, `email.smtp.targets` | Outbound mail. `email.from` has no default, and nothing can be mailed until it is set; `phis setup status` warns. `phis email test --to <you>` (or "Send test email" under Infrastructure in the operator console) sends one message by exactly that path and prints each target's outcome. |
+| `email.smtp.auth.user`, `email.smtp.auth.password` | Login to the SMTP relay, for an installation without a local mail server. Both or neither (`phis config validate` refuses one alone). |
+
+Sending through a remote relay such as `mail.example.com:587` takes this in `phis-runtime.json`:
+
+```json
+"email": {
+  "from": "no-reply@example.com",
+  "smtp": {
+    "targets": ["mail.example.com:587"],
+    "secure": false,
+    "auth": { "user": "no-reply@example.com", "password": "<password>" }
+  }
+}
+```
+
+With `auth` set the login is only sent over an encrypted connection: on port 587 STARTTLS is required and
+the send fails when the relay does not offer it; `"secure": true` (port 465) encrypts from the start;
+`ignoreTls: true` together with `auth` is refused. The certificate is checked as before (not for
+`127.0.0.1`/`localhost`, unless `tlsRejectUnauthorized` says otherwise). One login serves every entry of
+`targets` and every Site; per-target or per-Site credentials do not exist. The password stays in
+`phis-runtime.json` (readable by its owner alone) and is not shown by the operator console. Check it with
+`phis email test --to <you>`.
 
 The defaults of the three directories are this layout: `/srv/phis/media`, `/srv/phis/sites` and
 `/srv/phis/instances`, shared by every stage of a host. An installation set up with the earlier defaults

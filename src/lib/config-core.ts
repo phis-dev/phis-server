@@ -141,6 +141,15 @@ export type PhisConfig = {
       secure?: boolean;
       ignoreTls?: boolean;
       tlsRejectUnauthorized?: boolean;
+      /**
+       * The login every target shares. Both fields or neither; with it set the connection must be
+       * encrypted (`secure`, or STARTTLS, which is then required) and `ignoreTls` is refused. The password
+       * is a secret of this file like the tokens above and never leaves the server.
+       */
+      auth?: {
+        user?: string;
+        password?: string;
+      };
     };
   };
   /**
@@ -515,6 +524,35 @@ export function readPhiCdnImportHosts(config: PhisConfig): string[] {
   return Array.isArray(config.cdn?.importHosts) ? config.cdn.importHosts.map((host) => String(host)) : [];
 }
 
+/**
+ * What is wrong with `email.smtp.auth`, or null. The one rule the validator and the transport both apply,
+ * so a half-set login or one that would travel in clear text is refused before it is used.
+ */
+export function describePhiSmtpAuthProblem(smtp: NonNullable<PhisConfig["email"]>["smtp"]) {
+  const auth: unknown = smtp?.auth;
+  if (auth === undefined) return null;
+  if (auth === null || typeof auth !== "object" || Array.isArray(auth)) {
+    return "email.smtp.auth must be an object with user and password.";
+  }
+  const { user, password } = auth as { user?: unknown; password?: unknown };
+  if (
+    (user !== undefined && typeof user !== "string") ||
+    (password !== undefined && typeof password !== "string")
+  ) {
+    return "email.smtp.auth.user and email.smtp.auth.password must be strings.";
+  }
+  const hasUser = Boolean(user?.trim());
+  const hasPassword = Boolean(password);
+  if (hasUser !== hasPassword) {
+    return `email.smtp.auth needs both user and password; ${hasUser ? "password" : "user"} is missing.`;
+  }
+  if (hasUser && smtp?.ignoreTls === true && smtp.secure !== true) {
+    return "email.smtp.auth is set together with email.smtp.ignoreTls: true; the login would be sent " +
+      "unencrypted. Remove ignoreTls, or remove auth.";
+  }
+  return null;
+}
+
 export function validatePhiConfig(config: PhisConfig) {
   const issues: string[] = [];
 
@@ -654,6 +692,11 @@ export function validatePhiConfig(config: PhisConfig) {
     !isStringArray(config.email.smtp.targets)
   ) {
     issues.push("email.smtp.targets must be an array of strings.");
+  }
+
+  const smtpAuthProblem = describePhiSmtpAuthProblem(config.email?.smtp);
+  if (smtpAuthProblem) {
+    issues.push(smtpAuthProblem);
   }
 
   for (const key of ["userQuotaBytes", "groupQuotaBytes"] as const) {

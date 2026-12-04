@@ -1542,7 +1542,10 @@ fails the request. Requires `api.internalToken` and a running server.
 
 Sends a short test message by exactly the path every server message takes: `email.from` and
 `email.fromName` as the sender, `email.smtp.targets` tried in order with `email.smtp.secure`, `ignoreTls`
-and `tlsRejectUnauthorized`, the first target that accepts it winning. With `--site` the sender is that
+and `tlsRejectUnauthorized`, the first target that accepts it winning. When `email.smtp.auth` (`user` and
+`password`) is set, every target is logged in with it and STARTTLS is required unless `secure` is true; a
+login failure shows as `auth`, a missing or failed STARTTLS as `tls`, and the password is never printed.
+With `--site` the sender is that
 Site's own (`mail_from_name <mail_from>` of its row, as the notification outbox sends it); the transport
 is the same, since the server holds no per-Site SMTP settings or credentials. The configuration is read
 from the stage's files, not from a running server, so a change to `phis-runtime.json` is tested before the

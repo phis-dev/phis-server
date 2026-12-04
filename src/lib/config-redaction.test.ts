@@ -16,7 +16,7 @@ describe("redactConfigText", () => {
       auth: { transactionEncryptionKey: "k2" },
       operator: { sessionSecret: "k3" },
       secrets: { encryptionKey: "k4", encryptionKeyVersion: 2 },
-      email: { smtp: { targets: ["smtp://mailer:pw@mail.internal:587", "smtp://mail2.internal"] } },
+      email: { smtp: { targets: ["smtp://mailer:pw@mail.internal:587", "smtp://mail2.internal"], auth: { user: "mailer", password: "smtp-pw" } } },
       translation: { secretReference: "addon:@scope/name:api-key", providerKey: "deepl" },
       media: { storageKeyPrefix: "sites" },
     })));
@@ -37,6 +37,7 @@ describe("redactConfigText", () => {
     expect(redacted.operator.sessionSecret).toBe(REDACTED_CONFIG_VALUE);
     expect(redacted.secrets).toEqual({ encryptionKey: REDACTED_CONFIG_VALUE, encryptionKeyVersion: 2 });
     expect(redacted.email.smtp.targets).toEqual(["smtp://mailer:***@mail.internal:587", "smtp://mail2.internal"]);
+    expect(redacted.email.smtp.auth).toEqual({ user: "mailer", password: REDACTED_CONFIG_VALUE });
     // Names of secrets and ordinary keys are settings, not secrets.
     expect(redacted.translation).toEqual({ secretReference: "addon:@scope/name:api-key", providerKey: "deepl" });
     expect(redacted.media).toEqual({ storageKeyPrefix: "sites" });

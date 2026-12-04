@@ -1,6 +1,6 @@
 /**
  * The one way phis hands a message to SMTP: `email.from`/`fromName`, `email.smtp.targets` in order, and
- * `secure`/`ignoreTls`/`tlsRejectUnauthorized` for each connection.
+ * `secure`/`ignoreTls`/`tlsRejectUnauthorized`/`auth` for each connection.
  *
  * `src/lib/email.ts` sends every server message through `sendPhiMail` with the cached configuration;
  * `phis email test` and the operator's "Send test email" go through `attemptPhiMailDelivery`, which tries
@@ -11,7 +11,7 @@
 
 import nodemailer from "nodemailer";
 
-import type { PhisConfig } from "./config-core.ts";
+import { describePhiSmtpAuthProblem, type PhisConfig } from "./config-core.ts";
 
 const DEFAULT_SMTP_HOST = "127.0.0.1";
 const DEFAULT_SMTP_HOSTS = `${DEFAULT_SMTP_HOST}:25`;
@@ -84,11 +84,20 @@ function createMailTransport(target: PhiSmtpTarget, emailConfig: PhiEmailConfig)
       ? !isLocalHost(target.host)
       : smtpConfig.tlsRejectUnauthorized !== false;
 
+  const authProblem = describePhiSmtpAuthProblem(smtpConfig);
+  if (authProblem) {
+    throw new Error(authProblem);
+  }
+  const user = smtpConfig?.auth?.user?.trim();
+  const pass = smtpConfig?.auth?.password;
+
   return nodemailer.createTransport({
     host: target.host,
     port: target.port,
     secure,
     ignoreTLS: ignoreTLS,
+    // A login never travels before the connection is encrypted: without implicit TLS, STARTTLS is demanded.
+    ...(user && pass ? { auth: { user, pass }, requireTLS: !secure } : {}),
     tls: {
       rejectUnauthorized,
     },

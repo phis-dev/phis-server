@@ -99,6 +99,7 @@ not a property of the repository, so they are untracked and an absent one reads 
 | `forms.timeouts.minSubmitMs`, `forms.timeouts.maxSubmitMs` | Minimum and maximum submit age for form guard checks. |
 | `email.from`, `email.fromName` | Default sender. `email.from` has no default; `phis install --email-from` sets it, and `phis setup status` warns while it is unset. |
 | `email.smtp.targets`, `.secure`, `.ignoreTls`, `.tlsRejectUnauthorized` | Outbound relays (`host:port`), tried in order. |
+| `email.smtp.auth.user`, `email.smtp.auth.password` | Optional login for the relays, one for all targets. See [INSTALL.md](./docs/INSTALL.md). |
 | `media.storageKeyPrefix`, `media.local.rootDir` | Seed of a Site's Local Storage Profile; the root defaults to `/srv/phis/media`, which `phis install` creates. Storage Providers bind per Site in `media_storage_profiles` ([GROUPS_AND_STORAGE.md](./GROUPS_AND_STORAGE.md)). |
 | `media.defaults.userQuotaBytes`, `media.defaults.groupQuotaBytes` | Applied once when a Site's `site_media_config` row is materialized. |
 | `sites.sourcePathRoot`, `sites.instancePathRoot`, `sites.basePort` | Defaults for Site source and instance locations used by `phis site config`; the roots default to `/srv/phis/sites` and `/srv/phis/instances`, which `phis install` creates. |

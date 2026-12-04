@@ -31,7 +31,8 @@
     "smtp": {
       "targets": ["127.0.0.1:25"],
       "secure": false,
-      "ignoreTls": false
+      "ignoreTls": false,
+      "auth": { "user": "", "password": "" }
     }
   },
   "notifications": {
