@@ -782,14 +782,14 @@ The Shop's order follows in its TAXES.md section 7.
 6. *Decided (owner, 2026-12-01): at issue, as recommended.* **When the tax of an invoice on account arises:** recorded when the invoice is issued (agreed consideration),
    reversed on write-off? *Recommendation: yes, at issue; Swiss settlement by received consideration
    ("vereinnahmte Entgelte") becomes a second view of the report later, not a second recording.*
-7. **Under a tax service, tax shown from the Review step only** (the cart and the country-only quote show "tax
+7. *Decided (owner, 2026-12-05): as recommended.* **Under a tax service, tax shown from the Review step only** (the cart and the country-only quote show "tax
    calculated at review")? *Recommendation: yes, to keep calculations -- possibly billed -- to one per checkout;
    under own rates the quote shows tax from the country at once, since it costs nothing.*
-8. **Currency conversion for returns** (OSS in EUR, Swiss VAT in CHF): *Recommendation: v1 reports per currency and
+8. *Decided (owner, 2026-12-05): as recommended -- Core reports what was paid, per currency; the accountant converts.* **Currency conversion for returns** (OSS in EUR, Swiss VAT in CHF): *Recommendation: v1 reports per currency and
    the accountant converts; ECB and ESTV rates in Core later, if operators ask.*
 9. *Decided (owner, 2026-12-05): `rates` with the preset `ch` -- Phisys AG is VAT-registered.* **Phisys AG's CH/LI destination: `rates` or `none`** -- it follows from whether Phisys AG is VAT-registered
    (MARKETS.md section 2). *Recommendation: `rates` with the preset `ch` as soon as it is registered; `none` until then.*
-10. **Location evidence for EU digital supplies** (the address plus the IP country and the card's country): add
+10. *Decided (owner, 2026-12-05): yes, `instrumentCountry` in this release.* **Location evidence for EU digital supplies** (the address plus the IP country and the card's country): add
     `instrumentCountry` to the payment's observed totals in this release? *Recommendation: yes, now, since
     contract changes are bundled; the Shop stores the IP country from the market lookup it already plans.*
 11. **Rate sources: which, and how often?** *Recommendation: the built-in `tedb` source first (free, EU only, sees
