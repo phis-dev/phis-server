@@ -7,8 +7,8 @@ import { PHIS_BILLING_RENDER_LOGO_MAX_BYTES } from "@phis/contracts/billing-rend
 import { PHIS_SERVICE_KINDS } from "@phis/contracts/addon";
 
 import {
-  claimDuePhisBillingRenderTasks, finishPhisBillingRenderTask, readPhisBillingDocument, readPhisBillingRenderer, type PhisBillingRenderTask,
-  type PhisBillingRendererSelection,
+  claimDuePhisBillingRenderTasks, finishPhisBillingRenderTask, readPhisBillingDocument, readPhisBillingRenderer, readPhisBillingSiteTheme,
+  type PhisBillingRenderTask, type PhisBillingRendererSelection,
 } from "@/db/billing.mts";
 import { getMediaAssetBySiteAndId } from "@/db/media";
 import { getMediaStorageProfile } from "@/db/media-spaces";
@@ -24,7 +24,7 @@ import { storeRenderedPhisBillingFile } from "./documents.ts";
 import { resolvePhisBillingRenderTexts } from "./render-texts.ts";
 import {
   PHIS_BILLING_RENDER_TIMEOUT_MS, PHIS_BILLING_RENDERER_PROBE_TIMEOUT_MS, phisBillingRenderLogoGap, phisBillingRendererGap, readPhisBillingRenderResult,
-  validatePhisBillingRendererProbe, type PhisBillingRenderLogoType,
+  readPhisBillingThemeBranding, validatePhisBillingRendererProbe, type PhisBillingRenderLogoType,
 } from "./renderer-rules.ts";
 
 /**
@@ -55,7 +55,7 @@ export type PhisBillingRendererResolver = (selection: PhisBillingRendererSelecti
   renderer: PhisBillingRendererV1;
   sourceLocale: string;
 }>;
-/** The Site's branding as a renderer is handed it. */
+/** The Site's branding as a renderer is handed it: from the Site's Theme, the operator's overrides winning. */
 export type PhisBillingBrandingReader = (selection: PhisBillingRendererSelection, siteKey: string) => Promise<PhisBillingRenderBranding>;
 
 const message = (error: unknown) => (error instanceof Error ? error.message : String(error)) || "The renderer failed.";
@@ -115,7 +115,7 @@ async function renderOne(task: PhisBillingRenderTask, input: Parameters<typeof r
   const gap = phisBillingRendererGap(probe, content);
   if (gap) throw new Error(gap);
   const words = await resolvePhisBillingRenderTexts({
-    addonId, sourceLocale, siteId: task.siteId, siteKey: task.siteKey, locale: content.locale, texts: probe.texts,
+    addonId, sourceLocale, siteId: task.siteId, siteKey: task.siteKey, locale: content.locale, texts: probe.texts, contexts: probe.contexts,
   });
   if (words.provisional && task.attempts < PHIS_BILLING_RENDER_TRANSLATION_WAITS) {
     throw new Error("The Site's translation provider did not answer for every word of this document; it is asked again before the document is printed.");
@@ -152,27 +152,44 @@ export const resolvePhisBillingRenderer: PhisBillingRendererResolver = async (se
   return { addonId: resolved.addonId, renderer, sourceLocale };
 };
 
-/** The Site's branding: the logo Asset's bytes as stored (still a PNG, JPEG or SVG within the bound), the accent colour. */
+/**
+ * The Site's branding, from the Site itself (PAYMENTS.md, billing documents): the published Theme's primary
+ * colour as the accent and its brand logo for light backgrounds (`readPhisBillingThemeBranding`), each unless
+ * the operator set an override with the selection (`phis billing renderer set --accent/--logo-asset`).
+ *
+ * The logo is handed as stored where it is a PNG or JPEG within the bound. A Theme logo that is not -- an SVG,
+ * for which the Media library keeps only WebP renditions a renderer does not draw -- is handed as none, and the
+ * renderer prints the seller's name in its place; so is one whose Asset is gone. An override that is no longer
+ * a logo Core hands is the operator's to fix, and the rendering waits with the reason.
+ */
 export const readPhisBillingBranding: PhisBillingBrandingReader = async (selection, siteKey) => {
-  let logo: PhisBillingRenderBranding["logo"] = null;
-  if (selection.logoAssetId !== null) {
-    const asset = await getMediaAssetBySiteAndId(selection.siteId, selection.logoAssetId);
-    const gap = asset ? phisBillingRenderLogoGap(asset) : "The logo Asset is gone.";
-    if (gap || !asset) throw new Error(gap ?? "The logo Asset is gone.");
-    const profile = await getMediaStorageProfile(selection.siteId, asset.storageProfileId);
-    if (!profile) throw new Error("The logo's Storage Profile is unavailable.");
-    const stream = await (await createPhisMediaStorageServiceForProfile(profile, siteKey)).getObjectStream(asset.storageKey);
-    if (!stream) throw new Error("The logo's file is missing from its storage.");
-    const bytes = new Uint8Array(await new Response(stream).arrayBuffer());
-    if (bytes.byteLength === 0 || bytes.byteLength > PHIS_BILLING_RENDER_LOGO_MAX_BYTES) throw new Error(`The logo is at most ${PHIS_BILLING_RENDER_LOGO_MAX_BYTES} bytes.`);
-    logo = { contentType: asset.contentType as PhisBillingRenderLogoType, bytes };
-  }
-  return { logo, accentColor: selection.accentColor };
+  const theme = readPhisBillingThemeBranding(await readPhisBillingSiteTheme(getPool(), selection.siteId));
+  const logo = selection.logoAssetId !== null
+    ? await readLogo(selection.siteId, siteKey, selection.logoAssetId, true)
+    : theme.logoAssetId !== null ? await readLogo(selection.siteId, siteKey, theme.logoAssetId, false) : null;
+  return { logo, accentColor: selection.accentColor ?? theme.accentColor };
 };
+
+/** A logo Asset's bytes as a renderer is handed them; for the Theme's (`required` false) `null` where it is not one. */
+async function readLogo(siteId: number, siteKey: string, assetId: number, required: boolean): Promise<PhisBillingRenderBranding["logo"]> {
+  const asset = await getMediaAssetBySiteAndId(siteId, assetId);
+  const gap = asset ? phisBillingRenderLogoGap(asset) : "The logo Asset is gone.";
+  if (gap || !asset) {
+    if (required) throw new Error(gap ?? "The logo Asset is gone.");
+    return null;
+  }
+  const profile = await getMediaStorageProfile(siteId, asset.storageProfileId);
+  if (!profile) throw new Error("The logo's Storage Profile is unavailable.");
+  const stream = await (await createPhisMediaStorageServiceForProfile(profile, siteKey)).getObjectStream(asset.storageKey);
+  if (!stream) throw new Error("The logo's file is missing from its storage.");
+  const bytes = new Uint8Array(await new Response(stream).arrayBuffer());
+  if (bytes.byteLength === 0 || bytes.byteLength > PHIS_BILLING_RENDER_LOGO_MAX_BYTES) throw new Error(`The logo is at most ${PHIS_BILLING_RENDER_LOGO_MAX_BYTES} bytes.`);
+  return { contentType: asset.contentType as PhisBillingRenderLogoType, bytes };
+}
 
 /**
  * The Core job `billing.documents.render`, and the attempt `issue` asks for right away (`documentId`): the
- * installed renderer and the stored branding, each failure logged; the Sites whose documents became
+ * installed renderer and the Site's branding, each failure logged; the Sites whose documents became
  * available have `billing-document.changed` delivered now rather than at the next delivery run.
  */
 export async function runDuePhisBillingRenders(signal: AbortSignal, documentId?: string) {

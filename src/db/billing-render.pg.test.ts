@@ -3,21 +3,23 @@ import { readdir, rm } from "node:fs/promises";
 import path from "node:path";
 import { afterAll, afterEach, beforeAll, describe, expect, it, vi } from "vitest";
 import type { PhisBillingDocumentIssueInput, PhisBillingDocumentKind } from "@phis/contracts/billing";
-import { PhisBillingRendererFlag, type PhisBillingRenderInput, type PhisBillingRendererV1 } from "@phis/contracts/billing-renderer";
+import { PhisBillingRendererFlag, type PhisBillingRenderInput, type PhisBillingRendererProbe, type PhisBillingRendererV1 } from "@phis/contracts/billing-renderer";
 
 import {
   attachPhisBillingFile, createPhisBillingSeries, issuePhisBillingDocument, readPhisBillingDocumentFile, voidIncompletePhisBillingDocuments,
   voidPhisBillingDocument, type PhisBillingActor,
 } from "@/lib/billing/documents";
-import { renderDuePhisBillingDocuments, type PhisBillingBrandingReader, type PhisBillingRendererResolver } from "@/lib/billing/render";
+import { readPhisBillingBranding, renderDuePhisBillingDocuments, type PhisBillingBrandingReader, type PhisBillingRendererResolver } from "@/lib/billing/render";
 import { PhisBillingError } from "@/lib/billing/validation";
 import { getPhisConfigSync } from "@/lib/config";
+import { createPhisMediaStorageServiceForProfile } from "@/lib/media-storage";
+import { getMediaStorageProfile } from "@/db/media-spaces";
 import { resolvePhiSiteSourceLocale } from "@/lib/config-core";
 import type { PhisTranslationUnitRequest, PhisTranslationUnitResult } from "@/lib/translation-unit";
-import { allowPhisBillingSource, readPhisBillingDocument, retryPhisBillingRenderTask, writePhisBillingRenderer } from "./billing.mts";
+import { allowPhisBillingSource, isPhisBillingNumberShared, readPhisBillingDocument, readPhisBillingRenderer, retryPhisBillingRenderTask, writePhisBillingRenderer } from "./billing.mts";
 import { ensureEntitlementSubject } from "./entitlements.mts";
 import { ensureSiteMessageId } from "./translations";
-import { closePhiTestPool, createPhiTestSite, createPhiTestUser, dropPhiTestSites, requirePhiTestDatabase, type PhiTestSite } from "../../test/pg/harness";
+import { closePhiTestPool, createPhiTestAsset, createPhiTestSite, createPhiTestUser, dropPhiTestSites, requirePhiTestDatabase, type PhiTestSite } from "../../test/pg/harness";
 import { billingContent, billingPayment, swissQrPayload } from "../../test/billing-fixtures";
 
 vi.mock("@/lib/addons/event-trigger.ts", () => ({ schedulePhisAddonEventDelivery: vi.fn() }));
@@ -45,7 +47,7 @@ vi.mock("@/lib/billing/store.ts", async (importOriginal) => {
     ...original,
     putPhisBillingFile: vi.fn(async (input: Parameters<typeof original.putPhisBillingFile>[0]) => {
       const stored = await original.putPhisBillingFile(input);
-      if (input.storageKey.endsWith(".rendered") && afterRenderedPut.run) { const run = afterRenderedPut.run; afterRenderedPut.run = null; await run(); }
+      if (input.storageKey.endsWith(".rendered.pdf") && afterRenderedPut.run) { const run = afterRenderedPut.run; afterRenderedPut.run = null; await run(); }
       return stored;
     }),
   };
@@ -66,11 +68,11 @@ const rules = { declaredKinds: ALL_KINDS, mayIssueFor: () => false, payRoutes: [
  * records every input it is asked with. `fail` makes the next calls throw; `during` runs inside a call (an
  * issuer attaching its own file while the renderer works).
  */
-function fakeRenderer() {
+function fakeRenderer(words: Pick<PhisBillingRendererProbe, "texts" | "contexts"> = { texts: TEXTS }) {
   const calls: PhisBillingRenderInput[] = [];
   const state = { fail: 0, during: null as null | ((input: PhisBillingRenderInput) => Promise<void>) };
   const renderer: PhisBillingRendererV1 = {
-    probe: async () => ({ formats: ["application/pdf"], flags: PhisBillingRendererFlag.SwissQrBill, texts: TEXTS }),
+    probe: async () => ({ formats: ["application/pdf"], flags: PhisBillingRendererFlag.SwissQrBill, ...words }),
     render: async (input) => {
       calls.push(input);
       if (state.fail > 0) { state.fail -= 1; throw new Error("The template engine is down."); }
@@ -113,8 +115,8 @@ describe("billing:v1 documents Core renders through the Site's billing renderer"
     probe: { formats: ["application/pdf"], flags, texts: TEXTS },
   });
   /** A translator's text for one of the renderer's words, as Editor > Translations keeps it. */
-  const translate = async (word: string, locale: string, translation: string) => {
-    const msgId = await ensureSiteMessageId(site.id, word, WORDS_CONTEXT);
+  const translate = async (word: string, locale: string, translation: string, context = WORDS_CONTEXT) => {
+    const msgId = await ensureSiteMessageId(site.id, word, context);
     await (await requirePhiTestDatabase()).query(`INSERT INTO phis.tr_site_lang (msg_id, locale, translation) VALUES ($1, $2, $3)
       ON CONFLICT (msg_id, locale) DO UPDATE SET translation = EXCLUDED.translation`, [msgId, locale, translation]);
   };
@@ -148,7 +150,7 @@ describe("billing:v1 documents Core renders through the Site's billing renderer"
     await pool.query("DELETE FROM phis.addon_event_outbox WHERE site_id = $1", [site.id]);
     const root = getPhisConfigSync().media?.local?.rootDir?.trim();
     if (root && path.isAbsolute(root)) {
-      const dir = path.join(root, "core", "billing-documents");
+      const dir = path.join(root, "billing");
       for (const entry of await readdir(dir).catch(() => [] as string[])) if (entry === site.key) await rm(path.join(dir, entry), { recursive: true, force: true });
     }
     await dropPhiTestSites();
@@ -182,7 +184,8 @@ describe("billing:v1 documents Core renders through the Site's billing renderer"
     const stored = await read(invoice.id);
     expect(stored.record).toMatchObject({ status: "available", version: invoice.version + 1,
       rendering: { state: "rendered", renderer: RENDERER, attempts: 1, error: null, nextAttemptAt: null } });
-    expect(stored.storageKey).toMatch(/\.rendered$/u);
+    // Core's own folder, a folder per year of the issue, the file named by the document's number.
+    expect(stored.storageKey).toBe(`billing/${site.key}/2026/${invoice.number!.toLowerCase()}.rendered.pdf`);
     const expected = `%PDF-1.7 ${invoice.number}`;
     expect(stored.record.file).toEqual({ contentType: "application/pdf", byteSize: expected.length, sha256: createHash("sha256").update(expected).digest("hex") });
     const file = await readPhisBillingDocumentFile(actor(), invoice.id);
@@ -253,12 +256,13 @@ describe("billing:v1 documents Core renders through the Site's billing renderer"
     expect(renderer.calls).toHaveLength(1);
     const stored = await read(invoice.id);
     expect(stored.record).toMatchObject({ status: "available", rendering: { state: "skipped" } });
-    expect(stored.storageKey).not.toMatch(/\.rendered$/u);
+    expect(stored.storageKey).toBe(`billing/${site.key}/2026/${invoice.number!.toLowerCase()}.pdf`);
     expect(await text((await readPhisBillingDocumentFile(actor(), invoice.id))!.body)).toBe("%PDF-1.4 raced");
     const root = getPhisConfigSync().media?.local?.rootDir?.trim();
     if (root && path.isAbsolute(root)) {
-      const year = path.join(root, "core", "billing-documents", site.key, "2026");
-      expect((await readdir(year)).filter(entry => entry.startsWith(invoice.id) && entry.includes(".rendered"))).toEqual([]);
+      const year = path.join(root, "billing", site.key, "2026");
+      expect((await readdir(year)).filter(entry => entry.startsWith(invoice.number!.toLowerCase()) && !entry.endsWith(".meta.json")))
+        .toEqual([`${invoice.number!.toLowerCase()}.pdf`]);
     }
   });
 
@@ -281,9 +285,33 @@ describe("billing:v1 documents Core renders through the Site's billing renderer"
     expect(await usage()).toEqual({ bytes: String(Number(before!.bytes) + own.byteLength), objects: before!.objects + 1 });
     const root = getPhisConfigSync().media?.local?.rootDir?.trim();
     if (root && path.isAbsolute(root)) {
-      const year = path.join(root, "core", "billing-documents", site.key, "2026");
-      expect((await readdir(year)).filter(entry => entry.startsWith(`${invoice.id}.rendered`))).toEqual([]);
+      const year = path.join(root, "billing", site.key, "2026");
+      expect((await readdir(year)).filter(entry => entry.startsWith(invoice.number!.toLowerCase()) && !entry.endsWith(".meta.json")))
+        .toEqual([`${invoice.number!.toLowerCase()}.pdf`]);
     }
+  });
+
+  it("files a document under the year of its issue in the Site's time zone, and names it with its id where its number is shared", async () => {
+    const renderer = fakeRenderer();
+    // 23:30 UTC on New Year's Eve is 2027 in Zurich: the year folder is the Site's.
+    const lateIssue = await issue({ issuedAt: "2026-12-31T23:30:00Z" });
+    await run(renderer, lateIssue.id);
+    expect((await read(lateIssue.id)).storageKey).toBe(`billing/${site.key}/2027/${lateIssue.number!.toLowerCase()}.rendered.pdf`);
+
+    // Another document of the Site carrying the same number, in any case: each file then carries its id too.
+    const pool = await requirePhiTestDatabase();
+    const first = await issue({ file: "follows" });
+    const second = await issue({ file: "follows" });
+    expect(await isPhisBillingNumberShared(pool, site.id, first.number!, first.id)).toBe(false);
+    // Fixture only: an issuer's own number equal to the series' (`RND-...`), as two series or a Provider may print.
+    await pool.query("UPDATE phis.billing_documents SET number = $3, series_id = NULL, series_year = NULL WHERE site_id = $1 AND id = $2", [site.id, second.id, first.number!.toLowerCase()]);
+    expect(await isPhisBillingNumberShared(pool, site.id, first.number!, first.id)).toBe(true);
+    const own = new Uint8Array(Buffer.from("%PDF-1.4 shared"));
+    await attachPhisBillingFile(actor(), { documentId: first.id, contentType: "application/pdf", byteSize: own.byteLength,
+      sha256: createHash("sha256").update(own).digest("hex"), body: stream(own) });
+    expect((await read(first.id)).storageKey).toBe(`billing/${site.key}/2026/${first.number!.toLowerCase()}_${first.id}.pdf`);
+    expect(await text((await readPhisBillingDocumentFile(actor(), first.id))!.body)).toBe("%PDF-1.4 shared");
+    await voidPhisBillingDocument(actor(), { documentId: second.id, reason: "fixture" });
   });
 
   it("skips the rendering of a document its issuer withdrew", async () => {
@@ -387,6 +415,86 @@ describe("billing:v1 documents Core renders through the Site's billing renderer"
       expect(renderer.calls[0]!.texts["title.invoice"]).toBe("Invoice");
       expect((await read(invoice.id)).record.rendering).toMatchObject({ state: "rendered", attempts: 3 });
       provider.answer = null;
+    });
+
+    it("translates a qualified word in its own context: the same English word, another translation per jurisdiction", async () => {
+      const words = {
+        texts: { "title.invoice": "Invoice", "taxId.ch": "VAT no.", "taxId.de": "VAT ID", "tax.ch": "VAT", "tax.de": "VAT", "tax": "VAT" },
+        contexts: { "taxId.ch": "Switzerland, Liechtenstein", "tax.ch": "Switzerland, Liechtenstein", "taxId.de": "Germany", "tax.de": "Germany" },
+      };
+      const swiss = `${WORDS_CONTEXT}, Switzerland, Liechtenstein`;
+      const german = `${WORDS_CONTEXT}, Germany`;
+      await translate("VAT no.", "de-CH", "MWST-Nr.", swiss);
+      await translate("VAT", "de-CH", "MWST", swiss);
+      await translate("VAT ID", "de-CH", "USt-IdNr.", german);
+      await translate("VAT", "de-CH", "USt", german);
+      await translate("VAT", "de-CH", "MwSt.");
+      const renderer = fakeRenderer(words);
+      const invoice = await issue();
+      expect(await run(renderer, invoice.id)).toMatchObject({ rendered: 1 });
+      expect(renderer.calls[0]!.texts).toEqual({ "title.invoice": "Rechnung", "taxId.ch": "MWST-Nr.", "taxId.de": "USt-IdNr.", "tax.ch": "MWST", "tax.de": "USt", "tax": "MwSt." });
+      // Each word is recorded under its own context, so Editor > Translations lists "VAT" once per jurisdiction.
+      const pool = await requirePhiTestDatabase();
+      const recorded = await pool.query<{ ctx: string; msg: string }>("SELECT ctx, msg FROM phis.tr_site_msg WHERE site_id = $1 AND ctx LIKE $2 ORDER BY ctx, msg",
+        [site.id, `${WORDS_CONTEXT}, %`]);
+      expect(recorded.rows).toEqual([{ ctx: german, msg: "VAT" }, { ctx: german, msg: "VAT ID" }, { ctx: swiss, msg: "VAT" }, { ctx: swiss, msg: "VAT no." }]);
+    });
+  });
+
+  describe("the branding, from the Site's Theme unless the operator overrides it", () => {
+    /** A logo Asset of the Site with its bytes in the Site's storage. */
+    const logoAsset = async (name: string, contentType: string, bytes: Uint8Array) => {
+      const pool = await requirePhiTestDatabase();
+      const storageKey = `sites/${site.key}/pgtest-${name}`;
+      const id = await createPhiTestAsset(site, storageKey);
+      await pool.query("UPDATE phis.media_assets SET content_type = $2, bytes = $3 WHERE id = $1", [id, contentType, bytes.byteLength]);
+      const profile = (await getMediaStorageProfile(site.id, site.storageProfileId))!;
+      await (await createPhisMediaStorageServiceForProfile(profile, site.key)).putObjectStream({ storageKey, body: stream(bytes), contentType });
+      return id;
+    };
+    const png = new Uint8Array([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 1, 2, 3]);
+    const svg = new Uint8Array(Buffer.from("<svg xmlns=\"http://www.w3.org/2000/svg\"/>"));
+    const theme = async (value: unknown) => (await requirePhiTestDatabase()).query("UPDATE phis.sites SET theme = $2::jsonb WHERE id = $1", [site.id, JSON.stringify(value)]);
+    const selection = async (overrides: { logoAssetId?: number | null; accentColor?: string | null } = {}) => {
+      const pool = await requirePhiTestDatabase();
+      const current = (await readPhisBillingRenderer(pool, site.id))!;
+      return { ...current, logoAssetId: null, accentColor: null, ...overrides };
+    };
+
+    afterAll(async () => { await theme({}); });
+
+    it("takes the Theme's primary colour (light mode's first) and its brand logo for light backgrounds", async () => {
+      const light = await logoAsset("logo-light.png", "image/png", png);
+      const dark = await logoAsset("logo-dark.svg", "image/svg+xml", svg);
+      await theme({ palette: { seed: { colorPrimary: "#C35800" }, modes: { light: { seed: { colorPrimary: "#A40" } } } },
+        brand: { logo: { light: { sourceKind: "asset", assetId: light, url: "/api/site/media/x" }, dark: { sourceKind: "asset", assetId: dark } } } });
+      expect(await readPhisBillingBranding(await selection(), site.key)).toEqual({ accentColor: "#aa4400", logo: { contentType: "image/png", bytes: png } });
+
+      // Only the Theme's colour and only a dark logo: those are the ones.
+      await theme({ palette: { seed: { colorPrimary: "#C35800" } }, brand: { logo: { dark: { sourceKind: "asset", assetId: light } } } });
+      expect(await readPhisBillingBranding(await selection(), site.key)).toEqual({ accentColor: "#c35800", logo: { contentType: "image/png", bytes: png } });
+    });
+
+    it("hands no logo for an SVG brand logo or one whose Asset is gone, and nothing where the Theme states none", async () => {
+      const vector = await logoAsset("logo.svg", "image/svg+xml", svg);
+      await theme({ palette: { seed: { colorPrimary: "#C35800" } }, brand: { logo: { light: { sourceKind: "asset", assetId: vector } } } });
+      expect(await readPhisBillingBranding(await selection(), site.key)).toEqual({ accentColor: "#c35800", logo: null });
+      await theme({ brand: { logo: { light: { sourceKind: "asset", assetId: 2_000_000_000 } } } });
+      expect(await readPhisBillingBranding(await selection(), site.key)).toEqual({ accentColor: null, logo: null });
+      // A colour the Theme leaves to its preset is not guessed.
+      await theme({ preset: "phis-dev", palette: { seed: { colorPrimary: "var(--primary)" } } });
+      expect(await readPhisBillingBranding(await selection(), site.key)).toEqual({ accentColor: null, logo: null });
+    });
+
+    it("lets the operator's accent and logo win over the Theme, and refuses an override that is no logo it hands", async () => {
+      const themed = await logoAsset("theme.png", "image/png", png);
+      const chosen = new Uint8Array([0xff, 0xd8, 0xff, 0xe0, 9, 9]);
+      const override = await logoAsset("override.jpg", "image/jpeg", chosen);
+      await theme({ palette: { seed: { colorPrimary: "#C35800" } }, brand: { logo: { light: { sourceKind: "asset", assetId: themed } } } });
+      expect(await readPhisBillingBranding(await selection({ accentColor: "#0a7d5a", logoAssetId: override }), site.key))
+        .toEqual({ accentColor: "#0a7d5a", logo: { contentType: "image/jpeg", bytes: chosen } });
+      const vector = await logoAsset("override.svg", "image/svg+xml", svg);
+      await expect(readPhisBillingBranding(await selection({ logoAssetId: vector }), site.key)).rejects.toThrow(/PNG or JPEG/u);
     });
   });
 });

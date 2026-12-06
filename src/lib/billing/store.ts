@@ -3,14 +3,16 @@ import "server-only";
 import { createHash } from "node:crypto";
 
 import { ensureSiteMediaConfig, ensureSiteMediaSpace, getMediaStorageProfile, isMediaStorageProfileWritable } from "@/db/media-spaces";
-import { bookPhisBillingStorage } from "@/db/billing.mts";
+import { bookPhisBillingStorage, isPhisBillingNumberShared } from "@/db/billing.mts";
 import { createPhisMediaStorageServiceForProfile } from "@/lib/media-storage";
 import { getPool } from "@/lib/db";
+import { phisBillingCalendarOf } from "./number-template.ts";
 
 /**
  * Core's private store of billing documents (PAYMENTS.md, billing documents): on the Site's Storage
- * Provider, under a prefix Core derives (`core/billing-documents/<site>/<year>/<id>`), never a Media Space's
- * and never an Add-on's, with no address anybody can reach but `open`'s signed one. The bytes are counted and
+ * Provider, in a folder of its own -- `billing/<site>/<year>/<file>`, a folder per year of the issue in the
+ * Site's time zone, beside the Media library's `sites/` and the Add-ons' `addons/` -- never a Media Space's and
+ * never an Add-on's, with no address anybody can reach but `open`'s signed one. The bytes are counted and
  * hashed on their way in, against the Site's largest object and the store's own ceiling (`billing_storage`).
  */
 
@@ -26,14 +28,43 @@ async function resolveStore(siteId: number, siteKey: string, intent: "read" | "w
   return createPhisMediaStorageServiceForProfile(profile, siteKey);
 }
 
-/** The physical key of a document's file; derived, never given. */
-export function phisBillingStorageKey(siteKey: string, year: number, documentId: string) {
-  return `core/billing-documents/${siteKey}/${year}/${documentId}`;
+/** A number that is a file name as it stands, once in lower case: a letter or digit, then letters, digits, `_`, `-` or single dots. */
+const PLAIN_NAME = /^[a-z0-9](?:[a-z0-9_-]|\.(?!\.))*$/u;
+
+/**
+ * The physical key of a document's file; derived, never given: `billing/<site>/<year>/<name>[.rendered].<ext>`.
+ *
+ * The name is the document's number in lower case (`re-2026-0001.pdf`), so staff browsing the store find a
+ * year's documents sorted by it; lower case and without `..` because that is the key a Storage Provider keeps
+ * (the local one folds every key so), and the key Core records is the object's. Where the number is not a file
+ * name as it stands (`RE/2026/0001`, a Provider's with spaces) or another document of the Site carries the same
+ * one in any case (two series, an issuer's own and a Provider's), its file name is the number made one
+ * (`re-2026-0001`) followed by `_<id>`, so no two documents ever share an object; a document without a number,
+ * or with one that leaves nothing, is named by its id. `.rendered` marks a file Core rendered, so an issuer's own
+ * file attached at the same moment never shares its object; the extension is the file's type's.
+ */
+export function phisBillingStorageKey(input: {
+  siteKey: string; year: number; documentId: string; number: string | null; numberShared: boolean; rendered: boolean;
+  contentType: "application/pdf" | "text/html";
+}) {
+  const number = (input.number ?? "").toLowerCase();
+  const plain = number.replace(/[^a-z0-9._-]+/gu, "-").replace(/\.{2,}/gu, ".").replace(/^[._-]+|[._-]+$/gu, "");
+  const id = input.documentId.toLowerCase();
+  const name = PLAIN_NAME.test(number) && !input.numberShared ? number : plain ? `${plain}_${id}` : id;
+  return `billing/${input.siteKey.toLowerCase()}/${input.year}/${name}${input.rendered ? ".rendered" : ""}.${input.contentType === "text/html" ? "html" : "pdf"}`;
 }
 
-/** The key of a file Core rendered: its own, so an issuer's file attached at the same moment never shares the object. */
-export function phisBillingRenderedStorageKey(siteKey: string, year: number, documentId: string) {
-  return `${phisBillingStorageKey(siteKey, year, documentId)}.rendered`;
+/** The key a document's file is stored under (`phisBillingStorageKey`), for the Site's time zone and its other documents. */
+export async function phisBillingFileStorageKey(input: {
+  siteId: number; siteKey: string; timeZone: string; document: { id: string; number: string | null; issuedAt: string };
+  rendered: boolean; contentType: "application/pdf" | "text/html";
+}) {
+  const { document } = input;
+  return phisBillingStorageKey({
+    siteKey: input.siteKey, year: phisBillingCalendarOf(new Date(document.issuedAt), input.timeZone).year, documentId: document.id, number: document.number,
+    numberShared: document.number !== null && await isPhisBillingNumberShared(getPool(), input.siteId, document.number, document.id),
+    rendered: input.rendered, contentType: input.contentType,
+  });
 }
 
 /**

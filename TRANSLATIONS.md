@@ -656,7 +656,9 @@ Translations before anybody reads them, and with no provider at all. Four kinds 
 - **A billing renderer's words** (`@phis/server/service/billing-renderer`, PAYMENTS.md, rendered documents):
   the headings, column titles, legal notes and payment sentence its probe declares (`texts`, in its manifest's
   `sourceLocale`, `%1` for a document's values), recorded by Core -- not by the renderer, which has no
-  capability -- through the same machinery under `<addonId>: billing document` when the operator selects or
+  capability -- through the same machinery under `<addonId>: billing document` (`<addonId>: billing document,
+  <qualifier>` for a word the probe qualifies, so the same English word -- "VAT no." -- can be "MWST-Nr." for
+  Switzerland and "USt-IdNr." for Germany in German; the context is part of the key, the 50 characters stay) when the operator selects or
   probes it and again before every rendering, and read for a document in the Site's locale matching the
   document's (exactly, else by language, else the document's own): a person's translation, else the
   provider's, asked once and kept, else the word as declared. A word standing in for a failed provider holds

@@ -35,7 +35,7 @@ import {
   parsePhisBillingTemplate, phisBillingCalendarOf, phisBillingCounterYear, renderPhisBillingNumber,
 } from "./number-template.ts";
 import { phisBillingDerivePaymentState, phisBillingHasPaymentState } from "./payment-state.ts";
-import { deletePhisBillingFile, phisBillingRenderedStorageKey, phisBillingStorageKey, putPhisBillingFile, readPhisBillingFile } from "./store.ts";
+import { deletePhisBillingFile, phisBillingFileStorageKey, putPhisBillingFile, readPhisBillingFile } from "./store.ts";
 import { phisBillingRendererGap } from "./renderer-rules.ts";
 import {
   closePhisBillingSeriesOf, createPhisBillingSeriesOf, editPhisBillingSeriesOf, listPhisBillingSeriesOf, previewPhisBillingSeriesOf,
@@ -520,7 +520,8 @@ export async function attachPhisBillingFile(actor: PhisBillingActor, input: Para
   if (before.record.status !== "pending" || before.storageKey) throw new PhisBillingError("invalid_state", "Only a pending document takes its file, once.");
   const site = await getSiteIdentityById(actor.siteId);
   if (!site) throw new PhisBillingError("not_found", "No such Site.");
-  const storageKey = phisBillingStorageKey(site.key, new Date(before.record.issuedAt).getUTCFullYear(), before.record.id);
+  const storageKey = await phisBillingFileStorageKey({ siteId: actor.siteId, siteKey: site.key, timeZone: site.timeZone, document: before.record,
+    rendered: false, contentType: "application/pdf" });
   let stored: { byteSize: number; sha256: string };
   try {
     stored = await putPhisBillingFile({ siteId: actor.siteId, siteKey: site.key, storageKey, contentType: "application/pdf", body: input.body,
@@ -778,7 +779,8 @@ export function phisProviderDocumentCollector(listeners: () => readonly string[]
       if (!file || (file.contentType !== "application/pdf" && file.contentType !== "text/html") || !(file.body instanceof ReadableStream)) {
         throw new PhisPaymentError("provider_unavailable", "Provider answered a document file of another type.");
       }
-      const storageKey = phisBillingStorageKey(site.key, new Date(stored.record.issuedAt).getUTCFullYear(), stored.record.id);
+      const storageKey = await phisBillingFileStorageKey({ siteId: payment.siteId, siteKey: site.key, timeZone, document: stored.record,
+        rendered: false, contentType: file.contentType });
       const written = await putPhisBillingFile({ siteId: payment.siteId, siteKey: site.key, storageKey, contentType: file.contentType, body: file.body, declared: null });
       stored = await withPoolTransaction(getPool(), async db => {
         const current = (await findPhisProviderBillingDocument(db, payment.siteId, profile.providerAddonId, listedDocument.reference, true))!;
@@ -882,7 +884,7 @@ export async function retryPhisProviderDocument(siteId: number, documentId: unkn
  * `available` with the rendering `rendered`. Where the issuer's own file or a withdrawal got there first, the
  * rendering is removed again and `skipped`. Answers which of the two it was.
  */
-export async function storeRenderedPhisBillingFile(task: Pick<PhisBillingRenderTask, "documentId" | "siteId" | "siteKey" | "leaseToken">, rendered: {
+export async function storeRenderedPhisBillingFile(task: Pick<PhisBillingRenderTask, "documentId" | "siteId" | "siteKey" | "timeZone" | "leaseToken">, rendered: {
   renderer: string; body: Uint8Array; sha256: string;
 }, listeners: () => readonly string[]): Promise<"rendered" | "skipped"> {
   const actor: PhisBillingActor = { siteId: task.siteId, addonId: null, actorUserId: null, billingStaff: async () => false, listeners };
@@ -891,7 +893,8 @@ export async function storeRenderedPhisBillingFile(task: Pick<PhisBillingRenderT
     await finishPhisBillingRenderTask(getPool(), task, { state: "skipped" });
     return "skipped";
   }
-  const storageKey = phisBillingRenderedStorageKey(task.siteKey, new Date(before.record.issuedAt).getUTCFullYear(), task.documentId);
+  const storageKey = await phisBillingFileStorageKey({ siteId: task.siteId, siteKey: task.siteKey, timeZone: task.timeZone, document: before.record,
+    rendered: true, contentType: "application/pdf" });
   const stored = await putPhisBillingFile({ siteId: task.siteId, siteKey: task.siteKey, storageKey, contentType: "application/pdf",
     body: new ReadableStream<Uint8Array>({ start(controller) { controller.enqueue(rendered.body); controller.close(); } }), declared: { byteSize: rendered.body.byteLength, sha256: rendered.sha256 } });
   const outcome = await withPoolTransaction(getPool(), async db => {

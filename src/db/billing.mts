@@ -395,6 +395,17 @@ export async function listStalePendingPhisBillingDocuments(db: Db, before: Date,
 }
 
 /** Documents whose retention has ended: what the job removes, file first. */
+/**
+ * Whether another document of the Site carries `number`, in any case: two series, or an issuer's own numbers
+ * and a Provider's, may print the same one, and a file is named by the number in lower case, so its file is
+ * then named with its id as well (`lib/billing/store.ts`).
+ */
+export async function isPhisBillingNumberShared(db: Db, siteId: number, number: string, documentId: string): Promise<boolean> {
+  const { rows } = await db.query("SELECT 1 FROM phis.billing_documents WHERE site_id = $1 AND lower(number) = lower($2) AND id <> $3 LIMIT 1",
+    [siteId, number, documentId]);
+  return rows.length > 0;
+}
+
 export async function listExpiredPhisBillingDocuments(db: Db, now: Date, limit: number): Promise<{ siteId: number; id: string; storageKey: string | null; byteSize: number | null }[]> {
   const { rows } = await db.query<{ site_id: number; id: string; storage_key: string | null; byte_size: string | null }>(`SELECT site_id, id::text, storage_key, byte_size::text
     FROM phis.billing_documents d WHERE retain_until <= $1
@@ -576,6 +587,15 @@ export async function writePhisBillingRenderer(db: Db, selection: Omit<PhisBilli
 /** Records what the selected renderer answered when it was probed again. */
 export async function recordPhisBillingRendererProbe(db: Db, siteId: number, probe: PhisBillingRendererProbe) {
   await db.query("UPDATE phis.billing_renderers SET probe = $2::jsonb, probed_at = NOW(), updated_at = NOW() WHERE site_id = $1", [siteId, JSON.stringify(probe)]);
+}
+
+/**
+ * The Site's published Theme as Core keeps it (`phis.sites.theme`, written when a Theme revision is published),
+ * which a document's branding is derived from (`readPhisBillingThemeBranding`); `null` where it has none.
+ */
+export async function readPhisBillingSiteTheme(db: Db, siteId: number): Promise<unknown> {
+  const { rows } = await db.query<{ theme: unknown }>("SELECT theme FROM phis.sites WHERE id = $1", [siteId]);
+  return rows[0]?.theme ?? null;
 }
 
 /** Removes the Site's selection; documents still waiting for a rendering keep waiting with the reason shown. */

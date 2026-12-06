@@ -104,7 +104,7 @@ describe("billing:v1 documents and number series", () => {
     await pool.query("DELETE FROM phis.payment_profiles WHERE site_id = $1", [site.id]);
     const root = getPhisConfigSync().media?.local?.rootDir?.trim();
     if (root && path.isAbsolute(root)) {
-      const dir = path.join(root, "core", "billing-documents");
+      const dir = path.join(root, "billing");
       for (const entry of await readdir(dir).catch(() => [] as string[])) if (entry.startsWith("pgtest-")) await rm(path.join(dir, entry), { recursive: true, force: true });
     }
     await dropPhiTestSites();

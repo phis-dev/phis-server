@@ -1179,13 +1179,18 @@ merchant's own, issued by Add-ons -- and shows a person all of theirs and Admin 
   replaceable Add-on of the service kind `@phis/server/service/billing-renderer` (`PhisBillingRendererV1`,
   [SERVER_ADDONS.md](./SERVER_ADDONS.md#internal-service-providers)) that every issuer shares. The operator
   selects it per Site with `phis billing renderer set --provider` (probed then, the probe recorded with the
-  selection, with an optional logo Asset and accent colour); none selected, Core renders nothing and `issue`
+  selection); none selected, Core renders nothing and `issue`
   refuses `render` (`invalid_state`), as it does for a document whose payment code the recorded probe does not
   print (`SwissQrBill`, `EpcQr`) -- before a number is taken. Every locale is printed (owner, 2026-12-06): the
   renderer declares its own words once, in its manifest's `sourceLocale`, in its probe (`texts`, keys and
   words with `%1` placeholders), Core records them in the Site's translation store as the renderer Add-on's
   words (`<addonId>: billing document`, TRANSLATIONS.md, "Words Core records") and hands each rendering the
-  words in the document's language. `issue` writes a rendering task (`billing_render_tasks`) in its transaction and
+  words in the document's language. A word said differently per jurisdiction in the same language (owner,
+  2026-12-06) -- the tax id's label ("MWST-Nr." in Switzerland, "USt-IdNr." in Germany, "UID-Nr." in Austria),
+  the tax's name ("MWST", "USt") -- is declared once per jurisdiction with a context qualifier of its own
+  (`contexts`), kept under `<addonId>: billing document, <qualifier>` and translated on its own; the renderer
+  picks the seller's by the seller's tax id and country, the buyer's by the buyer's, a tax line's by its
+  jurisdiction. `issue` writes a rendering task (`billing_render_tasks`) in its transaction and
   tries it once right after the commit; the job `billing.documents.render` (every 5 minutes, 20 per run)
   works off the rest under a lease. A run asks the renderer's probe again, records its words, reads them in the
   document's language -- the Site's store for the document's locale where the Site offers it, else for the
@@ -1194,11 +1199,16 @@ merchant's own, issued by Add-ons -- and shows a person all of theirs and Admin 
   document as Core stores it (number, dates,
   issuer, content with seller, buyer, lines, taxes per taxability, payment instructions with the payment
   code, notes, a reminder's level, and for a credit note or reminder the invoice it refers to, as printed),
-  the locale (which dates and amounts are formatted in), the words, the Site's time zone and its branding. A
+  the locale (which dates and amounts are formatted in), the words, the Site's time zone and its branding --
+  from the Site itself (owner, 2026-12-06), so nothing is kept twice: the accent is the published Theme's
+  primary colour (light mode's where the Theme sets one per mode), the logo its brand logo for light
+  backgrounds (else its only one) as a PNG or JPEG -- an SVG logo is handed as none, since the Media library
+  keeps no PNG or JPEG rendition of one, and the renderer prints the seller's name in its place --; `phis
+  billing renderer set --accent/--logo-asset` override either. A
   word standing in for a provider that failed holds the rendering back for its first two attempts (5 and 15
   minutes later); from the third the document is printed with the declared word -- nobody is waited for
   longer. Core takes at most 10 MiB of `application/pdf` starting
-  with `%PDF-` within 60 seconds, stores it under `<id>.rendered` (counted, hashed and booked as an attached
+  with `%PDF-` within 60 seconds, stores it as `<name>.rendered.pdf` beside where an attached file goes (counted, hashed and booked as an attached
   file) and marks the document `available` (`rendering.state` `rendered`, `billing-document.changed`). What
   fails -- no renderer selected any more, the Add-on not resolvable, a throw, a timeout, an answer Core
   refuses -- keeps the document `pending` with the reason in `rendering.error` and asks again after 5 and 15
@@ -1296,10 +1306,16 @@ merchant's own, issued by Add-ons -- and shows a person all of theirs and Admin 
   for one document and one disposition, valid 300 seconds by default and at most 900, served
   `Cache-Control: private, no-store`. The signature is an HMAC under the installation's
   `auth.transactionEncryptionKey`, which no Site runtime holds. A document not `available` is refused.
-- **Storage.** Core's own private store on the Site's Storage Provider under
-  `core/billing-documents/<site>/<year>/<id>` (`<id>.rendered` for a file Core rendered), never a Media Space's
-  and never an Add-on's, with a quota of its
-  own (`phis site set --billing-quota-bytes/--billing-quota-objects`; none by default).
+- **Storage.** Core's own private store on the Site's Storage Provider, in a folder of its own sorted by year
+  (owner, 2026-12-06): `billing/<site>/<year>/<name>.pdf` -- `<year>` the issue's in the Site's time zone,
+  `<name>` the document's number in lower case, as a Storage Provider keeps a key (`re-2026-0001.pdf`),
+  `.rendered.pdf` for a file Core rendered, `.html` for a Provider's HTML archive. A number that is not a file
+  name as it stands (`RE/2026/0001`) or that another document of the Site also carries (in any case) is made one
+  and followed by `_<id>` (`re-2026-0001_<id>.pdf`), so no two documents share an object; a document without a
+  number is named by its id. The key is derived once, when
+  the file is stored, and kept with the document. Never a Media Space's and never an Add-on's (`sites/`,
+  `addons/`), with a quota of its own (`phis site set --billing-quota-bytes/--billing-quota-objects`; none by
+  default).
 - **Retention.** `retainUntil` is the end of the calendar year of the issue (in the Site's time zone) plus the
   Site's retention period, for every issuer: ten years unless the operator sets another for the Site's law
   (`phis site set --billing-retention-years`, 1 to 30; OR art. 958f and MWSTG art. 70: ten, Germany: eight).

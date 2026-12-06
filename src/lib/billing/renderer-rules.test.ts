@@ -2,8 +2,8 @@ import { describe, expect, it } from "vitest";
 import { PHIS_BILLING_RENDER_LOGO_MAX_BYTES, PHIS_BILLING_RENDER_MAX_BYTES, PhisBillingRendererFlag } from "@phis/contracts/billing-renderer";
 
 import {
-  phisBillingRenderLogoGap, phisBillingRendererGap, phisBillingRendererTextsContext, phisBillingRenderTextsLocale, readPhisBillingAccentColor,
-  readPhisBillingRenderResult, validatePhisBillingRendererProbe,
+  groupPhisBillingRendererTexts, phisBillingRenderLogoGap, phisBillingRendererGap, phisBillingRendererTextsContext, phisBillingRenderTextsLocale,
+  readPhisBillingAccentColor, readPhisBillingRenderResult, readPhisBillingThemeBranding, validatePhisBillingRendererProbe,
 } from "./renderer-rules.ts";
 
 const pdf = (size = 32) => { const bytes = new Uint8Array(size); bytes.set(Buffer.from("%PDF-1.7")); return bytes; };
@@ -47,6 +47,30 @@ describe("a billing renderer's probe", () => {
     expect(probe({ a: `${opening}; no VAT.`, b: `${opening}; none charged.` })).toThrow(/same 50 characters/u);
     expect(probe({ a: `${opening}; no VAT.`, b: `${opening}; no VAT.` })).not.toThrow();
   });
+
+  it("is recorded with the context qualifiers of its keys, each naming a key of its texts", () => {
+    const qualified = { "taxId.ch": "VAT no.", "taxId.de": "VAT ID", "tax.ch": "VAT", "tax.de": "VAT", "tax": "VAT" };
+    const contexts = { "taxId.ch": "Switzerland, Liechtenstein", "tax.ch": "Switzerland, Liechtenstein", "taxId.de": "Germany", "tax.de": "Germany" };
+    expect(validatePhisBillingRendererProbe({ formats: ["application/pdf"], flags: 0, texts: qualified, contexts }))
+      .toEqual({ formats: ["application/pdf"], flags: 0, texts: qualified, contexts });
+    // An empty map qualifies nothing and is not recorded.
+    expect(validatePhisBillingRendererProbe({ formats: ["application/pdf"], flags: 0, texts, contexts: {} })).toEqual({ formats: ["application/pdf"], flags: 0, texts });
+    const probe = (value: unknown) => () => validatePhisBillingRendererProbe({ formats: ["application/pdf"], flags: 0, texts: qualified, contexts: value });
+    expect(probe(["Germany"])).toThrow(/qualifier by key/u);
+    expect(probe({ "taxId.at": "Austria" })).toThrow(/not a key of its texts/u);
+    expect(probe({ "taxId.de": "" })).toThrow(/context of taxId\.de/u);
+    expect(probe({ "taxId.de": "Germany:" })).toThrow(/context of taxId\.de/u);
+    expect(probe({ "taxId.de": "x".repeat(33) })).toThrow(/at most 32/u);
+  });
+
+  it("keeps two words opening alike apart where their contexts differ, and refuses them within one", () => {
+    const opening = "The seller is not registered for VAT in this country";
+    const probe = (contexts: Record<string, string>) => () => validatePhisBillingRendererProbe({ formats: ["application/pdf"], flags: 0,
+      texts: { a: `${opening}; no VAT.`, b: `${opening}; none charged.` }, contexts });
+    expect(probe({ a: "Germany" })).not.toThrow();
+    expect(probe({ a: "Germany", b: "Austria" })).not.toThrow();
+    expect(probe({ a: "Germany", b: "Germany" })).toThrow(/same 50 characters in one context/u);
+  });
 });
 
 describe("what a recorded probe covers", () => {
@@ -67,6 +91,18 @@ describe("what a recorded probe covers", () => {
 describe("the words of a document", () => {
   it("are kept under the renderer Add-on's name, as translations:v1 keeps an Add-on's words", () => {
     expect(phisBillingRendererTextsContext("@phis/billing-pdf")).toBe("@phis/billing-pdf: billing document");
+    expect(phisBillingRendererTextsContext("@phis/billing-pdf", "billing document, Germany")).toBe("@phis/billing-pdf: billing document, Germany");
+  });
+
+  it("are grouped by their context, each word once with the keys that print it", () => {
+    const groups = groupPhisBillingRendererTexts({
+      texts: { "title.invoice": "Invoice", "tax": "VAT", "taxRate": "VAT", "tax.ch": "VAT", "taxRate.ch": "VAT", "taxId.ch": "VAT no." },
+      contexts: { "tax.ch": "Switzerland", "taxRate.ch": "Switzerland", "taxId.ch": "Switzerland" },
+    });
+    expect(groups.map(group => ({ context: group.context, words: group.words, keys: Object.fromEntries(group.keys) }))).toEqual([
+      { context: "billing document", words: ["Invoice", "VAT"], keys: { Invoice: ["title.invoice"], VAT: ["tax", "taxRate"] } },
+      { context: "billing document, Switzerland", words: ["VAT", "VAT no."], keys: { "VAT": ["tax.ch", "taxRate.ch"], "VAT no.": ["taxId.ch"] } },
+    ]);
   });
 
   it("are read in the document's locale where the Site offers it, else in the Site's of the same language, else in the document's own", () => {
@@ -98,12 +134,42 @@ describe("a rendering", () => {
 });
 
 describe("the Site's branding", () => {
-  it("takes a PNG, JPEG or SVG logo within its bound, and a #rrggbb accent", () => {
-    expect(phisBillingRenderLogoGap({ contentType: "image/svg+xml", bytes: 1200 })).toBeNull();
-    expect(phisBillingRenderLogoGap({ contentType: "image/webp", bytes: 1200 })).toMatch(/PNG, JPEG or SVG/u);
+  it("takes a PNG or JPEG logo within its bound, never an SVG, and a #rrggbb accent", () => {
+    expect(phisBillingRenderLogoGap({ contentType: "image/png", bytes: 1200 })).toBeNull();
+    expect(phisBillingRenderLogoGap({ contentType: "image/jpeg", bytes: PHIS_BILLING_RENDER_LOGO_MAX_BYTES })).toBeNull();
+    expect(phisBillingRenderLogoGap({ contentType: "image/svg+xml", bytes: 1200 })).toMatch(/PNG or JPEG/u);
+    expect(phisBillingRenderLogoGap({ contentType: "image/webp", bytes: 1200 })).toMatch(/PNG or JPEG/u);
     expect(phisBillingRenderLogoGap({ contentType: "image/png", bytes: PHIS_BILLING_RENDER_LOGO_MAX_BYTES + 1 })).toMatch(/at most/u);
     expect(phisBillingRenderLogoGap({ contentType: "image/png", bytes: null })).toMatch(/at most/u);
     expect(readPhisBillingAccentColor(" #A1B2C3 ")).toBe("#a1b2c3");
     expect(() => readPhisBillingAccentColor("red")).toThrow(/#rrggbb/u);
+  });
+});
+
+describe("the Site's Theme as a document's look", () => {
+  const asset = (assetId: unknown) => ({ sourceKind: "asset", assetId });
+
+  it("takes light mode's primary colour, else the Theme's, as #rrggbb in lower case", () => {
+    expect(readPhisBillingThemeBranding({ palette: { seed: { colorPrimary: "#C35800" } } }).accentColor).toBe("#c35800");
+    expect(readPhisBillingThemeBranding({ palette: { seed: { colorPrimary: "#C35800" }, modes: { light: { seed: { colorPrimary: "#0A7D5A" } }, dark: { seed: { colorPrimary: "#ffffff" } } } } })
+      .accentColor).toBe("#0a7d5a");
+    expect(readPhisBillingThemeBranding({ palette: { seed: { colorPrimary: "#A40" } } }).accentColor).toBe("#aa4400");
+    expect(readPhisBillingThemeBranding({ palette: { modes: { dark: { seed: { colorPrimary: "#ffffff" } } } } }).accentColor).toBeNull();
+    for (const color of ["red", "rgb(1, 2, 3)", "var(--primary)", "#12345", 7, null]) {
+      expect(readPhisBillingThemeBranding({ palette: { seed: { colorPrimary: color } } }).accentColor).toBeNull();
+    }
+  });
+
+  it("takes the brand logo for light backgrounds, else the dark one, only where it names an Asset", () => {
+    expect(readPhisBillingThemeBranding({ brand: { logo: { light: asset(3), dark: asset(4) } } }).logoAssetId).toBe(3);
+    expect(readPhisBillingThemeBranding({ brand: { logo: { dark: asset(4) } } }).logoAssetId).toBe(4);
+    expect(readPhisBillingThemeBranding({ brand: { logo: { light: { sourceKind: "url", url: "https://example.test/logo.png" }, dark: asset(4) } } }).logoAssetId).toBe(4);
+    expect(readPhisBillingThemeBranding({ brand: { logo: { light: asset("3") } } }).logoAssetId).toBeNull();
+    expect(readPhisBillingThemeBranding({ brand: { logo: { light: asset(0) } } }).logoAssetId).toBeNull();
+    expect(readPhisBillingThemeBranding({ brand: { wordmark: { parts: [{ text: "phis.dev" }] } } }).logoAssetId).toBeNull();
+  });
+
+  it("gives nothing for a Site without a Theme", () => {
+    for (const theme of [null, undefined, {}, [], "theme"]) expect(readPhisBillingThemeBranding(theme)).toEqual({ accentColor: null, logoAssetId: null });
   });
 });

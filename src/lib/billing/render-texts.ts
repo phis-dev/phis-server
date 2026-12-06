@@ -1,20 +1,22 @@
 import "server-only";
 
 import { PhisTranslationResultFlag } from "@phis/contracts/addon";
-import { PHIS_BILLING_RENDERER_TEXTS_CONTEXT } from "@phis/contracts/billing-renderer";
+import type { PhisBillingRendererProbe } from "@phis/contracts/billing-renderer";
 
 import { readSiteAvailableLocales } from "@/db/sites";
 import { buildPhisAddonTranslationsCapability, PhisAddonTranslationsError } from "@/lib/addons/translations-capability";
 import { getPhisConfigSync } from "@/lib/config";
 import { resolvePhiSiteSourceLocale } from "@/lib/config-core";
 import { logRuntimeEvent, normalizeLogThrowable } from "@/lib/log";
-import { phisBillingRenderTextsLocale } from "./renderer-rules.ts";
+import { groupPhisBillingRendererTexts, phisBillingRenderTextsLocale } from "./renderer-rules.ts";
 
 /**
  * A billing renderer's words for one document (`PhisBillingRenderInput.texts`; TRANSLATIONS.md, "Words Core
  * records"): the words its probe declares, recorded in the Site's translation store as the words of the
  * renderer's Add-on -- through the same `translations:v1` Core hands an Add-on, under `<addonId>: billing
- * document` and in the manifest's `sourceLocale` -- and read back in the document's language.
+ * document` (or `<addonId>: billing document, <qualifier>` for a key the probe qualifies, so one word can be
+ * translated differently per jurisdiction) and in the manifest's `sourceLocale` -- and read back in the
+ * document's language, one request per context.
  *
  * The store's locale is the document's where the Site offers it, else the Site's of the same language, else
  * the document's own (`phisBillingRenderTextsLocale`). Each word is a translator's text where one is held,
@@ -34,7 +36,8 @@ export async function resolvePhisBillingRenderTexts(input: {
   siteKey: string;
   /** The document's `content.locale`. */
   locale: string;
-  texts: Readonly<Record<string, string>>;
+  texts: PhisBillingRendererProbe["texts"];
+  contexts?: PhisBillingRendererProbe["contexts"];
 }): Promise<{ texts: Record<string, string>; provisional: boolean }> {
   const translations = buildPhisAddonTranslationsCapability({
     addonId: input.addonId,
@@ -42,21 +45,26 @@ export async function resolvePhisBillingRenderTexts(input: {
     siteSourceLocale: resolvePhiSiteSourceLocale(getPhisConfigSync(), input.siteKey),
     addonSourceLocale: input.sourceLocale,
   });
-  const words = [...new Set(Object.values(input.texts))];
-  try {
-    await translations.record({ context: PHIS_BILLING_RENDERER_TEXTS_CONTEXT, texts: words });
-  } catch (error) {
-    if (!(error instanceof PhisAddonTranslationsError)) throw error;
-    logRuntimeEvent("warn", "billing.render.texts_not_recorded", {
-      message: "A billing renderer's word could not be recorded in the Site's translation store; it is printed as the store answers it.",
-      siteKey: input.siteKey, error: normalizeLogThrowable(error), meta: { addonId: input.addonId },
-    });
-  }
+  const groups = groupPhisBillingRendererTexts({ texts: input.texts, contexts: input.contexts });
   const locale = phisBillingRenderTextsLocale(input.locale, await readSiteAvailableLocales(input.siteId));
-  const answer = await translations.translate({ context: PHIS_BILLING_RENDERER_TEXTS_CONTEXT, locale, texts: words });
-  const translated = new Map(words.map((word, index) => [word, answer.texts[index] ?? word]));
-  return {
-    texts: Object.fromEntries(Object.entries(input.texts).map(([key, word]) => [key, translated.get(word) ?? word])),
-    provisional: (answer.flags & PhisTranslationResultFlag.Provisional) !== 0,
-  };
+  const texts: Record<string, string> = {};
+  let provisional = false;
+  for (const group of groups) {
+    try {
+      await translations.record({ context: group.context, texts: group.words });
+    } catch (error) {
+      if (!(error instanceof PhisAddonTranslationsError)) throw error;
+      logRuntimeEvent("warn", "billing.render.texts_not_recorded", {
+        message: "A billing renderer's word could not be recorded in the Site's translation store; it is printed as the store answers it.",
+        siteKey: input.siteKey, error: normalizeLogThrowable(error), meta: { addonId: input.addonId, context: group.context },
+      });
+    }
+    const answer = await translations.translate({ context: group.context, locale, texts: group.words });
+    group.words.forEach((word, index) => {
+      for (const key of group.keys.get(word)!) texts[key] = answer.texts[index] ?? word;
+    });
+    if ((answer.flags & PhisTranslationResultFlag.Provisional) !== 0) provisional = true;
+  }
+  // In the probe's order, as it declared them.
+  return { texts: Object.fromEntries(Object.keys(input.texts).map(key => [key, texts[key]!])), provisional };
 }
