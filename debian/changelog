@@ -2,6 +2,8 @@ phis (0.10.1-1) unstable; urgency=medium
 
   * phis install on Windows: the stage's config directory is created and
     the stage root closed before the first secret is written.
+  * MSI upgrade: the services script takes the service controller from
+    Get-Service, so Windows PowerShell 5.1 can stop the stage services.
 
  -- Marius Schumacher <marius.schumacher@phisys.com>  Sun, 06 Dec 2026 15:50:19 +0000
 
