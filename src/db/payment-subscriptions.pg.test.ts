@@ -35,7 +35,7 @@ describe("subscriptions on Core's own schedule", () => {
       VALUES ($1, $1, '0.1.0', '^1', repeat('0', 64), 'pgtest') ON CONFLICT (addon_id) DO NOTHING`, [addon]);
     const policy = { roles: [], jobs: [], events: [] };
     const profile = await writePhisPaymentProfile(pool, site.id, providerBinding.addonId, {
-      key: "sandbox", providerKey: "@pgtest/subscription-provider/test", mode: "test", credentialReferences: {}, grants: [
+      key: "sandbox", providerKey: "@pgtest/subscription-provider/test", mode: "test", credentialReferences: {}, observers: [], grants: [
         { consumerAddonId: CONSUMER, operations: ["read", "create", "refresh", "refund", "method-store", "method-read", "method-remove",
           "subscription-read", "subscription-create", "subscription-cancel", "subscription-change"], merchantActions: { capture: policy, cancel: policy, refund: policy, subscriptionEnd: policy, subscriptionPrice: policy } },
         { consumerAddonId: OTHER_CONSUMER, operations: ["read", "create", "refresh", "method-store"], merchantActions: { capture: policy, cancel: policy, refund: policy } },
@@ -147,12 +147,17 @@ describe("subscriptions on Core's own schedule", () => {
 
   it("stores nothing for a method that could not carry the renewals", async () => {
     const api = await service();
-    const net: PhisPaymentPricing = { basis: "net", tax: "provider", promotionCodes: "none", customer: null,
-      lineItems: [{ reference: "plan", description: "Plan", quantity: 1, unitMinor: "2700", taxCategory: "general", providerTaxCodes: null }], shipping: null, discounts: [] };
+    const net: PhisPaymentPricing = { basis: "net", tax: "none", promotionCodes: "none", customer: null,
+      lineItems: [{ reference: "plan", description: "Plan", quantity: 1, unitMinor: "2700", taxCategory: "general", providerTaxCodes: null, product: null, payee: null }], shipping: null, discounts: [] };
 
-    // The checkout could compute the tax; the charges that follow could not.
+    // The checkout takes net prices; the charges that follow could not.
     await expect(api.createSubscription(agreement({ recurring: { amount: { currency: "CHF", minor: "2700" }, pricing: net, description: "Plan" } })))
       .rejects.toMatchObject({ code: "unsupported_operation" });
+    // Under `stated` Core calculates each period's tax, which this release cannot yet: refused before anything is stored.
+    const customer = { country: "CH", postalCode: null, region: null, addressSource: "billing" as const, taxIds: [], name: null, line1: null, line2: null, city: null };
+    const stated = { ...net, tax: "stated", customer, taxes: { profileKey: "ch-rates", calculationId: null, businessTaxIds: "charge" } } as PhisPaymentPricing;
+    await expect(api.createSubscription(agreement({ recurring: { amount: { currency: "CHF", minor: "2700" }, pricing: stated, description: "Plan" } })))
+      .rejects.toMatchObject({ code: "tax_unavailable" });
     // The invoice collects on request only; it is no method for a subscription charged without the customer.
     await expect(api.createSubscription(agreement({ methodKey: "invoice" }))).rejects.toMatchObject({ code: "unsupported_operation" });
     // Nor is a policy whose retries pass the grace, a grace past 30 days or the period, or a mode not built.
@@ -415,8 +420,8 @@ describe("subscriptions on Core's own schedule", () => {
 
     // Not another currency, and not what the stored method cannot be charged.
     await expect(staff.changeSubscriptionPrice({ subscriptionId: id, recurring: { ...dearer, amount: { currency: "EUR", minor: "3300" } } })).rejects.toMatchObject({ code: "invalid_input" });
-    const net: PhisPaymentPricing = { basis: "net", tax: "provider", promotionCodes: "none", customer: null,
-      lineItems: [{ reference: "plan", description: "Plan", quantity: 1, unitMinor: "3300", taxCategory: "general", providerTaxCodes: null }], shipping: null, discounts: [] };
+    const net: PhisPaymentPricing = { basis: "net", tax: "none", promotionCodes: "none", customer: null,
+      lineItems: [{ reference: "plan", description: "Plan", quantity: 1, unitMinor: "3300", taxCategory: "general", providerTaxCodes: null, product: null, payee: null }], shipping: null, discounts: [] };
     await expect(staff.changeSubscriptionPrice({ subscriptionId: id, recurring: { ...dearer, pricing: net } })).rejects.toMatchObject({ code: "unsupported_operation" });
   });
 

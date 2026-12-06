@@ -2,7 +2,7 @@ import "server-only";
 
 import { createHmac, timingSafeEqual } from "node:crypto";
 
-import type { PhisAddonHookVerificationDescriptor } from "./contract.ts";
+import type { PhisAddonHookVerificationDescriptor, PhisAddonSecretDescriptor } from "./contract.ts";
 import { claimPhisAddonHookDelivery } from "@/db/addon-hook-deliveries";
 import { buildPhiSecretReference } from "@/lib/secrets/reference";
 import { resolvePhiSecret } from "@/lib/secrets/resolver";
@@ -50,10 +50,18 @@ export async function verifyPhisAddonHookDelivery(input: {
   addonId: string;
   siteKey: string | null;
   descriptor: PhisAddonHookVerificationDescriptor;
+  /** The manifest's `secrets`: the hook's secret is one of them, read per Site. */
+  declaredSecrets: readonly PhisAddonSecretDescriptor[] | undefined;
   headers: Headers;
   body: Uint8Array;
 }): Promise<PhisAddonHookVerificationOutcome> {
   const { addonId, descriptor, headers, body } = input;
+
+  // The same closing as `secrets.read`: a secret the manifest does not declare is not read, and a manifest
+  // that states its secrets has had this checked at install. One from before the field reads none.
+  if (!(input.declaredSecrets ?? []).some((secret) => secret.name === descriptor.secret && secret.scope === "site")) {
+    return { outcome: "unavailable", reason: `${descriptor.secret} is not declared as a Site secret in the manifest's secrets.` };
+  }
 
   if (!input.siteKey) {
     // The secret is the operator's, set per Site. A hook that cannot name its Site has no secret to be

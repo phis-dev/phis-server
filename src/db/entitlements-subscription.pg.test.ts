@@ -4,6 +4,8 @@ import { afterAll, beforeAll, describe, expect, it } from "vitest";
 import type { Pool } from "pg";
 
 import type { PhisProductId } from "@phis/contracts/products";
+import { PhisEntitlementStateFlag } from "@phis/contracts/entitlements";
+import { PhisPaymentSubscriptionFlag } from "@phis/contracts/payments";
 
 import {
   closePhiTestPool,
@@ -61,15 +63,15 @@ describe.skipIf(!configured)("entitlements bound to a subscription", () => {
     await pool.query(`UPDATE phis.payment_subscriptions SET record = jsonb_set(record, '{graceDays}', to_jsonb($2::int)) WHERE site_id = $1`, [site.id, days]);
   }
 
-  const record = (id: string, input: { status?: string; periodEnd?: string | null; endedAt?: string | null; graceDays?: number }) => ({
-    id, reference: `ref-${id}`, profileKey: "sub", status: input.status ?? "active", version: 1, nextChargeAt: null, flags: 0,
+  const record = (id: string, input: { status?: string; periodEnd?: string | null; endedAt?: string | null; graceDays?: number; flags?: number }) => ({
+    id, reference: `ref-${id}`, profileKey: "sub", status: input.status ?? "active", version: 1, nextChargeAt: null, flags: input.flags ?? 0,
     collection: { mode: "automatic", dunning: { retryAfterDays: [] } }, graceDays: input.graceDays ?? grace, term: null, pendingChange: null,
     period: input.periodEnd === undefined || input.periodEnd === null ? null
       : { index: 0, startsAt: new Date(Date.parse(input.periodEnd) - 30 * DAY).toISOString(), endsAt: input.periodEnd },
     endedAt: input.endedAt ?? null,
   });
 
-  async function subscription(input: { status?: string; periodEnd?: string | null; endedAt?: string | null; graceDays?: number }, consumer = SHOP) {
+  async function subscription(input: { status?: string; periodEnd?: string | null; endedAt?: string | null; graceDays?: number; flags?: number }, consumer = SHOP) {
     const id = randomUUID();
     await pool.query(
       `INSERT INTO phis.payment_subscriptions (id, site_id, consumer_addon_id, profile_key, idempotency_key, request, record)
@@ -80,7 +82,7 @@ describe.skipIf(!configured)("entitlements bound to a subscription", () => {
   }
 
   /** Changes the subscription the way payments does: through its one write. */
-  async function change(id: string, input: { status?: string; periodEnd?: string | null; endedAt?: string | null }, listeners: string[] = [LISTENER]) {
+  async function change(id: string, input: { status?: string; periodEnd?: string | null; endedAt?: string | null; flags?: number }, listeners: string[] = [LISTENER]) {
     const stored = { siteId: site.id, consumerAddonId: SHOP, record: record(id, input), request: {}, anchorAt: null, termFirstIndex: 0, leaseToken: null } as unknown as PhisStoredPaymentSubscription;
     const client = await pool.connect();
     try { await writePhisPaymentSubscription(client, stored, null, () => listeners); } finally { client.release(); }
@@ -95,7 +97,7 @@ describe.skipIf(!configured)("entitlements bound to a subscription", () => {
   }
 
   /** The state of a product with exactly one bound entry: its own product, so entries do not mix. */
-  async function lone(input: { status?: string; periodEnd?: string | null; endedAt?: string | null; graceDays?: number }) {
+  async function lone(input: { status?: string; periodEnd?: string | null; endedAt?: string | null; graceDays?: number; flags?: number }) {
     seq += 1;
     const key = `lone-${seq}`;
     await registerProduct(pool, { siteId: site.id, supplier: SUPPLIER, listeners: [], draft: normalizePhisProductDraft({ key, type: "plan", title: key, summary: "" }) });
@@ -157,7 +159,8 @@ describe.skipIf(!configured)("entitlements bound to a subscription", () => {
     const first = await read();
     const end = first.entry.endsAt!;
     expect(first.entry.standing).toBe("valid");
-    expect(first.state).toMatchObject({ flags: 1, until: plus(end, 14 * DAY) });
+    // Entitled and renewing (an active subscription not cancelled at its end); paid until the period's end.
+    expect(first.state).toMatchObject({ flags: 3, until: plus(end, 14 * DAY), paidUntil: end });
     expect(Math.abs(Date.parse(end) - (Date.now() + 5 * DAY))).toBeLessThan(2000);
 
     const before = (await pool.query(`SELECT updated_at, ends_at FROM phis.entitlements WHERE site_id = $1 AND product = $2`, [site.id, product])).rows[0];
@@ -178,7 +181,9 @@ describe.skipIf(!configured)("entitlements bound to a subscription", () => {
     // 14 days (the default): a period 13 days over still counts, one 15 days over does not.
     const recent = await lateBy(13 * DAY);
     expect(recent.entry.standing).toBe("valid");
-    expect(recent.state.flags).toBe(1);
+    expect(recent.state.flags).toBe(3);
+    // The grace is the stretch between what was paid and when the answer stops counting.
+    expect(recent.state.paidUntil).toBe(recent.entry.endsAt);
     // The end shown is the period's, without the grace; the answer's until is when it stops counting.
     expect(Date.parse(recent.entry.endsAt!)).toBeLessThan(Date.now());
     expect(recent.state.until).toBe(plus(recent.entry.endsAt!, 14 * DAY));
@@ -295,6 +300,36 @@ describe.skipIf(!configured)("entitlements bound to a subscription", () => {
     expect(own.length).toBeGreaterThan(0);
   });
 
+  it("renews while a bound subscription has not ended and is not cancelled at its end, past_due included, and never without one", async () => {
+    const renewing = async (input: { status?: string; endedAt?: string | null; flags?: number }) => (await (await lone({ ...input, periodEnd: at(3 * DAY) })).read()).state.flags;
+    expect(await renewing({})).toBe(PhisEntitlementStateFlag.Entitled | PhisEntitlementStateFlag.Renews);
+    expect(await renewing({ status: "past_due" })).toBe(PhisEntitlementStateFlag.Entitled | PhisEntitlementStateFlag.Renews);
+    expect(await renewing({ flags: PhisPaymentSubscriptionFlag.CancelAtPeriodEnd })).toBe(PhisEntitlementStateFlag.Entitled);
+    expect(await renewing({ status: "canceled" })).toBe(PhisEntitlementStateFlag.Entitled);
+    expect(await renewing({ endedAt: at(-HOUR) })).toBe(PhisEntitlementStateFlag.Entitled);
+    // Beside an unbound entry with a written end, the later end is what was paid; an open one leaves it null.
+    const { product, read } = await lone({ periodEnd: at(3 * DAY) });
+    const written = at(10 * DAY);
+    await grantEntitlement(pool, { siteId: site.id, subjectId, product, source: SHOP, reference: `paid-${seq}`, startsAt: null, endsAt: written, quantity: null, counted: false, listeners: [] });
+    expect((await read()).state).toMatchObject({ flags: 3, paidUntil: written });
+    await grantEntitlement(pool, { siteId: site.id, subjectId, product, source: SHOP, reference: `paid-open-${seq}`, startsAt: null, endsAt: null, quantity: null, counted: false, listeners: [] });
+    expect((await read()).state).toMatchObject({ flags: 3, until: null, paidUntil: null });
+  });
+
+  it("owes entitlement.changed when a cancellation at the period end is set or taken back", async () => {
+    const period = at(30 * DAY);
+    const id = await subscription({ periodEnd: period });
+    await bound(id, { reference: `cancel-${seq}` });
+    await clearOutbox();
+    await change(id, { periodEnd: period, flags: PhisPaymentSubscriptionFlag.CancelAtPeriodEnd });
+    expect(await outbox()).toHaveLength(1);
+    await clearOutbox();
+    await change(id, { periodEnd: period, flags: PhisPaymentSubscriptionFlag.CancelAtPeriodEnd });
+    expect(await outbox()).toHaveLength(0);
+    await change(id, { periodEnd: period, flags: 0 });
+    expect(await outbox()).toHaveLength(1);
+  });
+
   it("owes the parts of a bundle that follows a subscription their event, and holds them through it", async () => {
     seq += 1;
     const part = `${SUPPLIER}:part-${seq}` as PhisProductId;
@@ -314,22 +349,22 @@ describe.skipIf(!configured)("entitlements bound to a subscription", () => {
     await change(id, { status: "active", periodEnd: period });
     expect((await outbox()).map((row) => row.payload.product)).toEqual([bundle, part]);
     expect(await readEntitlementState(pool, { siteId: site.id, subjectId, product: part }))
-      .toEqual({ product: part, flags: 1, quantity: null, until: plus(period, 14 * DAY), via: [bundle] });
+      .toEqual({ product: part, flags: 3, quantity: null, until: plus(period, 14 * DAY), paidUntil: period, via: [bundle] });
   });
 
   it("answers until as the instant the answer stops counting, by the rule valid follows", async () => {
     // Inside the grace: entitled, until the period's end plus the grace, which lies ahead.
     const late = await (await lone({ periodEnd: at(-2 * DAY) })).read();
     expect(late.entry).toMatchObject({ standing: "valid" });
-    expect(late.state.flags).toBe(1);
+    expect(late.state.flags).toBe(3);
     expect(late.state.until).toBe(plus(late.entry.endsAt!, 14 * DAY));
     expect(Date.parse(late.state.until!)).toBeGreaterThan(Date.now());
     // With another grace, that one.
     await setGrace(3);
     const short = await (await lone({ periodEnd: at(-2 * DAY) })).read();
-    expect(short.state).toMatchObject({ flags: 1, until: plus(short.entry.endsAt!, 3 * DAY) });
+    expect(short.state).toMatchObject({ flags: 3, until: plus(short.entry.endsAt!, 3 * DAY) });
     // After the grace: nobody is entitled, and there is no until.
-    expect((await (await lone({ periodEnd: at(-4 * DAY) })).read()).state).toMatchObject({ flags: 0, until: null, via: [] });
+    expect((await (await lone({ periodEnd: at(-4 * DAY) })).read()).state).toMatchObject({ flags: 0, until: null, paidUntil: null, via: [] });
     await setGrace(14);
 
     // An ended subscription has no grace: until is the paid period's end.
@@ -370,11 +405,11 @@ describe.skipIf(!configured)("entitlements bound to a subscription", () => {
       siteId: site.id, subjectId, product: bundle, source: SHOP, reference: `gbundle-${seq}`, startsAt: null, endsAt: null, quantity: null, counted: false, subscriptionId: id, listeners: [],
     });
     expect(await readEntitlementState(pool, { siteId: site.id, subjectId, product: part }))
-      .toEqual({ product: part, flags: 1, quantity: null, until: plus(period, 14 * DAY), via: [bundle] });
+      .toEqual({ product: part, flags: 3, quantity: null, until: plus(period, 14 * DAY), paidUntil: period, via: [bundle] });
     // Past the grace, the part goes with the bundle.
     await setGrace(0);
     expect(await readEntitlementState(pool, { siteId: site.id, subjectId, product: part }))
-      .toEqual({ product: part, flags: 0, quantity: null, until: null, via: [] });
+      .toEqual({ product: part, flags: 0, quantity: null, until: null, paidUntil: null, via: [] });
     await setGrace(14);
   });
 

@@ -188,7 +188,7 @@ import {
 } from "./module-products.mts";
 import { listSiteModuleProductProposals, listSiteModuleProducts } from "../db/site-module-products.mts";
 import { PHIS_SITE_PACKAGE_PRODUCT_SUPPLIER } from "@phis/contracts/products";
-import { PhisCdnCheckObjectFlags, PhisAddonInstallationFlag, PhisMediaStorageProbeFlag, PhisMediaStorageProvisionFlag } from "@phis/contracts/addon";
+import { PhisCdnCheckObjectFlags, PhisAddonInstallationFlag, PhisAddonSecretFlag, PhisMediaStorageProbeFlag, PhisMediaStorageProvisionFlag } from "@phis/contracts/addon";
 import { checkPhiDependencyLicenses } from "./licenses.mts";
 import { checkPhiMediaOwnership, findPhiMediaOrphanedLocalStaging } from "./media-check.mts";
 import { formatMediaImportReport, importMediaFiles, readMediaImportFiles, readMediaImportText } from "./media-import.mts";
@@ -248,6 +248,7 @@ import {
 } from "../lib/site-scaffold.mts";
 import { flattenPhiSiteVersions, resolvePhiSiteScaffoldVersions } from "../lib/site-versions.mts";
 import { parsePhisArgv, type FlagMap } from "./argv.mts";
+import { findPhisAddonMissingSecrets } from "../lib/addons/secrets-declared.ts";
 import { normalizePhiEmail, normalizePhiSiteKey } from "../lib/helpers/normalize.ts";
 import { normalizePhiTimeZone } from "../lib/helpers/time-zone.ts";
 
@@ -4243,11 +4244,29 @@ async function main() {
   }
 
   if (group === "addon" && command === "check") {
-    const result = await checkAddons(configRoot);
+    const checked = await checkAddons(configRoot);
+    /*
+     * The required secrets that are unset, per Site the Add-on is enabled for (`addon` ones once): a
+     * question of the database, asked only once every entry validated, as the rest needs the files alone.
+     */
+    const missingSecrets: ({ addonId: string } & Awaited<ReturnType<typeof findPhisAddonMissingSecrets>>[number])[] = [];
+    if (checked.ok) {
+      const siteKeys = new Map((await listPhiCliSites(getPool())).map((entry) => [entry.id, entry.key]));
+      for (const { manifest } of readAddonDesiredState(configRoot).addons) {
+        if (!(manifest.secrets ?? []).some((secret) => (secret.flags & PhisAddonSecretFlag.Required) !== 0)) continue;
+        const enabledOn = (await readPhisAddonSiteStates(getPool(), manifest.addonId))
+          .filter((entry) => entry.requestedEnabled).map((entry) => siteKeys.get(entry.siteId)).filter((key): key is string => !!key);
+        for (const secret of await findPhisAddonMissingSecrets(getPool(), manifest, enabledOn)) missingSecrets.push({ addonId: manifest.addonId, ...secret });
+      }
+    }
+    const result = checked.ok ? { ...checked, missingSecrets } : checked;
     if (json) {
       printJson(result);
     } else if (result.ok) {
       console.log(`Validated ${result.addons.length} server Add-on(s).`);
+      for (const secret of missingSecrets) {
+        console.log(`  ${secret.addonId}: required ${secret.scope} secret ${secret.name} is not set${secret.siteKey ? ` for ${secret.siteKey}` : ""} (${secret.description}).`);
+      }
       for (const search of result.unindexedSearches ?? []) {
         console.log(
           `  ${search.addonId}: query "${search.query}" searches ${search.table}.${search.column} ` +
@@ -4944,8 +4963,12 @@ async function main() {
       })
       : [];
     const productSupply = await reconcileProductSupplyAfterChange(getPool(), productEntries, site.id);
+    // Reported, not refused: the operator sets what is missing next (`phis secret set`), and the Add-on reads null until then.
+    const missingSecrets = wantsEnable && productEntries[addonId]
+      ? await findPhisAddonMissingSecrets(getPool(), productEntries[addonId].manifest, [site.key])
+      : [];
     if (json) {
-      printJson({ ok: true, addon: addonId, site: site.key, state, groups, products, productSupply });
+      printJson({ ok: true, addon: addonId, site: site.key, state, groups, products, productSupply, missingSecrets });
     } else {
       console.log(
         `${addonId} is now ${wantsEnable ? "requested" : "withdrawn"} for ${site.key}.`,
@@ -4970,6 +4993,10 @@ async function main() {
       }
       if (wantsEnable && state.configurationStatus !== "ready") {
         console.log(`  configuration is ${state.configurationStatus}; run phis addon config --site ${site.key}.`);
+      }
+      for (const secret of missingSecrets) {
+        console.log(`  required ${secret.scope} secret ${secret.name} is not set (${secret.description}); run phis secret set` +
+          `${secret.siteKey ? ` --site ${secret.siteKey}` : ""} --addon ${addonId} --name ${secret.name}.`);
       }
     }
     return;

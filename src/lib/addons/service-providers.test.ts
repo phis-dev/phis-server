@@ -76,6 +76,17 @@ describe("service provider descriptors", () => {
     expect(result.manifest).not.toBeNull();
   });
 
+  it("admits a tax service and a tax rate source, each with its own digest", () => {
+    // Registered with phis-contracts 0.10; Core calls them once `taxes:v1` is delivered.
+    const result = validatePhisAddonManifest(manifest({ addonId: "@phis/stripe", packageName: "@phis/stripe", serviceProviders: [
+      serviceProvider({ serviceKind: PHIS_SERVICE_KINDS.taxes, providerKey: "@phis/stripe/tax", interfaceDigest: phisServiceInterfaceDigest(PHIS_SERVICE_KINDS.taxes), factoryExport: "createTax" }),
+      serviceProvider({ serviceKind: PHIS_SERVICE_KINDS.taxRates, providerKey: "@phis/stripe/tax-rates", interfaceDigest: phisServiceInterfaceDigest(PHIS_SERVICE_KINDS.taxRates), factoryExport: "createRates" }),
+    ] }));
+    expect(result.issues).toEqual([]);
+    expect(PHIS_SERVICE_KINDS.taxRates).toBe("@phis/server/service/tax-rates");
+    expect(isPhisServiceInterfaceCurrent(PHIS_SERVICE_KINDS.taxes, phisServiceInterfaceDigest(PHIS_SERVICE_KINDS.taxRates))).toBe(false);
+  });
+
   it("refuses a service kind Core does not own", () => {
     const result = validatePhisAddonManifest(
       manifest({ serviceProviders: [serviceProvider({ serviceKind: "@acme/service/queue" })] }),

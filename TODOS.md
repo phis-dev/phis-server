@@ -85,16 +85,22 @@ processed.
   authorization cancellation and an external Dashboard refund. Automated Provider/Core tests cover
   these mappings and transaction boundaries; the real sandbox run so far covered automatic payment.
 - Define administrative retention/export before adding any destructive financial purge.
-- **A Provider's method says nothing about countries or currencies** (found by the Shop's destinations,
-  17.11.2026). `PhisPaymentFeatures` carries capture, checkout kinds, pricing and `stored`; `listMethods`
-  and `probe` take an amount and no country. A consumer learns a currency works only by asking with it, and
-  a country only when the payment is created. Declared regions per method -- countries, currencies, amount
-  limits -- would let a seller check a destination when it is saved. A contract change.
+- **`taxes:v1` in Core** (0.10.x patches, design/TAXES.md): until it is delivered a payment under `stated`
+  is refused with `tax_unavailable`, a merchant's document that prints a non-zero tax is refused (no tax
+  transaction can be named), and the observed totals under `stated` are checked by shape only (collected by
+  the merchant), not against the stated calculation's additions -- which the engine has to keep with the
+  operation (`statedTaxes`) and compare once calculations exist.
+- **A subscription change does not check the new interval against the collection mode.** `createSubscription`
+  refuses an interval the method cannot collect (`phisPaymentMethodCollects`); `changeSubscription` and
+  `previewSubscriptionChange` take a new `interval` without that check (month to year under `automatic` with a
+  stored method whose `collection.automatic.maxDays` is below a year, or under `payment-request` against the
+  profile's recording).
 
 ## Shop
 
 - **A sandbox checkout through the Shop** on `stripe-sandbox`: a manager creates a destination for `CH`
-  (`net`/`provider`) and a product, then `POST /api/addons/phis/shop/orders` and the hosted page.
+  (`net`/`stated`, once `taxes:v1` is delivered) and a product, then `POST /api/addons/phis/shop/orders` and
+  the hosted page.
 
 ## Page addresses and references
 
@@ -403,15 +409,6 @@ front of is infrastructure work, and belongs with
   than at the first call"), and why `phis addon check` validated the same state without complaint while the
   serving process refused it. The pre-v1 rule in `@phis/contracts`' README avoids the trigger; it does not
   make the failure mode acceptable.
-- **A manifest names the secrets it reads.** Today an Add-on reads a secret by name
-  (`capabilities.secrets.read("github-token")`) and nothing in the manifest says which names it will ask
-  for; the operator learns them from the Add-on's README, and a missing one shows up only as `null` at the
-  first call. A `secrets: [{ name, scope, description, required }]` declaration, beside `settings`, would
-  let `phis addon check` and `phis addon site --enable` report what is unset for a Site, let the Admin say
-  so, and let `secrets.read` refuse a name the manifest did not declare -- the same closing over the owner
-  the capability already does for the Site. Contract change in `@phis/contracts` (manifest type and
-  validator); the hook `verification.secret` would name one of the declared entries.
-
 - **Jobs: Anzeige.** Step two of the in-process maintenance (step one: the housekeeping runs as Core jobs, see
   [SERVER_ADDONS.md](./SERVER_ADDONS.md#maintenance-without-a-timer)) is a display of the jobs and nothing
   else: which jobs exist, the last run and whether it failed. Server-wide for the operator, and per Site in

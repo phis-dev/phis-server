@@ -1,10 +1,10 @@
 import { describe, expect, it, vi } from "vitest";
 import type { PhisAddonManifestV1 } from "@phis/contracts/addon";
 import { buildPhisPaymentProviderContext } from "./provider.ts";
-import { normalizePhisPaymentTotals, phisPaymentMethodSupports, phisPaymentPricingSelector, phisPaymentReturnUrl, validatePhisPaymentCustomerDetails,
+import { normalizePhisPaymentTotals, phisPaymentMethodSupports, phisPaymentPricingSelector, phisPaymentReachTakes, phisPaymentReturnUrl, validatePhisPaymentCustomerDetails,
   validatePhisPaymentCustomerEmail, validatePhisPaymentMoney, validatePhisPaymentPricing, validatePhisPaymentExpiresAt, validatePhisPaymentProfileDraft, validatePhisPaymentProviderProbe } from "./validation.ts";
 import type { PhisPaymentProfile } from "./types.ts";
-import { TEST_ALL_METHOD_FLAGS, TEST_CURRENCY_FEATURES } from "../../../test/payment-features.ts";
+import { TEST_ALL_METHOD_FLAGS, TEST_CURRENCY_FEATURES, TEST_OPEN_REACH } from "../../../test/payment-features.ts";
 
 describe("Payment authority inputs", () => {
   it("keeps currency exponents independent of display rounding", () => {
@@ -18,7 +18,8 @@ describe("Payment authority inputs", () => {
   });
   it("copies only public method facts out of a Provider probe", () => {
     const pricing = { bases: ["final"] as const, tax: ["none"] as const, maxDiscounts: 0, promotionCodes: "none" as const, flags: 0, merchantOfRecord: null, extra: "private-provider-data" };
-    const features = { captureModes: ["automatic"] as const, checkoutKinds: ["redirect"] as const, flags: 14, pricing, currency: TEST_CURRENCY_FEATURES, extra: "private-provider-data" };
+    const features = { captureModes: ["automatic"] as const, checkoutKinds: ["redirect"] as const, flags: 14, pricing, currency: TEST_CURRENCY_FEATURES, reach: TEST_OPEN_REACH,
+      extra: "private-provider-data" };
     const probe = { merchantIdentity: "acct_test", mode: "test" as const, methods: [{ methodKey: "card", title: "Card", features, extra: "private-provider-data" }] };
     const normalized = validatePhisPaymentProviderProbe(probe, { merchantIdentity: "acct_test", mode: "test" });
     expect(JSON.stringify(normalized)).not.toContain("private-provider-data");
@@ -30,7 +31,7 @@ describe("Payment authority inputs", () => {
   it("takes the 0.9 declarations as flags and refuses a boolean or an unknown bit", () => {
     const pricing = { bases: ["final"] as const, tax: ["none"] as const, maxDiscounts: 0, promotionCodes: "none" as const, flags: 0, merchantOfRecord: null };
     const stored = { setup: ["with-payment"], chargeResult: "notified", flags: 1, perPayer: "many", pricing };
-    const base = { captureModes: ["automatic"] as const, checkoutKinds: ["redirect"] as const, flags: TEST_ALL_METHOD_FLAGS, pricing, currency: TEST_CURRENCY_FEATURES };
+    const base = { captureModes: ["automatic"] as const, checkoutKinds: ["redirect"] as const, flags: TEST_ALL_METHOD_FLAGS, pricing, currency: TEST_CURRENCY_FEATURES, reach: TEST_OPEN_REACH };
     const probe = (features: unknown) => validatePhisPaymentProviderProbe({ merchantIdentity: "acct_test", mode: "test", methods: [{ methodKey: "card", title: "Card", features }] } as never,
       { merchantIdentity: "acct_test", mode: "test" }).methods[0]!.features;
     const every = { units: ["month", "year"], maxDays: null };
@@ -41,8 +42,8 @@ describe("Payment authority inputs", () => {
     expect(read.collection).toEqual({ automatic: every, paymentRequest: { units: ["year"], maxDays: 366 }, providerManaged: null });
     expect(read.documents!.issuer.name).toBe("Sold through Link, LLC");
     expect(probe(base).collection).toBeNull();
-    // Every pricing bit is known: collects the details, collects tax ids, takes the stated customer.
-    expect(probe({ ...base, pricing: { ...pricing, flags: 7 } }).pricing.flags).toBe(7);
+    // Every pricing bit is known: collects the details, collects tax ids, takes the stated customer, splits among payees.
+    expect(probe({ ...base, pricing: { ...pricing, flags: 15 } }).pricing.flags).toBe(15);
     for (const bad of [
       { ...base, flags: 16 },
       { ...base, flags: 8 },                                          // a partial refund without a refund
@@ -50,7 +51,8 @@ describe("Payment authority inputs", () => {
       { ...base, currency: undefined },
       { ...base, currency: { ...TEST_CURRENCY_FEATURES, conversionCurrencies: ["EUR"] } }, // a conversion currency without a conversion
       { ...base, currency: { ...TEST_CURRENCY_FEATURES, flags: 2 } },
-      { ...base, pricing: { ...pricing, flags: 8 } },
+      { ...base, pricing: { ...pricing, flags: 16 } },
+      { ...base, reach: undefined },
       { ...base, stored: { ...stored, flags: true } },
       { ...base, collection: { automatic: every, paymentRequest: null, providerManaged: null } }, // automatic without stored
       { ...base, stored, collection: { automatic: { units: [], maxDays: null }, paymentRequest: null, providerManaged: null } },
@@ -60,7 +62,7 @@ describe("Payment authority inputs", () => {
   });
   it("takes the ends a method's checkout can be given, and a consumer's end as an instant", () => {
     const pricing = { bases: ["final"] as const, tax: ["none"] as const, maxDiscounts: 0, promotionCodes: "none" as const, flags: 0, merchantOfRecord: null };
-    const features = { captureModes: ["automatic"] as const, checkoutKinds: ["redirect"] as const, flags: 14, pricing, currency: TEST_CURRENCY_FEATURES };
+    const features = { captureModes: ["automatic"] as const, checkoutKinds: ["redirect"] as const, flags: 14, pricing, currency: TEST_CURRENCY_FEATURES, reach: TEST_OPEN_REACH };
     const probe = (checkoutExpiry: unknown) => validatePhisPaymentProviderProbe({ merchantIdentity: "acct_test", mode: "test", methods: [{ methodKey: "card", title: "Card", features: { ...features, checkoutExpiry } }] } as never,
       { merchantIdentity: "acct_test", mode: "test" }).methods[0]!.features.checkoutExpiry;
     expect(probe({ minSeconds: 1800, maxSeconds: 86_400, extra: 1 })).toEqual({ minSeconds: 1800, maxSeconds: 86_400 });
@@ -78,7 +80,7 @@ describe("Payment authority inputs", () => {
   it("takes a Merchant of Record's reach exactly when the method sells as one", () => {
     const pricing = { bases: ["final", "net"] as const, tax: ["none", "merchant-of-record"] as const, maxDiscounts: 0, promotionCodes: "none" as const, flags: 1,
       merchantOfRecord: { countries: ["CH", "DE", "US"], taxCategories: ["digital-goods", "digital-service"] as const, businessTaxIds: ["charge"] as const } };
-    const features = { captureModes: ["automatic"] as const, checkoutKinds: ["redirect"] as const, flags: 14, pricing, currency: TEST_CURRENCY_FEATURES };
+    const features = { captureModes: ["automatic"] as const, checkoutKinds: ["redirect"] as const, flags: 14, pricing, currency: TEST_CURRENCY_FEATURES, reach: TEST_OPEN_REACH };
     const probe = (value: unknown) => validatePhisPaymentProviderProbe({ merchantIdentity: "acct_test", mode: "test", methods: [{ methodKey: "card", title: "Card", features: { ...features, pricing: value } }] } as never, { merchantIdentity: "acct_test", mode: "test" });
     expect(probe(pricing).methods[0]!.features.pricing.merchantOfRecord).toEqual(pricing.merchantOfRecord);
     // Stated under merchant-of-record, and only there.
@@ -94,14 +96,41 @@ describe("Payment authority inputs", () => {
       { ...pricing.merchantOfRecord, businessTaxIds: ["exempt"] },
     ]) expect(() => probe({ ...pricing, merchantOfRecord: reach })).toThrow();
   });
+  it("takes a method's reach: countries once each or no limit, bounds in order", () => {
+    const pricing = { bases: ["final"] as const, tax: ["none"] as const, maxDiscounts: 0, promotionCodes: "none" as const, flags: 0, merchantOfRecord: null };
+    const features = { captureModes: ["automatic"] as const, checkoutKinds: ["redirect"] as const, flags: 14, pricing, currency: TEST_CURRENCY_FEATURES };
+    const probe = (reach: unknown) => validatePhisPaymentProviderProbe({ merchantIdentity: "acct_test", mode: "test", methods: [{ methodKey: "twint", title: "TWINT", features: { ...features, reach } }] } as never,
+      { merchantIdentity: "acct_test", mode: "test" }).methods[0]!.features.reach;
+    const twint = { customerCountries: ["CH"], minMinor: "50", maxMinor: "500000" };
+    expect(probe({ ...twint, extra: 1 })).toEqual(twint);
+    expect(probe(TEST_OPEN_REACH)).toEqual(TEST_OPEN_REACH);
+    expect(probe({ customerCountries: null, minMinor: "0", maxMinor: null })).toEqual({ customerCountries: null, minMinor: "0", maxMinor: null });
+    for (const bad of [
+      undefined, null, { ...twint, customerCountries: [] }, { ...twint, customerCountries: ["ch"] }, { ...twint, customerCountries: ["CH", "CH"] },
+      { ...twint, minMinor: "600000" }, { ...twint, maxMinor: "0" }, { ...twint, minMinor: 50 }, { customerCountries: null, minMinor: null },
+    ]) expect(() => probe(bad)).toThrow();
+    expect(phisPaymentReachTakes(twint, "50")).toBe(true);
+    expect(phisPaymentReachTakes(twint, "500000")).toBe(true);
+    expect(phisPaymentReachTakes(twint, "49")).toBe(false);
+    expect(phisPaymentReachTakes(twint, "500001")).toBe(false);
+    expect(phisPaymentReachTakes(TEST_OPEN_REACH, "1")).toBe(true);
+  });
   it("normalizes a pricing policy and ties the base amount to its lines", () => {
     expect(validatePhisPaymentPricing({ basis: "final", tax: "none" }, { currency: "CHF", minor: "1990" })).toEqual({ basis: "final", tax: "none" });
     expect(() => validatePhisPaymentPricing({ basis: "final", tax: "none", promotionCodes: "none" }, { currency: "CHF", minor: "1990" })).toThrow();
-    const line = { reference: "sku-1", description: "Widget", quantity: 3, unitMinor: "1000", taxCategory: "general", providerTaxCodes: { "@phis/stripe/stripe": "txcd_99999999" } };
-    const policy = { basis: "net", tax: "provider", lineItems: [line], shipping: { minor: "500", taxCategory: "shipping" }, discounts: [{ reference: "d1", label: "Deal", minor: "250" }], promotionCodes: "none", customer: null };
+    const line = { reference: "sku-1", description: "Widget", quantity: 3, unitMinor: "1000", taxCategory: "general", providerTaxCodes: { "@phis/stripe/stripe": "txcd_99999999" },
+      product: "@acme/licenses:pro-1y", payee: "vendor-7" };
+    const policy = { basis: "net", tax: "none", lineItems: [line], shipping: { minor: "500", taxCategory: "shipping" }, discounts: [{ reference: "d1", label: "Deal", minor: "250" }], promotionCodes: "none", customer: null };
     const normalized = validatePhisPaymentPricing(policy, { currency: "CHF", minor: "3250" });
     expect(normalized).toEqual(policy);
-    expect(phisPaymentPricingSelector(normalized)).toEqual({ basis: "net", tax: "provider", discounts: 1, promotionCodes: "none" });
+    expect(phisPaymentPricingSelector(normalized)).toEqual({ basis: "net", tax: "none", discounts: 1, promotionCodes: "none" });
+    // `provider` is no tax handling any more; a line names its product and payee, or null for each.
+    expect(() => validatePhisPaymentPricing({ ...policy, tax: "provider" }, { currency: "CHF", minor: "3250" })).toThrow();
+    expect((validatePhisPaymentPricing({ ...policy, lineItems: [{ ...line, product: null, payee: null }] }, { currency: "CHF", minor: "3250" }) as unknown as { lineItems: unknown[] }).lineItems[0])
+      .toMatchObject({ product: null, payee: null });
+    for (const wrong of [{ product: undefined }, { product: "pro-1y" }, { payee: "" }, { payee: "a b" }, { payee: undefined }]) {
+      expect(() => validatePhisPaymentPricing({ ...policy, lineItems: [{ ...line, ...wrong }] }, { currency: "CHF", minor: "3250" })).toThrow();
+    }
     expect(() => validatePhisPaymentPricing(policy, { currency: "CHF", minor: "3500" })).toThrow();
     expect(() => validatePhisPaymentPricing({ ...policy, discounts: [{ reference: "d1", label: "Deal", minor: "4000" }] }, { currency: "CHF", minor: "1" })).toThrow();
     expect(() => validatePhisPaymentPricing({ ...policy, lineItems: [{ ...line, taxCategory: "luxury" }] }, { currency: "CHF", minor: "3250" })).toThrow();
@@ -109,6 +138,20 @@ describe("Payment authority inputs", () => {
     const customer = { country: "CH", postalCode: "8000", region: null, addressSource: "billing", taxIds: [], name: "Ada Muster", line1: "Bahnhofstrasse 1", line2: null, city: "Zürich" };
     expect(validatePhisPaymentPricing({ ...policy, customer }, { currency: "CHF", minor: "3250" })).toEqual({ ...policy, customer });
     expect(() => validatePhisPaymentPricing({ ...policy, customer: { ...customer, country: "ch" } }, { currency: "CHF", minor: "3250" })).toThrow();
+    // `stated`: the customer is required, no promotion code, and the stated tax names its profile and calculation.
+    const taxes = { profileKey: "ch-rates", calculationId: "calc-1", businessTaxIds: "reverse-charge" };
+    const stated = { ...policy, tax: "stated", customer, taxes };
+    expect(validatePhisPaymentPricing(stated, { currency: "CHF", minor: "3250" })).toEqual(stated);
+    expect(phisPaymentPricingSelector(validatePhisPaymentPricing(stated, { currency: "CHF", minor: "3250" })).tax).toBe("stated");
+    for (const wrong of [{ customer: null }, { promotionCodes: "provider" }, { taxes: undefined }, { taxes: { ...taxes, calculationId: null } },
+      { taxes: { ...taxes, businessTaxIds: "exempt" } }, { taxes: { ...taxes, profileKey: "CH" } }, { taxes: { ...taxes, extra: 1 } }]) {
+      expect(() => validatePhisPaymentPricing({ ...stated, ...wrong }, { currency: "CHF", minor: "3250" })).toThrow();
+    }
+    // Only a subscription's recurring terms leave the calculation to Core.
+    expect(validatePhisPaymentPricing({ ...stated, taxes: { ...taxes, calculationId: null } }, { currency: "CHF", minor: "3250" }, { recurring: true }))
+      .toMatchObject({ taxes: { calculationId: null } });
+    // `taxes` belongs to `stated` alone.
+    expect(() => validatePhisPaymentPricing({ ...policy, taxes }, { currency: "CHF", minor: "3250" })).toThrow();
   });
   it("requires every key of the customer details, the name and address lines as text or null", () => {
     const customer = { country: "DE", postalCode: "10115", region: "BE", addressSource: "shipping" as const, taxIds: [{ type: "eu_vat", value: "DE123456789" }],
@@ -129,7 +172,12 @@ describe("Payment authority inputs", () => {
     // A Provider's report may carry more; only the contract's keys are copied.
     expect(validatePhisPaymentCustomerDetails({ ...customer, phone: "+41" }, false)).toEqual(customer);
     expect(() => validatePhisPaymentCustomerDetails({ ...customer, phone: "+41" })).toThrow();
-    expect(normalizePhisPaymentTotals({ total: { currency: "EUR", minor: "100" }, additions: [], customer, presentment: null }, null).customer).toEqual(customer);
+    expect(normalizePhisPaymentTotals({ total: { currency: "EUR", minor: "100" }, additions: [], customer, presentment: null, instrumentCountry: null }, null).customer).toEqual(customer);
+    // The card's issuing country is evidence as reported, upper-case ISO or null, and must be stated.
+    expect(normalizePhisPaymentTotals({ total: { currency: "EUR", minor: "100" }, additions: [], customer, presentment: null, instrumentCountry: "DE" }, null).instrumentCountry).toBe("DE");
+    for (const instrumentCountry of ["de", "DEU", 7, undefined]) {
+      expect(() => normalizePhisPaymentTotals({ total: { currency: "EUR", minor: "100" }, additions: [], customer, presentment: null, instrumentCountry } as never, null)).toThrow();
+    }
   });
   it("takes the payer's e-mail as stated, or none", () => {
     expect(validatePhisPaymentCustomerEmail(undefined)).toBeNull();
@@ -141,8 +189,8 @@ describe("Payment authority inputs", () => {
     }
   });
   it("matches a policy against a method's pricing features", () => {
-    const features = { bases: ["final", "net"] as const, tax: ["none", "provider"] as const, maxDiscounts: 1, promotionCodes: "alone" as const, flags: 3, merchantOfRecord: null };
-    const selector = { basis: "net" as const, tax: "provider" as const, discounts: 1, promotionCodes: "none" as const };
+    const features = { bases: ["final", "net"] as const, tax: ["none", "stated"] as const, maxDiscounts: 1, promotionCodes: "alone" as const, flags: 3, merchantOfRecord: null };
+    const selector = { basis: "net" as const, tax: "stated" as const, discounts: 1, promotionCodes: "none" as const };
     expect(phisPaymentMethodSupports(features, selector)).toBe(true);
     expect(phisPaymentMethodSupports(features, { ...selector, discounts: 0, promotionCodes: "provider" })).toBe(true);
     expect(phisPaymentMethodSupports(features, { ...selector, promotionCodes: "provider" })).toBe(false);
@@ -159,7 +207,7 @@ describe("Payment authority inputs", () => {
     expect(() => phisPaymentReturnUrl("http://shop.example", "/return", "id")).toThrow();
   });
   it("hands a Provider only its own Site's named credentials", async () => {
-    const profile: PhisPaymentProfile = { key: "sandbox", mode: "test", grants: [], siteId: 1, merchantIdentity: "acct_test", revision: 1, enabled: true, retired: false, probedAt: null, features: null, providerKey: "@phis/stripe/stripe", providerAddonId: "@phis/stripe", credentialReferences: {
+    const profile: PhisPaymentProfile = { key: "sandbox", mode: "test", grants: [], observers: [], siteId: 1, merchantIdentity: "acct_test", revision: 1, enabled: true, retired: false, probedAt: null, features: null, providerKey: "@phis/stripe/stripe", providerAddonId: "@phis/stripe", credentialReferences: {
       apiKey: "site:demo:addon:@phis/stripe:sandbox-api", webhookSecret: "site:demo:addon:@phis/stripe:sandbox-hook",
     } };
     const read = vi.fn(async (ref: string) => ref.endsWith("-api") ? "test-api-value" : "test-webhook-value");
@@ -176,7 +224,8 @@ describe("Payment authority inputs", () => {
     const consumer = { addonId: "@test/consumer", requiredCoreCapabilities: ["@phis/server/payments:v1"], roles: [{ name: "merchant" }], jobs: [{ id: "settle" }], eventHandlers: [{ event: "payment.changed" }] } as PhisAddonManifestV1;
     const empty = { roles: [], jobs: [], events: [] };
     const draft = { key: "test", providerKey: "@phis/stripe/stripe", mode: "test", credentialReferences: { apiKey: "site:demo:addon:@phis/stripe:sandbox-api" },
-      grants: [{ consumerAddonId: consumer.addonId, operations: ["read", "refund"], merchantActions: { capture: empty, cancel: empty, refund: { ...empty, roles: ["merchant"] } } }] };
+      grants: [{ consumerAddonId: consumer.addonId, operations: ["read", "refund"], merchantActions: { capture: empty, cancel: empty, refund: { ...empty, roles: ["merchant"] } } }],
+      observers: [] as { observerAddonId: string }[] };
     expect(validatePhisPaymentProfileDraft(draft, "demo", provider, { [consumer.addonId]: consumer })).toEqual(draft);
     const invalid = structuredClone(draft); invalid.grants[0]!.merchantActions.refund.roles = ["admin-of-another-addon"];
     expect(() => validatePhisPaymentProfileDraft(invalid, "demo", provider, { [consumer.addonId]: consumer })).toThrow();
@@ -189,5 +238,24 @@ describe("Payment authority inputs", () => {
     expect(() => validatePhisPaymentProfileDraft(refresh, "demo", provider, { [consumer.addonId]: consumer })).toThrow();
     refresh.grants[0]!.merchantActions.profileRefresh = { roles: [] };
     expect(() => validatePhisPaymentProfileDraft(refresh, "demo", provider, { [consumer.addonId]: consumer })).toThrow();
+    // The observers are a list of their own, required, empty where nobody observes.
+    const { observers: _observers, ...withoutObservers } = draft;
+    expect(() => validatePhisPaymentProfileDraft(withoutObservers, "demo", provider, { [consumer.addonId]: consumer })).toThrow();
+  });
+  it("grants observing only to an Add-on whose manifest asks, once, and reading through payments:v1", () => {
+    const provider = { addonId: "@phis/stripe", serviceProviders: [{ serviceKind: "@phis/server/service/payments", providerKey: "@phis/stripe/stripe" }] } as PhisAddonManifestV1;
+    const payout = { addonId: "@test/payout", requiredCoreCapabilities: ["@phis/server/payments:v1"], jobs: [], payments: { observe: { reason: "Pays each vendor its share" } } } as unknown as PhisAddonManifestV1;
+    const draft = { key: "test", providerKey: "@phis/stripe/stripe", mode: "test", credentialReferences: { apiKey: "site:demo:addon:@phis/stripe:sandbox-api" },
+      grants: [], observers: [{ observerAddonId: payout.addonId }] };
+    expect(validatePhisPaymentProfileDraft(draft, "demo", provider, { [payout.addonId]: payout })).toEqual(draft);
+    for (const [observers, manifest] of [
+      [[{ observerAddonId: payout.addonId }, { observerAddonId: payout.addonId }], payout],
+      [[{ observerAddonId: payout.addonId, operations: ["refund"] }], payout],
+      [[{ observerAddonId: "@test/unknown" }], payout],
+      [draft.observers, { ...payout, payments: undefined }],
+      [draft.observers, { ...payout, requiredCoreCapabilities: [] }],
+    ] as const) {
+      expect(() => validatePhisPaymentProfileDraft({ ...draft, observers }, "demo", provider, { [payout.addonId]: manifest as PhisAddonManifestV1 })).toThrow();
+    }
   });
 });

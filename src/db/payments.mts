@@ -1,8 +1,9 @@
 import { randomUUID } from "node:crypto";
 import type { Pool, PoolClient } from "pg";
-import { PhisPaymentFlag, type PhisPaymentProfileDraft, type PhisPaymentProfileFeatures, type PhisPaymentProfileSummary } from "@phis/contracts/payments";
+import { PhisPaymentFlag, type PhisPayment, type PhisPaymentProfileDraft, type PhisPaymentProfileFeatures, type PhisPaymentProfileSummary } from "@phis/contracts/payments";
 import { withPoolTransaction } from "../lib/db-transaction.ts";
 import { PHIS_PAYMENT_LEASE_SECONDS } from "../lib/constants/payments.ts";
+import { PHI_SITE_SERVER_ADDON_FLAG_REQUESTED_ENABLED } from "../lib/constants/server-addons.ts";
 import { PhisPaymentError, requirePhisPaymentReference } from "../lib/payments/validation.ts";
 import type {
   PhisPaymentProfile, PhisPaymentReceipt, PhisPaymentScope, PhisStoredPayment, PhisStoredPaymentMethod,
@@ -45,16 +46,17 @@ export async function listPhisPaymentProfiles(db: Db, siteId: number): Promise<P
 }
 
 /**
- * The Site's profiles whose grant for the consumer holds `read`, retired ones too, by key: what
- * `listProfiles` answers. One statement, reading the grant from the draft as the engine's `granted`
- * reads it -- a draft holds at most one grant per consumer.
+ * The Site's profiles whose grant for the consumer holds `read`, or that name it among their observers,
+ * retired ones too, by key: what `listProfiles` answers. One statement, reading the grant from the draft
+ * as the engine's `granted` reads it -- a draft holds at most one grant per consumer.
  */
 export async function listPhisPaymentProfilesGrantedTo(db: Db, siteId: number, consumerAddonId: string): Promise<PhisPaymentProfileSummary[]> {
   const { rows } = await db.query<{ key: string; provider_key: string; provider_addon_id: string; mode: "test" | "live"; enabled: boolean; retired: boolean }>(
     `SELECT p.key, p.draft->>'providerKey' AS provider_key, p.provider_addon_id, p.draft->>'mode' AS mode, p.enabled, p.retired
      FROM phis.payment_profiles p
-     WHERE p.site_id = $1 AND EXISTS (SELECT 1 FROM jsonb_array_elements(p.draft->'grants') g
+     WHERE p.site_id = $1 AND (EXISTS (SELECT 1 FROM jsonb_array_elements(p.draft->'grants') g
        WHERE g->>'consumerAddonId' = $2 AND g->'operations' ? 'read')
+       OR EXISTS (SELECT 1 FROM jsonb_array_elements(p.draft->'observers') o WHERE o->>'observerAddonId' = $2))
      ORDER BY p.key`, [siteId, consumerAddonId]);
   return rows.map(row => ({ profileKey: row.key, providerKey: row.provider_key, providerAddonId: row.provider_addon_id, mode: row.mode,
     state: row.retired ? "retired" : row.enabled ? "enabled" : "disabled" }));
@@ -149,11 +151,33 @@ export async function readPhisPaymentOperation(db: Db, id: string, scope?: PhisP
   return rows[0] ?? null;
 }
 
-export async function readPhisPaymentRefund(db: Db, id: string, scope: PhisPaymentScope): Promise<PhisStoredPaymentRefund | null> {
-  const { rows } = await db.query<{ record: PhisStoredPaymentRefund["record"]; operation_id: string | null; binding: PhisStoredPaymentRefund["binding"] }>(
-    `SELECT r.record, r.operation_id, r.binding FROM phis.payment_refunds r JOIN phis.payments p ON p.id = r.payment_id
-     WHERE r.id::text = $1 AND p.site_id = $2 AND p.consumer_addon_id = $3`, [id, scope.siteId, scope.consumerAddonId]);
-  return rows[0] ? { record: rows[0].record, operationId: rows[0].operation_id, binding: rows[0].binding } : null;
+/** A refund of a payment of the Site, of one consumer's payments where `consumerAddonId` is given; with the payment's consumer. */
+export async function readPhisPaymentRefund(db: Db, id: string, scope: { siteId: number; consumerAddonId: string | null }): Promise<(PhisStoredPaymentRefund & { consumerAddonId: string }) | null> {
+  const { rows } = await db.query<{ record: PhisStoredPaymentRefund["record"]; operation_id: string | null; binding: PhisStoredPaymentRefund["binding"]; consumer_addon_id: string }>(
+    `SELECT r.record, r.operation_id, r.binding, p.consumer_addon_id FROM phis.payment_refunds r JOIN phis.payments p ON p.id = r.payment_id
+     WHERE r.id::text = $1 AND p.site_id = $2 AND ($3::text IS NULL OR p.consumer_addon_id = $3)`, [id, scope.siteId, scope.consumerAddonId]);
+  return rows[0] ? { record: rows[0].record, operationId: rows[0].operation_id, binding: rows[0].binding, consumerAddonId: rows[0].consumer_addon_id } : null;
+}
+
+/**
+ * One page of a profile's payments, newest first by creation and then id (`listPayments`): every
+ * consumer's, or one consumer's where `consumerAddonId` is given. `after` is the position of the last
+ * payment of the previous page; `next` is this page's last position where another page follows.
+ */
+export async function listPhisPayments(db: Db, input: {
+  siteId: number; profileKey: string; consumerAddonId: string | null; after: { createdAt: string; id: string } | null; limit: number;
+}): Promise<{ payments: PhisPayment[]; next: { createdAt: string; id: string } | null }> {
+  const { rows } = await db.query<{ record: PhisPayment; created: string; id: string }>(
+    `SELECT record, to_char(created_at AT TIME ZONE 'UTC', 'YYYY-MM-DD"T"HH24:MI:SS.US"Z"') AS created, id::text AS id
+     FROM phis.payments
+     WHERE site_id = $1 AND profile_key = $2 AND ($3::text IS NULL OR consumer_addon_id = $3)
+       AND ($4::timestamptz IS NULL OR (created_at, id) < ($4::timestamptz, $5::uuid))
+     ORDER BY created_at DESC, id DESC
+     LIMIT $6`,
+    [input.siteId, input.profileKey, input.consumerAddonId, input.after?.createdAt ?? null, input.after?.id ?? null, input.limit + 1]);
+  const page = rows.slice(0, input.limit);
+  const last = page[page.length - 1];
+  return { payments: page.map(row => row.record), next: rows.length > input.limit && last ? { createdAt: last.created, id: last.id } : null };
 }
 
 export async function listPhisPaymentOperations(db: Db, paymentId: string): Promise<PhisStoredPaymentOperation[]> {
@@ -235,10 +259,25 @@ export async function writePhisPayment(db: Db, payment: PhisStoredPayment, event
   await db.query(`UPDATE phis.payments SET record = $2::jsonb, binding = $3::jsonb, lease_token = NULL, lease_until = NULL, updated_at = NOW() WHERE id = $1`,
     [payment.record.id, JSON.stringify(payment.record), JSON.stringify(payment.binding)]);
   if (event) {
+    const facts = JSON.stringify({ paymentId: payment.record.id, reference: payment.record.reference,
+      version: payment.record.version, operationId: event.operationId, refundId: event.refundId });
     await db.query(`INSERT INTO phis.addon_event_outbox (site_id, addon_id, event, subject_kind, payment_id, payload)
       VALUES ($1, $2, 'payment.changed', 'payment', $3, $4::jsonb)`,
-      [payment.siteId, payment.consumerAddonId, payment.record.id, JSON.stringify({ paymentId: payment.record.id, reference: payment.record.reference,
-        version: payment.record.version, operationId: event.operationId, refundId: event.refundId })]);
+      [payment.siteId, payment.consumerAddonId, payment.record.id, facts]);
+    /*
+     * The same facts to every Add-on observing the payment's profile (`PhisPaymentProfileDraft.observers`),
+     * enabled and ready on the Site, as the entitlement listeners are narrowed; the consumer is never told
+     * twice. Subscription facts are not written here and reach the consumer alone.
+     */
+    await db.query(`INSERT INTO phis.addon_event_outbox (site_id, addon_id, event, subject_kind, payment_id, payload)
+      SELECT $1, installed.addon_id, 'payment.changed', 'payment', $3, $4::jsonb
+      FROM phis.payment_profiles p
+      CROSS JOIN LATERAL jsonb_array_elements(p.draft->'observers') o
+      JOIN phis.site_server_addons installed ON installed.site_id = p.site_id AND installed.addon_id = o->>'observerAddonId'
+        AND (installed.flags & ${PHI_SITE_SERVER_ADDON_FLAG_REQUESTED_ENABLED}) <> 0 AND installed.configuration_status = 'ready'
+      WHERE p.site_id = $1 AND p.key = $5 AND installed.addon_id <> $2
+      ORDER BY installed.addon_id`,
+      [payment.siteId, payment.consumerAddonId, payment.record.id, facts, payment.record.profileKey]);
   }
 }
 

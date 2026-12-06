@@ -11,7 +11,11 @@ import { buildPhisAddonSecretsCapability } from "./secrets-capability";
  * exactly the one it asked for -- never the other in its place.
  */
 describe("secrets capability", () => {
-  const secrets = buildPhisAddonSecretsCapability({ addonId: "@phis/github", siteKey: "acme" });
+  const declared = [
+    { name: "token", scope: "site", description: "The Site's GitHub token.", flags: 1 },
+    { name: "app-private-key", scope: "addon", description: "The GitHub App's private key.", flags: 1 },
+  ] as const;
+  const secrets = buildPhisAddonSecretsCapability({ addonId: "@phis/github", siteKey: "acme", declared });
   const owner = { kind: "addon", addonId: "@phis/github" };
 
   beforeEach(() => {
@@ -34,6 +38,15 @@ describe("secrets capability", () => {
     mocks.resolve.mockResolvedValue(null);
     expect(await secrets.read("token", "site")).toBeNull();
     expect(mocks.resolve).toHaveBeenCalledTimes(1);
+  });
+
+  it("refuses a name or a scope the manifest does not declare, and every name without a declaration", async () => {
+    await expect(secrets.read("webhook-secret")).rejects.toThrow(/does not declare/);
+    await expect(secrets.read("token", "addon")).rejects.toThrow(/does not declare/);
+    await expect(secrets.read("app-private-key", "site")).rejects.toThrow(/does not declare/);
+    const undeclared = buildPhisAddonSecretsCapability({ addonId: "@phis/github", siteKey: "acme", declared: undefined });
+    await expect(undeclared.read("token")).rejects.toThrow(/does not declare/);
+    expect(mocks.resolve).not.toHaveBeenCalled();
   });
 
   it("refuses a scope it does not know", async () => {

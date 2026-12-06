@@ -157,7 +157,7 @@ type DocumentRow = {
   id: string; site_id: number; kind: PhisBillingDocumentKind; number: string | null; label: string; issuer_kind: "merchant" | "provider"; issuer_name: string;
   issuer_tax_id: string | null; source_kind: "provider" | "addon"; source_addon_id: string; consumer_addon_id: string; reference: string;
   subject_id: number | null; subject: string | null; payment_id: string | null; refund_id: string | null; subscription_id: string | null; period_index: number | null;
-  corrects_id: string | null; provider_reference: string | null; series_id: string | null; series_year: number | null; issued_at: Date; currency: string;
+  corrects_id: string | null; tax_transaction_id: string | null; provider_reference: string | null; series_id: string | null; series_year: number | null; issued_at: Date; currency: string;
   total_minor: string; presentment_currency: string | null; presentment_minor: string | null; status: PhisBillingDocument["status"];
   content: PhisBillingDocumentContent | null; payment_state: PhisBillingDocument["paymentState"]; content_type: "application/pdf" | "text/html" | null;
   byte_size: string | null; sha256: string | null; storage_key: string | null; idempotency_key: string | null; request: Record<string, unknown> | null;
@@ -166,7 +166,7 @@ type DocumentRow = {
 
 const DOCUMENT_COLUMNS = `d.id::text, d.site_id, d.kind, d.number, d.label, d.issuer_kind, d.issuer_name, d.issuer_tax_id, d.source_kind, d.source_addon_id,
   d.consumer_addon_id, d.reference, d.subject_id, es.reference AS subject, d.payment_id::text, d.refund_id::text, d.subscription_id::text, d.period_index,
-  d.corrects_id::text, d.provider_reference, d.series_id::text, d.series_year, d.issued_at, d.currency, d.total_minor::text, d.presentment_currency,
+  d.corrects_id::text, d.tax_transaction_id::text, d.provider_reference, d.series_id::text, d.series_year, d.issued_at, d.currency, d.total_minor::text, d.presentment_currency,
   d.presentment_minor::text, d.status, d.content, d.payment_state, d.content_type, d.byte_size::text, d.sha256, d.storage_key, d.idempotency_key, d.request,
   d.void_reason, d.retain_until, d.flags, d.created_at, d.version`;
 const DOCUMENT_FROM = "phis.billing_documents d LEFT JOIN phis.entitlement_subjects es ON es.id = d.subject_id";
@@ -188,7 +188,7 @@ function documentFromRow(row: DocumentRow): PhisStoredBillingDocument {
       consumerAddonId: row.consumer_addon_id, reference: row.reference,
       payment: row.payment_id ? { paymentId: row.payment_id, refundId: row.refund_id } : null,
       subscription: row.subscription_id ? { subscriptionId: row.subscription_id, periodIndex: row.period_index } : null,
-      correctsId: row.corrects_id, retainUntil: row.retain_until.toISOString(), flags: row.flags, createdAt: row.created_at.toISOString(), version: row.version,
+      taxTransactionId: row.tax_transaction_id, correctsId: row.corrects_id, retainUntil: row.retain_until.toISOString(), flags: row.flags, createdAt: row.created_at.toISOString(), version: row.version,
     },
   };
 }
@@ -197,15 +197,16 @@ export async function insertPhisBillingDocument(db: Db, document: PhisStoredBill
   const r = document.record;
   await db.query(`INSERT INTO phis.billing_documents (id, site_id, kind, number, label, issuer_kind, issuer_name, issuer_tax_id, source_kind, source_addon_id,
       consumer_addon_id, reference, subject_id, payment_id, refund_id, subscription_id, period_index, corrects_id, provider_reference, series_id, series_year,
-      issued_at, currency, total_minor, presentment_currency, presentment_minor, status, content, payment_state, idempotency_key, request, retain_until, flags)
+      issued_at, currency, total_minor, presentment_currency, presentment_minor, status, content, payment_state, idempotency_key, request, retain_until, flags,
+      tax_transaction_id)
     VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17, $18, $19, $20, $21, $22, $23, $24::bigint, $25, $26::bigint, $27,
-      $28::jsonb, $29::jsonb, $30, $31::jsonb, $32, $33)`,
+      $28::jsonb, $29::jsonb, $30, $31::jsonb, $32, $33, $34::uuid)`,
   [r.id, document.siteId, r.kind, r.number, r.label, r.issuer.kind, r.issuer.name, r.issuer.taxId, r.source.kind, r.source.addonId,
     r.consumerAddonId, r.reference, document.subjectId, r.payment?.paymentId ?? null, r.payment?.refundId ?? null, r.subscription?.subscriptionId ?? null,
     r.subscription?.periodIndex ?? null, r.correctsId, document.providerReference, document.seriesId, document.seriesYear, r.issuedAt, r.total.currency, r.total.minor,
     r.presentment?.currency ?? null, r.presentment?.minor ?? null, r.status, r.content === null ? null : JSON.stringify(r.content),
     r.paymentState === null ? null : JSON.stringify(r.paymentState), document.idempotencyKey, document.request === null ? null : JSON.stringify(document.request),
-    r.retainUntil, r.flags]);
+    r.retainUntil, r.flags, r.taxTransactionId]);
 }
 
 /** Writes what may move of a document: its file, status, payment state, flags, subject (on detach) and version. */

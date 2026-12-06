@@ -4,6 +4,7 @@ import type {
   PhisPaymentMerchantOfRecordFeatures, PhisPaymentPricing, PhisPaymentPricingFeatures, PhisPaymentPricingSelector, PhisPaymentProfileDraft, PhisPaymentProviderObservation,
   PhisPaymentProviderProbe, PhisPaymentProviderStoredMethod, PhisPaymentStoredFeatures, PhisPaymentTotals, PhisPaymentCheckoutExpiryFeatures,
   PhisPaymentCollectionFeatures, PhisPaymentCurrencyFeatures, PhisPaymentDocumentFeatures, PhisPaymentIntervalFeatures, PhisPaymentScheduleFeatures,
+  PhisPaymentLineItem, PhisPaymentMethodReach, PhisPaymentStatedTaxes,
 } from "@phis/contracts/payments";
 import {
   PHIS_PAYMENT_CURRENCY_EXPONENTS, PhisPaymentAdditionFlag, PhisPaymentCurrencyFeatureFlag, PhisPaymentDocumentFeatureFlag, PhisPaymentFeatureFlag,
@@ -16,6 +17,7 @@ import {
   PHIS_PAYMENT_TAX_CATEGORIES, PHIS_PAYMENT_TEXT_LENGTH,
 } from "../constants/payments.ts";
 import { isPhiEmailAddress } from "../helpers/normalize.ts";
+import { isPhisProductId } from "../addons/product-draft.ts";
 import { parsePhiSecretReference } from "../secrets/reference.ts";
 import type { PhisPaymentProfile, PhisStoredPayment } from "./types.ts";
 
@@ -80,6 +82,7 @@ export function validatePhisPaymentProviderProbe(value: PhisPaymentProviderProbe
         collection,
         currency: validateCurrencyFeatures(features.currency),
         documents: features.documents == null ? null : validateDocumentFeatures(features.documents),
+        reach: validateMethodReach(features.reach),
       } };
     });
     return { merchantIdentity: value.merchantIdentity, mode: value.mode, methods };
@@ -109,11 +112,11 @@ export function validatePhisPaymentProfileDraft(
   const fail = (): never => { throw new PhisPaymentError("invalid_input", "Invalid Payment profile references or grants."); };
   if (!value || typeof value !== "object" || Array.isArray(value)) return fail();
   const draft = value as PhisPaymentProfileDraft;
-  if (Object.keys(draft).some(k => !["key", "providerKey", "mode", "credentialReferences", "grants"].includes(k))
+  if (Object.keys(draft).some(k => !["key", "providerKey", "mode", "credentialReferences", "grants", "observers"].includes(k))
     || !/^[a-z0-9][a-z0-9._-]{0,63}$/.test(draft.key ?? "")
     || !provider.serviceProviders.some(p => p.serviceKind === "@phis/server/service/payments" && p.providerKey === draft.providerKey)
     || !["test", "live"].includes(draft.mode) || !draft.credentialReferences || Array.isArray(draft.credentialReferences)
-    || !Array.isArray(draft.grants) || draft.grants.length > 100) return fail();
+    || !Array.isArray(draft.grants) || draft.grants.length > 100 || !Array.isArray(draft.observers) || draft.observers.length > 100) return fail();
   const references = Object.entries(draft.credentialReferences);
   if (references.length === 0 || references.length > 16) return fail();
   for (const [slot, reference] of references) {
@@ -141,6 +144,18 @@ export function validatePhisPaymentProfileDraft(
         if (!Array.isArray(selected) || selected.length > 100 || new Set(selected).size !== selected.length || selected.some(k => !choices.includes(k))) return fail();
       }
     }
+  }
+  /*
+   * An observer is told of and reads the profile's payments, and nothing more (`PhisPaymentProfileObserverGrant`):
+   * only an Add-on whose manifest asks (`payments.observe`) and that reads through `payments:v1`. Being a
+   * consumer of the same profile as well changes nothing: the two are separate lists.
+   */
+  const observers = new Set<string>();
+  for (const observer of draft.observers) {
+    const manifest = consumers[observer?.observerAddonId];
+    if (!manifest || observers.has(observer.observerAddonId) || Object.keys(observer).some(k => k !== "observerAddonId")
+      || !manifest.payments?.observe || !manifest.requiredCoreCapabilities.includes("@phis/server/payments:v1")) return fail();
+    observers.add(observer.observerAddonId);
   }
   return structuredClone(draft);
 }
@@ -203,7 +218,7 @@ export function validatePhisPaymentObservation(payment: PhisStoredPayment, profi
 const PRICING_BASES = ["final", "net"] as const;
 /** A date, a time to the second or finer, and `Z` or an offset: an instant, never a local time. */
 const ISO_INSTANT = /^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}(\.[0-9]{1,9})?(Z|[+-][0-9]{2}:[0-9]{2})$/;
-const PRICING_TAX = ["none", "provider", "merchant-of-record"] as const;
+const PRICING_TAX = ["none", "stated", "merchant-of-record"] as const;
 const PRICING_PROMOTION_CODES = ["none", "provider"] as const;
 const ADDITION_KINDS = ["tax", "shipping", "discount"] as const;
 // Annotated so control flow treats a call as terminating; the narrowing below depends on it.
@@ -261,20 +276,28 @@ export function validatePhisPaymentCustomerEmail(value: unknown): string | null 
   return value;
 }
 
-/** Normalizes a consumer's pricing policy and checks that `amount` is exactly what its lines agree to. */
-export function validatePhisPaymentPricing(value: unknown, amount: PhisPaymentMoney): PhisPaymentPricing {
+/**
+ * Normalizes a consumer's pricing policy and checks that `amount` is exactly what its lines agree to.
+ *
+ * Under `stated` the customer is required, no promotion code may be entered on the Provider's page, and
+ * the stated tax names its tax profile and calculation; `recurring` admits the calculation `null`, which
+ * only a subscription's `recurring` terms may leave open (Core calculates each period itself). Whether the
+ * calculation fits the lines is the engine's question, not the shape's.
+ */
+export function validatePhisPaymentPricing(value: unknown, amount: PhisPaymentMoney, options: { recurring?: boolean } = {}): PhisPaymentPricing {
   if (value && typeof value === "object" && !Array.isArray(value) && (value as { basis?: unknown }).basis === "final" && (value as { tax?: unknown }).tax === "none") {
     requireKeys(value, ["basis", "tax"]);
     return { basis: "final", tax: "none" };
   }
-  requireKeys(value, ["basis", "tax", "lineItems", "shipping", "discounts", "promotionCodes", "customer"]);
+  const stated = !!value && typeof value === "object" && (value as { tax?: unknown }).tax === "stated";
+  requireKeys(value, ["basis", "tax", "lineItems", "shipping", "discounts", "promotionCodes", "customer", ...(stated ? ["taxes"] : [])]);
   requireOneOf(value.basis, PRICING_BASES); requireOneOf(value.tax, PRICING_TAX); requireOneOf(value.promotionCodes, PRICING_PROMOTION_CODES);
   requireList(value.lineItems, PHIS_PAYMENT_MAX_LINE_ITEMS);
   if (value.lineItems.length === 0) invalid();
   const references = new Set<string>();
   let gross = BigInt(0);
-  const lineItems = value.lineItems.map(line => {
-    requireKeys(line, ["reference", "description", "quantity", "unitMinor", "taxCategory", "providerTaxCodes"]);
+  const lineItems = value.lineItems.map((line): PhisPaymentLineItem => {
+    requireKeys(line, ["reference", "description", "quantity", "unitMinor", "taxCategory", "providerTaxCodes", "product", "payee"]);
     requirePhisPaymentReference(line.reference); requireText(line.description); requirePhisPaymentMinor(line.unitMinor);
     requireOneOf(line.taxCategory, PHIS_PAYMENT_TAX_CATEGORIES);
     if (references.has(line.reference) || !Number.isInteger(line.quantity) || (line.quantity as number) < 1 || (line.quantity as number) > PHIS_PAYMENT_MAX_LINE_QUANTITY) invalid();
@@ -286,8 +309,13 @@ export function validatePhisPaymentPricing(value: unknown, amount: PhisPaymentMo
       providerTaxCodes = {};
       for (const [key, code] of Object.entries(line.providerTaxCodes)) { requirePhisPaymentReference(key); requirePhisPaymentReference(code); providerTaxCodes[key] = code; }
     }
+    // A product id of the directory's spelling, or none; whether the Site still lists it is not the payment's question.
+    if (line.product !== null && !isPhisProductId(line.product)) invalid();
+    // The consumer's own reference for whose money the line is; opaque to Core.
+    if (line.payee !== null) requirePhisPaymentReference(line.payee);
     gross += BigInt(line.quantity as number) * BigInt(line.unitMinor);
-    return { reference: line.reference, description: line.description, quantity: line.quantity as number, unitMinor: line.unitMinor, taxCategory: line.taxCategory, providerTaxCodes };
+    return { reference: line.reference, description: line.description, quantity: line.quantity as number, unitMinor: line.unitMinor, taxCategory: line.taxCategory,
+      providerTaxCodes, product: line.product, payee: line.payee as string | null };
   });
   let shipping: { minor: string; taxCategory: "shipping" } | null = null;
   if (value.shipping !== null) {
@@ -307,7 +335,24 @@ export function validatePhisPaymentPricing(value: unknown, amount: PhisPaymentMo
   });
   requirePhisPaymentMinor(gross.toString());
   if (reductions > gross || (gross - reductions).toString() !== amount.minor) invalid();
-  return { basis: value.basis, tax: value.tax, lineItems, shipping, discounts, promotionCodes: value.promotionCodes, customer: validatePhisPaymentCustomerDetails(value.customer) };
+  const customer = validatePhisPaymentCustomerDetails(value.customer);
+  if (value.tax === "stated") {
+    // A code entered on the Provider's page would change the taxed base after the tax was stated; who was taxed is required.
+    if (value.promotionCodes !== "none" || customer === null) invalid();
+    return { basis: value.basis, tax: "stated", lineItems, shipping, discounts, promotionCodes: "none", customer,
+      taxes: validatePhisPaymentStatedTaxes(value.taxes, options.recurring === true) };
+  }
+  return { basis: value.basis, tax: value.tax, lineItems, shipping, discounts, promotionCodes: value.promotionCodes, customer };
+}
+
+/** The tax a payment under `stated` names (`PhisPaymentStatedTaxes`); the calculation may be `null` only where `recurring`. */
+function validatePhisPaymentStatedTaxes(value: unknown, recurring: boolean): PhisPaymentStatedTaxes {
+  requireKeys(value, ["profileKey", "calculationId", "businessTaxIds"]);
+  if (typeof value.profileKey !== "string" || !/^[a-z0-9][a-z0-9._-]{0,63}$/.test(value.profileKey)) invalid();
+  if (value.calculationId === null) { if (!recurring) invalid(); }
+  else requirePhisPaymentReference(value.calculationId);
+  requireOneOf(value.businessTaxIds, ["charge", "reverse-charge"]);
+  return { profileKey: value.profileKey as string, calculationId: value.calculationId as string | null, businessTaxIds: value.businessTaxIds };
 }
 
 export function phisPaymentPricingSelector(pricing: PhisPaymentPricing): PhisPaymentPricingSelector {
@@ -467,7 +512,7 @@ function validatePricingFeatures(value: unknown): PhisPaymentPricingFeatures {
   if (!value.bases.includes("final") || !value.tax.includes("none") || new Set(value.bases).size !== value.bases.length || new Set(value.tax).size !== value.tax.length
     || !Number.isInteger(value.maxDiscounts) || (value.maxDiscounts as number) < 0 || (value.maxDiscounts as number) > PHIS_PAYMENT_MAX_DISCOUNTS) invalid();
   const flags = requireFlags(value.flags, PhisPaymentPricingFeatureFlag.CollectsCustomerDetails | PhisPaymentPricingFeatureFlag.CollectsTaxIds
-    | PhisPaymentPricingFeatureFlag.TakesCustomerDetails);
+    | PhisPaymentPricingFeatureFlag.TakesCustomerDetails | PhisPaymentPricingFeatureFlag.SplitsAmongPayees);
   requireOneOf(value.promotionCodes, ["none", "alone", "with-discounts"]);
   // Present exactly when the method sells as Merchant of Record: a consumer offers no more than it states.
   const merchantOfRecord = value.tax.includes("merchant-of-record")
@@ -475,6 +520,31 @@ function validatePricingFeatures(value: unknown): PhisPaymentPricingFeatures {
     : value.merchantOfRecord === null ? null : invalid();
   return { bases: [...value.bases] as PhisPaymentPricingFeatures["bases"], tax: [...value.tax] as PhisPaymentPricingFeatures["tax"], maxDiscounts: value.maxDiscounts as number,
     promotionCodes: value.promotionCodes, flags, merchantOfRecord };
+}
+
+/**
+ * Whom and how much one method charges in the probed currency (`PhisPaymentMethodReach`): ISO countries, each
+ * once, or `null` for no stated limit -- an empty list would be a method that takes nobody; the two bounds
+ * as minor units, `null` where unstated, the smallest no larger than the largest.
+ */
+function validateMethodReach(value: unknown): PhisPaymentMethodReach {
+  requireKeys(value, ["customerCountries", "minMinor", "maxMinor"], false);
+  let customerCountries: string[] | null = null;
+  if (value.customerCountries !== null) {
+    requireList(value.customerCountries, 250);
+    for (const country of value.customerCountries) if (typeof country !== "string" || !/^[A-Z]{2}$/.test(country)) invalid();
+    if (value.customerCountries.length === 0 || new Set(value.customerCountries).size !== value.customerCountries.length) invalid();
+    customerCountries = [...value.customerCountries] as string[];
+  }
+  if (value.minMinor !== null) requirePhisPaymentMinor(value.minMinor);
+  if (value.maxMinor !== null) requirePhisPaymentMinor(value.maxMinor, true);
+  if (value.minMinor !== null && value.maxMinor !== null && BigInt(value.minMinor) > BigInt(value.maxMinor)) invalid();
+  return { customerCountries, minMinor: value.minMinor as string | null, maxMinor: value.maxMinor as string | null };
+}
+
+/** Whether a method's reach takes this amount (in the probed currency); the countries are the consumer's to check. */
+export function phisPaymentReachTakes(reach: PhisPaymentMethodReach, minor: string): boolean {
+  return (reach.minMinor === null || BigInt(minor) >= BigInt(reach.minMinor)) && (reach.maxMinor === null || BigInt(minor) <= BigInt(reach.maxMinor));
 }
 
 /** Where and what a Provider sells as Merchant of Record: ISO countries, admitted categories, what a business's VAT id does. */
@@ -515,7 +585,7 @@ function validateAdditions(value: unknown): PhisPaymentAddition[] {
 
 /** A normalized copy of observed totals; the policy rules are checked by `validatePhisPaymentObservation`. */
 export function normalizePhisPaymentTotals(value: PhisPaymentObservedTotals, frozenAt: string | null): PhisPaymentTotals {
-  requireKeys(value, ["total", "additions", "customer", "presentment"], false);
+  requireKeys(value, ["total", "additions", "customer", "presentment", "instrumentCountry"], false);
   requireKeys(value.total, ["currency", "minor"], false); requirePhisPaymentMinor(value.total.minor);
   if (typeof value.total.currency !== "string") invalid();
   // What the customer saw in their own currency: informational, never part of a sum, never the payment's currency.
@@ -526,8 +596,10 @@ export function normalizePhisPaymentTotals(value: PhisPaymentObservedTotals, fro
     if (value.presentment.currency === value.total.currency) invalid();
     presentment = { currency: value.presentment.currency, minor: value.presentment.minor };
   }
+  // Location evidence the Provider reports (a card's issuing country); it never decides anything.
+  if (value.instrumentCountry !== null && (typeof value.instrumentCountry !== "string" || !/^[A-Z]{2}$/.test(value.instrumentCountry))) invalid();
   return { total: { currency: value.total.currency, minor: value.total.minor }, additions: validateAdditions(value.additions),
-    customer: validatePhisPaymentCustomerDetails(value.customer, false), presentment, frozenAt };
+    customer: validatePhisPaymentCustomerDetails(value.customer, false), presentment, instrumentCountry: value.instrumentCountry, frozenAt };
 }
 
 export function copyPhisPaymentAdditions(value: readonly PhisPaymentAddition[] | null): PhisPaymentAddition[] | null {
@@ -554,6 +626,7 @@ function validateObservedTotals(previous: PhisPayment, observation: PhisPaymentP
     for (const addition of totals.additions) {
       if (addition.kind === "tax") {
         const inclusiveTax = (addition.flags & PhisPaymentAdditionFlag.Inclusive) !== 0;
+        // Under `stated` the tax is the merchant's, charged as Core stated it; under `merchant-of-record` the Provider's.
         if (pricing.tax === "none" || inclusiveTax !== (pricing.basis === "final")
           || addition.collectedBy !== (pricing.tax === "merchant-of-record" ? "provider" : "merchant")) invalid();
         if (inclusiveTax) inclusive += BigInt(addition.minor); else exclusiveTax += BigInt(addition.minor);
@@ -574,8 +647,8 @@ function validateObservedTotals(previous: PhisPayment, observation: PhisPaymentP
   }
   if (previous.totals?.frozenAt) {
     const { frozenAt: _frozenAt, ...frozen } = previous.totals;
-    // `presentment` is informational and may arrive after the total became binding; the binding parts may not move.
-    const { presentment: _presentment, ...binding } = frozen;
+    // `presentment` and `instrumentCountry` are informational and may arrive after the total became binding; the binding parts may not move.
+    const { presentment: _presentment, instrumentCountry: _instrumentCountry, ...binding } = frozen;
     if (!isDeepStrictEqual(binding, { total: totals.total, additions: totals.additions, customer: totals.customer })) invalid();
   }
   return BigInt(totals.total.minor);

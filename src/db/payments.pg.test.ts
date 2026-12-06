@@ -1,9 +1,9 @@
 import { randomUUID } from "node:crypto";
 import { readFile } from "node:fs/promises";
 import { afterAll, beforeAll, describe, expect, it, vi } from "vitest";
-import { PhisPaymentAdditionFlag, PhisPaymentFlag, type PhisPaymentPricing, type PhisPaymentProfileDraft, type PhisPaymentProviderCommand, type PhisPaymentProviderExecution,
+import { PhisPaymentAdditionFlag, PhisPaymentFlag, type PhisPaymentMethodReach, type PhisPaymentPricing, type PhisPaymentProfileDraft, type PhisPaymentProviderCommand, type PhisPaymentProviderExecution,
   type PhisPaymentProviderObservation, type PhisPaymentProviderV1 } from "@phis/contracts/payments";
-import { TEST_ALL_METHOD_FLAGS, TEST_CURRENCY_FEATURES, testPricingFeatures } from "../../test/payment-features.ts";
+import { TEST_ALL_METHOD_FLAGS, TEST_CURRENCY_FEATURES, TEST_OPEN_REACH, testPricingFeatures } from "../../test/payment-features.ts";
 import { PhisPaymentEngine } from "@/lib/payments/engine";
 import { PHIS_PAYMENT_KNOCK_REPEATS } from "@/lib/constants/payments";
 import { logRuntimeEvent } from "@/lib/log";
@@ -31,10 +31,14 @@ class FakeProvider implements PhisPaymentProviderV1 {
   entered: (() => void) | null = null;
   checkoutExpiry: { minSeconds: number; maxSeconds: number } | null = null;
   lastCreate: Extract<PhisPaymentProviderCommand, { action: "create" }> | null = null;
+  /** What the card takes in the probed currency; open unless a test bounds it. */
+  reach: PhisPaymentMethodReach = { ...TEST_OPEN_REACH };
   async probe() { return { merchantIdentity: "acct_test", mode: "test" as const, methods: [{ methodKey: "card", title: "Test card",
     features: { captureModes: ["automatic", "manual"] as const, checkoutKinds: ["redirect"] as const, flags: TEST_ALL_METHOD_FLAGS,
-      pricing: testPricingFeatures({ bases: ["final", "net"], tax: ["none", "provider"], maxDiscounts: 1, promotionCodes: "alone", collectsCustomerDetails: true }),
-      currency: TEST_CURRENCY_FEATURES, checkoutExpiry: this.checkoutExpiry } }] }; }
+      // Tax on top of the lines is the Provider's only where it sells as Merchant of Record; the merchant's own is stated (`taxes:v1`).
+      pricing: testPricingFeatures({ bases: ["final", "net"], tax: ["none", "merchant-of-record"], maxDiscounts: 1, promotionCodes: "alone", collectsCustomerDetails: true,
+        merchantOfRecord: { countries: ["CH", "DE"], taxCategories: ["general"], businessTaxIds: ["charge"] } }),
+      currency: TEST_CURRENCY_FEATURES, checkoutExpiry: this.checkoutExpiry, reach: this.reach } }] }; }
   async execute(command: PhisPaymentProviderCommand): Promise<PhisPaymentProviderExecution> {
     this.calls[command.action] = (this.calls[command.action] ?? 0) + 1;
     if (command.action === "create") this.lastCreate = structuredClone({ ...command, signal: undefined }) as unknown as typeof this.lastCreate;
@@ -44,7 +48,7 @@ class FakeProvider implements PhisPaymentProviderV1 {
       state = { binding: { reference: `remote-${command.paymentId}`, data: { id: command.paymentId } }, merchantIdentity: "acct_test", mode: "test",
         status: "awaiting_customer", amount: command.amount, authorizedMinor: "0", capturedMinor: "0", authorizationExpiresAt: null,
         // A fixed-total policy knows its total at once; a line-item policy learns it from the customer's location.
-        totals: "lineItems" in command.pricing ? null : { total: command.amount, additions: [], customer: null, presentment: null },
+        totals: "lineItems" in command.pricing ? null : { total: command.amount, additions: [], customer: null, presentment: null, instrumentCountry: null },
         checkout: { kind: "redirect", url: "https://provider.example/checkout#provider-fragment", expiresAt: null }, refunds: [] };
       this.states.set(command.paymentId, state);
     }
@@ -97,7 +101,7 @@ describe("durable Payment execution", () => {
     for (const selected of [site, otherSite]) {
       const policy = { roles: [], jobs: [], events: [] };
       const profile = await writePhisPaymentProfile(pool, selected.id, providerBinding.addonId, {
-        key: "sandbox", providerKey: "@pgtest/payment-provider/test", mode: "test", credentialReferences: {}, grants: [CONSUMER, OTHER_CONSUMER].map(consumerAddonId => ({
+        key: "sandbox", providerKey: "@pgtest/payment-provider/test", mode: "test", credentialReferences: {}, observers: [], grants: [CONSUMER, OTHER_CONSUMER].map(consumerAddonId => ({
           consumerAddonId, operations: ["read", "create", "complete", "refresh", "capture", "cancel", "refund"], merchantActions: { capture: policy, cancel: policy, refund: policy },
         })),
       }, false);
@@ -125,11 +129,13 @@ describe("durable Payment execution", () => {
   }
   function input(overrides = {}) { return { profileKey: "sandbox", reference: randomUUID(), idempotencyKey: randomUUID(), amount: { currency: "CHF", minor: "1990" },
     pricing: { basis: "final", tax: "none" } as PhisPaymentPricing, description: "Test purchase", captureMode: "automatic" as const, methodKey: "card", checkoutKind: "redirect" as const, returnPath: "/return", ...overrides }; }
-  const netPricing: PhisPaymentPricing = { basis: "net", tax: "provider", promotionCodes: "provider", customer: null,
-    lineItems: [{ reference: "sku-1", description: "Widget", quantity: 2, unitMinor: "1000", taxCategory: "general", providerTaxCodes: null }],
+  const netPricing: PhisPaymentPricing = { basis: "net", tax: "merchant-of-record", promotionCodes: "provider", customer: null,
+    lineItems: [{ reference: "sku-1", description: "Widget", quantity: 2, unitMinor: "1000", taxCategory: "general", providerTaxCodes: null, product: null, payee: null }],
     shipping: { minor: "500", taxCategory: "shipping" }, discounts: [{ reference: "promo-spring", label: "Spring sale", minor: "500" }] };
   const addition = (kind: "tax" | "shipping" | "discount", minor: string, patch = {}) => ({ kind, minor, label: kind,
-    flags: kind === "shipping" ? PhisPaymentAdditionFlag.Inclusive : 0, rate: null, jurisdiction: null, collectedBy: "merchant" as const, code: null, ...patch });
+    flags: kind === "shipping" ? PhisPaymentAdditionFlag.Inclusive : 0, rate: null, jurisdiction: null, collectedBy: "merchant" as "merchant" | "provider", code: null, ...patch });
+  /** The tax a Merchant of Record adds and owes. */
+  const mor = (minor: string, patch = {}) => addition("tax", minor, { collectedBy: "provider", ...patch });
   async function captured() {
     const api = await service(); const result = await api.create(input()); const state = remote.states.get(result.payment.id)!;
     state.status = "captured"; state.capturedMinor = "1990"; state.checkout = null;
@@ -414,10 +420,10 @@ describe("durable Payment execution", () => {
     });
   });
   it("lists only methods whose pricing features cover the requested policy", async () => {
-    const api = await service(); const selector = { basis: "net" as const, tax: "provider" as const, discounts: 1, promotionCodes: "none" as const };
+    const api = await service(); const selector = { basis: "net" as const, tax: "merchant-of-record" as const, discounts: 1, promotionCodes: "none" as const };
     const base = { profileKey: "sandbox", amount: { currency: "CHF", minor: "2000" }, captureMode: "automatic" as const, checkoutKind: "redirect" as const };
     expect(await api.listMethods({ ...base, pricing: selector })).toHaveLength(1);
-    for (const unsupported of [{ tax: "merchant-of-record" as const }, { discounts: 2 }, { promotionCodes: "provider" as const }]) {
+    for (const unsupported of [{ tax: "stated" as const }, { discounts: 2 }, { promotionCodes: "provider" as const }]) {
       expect(await api.listMethods({ ...base, pricing: { ...selector, ...unsupported } })).toEqual([]);
     }
     await expect(api.create(input({ amount: { currency: "CHF", minor: "2000" }, pricing: netPricing }))).rejects.toMatchObject({ code: "method_unavailable" });
@@ -437,47 +443,59 @@ describe("durable Payment execution", () => {
     const customer = { country: "CH", postalCode: "8000", region: null, addressSource: "billing" as const, taxIds: [],
       name: "Ada Muster", line1: "Bahnhofstrasse 1", line2: null, city: "Zürich" };
     state.totals = { total: { currency: "CHF", minor: "2162" }, customer, additions: [
-      addition("tax", "162", { label: "MwSt", rate: "8.1", jurisdiction: "CH" }), addition("shipping", "500"), addition("discount", "500", { code: "promo-spring" }),
-    ], presentment: null };
+      mor("162", { label: "MwSt", rate: "8.1", jurisdiction: "CH" }), addition("shipping", "500"), addition("discount", "500", { code: "promo-spring" }),
+    ], presentment: null, instrumentCountry: null };
     await api.refresh(id); expect((await api.get(id))!.totals).toMatchObject({ total: { minor: "2162" }, frozenAt: null, customer });
     state.status = "captured"; state.capturedMinor = "2162"; state.checkout = null;
     await api.refresh(id);
     const captured = (await api.get(id))!; expect(captured.capturedMinor).toBe("2162"); expect(captured.totals!.frozenAt).not.toBeNull();
     // Consistent arithmetic, but the bound total may not move any more.
-    state.totals = { ...state.totals, total: { currency: "CHF", minor: "2161" }, additions: [addition("tax", "161"), addition("shipping", "500"), addition("discount", "500", { code: "promo-spring" })] };
+    state.totals = { ...state.totals, total: { currency: "CHF", minor: "2161" }, additions: [mor("161"), addition("shipping", "500"), addition("discount", "500", { code: "promo-spring" })] };
     await expect(api.refresh(id)).rejects.toMatchObject({ code: "provider_unavailable" });
     expect((await api.get(id))!.totals!.total.minor).toBe("2162");
     // The customer details are bound with it, the name and address lines included.
-    state.totals = captured.totals && { total: captured.totals.total, additions: captured.totals.additions, customer: { ...customer, city: "Bern" }, presentment: null };
+    state.totals = captured.totals && { total: captured.totals.total, additions: captured.totals.additions, customer: { ...customer, city: "Bern" }, presentment: null, instrumentCountry: null };
     await expect(api.refresh(id)).rejects.toMatchObject({ code: "provider_unavailable" });
     expect((await api.get(id))!.totals!.customer).toEqual(customer);
     // What the customer saw in their own currency may arrive after the total bound: informational, never compared.
-    state.totals = captured.totals && { total: captured.totals.total, additions: captured.totals.additions, customer: captured.totals.customer, presentment: { currency: "EUR", minor: "2290" } };
+    state.totals = captured.totals && { total: captured.totals.total, additions: captured.totals.additions, customer: captured.totals.customer, presentment: { currency: "EUR", minor: "2290" },
+      instrumentCountry: null };
     await api.refresh(id);
     expect((await api.get(id))!.totals).toMatchObject({ total: { minor: "2162" }, presentment: { currency: "EUR", minor: "2290" } });
+    // So may the card's issuing country: location evidence, never part of what binds.
+    state.totals = { ...state.totals!, instrumentCountry: "DE" };
+    await api.refresh(id);
+    expect((await api.get(id))!.totals).toMatchObject({ total: { minor: "2162" }, instrumentCountry: "DE" });
     // A presentment in the payment's own currency is no conversion and is refused.
     state.totals = { ...state.totals!, presentment: { currency: "CHF", minor: "2162" } };
     await expect(api.refresh(id)).rejects.toMatchObject({ code: "provider_unavailable" });
     state.totals = { ...state.totals, presentment: null };
     const refund = await api.refund({ paymentId: id, idempotencyKey: randomUUID(), minor: "1081", reason: "Half" });
-    state.refunds[0]!.additions = [addition("tax", "81", { label: "MwSt" })];
-    await api.refresh(id); expect((await api.getRefund(refund.refund!.id))!.additions).toEqual([addition("tax", "81", { label: "MwSt" })]);
+    state.refunds[0]!.additions = [mor("81", { label: "MwSt" })];
+    await api.refresh(id); expect((await api.getRefund(refund.refund!.id))!.additions).toEqual([mor("81", { label: "MwSt" })]);
+    expect((await api.getRefund(refund.refund!.id))!.taxTransactionId).toBeNull();
+    // How a refund's tax is reversed is asked only under `stated`.
+    await expect(api.refund({ paymentId: id, idempotencyKey: randomUUID(), minor: "100", reason: "Tax", tax: "all" })).rejects.toMatchObject({ code: "invalid_input" });
   });
   it("refuses additions the policy did not allow, missing stated discounts and settled funds without a total", async () => {
     const api = await service();
     const fixed = await api.create(input()); const fixedState = remote.states.get(fixed.payment.id)!;
-    fixedState.totals = { total: { currency: "CHF", minor: "2151" }, additions: [addition("tax", "161")], customer: null, presentment: null };
+    fixedState.totals = { total: { currency: "CHF", minor: "2151" }, additions: [mor("161")], customer: null, presentment: null, instrumentCountry: null };
     await expect(api.refresh(fixed.payment.id)).rejects.toMatchObject({ code: "provider_unavailable" });
     const pricing = { ...netPricing, promotionCodes: "none" as const };
     const result = await api.create(input({ amount: { currency: "CHF", minor: "2000" }, pricing })); const state = remote.states.get(result.payment.id)!;
     const shipping = addition("shipping", "500"); const stated = addition("discount", "500", { code: "promo-spring" });
     for (const totals of [
-      { total: { currency: "CHF", minor: "2000" }, additions: [shipping], customer: null, presentment: null },
-      { total: { currency: "CHF", minor: "1900" }, additions: [shipping, stated, addition("discount", "100", { code: "WELCOME" })], customer: null, presentment: null },
-      { total: { currency: "CHF", minor: "2162" }, additions: [addition("tax", "162", { flags: PhisPaymentAdditionFlag.Inclusive }), shipping, stated], customer: null, presentment: null },
-      { total: { currency: "CHF", minor: "2162" }, additions: [addition("tax", "162", { collectedBy: "provider" }), shipping, stated], customer: null, presentment: null },
-      { total: { currency: "CHF", minor: "2163" }, additions: [addition("tax", "162"), shipping, stated], customer: null, presentment: null },
-    ]) {
+      { total: { currency: "CHF", minor: "2000" }, additions: [shipping], customer: null, presentment: null, instrumentCountry: null },
+      { total: { currency: "CHF", minor: "1900" }, additions: [shipping, stated, addition("discount", "100", { code: "WELCOME" })], customer: null, presentment: null, instrumentCountry: null },
+      { total: { currency: "CHF", minor: "2162" }, additions: [mor("162", { flags: PhisPaymentAdditionFlag.Inclusive }), shipping, stated], customer: null, presentment: null, instrumentCountry: null },
+      // Under Merchant of Record the Provider owes the tax; a tax the merchant collects is not its to add.
+      { total: { currency: "CHF", minor: "2162" }, additions: [addition("tax", "162"), shipping, stated], customer: null, presentment: null, instrumentCountry: null },
+      { total: { currency: "CHF", minor: "2163" }, additions: [mor("162"), shipping, stated], customer: null, presentment: null, instrumentCountry: null },
+      // The card's country is evidence spelled as ISO, or null; it must be stated.
+      { total: { currency: "CHF", minor: "2162" }, additions: [mor("162"), shipping, stated], customer: null, presentment: null, instrumentCountry: "che" },
+      { total: { currency: "CHF", minor: "2162" }, additions: [mor("162"), shipping, stated], customer: null, presentment: null },
+    ] as PhisPaymentProviderObservation["totals"][]) {
       state.totals = totals; await expect(api.refresh(result.payment.id)).rejects.toMatchObject({ code: "provider_unavailable" });
       expect((await api.get(result.payment.id))!.totals).toBeNull();
     }
@@ -535,7 +553,7 @@ describe("durable Payment execution", () => {
     const pool = await requirePhiTestDatabase();
     const policy = { roles: [], jobs: [], events: [] };
     let profile = await writePhisPaymentProfile(pool, site.id, providerBinding.addonId, {
-      key: "reach", providerKey: "@pgtest/payment-provider/test", mode: "test", credentialReferences: {},
+      key: "reach", providerKey: "@pgtest/payment-provider/test", mode: "test", credentialReferences: {}, observers: [],
       grants: [{ consumerAddonId: CONSUMER, operations: ["read"], merchantActions: { capture: policy, cancel: policy, refund: policy, profileRefresh: policy } }],
     }, false);
     const asked: { currency: string; tax: string; usage: string | undefined }[] = [];
@@ -547,12 +565,12 @@ describe("durable Payment execution", () => {
       if (failing) throw new Error("Provider is unavailable");
       const merchant = input.pricing.tax === "merchant-of-record";
       return { merchantIdentity: "acct_test", mode: "test" as const, methods: [
-        { methodKey: "card", title: "Card", features: { captureModes: ["automatic"], checkoutKinds: ["redirect"], flags: 14, currency: TEST_CURRENCY_FEATURES,
+        { methodKey: "card", title: "Card", features: { captureModes: ["automatic"], checkoutKinds: ["redirect"], flags: 14, currency: TEST_CURRENCY_FEATURES, reach: TEST_OPEN_REACH,
           collection: { automatic: null, paymentRequest: every, providerManaged: null },
           pricing: testPricingFeatures({ tax: ["none", "merchant-of-record"], collectsCustomerDetails: true,
             merchantOfRecord: { countries, taxCategories: ["digital-goods"], businessTaxIds: ["charge"] } }) } },
         ...(merchant ? [] : [{ methodKey: "local", title: "Local", features: { captureModes: ["automatic"], checkoutKinds: ["redirect"], flags: 14, currency: TEST_CURRENCY_FEATURES,
-          pricing: testPricingFeatures() } }]),
+          reach: { customerCountries: ["CH"], minMinor: "50", maxMinor: "500000" }, pricing: testPricingFeatures() } }]),
       ] };
     } } as unknown as PhisPaymentProviderV1;
     const engine = (unauthenticated = false, merchant = true) => new PhisPaymentEngine({ pool, scope: { siteId: site.id, siteKey: site.key, consumerAddonId: CONSUMER },
@@ -587,6 +605,9 @@ describe("durable Payment execution", () => {
       ["EUR", ["final/none", "final/merchant-of-record"]], ["CHF", ["final/none", "final/merchant-of-record"]]]);
     expect(refreshed[1]!.policies[1]!.merchantOfRecord?.countries).toEqual(["CH", "DE", "FR"]);
     expect(refreshed[1]!.policies[0]!.collection).toEqual({ automatic: null, paymentRequest: every, providerManaged: null });
+    // The policy's reach joins its methods': the card states no limit, so neither does the policy; under merchant-of-record only the card is there.
+    expect(refreshed[1]!.policies[0]!.reach).toEqual({ customerCountries: null, minMinor: null, maxMinor: null });
+    expect(refreshed[1]!.policies[1]!.reach).toEqual(TEST_OPEN_REACH);
     profile = (await readPhisPaymentProfile(pool, site.id, "reach"))!;
     expect(Object.keys(profile.features!).sort()).toEqual(["CHF", "EUR"]);
     expect(profile.revision).toBe(2);
@@ -616,7 +637,7 @@ describe("durable Payment execution", () => {
     const pool = await requirePhiTestDatabase();
     const policy = { roles: [], jobs: [], events: [] };
     const merchantActions = { capture: policy, cancel: policy, refund: policy };
-    const draft = (key: string, grants: unknown[]) => ({ key, providerKey: "@pgtest/payment-provider/test", mode: "test" as const, credentialReferences: {}, grants } as PhisPaymentProfileDraft);
+    const draft = (key: string, grants: unknown[]) => ({ key, providerKey: "@pgtest/payment-provider/test", mode: "test" as const, credentialReferences: {}, observers: [], grants } as PhisPaymentProfileDraft);
     await writePhisPaymentProfile(pool, site.id, providerBinding.addonId, draft("list-b", [{ consumerAddonId: CONSUMER, operations: ["read", "create"], merchantActions }]), false);
     await writePhisPaymentProfile(pool, site.id, providerBinding.addonId, draft("list-a", [{ consumerAddonId: "@pgtest/other-consumer", operations: ["read"], merchantActions },
       { consumerAddonId: CONSUMER, operations: ["read"], merchantActions }]), false);
@@ -637,6 +658,89 @@ describe("durable Payment execution", () => {
     await expect(engine(true).listProfiles()).rejects.toMatchObject({ code: "forbidden" });
     await writePhisPaymentProfile(pool, site.id, providerBinding.addonId, draft("list-b", [{ consumerAddonId: CONSUMER, operations: ["read", "create"], merchantActions }]), true);
     expect((await engine(false).listProfiles()).find(entry => entry.profileKey === "list-b")?.state).toBe("disabled");
+  });
+  it("names its consumer, carries no tax transaction, hands the Provider no stated tax, and refuses stated until Core calculates tax", async () => {
+    const api = await service(); remote.lastCreate = null;
+    const result = await api.create(input());
+    expect(result.payment).toMatchObject({ consumerAddonId: CONSUMER, taxTransactionId: null });
+    expect(remote.lastCreate).toMatchObject({ statedTaxes: null });
+    const customer = { country: "CH", postalCode: "8000", region: null, addressSource: "billing" as const, taxIds: [], name: null, line1: null, line2: null, city: null };
+    const stated = { ...netPricing, tax: "stated", promotionCodes: "none", customer, taxes: { profileKey: "ch-rates", calculationId: "calc-1", businessTaxIds: "charge" } } as PhisPaymentPricing;
+    remote.lastCreate = null;
+    await expect(api.create(input({ amount: { currency: "CHF", minor: "2000" }, pricing: stated }))).rejects.toMatchObject({ code: "tax_unavailable" });
+    expect(remote.lastCreate).toBeNull();
+  });
+  it("offers a method only for an amount its reach takes, at listing and at create", async () => {
+    const api = await service();
+    const base = { profileKey: "sandbox", captureMode: "automatic" as const, checkoutKind: "redirect" as const, pricing: { basis: "final" as const, tax: "none" as const, discounts: 0, promotionCodes: "none" as const } };
+    remote.reach = { customerCountries: ["CH"], minMinor: "50", maxMinor: "5000" };
+    try {
+      expect(await api.listMethods({ ...base, amount: { currency: "CHF", minor: "5000" } })).toHaveLength(1);
+      expect(await api.listMethods({ ...base, amount: { currency: "CHF", minor: "5001" } })).toEqual([]);
+      expect(await api.listMethods({ ...base, amount: { currency: "CHF", minor: "49" } })).toEqual([]);
+      expect((await api.listMethods({ ...base, amount: { currency: "CHF", minor: "1990" } }))[0]!.features.reach).toEqual(remote.reach);
+      await expect(api.create(input({ amount: { currency: "CHF", minor: "6000" } }))).rejects.toMatchObject({ code: "method_unavailable" });
+    } finally { remote.reach = { ...TEST_OPEN_REACH }; }
+  });
+  it("lets an observer read and hear of every payment of the profile it observes, and nothing else", async () => {
+    const pool = await requirePhiTestDatabase();
+    const OBSERVER = "@pgtest/payment-observer";
+    await pool.query(`INSERT INTO phis.server_addons (addon_id, package_name, package_version, server_abi, manifest_digest, release_build_id)
+      VALUES ($1, $1, '0.1.0', '^1', repeat('0', 64), 'pgtest') ON CONFLICT (addon_id) DO NOTHING`, [OBSERVER]);
+    await pool.query(`INSERT INTO phis.site_server_addons (site_id, addon_id, flags, configuration_status) VALUES ($1, $2, 1, 'ready')
+      ON CONFLICT (site_id, addon_id) DO UPDATE SET flags = 1, configuration_status = 'ready'`, [site.id, OBSERVER]);
+    try {
+      const mine = await (await service()).create(input());
+      const theirs = await (await service(site, OTHER_CONSUMER)).create(input());
+      const observer = await service(site, OBSERVER);
+      // Not yet granted: nothing to read, no profile named.
+      expect(await observer.get(mine.payment.id)).toBeNull();
+      await expect(observer.listPayments({ profileKey: "sandbox" })).rejects.toMatchObject({ code: "not_found" });
+      expect((await observer.listProfiles()).map(entry => entry.profileKey)).not.toContain("sandbox");
+
+      const profile = (await readPhisPaymentProfile(pool, site.id, "sandbox"))!;
+      await pool.query(`UPDATE phis.payment_profiles SET draft = jsonb_set(draft, '{observers}', $3::jsonb) WHERE site_id = $1 AND key = $2`,
+        [site.id, profile.key, JSON.stringify([{ observerAddonId: OBSERVER }])]);
+      expect((await observer.get(mine.payment.id))?.consumerAddonId).toBe(CONSUMER);
+      expect((await observer.get(theirs.payment.id))?.consumerAddonId).toBe(OTHER_CONSUMER);
+      expect((await observer.listProfiles()).map(entry => entry.profileKey)).toContain("sandbox");
+      // Reading is all: no command, no operation.
+      expect(await observer.getOperation(mine.operation.id)).toBeNull();
+      await expect(observer.cancel({ paymentId: mine.payment.id, idempotencyKey: randomUUID() })).rejects.toMatchObject({ code: "not_found" });
+
+      // Every consumer's payments, newest first, page by page; a consumer lists only its own.
+      const pages: string[] = [];
+      let cursor: string | null = null;
+      do {
+        const page: { payments: readonly { id: string; createdAt?: string }[]; cursor: string | null } = await observer.listPayments({ profileKey: "sandbox", cursor, limit: 1 });
+        pages.push(...page.payments.map(payment => payment.id)); cursor = page.cursor;
+      } while (cursor);
+      const { rows } = await pool.query<{ id: string }>("SELECT id::text AS id FROM phis.payments WHERE site_id = $1 AND profile_key = 'sandbox' ORDER BY created_at DESC, id DESC", [site.id]);
+      expect(pages).toEqual(rows.map(row => row.id));
+      const own = await (await service()).listPayments({ profileKey: "sandbox", limit: 100 });
+      expect(own.payments.every(payment => payment.consumerAddonId === CONSUMER)).toBe(true);
+      expect(own.payments.map(payment => payment.id)).toContain(mine.payment.id);
+      await expect(observer.listPayments({ profileKey: "sandbox", limit: 101 })).rejects.toMatchObject({ code: "invalid_input" });
+      await expect(observer.listPayments({ profileKey: "sandbox", cursor: "not-a-cursor" })).rejects.toMatchObject({ code: "invalid_input" });
+
+      // The payment facts reach the observer beside the consumer, once each.
+      await pool.query("DELETE FROM phis.addon_event_outbox WHERE site_id = $1 AND addon_id = $2", [site.id, OBSERVER]);
+      const changed = remote.states.get(theirs.payment.id)!; changed.status = "captured"; changed.capturedMinor = "1990"; changed.checkout = null;
+      await (await service(site, OTHER_CONSUMER)).refresh(theirs.payment.id);
+      const events = await pool.query<{ addon_id: string }>(`SELECT addon_id FROM phis.addon_event_outbox
+        WHERE site_id = $1 AND payment_id = $2 AND event = 'payment.changed' AND addon_id IN ($3, $4) AND created_at > NOW() - INTERVAL '1 minute'`, [site.id, theirs.payment.id, OBSERVER, OTHER_CONSUMER]);
+      expect(events.rows.filter(row => row.addon_id === OBSERVER)).toHaveLength(1);
+      expect(events.rows.some(row => row.addon_id === OTHER_CONSUMER)).toBe(true);
+
+      // Withdrawn, it reads nothing further.
+      await pool.query(`UPDATE phis.payment_profiles SET draft = jsonb_set(draft, '{observers}', '[]'::jsonb) WHERE site_id = $1 AND key = 'sandbox'`, [site.id]);
+      expect(await observer.get(theirs.payment.id)).toBeNull();
+    } finally {
+      await pool.query(`UPDATE phis.payment_profiles SET draft = jsonb_set(draft, '{observers}', '[]'::jsonb) WHERE site_id = $1 AND key = 'sandbox'`, [site.id]);
+      await pool.query("DELETE FROM phis.addon_event_outbox WHERE addon_id = $1", [OBSERVER]);
+      await pool.query("DELETE FROM phis.site_server_addons WHERE addon_id = $1", [OBSERVER]);
+      await pool.query("DELETE FROM phis.server_addons WHERE addon_id = $1", [OBSERVER]);
+    }
   });
   it("retired profiles reject new payments and preserve access to existing evidence", async () => {
     const api = await service(); const args = input(); const result = await api.create(args); const pool = await requirePhiTestDatabase();

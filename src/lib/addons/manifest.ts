@@ -13,6 +13,7 @@ import {
   PHIS_ADDON_MANIFEST_VERSION,
   PHIS_SITE_ACCESS,
   PhisAddonInstallationFlag,
+  PhisAddonSecretFlag,
   type PhisAddonApiRouteDescriptor,
   type PhisAddonDesiredState,
   type PhisAddonHookDescriptor,
@@ -703,6 +704,52 @@ export function validatePhisAddonManifest(
   }
   assertUnique(settingNames, "settings", issues);
 
+  /*
+   * The secrets this Add-on reads (`secrets`), as optional as `settings` and for the same reason: absent,
+   * it reads none, and `secrets.read` refuses every name. Stated, each is a name an operator can set, under
+   * the scope it is read in, with a line saying what it is; a name is unique per scope. A verified hook's
+   * secret is one of them, read per Site.
+   */
+  const secrets = Array.isArray(value.secrets) ? value.secrets : [];
+  if (value.secrets !== undefined && !Array.isArray(value.secrets)) {
+    issues.push("secrets must be an array when it is stated at all.");
+  }
+  const secretKeys: string[] = [];
+  for (const [index, secret] of secrets.entries()) {
+    const field = `secrets[${index}]`;
+    if (!isPhiRecord(secret)) {
+      issues.push(`${field} must be an object.`);
+      continue;
+    }
+    for (const key of Object.keys(secret)) {
+      if (!["name", "scope", "description", "flags"].includes(key)) issues.push(`${field}.${key} is not part of a secret; a secret states name, scope, description and flags.`);
+    }
+    const name = readString(secret.name, `${field}.name`, issues);
+    if (name && !SECRET_NAME_PATTERN.test(name)) {
+      issues.push(`${field}.name is not a secret name an operator could set.`);
+    }
+    if (secret.scope !== "site" && secret.scope !== "addon") {
+      issues.push(`${field}.scope must be site or addon.`);
+    }
+    if (typeof secret.description !== "string" || !secret.description.trim() || secret.description.length > 300
+      || /[\u0000-\u001f\u007f]/u.test(secret.description)) {
+      issues.push(`${field}.description must be one line of 1 to 300 characters.`);
+    }
+    if (!Number.isInteger(secret.flags) || (secret.flags as number) < 0 || ((secret.flags as number) & ~PhisAddonSecretFlag.Required) !== 0) {
+      issues.push(`${field}.flags carries a bit that is not a PhisAddonSecretFlag.`);
+    }
+    secretKeys.push(`${String(secret.scope)}:${name}`);
+  }
+  assertUnique(secretKeys, "secrets", issues);
+  if (value.secrets !== undefined) {
+    for (const [index, hook] of hooks.entries()) {
+      if (!isPhiRecord(hook) || !isPhiRecord(hook.verification) || typeof hook.verification.secret !== "string") continue;
+      if (!secretKeys.includes(`site:${hook.verification.secret}`)) {
+        issues.push(`hooks[${index}].verification.secret names ${hook.verification.secret}, which secrets does not declare with scope site.`);
+      }
+    }
+  }
+
   // The products this package carries: the draft a supplier would register, less what only a runtime
   // knows (a publisher, a picture, a gallery). The rules that need other rows -- a part exists -- are checked
   // where the product is registered at a Site.
@@ -1142,6 +1189,30 @@ export function validatePhisAddonManifest(
           issues.push("billing.issuedBy must be an array of other Add-ons' ids.");
         } else {
           assertUnique(value.billing.issuedBy as string[], "billing.issuedBy", issues);
+        }
+      }
+    }
+  }
+
+  /*
+   * What the Add-on asks of payments it did not create (`payments`): to observe the profiles the operator
+   * grants it, with the line the operator reads first. Reading is through `payments:v1`, so only with it.
+   */
+  if (value.payments !== undefined) {
+    if (!isPhiRecord(value.payments)) {
+      issues.push("payments must be an object when it is stated at all.");
+    } else {
+      for (const key of Object.keys(value.payments)) {
+        if (key !== "observe") issues.push(`payments.${key} is not part of payments; payments states observe.`);
+      }
+      if (value.payments.observe !== undefined) {
+        const observe = value.payments.observe;
+        if (!isPhiRecord(observe) || Object.keys(observe).some((key) => key !== "reason") || typeof observe.reason !== "string"
+          || !observe.reason.trim() || observe.reason.length > 300 || /[\u0000-\u001f\u007f]/u.test(observe.reason)) {
+          issues.push("payments.observe must be { reason } with one line of 1 to 300 characters.");
+        }
+        if (!requiredIds.includes(PHIS_CORE_CAPABILITIES.payments)) {
+          issues.push(`payments.observe is stated without requiring ${PHIS_CORE_CAPABILITIES.payments}, through which observed payments are read.`);
         }
       }
     }

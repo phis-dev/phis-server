@@ -253,8 +253,22 @@ export async function issuePhisBillingDocument(actor: PhisBillingActor, input: P
     periodIndex: input.subscription.periodIndex === null ? null : Number.isInteger(input.subscription.periodIndex) && input.subscription.periodIndex >= 0
       ? input.subscription.periodIndex : (() => { throw new PhisBillingError("invalid_input", "subscription.periodIndex is a period's index or null."); })(),
   };
+  /*
+   * A document never prints a tax the ledger does not hold: where any tax line is not zero it names the
+   * recorded tax transaction, whose taxes Core compares per jurisdiction and rate. This release records no
+   * tax yet (`taxes:v1` follows as a 0.10.x patch), so no transaction can be named: a merchant's document
+   * that prints tax is refused until then, and one without names none.
+   */
+  const taxTransactionId = input.taxTransactionId ?? null;
+  if (taxTransactionId !== null) {
+    throw new PhisBillingError("invalid_input", "taxTransactionId names no recorded tax: this Core records no tax yet.");
+  }
+  if (content.totals.taxes.some(entry => entry.tax.minor !== "0")) {
+    throw new PhisBillingError("invalid_input", "A document that prints tax names the recorded tax transaction (taxTransactionId).");
+  }
   const request = { kind: input.kind, series: input.series ?? null, number: ownNumber, label, subject: input.subject ?? null, consumerAddonId, reference,
-    issuedAt: input.issuedAt === undefined ? null : issuedAt, issuer: merchant, content, correctsId: input.correctsId ?? null, payment, subscription, file: input.file };
+    issuedAt: input.issuedAt === undefined ? null : issuedAt, issuer: merchant, content, correctsId: input.correctsId ?? null, payment, subscription,
+    taxTransactionId, file: input.file };
   const timeZone = await siteTimeZone(actor.siteId);
 
   const document = await withPoolTransaction(getPool(), async db => {
@@ -303,7 +317,7 @@ export async function issuePhisBillingDocument(actor: PhisBillingActor, input: P
         id: randomUUID(), kind: input.kind, number, label, issuer: merchant, source: { kind: "addon", addonId: issuer }, issuedAt,
         total: { ...content.totals.total }, presentment: null, status: input.file === "none" ? "available" : "pending", file: null, content,
         paymentState: input.kind === "invoice" || input.kind === "reminder" ? { state: "open", paidMinor: "0", at: issuedAt } : null,
-        subject: input.subject ?? null, consumerAddonId, reference, payment, subscription, correctsId: corrected?.record.id ?? null,
+        subject: input.subject ?? null, consumerAddonId, reference, payment, subscription, taxTransactionId, correctsId: corrected?.record.id ?? null,
         retainUntil: phisBillingRetainUntil(calendar.year), flags: 0, createdAt: new Date().toISOString(), version: 1,
       },
     };
@@ -477,6 +491,9 @@ export function phisProviderDocumentCollector(listeners: () => readonly string[]
             reference: subscription?.record.reference ?? payment.record.reference,
             payment: { paymentId: payment.record.id, refundId: task.refundId },
             subscription: subscription ? { subscriptionId: subscription.record.id, periodIndex: payment.record.periodIndex } : null,
+            // What the Provider's document prints is the payment's recorded tax (a sale), or its refund's (a reversal).
+            taxTransactionId: task.refundId === null ? payment.record.taxTransactionId
+              : refunds.find(refund => refund.record.id === task.refundId)?.record.taxTransactionId ?? null,
             correctsId: null, retainUntil: phisBillingRetainUntil(calendar.year), flags: 0, createdAt: new Date().toISOString(), version: 1,
           },
         };

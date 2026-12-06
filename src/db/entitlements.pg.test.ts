@@ -182,7 +182,7 @@ describe.skipIf(!configured)("entitlements", () => {
   it("does not count an entry that has ended or not yet started", async () => {
     const kind = await product("@pgtest/licenses:timed" as PhisProductId);
     await grant({ product: kind, startsAt: hours(-3), endsAt: hours(-1) });
-    expect(await stateOf(kind)).toEqual({ product: kind, flags: 0, quantity: null, until: null, via: [] });
+    expect(await stateOf(kind)).toEqual({ product: kind, flags: 0, quantity: null, until: null, paidUntil: null, via: [] });
     await grant({ product: kind, startsAt: hours(1), endsAt: hours(2) });
     expect((await stateOf(kind)).flags).toBe(0);
   });
@@ -304,7 +304,7 @@ describe.skipIf(!configured)("entitlements", () => {
     await grant({ product: locked, counted: true, quantity: 2 });
     expect(await stateOf(locked)).toMatchObject({ flags: PhisEntitlementStateFlag.Entitled, quantity: 2 });
     await moveProductsAsOperator(pool, { siteId: site.id, to: "locked", productId: locked, listeners: [] });
-    expect(await stateOf(locked)).toEqual({ product: locked, flags: 0, quantity: null, until: null, via: [] });
+    expect(await stateOf(locked)).toEqual({ product: locked, flags: 0, quantity: null, until: null, paidUntil: null, via: [] });
     const [entry] = await listEntitlements(pool, { siteId: site.id, subjectId, product: locked });
     expect(entry).toMatchObject({ standing: "product-locked", flags: 0 });
     await moveProductsAsOperator(pool, { siteId: site.id, to: "unlocked", productId: locked, listeners: [] });

@@ -1,6 +1,6 @@
 import "server-only";
 
-import type { PhisSecretsCapabilityV1 } from "./contract.ts";
+import type { PhisAddonSecretDescriptor, PhisSecretsCapabilityV1 } from "./contract.ts";
 import { buildPhiSecretReference } from "@/lib/secrets/reference";
 import { resolvePhiSecret } from "@/lib/secrets/resolver";
 
@@ -11,6 +11,10 @@ import { resolvePhiSecret } from "@/lib/secrets/resolver";
  * the binding makes another Add-on's secret unnameable, and the resolver's check catches a Core caller
  * that constructed the wrong owner. The two guard different mistakes.
  *
+ * Only what the manifest declares is read (`PhisAddonManifestV1.secrets`): a name and scope it does not
+ * state is refused before the store is asked, and a manifest that states none reads none. The operator
+ * learns from the manifest what to set, and an Add-on cannot quietly read a secret nobody was told of.
+ *
  * There is no writer, and there will not be one. An operator sets a secret with `phis secret set`; a
  * package able to write its own would be a package able to plant one, and the store would stop being
  * the operator's record of what they configured.
@@ -18,6 +22,8 @@ import { resolvePhiSecret } from "@/lib/secrets/resolver";
 export function buildPhisAddonSecretsCapability(input: {
   addonId: string;
   siteKey: string;
+  /** The manifest's `secrets`; absent reads none. */
+  declared: readonly PhisAddonSecretDescriptor[] | undefined;
 }): PhisSecretsCapabilityV1 {
   const owner = { kind: "addon", addonId: input.addonId } as const;
   return Object.freeze({
@@ -31,6 +37,9 @@ export function buildPhisAddonSecretsCapability(input: {
        */
       if (scope !== "site" && scope !== "addon") {
         throw new Error(`Secret scope must be "site" or "addon", not ${JSON.stringify(scope)}.`);
+      }
+      if (!(input.declared ?? []).some((secret) => secret.name === name && secret.scope === scope)) {
+        throw new Error(`${input.addonId} reads the ${scope} secret ${JSON.stringify(name)}, which its manifest does not declare (secrets).`);
       }
       const reference = buildPhiSecretReference({
         owner,

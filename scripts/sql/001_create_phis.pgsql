@@ -1044,6 +1044,9 @@ CREATE TABLE IF NOT EXISTS phis.user_sessions (
   revoked_at TIMESTAMPTZ NULL,
   ip_address INET NULL,
   user_agent VARCHAR(512) NULL,
+  -- The random id of the browser the session was signed in from (`phis_device` cookie). A completed
+  -- sign-in revokes the user's other live sessions with the same id; NULL never matches.
+  device_id UUID NULL,
   CONSTRAINT user_sessions_membership_fk
     FOREIGN KEY (user_id, site_id)
     REFERENCES phis.user_site_memberships (user_id, site_id)
@@ -2661,6 +2664,8 @@ CREATE TABLE IF NOT EXISTS phis.payments (
   FOREIGN KEY (site_id, profile_key) REFERENCES phis.payment_profiles(site_id, key) ON DELETE RESTRICT,
   UNIQUE (site_id, consumer_addon_id, id),
   CHECK (record->>'id' = id::text),
+  -- The record names its consumer (`PhisPayment.consumerAddonId`), which an observer reads; it is the column's.
+  CONSTRAINT payments_record_consumer_check CHECK (record->>'consumerAddonId' = consumer_addon_id),
   CHECK ((record->'amount'->>'minor') ~ '^[1-9][0-9]{0,15}$'),
   CHECK (jsonb_typeof(record->'pricing') = 'object'),
   -- The customer owes the validated total once the Provider reported one, and the base amount before.
@@ -2671,6 +2676,9 @@ CREATE TABLE IF NOT EXISTS phis.payments (
 );
 CREATE UNIQUE INDEX IF NOT EXISTS payments_remote_binding_idx
   ON phis.payments (site_id, profile_key, (binding->>'reference')) WHERE binding IS NOT NULL;
+-- A profile's payments, newest first (`listPayments`): an observer's every consumer's, a consumer's its own.
+CREATE INDEX IF NOT EXISTS payments_profile_listing_idx
+  ON phis.payments (site_id, profile_key, created_at DESC, id DESC);
 CREATE UNIQUE INDEX IF NOT EXISTS payments_active_reference_idx
   ON phis.payments (site_id, consumer_addon_id, (record->>'reference'))
   WHERE record->>'status' NOT IN ('failed','expired','canceled') OR ((record->>'flags')::int & 1) <> 0;
@@ -3130,6 +3138,23 @@ CREATE INDEX IF NOT EXISTS entitlements_ending_idx
   ON phis.entitlements (ends_at)
   WHERE ends_at IS NOT NULL AND ended_event_at IS NULL;
 
+-- A supplier's report on how far it delivered one entry (entitlements:v1 `reportDelivery`): one row per
+-- entry and product delivered -- the entry's own, or a part of the bundle the entry is on, reported by
+-- that part's supplier. `link` is `{ page, label }`, the page a Page reference and never a Site path.
+-- A report changes no answer: whether the entry counts stays its own.
+CREATE TABLE IF NOT EXISTS phis.entitlement_deliveries (
+  entitlement_id INT NOT NULL REFERENCES phis.entitlements(id) ON DELETE CASCADE,
+  product VARCHAR(255) NOT NULL,
+  state VARCHAR(10) NOT NULL,
+  link JSONB NULL,
+  reported_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+  PRIMARY KEY (entitlement_id, product),
+  CONSTRAINT entitlement_deliveries_state_check CHECK (state IN ('pending', 'delivered', 'failed')),
+  CONSTRAINT entitlement_deliveries_product_check CHECK (product ~ '^@[a-z0-9][a-z0-9._-]*/[a-z0-9][a-z0-9._-]*:[a-z][a-z0-9.-]*$'),
+  CONSTRAINT entitlement_deliveries_link_check CHECK (link IS NULL OR (jsonb_typeof(link) = 'object'
+    AND jsonb_typeof(link->'page') = 'string' AND jsonb_typeof(link->'label') = 'string'))
+);
+
 -- The Site operator allowing a source to write entitlements: for every product (flag 1) or for the
 -- products of the suppliers named. One row per source and Site. A supplier needs no row for its own
 -- `free` product.
@@ -3573,6 +3598,8 @@ CREATE TABLE IF NOT EXISTS phis.billing_documents (
   subscription_id UUID NULL REFERENCES phis.payment_subscriptions(id) ON DELETE RESTRICT,
   period_index INT NULL,
   corrects_id UUID NULL REFERENCES phis.billing_documents(id) ON DELETE RESTRICT,
+  -- The recorded tax it prints (`taxes:v1`): a sale for an invoice, a reversal for a credit note; NULL where none.
+  tax_transaction_id UUID NULL,
   -- A Provider's document: its own id for it, unique per Site and source.
   provider_reference VARCHAR(255) NULL,
   series_id UUID NULL REFERENCES phis.billing_number_series(id) ON DELETE RESTRICT,

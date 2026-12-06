@@ -8,7 +8,7 @@ const dependencies = vi.hoisted(() => ({ profile: null as unknown, payment: null
   role: false, admin: false, billing: false, transaction: vi.fn(async () => { throw new Error("authorized-reservation-boundary"); }) }));
 vi.mock("../db", () => ({ getPool: () => ({}) }));
 vi.mock("../../db/payments.mts", () => ({ listPhisPaymentProfilesGrantedTo: (...args: unknown[]) => dependencies.granted(...args as []), readPhisPayment: async () => dependencies.payment, readPhisPaymentProfile: async () => dependencies.profile,
-  readPhisPaymentOperation: async () => ({ record: { id: "operation-1", paymentId: "payment-1" } }), readPhisPaymentRefund: async () => ({ record: { id: "refund-1", paymentId: "payment-1" } }),
+  readPhisPaymentOperation: async () => ({ record: { id: "operation-1", paymentId: "payment-1" } }), readPhisPaymentRefund: async () => ({ record: { id: "refund-1", paymentId: "payment-1" }, consumerAddonId: (dependencies.payment as { consumerAddonId: string }).consumerAddonId }),
   readPhisPaymentStoredMethod: async () => ({ record: { id: "method-1", profileKey: "sandbox" } }) }));
 vi.mock("../../db/payment-subscriptions.mts", () => ({ readPhisPaymentSubscription: async () => ({ record: { id: "subscription-1", profileKey: "sandbox" } }) }));
 vi.mock("../db-transaction.ts", () => ({ withPoolTransaction: (...args: unknown[]) => dependencies.transaction(...args as []) }));
@@ -21,7 +21,7 @@ describe("Core-bound Payment merchant authority", () => {
     dependencies.admin = false; dependencies.role = false; dependencies.transaction.mockClear();
     const policy = { roles: ["merchant"], jobs: ["settle"], events: ["payment.changed"] };
     dependencies.profile = { key: "sandbox", siteId: 1, providerKey: "@test/provider/main", providerAddonId: "@test/provider", mode: "test",
-      credentialReferences: {}, merchantIdentity: "acct_test", revision: 1, enabled: true, retired: false, probedAt: "2026-10-04T00:00:00.000Z", features: {}, grants: [{ consumerAddonId: manifest.addonId, operations: ["read", "refund"], merchantActions: { capture: policy, cancel: policy, refund: policy } }] } as PhisPaymentProfile;
+      credentialReferences: {}, observers: [], merchantIdentity: "acct_test", revision: 1, enabled: true, retired: false, probedAt: "2026-10-04T00:00:00.000Z", features: {}, grants: [{ consumerAddonId: manifest.addonId, operations: ["read", "refund"], merchantActions: { capture: policy, cancel: policy, refund: policy } }] } as PhisPaymentProfile;
     dependencies.payment = { record: { id: "payment-1", profileKey: "sandbox", status: "captured" }, consumerAddonId: manifest.addonId, siteId: 1 } as PhisStoredPayment;
   });
   function capability(authority: PhisPaymentAuthority) {
@@ -76,7 +76,7 @@ describe("a profile's recorded features, the two operations a hook may call", ()
   ] };
   beforeEach(() => {
     dependencies.transaction.mockClear();
-    dependencies.profile = { key: "sandbox", siteId: 1, providerKey: "@test/provider/main", providerAddonId: "@test/provider", mode: "test", credentialReferences: {},
+    dependencies.profile = { key: "sandbox", siteId: 1, providerKey: "@test/provider/main", providerAddonId: "@test/provider", mode: "test", credentialReferences: {}, observers: [],
       merchantIdentity: "acct_test", revision: 1, enabled: true, retired: false, probedAt: "2026-11-22T08:00:00.000Z",
       features: { CHF: recording },
       grants: [{ consumerAddonId: manifest.addonId, operations: ["read", "method-read", "subscription-read", "settlement-read"],

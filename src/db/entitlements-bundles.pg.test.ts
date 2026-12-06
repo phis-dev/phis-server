@@ -3,7 +3,7 @@ import { afterAll, beforeAll, describe, expect, it } from "vitest";
 import type { Pool } from "pg";
 
 import { PhisProductFlag, type PhisProductId } from "@phis/contracts/products";
-import { PhisEntitlementStateFlag } from "@phis/contracts/entitlements";
+import { PhisEntitlementStateFlag, type PhisEntitlement } from "@phis/contracts/entitlements";
 
 import {
   closePhiTestPool,
@@ -24,8 +24,10 @@ import {
   readEntitlementState,
   readEntitlementStates,
   redeliverEntitlementChanged,
+  reportEntitlementDelivery,
   updateEntitlement,
 } from "./entitlements.mts";
+import { createPhiPageReference, type PhiPageReference } from "@phis/contracts/references";
 import { moveProductsAsOperator, registerProduct, setProductState } from "./products.mts";
 import { normalizePhisProductDraft } from "../lib/addons/product-draft.ts";
 
@@ -110,10 +112,10 @@ describe.skipIf(!configured)("entitlements through bundles", () => {
     const someone = await person();
     await someone.grant(bundle);
 
-    expect(await someone.state(part)).toEqual({ product: part, flags: PhisEntitlementStateFlag.Entitled, quantity: null, until: null, via: [bundle] });
-    expect(await someone.state(bundle)).toEqual({ product: bundle, flags: PhisEntitlementStateFlag.Entitled, quantity: null, until: null, via: [bundle] });
+    expect(await someone.state(part)).toEqual({ product: part, flags: PhisEntitlementStateFlag.Entitled, quantity: null, until: null, paidUntil: null, via: [bundle] });
+    expect(await someone.state(bundle)).toEqual({ product: bundle, flags: PhisEntitlementStateFlag.Entitled, quantity: null, until: null, paidUntil: null, via: [bundle] });
     // What the bundle does not contain it does not give.
-    expect(await someone.state(other)).toEqual({ product: other, flags: 0, quantity: null, until: null, via: [] });
+    expect(await someone.state(other)).toEqual({ product: other, flags: 0, quantity: null, until: null, paidUntil: null, via: [] });
     // Nobody else holds it.
     expect((await (await person()).state(part)).flags).toBe(0);
   });
@@ -148,7 +150,7 @@ describe.skipIf(!configured)("entitlements through bundles", () => {
 
     // A locked part is held through no bundle; the bundle itself still is.
     await moveProductsAsOperator(pool, { siteId: site.id, to: "locked", productId: part, listeners: [] });
-    expect(await someone.state(part)).toEqual({ product: part, flags: 0, quantity: null, until: null, via: [] });
+    expect(await someone.state(part)).toEqual({ product: part, flags: 0, quantity: null, until: null, paidUntil: null, via: [] });
     expect((await someone.state(bundle)).flags).toBe(PhisEntitlementStateFlag.Entitled);
     await moveProductsAsOperator(pool, { siteId: site.id, to: "unlocked", productId: part, listeners: [] });
     expect((await someone.state(part)).flags).toBe(PhisEntitlementStateFlag.Entitled);
@@ -191,7 +193,7 @@ describe.skipIf(!configured)("entitlements through bundles", () => {
 
     // Nobody to ask for, and nothing asked: no read, every answer no.
     expect(await readEntitlementStates(pool, { siteId: site.id, subjectId: null, products: [part] }))
-      .toEqual([{ product: part, flags: 0, quantity: null, until: null, via: [] }]);
+      .toEqual([{ product: part, flags: 0, quantity: null, until: null, paidUntil: null, via: [] }]);
     expect(await readEntitlementStates(pool, { siteId: site.id, subjectId: someone.subjectId, products: [] })).toEqual([]);
   });
 
@@ -224,7 +226,7 @@ describe.skipIf(!configured)("entitlements through bundles", () => {
     expect(await someone.state(part)).toMatchObject({ flags: PhisEntitlementStateFlag.Entitled, until: new Date(later).toISOString(), via: [part, inner] });
 
     await someone.grant(outer);
-    expect(await someone.state(part)).toMatchObject({ flags: PhisEntitlementStateFlag.Entitled, until: null, via: [part, inner, outer] });
+    expect(await someone.state(part)).toMatchObject({ flags: PhisEntitlementStateFlag.Entitled, until: null, paidUntil: null, via: [part, inner, outer] });
   });
 
   it("counts only the product's own entries: held through a bundle alone, a counted product has 0", async () => {
@@ -232,7 +234,7 @@ describe.skipIf(!configured)("entitlements through bundles", () => {
     const bundle = await product(BUNDLES, { parts: [seats] });
     const someone = await person();
     await someone.grant(bundle);
-    expect(await someone.state(seats)).toEqual({ product: seats, flags: PhisEntitlementStateFlag.Entitled, quantity: 0, until: null, via: [bundle] });
+    expect(await someone.state(seats)).toEqual({ product: seats, flags: PhisEntitlementStateFlag.Entitled, quantity: 0, until: null, paidUntil: null, via: [bundle] });
     await someone.grant(seats, { counted: true, quantity: 3 });
     await someone.grant(seats, { counted: true, quantity: 2 });
     expect(await someone.state(seats)).toMatchObject({ flags: PhisEntitlementStateFlag.Entitled, quantity: 5, via: [seats, bundle] });
@@ -340,6 +342,47 @@ describe.skipIf(!configured)("entitlements through bundles", () => {
     await clearOutbox();
     await announceEndedEntitlements(pool, [LISTENER]);
     expect(await outboxOf(someone.subject)).toHaveLength(0);
+  });
+
+  it("keeps one delivery report per entry and product, a part's by its own supplier, and tells only the entry's own product", async () => {
+    const part = await product(PARTS);
+    const other = await product(PARTS);
+    const nested = await product(PARTS);
+    const inner = await product(BUNDLES, { parts: [nested] });
+    const bundle = await product(BUNDLES, { parts: [part, inner] });
+    const someone = await person();
+    const entry = await someone.grant(bundle);
+    expect(entry.delivery).toEqual([]);
+    await clearOutbox();
+    const page = createPhiPageReference({ kind: "module", ownerModuleId: "@pgtest/bundle-parts", presetKey: "licences" }) as PhiPageReference;
+    const report = (input: { product: PhisProductId; state: "pending" | "delivered" | "failed"; link?: { page: PhiPageReference; label: string } | null; entryId?: number }) =>
+      reportEntitlementDelivery(pool, { siteId: site.id, entryId: input.entryId ?? entry.id, product: input.product, state: input.state, link: input.link ?? null, listeners: [LISTENER] });
+
+    const pending = await report({ product: part, state: "pending" });
+    expect(pending).toMatchObject({ id: entry.id, delivery: [{ product: part, state: "pending", link: null }] });
+    // Told for the entry's own product only: a report changes no answer.
+    expect((await outboxOf(someone.subject)).map((row) => row.payload.product)).toEqual([bundle]);
+    await clearOutbox();
+
+    // A report that changes nothing is not told; one that does replaces the last, link included.
+    await report({ product: part, state: "pending" });
+    expect(await outboxOf(someone.subject)).toEqual([]);
+    const delivered = await report({ product: part, state: "delivered", link: { page, label: "Show licence" } });
+    expect((delivered as PhisEntitlement).delivery).toEqual([expect.objectContaining({ product: part, state: "delivered", link: { page, label: "Show licence" } })]);
+    expect(await outboxOf(someone.subject)).toHaveLength(1);
+
+    // A part of a nested bundle is a part too; the reports come in product id order.
+    await report({ product: nested, state: "failed" });
+    const listed = (await listEntitlements(pool, { siteId: site.id, subjectId: someone.subjectId, product: bundle }))[0]!;
+    expect(listed.delivery.map((entry) => entry.product)).toEqual([nested, part].sort());
+    // The bundle's own supplier reports on the bundle itself.
+    expect(await report({ product: bundle, state: "delivered" })).toMatchObject({ delivery: expect.arrayContaining([expect.objectContaining({ product: bundle })]) });
+
+    // What the entry does not hold is no part of it; an entry the Site does not have answers null.
+    expect(await report({ product: other, state: "delivered" })).toBe("not-part");
+    expect(await report({ product: part, state: "delivered", entryId: 2_000_000_000 })).toBeNull();
+    // A delivery never makes an entry count or stop counting.
+    expect((await someone.state(part)).flags).toBe(PhisEntitlementStateFlag.Entitled);
   });
 
   describe("redelivery", () => {

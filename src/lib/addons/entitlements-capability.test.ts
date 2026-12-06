@@ -1,5 +1,6 @@
 import { beforeEach, describe, expect, it, vi } from "vitest";
 import type { PhisEntitlementEntryName } from "@phis/contracts/entitlements";
+import { createPhiPageReference } from "@phis/contracts/references";
 
 vi.mock("server-only", () => ({}));
 
@@ -23,6 +24,8 @@ const state = vi.hoisted(() => ({
   allowed: vi.fn(async () => false),
   ownSubscription: vi.fn(async () => true),
   product: vi.fn(async (): Promise<Held | null> => null),
+  report: vi.fn(async (input: Record<string, unknown>): Promise<unknown> => ({ id: input.entryId, delivery: [] })),
+  sitePage: vi.fn(async () => true),
 }));
 vi.mock("./installed.ts", () => ({ getPhisAddonInstalledManifest: () => state.installed }));
 vi.mock("./event-trigger.ts", () => ({ schedulePhisAddonEventDelivery: (...args: unknown[]) => state.deliver(...args) }));
@@ -40,6 +43,8 @@ vi.mock("@/db/entitlements.mts", () => ({
   ensureMemberEntitlementSubject: (_pool: unknown, ...args: unknown[]) => (state.memberSubject as (...a: unknown[]) => Promise<string | null>)(...args),
   isSubscriptionOfAddon: (_pool: unknown, ...args: unknown[]) => (state.ownSubscription as (...a: unknown[]) => Promise<boolean>)(...args),
   isEntitlementSourceAllowed: (_pool: unknown, ...args: unknown[]) => (state.allowed as (...a: unknown[]) => Promise<boolean>)(...args),
+  reportEntitlementDelivery: (_pool: unknown, input: Record<string, unknown>) => state.report(input),
+  isSitePageOf: (_pool: unknown, ...args: unknown[]) => (state.sitePage as (...a: unknown[]) => Promise<boolean>)(...args),
 }));
 vi.mock("@/db/products.mts", () => ({ readProduct: (_pool: unknown, ...args: unknown[]) => (state.product as (...a: unknown[]) => Promise<Held | null>)(...args) }));
 
@@ -422,6 +427,52 @@ describe("entitlements capability", () => {
 
     it("keeps subjects from an unverified hook", async () => {
       await expect(capability({ unauthenticated: true }).list({ subjects: ["sub_a"] })).rejects.toThrow(/unverified hook/);
+    });
+  });
+
+  describe("reportDelivery", () => {
+    const LICENSES = "@acme/licenses";
+    const modulePage = createPhiPageReference({ kind: "module", ownerModuleId: "@acme/licenses", presetKey: "licences" });
+    const supplier = (overrides: Partial<Parameters<typeof buildPhisAddonEntitlementsCapability>[0]> = {}) => capability({ addonId: LICENSES, actorUserId: null, ...overrides });
+
+    it("takes the supplier's report on its own product, without anybody acting, and tells the drain", async () => {
+      state.report.mockClear(); state.deliver.mockClear();
+      const answer = await supplier().reportDelivery({ entryId: 12, product: LICENSE as never, state: "delivered", link: { page: modulePage, label: " Show licence " } });
+      expect(answer).toMatchObject({ id: 12 });
+      expect(state.report).toHaveBeenCalledWith(expect.objectContaining({ siteId: 7, entryId: 12, product: LICENSE, state: "delivered", link: { page: modulePage, label: "Show licence" } }));
+      expect(state.deliver).toHaveBeenCalledWith(7);
+      // No link: none kept.
+      await supplier().reportDelivery({ entryId: 12, product: LICENSE as never, state: "pending" });
+      expect(state.report).toHaveBeenLastCalledWith(expect.objectContaining({ link: null }));
+    });
+
+    it("refuses another Add-on's product, the seller's included, and an unverified hook", async () => {
+      state.report.mockClear();
+      await expect(capability().reportDelivery({ entryId: 12, product: LICENSE as never, state: "delivered" })).rejects.toThrow(/does not supply \(forbidden\)/);
+      await expect(supplier({ unauthenticated: true }).reportDelivery({ entryId: 12, product: LICENSE as never, state: "delivered" })).rejects.toThrow(/unverified hook/);
+      expect(state.report).not.toHaveBeenCalled();
+    });
+
+    it("refuses a state, an entry id or a link it does not know, and a path for a page", async () => {
+      state.report.mockClear();
+      const call = (input: Record<string, unknown>) => supplier().reportDelivery({ entryId: 12, product: LICENSE as never, state: "delivered", ...input } as never);
+      await expect(call({ state: "shipped" })).rejects.toThrow(/pending, delivered or failed/);
+      await expect(call({ entryId: 0 })).rejects.toThrow(/positive whole number/);
+      await expect(call({ link: { page: "/account/licences", label: "Show" } })).rejects.toThrow(/never names a Site path/);
+      await expect(call({ link: { page: modulePage, label: "" } })).rejects.toThrow(/1 to 80 characters/);
+      await expect(call({ link: { page: modulePage, label: "x".repeat(81) } })).rejects.toThrow(/1 to 80 characters/);
+      await expect(call({ link: { page: modulePage, label: "Show", fragment: "keys" } })).rejects.toThrow(/\{ page, label \}/);
+      expect(state.report).not.toHaveBeenCalled();
+      // A Site Page must be one of this Site.
+      state.sitePage.mockResolvedValueOnce(false);
+      await expect(call({ link: { page: createPhiPageReference({ kind: "site", pageScopeId: 4 }), label: "Show" } })).rejects.toThrow(/Page this Site does not have/);
+    });
+
+    it("says so when the product is no part of the entry, and answers null for an entry the Site lacks", async () => {
+      state.report.mockResolvedValueOnce("not-part");
+      await expect(supplier().reportDelivery({ entryId: 12, product: LICENSE as never, state: "delivered" })).rejects.toThrow(/neither the entry's product nor a part/);
+      state.report.mockResolvedValueOnce(null);
+      expect(await supplier().reportDelivery({ entryId: 99, product: LICENSE as never, state: "delivered" })).toBeNull();
     });
   });
 });

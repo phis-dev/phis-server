@@ -43,7 +43,7 @@ describe("subscriptions collected by request, changed, and what payments settled
       VALUES ($1, $1, '0.1.0', '^1', repeat('0', 64), 'pgtest') ON CONFLICT (addon_id) DO NOTHING`, [addon]);
     const policy = { roles: [], jobs: [], events: [] };
     const profile = await writePhisPaymentProfile(pool, site.id, providerBinding.addonId, {
-      key: "sandbox", providerKey: "@pgtest/collection-provider/test", mode: "test", credentialReferences: {}, grants: [
+      key: "sandbox", providerKey: "@pgtest/collection-provider/test", mode: "test", credentialReferences: {}, observers: [], grants: [
         { consumerAddonId: CONSUMER, operations: ["read", "create", "refresh", "refund", "method-store", "method-read", "subscription-read", "subscription-create",
           "subscription-cancel", "subscription-change", "settlement-read"],
         merchantActions: { capture: policy, cancel: policy, refund: policy, subscriptionEnd: policy, subscriptionPrice: policy } },

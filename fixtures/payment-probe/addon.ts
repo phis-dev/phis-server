@@ -39,16 +39,18 @@ export const manifest: PhisAddonManifestV1 = {
 /**
  * One agreed base amount per policy, so the sandbox can exercise PAYMENTS.md section 12:
  * `fixed` is the v1 CHF 19.90 total; `net`, `gross` and `code` share two CHF 10.00 widgets plus CHF 5.00
- * shipping, with a stated CHF 5.00 discount (`net`, `gross`) or a customer promotion code (`code`).
+ * shipping, with a stated CHF 5.00 discount (`net`, `gross`) or a customer promotion code (`code`). No
+ * tax: a merchant's tax is stated from `taxes:v1`, which the probe does not ask.
  */
-const lines = [{ reference: "probe-widget", description: "Phis probe widget", quantity: 2, unitMinor: "1000", taxCategory: "general" as const, providerTaxCodes: null }];
+const lines = [{ reference: "probe-widget", description: "Phis probe widget", quantity: 2, unitMinor: "1000", taxCategory: "general" as const, providerTaxCodes: null,
+  product: null, payee: null }];
 const shipping = { minor: "500", taxCategory: "shipping" as const };
 const discounts = [{ reference: "probe-discount", label: "Probe discount", minor: "500" }];
 const policies: Record<string, { amount: PhisPaymentMoney; pricing: PhisPaymentPricing }> = {
   fixed: { amount: { currency: "CHF", minor: "1990" }, pricing: { basis: "final", tax: "none" } },
-  net: { amount: { currency: "CHF", minor: "2000" }, pricing: { basis: "net", tax: "provider", lineItems: lines, shipping, discounts, promotionCodes: "none", customer: null } },
-  gross: { amount: { currency: "CHF", minor: "2000" }, pricing: { basis: "final", tax: "provider", lineItems: lines, shipping, discounts, promotionCodes: "none", customer: null } },
-  code: { amount: { currency: "CHF", minor: "2500" }, pricing: { basis: "net", tax: "provider", lineItems: lines, shipping, discounts: [], promotionCodes: "provider", customer: null } },
+  net: { amount: { currency: "CHF", minor: "2000" }, pricing: { basis: "net", tax: "none", lineItems: lines, shipping, discounts, promotionCodes: "none", customer: null } },
+  gross: { amount: { currency: "CHF", minor: "2000" }, pricing: { basis: "final", tax: "none", lineItems: lines, shipping, discounts, promotionCodes: "none", customer: null } },
+  code: { amount: { currency: "CHF", minor: "2500" }, pricing: { basis: "net", tax: "none", lineItems: lines, shipping, discounts: [], promotionCodes: "provider", customer: null } },
 };
 
 const checkout: PhisAddonHandler = async context => {

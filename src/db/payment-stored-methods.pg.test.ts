@@ -27,7 +27,7 @@ describe("stored payment methods and charges without the customer", () => {
       VALUES ($1, $1, '0.1.0', '^1', repeat('0', 64), 'pgtest') ON CONFLICT (addon_id) DO NOTHING`, [addon]);
     const policy = { roles: [], jobs: [], events: [] };
     const profile = await writePhisPaymentProfile(pool, site.id, providerBinding.addonId, {
-      key: "sandbox", providerKey: "@pgtest/stored-provider/test", mode: "test", credentialReferences: {}, grants: [
+      key: "sandbox", providerKey: "@pgtest/stored-provider/test", mode: "test", credentialReferences: {}, observers: [], grants: [
         { consumerAddonId: CONSUMER, operations: ["read", "create", "refresh", "refund", "method-store", "method-read", "method-remove"], merchantActions: { capture: policy, cancel: policy, refund: policy } },
         // May take payments, and was never given the right to keep the means.
         { consumerAddonId: OTHER_CONSUMER, operations: ["read", "create", "refresh"], merchantActions: { capture: policy, cancel: policy, refund: policy } },
@@ -252,10 +252,10 @@ describe("stored payment methods and charges without the customer", () => {
 
   it("charges only what the method was stored to carry", async () => {
     const { api, methodId } = await storedMethod();
-    const net: PhisPaymentPricing = { basis: "net", tax: "provider", promotionCodes: "none", customer: null,
-      lineItems: [{ reference: "plan", description: "Plan", quantity: 1, unitMinor: "2700", taxCategory: "general", providerTaxCodes: null }], shipping: null, discounts: [] };
+    const net: PhisPaymentPricing = { basis: "net", tax: "none", promotionCodes: "none", customer: null,
+      lineItems: [{ reference: "plan", description: "Plan", quantity: 1, unitMinor: "2700", taxCategory: "general", providerTaxCodes: null, product: null, payee: null }], shipping: null, discounts: [] };
 
-    // A hosted page can compute tax; a charge without one can only where the method says so.
+    // A hosted page takes net prices; a charge without one can only where the method says so.
     await expect(api.chargeStoredMethod(renewal(methodId, { pricing: net }))).rejects.toMatchObject({ code: "unsupported_operation" });
     expect(remote.charges).toHaveLength(0);
   });

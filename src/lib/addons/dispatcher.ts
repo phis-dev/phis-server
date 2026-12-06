@@ -30,6 +30,7 @@ import { resolvePhiSiteSourceLocale } from "@/lib/config-core";
 import { resolveRequestLocale } from "@/lib/locale";
 import { getOperatorSessionFromRequest } from "@/lib/operator-auth";
 import { checkRateLimit, getClientIp } from "@/lib/rate-limit";
+import { readPhiClientIp } from "@/lib/helpers/request";
 import { requireSiteFromRequest } from "@/lib/site-context";
 
 const DEFAULT_API_BODY_LIMIT_BYTES = 1024 * 1024;
@@ -594,6 +595,7 @@ async function dispatchAddonRequest(
         addonId,
         siteKey: identity.site?.key ?? null,
         descriptor: verification,
+        declaredSecrets: entry.manifest.secrets,
         headers: request.headers,
         body: bodyResult.body,
       });
@@ -655,6 +657,13 @@ async function dispatchAddonRequest(
         actor: identity.actor,
         // The reader's language, as Core's own reads resolve it, for what the handler answers in it.
         locale: resolveRequestLocale(request.headers),
+        /*
+         * The visitor's address as Core reads it for rate limits and sessions (`readPhiClientIp`): the
+         * forwarding header counted from the right through the trusted proxy hops (`TRUST_PROXY`), never
+         * its first entry, which a visitor writes. A hook has no visitor behind it -- a provider's server
+         * delivers it -- so it is told none.
+         */
+        clientIp: kind === "api" ? readPhiClientIp(request) : null,
         // Built here, per request, so the Site and actor above are the ones closed over. A capability
         // hoisted out of the request would be a capability someone could reach with another's identity.
         capabilities: buildPhisAddonCapabilities({

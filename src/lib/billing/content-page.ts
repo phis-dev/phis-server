@@ -25,7 +25,7 @@ export function renderPhisBillingContentPage(document: PhisBillingDocument): str
   const date = new Intl.DateTimeFormat(locale, { dateStyle: "long", timeZone: "UTC" }).format(new Date(document.issuedAt));
   const rows = content.lines.map(line => `<tr><td>${escape(line.description)}</td><td class="n">${escape(line.quantity)}${line.unit ? ` ${escape(line.unit)}` : ""}</td>`
     + `<td class="n">${escape(money(line.unitMinor, content.currency, locale))}</td><td class="n">${escape(money(line.lineMinor, content.currency, locale))}</td></tr>`).join("");
-  const taxes = content.totals.taxes.map(tax => `<tr><td colspan="3">${escape(tax.rate)} %</td><td class="n">${escape(money(tax.tax.minor, content.currency, locale))}</td></tr>`).join("");
+  const taxes = content.totals.taxes.map(tax => `<tr><td colspan="3">${escape(tax.rate)} %${tax.jurisdiction ? ` (${escape(tax.jurisdiction)})` : ""}</td><td class="n">${escape(money(tax.tax.minor, content.currency, locale))}</td></tr>`).join("");
   return `<!doctype html><html lang="${escape(locale)}"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1">
 <title>${escape(document.label)}</title><style>
 body{font:14px/1.5 system-ui,sans-serif;max-width:46rem;margin:2rem auto;padding:0 1rem;color:#222}

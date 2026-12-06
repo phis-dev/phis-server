@@ -987,6 +987,7 @@ Contract:
 - `revoked_at TIMESTAMPTZ NULL`
 - `ip_address INET NULL`
 - `user_agent VARCHAR(512) NULL`
+- `device_id UUID NULL` -- the random id of the browser the session was signed in from (`phis_device` cookie)
 - `FOREIGN KEY (user_id, site_id) REFERENCES phis.user_site_memberships(user_id, site_id) ON DELETE CASCADE`
 
 Contract:
@@ -1004,6 +1005,11 @@ Contract:
   role scope may reach them now. A session under a grace deadline that has not passed keeps its old
   revision, so it is asked again on every read until the deadline has.
 - `next_path` is the normalized relative destination requested at sign-in, recorded with the session.
+- `device_id` is the browser's `phis_device` cookie at sign-in: a random UUID Core writes when the browser
+  carries none, never derived from user or request data. When a session becomes complete (at sign-in, or
+  when its factor workflow completes), every other live session of the same user on the same Site with
+  the same `device_id` is revoked (`revoked_at`), so only the newest sign-in of a browser counts. IP
+  address and User-Agent are deliberately not used to recognise a device. `NULL` never matches.
 - Provider access tokens are not session fields. Tokens retained for provider API access belong to a
   separate encrypted integration/Add-on store.
 
@@ -1970,6 +1976,23 @@ Contract:
 - A revoked entry is over: an update does not change it.
 - `ended_event_at` records that the entry's ending was announced as `entitlement.changed`. Core's job `entitlements.expire` sets it for each ended, unrevoked entry once and enqueues one event per subject and product -- the parts of a bundle among them -- in the same transaction. Moving `ends_at` clears it, so the new ending is announced again. For a bound entry the job announces when the instant it counts until has passed and `ended_event_at` is NULL or older than that instant, so a renewal that later runs out is announced again.
 
+### `phis.entitlement_deliveries`
+
+- `entitlement_id INT NOT NULL REFERENCES phis.entitlements(id) ON DELETE CASCADE`
+- `product VARCHAR(255) NOT NULL` (the product id's spelling, as `entitlements.product`)
+- `state VARCHAR(10) NOT NULL CHECK (state IN ('pending', 'delivered', 'failed'))`
+- `link JSONB NULL`: `{ page, label }` (`PhisEntitlementDeliveryLink`), the page a Page reference
+- `reported_at TIMESTAMPTZ NOT NULL DEFAULT NOW()`
+- `PRIMARY KEY (entitlement_id, product)`
+
+Contract:
+- A supplier's report on how far it delivered one entry (`entitlements:v1` `reportDelivery`, phis-contracts
+  0.10): one row per entry and product delivered -- the entry's own, or a part of the bundle the entry is on,
+  reported by that part's supplier. A report replaces the row; one that changes neither `state` nor `link`
+  writes nothing. Read with every entry (`PhisEntitlement.delivery`, in product id order) and never part of
+  whether the entry counts. Added 2026-12-06; an existing database creates the table by hand, as the serving
+  role.
+
 ### `phis.entitlement_sources`
 
 - `site_id SMALLINT NOT NULL REFERENCES phis.sites(id) ON DELETE CASCADE`
@@ -2673,7 +2696,8 @@ there is no product purge command. Fixture teardown in database tests is not an 
   the key is lowercase alphanumeric with `.`, `_`, `-`, bounded to 64 characters.
 - `provider_addon_id VARCHAR(255) REFERENCES phis.server_addons ON DELETE RESTRICT`.
 - `draft JSONB`: `PhisPaymentProfileDraft`, containing the immutable provider key/mode, credential
-  references and consumer grants/action policies; no secret values.
+  references, consumer grants/action policies and `observers` (phis-contracts 0.10, required, `[]` where
+  nobody observes); no secret values.
 - `merchant_identity VARCHAR(255) NULL`, `revision INT NOT NULL DEFAULT 1 CHECK (> 0)`.
 - `enabled BOOLEAN NOT NULL DEFAULT FALSE`, `retired BOOLEAN NOT NULL DEFAULT FALSE`.
 - `probed_at TIMESTAMPTZ NULL`: the last time Core asked the Provider about the profile, in any currency
@@ -2702,9 +2726,18 @@ there is no product purge command. Fixture teardown in database tests is not an 
 - `currency_exponent SMALLINT CHECK (BETWEEN 0 AND 4)`, `method_features JSONB NOT NULL`:
   validated ISO exponent and the selected method's agreed features.
 - `binding JSONB NULL`: `PhisPaymentProviderBinding`, server-only remote references/correlation.
-- `record JSONB NOT NULL`: `PhisPayment`; identity matches `id`, the base minor amount is positive and
+- `record JSONB NOT NULL`: `PhisPayment`; identity matches `id`, `record->>'consumerAddonId'` matches
+  `consumer_addon_id` (`payments_record_consumer_check`), the base minor amount is positive and
   bounded, `pricing` is an object, captured amount cannot exceed the validated total when `totals` is
   present and the base amount otherwise, and successful refunds cannot exceed captured funds.
+- phis-contracts 0.10 (2026-12-06) added to the stored JSON: `record.consumerAddonId`, `record.taxTransactionId`
+  (`null` until `taxes:v1`), `record.totals.instrumentCountry`, `product` and `payee` on every line item (also
+  in `payment_operations`, `payment_subscriptions` and `payment_subscription_changes`), `statedTaxes` on create
+  and charge commands, `reach` in `method_features` (here and in `payment_stored_methods`) and in every
+  recorded policy of `payment_profiles.features`, and `taxTransactionId` on refunds. An existing database
+  completes them by hand, as the serving role, and probes its profiles again once the Provider reports
+  `reach`; no reader completes an older object.
+- Index `payments_profile_listing_idx` on `(site_id, profile_key, created_at DESC, id DESC)`: `listPayments`.
 - Every customer object stored with a payment (`PhisPaymentCustomerDetails`: `record.pricing.customer`,
   `record.totals.customer`, and the same policy in `payment_operations`, `payment_subscriptions` and
   `payment_subscription_changes`) spells all nine keys. `name`, `line1`, `line2` and `city` were added on
@@ -3271,6 +3304,11 @@ routes and `phis billing`. Kinds are stored as bits wherever a set of them is: 1
   before the account and its subjects go.
 - `payment_id`, `refund_id`, `subscription_id`, `period_index` (the links), `corrects_id` (a credit note's or
   reminder's invoice; `ON DELETE RESTRICT`).
+- `tax_transaction_id UUID NULL`: the recorded tax the document prints (`taxes:v1`, a sale for an invoice, a
+  reversal for a credit note); NULL where none. No foreign key until the ledger exists. A merchant's document
+  whose `content.totals.taxes` holds a non-zero tax must name one, and every `totals.taxes` entry names its
+  `jurisdiction` (or `null`). Added 2026-12-06 (phis-contracts 0.10); an existing database adds the column and
+  completes the stored content and issue requests by hand, as the serving role.
 - `provider_reference` (a Provider's document: its own id, unique per Site and source, and present exactly
   for `source_kind = 'provider'`); `series_id` and `series_year` (an issued number's series and counter
   period; unique `(site_id, series_id, number)`); an issuer's own number for a receipt or confirmation is

@@ -8,7 +8,10 @@ and in `entitlements:v1` the entry's kind as a product, the operator's allowance
 points 1 and 6) and the removal of `kinds()` and `entitlementKinds`. Also built: an entry's end as a subscription of `payments:v1` with the Site's grace time (section 5 point 2: `grant` takes `subscriptionId`, validity is derived on read, `phis site set --entitlement-grace-days`, the expiry job and payments' writes announce it). Also built, 2026-11-22: bundles (point 4), on the owner's word resolved on reading
 instead of derived entries -- a grant on a bundle writes its one entry, `check` of a part counts the entries on
 every bundle that contains it and answers `via`, `list` takes `resolveBundles`, and `entitlement.changed` is also
-emitted for each part. Not built: delivery state (point 3), the two fields on payment line items (section 6), the questions
+emitted for each part. Built with phis-contracts 0.10 (Core 0.10.0, 2026-12-06): delivery state (point 3,
+`entitlements:v1` `reportDelivery` and `PhisEntitlement.delivery`), the two fields on payment line items
+(section 6, `product` and `payee` with `SplitsAmongPayees`), and observers of a profile's payments (the open
+question of section 6: `PhisPaymentProfileDraft.observers`, `listPayments`). Not built: the questions
 between Add-ons and the seller interface (section 7), the Shop's split (section 8) and everything after
 step 1. The state before a lock is not kept: `phis product unlock` takes a product to `withdrawn`. It was
 written as a new design on the operator's word, not as a reading of the notes that exist; where it differs
@@ -224,8 +227,8 @@ installations or devices stays the licence Add-on's, on top of the subject.
 
 A payout itself -- balances per payee, statements, transfers -- is not in this design (section 11). It is
 meant to be an Add-on standing on these two fields. What it needs beyond them is to learn of payments
-it did not create; who besides the consumer receives `payment.changed` is the open contract question
-there.
+it did not create: since phis-contracts 0.10 the operator lets it observe a profile's payments
+(`PhisPaymentProfileDraft.observers`, PAYMENTS.md section 4), and it is told of them and reads them.
 
 A seller is not obliged to use `payments:v1`. Medusa collects through its own providers; what a seller
 owes Core is section 8's two things only.

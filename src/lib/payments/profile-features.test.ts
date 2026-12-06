@@ -1,6 +1,6 @@
 import { describe, expect, it } from "vitest";
 import { PhisPaymentCurrencyFeatureFlag, type PhisPaymentProviderV1 } from "@phis/contracts/payments";
-import { choosePhisPaymentCollection, phisPaymentDeclaredPolicies, probePhisPaymentProfileCurrency } from "./profile-features.ts";
+import { choosePhisPaymentCollection, phisPaymentDeclaredPolicies, phisPaymentPolicyRecording, probePhisPaymentProfileCurrency } from "./profile-features.ts";
 import { TEST_CURRENCY_FEATURES, TEST_EVERY_INTERVAL, testMethodFeatures, testPricingFeatures } from "../../../test/payment-features.ts";
 
 const schedule = { ...TEST_EVERY_INTERVAL, changes: { timings: ["now"], proration: ["time-share"] }, methodReplacement: "provider-page", dunning: "provider", flags: 0 } as const;
@@ -66,10 +66,24 @@ describe("recording a profile per pricing policy", () => {
   });
 
   it("names final/none first and every declared basis and tax once", () => {
-    const method = (bases: ("final" | "net")[], tax: ("none" | "provider" | "merchant-of-record")[]) => ({ methodKey: null, title: "m",
+    const method = (bases: ("final" | "net")[], tax: ("none" | "stated" | "merchant-of-record")[]) => ({ methodKey: null, title: "m",
       features: testMethodFeatures({ pricing: testPricingFeatures({ bases, tax }) }) });
-    expect(phisPaymentDeclaredPolicies([method(["final", "net"], ["none", "provider"]), method(["final"], ["none"])]).map(p => `${p.basis}/${p.tax}`))
-      .toEqual(["final/none", "final/provider", "net/none", "net/provider"]);
+    expect(phisPaymentDeclaredPolicies([method(["final", "net"], ["none", "stated"]), method(["final"], ["none"])]).map(p => `${p.basis}/${p.tax}`))
+      .toEqual(["final/none", "final/stated", "net/none", "net/stated"]);
+  });
+
+  it("records a policy's reach as the union over its methods", () => {
+    const method = (methodKey: string, reach: { customerCountries: string[] | null; minMinor: string | null; maxMinor: string | null }) =>
+      ({ methodKey, title: methodKey, features: testMethodFeatures({ reach }) });
+    const policy = { basis: "final" as const, tax: "none" as const };
+    const twint = method("twint", { customerCountries: ["CH"], minMinor: "50", maxMinor: "500000" });
+    const sepa = method("sepa", { customerCountries: ["DE", "CH"], minMinor: "100", maxMinor: "99999999" });
+    expect(phisPaymentPolicyRecording(policy, [twint, sepa], []).reach).toEqual({ customerCountries: ["CH", "DE"], minMinor: "50", maxMinor: "99999999" });
+    // A method that states no limit makes the policy's limit none.
+    const card = method("card", { customerCountries: null, minMinor: "50", maxMinor: null });
+    expect(phisPaymentPolicyRecording(policy, [twint, card], []).reach).toEqual({ customerCountries: null, minMinor: "50", maxMinor: null });
+    // Without a usable method nobody is reached.
+    expect(phisPaymentPolicyRecording(policy, [], []).reach).toEqual({ customerCountries: [], minMinor: null, maxMinor: null });
   });
 
   it("answers no mode without a recording of the policy", () => {

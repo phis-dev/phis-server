@@ -16,6 +16,12 @@ describe("issued document content", () => {
     refused(billingContent({ totals: { net: { currency: "EUR", minor: "3600" }, taxes: [], total: { currency: "EUR", minor: "3600" } } }));
     refused(billingContent({ lines: [] }));
     refused(billingContent({ currency: "XXX" }));
+    // Each tax line names its jurisdiction, or null; a missing one is refused, never read as none.
+    const tax = { rate: "8.1", base: { currency: "CHF", minor: "3330" }, tax: { currency: "CHF", minor: "270" } };
+    refused(billingContent({ totals: { net: { currency: "CHF", minor: "3330" }, taxes: [tax], total: { currency: "CHF", minor: "3600" } } }));
+    refused(billingContent({ totals: { net: { currency: "CHF", minor: "3330" }, taxes: [{ ...tax, jurisdiction: "ch" }], total: { currency: "CHF", minor: "3600" } } }));
+    expect(readPhisBillingContent(billingContent({ totals: { net: { currency: "CHF", minor: "3330" }, taxes: [{ ...tax, jurisdiction: null }],
+      total: { currency: "CHF", minor: "3600" } } }), "invoice").totals.taxes[0]!.jurisdiction).toBeNull();
     refused(billingContent({ payment: { dueAt: "2026-12-31T00:00:00Z", reference: null, iban: null, swissQr: null } }), "receipt");
     refused(billingContent({ payment: { dueAt: "2026-12-31T00:00:00Z", reference: null, iban: "CH93 0076 2011 6238 5295 7", swissQr: null } }));
     expect(() => readPhisBillingContent(billingContent({ payment: { dueAt: "2026-12-31T00:00:00Z", reference: "RF18539007547034", iban: "CH9300762011623852957", swissQr: null } }), "invoice")).not.toThrow();

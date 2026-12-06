@@ -1,4 +1,4 @@
-import { beforeEach, describe, expect, it, vi } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { NextRequest } from "next/server";
 
 vi.mock("server-only", () => ({}));
@@ -12,7 +12,7 @@ vi.mock("server-only", () => ({}));
 
 const state = vi.hoisted(() => ({
   site: null as null | Record<string, unknown>,
-  seen: [] as Array<{ kind: string; site: unknown }>,
+  seen: [] as Array<{ kind: string; site: unknown; clientIp?: unknown }>,
 }));
 const entry = vi.hoisted(() => {
   const manifest = {
@@ -23,8 +23,8 @@ const entry = vi.hoisted(() => {
     jobs: [],
     commands: [{ id: "day.show", handler: "showDay", description: "Shows the Site's day." }],
   };
-  const respond = (kind: string) => (context: { site: unknown }) => {
-    state.seen.push({ kind, site: context.site });
+  const respond = (kind: string) => (context: { site: unknown; clientIp: unknown }) => {
+    state.seen.push({ kind, site: context.site, clientIp: context.clientIp });
     return Response.json({ ok: true });
   };
   const phisAddon = {
@@ -95,5 +95,32 @@ describe("the Site's zone on a request, a hook and a command", () => {
     expect(outcome.ok).toBe(true);
     // The Site's source language is Core's configuration's, read by the runner.
     expect(lastSeen("command")).toEqual({ ...site, sourceLocale: "en" });
+  });
+});
+
+describe("the visitor's address on a request, and none on a hook", () => {
+  beforeEach(() => {
+    state.seen.length = 0;
+    state.site = { id: 3, key: "days", name: "Days", sourceLocale: "en", defaultLocale: "en", flags: 1, publicBaseUrl: "https://days.example", timeZone: "UTC" };
+  });
+  afterEach(() => { vi.unstubAllEnvs(); });
+
+  it("reads the forwarding header from the right through the trusted hops, never its first entry", async () => {
+    vi.stubEnv("TRUST_PROXY", "1");
+    const headers = { "x-phis-site-key": "days", "x-forwarded-for": "6.6.6.6, 203.0.113.9" };
+    await dispatchPhisAddonRequest(new NextRequest("http://localhost/api/addons/acme/days/day", { method: "GET", headers }), "api",
+      { scope: "acme", name: "days", path: ["day"] });
+    expect(state.seen.at(-1)).toMatchObject({ kind: "request", clientIp: "203.0.113.9" });
+    // A provider's server delivers a hook: there is no visitor to name.
+    await dispatchPhisAddonRequest(new NextRequest("http://localhost/api/hooks/acme/days/ping", { method: "POST", headers, body: "{}" }), "hook",
+      { scope: "acme", name: "days", path: ["ping"] });
+    expect(state.seen.at(-1)).toMatchObject({ kind: "hook", clientIp: null });
+  });
+
+  it("names nobody where no proxy is trusted", async () => {
+    vi.stubEnv("TRUST_PROXY", "0");
+    await dispatchPhisAddonRequest(new NextRequest("http://localhost/api/addons/acme/days/day", { method: "GET",
+      headers: { "x-phis-site-key": "days", "x-forwarded-for": "203.0.113.9" } }), "api", { scope: "acme", name: "days", path: ["day"] });
+    expect(state.seen.at(-1)).toMatchObject({ kind: "request", clientIp: null });
   });
 });

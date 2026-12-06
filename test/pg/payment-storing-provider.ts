@@ -3,9 +3,9 @@ import type {
   PhisPaymentFeatures, PhisPaymentProviderCommand, PhisPaymentProviderExecution, PhisPaymentProviderObservation,
   PhisPaymentProviderSettlement, PhisPaymentProviderStoredMethod, PhisPaymentProviderV1,
 } from "@phis/contracts/payments";
-import { TEST_CURRENCY_FEATURES, TEST_EVERY_INTERVAL, testPricingFeatures } from "../payment-features.ts";
+import { TEST_CURRENCY_FEATURES, TEST_EVERY_INTERVAL, TEST_OPEN_REACH, testPricingFeatures } from "../payment-features.ts";
 
-const PRICING = testPricingFeatures({ bases: ["final", "net"], tax: ["none", "provider"], maxDiscounts: 1, promotionCodes: "alone", collectsCustomerDetails: true });
+const PRICING = testPricingFeatures({ bases: ["final", "net"], tax: ["none", "stated"], maxDiscounts: 1, promotionCodes: "alone", collectsCustomerDetails: true });
 /** What a charge without a checkout can carry here: a final price, and nothing a hosted page would have to ask. */
 const STORED_PRICING = testPricingFeatures();
 /**
@@ -13,7 +13,7 @@ const STORED_PRICING = testPricingFeatures();
  * (`payment-request`). `currency` is set by the test where it wants settlements or documents.
  */
 function features(stored: PhisPaymentFeatures["stored"], currency = TEST_CURRENCY_FEATURES): PhisPaymentFeatures {
-  return { captureModes: ["automatic"], checkoutKinds: ["redirect"], flags: 14, pricing: PRICING, stored, currency,
+  return { captureModes: ["automatic"], checkoutKinds: ["redirect"], flags: 14, pricing: PRICING, stored, currency, reach: TEST_OPEN_REACH,
     collection: { automatic: stored ? TEST_EVERY_INTERVAL : null, paymentRequest: TEST_EVERY_INTERVAL, providerManaged: null } };
 }
 
@@ -55,7 +55,7 @@ export class StoringProvider implements PhisPaymentProviderV1 {
   private observation(command: { paymentId: string; amount: { currency: string; minor: string } }, status: PhisPaymentProviderObservation["status"]): PhisPaymentProviderObservation {
     return { binding: { reference: `remote-${command.paymentId}`, data: { id: command.paymentId } }, merchantIdentity: "acct_stored", mode: "test", status,
       amount: command.amount, authorizedMinor: "0", capturedMinor: status === "captured" ? command.amount.minor : "0", authorizationExpiresAt: null,
-      totals: { total: command.amount, additions: [], customer: null, presentment: null },
+      totals: { total: command.amount, additions: [], customer: null, presentment: null, instrumentCountry: null },
       checkout: status === "awaiting_customer" ? { kind: "redirect", url: "https://provider.example/checkout", expiresAt: null } : null, refunds: [] };
   }
   async execute(command: PhisPaymentProviderCommand): Promise<PhisPaymentProviderExecution> {

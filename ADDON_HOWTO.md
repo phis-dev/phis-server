@@ -572,6 +572,7 @@ import {
   PHIS_ADDON_MANIFEST_VERSION,
   PHIS_ADDON_SCHEMA_DESCRIPTOR_VERSION,
   PHIS_CORE_CAPABILITIES,
+  PhisAddonSecretFlag,
   type PhisAddonManifestV1,
   type PhisAddonQueryCatalog,
   type PhisAddonSchemaDescriptor,
@@ -708,6 +709,13 @@ export const phisAddonManifest = {
     // No default: the Site stays "missing" configuration until an operator sets it.
     description: "The JSON feed the import job reads notes from.",
   }],
+  // Every secret the Add-on reads, by name and scope; `secrets.read` refuses any other.
+  secrets: [{
+    name: NOTES_SECRET_FEED_TOKEN,
+    scope: "site",
+    description: "Bearer token of the notes feed, from the feed's account settings.",
+    flags: PhisAddonSecretFlag.Required,
+  }],
   roles: [{
     name: NOTES_ROLE_EDITOR,
     description: "May add notes.",
@@ -739,9 +747,11 @@ What each part is for:
   optional.
 - A setting without a `default` leaves the Site's configuration `missing` until an operator sets it,
   and an Add-on whose configuration is missing does not answer for that Site.
-- Secrets are not declared in the manifest. The Add-on reads one by name; the operator sets it with
-  `phis secret set`, and an unset one reads as `null`. (The one place a manifest names a secret is a
-  hook's `verification.secret`.)
+- `secrets` declares every secret the Add-on reads, by `name` and `scope` (`site` per Site, `addon` shared by
+  every Site), with a line for the operator; `secrets.read` refuses a name and scope not declared, and a
+  manifest without `secrets` reads none. The operator sets one with `phis secret set`; an unset one reads as
+  `null`. `PhisAddonSecretFlag.Required` makes `phis addon check` and `phis addon site --enable` report it
+  while it is unset. A verified hook's `verification.secret` names one of them with scope `site`.
 
 ### The handlers
 

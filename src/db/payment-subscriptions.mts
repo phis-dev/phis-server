@@ -1,6 +1,7 @@
 import { randomUUID } from "node:crypto";
 import type { PoolClient } from "pg";
 import type { PhisPaymentChangedEventFacts, PhisPaymentSubscriptionChange, PhisPaymentSubscriptionPeriod } from "@phis/contracts/payments";
+import { PhisPaymentSubscriptionFlag } from "@phis/contracts/payments";
 import { PHIS_PAYMENT_LEASE_SECONDS } from "../lib/constants/payments.ts";
 import { announceSubscriptionEntitlements } from "./entitlements.mts";
 import type { PhisPaymentScope, PhisStoredPaymentSubscription, PhisStoredPaymentSubscriptionChange } from "../lib/payments/types.ts";
@@ -86,12 +87,14 @@ export async function writePhisPaymentSubscription(
       reference: subscription.record.reference, version: subscription.record.version, periodIndex,
       changeId: fact.changeId ?? null, moment: fact.moment ?? null })]);
   /*
-   * What an entitlement entry that follows the subscription answers depends on its latest paid period and
-   * on whether it ended. When either moved, the entries owe their event; nothing of payments changes.
+   * What an entitlement entry that follows the subscription answers depends on its latest paid period, on
+   * whether it ended, and -- for `Renews` -- on whether it is cancelled at its period end. When any of them
+   * moved, the entries owe their event; nothing of payments changes.
    */
   const ended = (record: PhisStoredPaymentSubscription["record"] | undefined) => record?.status === "canceled" || (record?.endedAt ?? null) !== null;
+  const cancelling = (record: PhisStoredPaymentSubscription["record"] | undefined) => ((record?.flags ?? 0) & PhisPaymentSubscriptionFlag.CancelAtPeriodEnd) !== 0;
   if (before?.period?.endsAt !== subscription.record.period?.endsAt || ended(before) !== ended(subscription.record)
-    || before?.graceDays !== subscription.record.graceDays) {
+    || before?.graceDays !== subscription.record.graceDays || cancelling(before) !== cancelling(subscription.record)) {
     await announceSubscriptionEntitlements(db, { siteId: subscription.siteId, subscriptionId: subscription.record.id, listeners: entitlementListeners });
   }
 }

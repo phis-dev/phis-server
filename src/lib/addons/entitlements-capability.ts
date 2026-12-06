@@ -2,13 +2,16 @@ import "server-only";
 
 import {
   PHIS_ENTITLEMENT_CORE_SOURCE,
+  PHIS_ENTITLEMENT_DELIVERY_LABEL_MAX,
   PHIS_ENTITLEMENT_NAMED_MAX,
   PhisEntitlementFlag,
   PhisEntitlementListFlag,
   PhisProductFlag,
+  type PhisEntitlementDeliveryLink,
   type PhisEntitlementSubject,
   type PhisEntitlementsCapabilityV1,
 } from "@phis/contracts/addon";
+import { readPhiPageReference } from "@phis/contracts/references";
 import type { PhisProduct, PhisProductId } from "@phis/contracts/addon";
 
 import { schedulePhisAddonEventDelivery } from "./event-trigger.ts";
@@ -30,7 +33,9 @@ import {
   listNamedEntitlements,
   readEntitlementState,
   readEntitlementStates,
+  isSitePageOf,
   redeliverEntitlementChanged,
+  reportEntitlementDelivery,
   updateEntitlement,
 } from "@/db/entitlements.mts";
 import { readProduct } from "@/db/products.mts";
@@ -160,6 +165,30 @@ export function buildPhisAddonEntitlementsCapability(input: {
       );
     }
     return entries;
+  };
+
+  /**
+   * A delivery link as Core keeps it: a Page reference -- a Module Page of the supplier usually, never a
+   * Site path -- and a label of 1 to `PHIS_ENTITLEMENT_DELIVERY_LABEL_MAX` characters. A Site Page must be
+   * one of this Site; a Module Page is not checked, as for a product's link. Absent or null: no link.
+   */
+  const readDeliveryLink = async (link: PhisEntitlementDeliveryLink | null | undefined): Promise<PhisEntitlementDeliveryLink | null> => {
+    if (link === undefined || link === null) return null;
+    if (typeof link !== "object" || Object.keys(link).some((key) => key !== "page" && key !== "label")) {
+      throw new PhisAddonEntitlementsError(`${addonId} called entitlements.reportDelivery with a link that is not { page, label }.`);
+    }
+    const page = readPhiPageReference(link.page);
+    if (!page) {
+      throw new PhisAddonEntitlementsError(`${addonId} called entitlements.reportDelivery with a link whose page is not a Page reference; a link never names a Site path.`);
+    }
+    const label = typeof link.label === "string" ? link.label.trim() : "";
+    if (!label || [...label].length > PHIS_ENTITLEMENT_DELIVERY_LABEL_MAX || /[\u0000-\u001f\u007f]/u.test(label)) {
+      throw new PhisAddonEntitlementsError(`A delivery link's label is 1 to ${PHIS_ENTITLEMENT_DELIVERY_LABEL_MAX} characters without control characters.`);
+    }
+    if (page.target.kind === "site" && !await isSitePageOf(getPool(), siteId, page.target.pageScopeId)) {
+      throw new PhisAddonEntitlementsError(`${addonId} called entitlements.reportDelivery with a link to a Page this Site does not have.`);
+    }
+    return { page: page.reference, label };
   };
 
   const written = <T>(entry: T): T => {
@@ -324,6 +353,30 @@ export function buildPhisAddonEntitlementsCapability(input: {
         ...(subscriptionId === null ? { unbind: true } : {}),
         listeners: listPhisEntitlementListeners(),
       }));
+    },
+
+    async reportDelivery({ entryId, product, state, link }) {
+      // No acting user needed -- event and job handlers report -- but never an unverified hook.
+      requireBelievableCaller("reportDelivery");
+      if (!Number.isSafeInteger(entryId) || entryId <= 0) {
+        throw new PhisAddonEntitlementsError(`${addonId} called entitlements.reportDelivery with an entryId that is not a positive whole number.`);
+      }
+      const id = readProductId("reportDelivery", product);
+      // Only the supplier of the product reports on it, the seller included in "nobody else".
+      if (splitPhisProductId(id).supplier !== addonId) {
+        throw new PhisAddonEntitlementsError(`${addonId} called entitlements.reportDelivery for product "${id}", which it does not supply (forbidden).`);
+      }
+      if (state !== "pending" && state !== "delivered" && state !== "failed") {
+        throw new PhisAddonEntitlementsError(`${addonId} called entitlements.reportDelivery with a state that is not pending, delivered or failed.`);
+      }
+      const read = await readDeliveryLink(link);
+      const entry = await reportEntitlementDelivery(getPool(), {
+        siteId, entryId, product: id, state, link: read, listeners: listPhisEntitlementListeners(),
+      });
+      if (entry === "not-part") {
+        throw new PhisAddonEntitlementsError(`${addonId} called entitlements.reportDelivery for product "${id}", which is neither the entry's product nor a part of its bundle.`);
+      }
+      return entry === null ? null : written(entry);
     },
 
     async revoke({ product, reference }) {

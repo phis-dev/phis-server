@@ -112,9 +112,9 @@ flag object named beside it, never a boolean (13.1 item 28 of the Shop's PLANS.m
 | `PhisPayment.flags` | `PhisPaymentFlag` | `ReconciliationRequired` |
 | `PhisPaymentFeatures.flags` | `PhisPaymentFeatureFlag` | `PartialCapture`, `Cancel`, `Refund`, `PartialRefund` (only with `Refund`) |
 | `PhisPaymentStoredFeatures.flags` | `PhisPaymentStoredFeatureFlag` | `Expires` |
-| `PhisPaymentPricingFeatures.flags` | `PhisPaymentPricingFeatureFlag` | `CollectsCustomerDetails`, `CollectsTaxIds`, `TakesCustomerDetails` |
+| `PhisPaymentPricingFeatures.flags` | `PhisPaymentPricingFeatureFlag` | `CollectsCustomerDetails`, `CollectsTaxIds`, `TakesCustomerDetails`, `SplitsAmongPayees` |
 | `PhisPaymentAddition.flags` | `PhisPaymentAdditionFlag` | `Inclusive` (never on a `discount`) |
-| `PhisPaymentSubscription.flags` | `PhisPaymentSubscriptionFlag` | `CustomerActionRequired`, `CancelAtPeriodEnd` |
+| `PhisPaymentSubscription.flags` | `PhisPaymentSubscriptionFlag` | `CustomerActionRequired`, `CancelAtPeriodEnd`, `TaxRefused` (under `stated`; never set before `taxes:v1`) |
 | `PhisPaymentScheduleFeatures.flags` | `PhisPaymentScheduleFeatureFlag` | `IntervalChange`, `ChangedOutside` (prepared) |
 | `PhisPaymentCurrencyFeatures.flags` | `PhisPaymentCurrencyFeatureFlag` | `SettlementRecords` |
 | `PhisPaymentDocumentFeatures.kinds[].flags` | `PhisPaymentDocumentFeatureFlag` | `Fetchable`, `Delayed` |
@@ -123,14 +123,37 @@ A method's features (`probe`, `listMethods`) carry, beside capture modes, checko
 and `checkoutExpiry`: `collection` (which collection modes it can run under the probed policy, section 13),
 `currency` (required: amounts, conversion, conversion currencies and cost, the merchant's settlement
 currencies, `SettlementRecords`; section 15) and `documents` (the kinds the Provider issues, each `Fetchable`
-and/or `Delayed`, and the issuer under the policy; section 16). Core validates each declaration and refuses
-a probe with a bit or a key it does not know (`profile_unavailable`). `PhisPaymentObservedTotals.presentment`
+and/or `Delayed`, and the issuer under the policy; section 16) and `reach` (required: whom and how much the
+method charges in the probed currency -- `customerCountries`, ISO codes each once or `null` for no stated
+limit, and `minMinor`/`maxMinor`, `null` where unstated). Core validates each declaration and refuses
+a probe with a bit or a key it does not know, or without `reach` (`profile_unavailable`). `listMethods`, and
+the live probe behind `create`, offer only methods whose `reach` takes the amount asked; the countries are
+the consumer's to check against a destination, since a listing names no customer. A profile's recording
+keeps the union over each policy's methods (`PhisPaymentPolicyRecording.reach`: the countries joined, `null`
+where one method states no limit, the smallest minimum and the largest maximum, `null` where one states
+none). `PhisPaymentObservedTotals.presentment`
 is what the customer was shown in their own currency where the Provider converted; Core stores it with the
 totals, never sums it, and refuses one in the payment's own currency. It may arrive after the total became
 binding, which no other part of the totals may.
 
-Error codes beyond those of a single payment: `rate_limited` (section 14) and `quote_outdated` (a change that
-now costs more than the `expectedDue` the customer was shown, section 13).
+Error codes beyond those of a single payment: `rate_limited` (section 14), `quote_outdated` (a change that
+now costs more than the `expectedDue` the customer was shown, section 13), and for `stated` (section 12)
+`tax_calculation_mismatch`, `tax_calculation_expired` and `tax_unavailable` -- the only one this release
+answers.
+
+**Consumer and observers.** A payment names the Add-on that created it (`PhisPayment.consumerAddonId`), whose
+`reference` and line-item `payee`s these are. The operator may let other Add-ons observe one profile's
+payments (`PhisPaymentProfileDraft.observers: { observerAddonId }[]`, beside `grants`): only one whose
+manifest asks (`payments.observe.reason`, the line the operator reads first) and that requires
+`payments:v1`; `phis payment profile add|set` refuses any other. An observer is told of every payment of the
+profile -- `payment.changed` with the `payment` facts, written to its outbox beside the consumer's row where
+it is enabled and ready on the Site, never twice to an Add-on that is both; the `subscription` facts reach
+the consumer alone -- and reads them through `get`, `getRefund`, `listPayments` and `listProfiles`, and
+nothing more: no command, no operation, no subscription, stored method, document or settlement. Withdrawn
+from the draft, it reads nothing further. `listPayments({ profileKey, cursor?, limit? })` answers one
+profile's payments newest first (creation instant, then id), 50 by default and at most 100, with an opaque
+cursor that is `null` on the last page: every consumer's for an observer, the caller's own under `read`
+otherwise, `not_found` for a profile it holds neither on, `forbidden` from a hook.
 
 The grant operations are `read`, `create`, `complete`, `refresh`, `capture`, `cancel`, `refund`,
 `method-store`, `method-read`, `method-remove`, `subscription-read`, `subscription-create`,
@@ -600,19 +623,44 @@ Provider-specific public UI schemas and external Medusa backend exposure remain 
 The first implementation retains financial records and offers no destructive purge; an administrative
 retention/export policy is required before such an operation is introduced.
 
-## 12. Pricing: provider-added tax, shipping and discounts
+## 12. Pricing: stated tax, shipping and discounts
 
 `amount` is the consumer's **base amount**. A pricing policy, stated on create and immutable afterwards,
-says whether the customer pays exactly that amount or whether the Provider adds to it. The policy
-types are in section 4; the vocabulary is provider-neutral, and each Provider documents its mapping
-of the closed tax-category vocabulary to its own codes.
+says whether the customer pays exactly that amount or what is added to it. The policy types are in
+section 4; the vocabulary is provider-neutral, and each Provider documents its mapping of the closed
+tax-category vocabulary to its own codes.
 
 | `basis` | `tax` | Meaning | Customer's total |
 | --- | --- | --- | --- |
 | `final` | `none` | v1 behaviour; no line items; the default and the only policy every Provider must support | equals the base amount |
-| `final` | `provider` | gross prices; the Provider reports the tax included | equals the base amount; tax additions carry `Inclusive` |
-| `net` | `provider` | net prices; the Provider adds tax on top | base plus exclusive additions |
-| any | `merchant-of-record` | the Provider is the legal seller and owes the tax | as above; tax additions are `collectedBy: "provider"` |
+| any | `none` | line items, shipping and discounts, no tax | equals the base amount |
+| `final` | `stated` | gross prices; the tax Core calculated through `taxes:v1` is included, the Provider charges it as stated | equals the base amount; tax additions carry `Inclusive` |
+| `net` | `stated` | net prices; Core's calculated tax goes on top, the Provider charges it as stated | base plus exclusive additions |
+| any | `merchant-of-record` | the Provider is the legal seller, computes and owes the tax | as above; tax additions are `collectedBy: "provider"` |
+
+There is no handling in which a Provider computes the merchant's tax inside its checkout (phis-contracts
+0.10 removed `provider`): such a tax never reached Core's ledger and could not tax a stored charge or an
+invoice. Under `stated` the policy carries `taxes` (`PhisPaymentStatedTaxes`: the tax profile, the
+calculation the customer was shown -- `null` only in a subscription's `recurring` terms -- and what a
+validated tax id does), the customer is required and `promotionCodes` is `none`, since a code entered on
+the Provider's page would change the taxed base after the tax was stated. Core hands the Provider the
+calculation's `tax` additions as `statedTaxes` on `create` and `charge` (`null` under every other
+handling), checks the calculation against the lines, records the tax transaction at capture
+(`PhisPayment.taxTransactionId`) and the reversal once a refund succeeded
+(`PhisPaymentRefund.taxTransactionId`).
+
+**This release does not calculate tax yet.** `taxes:v1` follows as a 0.10.x patch; until then no tax
+profile exists, so a payment, a stored charge, a subscription or a change under `stated` is refused with
+`tax_unavailable` before anything is reserved, `taxTransactionId` is always `null`, and `refund`'s `tax`
+(only under `stated`, `invalid_input` otherwise) is never reached. The shape is validated in full so that
+consumers and Providers build against it now.
+
+**Line items** name the product of the Site's directory they sell (`product`, a product id, or `null` for
+a fee or a custom line) and whose money they are (`payee`, the consumer's own opaque reference, or `null`
+for the Site's own). Both keys are required. Core checks the product id's spelling, not that the Site
+still lists it, and does nothing with `payee`; a Provider that declares
+`PhisPaymentPricingFeatureFlag.SplitsAmongPayees` routes each payee's share to the account it holds for
+that payee, any other carries it.
 
 Every policy but `final`/`none` carries line items with a tax category each, shipping as a line of its
 own, the consumer's stated discounts and whether the customer may enter a promotion code on the
@@ -651,7 +699,7 @@ Provider's create command. The policy is part of the idempotent request.
 - Under `final`/`none` there are no additions and the total equals the base amount.
 - A `tax` addition exists only when the policy's tax handling is not `none`; it carries `Inclusive`
   exactly under `basis: "final"`, and `collectedBy` is `provider` under `merchant-of-record` and
-  `merchant` otherwise.
+  `merchant` under `stated`.
 - A `shipping` addition carries `Inclusive`, appears once, and only with the policy's shipping line, whose
   amount it repeats.
 - Every stated discount appears exactly once as a `discount` addition whose `code` is its reference
@@ -666,10 +714,16 @@ While a total is not bound, a later observation may replace it: a hosted page re
 customer changes the address. Core binds the total (`frozenAt`) the first time it stores an
 observation in `authorized` or `captured`; afterwards a differing total, additions or customer
 details fail the observation like a differing base amount does, and stored facts stay untouched.
+`presentment` and `instrumentCountry` -- the country that issued the payment instrument (a card's issuing
+country, ISO alpha-2 upper case, or `null`) -- are informational, may arrive after the total bound and are
+never compared. Both keys are required in every report. `instrumentCountry` is location evidence for EU
+digital supplies, kept with the tax transaction under `stated`; it decides nothing.
 
 **Refunds** are issued against captured money, which includes tax. A Provider that knows a refund's
 tax or discount share reports it as the refund's `additions`; Core stores it, requires it to be at
-most the refund's amount and never to change once reported, and derives nothing from it.
+most the refund's amount and never to change once reported, and derives nothing from it. Under `stated`
+the refund's additions are the reversal's tax, and `refund`'s `tax` says how it is reversed (in proportion,
+per line, or `all`).
 
 **Consumers** read `totals` from the payment after `payment.changed`, keep it verbatim next to their
 own lines, and use `totals.total` rather than recomputing it. When a tax addition says

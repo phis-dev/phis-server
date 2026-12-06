@@ -117,8 +117,13 @@ export function readPhisBillingContent(value: unknown, kind: PhisBillingDocument
   if (!isRecord(value.totals) || !Array.isArray(value.totals.taxes) || value.totals.taxes.length > 20) invalid("content.totals is { net, taxes, total }.");
   const totals = value.totals as Record<string, unknown>;
   const taxes = (totals.taxes as unknown[]).map((entry, index) => {
-    if (!isRecord(entry) || typeof entry.rate !== "string" || !/^[0-9]{1,3}(\.[0-9]{1,4})?$/.test(entry.rate)) return invalid(`content.totals.taxes[${index}] is { rate, base, tax }.`);
-    return { rate: entry.rate, base: readPhisBillingMoney(entry.base, `content.totals.taxes[${index}].base`, currency), tax: readPhisBillingMoney(entry.tax, `content.totals.taxes[${index}].tax`, currency) };
+    if (!isRecord(entry) || typeof entry.rate !== "string" || !/^[0-9]{1,3}(\.[0-9]{1,4})?$/.test(entry.rate)) return invalid(`content.totals.taxes[${index}] is { rate, jurisdiction, base, tax }.`);
+    // Spelled as a payment addition's jurisdiction ("DE", "US-CA"); null where the document states none.
+    if (entry.jurisdiction !== null && (typeof entry.jurisdiction !== "string" || !/^[A-Z]{2}(-[A-Z0-9]{1,8})?$/.test(entry.jurisdiction))) {
+      return invalid(`content.totals.taxes[${index}].jurisdiction is an ISO country code, optionally with a region ("DE", "US-CA"), or null.`);
+    }
+    return { rate: entry.rate, jurisdiction: entry.jurisdiction as string | null, base: readPhisBillingMoney(entry.base, `content.totals.taxes[${index}].base`, currency),
+      tax: readPhisBillingMoney(entry.tax, `content.totals.taxes[${index}].tax`, currency) };
   });
   const net = readPhisBillingMoney(totals.net, "content.totals.net", currency);
   const total = readPhisBillingMoney(totals.total, "content.totals.total", currency);

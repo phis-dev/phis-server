@@ -603,6 +603,7 @@ export function buildPhisAddonCapabilities(input: {
       capabilities.secrets = buildPhisAddonSecretsCapability({
         addonId: input.manifest.addonId,
         siteKey,
+        declared: input.manifest.secrets,
       });
     }
   }

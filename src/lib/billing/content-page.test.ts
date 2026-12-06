@@ -16,5 +16,7 @@ describe("Core's page of an issued document's content", () => {
     expect(html).toContain("Confirmation &lt;1&gt; C-1");
     expect(html).not.toMatch(/<(script|link|img|iframe)\b/u);
     expect(html).toMatch(/CHF\s*36\.00/u);
+    // A tax line names the jurisdiction whose rate it charged.
+    expect(html).toContain("8.1 % (CH)");
   });
 });

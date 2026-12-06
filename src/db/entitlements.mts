@@ -6,12 +6,16 @@ import {
   PhisEntitlementFlag,
   PhisEntitlementStateFlag,
   type PhisEntitlement,
+  type PhisEntitlementDelivery,
+  type PhisEntitlementDeliveryLink,
+  type PhisEntitlementDeliveryState,
   type PhisEntitlementEntryName,
   type PhisEntitlementStanding,
   type PhisEntitlementState,
   type PhisEntitlementSubject,
 } from "@phis/contracts/entitlements";
 import type { PhisProductId } from "@phis/contracts/products";
+import { PhisPaymentSubscriptionFlag } from "@phis/contracts/payments";
 
 import { withPoolTransaction } from "../lib/db-transaction.ts";
 import { PHIS_ENTITLEMENT_LIST_MAX, PHIS_ENTITLEMENT_SOURCE_FLAG_ALL_PRODUCTS, PHIS_PRODUCT_FLAG } from "../lib/constants/products.ts";
@@ -53,6 +57,13 @@ const BOUND_COUNTS_UNTIL_SQL = `(SELECT (sx.record->'period'->>'endsAt')::timest
          ELSE (sx.record->>'graceDays')::int END * INTERVAL '1 day'
   FROM phis.payment_subscriptions sx WHERE sx.id = e.subscription_id)`;
 const SHOWN_END_SQL = `COALESCE(e.ends_at, ${PAID_END_SQL})`;
+/**
+ * A bound entry that renews (`PhisEntitlementStateFlag.Renews`): its subscription has not ended and is not
+ * cancelled at its period end -- `past_due` included. An unbound entry never renews.
+ */
+const RENEWS_SQL = `(e.subscription_id IS NOT NULL AND EXISTS (SELECT 1 FROM phis.payment_subscriptions sx WHERE sx.id = e.subscription_id
+  AND sx.record->>'status' <> 'canceled' AND sx.record->>'endedAt' IS NULL
+  AND (COALESCE((sx.record->>'flags')::int, 0) & ${PhisPaymentSubscriptionFlag.CancelAtPeriodEnd}) = 0))`;
 /** An entry that never stops counting: one without a subscription and without a written end. */
 const OPEN_ENDED_SQL = `(e.subscription_id IS NULL AND e.ends_at IS NULL)`;
 /**
@@ -79,8 +90,16 @@ const STANDING_SQL = `(CASE
   WHEN NOT (${OPEN_ENDED_SQL} OR COALESCE(${COUNTS_UNTIL_SQL} > NOW(), FALSE)) THEN 'ended'
   ELSE 'valid' END)`;
 
+/**
+ * The suppliers' delivery reports on an entry (`PhisEntitlement.delivery`), one per product, in product id
+ * order -- byte order, as the contract's ids are ASCII -- and an empty list until one reports.
+ */
+const DELIVERY_SQL = `COALESCE((SELECT jsonb_agg(jsonb_build_object('product', d.product, 'state', d.state, 'link', d.link,
+    'reportedAt', to_char(d.reported_at AT TIME ZONE 'UTC', 'YYYY-MM-DD"T"HH24:MI:SS.MS"Z"')) ORDER BY d.product COLLATE "C")
+  FROM phis.entitlement_deliveries d WHERE d.entitlement_id = e.id), '[]'::jsonb)`;
+
 const ENTRY_COLUMNS = `e.id, e.product, s.reference AS subject, e.source, e.reference, e.starts_at, ${SHOWN_END_SQL} AS ends_at, e.subscription_id::text AS subscription_id,
-  e.quantity, e.flags, ${STANDING_SQL} AS standing, e.created_at, e.updated_at`;
+  e.quantity, e.flags, ${STANDING_SQL} AS standing, ${DELIVERY_SQL} AS delivery, e.created_at, e.updated_at`;
 
 /**
  * The products whose entries speak for each product in `products` (a `text[]`) of the Site in `site`: the
@@ -118,6 +137,7 @@ type EntryRow = {
   quantity: number | null;
   flags: number;
   standing: PhisEntitlementStanding;
+  delivery: PhisEntitlementDelivery[];
   created_at: Date;
   updated_at: Date;
 };
@@ -134,6 +154,7 @@ function mapEntry(row: EntryRow): PhisEntitlement {
     subscriptionId: row.subscription_id,
     quantity: row.quantity,
     flags: row.flags,
+    delivery: row.delivery,
     standing: row.standing,
     createdAt: row.created_at.toISOString(),
     updatedAt: row.updated_at.toISOString(),
@@ -255,24 +276,25 @@ export async function readEntitlementStates(pool: Pool, input: {
   subjectId: number | null;
   products: readonly PhisProductId[];
 }): Promise<PhisEntitlementState[]> {
-  const nobody = (product: PhisProductId): PhisEntitlementState => ({ product, flags: 0, quantity: null, until: null, via: [] });
+  const nobody = (product: PhisProductId): PhisEntitlementState => ({ product, flags: 0, quantity: null, until: null, paidUntil: null, via: [] });
   if (input.subjectId === null || input.products.length === 0) {
     return input.products.map(nobody);
   }
   const { rows } = await pool.query<{
-    product: string; entries: string | null; quantity: string | null; open_ended: boolean | null; until: Date | null; via: string[] | null; counted: boolean;
+    product: string; entries: string | null; quantity: string | null; open_ended: boolean | null; until: Date | null; paid_until: Date | null; renews: boolean | null;
+    via: string[] | null; counted: boolean;
   }>(
     `WITH RECURSIVE ${holdersSql("$1::smallint", "$3::text[]", true)},
      held AS (
        SELECT h.asked, COUNT(*) AS entries, SUM(e.quantity) FILTER (WHERE e.product = h.asked) AS quantity,
-              BOOL_OR(${OPEN_ENDED_SQL}) AS open_ended, MAX(${COUNTS_UNTIL_SQL}) AS until,
-              ARRAY_AGG(DISTINCT e.product) AS via
+              BOOL_OR(${OPEN_ENDED_SQL}) AS open_ended, MAX(${COUNTS_UNTIL_SQL}) AS until, MAX(${SHOWN_END_SQL}) AS paid_until,
+              BOOL_OR(${RENEWS_SQL}) AS renews, ARRAY_AGG(DISTINCT e.product) AS via
        FROM holders h
        JOIN phis.entitlements e ON e.site_id = $1 AND e.subject_id = $2 AND e.product = h.product
        WHERE ${VALID_SQL}
        GROUP BY h.asked
      )
-     SELECT a.product, held.entries, held.quantity, held.open_ended, held.until, held.via,
+     SELECT a.product, held.entries, held.quantity, held.open_ended, held.until, held.paid_until, held.renews, held.via,
             COALESCE((cp.flags & ${PHIS_PRODUCT_FLAG.Counted}) <> 0, FALSE) AS counted
      FROM (SELECT DISTINCT unnest($3::text[]) AS product) a
      LEFT JOIN held ON held.asked = a.product
@@ -290,9 +312,11 @@ export async function readEntitlementStates(pool: Pool, input: {
     const bundles = via.filter((id) => id !== product).sort();
     return {
       product,
-      flags: PhisEntitlementStateFlag.Entitled,
+      flags: PhisEntitlementStateFlag.Entitled | (row.renews ? PhisEntitlementStateFlag.Renews : 0),
       quantity: row.counted ? Number(row.quantity ?? 0) : null,
       until: !row.open_ended && row.until ? row.until.toISOString() : null,
+      // The end of what was paid, without the grace: the latest end the counting entries show.
+      paidUntil: !row.open_ended && row.paid_until ? row.paid_until.toISOString() : null,
       via: (own ? [product, ...bundles] : bundles) as PhisProductId[],
     };
   });
@@ -310,7 +334,7 @@ export async function readEntitlementStates(pool: Pool, input: {
  */
 async function enqueueEntitlementChanged(
   db: DbQueryable,
-  input: { siteId: number; recipients: readonly string[]; subject: PhisEntitlementSubject; products: readonly string[] },
+  input: { siteId: number; recipients: readonly string[]; subject: PhisEntitlementSubject; products: readonly string[]; parts?: boolean },
 ) {
   if (input.recipients.length === 0 || input.products.length === 0) {
     return;
@@ -324,6 +348,7 @@ async function enqueueEntitlementChanged(
        JOIN phis.products b ON b.site_id = $1
          AND b.supplier_addon_id = regexp_replace(r.product, ':[^:]+$', '') AND b.key = substring(r.product from '[^:]+$')
        CROSS JOIN LATERAL unnest(b.parts) AS part(product)
+       WHERE $5::boolean
      )
      INSERT INTO phis.addon_event_outbox (site_id, addon_id, event, subject_kind, payload)
      SELECT $1::smallint, installed.addon_id, 'entitlement.changed', 'entitlement', jsonb_build_object('subject', $3::text, 'product', reach.product)
@@ -334,7 +359,7 @@ async function enqueueEntitlementChanged(
        AND (installed.flags & ${PHI_SITE_SERVER_ADDON_FLAG_REQUESTED_ENABLED}) <> 0
        AND installed.configuration_status = 'ready'
      ORDER BY reach.product = ANY($4::text[]) DESC, reach.product COLLATE "C", installed.addon_id`,
-    [input.siteId, input.recipients, input.subject, input.products],
+    [input.siteId, input.recipients, input.subject, input.products, input.parts !== false],
   );
 }
 
@@ -529,6 +554,61 @@ export async function updateEntitlement(pool: Pool, input: {
 }
 
 /**
+ * A supplier's report on how far one entry is delivered (`entitlements:v1` `reportDelivery`). The caller
+ * has checked that the reporter supplies `product` and has read the link. Under the entry's row lock:
+ * `product` is the entry's own, or a part of the bundle it is on through the `parts` in force, directly
+ * or through nested bundles; `not-part` otherwise. The report replaces the previous one for that entry and
+ * product; one that changes nothing is not written and owes nothing. A change owes `entitlement.changed`
+ * for the entry's subject and its own product only (a report changes no answer, so no part is told).
+ * Answers the entry as it now stands, or null where the Site has none by that id.
+ */
+export async function reportEntitlementDelivery(pool: Pool, input: {
+  siteId: number;
+  entryId: number;
+  product: PhisProductId;
+  state: PhisEntitlementDeliveryState;
+  link: PhisEntitlementDeliveryLink | null;
+  listeners: readonly string[];
+}): Promise<PhisEntitlement | null | "not-part"> {
+  return withPoolTransaction(pool, async (client) => {
+    const { rows: found } = await client.query<{ id: number; product: string }>(
+      `SELECT id, product FROM phis.entitlements WHERE id = $1 AND site_id = $2 FOR UPDATE`,
+      [input.entryId, input.siteId],
+    );
+    const entry = found[0];
+    if (!entry) return null;
+    if (entry.product !== input.product) {
+      const { rowCount } = await client.query(
+        `WITH RECURSIVE parts(product) AS (
+           SELECT part.product FROM phis.products b CROSS JOIN LATERAL unnest(b.parts) AS part(product)
+           WHERE b.site_id = $1 AND b.supplier_addon_id = regexp_replace($2::text, ':[^:]+$', '') AND b.key = substring($2::text from '[^:]+$')
+           UNION
+           SELECT part.product FROM parts p
+           JOIN phis.products b ON b.site_id = $1
+             AND b.supplier_addon_id = regexp_replace(p.product, ':[^:]+$', '') AND b.key = substring(p.product from '[^:]+$')
+           CROSS JOIN LATERAL unnest(b.parts) AS part(product)
+         )
+         SELECT 1 FROM parts WHERE product = $3 LIMIT 1`,
+        [input.siteId, entry.product, input.product],
+      );
+      if ((rowCount ?? 0) === 0) return "not-part";
+    }
+    const { rowCount: changed } = await client.query(
+      `INSERT INTO phis.entitlement_deliveries (entitlement_id, product, state, link)
+       VALUES ($1, $2, $3, $4::jsonb)
+       ON CONFLICT (entitlement_id, product) DO UPDATE SET state = EXCLUDED.state, link = EXCLUDED.link, reported_at = NOW()
+       WHERE (phis.entitlement_deliveries.state, phis.entitlement_deliveries.link) IS DISTINCT FROM (EXCLUDED.state, EXCLUDED.link)`,
+      [entry.id, input.product, input.state, input.link === null ? null : JSON.stringify(input.link)],
+    );
+    const written = await readEntry(client, entry.id);
+    if ((changed ?? 0) > 0) {
+      await enqueueEntitlementChanged(client, { siteId: input.siteId, recipients: input.listeners, subject: written.subject, products: [written.product], parts: false });
+    }
+    return written;
+  });
+}
+
+/**
  * Named entries in one read (`entitlements:v1` `listNamed`): one answer per name, in the order asked, the
  * entry of that source, reference and product, or null where there is none or it is not the named
  * subject's -- `fallbackSubject` (the acting person's) where a name gives none, and null for that name where
@@ -555,6 +635,12 @@ export async function listNamedEntitlements(pool: Pool, input: {
   );
   const byPosition = new Map(rows.map((row) => [Number(row.position), mapEntry(row)]));
   return input.entries.map((_, index) => byPosition.get(index + 1) ?? null);
+}
+
+/** Whether a Site Page Scope is one of this Site's (a delivery link to a Site Page names one of its own). */
+export async function isSitePageOf(db: DbQueryable, siteId: number, pageScopeId: number) {
+  const { rowCount } = await db.query(`SELECT 1 FROM phis.site_page_scopes WHERE id = $1 AND site_id = $2`, [pageScopeId, siteId]);
+  return (rowCount ?? 0) > 0;
 }
 
 /** Whether the Site's operator allowed this source to write the products of this supplier. */

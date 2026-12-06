@@ -633,6 +633,12 @@ An Add-on handler receives one argument, `PhisAddonRequestContext` from `@phis/c
   Site sends for the page it draws, else `Accept-Language`, else `en` -- a locale key; `null` where no reader
   stands behind the request (an Add-on that runs a route for a command, which writes and reads the texts as
   written). What a handler hands `products:v1` and `translations:v1` to answer a reader in their language
+- `clientIp`: the visitor's address as Core reads it for its own rate limits and sessions
+  (`readPhiClientIp`): `X-Forwarded-For` counted from the right through the trusted proxy hops
+  (`TRUST_PROXY`, default one), never its first entry, which a visitor writes; `null` on a hook (a provider's
+  server delivers it), where no proxy is trusted, and where the chain is shorter than the hops claimed. For
+  what depends on where a visitor is -- a Shop's market, the IP country a tax calculation keeps as evidence --
+  so an Add-on never reads forwarding headers itself. Looked up per request, never stored by Core
 - `capabilities`: the Core capabilities the manifest declared, bound to this Site and actor (section 13)
 - `signal`: an `AbortSignal` that fires when the caller aborts or the declared `timeoutMs` elapses; a
   timed-out request answers 504, and the handler is not cancelled
@@ -663,8 +669,10 @@ An Add-on may implement a Core-owned in-process service kind through the same in
 activation boundary. This is the only extension path for infrastructure implementations such as an
 S3-compatible Media Storage Provider, a future LDAP/SCIM/Entra Directory Provider, a translation
 unit ([TRANSLATIONS.md](./TRANSLATIONS.md)), or a place a Support ticket's work is forwarded to
-(`@phis/server/service/support-forwarding`, [design/THREADS.md](./design/THREADS.md) section 12), or a
-place the Media picker can take files from (`@phis/server/service/media-source`); a
+(`@phis/server/service/support-forwarding`, [design/THREADS.md](./design/THREADS.md) section 12), a
+place the Media picker can take files from (`@phis/server/service/media-source`), a tax service
+(`@phis/server/service/taxes`, `PhisTaxProviderV1`) or a tax rate source (`@phis/server/service/tax-rates`,
+`PhisTaxRateSourceV1`, both in `@phis/contracts/taxes`); a
 private loopback HTTP route, dynamic import, or Module-owned adapter is not an alternative.
 
 Each manifest descriptor declares:
@@ -709,6 +717,10 @@ fetch, and Core imports them as an ordinary Asset of the Site Space. Nothing sto
 source. Every call carries Core's deadline as an `AbortSignal` (probe 5 s, list 15 s, take 60 s), and an
 answer that does not hold the contract is logged and shown as "the source did not answer". The routes,
 the checks and the import rules are in [design/MEDIA_SOURCES.md](./design/MEDIA_SOURCES.md).
+
+The two tax kinds are registered with phis-contracts 0.10, digests included, so a manifest declaring them
+installs; Core calls them once it delivers `taxes:v1` (a 0.10.x patch). Until then `taxes:v1` is named in
+the catalogue and refused to an Add-on that requires it, as every capability Core cannot hand over yet is.
 
 Payments use the same Provider installation/factory boundary. Their implemented service kind,
 consumer capability, bound credentials and merchant profiles are normative in
@@ -1529,7 +1541,16 @@ Add-on removed with its tables. It is the audit, not the mechanism.
 
 `read(name, scope?)` and nothing else. The owner and the Site are bound, so another Add-on's secret cannot be
 named, and the resolver checks the owner a second time because a wrong binding and a wrong argument are
-different mistakes.
+different mistakes. Only what the manifest declares is read (`secrets`, below): a name and scope it does not
+state is refused before the store is asked, and a manifest without `secrets` reads none.
+
+The manifest's `secrets` (`PhisAddonSecretDescriptor[]`: `name`, `scope`, a one-line `description`, `flags`
+with `PhisAddonSecretFlag.Required`) is optional for the reason `settings` is. A name is one an operator could
+set and unique per scope. A verified hook's `verification.secret` is one of them with scope `site`: where the
+manifest states `secrets`, a hook naming another is refused at install; a manifest from before the field
+declares none, and its verified hooks answer 503 until it is rebuilt with the declaration. A required secret
+that is not set is reported, not refused, by `phis addon check` (per Site the Add-on is enabled for) and by
+`phis addon site --enable` (for that Site).
 
 `scope` names which of the two secrets an operator can set: `"site"`, the default, is the one set with
 `phis secret set --addon <id> --site <key>` for the Site the call runs on; `"addon"` is the one set
@@ -1946,7 +1967,8 @@ nothing, and not when a product is removed). The subject is typed, `{ kind: "pro
 carries no state; the handler reads the product through the capability. It goes to every enabled,
 configured Add-on of the Site that declares a handler for it, through the existing outbox, at least once.
 
-**Not in it.** Prices, listings, stock and categories, delivery state, the subscription binding of an
+**Not in it.** Prices, listings, stock and categories, delivery state (that is `entitlements:v1`'s
+`reportDelivery`), the subscription binding of an
 entitlement, resolving a bundle into its parts (which [`entitlements:v1`](#entitlementsv1) does on reading), and
 a question one Add-on asks another through Core are not part of this service; see the design's sections 5 to 7.
 
@@ -2008,7 +2030,34 @@ supplier.
   Site-wide grace (`phis.sites.entitlement_grace_days`) is gone with 0.9: the grace is the subscription's. A
   seller that runs its own subscriptions writes `endsAt` instead, and its grace is its own.
 
-The capability: `subject`, `subjectForUser`, `check`, `checkMany`, `redeliver`, `list`, `listNamed`, `grant`, `update`, `revoke`.
+The capability: `subject`, `subjectForUser`, `check`, `checkMany`, `redeliver`, `list`, `listNamed`, `grant`, `update`, `revoke`, `reportDelivery`.
+
+**What was paid, and whether it renews (phis-contracts 0.10).** Beside `until` (grace included) a state
+answers `paidUntil`: the latest `endsAt` the counting entries show -- for a bound entry the end of its
+subscription's latest paid period, without the grace -- and null as `until` is (an entry without an end, or
+nobody entitled). During a grace it lies in the past while `Entitled` is set and `until` is ahead; that
+stretch is the grace a supplier may show. `PhisEntitlementStateFlag.Renews` is set while at least one counting
+entry is bound to a subscription that has not ended and is not cancelled at its period end
+(`CancelAtPeriodEnd` unset), `past_due` included; an entry without a subscription never sets it, so `Renews`
+never stands without `Entitled`. Both are derived on every read, in the one query `check` already is.
+Cancelling or resuming at the period end moves `Renews`, so it is announced as the other subscription changes
+are (`writePhisPaymentSubscription`).
+
+**Delivery.** `reportDelivery({ entryId, product, state, link? })` is a supplier's report on how far it
+delivered one entry -- `pending`, `delivered` or `failed` -- and where the person finds it. Only the supplier
+of `product` (the Add-on whose id is the product id's first half) reports, the seller included in "nobody
+else" (refused, `forbidden` in the message); `product` is the entry's own or a part of the bundle the entry is
+on, directly or through nested bundles (otherwise refused), so each part's supplier reports its own part. Any
+entry of the Site, of any source and standing; no acting user is needed, an unverified hook is refused. The
+`link` is `{ page, label }`: `page` a Page reference (a Module Page of the supplier usually; a Site Page must
+be one of this Site), never a Site path, and `label` 1 to 80 characters in the supplier's `sourceLocale`;
+absent or `null` removes one. A report replaces the previous one for that entry and product
+(`phis.entitlement_deliveries`); one that changes nothing writes and announces nothing; one that does is
+announced as `entitlement.changed` for the entry's subject and its own product only -- the bundle, for a part
+-- since a report changes no answer. Every entry answers `delivery`: one report per product, in product id
+order, empty until a supplier reports. A delivery never makes an entry count or stop counting. The answer is
+the entry as it now stands, or `null` for an entry id the Site does not have. A link is resolved to an
+address wherever it is drawn; Core keeps the reference.
 
 **Flags and standing (phis-contracts 0.9).** An entry answers `standing` instead of a yes/no: `valid`, or the
 first that applies of `revoked`, `suspended` (its flags), `product-locked` (its product locked or gone),
@@ -3125,7 +3174,7 @@ it when the manifest is admitted, and `src/lib/addons/query-sql.ts` turns it int
 | `flags` | `{ kind, column, mask, match }` | `all`: `(column & mask) = mask`; `none`: `(column & mask) = 0` | The column must be an integer column (`smallInteger`, `integer` or `bigInteger`). `match` is `"all"` or `"none"`. `mask` is a parameter or a literal; a literal mask must be a positive integer, because a mask of no bits matches every row under both. |
 | `all` | `{ kind, conditions }` | the conditions joined with `AND`; empty is `TRUE` | -- |
 | `any` | `{ kind, conditions }` | the conditions joined with `OR`; empty is `FALSE` | -- |
-| `whenPresent` | `{ kind, parameter, condition }` | `($n IS NULL OR condition)` | The parameter must be declared `nullable`; passing null switches the condition off. |
+| `whenPresent` | `{ kind, parameter, condition }` | `($n::TYPE IS NULL OR condition)`; `$n::TYPE[]` for a `list: true` parameter | The parameter must be declared `nullable`; passing null switches the condition off. A list parameter is tested as the array it is, so `whenPresent` over an `in` (list) on the same parameter is an optional "only these". An empty list is not null: it keeps the condition on and matches nothing. |
 
 A value (`PhisAddonQueryValue`) says where the thing a condition compares with, or an assignment writes,
 comes from:

@@ -891,7 +891,10 @@ against this release are listed first; exits `1` when there are any. Files only.
 
 Verifies every entry: manifest digest, artifact present and matching its digest, no two Add-ons
 claiming the same service provider. Reports search queries without a text index. Exits `1` when an
-entry does not validate and prints the way out (`upgrade` or `remove`). Files only.
+entry does not validate and prints the way out (`upgrade` or `remove`). Once every entry validates, it
+also reports the required secrets (`secrets`, `PhisAddonSecretFlag.Required`) that are not set -- an
+`addon` secret once, a `site` secret per Site the Add-on is enabled for (JSON `missingSecrets`); that part
+reads the database (`database.uri`), whether a secret exists, never its value. Reported, not refused.
 
 ### `phis addon install --artifact <path>`
 
@@ -958,7 +961,8 @@ phis addon site --addon <@scope/name> --site <site key> --disable
   name) that the Site does not have in `phis-modules.json`, it refuses; run `phis module add` and
   rebuild first, or pass `--without-module` to enable only the server half. It also registers the
   products the manifest declares at the Site (new ones `active`), and puts back the products Core
-  withdrew when the Add-on was switched off.
+  withdrew when the Add-on was switched off. Names the required secrets that are not set for the Site
+  (JSON `missingSecrets`), with the `phis secret set` to run; it enables all the same.
 - `--disable`: withdraws the request, retires the Add-on's groups on that Site and withdraws its active
   products there (products and entitlement entries stay). Refuses when the Add-on was never activated there.
 
@@ -1651,11 +1655,14 @@ Add/set file (references only; its policy names must exist in the installed cons
       "refund": { "roles": [], "jobs": [], "events": [] },
       "profileRefresh": { "roles": [], "jobs": [], "events": [] }
     }
-  }]
+  }],
+  "observers": [{ "observerAddonId": "@example/payouts" }]
 }
 ```
 
-The consumer must require `payments:v1` and declare `payment.changed`. `subscriptionEnd`,
+The consumer must require `payments:v1` and declare `payment.changed`. `observers` is required (empty where
+nobody observes); an observer's manifest must ask (`payments.observe`) and require `payments:v1`. It is told of
+and reads every payment of the profile and does nothing else ([PAYMENTS.md](../PAYMENTS.md#4-consumer-capability)). `subscriptionEnd`,
 `subscriptionPrice` and `profileRefresh` are optional; absent, nobody may take that action.
 `profileRefresh` is who may make Core ask the Provider again for the profile's reach
 (`refreshProfileReach`, [PAYMENTS.md](../PAYMENTS.md#14-profile-reach)), such as a Shop's manager. Empty merchant policies permit

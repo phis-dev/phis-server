@@ -138,7 +138,8 @@ const installedTargets: MediaSourceTargetSource = async (site) => {
       const context: PhisMediaSourceServiceContext = {
         providerId: resolved.addonId,
         siteKey: site.key,
-        secrets: buildPhisAddonSecretsCapability({ addonId: resolved.addonId, siteKey: site.key }),
+        secrets: buildPhisAddonSecretsCapability({ addonId: resolved.addonId, siteKey: site.key,
+          declared: getPhisAddonInstalledManifest()[resolved.addonId]?.manifest.secrets }),
         settings: buildPhisAddonSettingsCapability({
           addonId: resolved.addonId,
           siteId: site.id,

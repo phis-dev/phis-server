@@ -50,7 +50,8 @@ describe("billing:v1 documents and number series", () => {
     ({ siteId: site.id, addonId: null, actorUserId, billingStaff: async () => staff, listeners });
   const issueInput = (overrides: Partial<PhisBillingDocumentIssueInput> = {}): PhisBillingDocumentIssueInput => ({
     kind: "invoice", series: "invoice", idempotencyKey: randomUUID(), label: "PhiVoice AI Pro, yearly", subject: ownerSubject, reference: "S100",
-    issuedAt: "2026-06-01T10:00:00Z", issuer: { kind: "merchant", name: "Phisys AG", taxId: "CHE-123.456.789 MWST" }, content: billingContent() as PhisBillingDocumentIssueInput["content"],
+    // Without tax: a document that prints tax names a recorded tax transaction, and this Core records none yet.
+    issuedAt: "2026-06-01T10:00:00Z", issuer: { kind: "merchant", name: "Phisys AG", taxId: "CHE-123.456.789 MWST" }, content: chf("3600") as PhisBillingDocumentIssueInput["content"],
     file: "follows", consumerAddonId: SELLER, ...overrides,
   });
   const issue = (overrides: Partial<PhisBillingDocumentIssueInput> = {}) => issuePhisBillingDocument(issuerActor(), issueInput(overrides), rules);
@@ -167,6 +168,17 @@ describe("billing:v1 documents and number series", () => {
       expect(await refusal(issue({ payment: { paymentId: randomUUID(), refundId: null } }))).toBe("invalid_input");
     });
 
+    it("prints no tax the ledger does not hold: a non-zero tax names its transaction, and this Core records none yet", async () => {
+      expect(await refusal(issue({ content: billingContent() as PhisBillingDocumentIssueInput["content"] }))).toBe("invalid_input");
+      expect(await refusal(issue({ taxTransactionId: randomUUID() }))).toBe("invalid_input");
+      // A zero line per jurisdiction and rate is printed without a transaction.
+      const zero = billingContent({ totals: { net: { currency: "CHF", minor: "3600" },
+        taxes: [{ rate: "0", jurisdiction: "LI", base: { currency: "CHF", minor: "3600" }, tax: { currency: "CHF", minor: "0" } }], total: { currency: "CHF", minor: "3600" } } });
+      const issued = await issue({ content: zero as PhisBillingDocumentIssueInput["content"] });
+      expect(issued.taxTransactionId).toBeNull();
+      expect(issued.content!.totals.taxes[0]!.jurisdiction).toBe("LI");
+    });
+
     it("issues a receipt or confirmation without a file as available, numbered by the issuer", async () => {
       const receipt = await issue({ kind: "receipt", series: undefined, number: "R-1", file: "none" });
       expect(receipt).toMatchObject({ status: "available", number: "R-1", file: null, paymentState: null });
@@ -190,9 +202,9 @@ describe("billing:v1 documents and number series", () => {
 
     it("answers list rows with the due date and the corrected invoice's number, never the content", async () => {
       const dueAt = "2026-07-01T00:00:00.000Z";
-      const invoice = await issue({ content: billingContent({ payment: { dueAt, reference: null, iban: "CH9300762011623852957", swissQr: null } }) as PhisBillingDocumentIssueInput["content"] });
+      const invoice = await issue({ content: { ...chf("3600"), payment: { dueAt, reference: null, iban: "CH9300762011623852957", swissQr: null } } as PhisBillingDocumentIssueInput["content"] });
       const reminder = await issue({ kind: "reminder", correctsId: invoice.id,
-        content: billingContent({ payment: { dueAt: "2026-07-15T00:00:00.000Z", reference: null, iban: null, swissQr: null } }) as PhisBillingDocumentIssueInput["content"] });
+        content: { ...chf("3600"), payment: { dueAt: "2026-07-15T00:00:00.000Z", reference: null, iban: null, swissQr: null } } as PhisBillingDocumentIssueInput["content"] });
       const receipt = await issue({ kind: "receipt", series: undefined, file: "none" });
       const rows = await phisBillingListRows(site.id, [invoice, reminder, receipt]);
       expect(rows.map(row => [row.id, row.dueAt, row.correctsNumber])).toEqual([
@@ -344,7 +356,7 @@ describe("billing:v1 documents and number series", () => {
     it("archives what is ready, asks again for what is pending, collects a refund's credit note, and fails what was given up", async () => {
       const pool = await requirePhiTestDatabase();
       await pool.query(`INSERT INTO phis.payment_profiles (site_id, key, provider_addon_id, draft, merchant_identity)
-        VALUES ($1, 'docs', $2, $3::jsonb, 'acct_docs')`, [site.id, PROVIDER, JSON.stringify({ key: "docs", providerKey: `${PROVIDER}/test`, mode: "test", credentialReferences: {}, grants: [] })]);
+        VALUES ($1, 'docs', $2, $3::jsonb, 'acct_docs')`, [site.id, PROVIDER, JSON.stringify({ key: "docs", providerKey: `${PROVIDER}/test`, mode: "test", credentialReferences: {}, grants: [], observers: [] })]);
       const paymentId = randomUUID();
       const features = { captureModes: ["automatic"], checkoutKinds: ["redirect"], flags: 0, pricing: { bases: ["final"], tax: ["none"], maxDiscounts: 0, promotionCodes: "none", flags: 0, merchantOfRecord: null },
         stored: null, checkoutExpiry: null, collection: null,

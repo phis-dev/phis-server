@@ -1,6 +1,6 @@
 import type {
   PhisPaymentCaptureMode, PhisPaymentCollectionFeatures, PhisPaymentCollectionMode, PhisPaymentCurrencyFeatures, PhisPaymentDocumentFeatures,
-  PhisPaymentFeatures, PhisPaymentInterval, PhisPaymentIntervalFeatures, PhisPaymentMerchantOfRecordFeatures, PhisPaymentPolicyRecording,
+  PhisPaymentFeatures, PhisPaymentInterval, PhisPaymentIntervalFeatures, PhisPaymentMerchantOfRecordFeatures, PhisPaymentMethodReach, PhisPaymentPolicyRecording,
   PhisPaymentPricingBasis, PhisPaymentPricingSelector, PhisPaymentProfileFeatures, PhisPaymentProviderProbe, PhisPaymentProviderV1,
   PhisPaymentTaxHandling,
 } from "@phis/contracts/payments";
@@ -89,6 +89,22 @@ function unionDocuments(list: readonly (PhisPaymentDocumentFeatures | null | und
 }
 
 /**
+ * The reach of a policy over its methods (`PhisPaymentPolicyRecording.reach`): the countries joined, `null`
+ * where any method states no limit; the smallest `minMinor` and the largest `maxMinor`, `null` where any
+ * method states none. Without a usable method nobody is reached: no country and no bound.
+ */
+function unionReach(list: readonly PhisPaymentMethodReach[]): PhisPaymentMethodReach {
+  if (list.length === 0) return { customerCountries: [], minMinor: null, maxMinor: null };
+  const bound = (values: (string | null)[], pick: (a: bigint, b: bigint) => boolean) => values.some(value => value === null) ? null
+    : values.reduce((best, value) => pick(BigInt(value!), BigInt(best!)) ? value : best);
+  return {
+    customerCountries: list.some(entry => entry.customerCountries === null) ? null : union(list.map(entry => entry.customerCountries!)),
+    minMinor: bound(list.map(entry => entry.minMinor), (a, b) => a < b),
+    maxMinor: bound(list.map(entry => entry.maxMinor), (a, b) => a > b),
+  };
+}
+
+/**
  * What a profile can do in one currency under one pricing policy: the union over the methods the Provider
  * answered for that policy that a hosted payment could use (automatic capture, redirect checkout).
  * `recurring` is the same question asked with `usage: "recurring"`; a method's `collection` is read from it
@@ -120,6 +136,7 @@ export function phisPaymentPolicyRecording(
     currency: unionCurrency(usable.map(method => method.features.currency)),
     documents: unionDocuments(usable.map(method => method.features.documents)),
     merchantOfRecord,
+    reach: unionReach(usable.map(method => method.features.reach)),
   };
 }
 
