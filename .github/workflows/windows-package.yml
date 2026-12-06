@@ -176,8 +176,14 @@ jobs:
 
           phis proxy config caddy --domain phis.localhost --write
           if ($LASTEXITCODE) { exit $LASTEXITCODE }
-          $service = Get-CimInstance Win32_Service -Filter "Name='phis.caddy'"
-          if (-not $service) { throw 'no service phis.caddy' }
+          # Start Pending for a moment after WinSW's `start` returns.
+          $deadline = (Get-Date).AddSeconds(60)
+          do {
+            $service = Get-CimInstance Win32_Service -Filter "Name='phis.caddy'"
+            if (-not $service) { throw 'no service phis.caddy' }
+            if ($service.State -eq 'Running') { break }
+            Start-Sleep -Seconds 1
+          } while ((Get-Date) -lt $deadline)
           $service | Format-List Name, State, StartMode, StartName, PathName, ProcessId
           if ($service.State -ne 'Running') { throw "phis.caddy is $($service.State)" }
           if ($service.StartName -ne 'NT SERVICE\phis.caddy') { throw "phis.caddy runs as $($service.StartName)" }
