@@ -469,6 +469,23 @@ There is no confirmation.
 Adds a locale to the Site's available locales. The locale must be in
 `translation.supportedLocales`.
 
+### `phis site identity show|rotate --site <site key>`
+
+The Site's own Ed25519 key pair, which `site-identity:v1` reads and signs with
+([SERVER_ADDONS.md](../SERVER_ADDONS.md#site-identityv1)). Both print the Site's UUID, the current key id
+(`kid`, the first 16 hex digits of SHA-256 over the raw public key), the public key (base64url of its 32
+bytes) and, within 30 days of a rotation, the previous key; `--json` prints them as `identity`.
+
+- `show` makes the identity if the Site has none yet, as an Add-on's first `read()` would, so the public key
+  can be handed to a vendor before any Add-on asked. Needs `secrets.encryptionKey` only then.
+- `rotate` replaces the key: a new key with a new `kid`, the old private key destroyed, its public key kept
+  as `previous` for 30 days (a key retired before that is dropped). The UUID never changes. Run it on a
+  staging Site restored from a production backup, which otherwise is the same Site to every licence server.
+  Needs `secrets.encryptionKey`.
+
+There is no route for either; the private key never leaves the database, where it is sealed under
+`secrets.encryptionKey` like every stored secret.
+
 ### `phis site admin`
 
 ```text

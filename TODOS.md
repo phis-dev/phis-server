@@ -122,6 +122,13 @@ processed.
   `PHIS_PRODUCT_ID_MAX`. Open: the hand scripts `/var/tmp/core-0.11-db/10..12` on every installation before the
   release that carries them (development database done 2026-12-06); the Accounting pages in phis-ui for the two
   staff routes (release a claim, report or correct a delivery; built 2026-12-06 as approved); the manifest's `entitlements.delivers` is not shown at install yet (no declared right is).
+- **`site-identity:v1` of phis-contracts 0.11** (built 2026-12-06 against the draft, not released; owner-approved
+  2026-12-06, SERVER_ADDONS.md `site-identity:v1`): the Site's Ed25519 key pair, `read`/`sign`, and
+  `phis site identity show|rotate`. Open: the hand script `/var/tmp/core-0.11-db/90-site-identity.sql` on every
+  installation before the release that carries it (development database done 2026-12-06); the Add-on
+  library that uses it (`@phis/licenses/proof`, a site-key helper) and a `sub`/site subject in the licence
+  proof are the licences Add-on's, not Core's (SITE-LICENCES-REPORT, "can wait"). Not shown at install yet
+  beyond `requiredCoreCapabilities`.
 - **Existing databases for stage B:** `50-taxes-payments.sql` (prepared under `/var/tmp/core-0.10-db/`, applied
   to the development database 2026-12-06) on every other installation before the release that carries it.
 

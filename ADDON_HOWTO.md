@@ -48,6 +48,10 @@ Media Assets. Some that are easy to miss:
   gallery and its long description: `products:v1` `imageAssetId`, `iconAssetId`, `gallery` and
   `description`, not columns of yours -- a seller shows the product's and keeps none of its own.
 - A `core.group` or `core.mediaAsset` column that is cleared rather than cascaded: `onDelete: "setNull"`.
+- Proving which Site the Add-on runs on -- a paid Add-on activating or refreshing its licence with its vendor:
+  `site-identity:v1`, the Site's stable UUID and public key and a signature by the Site's key under your
+  Add-on's id and a purpose. Not a key pair of your own in your tables: a reinstall drops it, the Site's
+  survives a restore and a host move. Core checks no licence; your Add-on and its vendor do.
 - The tax of a sale -- a rate table, VAT on an invoice, reverse charge for a business, a tax id check:
   `taxes:v1` ([TAXES.md](./TAXES.md)), on a tax profile the operator grants you, never a table of your own.
   Supplying the tax engine or the rates instead is a service kind, not a capability: a tax service declares

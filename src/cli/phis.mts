@@ -216,6 +216,7 @@ import {
   setStorageProfileEnabled,
 } from "./storage.mts";
 import { prunePhisCdnUploadsForCli, runPhisCdnCommand } from "./cdn.mts";
+import { ensurePhisSiteIdentityWithDb, rotatePhisSiteIdentityWithDb } from "../db/site-identity.mts";
 import { PHI_MEDIA_STORAGE_LIFECYCLE_DAYS } from "../lib/media-storage-policies-core.ts";
 import { restoreFirstPartyAuthPreset } from "../db/auth-preset.mts";
 import { importPhiAuthSecrets } from "../db/auth-secret-import.mts";
@@ -450,6 +451,8 @@ Usage:
   phis site disable --key|-k <site key>
   phis site del --key|-k <site key>
   phis site locale add --key|-k <site key> --locale|-l <locale>
+  phis site identity show --site <site key>      the Site's UUID and public key (site-identity:v1); made on first use
+  phis site identity rotate --site <site key>    a new key; the old public key stays readable as previous for 30 days
   phis site admin --site <site key> --email <email> [--password <pw>] [--first-name <n>] [--last-name <n>]
   phis site admin --site <site key> --list
   phis site admin --site <site key> --email <email> --revoke
@@ -2805,6 +2808,38 @@ async function setSiteEnabled(flags: FlagMap, enabled: boolean, json: boolean) {
   console.log(`${enabled ? "Enabled" : "Disabled"} site ${site.key}.`);
 }
 
+/**
+ * `phis site identity show|rotate`: the Site's own key pair (`site-identity:v1`, `src/db/site-identity.mts`).
+ *
+ * `show` reads what `siteIdentity.read()` answers an Add-on, and makes the identity as that first read
+ * would, so an operator can hand the public key to a vendor before any Add-on asked. `rotate` replaces the
+ * key: the old private key is destroyed, its public key stays `previous` for the grace. There is no HTTP
+ * route for either.
+ */
+async function runSiteIdentityCommand(action: string | undefined, flags: FlagMap, json: boolean) {
+  if (action !== "show" && action !== "rotate") {
+    throw new Error("Unsupported site identity command; use show or rotate.");
+  }
+  const site = await getSiteByKey(getRequiredFlag(flags, "site"));
+  const identity = action === "show"
+    ? await ensurePhisSiteIdentityWithDb(getPool(), site.id, requireSecretEncryptionKey)
+    : await rotatePhisSiteIdentityWithDb(getPool(), site.id, requireSecretEncryptionKey());
+  if (json) {
+    printJson({ ok: true, action: `site.identity.${action}`, site: site.key, identity });
+    return;
+  }
+  if (action === "rotate") {
+    console.log(`Rotated the identity key of Site ${site.key}.`);
+  }
+  console.log(`Site:       ${site.key}`);
+  console.log(`UUID:       ${identity.siteUuid}`);
+  console.log(`Key id:     ${identity.kid} (${identity.algorithm}, since ${identity.createdAt})`);
+  console.log(`Public key: ${identity.publicKey}`);
+  if (identity.previous) {
+    console.log(`Previous:   ${identity.previous.kid} ${identity.previous.publicKey} (retired ${identity.previous.retiredAt})`);
+  }
+}
+
 async function addSiteLocale(flags: FlagMap, json: boolean) {
   const siteKey = getRequiredFlag(flags, "key").toLowerCase();
   const locale = getRequiredFlag(flags, "locale").toLowerCase();
@@ -3390,6 +3425,11 @@ async function main() {
 
   if (group === "site" && command === "user") {
     await siteUserPassword(flags, json);
+    return;
+  }
+
+  if (group === "site" && command === "identity") {
+    await runSiteIdentityCommand(remaining[0]?.trim().toLowerCase(), flags, json);
     return;
   }
 

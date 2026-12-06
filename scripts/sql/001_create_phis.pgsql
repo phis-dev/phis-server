@@ -3616,6 +3616,43 @@ CREATE INDEX IF NOT EXISTS server_secrets_addon_idx
   ON phis.server_secrets (addon_id)
   WHERE addon_id IS NOT NULL;
 
+-- The Site's own key pair for site-identity:v1 (SERVER_ADDONS.md, `site-identity:v1`), made on first use.
+-- `site_uuid` is the Site's stable identifier for whoever it proves itself to (a vendor's licence server):
+-- made with the first key, never replaced by a rotation, and carried along by a restored backup.
+CREATE TABLE IF NOT EXISTS phis.site_identities (
+  site_id SMALLINT PRIMARY KEY REFERENCES phis.sites(id) ON DELETE CASCADE,
+  site_uuid UUID NOT NULL UNIQUE,
+  created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+);
+
+-- The Site's Ed25519 keys: exactly one current key (`retired_at` NULL) and at most one retired predecessor,
+-- whose public half stays readable for 30 days. The private key is PKCS#8, sealed as a server secret is
+-- (AES-256-GCM under secrets.encryptionKey, `key_version` naming the key) and cleared when it is retired.
+CREATE TABLE IF NOT EXISTS phis.site_identity_keys (
+  id SERIAL PRIMARY KEY,
+  site_id SMALLINT NOT NULL REFERENCES phis.site_identities(site_id) ON DELETE CASCADE,
+  kid CHAR(16) NOT NULL,
+  public_key BYTEA NOT NULL,
+  key_version SMALLINT NULL,
+  ciphertext BYTEA NULL,
+  iv BYTEA NULL,
+  auth_tag BYTEA NULL,
+  created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+  retired_at TIMESTAMPTZ NULL,
+  CONSTRAINT site_identity_keys_kid_check CHECK (kid ~ '^[0-9a-f]{16}$'),
+  CONSTRAINT site_identity_keys_public_key_check CHECK (octet_length(public_key) = 32),
+  CONSTRAINT site_identity_keys_private_check CHECK (
+    (retired_at IS NULL AND key_version IS NOT NULL AND ciphertext IS NOT NULL AND iv IS NOT NULL
+      AND auth_tag IS NOT NULL AND key_version > 0 AND octet_length(ciphertext) > 0
+      AND octet_length(iv) = 12 AND octet_length(auth_tag) = 16)
+    OR (retired_at IS NOT NULL AND key_version IS NULL AND ciphertext IS NULL AND iv IS NULL AND auth_tag IS NULL)
+  )
+);
+
+CREATE UNIQUE INDEX IF NOT EXISTS site_identity_keys_current_unique
+  ON phis.site_identity_keys (site_id)
+  WHERE retired_at IS NULL;
+
 CREATE TABLE IF NOT EXISTS phis.server_instances (
   instance_id VARCHAR(255) PRIMARY KEY,
   release_build_id VARCHAR(255) NOT NULL,

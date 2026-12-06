@@ -45,6 +45,7 @@ import { buildPhisAddonBillingCapability } from "../billing/capability.ts";
 import { buildPhisAddonProductsCapability } from "./products-capability.ts";
 import { buildPhisAddonTranslationsCapability } from "./translations-capability.ts";
 import { buildPhisAddonEventsCapability } from "./events-capability.ts";
+import { buildPhisAddonSiteIdentityCapability } from "./site-identity-capability.ts";
 import { buildPhisAddonNotificationsCapability } from "./notifications-capability.ts";
 import { buildPhisAddonStorageCapability } from "./storage-capability.ts";
 import { buildPhisAddonAssetsCapability } from "./assets-capability.ts";
@@ -465,6 +466,17 @@ export function buildPhisAddonCapabilities(input: {
       siteId,
       siteKey: input.siteKey,
       actorUserId: input.actorUserId,
+      unauthenticated: input.unauthenticated === true && input.systemAuthority !== true,
+    });
+  }
+  if (required.includes(PHIS_CORE_CAPABILITIES.siteIdentity)) {
+    /*
+     * Bound to the Site, whose key it uses, and to the Add-on, whose id is the second line of everything it
+     * signs. Nothing in it depends on who is acting; an unverified hook gets calls that throw.
+     */
+    capabilities.siteIdentity = buildPhisAddonSiteIdentityCapability({
+      addonId: input.manifest.addonId,
+      siteId,
       unauthenticated: input.unauthenticated === true && input.systemAuthority !== true,
     });
   }

@@ -3180,6 +3180,43 @@ Contract:
   so deleting a Site or an Add-on removes its secrets.
 - Secrets are managed with `phis secret`.
 
+### `phis.site_identities`
+
+- `site_id SMALLINT PRIMARY KEY REFERENCES phis.sites(id) ON DELETE CASCADE`
+- `site_uuid UUID NOT NULL UNIQUE`
+- `created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()`
+
+Contract:
+- The Site's identity for `site-identity:v1` ([SERVER_ADDONS.md](./SERVER_ADDONS.md#site-identityv1)), one
+  row per Site, made on the first `read`, `sign` or `phis site identity show` -- never with the Site, so a
+  Site whose Add-ons never ask has none and older Sites need no sweep (`src/db/site-identity.mts`).
+- `site_uuid` is what `read()` answers as `siteUuid`: made once (`randomUUID`), never replaced by a rotation,
+  and carried along by a dump. A backup restored elsewhere is the same Site to a licence server, on purpose.
+- The row is also the lock: making the first key and a rotation take it `FOR UPDATE`, so two first calls make
+  one key.
+
+### `phis.site_identity_keys`
+
+- `id SERIAL PRIMARY KEY`
+- `site_id SMALLINT NOT NULL REFERENCES phis.site_identities(site_id) ON DELETE CASCADE`
+- `kid CHAR(16) NOT NULL` (CHECK lowercase hex) -- first 16 hex digits of SHA-256 over `public_key`
+- `public_key BYTEA NOT NULL` (CHECK `octet_length = 32`) -- the raw Ed25519 public key
+- `key_version SMALLINT NULL`, `ciphertext BYTEA NULL`, `iv BYTEA NULL`, `auth_tag BYTEA NULL` -- the private
+  key (PKCS#8 DER, base64) sealed as a `server_secrets` row is: AES-256-GCM under `secrets.encryptionKey`
+- `created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()`
+- `retired_at TIMESTAMPTZ NULL`
+- CHECK `site_identity_keys_private_check`: the current key (`retired_at` NULL) carries all four sealed
+  columns (`iv` 12, `auth_tag` 16 bytes), a retired one none
+- unique partial index `site_identity_keys_current_unique` on `(site_id) WHERE retired_at IS NULL`
+
+Contract:
+- Exactly one current key per Site and at most one retired predecessor. `phis site identity rotate` drops a
+  key retired earlier, retires the current one -- clearing its private columns, so it signs nothing more --
+  and inserts a new one, in one transaction. `read()` shows the retired key as `previous` while `retired_at`
+  is less than 30 days old.
+- The private key is unreadable without the runtime's `secrets.encryptionKey`; a dump restored without it
+  keeps the public identity and cannot sign.
+
 ### `phis.server_instances`
 
 - `instance_id VARCHAR(255) PRIMARY KEY`

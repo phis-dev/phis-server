@@ -65,6 +65,7 @@ const DELIVERABLE_CAPABILITY_ID_SET = new Set<string>([
   CORE_CAPABILITY_IDS.translations,
   CORE_CAPABILITY_IDS.billing,
   CORE_CAPABILITY_IDS.taxes,
+  CORE_CAPABILITY_IDS.siteIdentity,
 ]);
 
 /**

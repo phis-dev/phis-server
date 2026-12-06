@@ -1188,6 +1188,7 @@ dispatch, by the job runner, and when its service factory is resolved.
 | `@phis/server/translations:v1` | yes -- [`translations:v1`](#translationsv1) | the Add-on's own words as source texts of the Site's translation store, read in a reader's language |
 | `@phis/server/billing:v1` | yes -- [`billing:v1`](#billingv1) and [PAYMENTS.md](./PAYMENTS.md) §16 | the Site's billing documents: reading them by the access rules, issuing the merchant's own as an allowed source |
 | `@phis/server/taxes:v1` | yes -- [`taxes:v1`](#taxesv1) and [TAXES.md](./TAXES.md) | calculating, recording and reversing the tax of a sale on a granted tax profile |
+| `@phis/server/site-identity:v1` | yes -- [`site-identity:v1`](#site-identityv1) | the Site's stable UUID and Ed25519 public key; signing a statement under the Add-on's id and a purpose |
 
 Core descriptors are generated from the running release and reconciled into the registry. They are not
 editable Site settings and cannot be disabled per Site.
@@ -2528,6 +2529,56 @@ that this Add-on may delete what the Site's people uploaded, and an Add-on that 
   `release` keeps nothing to restore from. An Add-on that may want a picture back does not release it.
 - Every outcome is logged as `addon.media.released` with the Add-on (`pluginKey`), the acting user where
   there is one, the Asset and the outcome. Refused to an unverified hook; a job or a verified hook may call it.
+
+### `site-identity:v1`
+
+The Site's own key pair (`PhisSiteIdentityCapabilityV1`, `@phis/contracts/site-identity`), as
+`context.capabilities.siteIdentity`. It is for an Add-on that has to prove which Site it runs on to somebody
+outside -- a paid Add-on to its vendor's licence server, where the licence is bound to the Site and must
+survive a host move, a restored backup and a reinstall of the Add-on (whose own tables, and a key kept in
+them, a reinstall drops). Core offers neutral helpers and **decides nothing about licences**: it does not
+know what was bought, from whom, or whether it is valid, and nothing it signs grants anything on this Site.
+
+- `read()` answers `{ siteUuid, publicKey, kid, algorithm, createdAt, previous }`. `siteUuid` is the Site's
+  stable UUID for this purpose (not the numeric `site.id` of the context, which is local, and not the Site's
+  key, which can change); `publicKey` is base64url without padding of the raw 32-byte Ed25519 key; `kid` the
+  first 16 lowercase hex digits of SHA-256 over those 32 bytes (the `@phis/licenses` proof rule); `algorithm`
+  `"ed25519"` (`PhisSignatureAlgorithm`). `previous` is the key before the last rotation, with `retiredAt`,
+  for 30 days after it (`PHIS_SITE_IDENTITY_PREVIOUS_KEY_DAYS`), otherwise `null`.
+- `sign({ purpose, payload })` answers `{ signature, kid, signedAt }`: the Ed25519 signature (base64url) by
+  the current key named by `kid`. `purpose` is the Add-on's own word for the statement, `^[a-z][a-z0-9.-]{0,63}$`
+  (`PHIS_SITE_IDENTITY_PURPOSE_PATTERN`); `payload` a string (signed as its UTF-8 bytes) or a `Uint8Array`, at
+  most 64 KiB (`PHIS_SITE_IDENTITY_PAYLOAD_MAX_BYTES`). Anything else throws before a key is read.
+
+**The signed bytes.** Core signs the UTF-8 bytes of four lines, each ending in LF, the last one too
+(`encodePhisSiteIdentitySignedText`):
+
+```text
+phis-site-identity:v1
+<the calling Add-on's id, e.g. @acme/crm>
+<purpose>
+<base64url without padding of SHA-256 over the payload's bytes>
+```
+
+The Add-on id is the manifest's, closed over by Core, never an argument: an Add-on cannot make the Site sign
+in another Add-on's name, and a signature made for one purpose does not verify as another. `signedAt` is not
+covered; a time, a nonce or the `siteUuid` the verifier must see bound goes into the payload. A licence server
+verifies with the public key the Add-on handed it, rebuilding the four lines with the Add-on id and purpose it
+expects: `crypto.verify(null, bytes, publicKey, signature)` in node.
+
+**Where the key lives.** In Core's database (`phis.site_identities`, `phis.site_identity_keys`,
+[DB.md](./DB.md)), made on the first `read`, `sign` or `phis site identity show` for the Site, and never with
+the Site itself: a Site whose Add-ons never ask has none, and older Sites need no sweep. The private key is
+sealed as every server secret is (AES-256-GCM under `secrets.encryptionKey`), is read, used and dropped inside
+Core, and never leaves it. A database backup restored with the same runtime key keeps the identity -- intended:
+the restored Site is the same Site. A staging copy restored from production therefore is the same Site too
+until its operator runs `phis site identity rotate` ([docs/CLI.md](./docs/CLI.md#phis-site-identity-showrotate---site-site-key)).
+A rotation makes a new key with a new `kid`, destroys the old private key and keeps its public key as
+`previous`; the UUID stays. There is no HTTP route.
+
+Bound to the Site and to the calling Add-on. A job, a route, a command, an event handler and a verified hook
+get it; an unverified hook gets a capability whose every call throws (`PhisAddonSiteIdentityError`), because
+nobody stands behind such a request and the first call makes a key.
 
 ### `settings:v1`
 
