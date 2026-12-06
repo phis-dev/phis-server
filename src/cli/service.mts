@@ -7,7 +7,7 @@ import { getPhiAppRoot } from "../lib/app-paths.ts";
 import { readMergedPhiConfigSync } from "../lib/config-files-cli.ts";
 import { listPhiConfiguredDirectories } from "../lib/configured-directories.ts";
 import { resolvePhisHostLayout } from "../lib/host-layout.ts";
-import { planPhiWindowsStageAcls, resolvePhiWindowsServiceAccount } from "./windows-acl.mts";
+import { planPhiWindowsStageAcls, planPhiWindowsStageClosing, resolvePhiWindowsServiceAccount } from "./windows-acl.mts";
 
 /**
  * The stage's service, whatever runs it: systemd on Linux, a Windows service on Windows.
@@ -310,8 +310,9 @@ export function readPhiStageSharedDirectories(
  *
  * WinSW 2 has no `refresh`: an installed service reads its XML again at every start, which covers all of it
  * but what the service manager keeps -- of that, phis changes only the account, which `sc.exe config` sets
- * on a service installed before it ran as one. The stage's access rules (`windows-acl.mts`) are applied
- * after `install`, once the account exists, and before the service starts.
+ * on a service installed before it ran as one. The stage root is closed to SYSTEM and the Administrators
+ * before its `.env` is written; the account's access rules (`windows-acl.mts`) are applied after `install`,
+ * once the account exists, and before the service starts.
  */
 export function createPhiWinswServiceManager(options: {
   winswExecutable: string;
@@ -363,6 +364,8 @@ export function createPhiWinswServiceManager(options: {
     enableAndRestart({ stage, root, name }) {
       const paths = resolvePhiWinswServicePaths(root, name);
       fileSystem.mkdir(path.win32.join(root, "config"));
+      // Before the secrets are written; if it fails, no `.env` is.
+      const closing = runPhiCheckedCommand(runner, "icacls", planPhiWindowsStageClosing(root));
       ensureEnvFile(root);
       ensureStaticConfig(root);
       fileSystem.mkdir(paths.directory);
@@ -384,7 +387,7 @@ export function createPhiWinswServiceManager(options: {
         fileSystem.copy(options.winswExecutable, paths.executable);
       }
       const account = resolvePhiWindowsServiceAccount(name);
-      const steps = [before.installed
+      const steps = [closing, before.installed
         ? runPhiCheckedCommand(runner, "sc.exe", ["config", name, "obj=", `${account.domain}\\${account.user}`])
         : runPhiCheckedCommand(runner, paths.executable, ["install"])];
       for (const args of planPhiWindowsStageAcls({

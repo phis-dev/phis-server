@@ -3,7 +3,7 @@
  * The Windows package, the counterpart of `debian/rules`: one call builds the server and lays out what the
  * MSI installs into `%ProgramFiles%\phis`.
  *
- *   node scripts/build-windows-package.mjs [--out <dir>] [--skip-build] [--no-verify]
+ *   node scripts/build-windows-package.mjs [--out <dir>] [--skip-build] [--no-verify] [--msi | --no-msi]
  *
  * The layout (`<out>\layout`):
  *
@@ -24,6 +24,12 @@
  * Node.js and WinSW are downloaded at a pinned version and checked against a pinned SHA-256, into a
  * directory of their own. Then the layout is started once: the CLI's `--version`, and the server on a free
  * port with a scratch stage, until it answers HTTP.
+ *
+ * Last, the MSI: `windows\phis.wxs` built with WiX v5 into `<out>\phis-<version>-x64.msi`, the version
+ * from package.json. It is built when `wix` is found (`PHIS_WIX`, the PATH, or `%USERPROFILE%\.dotnet\tools`,
+ * where `dotnet tool install --global wix --version 5.0.2` puts it); `--msi` requires it and fails naming
+ * what is missing, `--no-msi` leaves it out. WiX runs on .NET: a user-local SDK in `%LOCALAPPDATA%\dotnet`
+ * (dotnet-install.ps1) is passed to it as `DOTNET_ROOT` when no `dotnet` is on the PATH.
  *
  * Runs on Windows only (the native modules installed are Windows ones). `--out` defaults to
  * `%TEMP%\phis-windows`; outside the checkout, because a build inside it would be linted, type-checked and
@@ -68,12 +74,15 @@ const RESERVED_PORTS = new Set([3101, 5301, 52031]);
 const repoRoot = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
 
 function parseArgs(argv) {
-  const options = { out: path.join(tmpdir(), "phis-windows"), build: true, verify: true };
+  // msi: "auto" builds it when WiX is found, "require" fails without it, "skip" leaves it out.
+  const options = { out: path.join(tmpdir(), "phis-windows"), build: true, verify: true, msi: "auto" };
   for (let index = 0; index < argv.length; index += 1) {
     const arg = argv[index];
     if (arg === "--out") options.out = path.resolve(argv[++index] ?? "");
     else if (arg === "--skip-build") options.build = false;
     else if (arg === "--no-verify") options.verify = false;
+    else if (arg === "--msi") options.msi = "require";
+    else if (arg === "--no-msi") options.msi = "skip";
     else throw new Error(`unknown argument ${arg}`);
   }
   return options;
@@ -383,6 +392,94 @@ async function verify(out, layout) {
   }
 }
 
+const WIX_MAJOR = 5;
+const WIX_INSTALL_HINT = "install the .NET SDK 8 (https://dot.net/v1/dotnet-install.ps1 -Channel 8.0) and then "
+  + "WiX with `dotnet tool install --global wix --version 5.0.2`, or set PHIS_WIX to wix.exe";
+
+/** wix.exe: PHIS_WIX, else the PATH, else where `dotnet tool install --global` puts it; null if none. */
+function findWix() {
+  if (process.env.PHIS_WIX) return existsSync(process.env.PHIS_WIX) ? process.env.PHIS_WIX : null;
+  try {
+    const found = execFileSync("where.exe", ["wix.exe"], { encoding: "utf8", stdio: ["ignore", "pipe", "ignore"] });
+    const first = found.split(/\r?\n/u).find(Boolean);
+    if (first) return first.trim();
+  } catch {
+    // not on the PATH
+  }
+  const tool = path.join(process.env.USERPROFILE ?? "", ".dotnet", "tools", "wix.exe");
+  return existsSync(tool) ? tool : null;
+}
+
+/**
+ * The environment WiX runs in: a .NET tool finds its runtime through `dotnet` on the PATH or DOTNET_ROOT,
+ * so a user-local SDK (dotnet-install.ps1's `%LOCALAPPDATA%\dotnet`) is named when neither is set.
+ */
+function wixEnvironment() {
+  const env = { ...process.env };
+  if (env.DOTNET_ROOT) return env;
+  let onPath = true;
+  try {
+    execFileSync("where.exe", ["dotnet.exe"], { stdio: "ignore" });
+  } catch {
+    onPath = false;
+  }
+  const local = path.join(env.LOCALAPPDATA ?? "", "dotnet");
+  if (!onPath && existsSync(path.join(local, "dotnet.exe"))) env.DOTNET_ROOT = local;
+  return env;
+}
+
+/**
+ * The WiX the MSI is built with, checked before the long build: found, running (it needs .NET), version 5,
+ * and package.json's version one Windows Installer takes (three numbers, no pre-release). Null when the MSI
+ * is left out -- by `--no-msi`, or when no WiX is found and `--msi` was not given.
+ */
+function resolveWix(options, version) {
+  if (options.msi === "skip") return null;
+  const executable = findWix();
+  if (!executable) {
+    const message = `no WiX found for the MSI: ${WIX_INSTALL_HINT}`;
+    if (options.msi === "require") throw new Error(message);
+    log(`${message}; the MSI is left out`);
+    return null;
+  }
+  if (!/^\d+\.\d+\.\d+$/u.test(version)) {
+    throw new Error(`package.json's version ${version} is not one Windows Installer takes (major.minor.patch)`);
+  }
+  const env = wixEnvironment();
+  let wixVersion;
+  try {
+    wixVersion = execFileSync(executable, ["--version"], { encoding: "utf8", env, stdio: ["ignore", "pipe", "pipe"] }).trim();
+  } catch (error) {
+    const output = `${error.stdout ?? ""}${error.stderr ?? ""}`.trim();
+    throw new Error(`${executable} does not run${output ? `: ${output}` : ""} -- is the .NET SDK 8 installed? ${WIX_INSTALL_HINT}`);
+  }
+  if (Number.parseInt(wixVersion, 10) !== WIX_MAJOR) {
+    throw new Error(`${executable} is WiX ${wixVersion}; phis.wxs is written for WiX ${WIX_MAJOR}: ${WIX_INSTALL_HINT}`);
+  }
+  log(`WiX ${wixVersion} at ${executable}`);
+  return { executable, env, version: wixVersion };
+}
+
+/** `windows\phis.wxs` built into `<out>\phis-<version>-x64.msi`, the layout harvested as it is. */
+function buildMsi(wix, out, layout, version) {
+  const msi = path.join(out, `phis-${version}-x64.msi`);
+  const intermediate = path.join(out, "wix-obj");
+  rmSync(msi, { force: true });
+  rmSync(intermediate, { recursive: true, force: true });
+  run(wix.executable, [
+    "build", path.join(repoRoot, "windows", "phis.wxs"),
+    "-arch", "x64",
+    "-d", `Version=${version}`,
+    "-d", `LayoutDir=${layout}`,
+    "-intermediatefolder", intermediate,
+    "-pdbtype", "none",
+    "-o", msi,
+  ], { env: wix.env });
+  rmSync(intermediate, { recursive: true, force: true });
+  log(`MSI ${msi}: ${(lstatSync(msi).size / 1024 / 1024).toFixed(1)} MiB`);
+  return msi;
+}
+
 async function main() {
   if (process.platform !== "win32") throw new Error("the Windows package is built on Windows");
   const options = parseArgs(process.argv.slice(2));
@@ -390,6 +487,7 @@ async function main() {
   const layout = path.join(options.out, "layout");
   const { version } = JSON.parse(readFileSync(path.join(repoRoot, "package.json"), "utf8"));
   log(`phis ${version} into ${options.out}`);
+  const wix = resolveWix(options, version);
 
   if (options.build) build(source);
   assemble(source, layout);
@@ -399,6 +497,7 @@ async function main() {
     + `longest path ${checked.length} characters (${checked.longest})`);
   if (options.verify) await verify(options.out, layout);
   writeFileSync(path.join(options.out, "layout.json"), `${JSON.stringify({ version, node: NODE.version, winsw: WINSW.version, ...checked }, null, 2)}\n`);
+  if (wix) buildMsi(wix, options.out, layout, version);
 }
 
 main().catch((error) => {

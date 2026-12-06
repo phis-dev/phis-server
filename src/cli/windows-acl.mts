@@ -16,7 +16,9 @@ import path from "node:path";
  * The account is named by its SID (`*S-1-5-80-...`), not by name: the name is the same in every language,
  * the SID spares icacls a lookup. Windows maps the SID of a service only once the service exists, though
  * -- icacls refuses it before `install` ("No mapping between account names and security IDs") -- so the
- * rules are applied after WinSW installed the service and before it starts.
+ * rules are applied after WinSW installed the service and before it starts. Before that, before the stage's
+ * `.env` is written, the stage root is closed to SYSTEM and the Administrators alone
+ * (`planPhiWindowsStageClosing`), so the new secrets are never readable by the other users in between.
  *
  * icacls changes a directory's inheritable entries and Windows carries them down to what is inside; files
  * a stage already holds keep only explicit entries, which `/reset` drops from the secrets.
@@ -55,14 +57,26 @@ function grant(sid: string, rights: string, inherit = true) {
   return `*${sid}:${inherit ? "(OI)(CI)" : ""}${rights}`;
 }
 
-/** Out of the inheritance, for SYSTEM, the Administrators and the account alone; other explicit entries stay. */
-function closed(directory: string, sid: string, rights: string) {
+/**
+ * Out of the inheritance, for SYSTEM, the Administrators and the account alone -- without an account, for
+ * the first two alone; other explicit entries stay.
+ */
+function closed(directory: string, sid?: string, rights = "M") {
   return [
     directory, "/inheritance:r",
     "/grant:r", grant(PHI_WINDOWS_SYSTEM_SID, "F"),
     "/grant:r", grant(PHI_WINDOWS_ADMINISTRATORS_SID, "F"),
-    "/grant:r", grant(sid, rights),
+    ...(sid ? ["/grant:r", grant(sid, rights)] : []),
   ];
+}
+
+/**
+ * The icacls call that closes a stage root before its `.env` is written: to SYSTEM and the Administrators
+ * alone, which needs no service yet. What is then written there inherits that; the account is added by
+ * `planPhiWindowsStageAcls` once the service exists. An account a stage already grants keeps its entry.
+ */
+export function planPhiWindowsStageClosing(stageRoot: string): string[] {
+  return closed(stageRoot);
 }
 
 /**

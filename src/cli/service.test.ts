@@ -20,7 +20,7 @@ import {
   type PhiProcessResult,
   type PhiProcessRunner,
 } from "./service.mts";
-import { planPhiWindowsStageAcls, resolvePhiWindowsServiceSid } from "./windows-acl.mts";
+import { planPhiWindowsStageAcls, planPhiWindowsStageClosing, resolvePhiWindowsServiceSid } from "./windows-acl.mts";
 
 /** A runner that records every call and answers from a table, by the command line. */
 function fakeRunner(answers: Record<string, Partial<PhiProcessResult>> = {}) {
@@ -148,7 +148,7 @@ describe("WinSW", () => {
         },
         sameFile: () => false,
       },
-      ensureEnvFile: () => undefined,
+      ensureEnvFile: (root) => void calls.push(`write ${root}\\.env`),
       ensureStaticConfig: (root) => void staticConfigs.push(root),
       sharedDirectories: () => ({
         media: ["C:\\ProgramData\\phis\\media"],
@@ -158,6 +158,9 @@ describe("WinSW", () => {
     return { manager, calls, files, directories, copies, staticConfigs };
   }
 
+  // What every enable runs before it writes the stage's .env: no service yet, so no account.
+  const closing = `icacls ${stageRoot} /inheritance:r /grant:r *S-1-5-18:(OI)(CI)F /grant:r *S-1-5-32-544:(OI)(CI)F`;
+  const envWrite = `write ${stageRoot}\\.env`;
   // What every enable runs between installing (or re-pointing) the service and starting it.
   const sid = "*S-1-5-80-1716864358-3299740524-1969328918-2459088120-4048888724";
   const icacls = [
@@ -189,7 +192,7 @@ describe("WinSW", () => {
       "C:\\ProgramData\\phis\\sites",
       "C:\\ProgramData\\phis\\npm-cache",
     ]);
-    expect(calls).toEqual([`${serviceExe} install`, ...icacls, `${serviceExe} start`]);
+    expect(calls).toEqual([closing, envWrite, `${serviceExe} install`, ...icacls, `${serviceExe} start`]);
     expect(files.get("C:\\ProgramData\\phis\\stages\\prod\\service\\phis-prod.xml")).toContain("<id>phis-prod</id>");
   });
 
@@ -199,6 +202,8 @@ describe("WinSW", () => {
     manager.enableAndRestart(target);
     expect(copies).toEqual([]);
     expect(calls).toEqual([
+      closing,
+      envWrite,
       `${serviceExe} status`,
       "sc.exe config phis-prod obj= NT SERVICE\\phis-prod",
       ...icacls,
@@ -216,6 +221,12 @@ describe("WinSW", () => {
     const { manager, calls } = windowsManager({ [icacls[0]!]: { status: 1332, stderr: "No mapping between account names and security IDs was done." } });
     expect(() => manager.enableAndRestart(target)).toThrow(/No mapping between account names/u);
     expect(calls.at(-1)).toBe(icacls[0]);
+  });
+
+  it("writes no .env when the stage root cannot be closed first", () => {
+    const { manager, calls } = windowsManager({ [closing]: { status: 5, stderr: "Access is denied." } });
+    expect(() => manager.enableAndRestart(target)).toThrow(/Access is denied/u);
+    expect(calls).toEqual([closing]);
   });
 
   it("passes WinSW's refusal on, which names the missing elevation", () => {
@@ -308,6 +319,13 @@ describe("the stage's virtual account", () => {
     // No grant anywhere names BUILTIN\Users (S-1-5-32-545) or Everyone (S-1-1-0).
     expect(plan.flat().filter((arg) => /S-1-5-32-545|S-1-1-0/u.test(arg))).toEqual([]);
     expect(plan.at(-1)).toEqual(["D:\\Data\\phis\\sites", "/grant:r", `${sid}:(OI)(CI)M`]);
+  });
+
+  it("is not named when the stage is closed before its secrets are written, before the service exists", () => {
+    expect(planPhiWindowsStageClosing("D:\\Data\\phis\\stages\\test")).toEqual([
+      "D:\\Data\\phis\\stages\\test", "/inheritance:r",
+      "/grant:r", "*S-1-5-18:(OI)(CI)F", "/grant:r", "*S-1-5-32-544:(OI)(CI)F",
+    ]);
   });
 });
 

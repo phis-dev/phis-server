@@ -1,0 +1,65 @@
+<!--
+  The Windows Installer package of phis, built by scripts/build-windows-package.mjs (WiX v5):
+
+    wix build windows\phis.wxs -arch x64 -d Version=<package.json version> -d LayoutDir=<out>\layout -o phis-<version>-x64.msi
+
+  It installs the layout the script assembles into %ProgramFiles%\phis, per machine, and puts that directory
+  on the system PATH, where phis.cmd sits. Nothing else: `phis install` from an elevated prompt sets up the
+  stage under %ProgramData%\phis and its service. Uninstalling removes the program files and the PATH entry
+  only; %ProgramData%\phis, which holds the stages, their secrets, logs and media, is never authored here
+  and stays.
+
+  No UI: there is nothing to choose. Started by double-click, Windows Installer shows its basic progress
+  dialog and asks for elevation.
+-->
+<Wix xmlns="http://wixtoolset.org/schemas/v4/wxs">
+  <!--
+    The UpgradeCode names the product across every version: MajorUpgrade finds an installed phis by it.
+    It must NEVER change; a new one makes the next MSI install beside the old one instead of replacing it.
+  -->
+  <Package
+    Name="phis"
+    Manufacturer="Phisys Ltd."
+    Version="$(var.Version)"
+    UpgradeCode="36497366-1764-4BDB-9A2F-3004A3590007"
+    Scope="perMachine"
+    Language="1033"
+    Compressed="yes">
+    <SummaryInformation Description="phis server and CLI" Manufacturer="Phisys Ltd." />
+
+    <!--
+      A newer version replaces an older one; an older one is refused while a newer one is installed. A rebuild
+      of the installed version replaces it too, rather than landing beside it with a product code of its own.
+    -->
+    <MajorUpgrade AllowSameVersionUpgrades="yes" DowngradeErrorMessage="A newer version of phis is already installed. Uninstall it first to install this older version." />
+    <MediaTemplate EmbedCab="yes" />
+
+    <!-- Programs and Features. -->
+    <Property Id="ARPURLINFOABOUT" Value="https://github.com/phis-dev/phis-server" />
+    <Property Id="ARPHELPLINK" Value="https://github.com/phis-dev/phis-server/issues" />
+    <Property Id="ARPNOMODIFY" Value="1" />
+    <Property Id="ARPNOREPAIR" Value="1" />
+
+    <StandardDirectory Id="ProgramFiles64Folder">
+      <Directory Id="INSTALLFOLDER" Name="phis" />
+    </StandardDirectory>
+
+    <Feature Id="Main" Title="phis">
+      <ComponentGroupRef Id="Layout" />
+      <ComponentRef Id="SystemPath" />
+    </Feature>
+  </Package>
+
+  <Fragment>
+    <!-- Every file of the layout, one component each, in the tree the script assembled. -->
+    <ComponentGroup Id="Layout" Directory="INSTALLFOLDER">
+      <Files Include="$(var.LayoutDir)\**" />
+    </ComponentGroup>
+
+    <!-- The install directory on the system PATH, for phis.cmd; removed again on uninstall. -->
+    <Component Id="SystemPath" Directory="INSTALLFOLDER">
+      <RegistryValue Root="HKLM" Key="Software\Phisys\phis" Name="InstallDir" Type="string" Value="[INSTALLFOLDER]" KeyPath="yes" />
+      <Environment Id="PATH" Name="PATH" Value="[INSTALLFOLDER]" Action="set" Part="last" System="yes" Permanent="no" />
+    </Component>
+  </Fragment>
+</Wix>

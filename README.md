@@ -174,8 +174,9 @@ On Windows the layout moves to `%ProgramData%\phis` -- `stages\<stage>`, `media`
 `phis@<stage>.service`. `phis install` defines it (`src/cli/service.mts`): a copy of WinSW
 (`PHIS_WINSW_EXE`) and its XML in `<stage>\service`, running node with the stage's `.env` and the server,
 with its output rolled by size into `logs\<stage>`, which the admin log reads through `PHIS_ADMIN_LOG_FILES`.
-The service runs as the stage's own virtual account, `NT SERVICE\phis-<stage>`, and `phis install` sets the
-access rules after installing it (`src/cli/windows-acl.mts`): the stage directory -- `.env` and `config\`
+The service runs as the stage's own virtual account, `NT SERVICE\phis-<stage>`. Before it writes the stage's
+`.env`, `phis install` closes the stage directory to SYSTEM and the Administrators; once the service (and with
+it the account) exists, it sets the access rules (`src/cli/windows-acl.mts`): the stage directory -- `.env` and `config\`
 included -- and its log directory are taken out of `%ProgramData%`'s inheritance and open to SYSTEM, the
 Administrators and that account only (the account may write `config\` and the logs); the media root is
 closed the same way, the Site roots and npm's cache stay readable and become writable for the account.
@@ -307,8 +308,36 @@ link is left in it or a path would pass 260 characters, and is then started once
 server on a free port with a scratch stage until it answers. `--skip-build` reuses `<out>\src`, `--no-verify`
 skips the start.
 
-Installing: the installer only puts the files in place and adds `%ProgramFiles%\phis` to the PATH. The stage
-is set up the way it is on Linux, from an elevated prompt:
+Last, the script builds the MSI, `<out>\phis-<version>-x64.msi`, from
+[`windows/phis.wxs`](./windows/phis.wxs) with WiX v5, the version taken from `package.json` (three numbers;
+Windows Installer takes no pre-release suffix). WiX needs the .NET SDK 8; neither needs admin rights:
+
+```powershell
+# the .NET SDK 8 for the current user (dotnet-install.ps1 from https://dot.net/v1/dotnet-install.ps1)
+.\dotnet-install.ps1 -Channel 8.0 -InstallDir $env:LOCALAPPDATA\dotnet
+& $env:LOCALAPPDATA\dotnet\dotnet.exe tool install --global wix --version 5.0.2
+node scripts/build-windows-package.mjs --out C:\phis-win --msi
+```
+
+`wix` is taken from `PHIS_WIX`, the PATH, or `%USERPROFILE%\.dotnet\tools`; a user-local SDK in
+`%LOCALAPPDATA%\dotnet` is passed to it as `DOTNET_ROOT`. Without `--msi` the MSI is built when WiX is found
+and left out with a note when it is not; `--msi` makes a missing WiX an error, `--no-msi` skips it.
+
+The MSI is per machine and x64 and has no dialogs (there is nothing to choose): it installs the layout into
+`%ProgramFiles%\phis` and adds that directory to the system PATH, nothing else. A newer MSI replaces an
+installed older one (`MajorUpgrade`, by the fixed `UpgradeCode` in `phis.wxs`, which must never change); an
+older one is refused while a newer one is installed. Uninstalling removes the program files and the PATH entry
+and never touches `%ProgramData%\phis` -- the stages, their keys, logs and media stay; to remove a stage and
+its service, run `phis stage remove` before uninstalling.
+
+Installing, from an elevated prompt (or by double-click, which asks for elevation):
+
+```powershell
+msiexec /i phis-<version>-x64.msi           # /qn for a silent install
+```
+
+The stage is then set up the way it is on Linux, from an elevated prompt opened after the install, so that it
+sees the new PATH:
 
 ```powershell
 phis install                  # or: phis install --mode browser
@@ -316,7 +345,10 @@ phis install                  # or: phis install --mode browser
 
 which writes `%ProgramData%\phis\stages\prod` (`.env`, keys, `config\phis-config.json` linked to the
 package's), installs and starts the service `phis-prod` and sets the access rules described under
-[Running](#running).
+[Running](#running). An upgrade is the next MSI over the installed one, then `phis install` again, which
+restarts the service on the new files. The MSI does not know the stages' services, which hold `node\node.exe`
+and the server's files open while they run: stop them first (`Stop-Service phis-*`), or Windows Installer
+asks to close them or to restart Windows.
 
 ## Stability
 
