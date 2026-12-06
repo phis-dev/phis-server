@@ -95,6 +95,12 @@ export type PhiServiceManager = {
   kind: "systemd" | "winsw";
   /** Why this host cannot run the stage's service, or null when it can. */
   unavailableReason(): string | null;
+  /**
+   * The stage root made ready for its first secrets, before `phis install` writes any: on Windows its
+   * `config` directory created and the root closed to SYSTEM and the Administrators. Absent for systemd,
+   * where the Debian package creates the stage with its owners and modes.
+   */
+  prepareStage?(target: PhiStageServiceTarget): PhiCommandStep[];
   /** Enabled -- on Windows installed first -- and started, or restarted when it runs. */
   enableAndRestart(target: PhiStageServiceTarget): PhiCommandStep[];
   /** Stopped and disabled (on Windows uninstalled), with what there was to do. */
@@ -362,6 +368,10 @@ export function createPhiWinswServiceManager(options: {
     unavailableReason: () => (fileSystem.exists(options.winswExecutable)
       ? null
       : `WinSW is not at ${options.winswExecutable}; set ${PHIS_WINSW_EXE_ENV} to the WinSW executable`),
+    prepareStage({ root }) {
+      fileSystem.mkdir(path.win32.join(root, "config"));
+      return [runPhiCheckedCommand(runner, "icacls", planPhiWindowsStageClosing(root))];
+    },
     enableAndRestart({ stage, root, name }) {
       const paths = resolvePhiWinswServicePaths(root, name);
       fileSystem.mkdir(path.win32.join(root, "config"));
