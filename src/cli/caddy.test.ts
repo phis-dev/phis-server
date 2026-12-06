@@ -118,6 +118,8 @@ describe("Caddy on Windows", () => {
     expect(copies).toEqual([`${winsw} -> ${service}`]);
     expect(calls).toEqual([
       `${caddy} validate --config ${windows.main} --adapter caddyfile`,
+      "netstat -ano -p TCP",
+      "netstat -ano -p TCPv6",
       `${service} install`,
       `icacls ${windows.windows!.root} /inheritance:r /grant:r *S-1-5-18:(OI)(CI)F /grant:r *S-1-5-32-544:(OI)(CI)F /grant:r ${sid}:(OI)(CI)M`,
       `icacls ${windows.windows!.logDirectory} /inheritance:r /grant:r *S-1-5-18:(OI)(CI)F /grant:r *S-1-5-32-544:(OI)(CI)F /grant:r ${sid}:(OI)(CI)M`,
@@ -125,6 +127,25 @@ describe("Caddy on Windows", () => {
       `netsh advfirewall firewall add rule name=phis Caddy (HTTP, HTTPS) dir=in action=allow protocol=TCP localport=80,443 program=${caddy}`,
       `${service} start`,
     ]);
+  });
+
+  it("refuses to install Caddy where another program listens on 80 or 443, and names it", () => {
+    const netstat = [
+      "Active Connections",
+      "  Proto  Local Address          Foreign Address        State           PID",
+      "  TCP    0.0.0.0:80             0.0.0.0:0              LISTENING       4",
+      "  TCP    0.0.0.0:5301           0.0.0.0:0              LISTENING       6784",
+      "  TCP    [::]:443               [::]:0                 ABHÖREN         4",
+      "  TCP    10.0.0.5:52100         93.184.216.34:80       ESTABLISHED     900",
+    ].join("\r\n");
+    const { calls, runner } = fakeRunner({
+      "netstat -ano -p TCP": { stdout: netstat },
+      "tasklist": { stdout: '"System","4","Services","0","144 K"\r\n' },
+    });
+    const { fileSystem } = fakeFileSystem();
+    expect(() => applyPhiCaddyConfig("site\n", { platform: "win32", env: windowsEnv, runner, fileSystem, caddyExecutable: caddy, winswExecutable: winsw }))
+      .toThrow(/port 80: System, process 4; port 443: System, process 4\)/u);
+    expect(calls).not.toContain(`${service} install`);
   });
 
   it("has a running Caddy read the files again, leaving its executable alone", () => {

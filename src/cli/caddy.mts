@@ -162,6 +162,34 @@ export function renderPhiCaddyWinswXml(input: { executable: string; layout: PhiC
 `;
 }
 
+/**
+ * Who listens on the given TCP ports, from `netstat -ano -p TCP` and its IPv6 counterpart: one entry per
+ * port and process. On Windows port 80 is often HTTP.sys's (process 4, System) for IIS or another
+ * URL reservation, and then no other program can listen there.
+ */
+export function findPhiPortListeners(runner: PhiProcessRunner, ports: readonly number[]) {
+  const found = new Map<string, { port: number; pid: number }>();
+  for (const protocol of ["TCP", "TCPv6"]) {
+    const result = runner("netstat", ["-ano", "-p", protocol]);
+    for (const line of result.stdout.split(/\r?\n/u)) {
+      // Recognised by the remote address no connection has (`0.0.0.0:0`, `[::]:0`), not by the state,
+      // which netstat translates ("ABHÖREN" on a German Windows).
+      const match = /^\s*TCP\s+(\S+):(\d+)\s+(?:0\.0\.0\.0|\[::\]):0\s+\S+\s+(\d+)\s*$/iu.exec(line);
+      if (!match) continue;
+      const port = Number(match[2]);
+      const pid = Number(match[3]);
+      if (ports.includes(port)) found.set(`${port}/${pid}`, { port, pid });
+    }
+  }
+  return [...found.values()];
+}
+
+function describePhiProcess(runner: PhiProcessRunner, pid: number) {
+  const result = runner("tasklist", ["/FI", `PID eq ${pid}`, "/FO", "CSV", "/NH"]);
+  const name = /^"([^"]+)"/u.exec(result.stdout.trim())?.[1];
+  return name ? `${name}, process ${pid}` : `process ${pid}`;
+}
+
 /** The firewall rule that lets the outside reach Caddy on 80 and 443, which certificates need too. */
 export const PHIS_CADDY_FIREWALL_RULE = "phis Caddy (HTTP, HTTPS)";
 
@@ -241,6 +269,17 @@ export function applyPhiCaddyConfig(content: string, options: PhiCaddyApplyOptio
     ? readPhiWinswStatus((({ stdout, stderr }) => `${stdout}${stderr}`)(runner(service, ["status"])))
     : { installed: false, active: false });
   const before = status();
+  // A Caddy that cannot listen exits at once, and WinSW starts it again every few seconds: refused here,
+  // naming who holds the port. A running phis.caddy holds them itself.
+  if (!before.active) {
+    const held = findPhiPortListeners(runner, [80, 443]);
+    if (held.length > 0) {
+      const names = held.map(({ port, pid }) => `port ${port}: ${describePhiProcess(runner, pid)}`).join("; ");
+      throw new Error(`Caddy needs ports 80 and 443, and another program listens there (${names}). `
+        + "Process 4 (System) is HTTP.sys, for IIS (Stop-Service W3SVC) or another URL reservation "
+        + "(netsh http show servicestate). Free the ports, then run this again.");
+    }
+  }
   if (!before.active && !fileSystem.sameFile(winsw, service)) fileSystem.copy(winsw, service);
   if (!before.installed) steps.push(runPhiCheckedCommand(runner, service, ["install"]));
   // After the install: Windows maps the account's SID only once the service exists (windows-acl.mts).

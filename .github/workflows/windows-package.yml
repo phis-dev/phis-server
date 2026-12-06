@@ -164,14 +164,27 @@ jobs:
           Expand-Archive -LiteralPath $zip -DestinationPath "$env:ProgramFiles\Caddy" -Force
           $env:PHIS_CADDY_EXE = "$env:ProgramFiles\Caddy\caddy.exe"
 
+          # Only an answer that came through Caddy counts: its reverse proxy adds `Via: 1.1 Caddy`. Another
+          # program on port 80 (HTTP.sys answers 404) must not pass for it.
           function Wait-PhisAnswer([string[]]$CurlArgs, [string]$What) {
             $deadline = (Get-Date).AddSeconds(90)
             do {
-              $status = & curl.exe -s -o NUL -w '%{http_code}' --max-time 5 @CurlArgs
-              if ($status -match '^\d+$' -and [int]$status -gt 0 -and [int]$status -lt 500) { "HTTP $status $What"; return }
+              $answer = & curl.exe -s -o NUL -w '%{http_code} %header{via}' --max-time 5 @CurlArgs
+              $status, $via = "$answer" -split ' ', 2
+              if ($status -match '^\d+$' -and [int]$status -gt 0 -and [int]$status -lt 500 -and $via -match 'Caddy') { "HTTP $status, Via $via, $What"; return }
               Start-Sleep -Seconds 2
             } while ((Get-Date) -lt $deadline)
-            throw "no answer below 500 $What (last: $status)"
+            throw "no answer below 500 through Caddy $What (last: $answer)"
+          }
+
+          # Who holds 80 and 443 on the runner before Caddy needs them. HTTP.sys (process 4) listens for IIS
+          # or a URL reservation; IIS is stopped if the image runs it, and phis proxy refuses, naming the
+          # holder, if anything else is left.
+          Get-NetTCPConnection -State Listen -LocalPort 80, 443 -ErrorAction SilentlyContinue |
+            Format-Table LocalAddress, LocalPort, OwningProcess, @{ n = 'Process'; e = { (Get-Process -Id $_.OwningProcess).ProcessName } }
+          netsh http show servicestate view=requestq | Select-String -Pattern 'Request queue name|Registered URLs|HTTP://|HTTPS://' | ForEach-Object { $_.Line }
+          foreach ($name in 'W3SVC', 'WAS') {
+            if (Get-Service -Name $name -ErrorAction SilentlyContinue) { Stop-Service -Name $name -Force; "stopped $name" }
           }
 
           phis proxy config caddy --domain phis.localhost --write
