@@ -49,4 +49,17 @@ describe("orphaned Local staging", () => {
     expect(existsSync(orphan)).toBe(false);
     expect(existsSync(path.join(root, "sites/acme/kept.bin"))).toBe(true);
   });
+
+  it("never takes a billing document under the Site's folder for a staged file", async () => {
+    const root = mkdtempSync(path.join(tmpdir(), "phis-media-check-"));
+    roots.push(root);
+    const document = stage(root, "sites/acme/billing/2026/re-2026-0001.pdf", 400);
+    const meta = stage(root, "sites/acme/billing/2026/re-2026-0001.pdf.meta.json", 400);
+    stage(root, "sites/uploads-temp/acme/a/orphan.bin", 10);
+
+    const [pruned] = await findPhiMediaOrphanedLocalStaging(fakePool(root, []), { minAgeDays: 2, prune: true });
+    expect(pruned?.orphans.map((entry) => entry.key)).toEqual(["sites/uploads-temp/acme/a/orphan.bin"]);
+    expect(existsSync(document)).toBe(true);
+    expect(existsSync(meta)).toBe(true);
+  });
 });

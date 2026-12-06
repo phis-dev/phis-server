@@ -3424,7 +3424,7 @@ routes and `phis billing`. Kinds are stored as bits wherever a set of them is: 1
   `written_off_reason VARCHAR(500)`, `written_off_by_subject_id`, `written_off_key` (the write-off; the first two
   together, the others only with them -- the key is Accounting's, so its repeat answers the document); the subjects `REFERENCES phis.entitlement_subjects ON DELETE SET NULL`.
 - The file: `content_type` (`application/pdf` or `text/html`), `byte_size`, `sha256 CHAR(64)`, `storage_key`,
-  all four or none; the key is `billing/<site>/<year>/<name>[.rendered].<pdf|html>` in Core's private store (`<name>` the
+  all four or none; the key is `sites/<site>/billing/<year>/<name>[.rendered].<pdf|html>` in Core's private store (`<name>` the
   number, or the number with `_<id>`, or the id; PAYMENTS.md, billing documents).
 - `idempotency_key` with `request JSONB` (an issued document's; unique per Site and source), `void_reason`,
   `retain_until` (the end of the issue year plus the Site's retention period, `billing_storage.retention_years`,

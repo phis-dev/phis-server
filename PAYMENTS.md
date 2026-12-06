@@ -1306,15 +1306,18 @@ merchant's own, issued by Add-ons -- and shows a person all of theirs and Admin 
   for one document and one disposition, valid 300 seconds by default and at most 900, served
   `Cache-Control: private, no-store`. The signature is an HMAC under the installation's
   `auth.transactionEncryptionKey`, which no Site runtime holds. A document not `available` is refused.
-- **Storage.** Core's own private store on the Site's Storage Provider, in a folder of its own sorted by year
-  (owner, 2026-12-06): `billing/<site>/<year>/<name>.pdf` -- `<year>` the issue's in the Site's time zone,
+- **Storage.** Core's own private store on the Site's Storage Provider, in a folder of its own inside the Site's
+  folder, sorted by year (owner, 2026-12-06): `sites/<site>/billing/<year>/<name>.pdf` (`sites` is Core's
+  `storageKeyPrefix`) -- `<year>` the issue's in the Site's time zone,
   `<name>` the document's number in lower case, as a Storage Provider keeps a key (`re-2026-0001.pdf`),
   `.rendered.pdf` for a file Core rendered, `.html` for a Provider's HTML archive. A number that is not a file
   name as it stands (`RE/2026/0001`) or that another document of the Site also carries (in any case) is made one
   and followed by `_<id>` (`re-2026-0001_<id>.pdf`), so no two documents share an object; a document without a
   number is named by its id. The key is derived once, when
-  the file is stored, and kept with the document. Never a Media Space's and never an Add-on's (`sites/`,
-  `addons/`), with a quota of its own (`phis site set --billing-quota-bytes/--billing-quota-objects`; none by
+  the file is stored, and kept with the document. Never a Media Space's and never an Add-on's (`addons/`):
+  the Media library keeps its assets flat in `sites/<site>/` (32 hex digits, `.__variants/`, `.meta.json`), so
+  `billing` is no asset id, and no Media sweep, upload-temp cleanup or `phis maintain` task lists that folder by
+  prefix (they go by database rows; the staging folder is `sites/uploads-temp/<site>/`). With a quota of its own (`phis site set --billing-quota-bytes/--billing-quota-objects`; none by
   default).
 - **Retention.** `retainUntil` is the end of the calendar year of the issue (in the Site's time zone) plus the
   Site's retention period, for every issuer: ten years unless the operator sets another for the Site's law

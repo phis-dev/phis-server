@@ -150,8 +150,7 @@ describe("billing:v1 documents Core renders through the Site's billing renderer"
     await pool.query("DELETE FROM phis.addon_event_outbox WHERE site_id = $1", [site.id]);
     const root = getPhisConfigSync().media?.local?.rootDir?.trim();
     if (root && path.isAbsolute(root)) {
-      const dir = path.join(root, "billing");
-      for (const entry of await readdir(dir).catch(() => [] as string[])) if (entry === site.key) await rm(path.join(dir, entry), { recursive: true, force: true });
+      await rm(path.join(root, "sites", site.key, "billing"), { recursive: true, force: true });
     }
     await dropPhiTestSites();
     for (const addon of [ISSUER, RENDERER]) await pool.query("DELETE FROM phis.server_addons WHERE addon_id = $1", [addon]);
@@ -185,7 +184,7 @@ describe("billing:v1 documents Core renders through the Site's billing renderer"
     expect(stored.record).toMatchObject({ status: "available", version: invoice.version + 1,
       rendering: { state: "rendered", renderer: RENDERER, attempts: 1, error: null, nextAttemptAt: null } });
     // Core's own folder, a folder per year of the issue, the file named by the document's number.
-    expect(stored.storageKey).toBe(`billing/${site.key}/2026/${invoice.number!.toLowerCase()}.rendered.pdf`);
+    expect(stored.storageKey).toBe(`sites/${site.key}/billing/2026/${invoice.number!.toLowerCase()}.rendered.pdf`);
     const expected = `%PDF-1.7 ${invoice.number}`;
     expect(stored.record.file).toEqual({ contentType: "application/pdf", byteSize: expected.length, sha256: createHash("sha256").update(expected).digest("hex") });
     const file = await readPhisBillingDocumentFile(actor(), invoice.id);
@@ -256,11 +255,11 @@ describe("billing:v1 documents Core renders through the Site's billing renderer"
     expect(renderer.calls).toHaveLength(1);
     const stored = await read(invoice.id);
     expect(stored.record).toMatchObject({ status: "available", rendering: { state: "skipped" } });
-    expect(stored.storageKey).toBe(`billing/${site.key}/2026/${invoice.number!.toLowerCase()}.pdf`);
+    expect(stored.storageKey).toBe(`sites/${site.key}/billing/2026/${invoice.number!.toLowerCase()}.pdf`);
     expect(await text((await readPhisBillingDocumentFile(actor(), invoice.id))!.body)).toBe("%PDF-1.4 raced");
     const root = getPhisConfigSync().media?.local?.rootDir?.trim();
     if (root && path.isAbsolute(root)) {
-      const year = path.join(root, "billing", site.key, "2026");
+      const year = path.join(root, "sites", site.key, "billing", "2026");
       expect((await readdir(year)).filter(entry => entry.startsWith(invoice.number!.toLowerCase()) && !entry.endsWith(".meta.json")))
         .toEqual([`${invoice.number!.toLowerCase()}.pdf`]);
     }
@@ -285,7 +284,7 @@ describe("billing:v1 documents Core renders through the Site's billing renderer"
     expect(await usage()).toEqual({ bytes: String(Number(before!.bytes) + own.byteLength), objects: before!.objects + 1 });
     const root = getPhisConfigSync().media?.local?.rootDir?.trim();
     if (root && path.isAbsolute(root)) {
-      const year = path.join(root, "billing", site.key, "2026");
+      const year = path.join(root, "sites", site.key, "billing", "2026");
       expect((await readdir(year)).filter(entry => entry.startsWith(invoice.number!.toLowerCase()) && !entry.endsWith(".meta.json")))
         .toEqual([`${invoice.number!.toLowerCase()}.pdf`]);
     }
@@ -296,7 +295,7 @@ describe("billing:v1 documents Core renders through the Site's billing renderer"
     // 23:30 UTC on New Year's Eve is 2027 in Zurich: the year folder is the Site's.
     const lateIssue = await issue({ issuedAt: "2026-12-31T23:30:00Z" });
     await run(renderer, lateIssue.id);
-    expect((await read(lateIssue.id)).storageKey).toBe(`billing/${site.key}/2027/${lateIssue.number!.toLowerCase()}.rendered.pdf`);
+    expect((await read(lateIssue.id)).storageKey).toBe(`sites/${site.key}/billing/2027/${lateIssue.number!.toLowerCase()}.rendered.pdf`);
 
     // Another document of the Site carrying the same number, in any case: each file then carries its id too.
     const pool = await requirePhiTestDatabase();
@@ -309,7 +308,7 @@ describe("billing:v1 documents Core renders through the Site's billing renderer"
     const own = new Uint8Array(Buffer.from("%PDF-1.4 shared"));
     await attachPhisBillingFile(actor(), { documentId: first.id, contentType: "application/pdf", byteSize: own.byteLength,
       sha256: createHash("sha256").update(own).digest("hex"), body: stream(own) });
-    expect((await read(first.id)).storageKey).toBe(`billing/${site.key}/2026/${first.number!.toLowerCase()}_${first.id}.pdf`);
+    expect((await read(first.id)).storageKey).toBe(`sites/${site.key}/billing/2026/${first.number!.toLowerCase()}_${first.id}.pdf`);
     expect(await text((await readPhisBillingDocumentFile(actor(), first.id))!.body)).toBe("%PDF-1.4 shared");
     await voidPhisBillingDocument(actor(), { documentId: second.id, reason: "fixture" });
   });
