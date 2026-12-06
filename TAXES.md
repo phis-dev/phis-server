@@ -151,10 +151,9 @@ the sources without a notice: the operator sees its answer.
 level `format` checks the shape per member state (VIES formats; Greece `EL`; Northern Ireland's `XI` ids are
 not taken) and the check digit where the module knows the rule: CH UID, AT, BE, DE, DK, FI, FR (numeric key),
 IT, LU, NL, PL, PT, SE, SI; the other states by shape only. `ch_vat` is a Swiss UID (CHE, modulo 11) for a
-customer in `CH` or `LI`: one VAT area (owner, 2026-12-06, answer 4). Liechtenstein's own five-digit MWST
-number is not taken: Liechtenstein's tax administration (llv.li) states, as far as could be seen, that its
-firms keep a five-digit MWST number beside an optional CHE UID, but the official page could not be read in
-full (it refuses automated reading) and no check digit is published, so the format waits for the owner. A
+customer in `CH` or `LI`: one VAT area (owner, 2026-12-06, answer 4). A customer in `LI` may also give
+Liechtenstein's own five-digit MWST number, checked on its format only since no check digit is published
+(owner, 2026-12-06). A
 check asked at `registry` answers at `format` (the contract allows it: lower than asked where Core's settings
 name no registry). The seam is `phisTaxIdRegistryFor`: the registry checks of design section 19 step 5,
 configured by an administrator in Core's Settings (decision 3), answer there; an `unavailable` registry never

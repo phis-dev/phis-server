@@ -91,10 +91,9 @@ processed.
   naming their recorded tax, `phis tax recordings` -- built 2026-12-06, [TAXES.md](./TAXES.md); the
   Accounting > Taxes routes with "Failed recordings" and Retry, and the notice of a source's proposals to
   Admin and Accountant, built 2026-12-06 as approved, TAXES.md "Admin routes"). Open: registry checks (VIES,
-  UID register) configured in Core's Settings, the Accounting > Taxes pages in phis-ui, Liechtenstein's own
-  five-digit MWST number for `ch_vat` (only the CHE UID is taken for `LI` until an official source settles the
-  format, TAXES.md section 5), and design/TAXES.md section 20 questions 12 to 16 (reverse charge
-  under `final` on a payment is refused until 12 is decided). No Provider charges `stated` yet
+  UID register) configured in Core's Settings, the Accounting > Taxes pages in phis-ui, and the contract notes of
+  design/TAXES.md section 20 decisions 12 to 16 for the next contracts release (reverse charge under `final` on a
+  payment is refused until then). No Provider charges `stated` yet
   (`@phis/stripe`, design section 19 step 4); a sandbox run follows it.
 - **Existing databases for stage B:** `50-taxes-payments.sql` (prepared under `/var/tmp/core-0.10-db/`, applied
   to the development database 2026-12-06) on every other installation before the release that carries it.

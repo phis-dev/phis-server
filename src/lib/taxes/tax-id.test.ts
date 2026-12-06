@@ -16,8 +16,10 @@ describe("tax id format checks", () => {
   it("takes a Swiss UID for a customer in Liechtenstein, one VAT area with Switzerland, and not a five-digit number", () => {
     expect(checkPhisTaxIdFormat("ch_vat", "CHE-123.456.788 MWST", "LI")).toEqual({ value: "CHE123456788", result: "valid" });
     expect(checkPhisTaxIdFormat("ch_vat", "CHE-123.456.789 MWST", "LI").result).toBe("invalid");
-    expect(checkPhisTaxIdFormat("ch_vat", "12 345", "LI").result).toBe("invalid");
-    expect(checkPhisTaxIdFormat("ch_vat", "12345 MWST", "LI").result).toBe("invalid");
+    expect(checkPhisTaxIdFormat("ch_vat", "12 345", "LI")).toEqual({ value: "12345", result: "valid" });
+    expect(checkPhisTaxIdFormat("ch_vat", "12345 MWST", "LI")).toEqual({ value: "12345", result: "valid" });
+    expect(checkPhisTaxIdFormat("ch_vat", "12345", "CH").result).toBe("invalid");
+    expect(checkPhisTaxIdFormat("ch_vat", "1234", "LI").result).toBe("invalid");
   });
 
   it.each([
