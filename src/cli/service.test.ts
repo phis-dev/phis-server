@@ -1,4 +1,4 @@
-import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import path from "node:path";
 
@@ -10,14 +10,17 @@ import {
   createPhiSystemdServiceManager,
   createPhiWinswServiceManager,
   ensurePhiStageEnvFile,
+  ensurePhiStageStaticConfig,
   readPhiWinswStatus,
   reloadPhiWebServer,
   renderPhiWinswServiceXml,
   resolvePhiStageNameFor,
+  resolvePhiWindowsStaticConfig,
   resolvePhiWinswExecutable,
   type PhiProcessResult,
   type PhiProcessRunner,
 } from "./service.mts";
+import { planPhiWindowsStageAcls, resolvePhiWindowsServiceSid } from "./windows-acl.mts";
 
 /** A runner that records every call and answers from a table, by the command line. */
 function fakeRunner(answers: Record<string, Partial<PhiProcessResult>> = {}) {
@@ -128,6 +131,7 @@ describe("WinSW", () => {
     const files = new Map<string, string>(existing.map((file) => [file, ""]));
     const directories: string[] = [];
     const copies: string[] = [];
+    const staticConfigs: string[] = [];
     const manager = createPhiWinswServiceManager({
       winswExecutable: "C:\\Program Files\\phis\\winsw.exe",
       appRoot: "C:\\Program Files\\phis\\server",
@@ -145,35 +149,73 @@ describe("WinSW", () => {
         sameFile: () => false,
       },
       ensureEnvFile: () => undefined,
+      ensureStaticConfig: (root) => void staticConfigs.push(root),
+      sharedDirectories: () => ({
+        media: ["C:\\ProgramData\\phis\\media"],
+        shared: ["C:\\ProgramData\\phis\\sites", "C:\\ProgramData\\phis\\npm-cache"],
+      }),
     });
-    return { manager, calls, files, directories, copies };
+    return { manager, calls, files, directories, copies, staticConfigs };
   }
+
+  // What every enable runs between installing (or re-pointing) the service and starting it.
+  const sid = "*S-1-5-80-1716864358-3299740524-1969328918-2459088120-4048888724";
+  const icacls = [
+    `icacls ${stageRoot} /inheritance:r /grant:r *S-1-5-18:(OI)(CI)F /grant:r *S-1-5-32-544:(OI)(CI)F /grant:r ${sid}:(OI)(CI)M`,
+    `icacls ${stageRoot}\\config /reset /T /C /L /Q`,
+    `icacls ${stageRoot}\\config /grant:r ${sid}:(OI)(CI)M`,
+    `icacls ${stageRoot}\\.env /reset`,
+    `icacls C:\\ProgramData\\phis\\logs\\prod /inheritance:r /grant:r *S-1-5-18:(OI)(CI)F /grant:r *S-1-5-32-544:(OI)(CI)F /grant:r ${sid}:(OI)(CI)M`,
+    `icacls C:\\ProgramData\\phis\\media /inheritance:r /grant:r *S-1-5-18:(OI)(CI)F /grant:r *S-1-5-32-544:(OI)(CI)F /grant:r ${sid}:(OI)(CI)M`,
+    `icacls C:\\ProgramData\\phis\\sites /grant:r ${sid}:(OI)(CI)M`,
+    `icacls C:\\ProgramData\\phis\\npm-cache /grant:r ${sid}:(OI)(CI)M`,
+  ];
 
   it("is unavailable until the WinSW executable is there", () => {
     expect(windowsManager({}).manager.unavailableReason()).toMatch(/WinSW is not at .*winsw\.exe; set PHIS_WINSW_EXE/u);
     expect(windowsManager({}, ["C:\\Program Files\\phis\\winsw.exe"]).manager.unavailableReason()).toBeNull();
   });
 
-  it("defines, installs and starts a new service", () => {
-    const { manager, calls, files, directories, copies } = windowsManager({});
+  it("defines, installs, closes the stage to all but its account, and starts a new service", () => {
+    const { manager, calls, files, directories, copies, staticConfigs } = windowsManager({});
     manager.enableAndRestart(target);
     expect(copies).toEqual([`C:\\Program Files\\phis\\winsw.exe -> ${serviceExe}`]);
-    expect(directories).toEqual(["C:\\ProgramData\\phis\\stages\\prod\\service", "C:\\ProgramData\\phis\\logs\\prod"]);
-    expect(calls).toEqual([`${serviceExe} install`, `${serviceExe} start`]);
+    expect(staticConfigs).toEqual([stageRoot]);
+    expect(directories).toEqual([
+      "C:\\ProgramData\\phis\\stages\\prod\\config",
+      "C:\\ProgramData\\phis\\stages\\prod\\service",
+      "C:\\ProgramData\\phis\\logs\\prod",
+      "C:\\ProgramData\\phis\\media",
+      "C:\\ProgramData\\phis\\sites",
+      "C:\\ProgramData\\phis\\npm-cache",
+    ]);
+    expect(calls).toEqual([`${serviceExe} install`, ...icacls, `${serviceExe} start`]);
     expect(files.get("C:\\ProgramData\\phis\\stages\\prod\\service\\phis-prod.xml")).toContain("<id>phis-prod</id>");
   });
 
-  it("takes the definition again and restarts a running service, leaving its executable alone", () => {
+  it("points an installed, running service at its account again and restarts it, leaving its executable alone", () => {
+    // WinSW 2 has no `refresh`; the service reads its XML at the restart.
     const { manager, calls, copies } = windowsManager({ [`${serviceExe} status`]: { stdout: "Started\n" } }, [serviceExe]);
     manager.enableAndRestart(target);
     expect(copies).toEqual([]);
-    expect(calls).toEqual([`${serviceExe} status`, `${serviceExe} refresh`, `${serviceExe} restart`]);
+    expect(calls).toEqual([
+      `${serviceExe} status`,
+      "sc.exe config phis-prod obj= NT SERVICE\\phis-prod",
+      ...icacls,
+      `${serviceExe} restart`,
+    ]);
   });
 
   it("starts an installed service that is stopped", () => {
-    const { manager, calls } = windowsManager({ [`${serviceExe} status`]: { stdout: "Inactive (stopped)\n" } }, [serviceExe]);
+    const { manager, calls } = windowsManager({ [`${serviceExe} status`]: { stdout: "Stopped\n" } }, [serviceExe]);
     manager.enableAndRestart(target);
-    expect(calls).toEqual([`${serviceExe} status`, `${serviceExe} refresh`, `${serviceExe} start`]);
+    expect(calls.at(-1)).toBe(`${serviceExe} start`);
+  });
+
+  it("starts nothing when the access rules cannot be set", () => {
+    const { manager, calls } = windowsManager({ [icacls[0]!]: { status: 1332, stderr: "No mapping between account names and security IDs was done." } });
+    expect(() => manager.enableAndRestart(target)).toThrow(/No mapping between account names/u);
+    expect(calls.at(-1)).toBe(icacls[0]);
   });
 
   it("passes WinSW's refusal on, which names the missing elevation", () => {
@@ -223,6 +265,78 @@ describe("WinSW", () => {
     expect(xml).toContain('<env name="PHIS_ADMIN_LOG_FILES" value="C:\\ProgramData\\phis\\logs\\prod" />');
     expect(xml).toContain('<log mode="roll-by-size">');
     expect(xml).not.toContain("NEXT_SERVER_ACTIONS_ENCRYPTION_KEY");
+  });
+
+  it("runs the service as the stage's virtual account, with the shipped node and npm first on the PATH", () => {
+    const xml = renderPhiWinswServiceXml({
+      id: "phis-prod",
+      stage: "prod",
+      stageRoot,
+      appRoot: "C:\\Program Files\\phis\\server",
+      nodeExecutable: "C:\\Program Files\\phis\\node\\node.exe",
+      logDirectory: "C:\\ProgramData\\phis\\logs\\prod",
+    });
+    // WinSW 2.12 reads <domain>, <user>, <password> and <allowservicelogon>; a virtual account has no password.
+    expect(xml).toContain("<serviceaccount>\n    <domain>NT SERVICE</domain>\n    <user>phis-prod</user>\n  </serviceaccount>");
+    expect(xml).not.toContain("<password>");
+    expect(xml).not.toContain("allowservicelogon");
+    expect(xml).toContain('<env name="PATH" value="C:\\Program Files\\phis\\node;%PATH%" />');
+  });
+});
+
+describe("the stage's virtual account", () => {
+  it("has the SID Windows derives from the service name, whatever its case", () => {
+    // `sc showsid wuauserv` and `sc showsid TrustedInstaller` on Windows 11.
+    expect(resolvePhiWindowsServiceSid("wuauserv")).toBe("S-1-5-80-1014140700-3308905587-3330345912-272242898-93311788");
+    expect(resolvePhiWindowsServiceSid("TrustedInstaller")).toBe("S-1-5-80-956008885-3418522649-1831038044-1853292631-2271478464");
+    expect(resolvePhiWindowsServiceSid("PHIS-PROD")).toBe(resolvePhiWindowsServiceSid("phis-prod"));
+  });
+
+  it("is granted the stage, its log directory and the shared directories, and nobody else the secrets", () => {
+    const plan = planPhiWindowsStageAcls({
+      serviceName: "phis-test",
+      stageRoot: "D:\\Data\\phis\\stages\\test",
+      logDirectory: "D:\\Data\\phis\\logs\\test",
+      mediaDirectories: [],
+      sharedDirectories: ["D:\\Data\\phis\\sites"],
+    });
+    const sid = `*${resolvePhiWindowsServiceSid("phis-test")}`;
+    expect(plan[0]).toEqual([
+      "D:\\Data\\phis\\stages\\test", "/inheritance:r",
+      "/grant:r", "*S-1-5-18:(OI)(CI)F", "/grant:r", "*S-1-5-32-544:(OI)(CI)F", "/grant:r", `${sid}:(OI)(CI)M`,
+    ]);
+    // No grant anywhere names BUILTIN\Users (S-1-5-32-545) or Everyone (S-1-1-0).
+    expect(plan.flat().filter((arg) => /S-1-5-32-545|S-1-1-0/u.test(arg))).toEqual([]);
+    expect(plan.at(-1)).toEqual(["D:\\Data\\phis\\sites", "/grant:r", `${sid}:(OI)(CI)M`]);
+  });
+});
+
+describe("the stage's static configuration", () => {
+  let directory: string;
+
+  afterEach(() => {
+    rmSync(directory, { recursive: true, force: true });
+  });
+
+  it("is the package's, linked or copied when the stage has none, and a stage's own stays", () => {
+    directory = mkdtempSync(path.join(tmpdir(), "phis-stage-config-"));
+    const source = path.join(directory, "share", "phis-config.json");
+    mkdirSync(path.dirname(source));
+    writeFileSync(source, '{"sites":{}}\n');
+    const stage = path.join(directory, "stage");
+    const first = ensurePhiStageStaticConfig(stage, source);
+    expect(["link", "copy"]).toContain(first.written);
+    expect(readFileSync(first.path, "utf8")).toBe('{"sites":{}}\n');
+    expect(ensurePhiStageStaticConfig(stage, source).written).toBeNull();
+
+    rmSync(first.path);
+    writeFileSync(first.path, "{}\n");
+    expect(ensurePhiStageStaticConfig(stage, source).written).toBeNull();
+    expect(readFileSync(first.path, "utf8")).toBe("{}\n");
+  });
+
+  it("is looked for beside the server directory", () => {
+    expect(resolvePhiWindowsStaticConfig("C:\\Program Files\\phis\\server")).toBe("C:\\Program Files\\phis\\share\\phis-config.json");
   });
 });
 

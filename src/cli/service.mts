@@ -1,10 +1,13 @@
 import { spawnSync } from "node:child_process";
 import { randomBytes } from "node:crypto";
-import { copyFileSync, existsSync, mkdirSync, readFileSync, statSync, writeFileSync } from "node:fs";
+import { copyFileSync, existsSync, lstatSync, mkdirSync, readFileSync, rmSync, statSync, symlinkSync, writeFileSync } from "node:fs";
 import path from "node:path";
 
 import { getPhiAppRoot } from "../lib/app-paths.ts";
+import { readMergedPhiConfigSync } from "../lib/config-files-cli.ts";
+import { listPhiConfiguredDirectories } from "../lib/configured-directories.ts";
 import { resolvePhisHostLayout } from "../lib/host-layout.ts";
+import { planPhiWindowsStageAcls, resolvePhiWindowsServiceAccount } from "./windows-acl.mts";
 
 /**
  * The stage's service, whatever runs it: systemd on Linux, a Windows service on Windows.
@@ -161,6 +164,13 @@ function escapeXml(value: string) {
  * variable already set the precedence over the file, so what is set here -- the values the unit sets with
  * `Environment=` -- holds. Logs roll by size into the stage's log directory, which the admin log reads.
  *
+ * The service runs as its own virtual account, `NT SERVICE\<id>` (`windows-acl.mts`): WinSW 2 passes
+ * `<domain>\<user>` and no password to the service manager, which is how a virtual account is named, and
+ * `allowservicelogon` is left out -- the right to log on as a service is the virtual account's already,
+ * and the account to grant it to does not exist before the service does. node's own directory leads the
+ * PATH, so `npm` (`phis init`, `site-versions.mts`) is the one shipped beside it; WinSW expands
+ * `%PATH%` in the value.
+ *
  * Not carried over: `ExecStop=phis instance drain`. A stop is Ctrl+C, then termination after the timeout;
  * the drain matters behind a load-balancing proxy, which `phis proxy` does not write on Windows.
  */
@@ -171,7 +181,9 @@ export function renderPhiWinswServiceXml(input: PhiWinswServiceInput) {
     ["PHIS_APP_ROOT", input.appRoot],
     ["HOSTNAME", "127.0.0.1"],
     ["PHIS_ADMIN_LOG_FILES", input.logDirectory],
+    ["PATH", `${path.win32.dirname(input.nodeExecutable)};%PATH%`],
   ];
+  const account = resolvePhiWindowsServiceAccount(input.id);
   const envFile = path.win32.join(input.stageRoot, ".env");
   const server = path.win32.join(input.appRoot, "server.js");
   return `<!--
@@ -185,6 +197,10 @@ export function renderPhiWinswServiceXml(input: PhiWinswServiceInput) {
   <executable>${escapeXml(input.nodeExecutable)}</executable>
   <arguments>--env-file-if-exists="${escapeXml(envFile)}" "${escapeXml(server)}"</arguments>
   <workingdirectory>${escapeXml(input.appRoot)}</workingdirectory>
+  <serviceaccount>
+    <domain>${escapeXml(account.domain)}</domain>
+    <user>${escapeXml(account.user)}</user>
+  </serviceaccount>
 ${env.map(([name, value]) => `  <env name="${name}" value="${escapeXml(value)}" />`).join("\n")}
   <startmode>Automatic</startmode>
   <stoptimeout>15 sec</stoptimeout>
@@ -234,10 +250,68 @@ export function readPhiWinswStatus(output: string): { installed: boolean; active
 }
 
 /**
+ * The stage's static configuration, as the Debian postinst links it: `config\phis-config.json` pointing at
+ * the one the package ships, so an upgrade brings its defaults along. A link left dangling is replaced; a
+ * stage's own file or link stays. A symbolic link needs the right to create one, which an elevated prompt
+ * has; where it is refused all the same, the file is copied.
+ */
+export function ensurePhiStageStaticConfig(stageRoot: string, source: string) {
+  const target = path.join(stageRoot, "config", "phis-config.json");
+  let present = false;
+  try {
+    present = lstatSync(target).isSymbolicLink() ? existsSync(target) : true;
+    if (!present) rmSync(target);
+  } catch {
+    // missing
+  }
+  if (present || !existsSync(source)) return { path: target, written: null };
+  mkdirSync(path.dirname(target), { recursive: true });
+  try {
+    symlinkSync(source, target, "file");
+    return { path: target, written: "link" as const };
+  } catch {
+    copyFileSync(source, target);
+    return { path: target, written: "copy" as const };
+  }
+}
+
+/**
+ * The static configuration the Windows package ships, beside the server directory: the checked-in one
+ * without the Linux paths, so that the media and Site roots fall back to `%ProgramData%\phis`
+ * (`host-layout.ts`). `scripts/build-windows-package.mjs` writes it.
+ */
+export function resolvePhiWindowsStaticConfig(appRoot = getPhiAppRoot()) {
+  return path.win32.join(appRoot, "..", "share", "phis-config.json");
+}
+
+/** The directories a stage's account writes beside its own: the media root, and the Site roots and npm's cache. */
+export type PhiStageSharedDirectories = { media: string[]; shared: string[] };
+
+/** The configured media and Site roots of a stage (`configured-directories.ts`) and npm's cache. */
+export function readPhiStageSharedDirectories(
+  stageRoot: string,
+  env: Record<string, string | undefined> = process.env,
+): PhiStageSharedDirectories {
+  const directories = listPhiConfiguredDirectories(readMergedPhiConfigSync(stageRoot));
+  return {
+    media: directories.filter((directory) => directory.key === "media").map((directory) => directory.path),
+    shared: [
+      ...directories.filter((directory) => directory.key !== "media").map((directory) => directory.path),
+      resolvePhisHostLayout("win32", env).npmCacheRoot,
+    ],
+  };
+}
+
+/**
  * Windows services through WinSW. The definition is written into the stage, WinSW copied beside it under the
  * service's name -- the name it finds its XML by, in WinSW 2 and 3 alike -- and then driven with its own
- * commands: `install`, `refresh` (an installed service takes the definition again), `start`, `restart`,
- * `stop`, `uninstall`. Installing and starting a service needs an elevated prompt; WinSW's refusal says so.
+ * commands: `install`, `start`, `restart`, `stop`, `uninstall`. Installing and starting a service needs
+ * an elevated prompt; WinSW's refusal says so.
+ *
+ * WinSW 2 has no `refresh`: an installed service reads its XML again at every start, which covers all of it
+ * but what the service manager keeps -- of that, phis changes only the account, which `sc.exe config` sets
+ * on a service installed before it ran as one. The stage's access rules (`windows-acl.mts`) are applied
+ * after `install`, once the account exists, and before the service starts.
  */
 export function createPhiWinswServiceManager(options: {
   winswExecutable: string;
@@ -253,6 +327,8 @@ export function createPhiWinswServiceManager(options: {
     sameFile(left: string, right: string): boolean;
   };
   ensureEnvFile?: (stageRoot: string) => unknown;
+  ensureStaticConfig?: (stageRoot: string) => unknown;
+  sharedDirectories?: (stageRoot: string) => PhiStageSharedDirectories;
 }): PhiServiceManager {
   const runner = options.runner ?? runPhiProcess;
   const fileSystem = options.fileSystem ?? {
@@ -271,6 +347,9 @@ export function createPhiWinswServiceManager(options: {
     },
   };
   const ensureEnvFile = options.ensureEnvFile ?? ensurePhiStageEnvFile;
+  const staticConfig = resolvePhiWindowsStaticConfig(options.appRoot);
+  const ensureStaticConfig = options.ensureStaticConfig ?? ((root: string) => ensurePhiStageStaticConfig(root, staticConfig));
+  const sharedDirectories = options.sharedDirectories ?? ((root: string) => readPhiStageSharedDirectories(root));
   const status = (executable: string) => {
     if (!fileSystem.exists(executable)) return { installed: false, active: false };
     const result = runner(executable, ["status"]);
@@ -283,10 +362,14 @@ export function createPhiWinswServiceManager(options: {
       : `WinSW is not at ${options.winswExecutable}; set ${PHIS_WINSW_EXE_ENV} to the WinSW executable`),
     enableAndRestart({ stage, root, name }) {
       const paths = resolvePhiWinswServicePaths(root, name);
+      fileSystem.mkdir(path.win32.join(root, "config"));
       ensureEnvFile(root);
+      ensureStaticConfig(root);
       fileSystem.mkdir(paths.directory);
       const logDirectory = path.win32.join(options.logRoot, stage);
       fileSystem.mkdir(logDirectory);
+      const shared = sharedDirectories(root);
+      for (const directory of [...shared.media, ...shared.shared]) fileSystem.mkdir(directory);
       fileSystem.write(paths.xml, renderPhiWinswServiceXml({
         id: name,
         stage,
@@ -300,7 +383,19 @@ export function createPhiWinswServiceManager(options: {
       if (!before.active && !fileSystem.sameFile(options.winswExecutable, paths.executable)) {
         fileSystem.copy(options.winswExecutable, paths.executable);
       }
-      const steps = [runPhiCheckedCommand(runner, paths.executable, [before.installed ? "refresh" : "install"])];
+      const account = resolvePhiWindowsServiceAccount(name);
+      const steps = [before.installed
+        ? runPhiCheckedCommand(runner, "sc.exe", ["config", name, "obj=", `${account.domain}\\${account.user}`])
+        : runPhiCheckedCommand(runner, paths.executable, ["install"])];
+      for (const args of planPhiWindowsStageAcls({
+        serviceName: name,
+        stageRoot: root,
+        logDirectory,
+        mediaDirectories: shared.media,
+        sharedDirectories: shared.shared,
+      })) {
+        steps.push(runPhiCheckedCommand(runner, "icacls", args));
+      }
       steps.push(runPhiCheckedCommand(runner, paths.executable, [before.active ? "restart" : "start"]));
       return steps;
     },

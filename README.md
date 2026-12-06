@@ -174,7 +174,12 @@ On Windows the layout moves to `%ProgramData%\phis` -- `stages\<stage>`, `media`
 `phis@<stage>.service`. `phis install` defines it (`src/cli/service.mts`): a copy of WinSW
 (`PHIS_WINSW_EXE`) and its XML in `<stage>\service`, running node with the stage's `.env` and the server,
 with its output rolled by size into `logs\<stage>`, which the admin log reads through `PHIS_ADMIN_LOG_FILES`.
-`phis stage remove` stops and uninstalls it. `phis.cmd` is the `phis` wrapper for Windows, and
+The service runs as the stage's own virtual account, `NT SERVICE\phis-<stage>`, and `phis install` sets the
+access rules after installing it (`src/cli/windows-acl.mts`): the stage directory -- `.env` and `config\`
+included -- and its log directory are taken out of `%ProgramData%`'s inheritance and open to SYSTEM, the
+Administrators and that account only (the account may write `config\` and the logs); the media root is
+closed the same way, the Site roots and npm's cache stay readable and become writable for the account.
+`phis` commands on a stage therefore run from an elevated prompt. `phis stage remove` stops and uninstalls it. `phis.cmd` is the `phis` wrapper for Windows, and
 `windows/phis-cli.cmd` the installed command that defaults `PHIS_ROOT` to the `prod` stage, as
 `debian/phis-cli` does. Linux-only for now, and refused on Windows with a message saying so: `phis proxy
 config --write`, `phis proxy tls`, `phis cdn`'s `--write`, `--local-db`/`--local`, and the media
@@ -283,6 +288,35 @@ The tarball is not this checkout. `pnpm package:dist` assembles it by naming wha
 is missing the schema file or that carries an installation's own `config/`. The workspace manifest stays
 `private`: the assembled tree is the only thing in this repository that could be published, which is what
 keeps a real installation's runtime configuration out of a registry.
+
+### Windows
+
+The Windows package is built on Windows with one call (Node.js 24, pnpm and Git on the PATH):
+
+```powershell
+node scripts/build-windows-package.mjs --out C:\phis-win   # default: %TEMP%\phis-windows
+```
+
+It copies the checkout (what Git tracks, plus new files that are not ignored) to `<out>\src`, installs it with
+`nodeLinker: hoisted` -- Windows Installer cannot create the junctions pnpm and the Next tracer leave --
+and runs `pnpm build` and `pnpm build:cli` there. It then lays out `<out>\layout`, what the installer puts
+into `%ProgramFiles%\phis`: `phis.cmd` (`windows/phis-cli.cmd`), `winsw.exe` (WinSW 2.12), `node\` (Node.js
+with npm), `server\` and `share\phis-config.json`, the static configuration without the `/srv` paths. Node.js
+and WinSW are downloaded at a pinned version and checked against a pinned SHA-256. The layout is refused if a
+link is left in it or a path would pass 260 characters, and is then started once: `phis --version`, and the
+server on a free port with a scratch stage until it answers. `--skip-build` reuses `<out>\src`, `--no-verify`
+skips the start.
+
+Installing: the installer only puts the files in place and adds `%ProgramFiles%\phis` to the PATH. The stage
+is set up the way it is on Linux, from an elevated prompt:
+
+```powershell
+phis install                  # or: phis install --mode browser
+```
+
+which writes `%ProgramData%\phis\stages\prod` (`.env`, keys, `config\phis-config.json` linked to the
+package's), installs and starts the service `phis-prod` and sets the access rules described under
+[Running](#running).
 
 ## Stability
 

@@ -1,0 +1,407 @@
+#!/usr/bin/env node
+/**
+ * The Windows package, the counterpart of `debian/rules`: one call builds the server and lays out what the
+ * MSI installs into `%ProgramFiles%\phis`.
+ *
+ *   node scripts/build-windows-package.mjs [--out <dir>] [--skip-build] [--no-verify]
+ *
+ * The layout (`<out>\layout`):
+ *
+ *   phis.cmd             windows\phis-cli.cmd, the command on the PATH
+ *   winsw.exe            WinSW 2.12, which `phis install` copies into each stage (service.mts)
+ *   node\                Node.js with npm -- `phis init` and the Site version lookup run npm
+ *   server\              server.js, .next, public, node_modules, dist\phis.mjs, phis.cmd, the schema
+ *   share\phis-config.json   the static configuration without the Linux paths (`phis install` links it)
+ *   LICENSE, NOTICE, THIRD-PARTY-NOTICES.md
+ *
+ * Windows Installer cannot create junctions, and the links pnpm and the Next tracer leave name absolute
+ * targets, so a copied tree breaks. The server is therefore built from a copy of this checkout installed
+ * with `nodeLinker: hoisted`, where `node_modules` holds real directories, and whatever link the build still
+ * writes (Turbopack's `.next\node_modules\<package>-<hash>`) is copied as what it leads to. The layout is
+ * refused if a link is left in it, or if a path would pass Windows' 260 characters under
+ * `C:\Program Files\phis`.
+ *
+ * Node.js and WinSW are downloaded at a pinned version and checked against a pinned SHA-256, into a
+ * directory of their own. Then the layout is started once: the CLI's `--version`, and the server on a free
+ * port with a scratch stage, until it answers HTTP.
+ *
+ * Runs on Windows only (the native modules installed are Windows ones). `--out` defaults to
+ * `%TEMP%\phis-windows`; outside the checkout, because a build inside it would be linted, type-checked and
+ * watched by a running `next dev`.
+ */
+import { execFileSync, execSync, spawn } from "node:child_process";
+import { createHash } from "node:crypto";
+import {
+  cpSync,
+  createReadStream,
+  existsSync,
+  lstatSync,
+  mkdirSync,
+  readdirSync,
+  readFileSync,
+  rmSync,
+  writeFileSync,
+} from "node:fs";
+import { createServer } from "node:net";
+import { tmpdir } from "node:os";
+import path from "node:path";
+import process from "node:process";
+import { fileURLToPath } from "node:url";
+
+const NODE = {
+  version: "24.23.0",
+  sha256: "7f8cb5585b380e593928948c25f94dedea987f5f5a8d51fbbf3b2a1511cc8772",
+};
+const WINSW = {
+  version: "2.12.0",
+  // GitHub publishes no checksum for this release; recorded from the release asset on 2026-12-06.
+  sha256: "05b82d46ad331cc16bdc00de5c6332c1ef818df8ceefcd49c726553209b3a0da",
+};
+const NODE_ZIP = `node-v${NODE.version}-win-x64`;
+const NODE_URL = `https://nodejs.org/dist/v${NODE.version}/${NODE_ZIP}.zip`;
+const WINSW_URL = `https://github.com/winsw/winsw/releases/download/v${WINSW.version}/WinSW-x64.exe`;
+/** Where the MSI puts the layout, for the path length check. */
+const INSTALL_PREFIX = "C:\\Program Files\\phis\\";
+/** The owner's development servers on this kind of host; never chosen for the check. */
+const RESERVED_PORTS = new Set([3101, 5301, 52031]);
+
+const repoRoot = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
+
+function parseArgs(argv) {
+  const options = { out: path.join(tmpdir(), "phis-windows"), build: true, verify: true };
+  for (let index = 0; index < argv.length; index += 1) {
+    const arg = argv[index];
+    if (arg === "--out") options.out = path.resolve(argv[++index] ?? "");
+    else if (arg === "--skip-build") options.build = false;
+    else if (arg === "--no-verify") options.verify = false;
+    else throw new Error(`unknown argument ${arg}`);
+  }
+  return options;
+}
+
+function log(message) {
+  console.log(`build-windows-package: ${message}`);
+}
+
+/** A command, its output shown. */
+function run(command, args, options = {}) {
+  log(`${command} ${args.join(" ")}`);
+  execFileSync(command, args, { stdio: "inherit", ...options });
+}
+
+/** pnpm is pnpm.cmd on Windows, which only a shell starts; the arguments here are fixed words. */
+function pnpm(args, cwd) {
+  log(`pnpm ${args.join(" ")}`);
+  execSync(`pnpm ${args.join(" ")}`, { stdio: "inherit", cwd });
+}
+
+async function sha256(file) {
+  const hash = createHash("sha256");
+  for await (const chunk of createReadStream(file)) hash.update(chunk);
+  return hash.digest("hex");
+}
+
+/** A download checked against its pinned hash; one already there with the right hash is kept. */
+async function download(url, file, expected) {
+  if (existsSync(file) && await sha256(file) === expected) return file;
+  log(`download ${url}`);
+  const response = await fetch(url, { redirect: "follow" });
+  if (!response.ok) throw new Error(`${url} answered ${response.status}`);
+  writeFileSync(file, Buffer.from(await response.arrayBuffer()));
+  const actual = await sha256(file);
+  if (actual !== expected) {
+    rmSync(file, { force: true });
+    throw new Error(`${url}: SHA-256 ${actual}, expected ${expected}`);
+  }
+  return file;
+}
+
+/**
+ * The checkout as Git sees it -- tracked files and new ones not ignored, as they are in the working tree --
+ * copied into `<work>\src`. Nothing ignored travels: no runtime config, no `.env`, no `node_modules`.
+ */
+function copyCheckout(source) {
+  rmSync(source, { recursive: true, force: true });
+  const listed = execFileSync("git", ["ls-files", "-z", "--cached", "--others", "--exclude-standard"], {
+    cwd: repoRoot,
+    encoding: "utf8",
+    maxBuffer: 64 * 1024 * 1024,
+  });
+  let copied = 0;
+  for (const file of new Set(listed.split("\0").filter(Boolean))) {
+    const from = path.join(repoRoot, file);
+    if (!existsSync(from)) continue; // deleted in the working tree
+    mkdirSync(path.dirname(path.join(source, file)), { recursive: true });
+    cpSync(from, path.join(source, file));
+    copied += 1;
+  }
+  log(`copied ${copied} files of the checkout to ${source}`);
+}
+
+/**
+ * The workspace settings a checkout built alone needs (as `.github/workflows/release.yml` writes them), and
+ * the hoisted linker, so that `node_modules` holds directories and not links.
+ */
+function writeWorkspaceSettings(source) {
+  writeFileSync(path.join(source, "pnpm-workspace.yaml"), [
+    "nodeLinker: hoisted",
+    "allowBuilds:",
+    "  argon2: true",
+    "  esbuild: true",
+    "  sharp: true",
+    "  unrs-resolver: true",
+    "minimumReleaseAgeExclude:",
+    '  - "@phis/*"',
+    "",
+  ].join("\n"));
+}
+
+function build(source) {
+  copyCheckout(source);
+  writeWorkspaceSettings(source);
+  pnpm(["install", "--no-frozen-lockfile"], source);
+  pnpm(["build"], source);
+  pnpm(["build:cli"], source);
+}
+
+/** The app directory in the standalone output: the one with `server.js`, at most one level down. */
+function findAppDirectory(standalone) {
+  if (existsSync(path.join(standalone, "server.js"))) return standalone;
+  for (const entry of readdirSync(standalone, { withFileTypes: true })) {
+    if (entry.isDirectory() && existsSync(path.join(standalone, entry.name, "server.js"))) {
+      return path.join(standalone, entry.name);
+    }
+  }
+  throw new Error(`no server.js in ${standalone} -- did the build run?`);
+}
+
+/** A copy that follows every link: what lands in the layout is files and directories only. */
+function copyResolved(from, to) {
+  cpSync(from, to, { recursive: true, dereference: true });
+}
+
+/**
+ * The static configuration the Windows package ships (owner's decision): the checked-in one without the
+ * three paths under /srv, which then fall back to %ProgramData%\phis (src/lib/host-layout.ts).
+ */
+function writeWindowsStaticConfig(source, file) {
+  const config = JSON.parse(readFileSync(path.join(source, "config", "phis-config.json"), "utf8"));
+  delete config.sites?.sourcePathRoot;
+  delete config.sites?.instancePathRoot;
+  delete config.media?.local?.rootDir;
+  if (config.media?.local && Object.keys(config.media.local).length === 0) delete config.media.local;
+  const text = `${JSON.stringify(config, null, 2)}\n`;
+  if (text.includes("/srv/")) throw new Error("the Windows phis-config.json still names a path under /srv");
+  mkdirSync(path.dirname(file), { recursive: true });
+  writeFileSync(file, text);
+}
+
+/** Prebuilt binaries for other systems, which a Windows install never loads. */
+function dropForeignBinaries(nodeModules) {
+  const walk = (directory) => {
+    for (const entry of readdirSync(directory, { withFileTypes: true })) {
+      if (!entry.isDirectory()) continue;
+      const child = path.join(directory, entry.name);
+      if (entry.name === "prebuilds") {
+        for (const platform of readdirSync(child)) {
+          if (!platform.startsWith("win32-x64")) rmSync(path.join(child, platform), { recursive: true, force: true });
+        }
+      } else {
+        walk(child);
+      }
+    }
+  };
+  if (existsSync(nodeModules)) walk(nodeModules);
+}
+
+/** Every path in the layout: refused on a link, and measured against MAX_PATH under the install prefix. */
+function checkLayout(layout) {
+  const links = [];
+  let longest = "";
+  let files = 0;
+  let bytes = 0;
+  const walk = (directory) => {
+    for (const name of readdirSync(directory)) {
+      const file = path.join(directory, name);
+      const relative = path.relative(layout, file);
+      if (relative.length > longest.length) longest = relative;
+      const info = lstatSync(file);
+      if (info.isSymbolicLink()) links.push(relative);
+      else if (info.isDirectory()) walk(file);
+      else {
+        files += 1;
+        bytes += info.size;
+      }
+    }
+  };
+  walk(layout);
+  if (links.length > 0) throw new Error(`links left in the layout:\n  ${links.slice(0, 20).join("\n  ")}`);
+  const length = INSTALL_PREFIX.length + longest.length;
+  if (length >= 260) throw new Error(`${INSTALL_PREFIX}${longest} is ${length} characters, past MAX_PATH`);
+  return { files, bytes, longest: `${INSTALL_PREFIX}${longest}`, length };
+}
+
+/** What the Debian package refuses to ship from the server directory, refused here too. */
+function checkForbidden(server) {
+  const forbidden = [];
+  const walk = (directory) => {
+    for (const entry of readdirSync(directory, { withFileTypes: true })) {
+      const file = path.join(directory, entry.name);
+      const relative = path.relative(server, file).split(path.sep).join("/");
+      if (relative === "node_modules" || relative === ".next/static" || relative === ".next/node_modules") continue;
+      if (entry.isDirectory()) {
+        if (["config", "src", "test", "addons", "debian", "docs"].includes(relative)) forbidden.push(relative);
+        else walk(file);
+      } else if (/\.md$|\.test\.|^vitest.*\.config\.|^phis-runtime\.json$/u.test(entry.name)) {
+        forbidden.push(relative);
+      }
+    }
+  };
+  walk(server);
+  if (forbidden.length > 0) throw new Error(`must not ship:\n  ${forbidden.join("\n  ")}`);
+}
+
+function assemble(source, layout) {
+  rmSync(layout, { recursive: true, force: true });
+  const server = path.join(layout, "server");
+  mkdirSync(server, { recursive: true });
+  const standalone = path.join(source, ".next", "standalone");
+  const app = findAppDirectory(standalone);
+  // Only what runs, by name, as debian/rules takes it: the tracer copies the whole checkout beside it.
+  for (const name of ["server.js", "package.json", ".next", "public", "node_modules"]) {
+    if (existsSync(path.join(app, name))) copyResolved(path.join(app, name), path.join(server, name));
+  }
+  // A build whose tracing root is above the app keeps the hoisted packages at the top of the output.
+  if (app !== standalone && existsSync(path.join(standalone, "node_modules"))) {
+    copyResolved(path.join(standalone, "node_modules"), path.join(layout, "node_modules"));
+  }
+  rmSync(path.join(server, ".next", "cache"), { recursive: true, force: true });
+  copyResolved(path.join(source, ".next", "static"), path.join(server, ".next", "static"));
+  mkdirSync(path.join(server, "scripts", "sql"), { recursive: true });
+  cpSync(path.join(source, "scripts", "sql", "001_create_phis.pgsql"), path.join(server, "scripts", "sql", "001_create_phis.pgsql"));
+  mkdirSync(path.join(server, "dist"), { recursive: true });
+  cpSync(path.join(source, "dist", "phis.mjs"), path.join(server, "dist", "phis.mjs"));
+  cpSync(path.join(source, "phis.cmd"), path.join(server, "phis.cmd"));
+  cpSync(path.join(source, "windows", "phis-cli.cmd"), path.join(layout, "phis.cmd"));
+  writeWindowsStaticConfig(source, path.join(layout, "share", "phis-config.json"));
+  for (const name of ["LICENSE", "NOTICE", "THIRD-PARTY-NOTICES.md"]) {
+    cpSync(path.join(source, name), path.join(layout, name));
+  }
+  dropForeignBinaries(path.join(server, "node_modules"));
+  dropForeignBinaries(path.join(layout, "node_modules"));
+  checkForbidden(server);
+}
+
+/** Node.js (with npm) and WinSW, downloaded into a directory of their own and put into the layout. */
+async function addRuntime(out, layout) {
+  const downloads = path.join(out, "downloads");
+  mkdirSync(downloads, { recursive: true });
+  const zip = await download(NODE_URL, path.join(downloads, `${NODE_ZIP}.zip`), NODE.sha256);
+  const winsw = await download(WINSW_URL, path.join(downloads, `WinSW-x64-${WINSW.version}.exe`), WINSW.sha256);
+
+  const extracted = path.join(out, "node-extract");
+  rmSync(extracted, { recursive: true, force: true });
+  mkdirSync(extracted);
+  // Windows' own tar reads zip archives.
+  run(path.join(process.env.SystemRoot ?? "C:\\Windows", "System32", "tar.exe"), ["-xf", zip, "-C", extracted]);
+  const nodeHome = path.join(extracted, NODE_ZIP);
+  const nodeTarget = path.join(layout, "node");
+  mkdirSync(nodeTarget, { recursive: true });
+  for (const name of ["node.exe", "npm", "npm.cmd", "npx", "npx.cmd", "corepack", "corepack.cmd", "node_modules", "LICENSE"]) {
+    if (existsSync(path.join(nodeHome, name))) copyResolved(path.join(nodeHome, name), path.join(nodeTarget, name));
+  }
+  rmSync(extracted, { recursive: true, force: true });
+  cpSync(winsw, path.join(layout, "winsw.exe"));
+}
+
+function freePort() {
+  return new Promise((resolve, reject) => {
+    const server = createServer();
+    server.once("error", reject);
+    server.listen(0, "127.0.0.1", () => {
+      const { port } = server.address();
+      server.close(() => (RESERVED_PORTS.has(port) ? freePort().then(resolve, reject) : resolve(port)));
+    });
+  });
+}
+
+/**
+ * The layout started as the service would start it, with a scratch stage: the CLI loads (an import the
+ * layout lacks fails here, as `debian/rules` checks), and the server answers HTTP on a free port.
+ */
+async function verify(out, layout) {
+  const node = path.join(layout, "node", "node.exe");
+  const stage = path.join(out, "verify-stage");
+  rmSync(stage, { recursive: true, force: true });
+  mkdirSync(path.join(stage, "config"), { recursive: true });
+  cpSync(path.join(layout, "share", "phis-config.json"), path.join(stage, "config", "phis-config.json"));
+  writeFileSync(path.join(stage, "config", "phis-runtime.json"), "{\n}\n");
+
+  const version = execFileSync(node, [path.join(layout, "server", "dist", "phis.mjs"), "--version"], {
+    encoding: "utf8",
+    env: { ...process.env, PHIS_ROOT: stage, PHIS_APP_ROOT: path.join(layout, "server") },
+  }).trim();
+  log(`phis --version from the layout: ${version}`);
+
+  const port = await freePort();
+  const env = {
+    ...process.env,
+    NODE_ENV: "production",
+    PORT: String(port),
+    HOSTNAME: "127.0.0.1",
+    PHIS_ROOT: stage,
+    PHIS_APP_ROOT: path.join(layout, "server"),
+    NEXT_SERVER_ACTIONS_ENCRYPTION_KEY: createHash("sha256").update(String(Date.now())).digest("base64"),
+  };
+  const child = spawn(node, [path.join(layout, "server", "server.js")], {
+    cwd: path.join(layout, "server"),
+    env,
+    stdio: ["ignore", "pipe", "pipe"],
+    windowsHide: true,
+  });
+  let output = "";
+  child.stdout.on("data", (chunk) => void (output += chunk));
+  child.stderr.on("data", (chunk) => void (output += chunk));
+  const exited = new Promise((resolve) => child.once("exit", resolve));
+  try {
+    const deadline = Date.now() + 60_000;
+    while (Date.now() < deadline) {
+      if (child.exitCode !== null) throw new Error(`the server exited with ${child.exitCode}:\n${output}`);
+      try {
+        const response = await fetch(`http://127.0.0.1:${port}/operator/login`, { redirect: "manual" });
+        log(`the server from the layout answered ${response.status} on port ${port}`);
+        return { port, status: response.status };
+      } catch {
+        await new Promise((resolve) => setTimeout(resolve, 500));
+      }
+    }
+    throw new Error(`the server did not answer on port ${port} within 60 s:\n${output}`);
+  } finally {
+    child.kill();
+    await exited;
+    rmSync(stage, { recursive: true, force: true });
+  }
+}
+
+async function main() {
+  if (process.platform !== "win32") throw new Error("the Windows package is built on Windows");
+  const options = parseArgs(process.argv.slice(2));
+  const source = path.join(options.out, "src");
+  const layout = path.join(options.out, "layout");
+  const { version } = JSON.parse(readFileSync(path.join(repoRoot, "package.json"), "utf8"));
+  log(`phis ${version} into ${options.out}`);
+
+  if (options.build) build(source);
+  assemble(source, layout);
+  await addRuntime(options.out, layout);
+  const checked = checkLayout(layout);
+  log(`layout ${layout}: ${checked.files} files, ${(checked.bytes / 1024 / 1024).toFixed(1)} MiB, no links; `
+    + `longest path ${checked.length} characters (${checked.longest})`);
+  if (options.verify) await verify(options.out, layout);
+  writeFileSync(path.join(options.out, "layout.json"), `${JSON.stringify({ version, node: NODE.version, winsw: WINSW.version, ...checked }, null, 2)}\n`);
+}
+
+main().catch((error) => {
+  console.error(`build-windows-package: ${error.message}`);
+  process.exit(1);
+});
