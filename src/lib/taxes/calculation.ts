@@ -91,7 +91,9 @@ export type PhisTaxRatesOutcome = {
 
 /**
  * The rates engine: per line the row of the lookup, then reverse charge per line (the row is
- * `ReverseChargeEligible`, the tax id passed for the customer's country, which is not the seller's home),
+ * `ReverseChargeEligible`, the tax id passed for the customer's country, and the row's jurisdiction -- the VAT area
+ * that taxes the sale -- is not the seller's home: a customer whose country the home jurisdiction's rows cover,
+ * such as LI under CH, is domestic),
  * then the tax per jurisdiction-and-rate group of the `taxable` lines, spread back over the group's lines by
  * largest remainder. A reverse-charged line under `final` costs its gross less the tax share it would have
  * carried.
@@ -115,7 +117,7 @@ export function calculatePhisTaxWithRates(input: {
   const lines: PhisTaxCalculationLine[] = input.lines.map((line, index) => {
     const row = taken[index]!;
     const reverse = row.taxability === "taxable" && (row.flags & PhisTaxRateFlag.ReverseChargeEligible) !== 0 && input.reverseChargeCountry !== null
-      && input.reverseChargeCountry === input.country && input.country !== input.homeCountry;
+      && input.reverseChargeCountry === input.country && row.jurisdiction !== input.homeCountry;
     if (reverse) {
       const amount = BigInt(line.amountMinor);
       const reduced = input.basis === "final" ? amount - phisTaxOfAmount(amount, row.rateMilli, "final") : amount;

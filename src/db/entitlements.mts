@@ -48,12 +48,14 @@ const BLOCKING_FLAGS = PhisEntitlementFlag.Revoked | PhisEntitlementFlag.Suspend
  * What an entry bound to a subscription follows, read from the subscription's record on every use.
  * `period` is the latest paid period, null until the first payment: such an entry counts for nothing.
  * It counts until that period's end, and -- while the subscription has not ended -- for the subscription's
- * own `graceDays` after it (`BOUND_COUNTS_UNTIL_SQL`), read from the same record, so an applied change that
+ * own `graceDays` after it (`BOUND_COUNTS_UNTIL_SQL`; none once it is cancelled at its period end, since no
+ * renewal is coming for the grace to wait on), read from the same record, so an applied change that
  * moves the grace needs no write here. The end the entry shows is the period's, without the grace.
  */
 const PAID_END_SQL = `(SELECT (sx.record->'period'->>'endsAt')::timestamptz FROM phis.payment_subscriptions sx WHERE sx.id = e.subscription_id)`;
 const BOUND_COUNTS_UNTIL_SQL = `(SELECT (sx.record->'period'->>'endsAt')::timestamptz
-  + CASE WHEN sx.record->>'status' = 'canceled' OR sx.record->>'endedAt' IS NOT NULL THEN 0
+  + CASE WHEN sx.record->>'status' = 'canceled' OR sx.record->>'endedAt' IS NOT NULL
+              OR (COALESCE((sx.record->>'flags')::int, 0) & ${PhisPaymentSubscriptionFlag.CancelAtPeriodEnd}) <> 0 THEN 0
          ELSE (sx.record->>'graceDays')::int END * INTERVAL '1 day'
   FROM phis.payment_subscriptions sx WHERE sx.id = e.subscription_id)`;
 const SHOWN_END_SQL = `COALESCE(e.ends_at, ${PAID_END_SQL})`;

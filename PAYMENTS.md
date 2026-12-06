@@ -829,7 +829,8 @@ The first payment stores the method only under `automatic`. `replaceSubscription
 
 - **`graceDays`** (every mode, whole days 0 to 30, below the shortest period of the interval; the Site-wide
   `entitlement_grace_days` is gone): an entitlement bound to the subscription counts until the latest paid
-  period's end plus `graceDays` while the subscription has not ended, until the period's end once it has.
+  period's end plus `graceDays` while the subscription has not ended, until the period's end once it has -- or once
+  it is cancelled at its period end (`CancelAtPeriodEnd`): no renewal is coming for the grace to wait on.
   Each period records `graceEndsAt` (its start plus the grace). **A period still unpaid when its grace ends
   has failed, and the subscription ends (`canceled`)**, in every mode. There is no `unpaid` state.
 - **`leadDays`** (`payment-request` only, 0 to 30, below the shortest period): the next period is opened

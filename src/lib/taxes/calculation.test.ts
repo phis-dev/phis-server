@@ -106,6 +106,19 @@ describe("the rates engine", () => {
       .toThrow(expect.objectContaining({ code: "no_rate" }) as unknown as PhisTaxError);
   });
 
+  it("never reverse-charges a customer of the seller's own VAT area, whatever country the customer is in", () => {
+    const lines = phisTaxEngineLines({ lineItems: [line("app", 1, "10000", "digital-goods")], discounts: [] } as never);
+    // CH and LI are one VAT area: the LI row's jurisdiction is CH, so the sale is domestic even if the row is flagged.
+    const ch = [row({ country: "CH", category: "*", rate: "8.1", flags: PhisTaxRateFlag.ReverseChargeEligible }),
+      row({ country: "LI", category: "*", rate: "8.1", jurisdiction: "CH", flags: PhisTaxRateFlag.ReverseChargeEligible })];
+    const liechtenstein = calculatePhisTaxWithRates({ lines, basis: "net", country: "LI", region: null, date: "2026-06-01", rows: ch, homeCountry: "CH", reverseChargeCountry: "LI" });
+    expect(liechtenstein.lines[0]).toMatchObject({ taxMinor: "810", rate: "8.1", jurisdiction: "CH", taxability: "taxable" });
+    // A business of another VAT area is reverse-charged as before.
+    const abroad = [...ch, row({ country: "DE", category: "*", rate: "19", flags: PhisTaxRateFlag.ReverseChargeEligible })];
+    const german = calculatePhisTaxWithRates({ lines, basis: "net", country: "DE", region: null, date: "2026-06-01", rows: abroad, homeCountry: "CH", reverseChargeCountry: "DE" });
+    expect(german.lines[0]).toMatchObject({ taxMinor: "0", rate: "0", jurisdiction: "DE", taxability: "reverse-charge" });
+  });
+
   it("reverse-charges a business of another member state whose id passed, and lowers a gross line by its tax share", () => {
     const rows = [row({ country: "FR", category: "digital-goods", rate: "20", flags: PhisTaxRateFlag.ReverseChargeEligible }),
       row({ country: "DE", category: "digital-goods", rate: "19", flags: PhisTaxRateFlag.ReverseChargeEligible })];

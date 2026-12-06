@@ -130,7 +130,10 @@ the sources without a notice: the operator sees its answer.
   `valid`. Discounts are spread over all lines, shipping
   included, by largest remainder before any engine is asked. The rates engine taxes per jurisdiction-and-rate
   group (`final`: gross x rate / (100 + rate), `net`: net x rate / 100, half up) and spreads each group's tax
-  over its lines by largest remainder; a reverse-charged line is `reverse-charge` at rate 0 in the customer's
+  over its lines by largest remainder; a line is reverse-charged only where its row is `ReverseChargeEligible`, the
+  passed tax id is of the customer's country and the row's jurisdiction (the VAT area that taxes the sale) is not the
+  profile's home country, so a customer in a country the home jurisdiction's rows cover (LI under CH) is domestic;
+  a reverse-charged line is `reverse-charge` at rate 0 in the customer's
   country, and under `final` costs its gross less its tax share. One `tax` addition per jurisdiction and rate of
   the taxable lines (`collectedBy: "merchant"`, `Inclusive` under `final`), labelled with the row's label. A tax
   service's answer must name the same lines in the same order and amounts (lower only for a reverse-charged

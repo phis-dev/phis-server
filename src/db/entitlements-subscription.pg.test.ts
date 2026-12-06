@@ -210,6 +210,26 @@ describe.skipIf(!configured)("entitlements bound to a subscription", () => {
     expect(long.state.until).toBe(plus(long.entry.endsAt!, 30 * DAY));
   });
 
+  it("gives a subscription cancelled at its period end no grace, and takes it back with the cancellation", async () => {
+    const { id, read } = await lone({ periodEnd: at(-HOUR), graceDays: 5, flags: PhisPaymentSubscriptionFlag.CancelAtPeriodEnd });
+    expect((await read()).entry.standing).toBe("ended");
+    await change(id, { periodEnd: at(-HOUR), flags: 0 });
+    const resumed = await read();
+    expect(resumed.entry.standing).toBe("valid");
+    expect(resumed.state.until).toBe(plus(resumed.entry.endsAt!, grace * DAY));
+    const open = await lone({ periodEnd: at(3 * DAY), graceDays: 5, flags: PhisPaymentSubscriptionFlag.CancelAtPeriodEnd });
+    const state = (await open.read()).state;
+    expect(state.until).toBe(state.paidUntil);
+  });
+
+  it("owes entitlement.changed when the paid period moves (a renewal paid)", async () => {
+    const id = await subscription({ periodEnd: at(1 * DAY) });
+    await bound(id, { reference: `renew-${seq}` });
+    await clearOutbox();
+    await change(id, { periodEnd: at(31 * DAY) });
+    expect(await outbox()).toHaveLength(1);
+  });
+
   it("gives an ended subscription no grace: it counts to the paid period's end only", async () => {
     const endedAt = at(-HOUR);
     for (const input of [{ status: "canceled" }, { endedAt }, { status: "canceled", endedAt }]) {
