@@ -2145,7 +2145,7 @@ Add-on that neither supplies the product nor declares that it delivers is refuse
 Staff release a claim (`phis product deliverer release`), after which the supplier reports until the next
 declaring Add-on that reports claims it. Staff report and correct by hand through Core whatever the claim --
 a product no Add-on delivers, such as a domain registered by staff -- with
-`POST /api/site/accounting/entitlements/{entryId}/delivery` (Admin and Accountant, `{ product, state, link? }`) or
+`POST /api/site/accounting/entitlements/{entryId}/delivery` (Admin and Accountant, `{ product, state, link?, linkLabel? }`) or
 `phis entitlement delivery` ([CLI.md](docs/CLI.md#entitlements)); they claim nothing, and the row records
 `@phis/server` as reporter and the acting person (`reported_by_user_id`: the signed-in Admin or Accountant; the
 operator at the shell is nobody's user). `product` is the entry's own
@@ -2161,6 +2161,18 @@ announced as `entitlement.changed` for the entry's subject and its own product o
 order, empty until somebody reports; `phis.entitlement_deliveries.reporter` keeps who did. A delivery never makes an entry count or stop counting. The answer is
 the entry as it now stands, or `null` for an entry id the Site does not have. A link is resolved to an
 address wherever it is drawn; Core keeps the reference.
+
+Staff's route reads the link as the `link-target` Form field holds a Page -- `link: { kind: "page", reference }`
+(its Area, fragment and new-tab choice are the drawing side's and not kept; route `params`, an external address
+and a Site path are refused) -- with its words beside it in `linkLabel`: absent, `null` or `""` is the product's
+title, cut to 80 characters. `link` absent keeps the link the previous report has (none for a first report),
+`null` removes it. Accounting lists a member's entries with
+`GET /api/site/accounting/entitlements?userId=` (Admin and Accountant; `cursor`, `limit` 1 to 100), newest
+first, every source's and standing: each with its product's title, `until` (when it stops counting), the
+subscription it follows (`{ id, status, consumerAddonId }`) and `deliveries`, one per product it delivers --
+its own, each part of its bundle, any product a report names that is no part any more -- with the report and
+who made it (`reporter: { source, userId, name }`, the name of a member for staff), or `null` where nobody
+reported yet.
 
 **Flags and standing (phis-contracts 0.9).** An entry answers `standing` instead of a yes/no: `valid`, or the
 first that applies of `revoked`, `suspended` (its flags), `product-locked` (its product locked or gone),

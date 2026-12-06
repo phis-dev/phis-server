@@ -6,7 +6,8 @@ import { findPhisBillingSubjectOfUser, listPhisBillingDocuments } from "@/db/bil
 import { getPool } from "@/lib/db";
 import { requireSiteBillingApiContext } from "@/lib/guards/site-admin-api";
 import {
-  decodePhisBillingCursor, encodePhisBillingCursor, phisBillingErrorResponse, phisBillingListRows, readPhisBillingKindsParam, readPhisBillingLimitParam,
+  decodePhisBillingCursor, encodePhisBillingCursor, phisBillingErrorResponse, phisBillingListRows, phisBillingWithRecorderNames, readPhisBillingKindsParam,
+  readPhisBillingLimitParam,
 } from "@/lib/billing/routes";
 import { PHIS_BILLING_PAYMENT_STATES, PhisBillingError, readPhisBillingInstant } from "@/lib/billing/validation";
 import { parseStrictPositiveInt } from "@/lib/helpers/request";
@@ -21,7 +22,8 @@ const STATUSES: readonly PhisBillingDocument["status"][] = ["pending", "availabl
  * `issuerKind` (`merchant` | `provider`), `issuer` (name, contains), `kinds`, `source` and `consumer` (Add-on
  * ids), `from` and `to` (issued, ISO instants), `status` (comma-separated), `paymentState`, `q` (number,
  * reference or label, contains), `cursor`, `limit`. Answers `{ documents, cursor }` as list rows:
- * without contents, with `correctsNumber` as the person's own list has it (`payPath` always null).
+ * without contents, with `correctsNumber` as the person's own list has it (`payPath` always null), and each
+ * settlement and the write-off with `recordedByName` (the recording member's display name, else null).
  */
 export async function GET(request: NextRequest) {
   const { context, error } = await requireSiteBillingApiContext(request);
@@ -56,7 +58,8 @@ export async function GET(request: NextRequest) {
       paymentStates: paymentState ? [paymentState as PhisBillingPaymentState] : null,
       search: query.get("q")?.slice(0, 100) || null,
     }, { cursor: decodePhisBillingCursor(query.get("cursor")), limit: readPhisBillingLimitParam(query.get("limit")) });
-    return NextResponse.json({ documents: await phisBillingListRows(context.site.id, page.documents.map(document => document.record)), cursor: encodePhisBillingCursor(page.next) });
+    const rows = await phisBillingListRows(context.site.id, page.documents.map(document => document.record));
+    return NextResponse.json({ documents: await phisBillingWithRecorderNames(context.site.id, rows), cursor: encodePhisBillingCursor(page.next) });
   } catch (failure) {
     return phisBillingErrorResponse(failure);
   }

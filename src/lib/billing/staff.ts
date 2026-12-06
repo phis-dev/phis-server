@@ -14,9 +14,12 @@ import { PhisPaymentError } from "@/lib/payments/validation";
 
 import { listPhisBillingListeners } from "./capability.ts";
 import {
-  phisBillingStaffDocument, recordPhisBillingSettlement, writeOffPhisBillingDocument, type PhisBillingActor,
+  phisBillingStaffDocument, recordPhisBillingSettlement, writeOffPhisBillingDocument, type PhisBillingActor, type PhisBillingDocumentLocator,
 } from "./documents.ts";
-import { PHIS_BILLING_SETTLEMENT_METHODS, PhisBillingError, readPhisBillingDayOrInstant, readPhisBillingText } from "./validation.ts";
+import { phisBillingWithRecorderNames } from "./routes.ts";
+import {
+  PHIS_BILLING_SETTLEMENT_METHODS, PhisBillingError, readPhisBillingDayOrInstant, readPhisBillingMoney, readPhisBillingText,
+} from "./validation.ts";
 
 /**
  * Accounting's own writes to a merchant document, for Admin and Accountant (the route's guard,
@@ -78,9 +81,16 @@ export async function settlePhisBillingPeriodOf(staff: Staff, document: PhisBill
   }
 }
 
+/** An optional text of a staff request: absent, `null` and `""` (a Form field that was cleared) are `null`, as on the tax routes. */
+function optionalText(value: unknown): unknown {
+  return value === undefined || value === "" ? null : value;
+}
+
 /**
- * `POST .../billing-documents/:id/settlements`: `{ at, minor, method, reference?, idempotencyKey }`, `at` a day in
- * the Site's time zone or an instant; `payment` is refused here -- a settlement by payment comes with its payment.
+ * `POST .../billing-documents/:id/settlements`: `{ at, amount: { currency, minor }, method, reference?,
+ * idempotencyKey }`, `at` a day in the Site's time zone or an instant, `amount` what the `money` Form field
+ * holds and in the document's currency (another is refused); `payment` is refused here -- a settlement by
+ * payment comes with its payment. `reference` `""` is none.
  */
 export async function recordPhisBillingSettlementByStaff(staff: Staff, documentId: string, input: unknown) {
   const given = body(input);
@@ -88,19 +98,29 @@ export async function recordPhisBillingSettlementByStaff(staff: Staff, documentI
     throw new PhisBillingError("invalid_input", "method is transfer, cash, offset or other; a settlement by payment comes with its payment.");
   }
   const at = readPhisBillingDayOrInstant(given.at, "at", staff.timeZone);
+  const amount = readPhisBillingMoney(given.amount, "amount");
+  // The document's currency is known once it is read, under its lock.
+  const inCurrency: PhisBillingDocumentLocator = async (db, actor, id) => {
+    const document = await phisBillingStaffDocument(db, actor, id);
+    const currency = document.record.total.currency;
+    if (amount.currency !== currency) throw new PhisBillingError("invalid_input", `amount is in ${currency}, the document's currency.`);
+    return document;
+  };
   const document = await recordPhisBillingSettlement(actorOf(staff), {
     documentId,
     idempotencyKey: readPhisBillingText(given.idempotencyKey, "idempotencyKey", 255),
-    settlement: { at, minor: given.minor as string, method: given.method as "transfer", paymentId: null,
-      reference: given.reference === undefined || given.reference === null ? null : given.reference as string, recordedBy: await actingSubject(staff) },
-  }, phisBillingStaffDocument);
+    settlement: { at, minor: amount.minor, method: given.method as "transfer", paymentId: null,
+      reference: optionalText(given.reference) as string | null, recordedBy: await actingSubject(staff) },
+  }, inCurrency);
   const settled = await settlePhisBillingPeriodOf(staff, document);
   schedulePhisAddonEventDelivery(staff.siteId);
-  return { document, ...settled };
+  const [named] = await phisBillingWithRecorderNames(staff.siteId, [document]);
+  return { document: named!, ...settled };
 }
 
 /**
- * `POST .../billing-documents/:id/write-off`: `{ reason, idempotencyKey }`, now, by the acting person. Core
+ * `POST .../billing-documents/:id/write-off`: `{ reason, idempotencyKey }`, now, by the acting person; the
+ * answer's document carries the recorders' names (`phisBillingWithRecorderNames`). Core
  * reverses no tax: the issuer, told by `billing-document.changed`, reverses it where its settings reduce the
  * tax for a bad debt (`taxes.reverse`).
  */
@@ -110,5 +130,6 @@ export async function writeOffPhisBillingDocumentByStaff(staff: Staff, documentI
     documentId, reason: given.reason as string, at: new Date().toISOString(), recordedBy: await actingSubject(staff),
   }, { locate: phisBillingStaffDocument, idempotencyKey: given.idempotencyKey as string });
   schedulePhisAddonEventDelivery(staff.siteId);
-  return { document };
+  const [named] = await phisBillingWithRecorderNames(staff.siteId, [document]);
+  return { document: named! };
 }

@@ -1231,16 +1231,20 @@ merchant's own, issued by Add-ons -- and shows a person all of theirs and Admin 
   Accounting (`POST /api/site/accounting/billing-documents/:id/settlements` and `.../write-off`, the guard of
   the other Accounting billing routes; owner, 2026-12-06), for any merchant document of the Site, as the issuer
   would through `billing:v1`, with the acting person as `recordedBy`. A settlement takes `at` as a day
-  (`YYYY-MM-DD`, its start in the Site's time zone) or an instant, never in the future, `minor`, `method`
-  (`transfer`, `cash`, `offset`, `other`; `payment` is refused -- a settlement by payment comes with its payment),
-  `reference` (at most 255) and `idempotencyKey`; a write-off `reason` (1 to 500) and `idempotencyKey`, written
+  (`YYYY-MM-DD`, its start in the Site's time zone) or an instant, never in the future, `amount`
+  (`{ currency, minor }` as the `money` Form field holds it, in the document's currency -- another is refused),
+  `method` (`transfer`, `cash`, `offset`, `other`; `payment` is refused -- a settlement by payment comes with its
+  payment), `reference` (at most 255; `""` is none) and `idempotencyKey`; a write-off `reason` (1 to 500) and
+  `idempotencyKey`, written
   off now (the key is kept, `written_off_key`, so a repeat answers the document as it stands). Core reverses no
   tax on a write-off: the issuer, told by `billing-document.changed`, reverses it where its settings reduce the
   tax for a bad debt. Where a settlement pays an `available` invoice of a subscription period under the
   collection mode `invoice`, the same request settles the period through `payments:v1` `settlePeriodByDocument`,
   under the subscription's consumer and its grant (`subscription-cancel`), keyed by the invoice; the answer
   `{ document, period, periodRefusal }` names the settled period, or why settling it was refused while the
-  settlement stands -- the same request repeated settles it then.
+  settlement stands -- the same request repeated settles it then. Accounting's answers (the list, the detail,
+  these two) carry `recordedByName` on each settlement and on the write-off: the display name of the member
+  `recordedBy` names, `null` where it names nobody or nobody who is still a member.
 - **Open and overdue.** `list` filters by `paymentStates`, `dueBefore`/`dueAfter` (`dueAt`, the copy of
   `content.payment.dueAt`), `issuedFrom`/`issuedTo`, `number` (exact), `correctsId` (the credit notes and
   reminders of one invoice) and `issuerAddonId`; what is overdue is `paymentStates: ["open", "partially-paid"]`
@@ -1258,6 +1262,10 @@ merchant's own, issued by Add-ons -- and shows a person all of theirs and Admin 
   `available`, `open` or `partially-paid` document whose `payRoute` is still one of its installed issuer's
   `GET` `site-user` routes without a path parameter: `/api/v1/addons/<scope>/<name>/<path>?documentId=<id>`.
   The route answers with the checkout it starts. Everywhere else `payPath` is `null`.
+- **The person's own document.** `GET /api/site/account/billing-documents/{id}` answers one of the signed-in
+  person's own documents, by the list's rule (never a detached one; `404` for any other), as its list row with
+  the structured `content`: lines, totals and `content.payment` (due date, IBAN and BIC, reference type and
+  reference, the payment code's scheme and payload), so the App page shows how to pay an open invoice. Read-only.
 - **Reading the file back.** `readFile` streams the stored file of an `available` document, as stored, to the
   Add-on that issued it or whose sale it documents, without an acting user (a job resends it or attaches it to
   a mail); `null` for anybody else and for a document without a file.

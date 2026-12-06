@@ -11,7 +11,8 @@ export const dynamic = "force-dynamic";
  * Writes off what is still open of a merchant document (Admin and Accountant). Body `{ reason, idempotencyKey }`,
  * `reason` 1 to 500 characters; written off now, by the acting person. It is `billing:v1` `writeOff`: Core
  * reverses no tax -- the issuer, told by `billing-document.changed`, reverses it where its settings reduce the
- * tax for a bad debt. The same key answers the document as it stands. Answers `{ document }`; refusals
+ * tax for a bad debt. The same key answers the document as it stands. Answers `{ document }`, its settlements
+ * and write-off with `recordedByName` (the recording member's display name, else null); refusals
  * `{ error, code }`: `400`, `404`, `409` for a document that is paid, written off under another key, or has no
  * payment state.
  */

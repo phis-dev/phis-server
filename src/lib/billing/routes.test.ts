@@ -1,12 +1,12 @@
 import { beforeEach, describe, expect, it, vi } from "vitest";
 import type { PhisBillingDocument } from "@phis/contracts/billing";
 
-const mocks = vi.hoisted(() => ({ installed: vi.fn() }));
+const mocks = vi.hoisted(() => ({ installed: vi.fn(), names: vi.fn() }));
 vi.mock("@/lib/addons/installed", () => ({ getPhisAddonInstalledManifest: mocks.installed }));
-vi.mock("@/db/billing.mts", () => ({ readPhisBillingDocumentNumbers: vi.fn() }));
+vi.mock("@/db/billing.mts", () => ({ readPhisBillingDocumentNumbers: vi.fn(), readPhisBillingSubjectNames: mocks.names }));
 vi.mock("@/lib/db", () => ({ getPool: vi.fn() }));
 
-import { phisBillingPayPath } from "./routes.ts";
+import { phisBillingPayPath, phisBillingWithRecorderNames } from "./routes.ts";
 
 /**
  * "Pay online" on the person's Billing page (`content.payment.payRoute`): Core links the issuer's route with
@@ -40,5 +40,23 @@ describe("where a person pays a document online", () => {
       mocks.installed.mockReturnValue({ "@phis/invoices": { manifest: { apiRoutes: [changed] } } });
       expect(phisBillingPayPath(document())).toBeNull();
     }
+  });
+});
+
+/** Accounting's answers name who recorded a settlement or a write-off by hand, from the member's display name. */
+describe("the names of the people who recorded", () => {
+  const settlement = (recordedBy: string | null) => ({ at: "2026-06-01T00:00:00.000Z", minor: "100", method: "cash" as const, paymentId: null, reference: null,
+    recordedBy, recordedAt: "2026-06-01T00:00:00.000Z" });
+
+  it("reads every subject once and answers null for one it does not know and for none", async () => {
+    mocks.names.mockResolvedValue(new Map([["subject-a", "Ada Lovelace"]]));
+    const named = await phisBillingWithRecorderNames(4, [
+      { id: "1", settlements: [settlement("subject-a"), settlement(null), settlement("subject-gone")], writtenOff: null },
+      { id: "2", settlements: [], writtenOff: { at: "2026-06-02T00:00:00.000Z", reason: "Insolvent", recordedBy: "subject-a" } },
+    ]);
+    expect(mocks.names).toHaveBeenCalledWith(undefined, 4, ["subject-a", "subject-gone", "subject-a"]);
+    expect(named[0]!.settlements.map(entry => entry.recordedByName)).toEqual(["Ada Lovelace", null, null]);
+    expect(named[0]).toMatchObject({ id: "1", writtenOff: null });
+    expect(named[1]!.writtenOff).toEqual({ at: "2026-06-02T00:00:00.000Z", reason: "Insolvent", recordedBy: "subject-a", recordedByName: "Ada Lovelace" });
   });
 });

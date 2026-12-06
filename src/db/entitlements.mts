@@ -11,6 +11,7 @@ import {
   type PhisEntitlementDeliveryLink,
   type PhisEntitlementDeliveryState,
   type PhisEntitlementEntryName,
+  type PhisEntitlementReplaced,
   type PhisEntitlementStanding,
   type PhisEntitlementState,
   type PhisEntitlementSubject,
@@ -240,6 +241,12 @@ export async function findEntitlementSubject(
     [siteId, reference],
   );
   return rows[0] ? { id: rows[0].id, userId: rows[0].user_id } : null;
+}
+
+/** A user's subject row on a Site, read without issuing one; null for a user who never had one. */
+export async function findEntitlementSubjectIdOfUser(db: DbQueryable, siteId: number, userId: number): Promise<number | null> {
+  const { rows } = await db.query<{ id: number }>(`SELECT id FROM phis.entitlement_subjects WHERE site_id = $1 AND user_id = $2`, [siteId, userId]);
+  return rows[0]?.id ?? null;
 }
 
 /**
@@ -630,15 +637,16 @@ export type EntitlementDeliveryReporter =
  * other Add-on is `forbidden`. Staff always report, and claim
  * nothing. The report replaces the previous one for that entry and product, with who made it; one that
  * changes nothing is not written and owes nothing. A change owes `entitlement.changed` for the entry's
- * subject and its own product only (a report changes no answer, so no part is told). Answers the entry as
- * it now stands, or null where the Site has none by that id.
+ * subject and its own product only (a report changes no answer, so no part is told). `link` `"keep"` (staff
+ * changing only the state) keeps the link the previous report has, and none where there was none. Answers the
+ * entry as it now stands, or null where the Site has none by that id.
  */
 export async function reportEntitlementDelivery(pool: Pool, input: {
   siteId: number;
   entryId: number;
   product: PhisProductId;
   state: PhisEntitlementDeliveryState;
-  link: PhisEntitlementDeliveryLink | null;
+  link: PhisEntitlementDeliveryLink | null | "keep";
   reporter: EntitlementDeliveryReporter;
   listeners: readonly string[];
   productListeners: readonly string[];
@@ -679,14 +687,17 @@ export async function reportEntitlementDelivery(pool: Pool, input: {
         await claimProductDeliverer(client, { siteId: input.siteId, supplier, key, addonId: reporter.addonId, listeners: input.productListeners });
       }
     }
+    // `$7` keeps the previous report's link; a first report then has none.
+    const link = `CASE WHEN $7::boolean THEN phis.entitlement_deliveries.link ELSE EXCLUDED.link END`;
     const { rowCount: changed } = await client.query(
       `INSERT INTO phis.entitlement_deliveries (entitlement_id, product, state, link, reporter, reported_by_user_id)
        VALUES ($1, $2, $3, $4::jsonb, $5, $6::int)
-       ON CONFLICT (entitlement_id, product) DO UPDATE SET state = EXCLUDED.state, link = EXCLUDED.link,
+       ON CONFLICT (entitlement_id, product) DO UPDATE SET state = EXCLUDED.state, link = ${link},
          reporter = EXCLUDED.reporter, reported_by_user_id = EXCLUDED.reported_by_user_id, reported_at = NOW()
-       WHERE (phis.entitlement_deliveries.state, phis.entitlement_deliveries.link) IS DISTINCT FROM (EXCLUDED.state, EXCLUDED.link)`,
-      [entry.id, input.product, input.state, input.link === null ? null : JSON.stringify(input.link),
-        reporter.kind === "addon" ? reporter.addonId : PHIS_ENTITLEMENT_CORE_SOURCE, reporter.kind === "staff" ? reporter.userId : null],
+       WHERE (phis.entitlement_deliveries.state, phis.entitlement_deliveries.link) IS DISTINCT FROM (EXCLUDED.state, ${link})`,
+      [entry.id, input.product, input.state, input.link === null || input.link === "keep" ? null : JSON.stringify(input.link),
+        reporter.kind === "addon" ? reporter.addonId : PHIS_ENTITLEMENT_CORE_SOURCE, reporter.kind === "staff" ? reporter.userId : null,
+        input.link === "keep"],
     );
     const written = await readEntry(client, entry.id);
     if ((changed ?? 0) > 0) {
@@ -723,6 +734,159 @@ export async function listNamedEntitlements(pool: Pool, input: {
   );
   const byPosition = new Map(rows.map((row) => [Number(row.position), mapEntry(row)]));
   return input.entries.map((_, index) => byPosition.get(index + 1) ?? null);
+}
+
+/**
+ * A member's display name on the entry's Site, as `userDisplayNameSql` reads it (`#<id>` where the profile names
+ * nobody), for the user in `user`; NULL for a user who is no member of the Site.
+ */
+const memberNameSql = (site: string, user: string) => `(SELECT COALESCE(NULLIF(TRIM(up.display_name), ''),
+    NULLIF(TRIM(CONCAT_WS(' ', up.first_name, up.last_name)), ''), '#' || um.user_id::text)
+  FROM phis.user_site_memberships um LEFT JOIN phis.user_profiles up ON up.user_id = um.user_id
+  WHERE um.site_id = ${site} AND um.user_id = ${user})`;
+
+/** The reports on an entry with who made them, for staff: the product's title, the reporter and the person acting. */
+const STAFF_DELIVERY_SQL = `COALESCE((SELECT jsonb_agg(jsonb_build_object('product', d.product, 'title', dp.title, 'state', d.state, 'link', d.link,
+    'reportedAt', to_char(d.reported_at AT TIME ZONE 'UTC', 'YYYY-MM-DD"T"HH24:MI:SS.MS"Z"'), 'reporter', d.reporter,
+    'userId', d.reported_by_user_id, 'name', ${memberNameSql("e.site_id", "d.reported_by_user_id")}) ORDER BY d.product COLLATE "C")
+  FROM phis.entitlement_deliveries d
+  LEFT JOIN phis.products dp ON dp.site_id = e.site_id AND dp.supplier_addon_id = regexp_replace(d.product, ':[^:]+$', '')
+    AND dp.key = substring(d.product from '[^:]+$')
+  WHERE d.entitlement_id = e.id), '[]'::jsonb)`;
+
+/** Who made a delivery report, for staff: the Add-on or `@phis/server`, and for staff the person acting with their name. */
+export type StaffEntitlementDeliveryReporter = { source: string; userId: number | null; name: string | null };
+
+/**
+ * One product an entry's delivery is reported for, for staff: the entry's own product, each part of the bundle it
+ * is on (through the `parts` in force, nested bundles included), and any product a report names that is no part
+ * any more. `delivery` is the report, `null` where nobody reported yet.
+ */
+export type StaffEntitlementDeliverable = {
+  product: { id: PhisProductId; title: string | null };
+  delivery: {
+    state: PhisEntitlementDeliveryState;
+    link: PhisEntitlementDeliveryLink | null;
+    reportedAt: string;
+    reporter: StaffEntitlementDeliveryReporter;
+  } | null;
+};
+
+/** One entry as Accounting shows it to staff (`GET /api/site/accounting/entitlements`). */
+export type StaffEntitlementEntry = {
+  entryId: number;
+  /** `title` `null` where the Site has no such product any more. */
+  product: { id: PhisProductId; title: string | null };
+  source: string;
+  reference: string;
+  standing: PhisEntitlementStanding;
+  /** `PhisEntitlementFlag`. */
+  flags: number;
+  startsAt: string;
+  endsAt: string | null;
+  /**
+   * When it stops counting: the written end, or for an entry bound to a subscription its paid period's end with
+   * the grace while the subscription runs. `null` for an entry without an end and for a bound one with no paid
+   * period yet (`standing` tells them apart).
+   */
+  until: string | null;
+  subscription: { id: string; status: string; consumerAddonId: string } | null;
+  quantity: number | null;
+  replaces: PhisEntitlementReplaced | null;
+  deliveries: StaffEntitlementDeliverable[];
+  createdAt: string;
+  updatedAt: string;
+};
+
+type StaffDeliveryRow = {
+  product: string; title: string | null; state: PhisEntitlementDeliveryState; link: PhisEntitlementDeliveryLink | null;
+  reportedAt: string; reporter: string; userId: number | null; name: string | null;
+};
+
+/**
+ * A subject's entries for staff, newest first, a page at a time (`before`: the last entry id of the page
+ * before; at most `limit`): every source's and standing, with the product's title, the subscription it follows,
+ * until when it counts and, per product it delivers, the report with who made it. Answers one entry past
+ * `limit` read, so the caller knows whether a next page exists. Two statements: the page, and one walk of the
+ * bundles' parts for every product on it.
+ */
+export async function listStaffEntitlementsOfSubject(db: DbQueryable, input: {
+  siteId: number;
+  subjectId: number;
+  before: number | null;
+  limit: number;
+}): Promise<{ entries: StaffEntitlementEntry[]; more: boolean }> {
+  const { rows } = await db.query<EntryRow & { counts_until: Date | null; product_title: string | null; subscription_status: string | null;
+    subscription_consumer: string | null; reports: StaffDeliveryRow[] }>(
+    `SELECT ${ENTRY_COLUMNS}, ${COUNTS_UNTIL_SQL} AS counts_until, p.title AS product_title,
+       ps.record->>'status' AS subscription_status, ps.consumer_addon_id AS subscription_consumer, ${STAFF_DELIVERY_SQL} AS reports
+     FROM phis.entitlements e
+     JOIN phis.entitlement_subjects s ON s.id = e.subject_id
+     LEFT JOIN phis.products p ON ${ENTRY_PRODUCT_JOIN_SQL("e", "p")}
+     LEFT JOIN phis.payment_subscriptions ps ON ps.id = e.subscription_id
+     WHERE e.site_id = $1 AND e.subject_id = $2 AND ($3::int IS NULL OR e.id < $3)
+     ORDER BY e.id DESC
+     LIMIT $4`,
+    [input.siteId, input.subjectId, input.before, input.limit + 1],
+  );
+  const more = rows.length > input.limit;
+  const page = rows.slice(0, input.limit);
+  const roots = [...new Set(page.map((row) => row.product))];
+  const { rows: walked } = roots.length === 0 ? { rows: [] } : await db.query<{ root: string; product: string; title: string | null }>(
+    `WITH RECURSIVE walk(root, product) AS (
+       SELECT r, r FROM unnest($2::text[]) AS r
+       UNION
+       SELECT w.root, part.product FROM walk w
+       JOIN phis.products b ON b.site_id = $1
+         AND b.supplier_addon_id = regexp_replace(w.product, ':[^:]+$', '') AND b.key = substring(w.product from '[^:]+$')
+       CROSS JOIN LATERAL unnest(b.parts) AS part(product)
+     )
+     SELECT w.root, w.product, t.title FROM walk w
+     LEFT JOIN phis.products t ON t.site_id = $1
+       AND t.supplier_addon_id = regexp_replace(w.product, ':[^:]+$', '') AND t.key = substring(w.product from '[^:]+$')
+     WHERE w.product <> w.root`,
+    [input.siteId, roots],
+  );
+  const partsOf = new Map<string, { id: string; title: string | null }[]>();
+  for (const row of walked) partsOf.set(row.root, [...(partsOf.get(row.root) ?? []), { id: row.product, title: row.title }]);
+  // Product ids are ASCII, so code unit order is the byte order the reports are in.
+  const byId = (left: { id: string }, right: { id: string }) => (left.id < right.id ? -1 : left.id > right.id ? 1 : 0);
+  const entries = page.map((row): StaffEntitlementEntry => {
+    const entry = mapEntry(row);
+    const reports = new Map(row.reports.map((report) => [report.product, report]));
+    const parts = [...(partsOf.get(row.product) ?? [])].sort(byId);
+    const listed = new Set([row.product, ...parts.map((part) => part.id)]);
+    const gone = row.reports.filter((report) => !listed.has(report.product)).map((report) => ({ id: report.product, title: report.title }));
+    const deliveries = [{ id: row.product, title: row.product_title }, ...parts, ...gone].map((product): StaffEntitlementDeliverable => {
+      const report = reports.get(product.id);
+      return {
+        product: { id: product.id as PhisProductId, title: product.title },
+        delivery: report ? {
+          state: report.state, link: report.link, reportedAt: report.reportedAt,
+          reporter: { source: report.reporter, userId: report.userId, name: report.userId === null ? null : report.name },
+        } : null,
+      };
+    });
+    return {
+      entryId: entry.id,
+      product: { id: entry.product, title: row.product_title },
+      source: entry.source,
+      reference: entry.reference,
+      standing: entry.standing,
+      flags: entry.flags,
+      startsAt: entry.startsAt,
+      endsAt: entry.endsAt,
+      until: row.counts_until ? row.counts_until.toISOString() : null,
+      subscription: entry.subscriptionId !== null && row.subscription_status !== null && row.subscription_consumer !== null
+        ? { id: entry.subscriptionId, status: row.subscription_status, consumerAddonId: row.subscription_consumer } : null,
+      quantity: entry.quantity,
+      replaces: entry.replaces,
+      deliveries,
+      createdAt: entry.createdAt,
+      updatedAt: entry.updatedAt,
+    };
+  });
+  return { entries, more };
 }
 
 /** Whether a Site Page Scope is one of this Site's (a delivery link to a Site Page names one of its own). */

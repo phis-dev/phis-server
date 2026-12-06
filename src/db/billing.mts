@@ -432,6 +432,24 @@ export async function findPhisBillingSubjectOfUser(db: Db, siteId: number, userI
 }
 
 /**
+ * The display names of the members behind entitlement subjects of a Site, for the people who recorded a
+ * settlement or a write-off by hand: the profile's display name, else first and last name, else `#<user id>`.
+ * A subject that is nobody on the Site, or whose person is no member of it any more, is not in the map.
+ */
+export async function readPhisBillingSubjectNames(db: Db, siteId: number, subjects: readonly string[]): Promise<Map<string, string>> {
+  if (subjects.length === 0) return new Map();
+  const { rows } = await db.query<{ reference: string; name: string }>(
+    `SELECT s.reference, COALESCE(NULLIF(TRIM(p.display_name), ''), NULLIF(TRIM(CONCAT_WS(' ', p.first_name, p.last_name)), ''), '#' || s.user_id::text) AS name
+     FROM phis.entitlement_subjects s
+     JOIN phis.user_site_memberships m ON m.site_id = s.site_id AND m.user_id = s.user_id
+     LEFT JOIN phis.user_profiles p ON p.user_id = s.user_id
+     WHERE s.site_id = $1 AND s.reference = ANY($2::text[])`,
+    [siteId, [...new Set(subjects)]],
+  );
+  return new Map(rows.map(row => [row.reference, row.name]));
+}
+
+/**
  * Owes `billing-document.changed` to its source Add-on and, where different, its consumer Add-on, among
  * `listeners` (the enabled Add-ons that declare the handler) configured on the Site. No state travels.
  */

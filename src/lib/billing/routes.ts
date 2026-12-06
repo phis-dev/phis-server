@@ -1,9 +1,9 @@
 import "server-only";
 
 import { NextResponse } from "next/server";
-import type { PhisBillingDocument, PhisBillingDocumentKind } from "@phis/contracts/billing";
+import type { PhisBillingDocument, PhisBillingDocumentKind, PhisBillingSettlement } from "@phis/contracts/billing";
 
-import { readPhisBillingDocumentNumbers } from "@/db/billing.mts";
+import { readPhisBillingDocumentNumbers, readPhisBillingSubjectNames } from "@/db/billing.mts";
 import { getPhisAddonInstalledManifest } from "@/lib/addons/installed";
 import { getPool } from "@/lib/db";
 
@@ -56,6 +56,30 @@ export async function phisBillingListRows(siteId: number, documents: readonly Ph
   const numbers = await readPhisBillingDocumentNumbers(getPool(), siteId, documents.flatMap(document => document.correctsId ? [document.correctsId] : []));
   return documents.map(document => phisBillingListFields(document, document.correctsId ? numbers.get(document.correctsId) ?? null : null,
     options.payLinks ? phisBillingPayPath(document) : null));
+}
+
+type PhisBillingRecorded = Pick<PhisBillingDocument, "settlements" | "writtenOff">;
+
+/**
+ * A document as Accounting's answers carry it: each settlement and the write-off with `recordedByName`, the
+ * display name of the member `recordedBy` names (`null` where it names nobody, or nobody who is still a member).
+ */
+export type PhisBillingWithRecorderNames<T extends PhisBillingRecorded> = Omit<T, "settlements" | "writtenOff"> & {
+  settlements: (PhisBillingSettlement & { recordedByName: string | null })[];
+  writtenOff: (NonNullable<PhisBillingDocument["writtenOff"]> & { recordedByName: string | null }) | null;
+};
+
+/** Accounting's documents with the names of the people who recorded their settlements and write-offs, read in one statement. */
+export async function phisBillingWithRecorderNames<T extends PhisBillingRecorded>(siteId: number, documents: readonly T[]): Promise<PhisBillingWithRecorderNames<T>[]> {
+  const subjects = documents.flatMap(document => [...document.settlements.map(entry => entry.recordedBy), document.writtenOff?.recordedBy ?? null])
+    .filter((subject): subject is string => subject !== null);
+  const names = await readPhisBillingSubjectNames(getPool(), siteId, subjects);
+  const nameOf = (subject: string | null) => (subject === null ? null : names.get(subject) ?? null);
+  return documents.map(document => ({
+    ...document,
+    settlements: document.settlements.map(entry => ({ ...entry, recordedByName: nameOf(entry.recordedBy) })),
+    writtenOff: document.writtenOff ? { ...document.writtenOff, recordedByName: nameOf(document.writtenOff.recordedBy) } : null,
+  }));
 }
 
 /** `kinds=invoice,receipt` as a list; `null` for none given. */
