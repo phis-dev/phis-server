@@ -1,6 +1,8 @@
 # Taxes: `taxes:v1`, a tax capability beside payments
 
-**Status: design, nothing built (2026-12-01).** The four tax handlings, the facts about Stripe and the rules for own
+**Status: design; stage A built (2026-12-06), not released** -- section 19 step 2 and the Core part of step 7 (profiles, grants,
+the rates engine, the rate table with its change log and rate sources, calculate, record, reverse, `validateTaxId`
+at `format`, the ledger and the report); what is built is stated in [TAXES.md](../TAXES.md). The four tax handlings, the facts about Stripe and the rules for own
 invoices and pay on account in section 2 were decided by the owner on 2026-12-01. Everything else is **proposed**
 and marked so where it matters; the questions only the owner can answer are in section 20, each with a
 recommendation. Every contract change is listed in section 17 so that it ships in one phis-contracts release.

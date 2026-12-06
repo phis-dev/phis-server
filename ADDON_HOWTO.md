@@ -48,6 +48,12 @@ Media Assets. Some that are easy to miss:
   gallery and its long description: `products:v1` `imageAssetId`, `iconAssetId`, `gallery` and
   `description`, not columns of yours -- a seller shows the product's and keeps none of its own.
 - A `core.group` or `core.mediaAsset` column that is cleared rather than cascaded: `onDelete: "setNull"`.
+- The tax of a sale -- a rate table, VAT on an invoice, reverse charge for a business, a tax id check:
+  `taxes:v1` ([TAXES.md](./TAXES.md)), on a tax profile the operator grants you, never a table of your own.
+  Supplying the tax engine or the rates instead is a service kind, not a capability: a tax service declares
+  `serviceProviders` of `@phis/server/service/taxes` (`PhisTaxProviderV1`), a rate source of
+  `@phis/server/service/tax-rates` (`PhisTaxRateSourceV1`); a source reports and offers presets, it never
+  changes a rate itself.
 - A Widget shown only when the record a Page is about has a field: the `record` condition source
   (`@phis/contracts/conditions`), not a component of your own.
 

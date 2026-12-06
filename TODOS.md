@@ -85,7 +85,11 @@ processed.
   authorization cancellation and an external Dashboard refund. Automated Provider/Core tests cover
   these mappings and transaction boundaries; the real sandbox run so far covered automatic payment.
 - Define administrative retention/export before adding any destructive financial purge.
-- **`taxes:v1` in Core** (0.10.x patches, design/TAXES.md): until it is delivered a payment under `stated`
+- **`taxes:v1` in Core** (0.10.x patches, design/TAXES.md; stage A -- profiles, rates engine, rate table and
+  sources, calculate/record/reverse, ledger, report, `phis tax` -- built 2026-12-06, [TAXES.md](./TAXES.md)).
+  Open: payments under `stated` (design section 11-13), registry checks (VIES, UID register) configured in
+  Core's Settings, the Accounting > Taxes routes and pages (proposal waiting for the owner), and telling Admin and
+  Accountant of a rate source's proposal. Until stage B a payment under `stated`
   is refused with `tax_unavailable`, a merchant's document that prints a non-zero tax is refused (no tax
   transaction can be named), and the observed totals under `stated` are checked by shape only (collected by
   the merchant), not against the stated calculation's additions -- which the engine has to keep with the

@@ -166,6 +166,7 @@ import {
 } from "./payments.mts";
 import { runPhisEntitlementCommand } from "./entitlements.mts";
 import { PHIS_BILLING_USAGE, runPhisBillingCommand } from "./billing.mts";
+import { PHIS_TAX_USAGE, runPhisTaxCommand } from "./taxes.mts";
 import { setPhisBillingStorageQuota } from "../db/billing.mts";
 import { runPhisAddonUsersCommand } from "./users.mts";
 import { listUserListenersOf } from "../lib/addons/commerce-listeners.ts";
@@ -557,6 +558,8 @@ Usage:
   phis entitlement revoke --site <site key> --product <product id> --reference <text>
 
 ${PHIS_BILLING_USAGE.replace(/^Use:\n/u, "")}
+
+${PHIS_TAX_USAGE.replace(/^Use:\n/u, "")}
 
   phis secret init-key
   phis secret set   --name <name> [--site <site key>] [--addon <@scope/name>] [--value <value>]   (value from stdin without --value)
@@ -4063,6 +4066,14 @@ async function main() {
   if (group === "billing") {
     const result = await runPhisBillingCommand(configRoot, getPool(), [command ?? "", ...remaining], flags);
     if (json) printJson({ ok: true, action: `billing.${[command, ...remaining].filter(Boolean).join(".")}`, ...result.data });
+    else for (const line of result.lines) console.log(line);
+    return;
+  }
+
+  if (group === "tax") {
+    // A tax service's or rate source's credential is read the way a payment Provider's is.
+    const result = await runPhisTaxCommand(configRoot, getPool(), [command ?? "", ...remaining], flags, readPaymentSecret);
+    if (json) printJson({ ok: true, action: `tax.${[command, ...remaining].filter(Boolean).join(".")}`, ...result.data });
     else for (const line of result.lines) console.log(line);
     return;
   }

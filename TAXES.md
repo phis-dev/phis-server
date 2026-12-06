@@ -1,0 +1,172 @@
+# Taxes: `taxes:v1`
+
+**Status: stage A built (2026-12-06), not released.** The design, its reasons and the owner's decisions are
+[design/TAXES.md](./design/TAXES.md); this document states what Core does. The types are
+`@phis/contracts/taxes` (phis-contracts 0.10.0, `src/taxes.ts`), which is the contract: they are not copied
+here. Built: tax profiles and grants, Core's rates engine, the rate table with its change log and rate
+sources, `calculate`, `record`, `reverse`, `validateTaxId` at the level `format`, the reads, the ledger and the
+report, and `phis tax`. **Not built yet:** payments under `stated` (design section 11 -- a payment, stored
+charge or subscription under `stated` is still refused with `tax_unavailable`, `taxTransactionId` stays
+`null`, and a billing document cannot name a tax transaction yet), registry checks of tax ids (VIES, the Swiss
+UID register), the Accounting > Taxes pages and their routes ([proposal](#admin-routes)), and every Add-on
+side: no tax service and no rate source exists yet.
+
+## 1. Boundaries
+
+| Contract identity | Who uses it | Purpose |
+| --- | --- | --- |
+| `@phis/server/taxes:v1` | the Shop, `@phis/invoices`, any consuming Add-on | calculate, record and reverse tax through Core |
+| `@phis/server/service/taxes` | a tax service Add-on (`PhisTaxProviderV1`): Stripe Tax, Avalara, ... | compute, record and reverse for Core |
+| `@phis/server/service/tax-rates` | a rate source Add-on (`PhisTaxRateSourceV1`) | report rates and offer presets for Core's rate table |
+
+Core is the sole supplier of `taxes:v1` (`src/lib/taxes/runtime.ts`, delivered by
+`src/lib/addons/core-capabilities.ts`). It hosts the built-in rates engine (provider key
+`@phis/server/taxes/rates`, `PHIS_TAX_RATES_PROVIDER_KEY`) and calls a tax service the way it calls a payment
+Provider: `resolvePhisServiceProvider` on the installed Add-on, a factory given `PhisTaxProviderConfigV1` and a
+context whose only credential reader reaches the profile's own references. Core still computes no tax inside a
+payment; the tax engine sits beside payments. It knows no law: the rows are the law as the operator applies it,
+and every rate a source reports waits for a person.
+
+## 2. Tax profiles and grants
+
+A tax profile (`phis.tax_profiles`) is a Site-local key bound to one engine, one account and one mode, with
+its home country (the seller as printed), credential references into the tax service Add-on's Site secret
+namespace, a revision, flags `Enabled` and `Retired`, and the recorded `PhisTaxProviderFeatures`.
+
+- **Rates profiles** (provider key `@phis/server/taxes/rates`, no Add-on): always `live`, no credentials.
+  Their features are written from the table whenever rows or registrations change (both bases; every category
+  where a row names `*`, else the rows' categories; `reverse-charge` where a row is `ReverseChargeEligible`;
+  the registrations; `region` required for countries with regional rows; 90 days; no partial-reversal limit).
+- **Tax service profiles**: a new engine, account or mode is a new profile; `set` raises the revision,
+  disables the profile and clears its recording. A calculation made before a service profile's revision
+  changed is not recorded under it (`profile_unavailable`).
+- **States.** Only an enabled profile calculates and records; a disabled or retired one still reverses its
+  transactions. Enabling records the features first and checks that every ready instance serves
+  `taxes:v1` (and, for a service, the Add-on's version), as payment profiles do.
+- **Grants** (`phis.tax_profile_grants`): per consumer, the operations `calculate` (with `validateTaxId`),
+  `record`, `reverse`, `read`, and the merchant action `profileRefresh` (roles, jobs, events of the consumer's
+  manifest). No grant, no access: a profile without one is not named and answers `not_found`. A consumer must
+  require `taxes:v1` to be granted.
+- **Authority.** Core binds Site, consumer and actor; an unverified hook reaches nothing (`forbidden`).
+  `refreshTaxProfileFeatures` is a merchant action (operator, Site Admin, a listed role, job or event), at most
+  once a minute per profile (`rate_limited`), claimed by moving `probed_at`.
+
+## 3. The rate table
+
+One table per rates profile (`phis.tax_rates`): country (or `*`), region, category (or `*`), taxability, rate
+(stored in thousandths, `rate_milli`), jurisdiction, label, `validFrom`/`validTo` in the Site's time zone,
+flags `ReverseChargeEligible` and `Sourced`, `checkedAt`, and since when no source answered for it.
+
+- **Lookup**, most specific first: country and region with the category, country with the category, country
+  with `*`, `*` with the category, `*` with `*`. No row valid on the tax date is `no_rate`, never a zero. A
+  regional row names a category (it is only ever looked up with one).
+- **Never edited.** Every change is an entry of the change log (`phis.tax_rate_changes`): `open` a row,
+  `replace` a row from a date (Core closes the old one the day before and opens the new one with its country,
+  region and category), `close` a row. A person or a source proposes; a person confirms (optionally on another
+  date) or rejects with a reason. A newer proposal for a row supersedes the pending one -- except that a
+  source never supersedes a person's pending proposal. Rows of one key never overlap; a `taxable` row needs a
+  registration of its jurisdiction on all its dates, and a registration cannot end while a taxable row
+  depends on it. Confirming a change that lies in the past answers how many sales were recorded with the old
+  row since then: correcting them is the accountant's decision. Who proposed and decided, when and why is kept.
+- **Registrations** (`phis.tax_registrations`): one per jurisdiction (an OSS registration lists each member
+  state it covers, as Stripe's registrations do), with the tax id as printed, the kind and the dates. The
+  calculation's seller tax id is that of the one jurisdiction its taxable lines are owed to, else the home
+  country's.
+- **Presets** come only from rate sources (owner decision 11): `phis tax rates import` fetches one, shows its
+  rows, and with `--yes` writes each as an `open` change proposed and confirmed by the operator in one
+  transaction; from then on the rows are the operator's.
+
+### 3.1 Rate sources
+
+Rate sources are Add-ons of the service kind `tax-rates`. The administrator orders all of them in one list
+per Site (`phis.tax_rate_sources.position`, a Core setting, not a contract shape). The Core job
+`taxes.rates.sync` runs daily at 04:10 UTC and asks each Site whose schedule falls due (every 7 days unless set,
+`phis.tax_rate_sync`); `phis tax sources sync` is "Check now". A run (`src/lib/taxes/rate-sync.ts`):
+
+1. probes every source and records its coverage, presets and bits (`LooksAhead`, `Billed`);
+2. collects the `Sourced` rows still open (rows of category `*` are not asked);
+3. per jurisdiction and category, asks the sources in order -- only for pairs a source covers, one category
+   per call: the first that reports a rate decides, one that answers `unknown` leaves the pair to the next. A
+   source that covers a pair and cannot answer blocks the pair for this run; a later source does not stand in
+   for it. A source that `LooksAhead` is asked again 60 days on for the pairs it decided;
+4. in one transaction: a row the answer confirms gets `checkedAt`; a row nobody answered for is marked silent
+   since the first such run; a row that differs (rate or taxability) gets a `replace` proposal dated today --
+   or, for a difference seen only ahead, the day asked about, which the confirming person corrects -- unless
+   the same proposal is already pending or a person's proposal is.
+
+A source is never asked during a checkout and changes nothing by itself. Adding a source that declares
+`Billed` shows how many pairs a run would ask and needs `--accept-billed`. Telling Admin and Accountant of a
+new proposal (Accounting notice, mail) is not built yet; the job logs `tax.rates.proposed`.
+
+## 4. Operations
+
+`src/lib/taxes/engine.ts` (`PhisTaxEngine`), the pure parts in `calculation.ts` and `arithmetic.ts`.
+
+- **`calculate`.** Input validated with the payment's bounds (200 lines, 20 discounts, 8 tax ids; no line
+  named `shipping`; tax id types `eu_vat`, `ch_vat`). The profile must be enabled, offer the basis and
+  `businessTaxIds` (`business_tax_ids_unsupported`), and have the location its features require
+  (`location_insufficient`). The tax date defaults to today in the Site's time zone. An input whose canonical
+  fingerprint matches a calculation of the same consumer and profile revision made under 60 minutes ago (and
+  recordable for another hour) answers that calculation. Under `reverse-charge` the first tax id is checked
+  (section 5) and handed to an engine only where `valid`. Discounts are spread over all lines, shipping
+  included, by largest remainder before any engine is asked. The rates engine taxes per jurisdiction-and-rate
+  group (`final`: gross x rate / (100 + rate), `net`: net x rate / 100, half up) and spreads each group's tax
+  over its lines by largest remainder; a reverse-charged line is `reverse-charge` at rate 0 in the customer's
+  country, and under `final` costs its gross less its tax share. One `tax` addition per jurisdiction and rate of
+  the taxable lines (`collectedBy: "merchant"`, `Inclusive` under `final`), labelled with the row's label. A tax
+  service's answer must name the same lines in the same order and amounts (lower only for a reverse-charged
+  line under `final`) and an expiry within its declared validity; anything else is `provider_unavailable`.
+  Its additions are labelled `Tax`, and its seller tax id is `null` (see design section 20).
+- **`record`.** Under `record`, from an enabled profile: the same key answers the same transaction, another
+  request under it is `idempotency_conflict`, another key for a recorded calculation `already_recorded`, an
+  expired calculation `calculation_expired`, a `postedAt` before the tax date's day `invalid_input`. The mode
+  is the profile's (a payment's mode comes with section 11).
+- **`reverse`.** Under `reverse`, any state of the profile. `all` takes what is left of every line; a line
+  names what is given back tax included and is split in the original line's proportion (half up), the reversal
+  that empties a line taking its exact remainder; never past zero (`reversal_exceeds`), never recalculated.
+  The first `all` of an untouched sale is `full` at the engine, everything else `partial`; one more partial
+  reversal than the engine's `maxPartialReversals` is `too_many_reversals`. A reversal is not reversed.
+- **Durable operations** (`phis.tax_operations`). Both are reserved under the consumer's key with the
+  transaction id and one provider idempotency key before an engine is asked; one calculation records once
+  (a partial unique index). The rates engine writes operation and transaction in one transaction. A tax
+  service is asked outside any transaction; `applied` writes the transaction with its binding, `rejected`
+  fails the operation with the refusal, an answer it cannot tell leaves it `indeterminate` and answers
+  `provider_unavailable`. The same request again, or the hourly Core job `taxes.operations.recover`, asks the
+  service's `recover` with the same command; nothing records twice. The split lines of every open or
+  succeeded reversal count against what is left.
+- **Reads.** `getCalculation`, `getTransaction`, `listTransactions` (by `reference` or `reversesId`, exactly
+  one) answer the consumer's own under `read`; `taxProfileFeatures` the recording; `coverage` per country and
+  category the row a rates profile's lookup takes (`invalid_state` for a tax service).
+
+## 5. Tax ids
+
+`validateTaxId` (under `calculate` on any profile) and the reverse charge use Core's own check
+(`src/lib/taxes/tax-id.ts`), kept in `phis.tax_id_checks` and reused for 24 hours per value and level. The
+level `format` checks the shape per member state (VIES formats; Greece `EL`; Northern Ireland's `XI` ids are
+not taken) and the check digit where the module knows the rule: CH UID, AT, BE, DE, DK, FI, FR (numeric key),
+IT, LU, NL, PL, PT, SE, SI; the other states by shape only. `ch_vat` is a Swiss UID for the country `CH`. A
+check asked at `registry` answers at `format` (the contract allows it: lower than asked where Core's settings
+name no registry). The seam is `phisTaxIdRegistryFor`: the registry checks of design section 19 step 5,
+configured by an administrator in Core's Settings (decision 3), answer there; an `unavailable` registry never
+counts as `valid` (decision 4).
+
+## 6. The ledger and the report
+
+Every recorded sale and reversal is a row of `phis.tax_transactions` with its lines in
+`phis.tax_transaction_lines` (amount, tax, rate, jurisdiction, taxability, and for the rates engine the row it
+took), whatever engine computed it, with `retain_until` the end of the posted year plus ten. It names no
+account. `phis tax journal` lists it; `phis tax report --from --to` sums the live ledger per profile,
+jurisdiction, rate, currency and taxability, sales and reversals apart and net, the base always net of tax
+(`src/lib/taxes/report.ts`, CSV with `--csv`). Test transactions never reach the report. Amounts stay in the
+sale's currency (decision 8). The daily Core job `taxes.prune` (03:40 UTC) forgets calculations that expired
+unrecorded and tax id checks older than 30 days that nothing refers to.
+
+## 7. Operator commands
+
+`phis tax profile|registrations|rates|sources|journal|report` ([docs/CLI.md](./docs/CLI.md#tax-profiles-and-rates)).
+The operator at the shell is the person who proposes, confirms and rejects (`operator` in the change log).
+
+## Admin routes
+
+The Accounting > Taxes routes for Admin and Accountant are a new API shape and wait for the owner's approval;
+nothing of them is built.

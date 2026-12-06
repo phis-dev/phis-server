@@ -2,6 +2,7 @@ import "server-only";
 
 import type { PhisPaymentAuthority } from "../payments/types.ts";
 import { buildPhisPaymentsCapability, buildPhisPaymentNotificationsCapability } from "../payments/runtime.ts";
+import { buildPhisTaxesCapability } from "../taxes/runtime.ts";
 
 import type { PoolClient } from "pg";
 
@@ -549,6 +550,11 @@ export function buildPhisAddonCapabilities(input: {
     const signal = input.signal ?? new AbortController().signal;
     if (required.includes(PHIS_CORE_CAPABILITIES.payments)) {
       capabilities.payments = buildPhisPaymentsCapability({ scope, manifest: input.manifest, signal,
+        authority: input.paymentAuthority ?? (input.unauthenticated ? { kind: "hook" } : { kind: "request", operator: false, actorUserId: input.actorUserId }) });
+    }
+    if (required.includes(PHIS_CORE_CAPABILITIES.taxes)) {
+      // The same authority payments are bound to: assigned by the dispatcher, job or event runner, and a hook reaches nothing of it.
+      capabilities.taxes = buildPhisTaxesCapability({ scope, manifest: input.manifest, signal,
         authority: input.paymentAuthority ?? (input.unauthenticated ? { kind: "hook" } : { kind: "request", operator: false, actorUserId: input.actorUserId }) });
     }
     if (required.includes(PHIS_CORE_CAPABILITIES.paymentNotifications) && input.paymentHook) {

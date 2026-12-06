@@ -39,7 +39,8 @@ select another consumer, supply a trusted amount or gain the general write autho
 system actor. It can only submit its bound external request for verification and reconciliation.
 
 Core owns payment execution records and the schedule of a subscription (section 13), not a product
-catalogue, a cart, tax calculations, invoices, inventory, fulfilment or accounting. The consuming Add-on supplies the final amount and decides what
+catalogue, a cart, invoices, inventory, fulfilment or accounting. Core computes no tax inside a payment; it hosts a
+tax engine beside it, `taxes:v1` ([TAXES.md](./TAXES.md)). The consuming Add-on supplies the final amount and decides what
 that payment means for its own business record. Core does not inspect another Add-on's tables.
 
 ## 2. Merchant profiles and ownership
@@ -649,9 +650,10 @@ handling), checks the calculation against the lines, records the tax transaction
 (`PhisPayment.taxTransactionId`) and the reversal once a refund succeeded
 (`PhisPaymentRefund.taxTransactionId`).
 
-**This release does not calculate tax yet.** `taxes:v1` follows as a 0.10.x patch; until then no tax
-profile exists, so a payment, a stored charge, a subscription or a change under `stated` is refused with
-`tax_unavailable` before anything is reserved, `taxTransactionId` is always `null`, and `refund`'s `tax`
+**This release does not charge stated tax yet.** `taxes:v1` calculates, records and reverses
+([TAXES.md](./TAXES.md), stage A), but its side of a payment -- checking the stated calculation, recording it
+at capture, reversing a refund, calculating a period -- is the next stage; until then a payment, a stored
+charge, a subscription or a change under `stated` is refused with `tax_unavailable` before anything is reserved, `taxTransactionId` is always `null`, and `refund`'s `tax`
 (only under `stated`, `invalid_input` otherwise) is never reached. The shape is validated in full so that
 consumers and Providers build against it now.
 

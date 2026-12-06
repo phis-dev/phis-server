@@ -255,13 +255,14 @@ export async function issuePhisBillingDocument(actor: PhisBillingActor, input: P
   };
   /*
    * A document never prints a tax the ledger does not hold: where any tax line is not zero it names the
-   * recorded tax transaction, whose taxes Core compares per jurisdiction and rate. This release records no
-   * tax yet (`taxes:v1` follows as a 0.10.x patch), so no transaction can be named: a merchant's document
-   * that prints tax is refused until then, and one without names none.
+   * recorded tax transaction, whose taxes Core compares per jurisdiction and rate. `taxes:v1` records tax
+   * now, but naming a transaction on a document and the comparison are the next stage (design/TAXES.md
+   * section 13, step 3 of section 19): until then a merchant's document that prints tax is refused, and one
+   * without names none.
    */
   const taxTransactionId = input.taxTransactionId ?? null;
   if (taxTransactionId !== null) {
-    throw new PhisBillingError("invalid_input", "taxTransactionId names no recorded tax: this Core records no tax yet.");
+    throw new PhisBillingError("invalid_input", "taxTransactionId is not taken yet: a document naming its recorded tax follows with payments under stated.");
   }
   if (content.totals.taxes.some(entry => entry.tax.minor !== "0")) {
     throw new PhisBillingError("invalid_input", "A document that prints tax names the recorded tax transaction (taxTransactionId).");

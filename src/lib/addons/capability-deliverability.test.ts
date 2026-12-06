@@ -67,6 +67,13 @@ describe("core capability deliverability", () => {
     }
   });
 
+  it("hands taxes:v1 over with exactly the contract's methods", () => {
+    const capabilities = buildPhisAddonCapabilities({ manifest: manifestRequiring([PHIS_CORE_CAPABILITIES.taxes]),
+      manifestDigest: "probe", siteId: 1, siteKey: "probe-site", actorUserId: null });
+    expect(Object.keys(capabilities.taxes!).sort()).toEqual(["listTaxProfiles", "taxProfileFeatures", "refreshTaxProfileFeatures", "coverage", "calculate",
+      "record", "reverse", "validateTaxId", "getCalculation", "getTransaction", "listTransactions"].sort());
+  });
+
   it("binds Payment notifications only to an original hook and keeps the consumer surface narrow", () => {
     const capabilities = buildPhisAddonCapabilities({ manifest: manifestRequiring([PHIS_CORE_CAPABILITIES.payments, PHIS_CORE_CAPABILITIES.paymentNotifications]),
       manifestDigest: "probe", siteId: 1, siteKey: "probe-site", actorUserId: null });
@@ -78,6 +85,7 @@ describe("core capability deliverability", () => {
       "listSubscriptionChanges", "subscriptionCredit", "listSettlements"].sort());
     expect(isPhisAddonCapabilityDeliverable(PHIS_CORE_CAPABILITIES.payments)).toBe(true);
     expect(isPhisAddonCapabilityDeliverable(PHIS_CORE_CAPABILITIES.paymentNotifications)).toBe(true);
+    expect(isPhisAddonCapabilityDeliverable(PHIS_CORE_CAPABILITIES.taxes)).toBe(true);
   });
 
   it("builds nothing for a capability it declares undeliverable", () => {

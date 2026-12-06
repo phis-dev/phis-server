@@ -31,6 +31,7 @@ import { drainPhiNotifications } from "@/lib/notifications/deliver";
 import { collectDuePhisPaymentRecords, reconcileUnresolvedPhisPayments, runDuePhisPaymentSubscriptions } from "@/lib/payments/runtime";
 import { failPhisProviderDocuments, phisProviderDocumentCollector, removeExpiredPhisBillingDocuments, voidIncompletePhisBillingDocuments } from "@/lib/billing/documents";
 import { listPhisBillingListeners } from "@/lib/billing/capability";
+import { prunePhisTaxes, recoverUnresolvedPhisTaxOperations, runDuePhisTaxRateSyncs } from "@/lib/taxes/runtime";
 
 import { isPhiJobStepSubHourly } from "./slots";
 
@@ -160,6 +161,15 @@ export const PHI_CORE_JOBS: readonly PhiCoreJob[] = Object.freeze([
     },
   },
   {
+    id: "taxes.operations.recover",
+    schedule: { every: "hourly" },
+    summary: "Asks tax services to settle the tax recordings and reversals whose outcome is not known, without recording twice.",
+    async run(signal: AbortSignal) {
+      // At most PHIS_TAX_RECOVERY_LIMIT operations a run; what is left is offered again next hour.
+      await recoverUnresolvedPhisTaxOperations(signal);
+    },
+  },
+  {
     id: "upload-sessions.prune",
     schedule: { every: "hourly" },
     summary: "Releases the reservations of upload sessions that ran out.",
@@ -215,6 +225,23 @@ export const PHI_CORE_JOBS: readonly PhiCoreJob[] = Object.freeze([
     summary: "Forgets the users:v1 access log entries past each Site's retention.",
     async run(signal: AbortSignal) {
       await forgetExpiredPhisUsersAccessLog(getPool(), { signal });
+    },
+  },
+  {
+    id: "taxes.prune",
+    schedule: { every: "daily", at: "03:40" },
+    summary: "Forgets tax calculations that expired unrecorded and tax id checks no calculation or transaction refers to.",
+    async run(signal: AbortSignal) {
+      await prunePhisTaxes(signal);
+    },
+  },
+  {
+    id: "taxes.rates.sync",
+    schedule: { every: "daily", at: "04:10" },
+    summary: "Asks each Site's tax rate sources, in the administrator's order, when its schedule falls due, and writes what differs as proposals a person confirms.",
+    async run(signal: AbortSignal) {
+      // Each Site's own schedule (weekly unless set) decides whether this run asks it; nothing of a table changes here.
+      await runDuePhisTaxRateSyncs(signal);
     },
   },
   {

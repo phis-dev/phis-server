@@ -73,13 +73,14 @@ function decodePaymentCursor(value: unknown): { createdAt: string; id: string } 
 
 /**
  * Under `stated` the Provider charges a tax Core calculated through `taxes:v1`, and Core checks the
- * calculation, records it at capture and calculates each period of a subscription. This release does not
- * deliver `taxes:v1` yet (it follows as a 0.10.x patch): there is no tax profile, so no calculation can be
- * checked and no period calculated, and a payment or subscription under `stated` is refused before
- * anything is reserved.
+ * calculation, records it at capture and calculates each period of a subscription. `taxes:v1` calculates,
+ * records and reverses (TAXES.md), but its side of a payment -- the check of the stated calculation, the
+ * `tax` record task at capture, the reversal of a refund, the period's calculation -- is the next stage
+ * (design/TAXES.md section 19, step 3): until then a payment or subscription under `stated` is refused
+ * before anything is reserved.
  */
 function refuseStatedTaxes(pricing: PhisPaymentPricing) {
-  if (pricing.tax === "stated") throw new PhisPaymentError("tax_unavailable", "This Core does not calculate tax yet (taxes:v1); nothing under stated can be charged.");
+  if (pricing.tax === "stated") throw new PhisPaymentError("tax_unavailable", "This Core does not charge stated tax yet (payments under stated follow taxes:v1); nothing under stated can be charged.");
 }
 type Options = {
   pool: Pool;

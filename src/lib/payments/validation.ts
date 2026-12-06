@@ -4,7 +4,7 @@ import type {
   PhisPaymentMerchantOfRecordFeatures, PhisPaymentPricing, PhisPaymentPricingFeatures, PhisPaymentPricingSelector, PhisPaymentProfileDraft, PhisPaymentProviderObservation,
   PhisPaymentProviderProbe, PhisPaymentProviderStoredMethod, PhisPaymentStoredFeatures, PhisPaymentTotals, PhisPaymentCheckoutExpiryFeatures,
   PhisPaymentCollectionFeatures, PhisPaymentCurrencyFeatures, PhisPaymentDocumentFeatures, PhisPaymentIntervalFeatures, PhisPaymentScheduleFeatures,
-  PhisPaymentLineItem, PhisPaymentMethodReach, PhisPaymentStatedTaxes,
+  PhisPaymentDiscount, PhisPaymentLineItem, PhisPaymentMethodReach, PhisPaymentStatedTaxes,
 } from "@phis/contracts/payments";
 import {
   PHIS_PAYMENT_CURRENCY_EXPONENTS, PhisPaymentAdditionFlag, PhisPaymentCurrencyFeatureFlag, PhisPaymentDocumentFeatureFlag, PhisPaymentFeatureFlag,
@@ -277,21 +277,14 @@ export function validatePhisPaymentCustomerEmail(value: unknown): string | null 
 }
 
 /**
- * Normalizes a consumer's pricing policy and checks that `amount` is exactly what its lines agree to.
- *
- * Under `stated` the customer is required, no promotion code may be entered on the Provider's page, and
- * the stated tax names its tax profile and calculation; `recurring` admits the calculation `null`, which
- * only a subscription's `recurring` terms may leave open (Core calculates each period itself). Whether the
- * calculation fits the lines is the engine's question, not the shape's.
+ * The lines, shipping and stated discounts of a pricing policy, normalized, with their sum before and the
+ * discounts' total: what a payment's base amount and a tax calculation (`taxes:v1`, which takes the same
+ * three under the same bounds) are made of. Throws `invalid_input`; whether the sum agrees with an amount is
+ * the caller's question.
  */
-export function validatePhisPaymentPricing(value: unknown, amount: PhisPaymentMoney, options: { recurring?: boolean } = {}): PhisPaymentPricing {
-  if (value && typeof value === "object" && !Array.isArray(value) && (value as { basis?: unknown }).basis === "final" && (value as { tax?: unknown }).tax === "none") {
-    requireKeys(value, ["basis", "tax"]);
-    return { basis: "final", tax: "none" };
-  }
-  const stated = !!value && typeof value === "object" && (value as { tax?: unknown }).tax === "stated";
-  requireKeys(value, ["basis", "tax", "lineItems", "shipping", "discounts", "promotionCodes", "customer", ...(stated ? ["taxes"] : [])]);
-  requireOneOf(value.basis, PRICING_BASES); requireOneOf(value.tax, PRICING_TAX); requireOneOf(value.promotionCodes, PRICING_PROMOTION_CODES);
+export function validatePhisPaymentLines(value: { lineItems?: unknown; shipping?: unknown; discounts?: unknown }): {
+  lineItems: PhisPaymentLineItem[]; shipping: { minor: string; taxCategory: "shipping" } | null; discounts: PhisPaymentDiscount[]; gross: bigint; reductions: bigint;
+} {
   requireList(value.lineItems, PHIS_PAYMENT_MAX_LINE_ITEMS);
   if (value.lineItems.length === 0) invalid();
   const references = new Set<string>();
@@ -326,7 +319,7 @@ export function validatePhisPaymentPricing(value: unknown, amount: PhisPaymentMo
   requireList(value.discounts, PHIS_PAYMENT_MAX_DISCOUNTS);
   const discountReferences = new Set<string>();
   let reductions = BigInt(0);
-  const discounts = value.discounts.map(discount => {
+  const discounts = value.discounts.map((discount): PhisPaymentDiscount => {
     requireKeys(discount, ["reference", "label", "minor"]);
     requirePhisPaymentReference(discount.reference); requireText(discount.label); requirePhisPaymentMinor(discount.minor, true);
     if (discountReferences.has(discount.reference)) invalid();
@@ -334,7 +327,28 @@ export function validatePhisPaymentPricing(value: unknown, amount: PhisPaymentMo
     return { reference: discount.reference, label: discount.label, minor: discount.minor };
   });
   requirePhisPaymentMinor(gross.toString());
-  if (reductions > gross || (gross - reductions).toString() !== amount.minor) invalid();
+  if (reductions > gross) invalid();
+  return { lineItems, shipping, discounts, gross, reductions };
+}
+
+/**
+ * Normalizes a consumer's pricing policy and checks that `amount` is exactly what its lines agree to.
+ *
+ * Under `stated` the customer is required, no promotion code may be entered on the Provider's page, and
+ * the stated tax names its tax profile and calculation; `recurring` admits the calculation `null`, which
+ * only a subscription's `recurring` terms may leave open (Core calculates each period itself). Whether the
+ * calculation fits the lines is the engine's question, not the shape's.
+ */
+export function validatePhisPaymentPricing(value: unknown, amount: PhisPaymentMoney, options: { recurring?: boolean } = {}): PhisPaymentPricing {
+  if (value && typeof value === "object" && !Array.isArray(value) && (value as { basis?: unknown }).basis === "final" && (value as { tax?: unknown }).tax === "none") {
+    requireKeys(value, ["basis", "tax"]);
+    return { basis: "final", tax: "none" };
+  }
+  const stated = !!value && typeof value === "object" && (value as { tax?: unknown }).tax === "stated";
+  requireKeys(value, ["basis", "tax", "lineItems", "shipping", "discounts", "promotionCodes", "customer", ...(stated ? ["taxes"] : [])]);
+  requireOneOf(value.basis, PRICING_BASES); requireOneOf(value.tax, PRICING_TAX); requireOneOf(value.promotionCodes, PRICING_PROMOTION_CODES);
+  const { lineItems, shipping, discounts, gross, reductions } = validatePhisPaymentLines(value);
+  if ((gross - reductions).toString() !== amount.minor) invalid();
   const customer = validatePhisPaymentCustomerDetails(value.customer);
   if (value.tax === "stated") {
     // A code entered on the Provider's page would change the taxed base after the tax was stated; who was taxed is required.

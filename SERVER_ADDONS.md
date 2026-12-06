@@ -718,9 +718,20 @@ source. Every call carries Core's deadline as an `AbortSignal` (probe 5 s, list 
 answer that does not hold the contract is logged and shown as "the source did not answer". The routes,
 the checks and the import rules are in [design/MEDIA_SOURCES.md](./design/MEDIA_SOURCES.md).
 
-The two tax kinds are registered with phis-contracts 0.10, digests included, so a manifest declaring them
-installs; Core calls them once it delivers `taxes:v1` (a 0.10.x patch). Until then `taxes:v1` is named in
-the catalogue and refused to an Add-on that requires it, as every capability Core cannot hand over yet is.
+The two tax kinds are registered with phis-contracts 0.10, digests included. Core calls them since it
+delivers `taxes:v1` ([TAXES.md](./TAXES.md)): a tax service (`@phis/server/service/taxes`) is the engine of a
+tax profile bound to its provider key (`phis tax profile add`), and its factory receives
+`PhisTaxProviderConfigV1` (`profileKey`, `mode`, `accountIdentity`) and a context whose `readCredentials` reaches
+exactly the profile's references into the Add-on's own Site secret namespace (`{}` where it has none). It must
+answer `probe`, `calculate`, `record`, `reverse` and `recover`; Core reserves every `record` and `reverse` first,
+sends one stable `providerIdempotencyKey` and Core's transaction id as the unique reference, and asks `recover`
+with the same command where an answer was lost. A rate source (`@phis/server/service/tax-rates`) is configured
+per Site in the administrator's one order (`phis tax sources add|order`); its factory receives
+`PhisTaxRateSourceConfigV1` (`sourceKey`) and a context whose `readCredentials` answers `null` where the source
+needs none. It answers `probe` and `reportRates`, and `preset` where its probe names presets. Core asks it only
+for what its probe declared covered, one category per call, never during a checkout, and changes no rate by
+itself: what it reports differently becomes a proposal a person confirms (TAXES.md section 3.1). Every call
+carries Core's deadline (15 seconds) as an `AbortSignal`.
 
 Payments use the same Provider installation/factory boundary. Their implemented service kind,
 consumer capability, bound credentials and merchant profiles are normative in
@@ -809,6 +820,9 @@ Site, bounded per run, and recorded in the ledger like any other job:
 | `hook-deliveries.prune` | forgets webhook deliveries older than 30 days | daily 02:25 |
 | `addon-assets.collect` | collects the files of an Add-on that nothing links to any more | daily 02:40 |
 | `support-tickets.close` | writes down as closed the resolved tickets whose requester stayed silent for the window | daily 02:55 |
+| `taxes.operations.recover` | asks tax services to settle the tax recordings and reversals whose answer was lost, at most 100 a run, never recording twice | hourly |
+| `taxes.prune` | forgets tax calculations that expired unrecorded and tax id checks nothing refers to after 30 days | daily 03:40 |
+| `taxes.rates.sync` | asks each Site's tax rate sources when its schedule (weekly unless set) falls due, and writes what differs as proposals a person confirms | daily 04:10 |
 
 A step that has more to do than one run allows is finished by the next one. The nights are staggered
 and stay clear of `job-runs.prune` at 03:30.
@@ -1171,6 +1185,7 @@ dispatch, by the job runner, and when its service factory is resolved.
 | `@phis/server/users:v1` | yes -- [`users:v1`](#usersv1) | a person of the Site, field by field by the acting person; the Site's address book |
 | `@phis/server/translations:v1` | yes -- [`translations:v1`](#translationsv1) | the Add-on's own words as source texts of the Site's translation store, read in a reader's language |
 | `@phis/server/billing:v1` | yes -- [`billing:v1`](#billingv1) and [PAYMENTS.md](./PAYMENTS.md) §16 | the Site's billing documents: reading them by the access rules, issuing the merchant's own as an allowed source |
+| `@phis/server/taxes:v1` | yes -- [`taxes:v1`](#taxesv1) and [TAXES.md](./TAXES.md) | calculating, recording and reversing the tax of a sale on a granted tax profile |
 
 Core descriptors are generated from the running release and reconciled into the registry. They are not
 editable Site settings and cannot be disabled per Site.
@@ -2294,6 +2309,23 @@ Add-ons issue -- read by the access rules of PAYMENTS.md section 16. The capabil
 - **The event.** `billing-document.changed` (`{ kind: "billing-document", documentId, reference, version }`,
   no state) reaches the document's source Add-on and, where different, its consumer Add-on, where they
   declare a handler.
+
+### `taxes:v1`
+
+`@phis/server/taxes:v1` (`@phis/contracts/taxes`, `PhisTaxesCapabilityV1`): the tax of a sale, calculated by
+Core's rates engine or a tax service on a tax profile the Site's operator granted the Add-on
+(`phis tax profile grant --operations calculate,record,reverse,read`), recorded when the sale is binding and
+reversed when money goes back. The capability: `listTaxProfiles`, `taxProfileFeatures`,
+`refreshTaxProfileFeatures`, `coverage`, `calculate`, `record`, `reverse`, `validateTaxId`, `getCalculation`,
+`getTransaction`, `listTransactions`. No grant, no access; an unverified hook reaches none of it (`forbidden`).
+
+- **Calculating** changes nothing a consumer counts and takes no key; the same input under an hour answers
+  the same calculation. Show it with the code that shows a payment's totals (`base`, `additions`, `total`).
+  No row is `no_rate`: a destination that sells where the table says nothing does not sell there.
+- **Recording** is for a sale no payment carries (an invoice on account, at issue); `record` and `reverse` take
+  an idempotency key, the same key answering the same transaction. A payment under `stated` is not built yet:
+  it is refused with `tax_unavailable` (PAYMENTS.md section 12).
+- Every refusal throws a `PhisTaxError` with its `PhisTaxErrorCode`.
 
 ### `cdn:v1`
 

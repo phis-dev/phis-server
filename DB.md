@@ -190,6 +190,14 @@ The target PostgreSQL schema for `phis` is:
   - `1 << 0 = enable requested for the Site`
 - `phis.server_instances.flags INT`
   - `1 << 0 = ready`
+- `phis.tax_profiles.flags SMALLINT` (`PHIS_TAX_PROFILE_FLAG`)
+  - `1 << 0 = enabled`, `1 << 1 = retired`
+- `phis.tax_profile_grants.operations SMALLINT` (`PHIS_TAX_GRANT_OPERATION_BITS`)
+  - `1 << 0 = calculate`, `1 << 1 = record`, `1 << 2 = reverse`, `1 << 3 = read`
+- `phis.tax_rates.flags SMALLINT` (`PhisTaxRateFlag` in `@phis/contracts/taxes`)
+  - `1 << 0 = ReverseChargeEligible`, `1 << 1 = Sourced`
+- `phis.tax_transactions.flags SMALLINT` (`PhisTaxCalculationFlag`)
+  - `1 << 0 = ReverseCharge`, `1 << 1 = NotRegistered`
 
 ### `phis.sites`
 
@@ -3305,7 +3313,8 @@ routes and `phis billing`. Kinds are stored as bits wherever a set of them is: 1
 - `payment_id`, `refund_id`, `subscription_id`, `period_index` (the links), `corrects_id` (a credit note's or
   reminder's invoice; `ON DELETE RESTRICT`).
 - `tax_transaction_id UUID NULL`: the recorded tax the document prints (`taxes:v1`, a sale for an invoice, a
-  reversal for a credit note); NULL where none. No foreign key until the ledger exists. A merchant's document
+  reversal for a credit note); NULL where none. No foreign key yet: the ledger (`phis.tax_transactions`) exists since
+  taxes:v1 stage A, but a document names a transaction only once payments under `stated` are built, and the key comes then. A merchant's document
   whose `content.totals.taxes` holds a non-zero tax must name one, and every `totals.taxes` entry names its
   `jurisdiction` (or `null`). Added 2026-12-06 (phis-contracts 0.10); an existing database adds the column and
   completes the stored content and issue requests by hand, as the serving role.
@@ -3367,6 +3376,117 @@ safe to run twice and the development database `phi_server_dev` received 10, 30 
 4. `40-sites-drop-grace.sql` -- drops `sites.entitlement_grace_days`.
 5. `50-billing-0.9.sql` -- the billing tables and the outbox subject `billing-document`.
 6. `20-addons-json-flags.mjs <config/phis-addons.json>` (`--dry-run` first) -- `enabled` -> `flags`.
+
+## Taxes
+
+`taxes:v1` ([TAXES.md](./TAXES.md)). Runtime queries live in `src/db/taxes.mts` (profiles, grants,
+registrations, rate rows, the change log, rate sources and their schedule) and `src/db/tax-ledger.mts` (checks,
+calculations, transactions, operations, journal, report, pruning); the same typed functions serve the engine,
+the Core jobs and `phis tax`. Dates of rows and registrations are `DATE`s in the Site's time zone, read back as
+`YYYY-MM-DD`. Money is minor units, rates thousandths of a percent (`rate_milli`, "8.1" = 8100). Financial
+records restrict deletion of their Site, consumer and profile; nothing here cascades but the grants (when the
+consumer Add-on goes), a Site's rate sources and its sync schedule.
+
+### `phis.tax_profiles`
+
+- `(site_id, key)` primary key (lowercase slug, 64); `provider_key`; `provider_addon_id NULL REFERENCES
+  phis.server_addons ON DELETE RESTRICT` -- NULL exactly for Core's rates engine (`@phis/server/taxes/rates`,
+  `tax_profiles_engine_check`), which is `live` and has no credentials (`tax_profiles_rates_check`).
+- `mode` (`test`, `live`), `home_country CHAR(2)` (the seller as printed), `credential_references JSONB` (into the
+  tax service Add-on's Site secret namespace; no values), `account_identity`, `revision`, `flags` (above),
+  `probed_at`, `features JSONB NULL` (`PhisTaxProviderFeatures`), `created_at`, `updated_at`.
+- Enabled only with a recording and not retired (`tax_profiles_enabled_check`). A write raises the revision and
+  disables; a tax service's recording is cleared, a rates profile's kept (its table decides it).
+
+### `phis.tax_profile_grants`
+
+- `(site_id, profile_key, consumer_addon_id)` primary key; the consumer `REFERENCES phis.server_addons ON
+  DELETE CASCADE`; `operations` bits (above, 1 to 15); `merchant_actions JSONB` (`{ profileRefresh?:
+  { roles, jobs, events } }`); `granted_at`.
+
+### `phis.tax_registrations`
+
+- `id UUID`, `(site_id, profile_key)`, `jurisdiction` (`CC` or `CC-REGION`), `kind` (`domestic`, `oss-union`,
+  `oss-non-union`, `ioss`, `state`, `other`), `tax_id NULL` (as printed), `active_from DATE`, `expires_at DATE
+  NULL`, `created_at`. One row per jurisdiction; a rates profile's `features.registrations`.
+
+### `phis.tax_rates`
+
+- `id UUID`, `(site_id, profile_key)`, `country` (`CC` or `*`), `region NULL` (`CC-R`, only under its country and
+  with a category: `tax_rates_region_scope_check`), `category` (a tax category or `*`), `taxability`
+  (`taxable`, `zero-rated`, `exempt`, `outside-scope`), `rate_milli` (0 to 100000; 0 unless `taxable`:
+  `tax_rates_zero_check`), `jurisdiction`, `label` (40), `valid_from DATE`, `valid_to DATE NULL`, `flags` (above),
+  `checked_at` (a source last confirmed it), `silent_since` (no source answered since), `created_at`.
+- Never deleted and never edited but `valid_to` (closing) and the two source columns; a transaction line names
+  the row it took (`ON DELETE RESTRICT`). Rows of one country, region and category do not overlap; written under
+  the profile's advisory lock. Index: the lookup (`site_id, profile_key, country, category, valid_from`).
+
+### `phis.tax_rate_changes`
+
+- `id UUID`, `(site_id, profile_key)`, `kind` (`open`, `replace`, `close`), `state` (`proposed`, `confirmed`,
+  `rejected`, `superseded`), `rate_id NULL` (the row; NULL exactly for `open`), `proposal JSONB` (the new row,
+  for `open` optionally with `validTo`; `{}` for `close`), `effective_on DATE` (the new row's first day or the
+  closed row's last), `source_key` and `source_answer` (`{ date, report: PhisTaxRateReport }`; present exactly
+  when `proposed_by = 'source'`), `proposed_by` (`operator`, `user`, `source`) and `proposed_by_user_id`,
+  `proposed_at`, `decided_by` (`operator`, `user`; set exactly for confirmed and rejected) and
+  `decided_by_user_id`, `decided_at` (set for every state but `proposed`), `reason`, `opened_rate_id` (the row a
+  confirmed `open` or `replace` opened).
+- At most one `proposed` change per row (partial unique index); kept as long as the rows they touched.
+
+### `phis.tax_rate_sources`, `phis.tax_rate_sync`
+
+- A source: `(site_id, key)`, `provider_addon_id REFERENCES phis.server_addons ON DELETE RESTRICT`,
+  `provider_key`, `credential_references`, `position` (1 first; unique per Site, deferrable, so the order is
+  rewritten in one transaction), `probe JSONB NULL` (`PhisTaxRateSourceProbe`), `probed_at`, `created_at`. The
+  order is the administrator's (owner decision 11), a Core setting rather than a contract shape.
+- The schedule: `site_id` primary key, `every_days` (1 to 366, default 7), `last_run_at`, `last_result JSONB`
+  (`PhisTaxRateSyncResult`).
+
+### `phis.tax_id_checks`
+
+- `id UUID`, `site_id`, `type` (`eu_vat`, `ch_vat`), `value` (compact, upper case), `country`, `level`
+  (`format`, `registry`), `result` (`valid`, `invalid`, `unavailable`), `registry JSONB NULL`, `checked_at`.
+  Reused for 24 hours; kept while a calculation or transaction names it, else pruned after 30 days.
+
+### `phis.tax_calculations`
+
+- `id UUID`, `site_id`, `consumer_addon_id`, `(site_id, profile_key)`, `profile_revision`, `provider_key`,
+  `fingerprint CHAR(64)` (SHA-256 of the canonical input with its tax date), `tax_date DATE`, `request JSONB`,
+  `record JSONB` (`PhisTaxCalculation`), `binding JSONB NULL` (a tax service's), `engine JSONB NULL` (`{ rateIds }`,
+  the rates engine's row per line), `evidence JSONB` (`{ ipCountry }`), `tax_id_check_id NULL`, `created_at`,
+  `expires_at`. Indexes: reuse (`site_id, consumer_addon_id, profile_key, fingerprint, created_at DESC`) and
+  `expires_at` (pruning of the unrecorded ones).
+
+### `phis.tax_transactions`, `phis.tax_transaction_lines`
+
+- A transaction: `id UUID`, `site_id`, `consumer_addon_id`, `(site_id, profile_key)`, `provider_key`, `kind`
+  (`sale`, `reversal`), `mode`, `reference`, `calculation_id UNIQUE NULL` (a sale's), `reverses_id NULL` (a
+  reversal's sale) and `reversal_mode` (`full`, `partial`; both exactly for a reversal:
+  `tax_transactions_subject_check`), `posted_at`, `currency`, `basis`, `base_minor`, `tax_minor`, `total_minor`
+  (`base + tax` under `net`, `base` under `final`: `tax_transactions_total_check`), `flags`, `tax_id_check_id`,
+  `payment_id`/`refund_id` (NULL until payments under `stated` are built), `binding`, `record JSONB`
+  (`PhisTaxTransaction`), `retain_until DATE` (end of the posted year plus ten), `created_at`. Indexes: by
+  consumer and reference, by `reverses_id`, by `posted_at` (journal and report).
+- A line: `(transaction_id, position)`, `reference` (unique per transaction), `category`, `amount_minor`,
+  `tax_minor`, `rate_milli NULL`, `jurisdiction NULL`, `taxability`, `rate_id NULL REFERENCES phis.tax_rates`.
+
+### `phis.tax_operations`
+
+- `id UUID`, `site_id`, `consumer_addon_id`, `(site_id, profile_key)`, `action` (`record`, `reverse`),
+  `idempotency_key` (unique per Site, consumer and action), `request JSONB`, `transaction_id UNIQUE` (reserved
+  before the engine is asked), `calculation_id` (exactly for `record`) or `reverses_id` (exactly for `reverse`),
+  `command JSONB` (`{ provider, lines, reference, postedAt, mode }`: the stored provider command without its
+  signal, and a reversal's split lines), `provider_idempotency_key`, `state` (`reserved`, `pending`,
+  `succeeded`, `failed`, `indeterminate`), `error_code`, `binding`, `created_at`, `updated_at`.
+- One calculation records once: a partial unique index on `calculation_id` where `action = 'record'` and the
+  operation has not failed. Index of unresolved operations for `taxes.operations.recover`.
+
+### Existing databases (taxes:v1, stage A)
+
+No `ALTER` ships before v1. The tables above are new; an existing database receives them by hand, as the
+serving role, with the prepared, transactional `40-taxes.sql` (only `CREATE ... IF NOT EXISTS`, ending with
+`OWNER TO CURRENT_USER` for each table; safe to run twice). The development database received it on
+2026-12-06.
 
 ## Content and Translation Model
 

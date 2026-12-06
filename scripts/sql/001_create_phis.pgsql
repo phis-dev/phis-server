@@ -2889,6 +2889,290 @@ CREATE TABLE IF NOT EXISTS phis.payment_settlements (
 );
 CREATE INDEX IF NOT EXISTS payment_settlements_payment_idx ON phis.payment_settlements (payment_id, booked_at);
 
+-- Taxes (`taxes:v1`, TAXES.md). A tax profile is to `taxes:v1` what a merchant profile is to `payments:v1`:
+-- a Site-local key bound to one engine -- Core's own rates engine (`provider_addon_id` NULL, provider key
+-- `@phis/server/taxes/rates`, always `live`, no credentials) or a tax service Add-on -- one account and one
+-- mode. `flags`: 1 Enabled, 2 Retired. `features` is the recorded `PhisTaxProviderFeatures`; a rates profile's
+-- is rewritten whenever its rows or registrations change. Financial evidence: nothing here cascades.
+CREATE TABLE IF NOT EXISTS phis.tax_profiles (
+  site_id SMALLINT NOT NULL REFERENCES phis.sites(id) ON DELETE RESTRICT,
+  key VARCHAR(64) NOT NULL,
+  provider_key VARCHAR(255) NOT NULL,
+  provider_addon_id VARCHAR(255) NULL REFERENCES phis.server_addons(addon_id) ON DELETE RESTRICT,
+  mode VARCHAR(4) NOT NULL CHECK (mode IN ('test','live')),
+  -- The seller's home country, as printed (`PhisTaxCalculation.seller.country`).
+  home_country CHAR(2) NOT NULL CHECK (home_country ~ '^[A-Z]{2}$'),
+  credential_references JSONB NOT NULL DEFAULT '{}'::jsonb,
+  account_identity VARCHAR(255) NULL,
+  revision INT NOT NULL DEFAULT 1 CHECK (revision > 0),
+  flags SMALLINT NOT NULL DEFAULT 0 CHECK (flags BETWEEN 0 AND 3),
+  probed_at TIMESTAMPTZ NULL,
+  features JSONB NULL,
+  created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+  updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+  PRIMARY KEY (site_id, key),
+  CHECK (key ~ '^[a-z0-9][a-z0-9._-]{0,63}$'),
+  CONSTRAINT tax_profiles_engine_check CHECK ((provider_addon_id IS NULL) = (provider_key = '@phis/server/taxes/rates')),
+  CONSTRAINT tax_profiles_rates_check CHECK (provider_addon_id IS NOT NULL OR (mode = 'live' AND credential_references = '{}'::jsonb)),
+  CONSTRAINT tax_profiles_enabled_check CHECK ((flags & 1) = 0 OR (features IS NOT NULL AND probed_at IS NOT NULL AND (flags & 2) = 0))
+);
+
+-- Which consuming Add-on may do what on a tax profile. `operations` bits: 1 calculate (with validateTaxId),
+-- 2 record, 4 reverse, 8 read. `merchant_actions` is `PhisTaxProfileGrant.merchantActions`. No grant, no access.
+CREATE TABLE IF NOT EXISTS phis.tax_profile_grants (
+  site_id SMALLINT NOT NULL,
+  profile_key VARCHAR(64) NOT NULL,
+  consumer_addon_id VARCHAR(255) NOT NULL REFERENCES phis.server_addons(addon_id) ON DELETE CASCADE,
+  operations SMALLINT NOT NULL CHECK (operations BETWEEN 1 AND 15),
+  merchant_actions JSONB NOT NULL DEFAULT '{}'::jsonb,
+  granted_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+  PRIMARY KEY (site_id, profile_key, consumer_addon_id),
+  FOREIGN KEY (site_id, profile_key) REFERENCES phis.tax_profiles(site_id, key) ON DELETE RESTRICT
+);
+
+-- Where the seller of a rates profile is registered, one row per jurisdiction (an OSS registration names each
+-- member state it covers). A `taxable` rate row needs one on its dates; they are the rates profile's
+-- `features.registrations`.
+CREATE TABLE IF NOT EXISTS phis.tax_registrations (
+  id UUID PRIMARY KEY,
+  site_id SMALLINT NOT NULL,
+  profile_key VARCHAR(64) NOT NULL,
+  jurisdiction VARCHAR(16) NOT NULL CHECK (jurisdiction ~ '^[A-Z]{2}(-[A-Z0-9]{1,8})?$'),
+  kind VARCHAR(16) NOT NULL CHECK (kind IN ('domestic','oss-union','oss-non-union','ioss','state','other')),
+  tax_id VARCHAR(64) NULL CHECK (tax_id <> ''),
+  active_from DATE NOT NULL,
+  expires_at DATE NULL CHECK (expires_at >= active_from),
+  created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+  FOREIGN KEY (site_id, profile_key) REFERENCES phis.tax_profiles(site_id, key) ON DELETE RESTRICT
+);
+CREATE INDEX IF NOT EXISTS tax_registrations_profile_idx ON phis.tax_registrations (site_id, profile_key, jurisdiction, active_from);
+
+-- The rows of a rates profile (`PhisTaxRate`). Never edited and never deleted: a change closes a row
+-- (`valid_to`) and opens another, each through `phis.tax_rate_changes`; only the source bookkeeping
+-- (`checked_at`, `silent_since`) moves. `rate_milli` is the rate times 1000 ("8.1" = 8100). `flags`:
+-- 1 ReverseChargeEligible, 2 Sourced. Rows of one key (country, region, category) never overlap in time
+-- (written under the profile's lock).
+CREATE TABLE IF NOT EXISTS phis.tax_rates (
+  id UUID PRIMARY KEY,
+  site_id SMALLINT NOT NULL,
+  profile_key VARCHAR(64) NOT NULL,
+  country VARCHAR(2) NOT NULL CHECK (country = '*' OR country ~ '^[A-Z]{2}$'),
+  region VARCHAR(16) NULL CHECK (region ~ '^[A-Z]{2}-[A-Z0-9]{1,8}$'),
+  category VARCHAR(16) NOT NULL CHECK (category IN ('*','general','reduced-goods','digital-goods','digital-service','service','shipping','exempt')),
+  taxability VARCHAR(16) NOT NULL CHECK (taxability IN ('taxable','zero-rated','exempt','outside-scope')),
+  rate_milli INT NOT NULL CHECK (rate_milli BETWEEN 0 AND 100000),
+  jurisdiction VARCHAR(16) NOT NULL CHECK (jurisdiction ~ '^[A-Z]{2}(-[A-Z0-9]{1,8})?$'),
+  label VARCHAR(40) NOT NULL CHECK (label <> ''),
+  valid_from DATE NOT NULL,
+  valid_to DATE NULL CHECK (valid_to >= valid_from),
+  flags SMALLINT NOT NULL DEFAULT 0 CHECK (flags BETWEEN 0 AND 3),
+  checked_at TIMESTAMPTZ NULL,
+  -- Since when no rate source answered for this `Sourced` row; NULL while one does.
+  silent_since TIMESTAMPTZ NULL,
+  created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+  FOREIGN KEY (site_id, profile_key) REFERENCES phis.tax_profiles(site_id, key) ON DELETE RESTRICT,
+  CONSTRAINT tax_rates_zero_check CHECK (taxability = 'taxable' OR rate_milli = 0),
+  CONSTRAINT tax_rates_region_scope_check CHECK (region IS NULL OR (country <> '*' AND left(region, 2) = country AND category <> '*'))
+);
+CREATE INDEX IF NOT EXISTS tax_rates_lookup_idx ON phis.tax_rates (site_id, profile_key, country, category, valid_from);
+
+-- Every change of a rates profile's table, proposed by a rate source or a person and decided by a person:
+-- `open` a row, `replace` a row from a date (closes it the day before and opens the new one), `close` a row.
+-- `proposal` holds the new row (`PhisTaxRatePresetRow` without dates) or `{}` for a close; `effective_on` is
+-- the new row's first day, or the closed row's last. A source's newer proposal for the same row supersedes
+-- the pending one. Kept as long as the rows they touched: the auditor's log.
+CREATE TABLE IF NOT EXISTS phis.tax_rate_changes (
+  id UUID PRIMARY KEY,
+  site_id SMALLINT NOT NULL,
+  profile_key VARCHAR(64) NOT NULL,
+  kind VARCHAR(8) NOT NULL CHECK (kind IN ('open','replace','close')),
+  state VARCHAR(10) NOT NULL DEFAULT 'proposed' CHECK (state IN ('proposed','confirmed','rejected','superseded')),
+  rate_id UUID NULL REFERENCES phis.tax_rates(id) ON DELETE RESTRICT,
+  proposal JSONB NOT NULL,
+  effective_on DATE NOT NULL,
+  source_key VARCHAR(64) NULL,
+  -- What the source answered (`PhisTaxRateReport`) and for which date it was asked.
+  source_answer JSONB NULL,
+  proposed_by VARCHAR(8) NOT NULL CHECK (proposed_by IN ('operator','user','source')),
+  proposed_by_user_id INT NULL REFERENCES phis.user_accounts(id) ON DELETE SET NULL,
+  proposed_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+  decided_by VARCHAR(8) NULL CHECK (decided_by IN ('operator','user')),
+  decided_by_user_id INT NULL REFERENCES phis.user_accounts(id) ON DELETE SET NULL,
+  decided_at TIMESTAMPTZ NULL,
+  reason VARCHAR(500) NULL,
+  -- The row a confirmed `open` or `replace` opened.
+  opened_rate_id UUID NULL REFERENCES phis.tax_rates(id) ON DELETE RESTRICT,
+  FOREIGN KEY (site_id, profile_key) REFERENCES phis.tax_profiles(site_id, key) ON DELETE RESTRICT,
+  CONSTRAINT tax_rate_changes_row_check CHECK ((kind = 'open') = (rate_id IS NULL)),
+  CONSTRAINT tax_rate_changes_source_check CHECK ((proposed_by = 'source') = (source_key IS NOT NULL)),
+  CONSTRAINT tax_rate_changes_decided_check CHECK ((state = 'proposed') = (decided_at IS NULL)
+    AND (state IN ('confirmed','rejected')) = (decided_by IS NOT NULL)),
+  CONSTRAINT tax_rate_changes_opened_check CHECK (opened_rate_id IS NULL OR (state = 'confirmed' AND kind <> 'close'))
+);
+CREATE UNIQUE INDEX IF NOT EXISTS tax_rate_changes_pending_row_idx ON phis.tax_rate_changes (rate_id) WHERE state = 'proposed';
+CREATE INDEX IF NOT EXISTS tax_rate_changes_profile_idx ON phis.tax_rate_changes (site_id, profile_key, proposed_at DESC);
+
+-- The Site's rate sources (`@phis/server/service/tax-rates` Add-ons) in the administrator's one order
+-- (`position`, 1 first): per country and category the first source that reports a rate proposes it, a later
+-- one fills only what the earlier ones lack. `probe` is the last `PhisTaxRateSourceProbe`.
+CREATE TABLE IF NOT EXISTS phis.tax_rate_sources (
+  site_id SMALLINT NOT NULL REFERENCES phis.sites(id) ON DELETE CASCADE,
+  key VARCHAR(64) NOT NULL CHECK (key ~ '^[a-z0-9][a-z0-9._-]{0,63}$'),
+  provider_addon_id VARCHAR(255) NOT NULL REFERENCES phis.server_addons(addon_id) ON DELETE RESTRICT,
+  provider_key VARCHAR(255) NOT NULL,
+  credential_references JSONB NOT NULL DEFAULT '{}'::jsonb,
+  position SMALLINT NOT NULL CHECK (position >= 1),
+  probe JSONB NULL,
+  probed_at TIMESTAMPTZ NULL,
+  created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+  PRIMARY KEY (site_id, key),
+  CONSTRAINT tax_rate_sources_position_unique UNIQUE (site_id, position) DEFERRABLE INITIALLY DEFERRED
+);
+
+-- When the Core job `taxes.rates.sync` last asked a Site's sources, and how many days apart it asks.
+CREATE TABLE IF NOT EXISTS phis.tax_rate_sync (
+  site_id SMALLINT PRIMARY KEY REFERENCES phis.sites(id) ON DELETE CASCADE,
+  every_days SMALLINT NOT NULL DEFAULT 7 CHECK (every_days BETWEEN 1 AND 366),
+  last_run_at TIMESTAMPTZ NULL,
+  last_result JSONB NULL
+);
+
+-- Core's checks of tax ids (`PhisTaxIdCheck`), reused for 24 hours per value; kept as long as a calculation
+-- or transaction refers to one, else 30 days (`taxes.prune`).
+CREATE TABLE IF NOT EXISTS phis.tax_id_checks (
+  id UUID PRIMARY KEY,
+  site_id SMALLINT NOT NULL REFERENCES phis.sites(id) ON DELETE RESTRICT,
+  type VARCHAR(8) NOT NULL CHECK (type IN ('eu_vat','ch_vat')),
+  value VARCHAR(64) NOT NULL,
+  country CHAR(2) NOT NULL CHECK (country ~ '^[A-Z]{2}$'),
+  level VARCHAR(8) NOT NULL CHECK (level IN ('format','registry')),
+  result VARCHAR(12) NOT NULL CHECK (result IN ('valid','invalid','unavailable')),
+  registry JSONB NULL,
+  checked_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+);
+CREATE INDEX IF NOT EXISTS tax_id_checks_reuse_idx ON phis.tax_id_checks (site_id, type, value, country, level, checked_at DESC);
+
+-- A calculation (`PhisTaxCalculation` in `record`) and the canonical input it answered, with its fingerprint
+-- for reuse (same consumer and profile, under 60 minutes, same tax date). `engine` holds what the rates
+-- engine used per line (the rate row ids); `binding` a tax service's. Kept until `expires_at` unless recorded.
+CREATE TABLE IF NOT EXISTS phis.tax_calculations (
+  id UUID PRIMARY KEY,
+  site_id SMALLINT NOT NULL REFERENCES phis.sites(id) ON DELETE RESTRICT,
+  consumer_addon_id VARCHAR(255) NOT NULL REFERENCES phis.server_addons(addon_id) ON DELETE RESTRICT,
+  profile_key VARCHAR(64) NOT NULL,
+  profile_revision INT NOT NULL,
+  provider_key VARCHAR(255) NOT NULL,
+  fingerprint CHAR(64) NOT NULL,
+  tax_date DATE NOT NULL,
+  request JSONB NOT NULL,
+  record JSONB NOT NULL,
+  binding JSONB NULL,
+  engine JSONB NULL,
+  evidence JSONB NOT NULL,
+  tax_id_check_id UUID NULL REFERENCES phis.tax_id_checks(id) ON DELETE RESTRICT,
+  created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+  expires_at TIMESTAMPTZ NOT NULL,
+  FOREIGN KEY (site_id, profile_key) REFERENCES phis.tax_profiles(site_id, key) ON DELETE RESTRICT,
+  CHECK (record->>'id' = id::text)
+);
+CREATE INDEX IF NOT EXISTS tax_calculations_reuse_idx
+  ON phis.tax_calculations (site_id, consumer_addon_id, profile_key, fingerprint, created_at DESC);
+CREATE INDEX IF NOT EXISTS tax_calculations_expiry_idx ON phis.tax_calculations (expires_at);
+
+-- The ledger: every recorded sale and reversal (`PhisTaxTransaction` in `record`), whatever engine computed
+-- it. `mode` `test` never reaches the report. Amounts are magnitudes; the kind says the direction. Kept ten
+-- years after the end of the year posted (`retain_until`, MWSTG art. 70, art. 369k VAT Directive). It names no
+-- account, so deleting a person's account leaves nothing to detach.
+CREATE TABLE IF NOT EXISTS phis.tax_transactions (
+  id UUID PRIMARY KEY,
+  site_id SMALLINT NOT NULL REFERENCES phis.sites(id) ON DELETE RESTRICT,
+  consumer_addon_id VARCHAR(255) NOT NULL REFERENCES phis.server_addons(addon_id) ON DELETE RESTRICT,
+  profile_key VARCHAR(64) NOT NULL,
+  provider_key VARCHAR(255) NOT NULL,
+  kind VARCHAR(8) NOT NULL CHECK (kind IN ('sale','reversal')),
+  mode VARCHAR(4) NOT NULL CHECK (mode IN ('test','live')),
+  reference VARCHAR(255) NOT NULL,
+  calculation_id UUID NULL UNIQUE REFERENCES phis.tax_calculations(id) ON DELETE RESTRICT,
+  reverses_id UUID NULL REFERENCES phis.tax_transactions(id) ON DELETE RESTRICT,
+  -- A reversal's mode at the engine: `full` (the first and only one, of everything) or `partial`.
+  reversal_mode VARCHAR(7) NULL CHECK (reversal_mode IN ('full','partial')),
+  posted_at TIMESTAMPTZ NOT NULL,
+  currency CHAR(3) NOT NULL,
+  basis VARCHAR(5) NOT NULL CHECK (basis IN ('final','net')),
+  base_minor BIGINT NOT NULL CHECK (base_minor >= 0),
+  tax_minor BIGINT NOT NULL CHECK (tax_minor >= 0),
+  total_minor BIGINT NOT NULL,
+  flags SMALLINT NOT NULL DEFAULT 0 CHECK (flags BETWEEN 0 AND 3),
+  tax_id_check_id UUID NULL REFERENCES phis.tax_id_checks(id) ON DELETE RESTRICT,
+  payment_id UUID NULL REFERENCES phis.payments(id) ON DELETE RESTRICT,
+  refund_id UUID NULL REFERENCES phis.payment_refunds(id) ON DELETE RESTRICT,
+  binding JSONB NULL,
+  record JSONB NOT NULL,
+  retain_until DATE NOT NULL,
+  created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+  FOREIGN KEY (site_id, profile_key) REFERENCES phis.tax_profiles(site_id, key) ON DELETE RESTRICT,
+  CHECK (record->>'id' = id::text),
+  CONSTRAINT tax_transactions_subject_check CHECK ((kind = 'sale') = (calculation_id IS NOT NULL)
+    AND (kind = 'reversal') = (reverses_id IS NOT NULL) AND (kind = 'reversal') = (reversal_mode IS NOT NULL)),
+  CONSTRAINT tax_transactions_total_check CHECK (total_minor = base_minor + CASE basis WHEN 'net' THEN tax_minor ELSE 0 END),
+  CONSTRAINT tax_transactions_refund_check CHECK (refund_id IS NULL OR (payment_id IS NOT NULL AND kind = 'reversal'))
+);
+CREATE INDEX IF NOT EXISTS tax_transactions_reference_idx ON phis.tax_transactions (site_id, consumer_addon_id, reference, created_at);
+CREATE INDEX IF NOT EXISTS tax_transactions_reverses_idx ON phis.tax_transactions (reverses_id) WHERE reverses_id IS NOT NULL;
+CREATE INDEX IF NOT EXISTS tax_transactions_posted_idx ON phis.tax_transactions (site_id, posted_at, id);
+
+-- A transaction's lines, what the report sums: per line its amount in the transaction's basis, tax, rate
+-- (times 1000), jurisdiction and taxability, and for the rates engine the row it took. A reversal's line
+-- names its sale's line by `reference`.
+CREATE TABLE IF NOT EXISTS phis.tax_transaction_lines (
+  transaction_id UUID NOT NULL REFERENCES phis.tax_transactions(id) ON DELETE RESTRICT,
+  position SMALLINT NOT NULL CHECK (position >= 0),
+  reference VARCHAR(255) NOT NULL,
+  category VARCHAR(16) NOT NULL,
+  amount_minor BIGINT NOT NULL CHECK (amount_minor >= 0),
+  tax_minor BIGINT NOT NULL CHECK (tax_minor >= 0),
+  rate_milli INT NULL CHECK (rate_milli BETWEEN 0 AND 100000),
+  jurisdiction VARCHAR(16) NULL,
+  taxability VARCHAR(16) NOT NULL CHECK (taxability IN ('taxable','zero-rated','exempt','outside-scope','reverse-charge','not-registered')),
+  rate_id UUID NULL REFERENCES phis.tax_rates(id) ON DELETE RESTRICT,
+  PRIMARY KEY (transaction_id, position),
+  UNIQUE (transaction_id, reference)
+);
+
+-- Durable `record` and `reverse` operations (TAXES.md, idempotency): the request under the consumer's key, the
+-- reserved transaction id, the command sent to a tax service with its one provider idempotency key, and the
+-- outcome. The rates engine records inside Core's own transaction, so its operations are never indeterminate.
+-- `command` of a reversal holds Core's split per line, which the next reversal counts while this one is open.
+CREATE TABLE IF NOT EXISTS phis.tax_operations (
+  id UUID PRIMARY KEY,
+  site_id SMALLINT NOT NULL REFERENCES phis.sites(id) ON DELETE RESTRICT,
+  consumer_addon_id VARCHAR(255) NOT NULL REFERENCES phis.server_addons(addon_id) ON DELETE RESTRICT,
+  profile_key VARCHAR(64) NOT NULL,
+  action VARCHAR(8) NOT NULL CHECK (action IN ('record','reverse')),
+  idempotency_key VARCHAR(255) NOT NULL,
+  request JSONB NOT NULL,
+  transaction_id UUID NOT NULL UNIQUE,
+  calculation_id UUID NULL REFERENCES phis.tax_calculations(id) ON DELETE RESTRICT,
+  reverses_id UUID NULL REFERENCES phis.tax_transactions(id) ON DELETE RESTRICT,
+  command JSONB NOT NULL,
+  provider_idempotency_key VARCHAR(255) NOT NULL,
+  state VARCHAR(16) NOT NULL CHECK (state IN ('reserved','pending','succeeded','failed','indeterminate')),
+  error_code VARCHAR(40) NULL,
+  binding JSONB NULL,
+  created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+  updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+  FOREIGN KEY (site_id, profile_key) REFERENCES phis.tax_profiles(site_id, key) ON DELETE RESTRICT,
+  UNIQUE (site_id, consumer_addon_id, action, idempotency_key),
+  CONSTRAINT tax_operations_subject_check CHECK ((action = 'record') = (calculation_id IS NOT NULL)
+    AND (action = 'reverse') = (reverses_id IS NOT NULL))
+);
+-- One calculation records once: one operation that has not failed.
+CREATE UNIQUE INDEX IF NOT EXISTS tax_operations_record_once_idx
+  ON phis.tax_operations (calculation_id) WHERE action = 'record' AND state <> 'failed';
+CREATE INDEX IF NOT EXISTS tax_operations_reversals_idx ON phis.tax_operations (reverses_id) WHERE reverses_id IS NOT NULL;
+CREATE INDEX IF NOT EXISTS tax_operations_unresolved_idx ON phis.tax_operations (updated_at)
+  WHERE state IN ('reserved','pending','indeterminate');
+
 CREATE TABLE IF NOT EXISTS phis.addon_event_outbox (
   id BIGSERIAL PRIMARY KEY,
   site_id SMALLINT NOT NULL REFERENCES phis.sites(id) ON DELETE CASCADE,

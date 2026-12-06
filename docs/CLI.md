@@ -34,6 +34,8 @@ For a first installation, read [INSTALL.md](./INSTALL.md) instead; it runs these
 - [Payment profiles](#payment-profiles)
 - [Products](#products)
 - [Entitlements](#entitlements)
+- [Billing](#billing)
+- [Tax profiles and rates](#tax-profiles-and-rates)
 
 ## Running the CLI
 
@@ -142,9 +144,9 @@ server keeps the old values for up to four hours.
 | --- | --- |
 | An administrative database connection, passed in | `db bootstrap` — it creates what every row below already expects to exist |
 | Configuration files only | `config`, `operator`, `secret init-key`, `module list`, `module media sync|list|bind` and `module products sync|list` with `--path` (the Site's files and a running Core, no database), `addon list|check|install|upgrade|enable|disable|remove|forget`, `site config set|add|del` (also read the Site row, so a database), `licenses check` |
-| `database.uri` (serving role) | `schema check|apply`, all `site` commands except `config set|add|del`, `init|reconcile|update`, `module add|del|sync|check` (`check` reads the taken product proposals), `module media sync|list|bind` and `module products sync|list` without `--path` (only to find the Site's directory), `addon reconcile|site|config|role|owner|storage|job`, `storage`, `secret set|check|list|del`, `auth`, `media check`, `page list|reset`, `translations usage|status|export|import`, `maintain`, `payment profile`, `instance` |
+| `database.uri` (serving role) | `schema check|apply`, all `site` commands except `config set|add|del`, `init|reconcile|update`, `module add|del|sync|check` (`check` reads the taken product proposals), `module media sync|list|bind` and `module products sync|list` without `--path` (only to find the Site's directory), `addon reconcile|site|config|role|owner|storage|job`, `storage`, `secret set|check|list|del`, `auth`, `media check`, `page list|reset`, `translations usage|status|export|import`, `maintain`, `payment profile`, `tax`, `instance` |
 | `database.migrationUri` (migration role) | `schema drop --force`, `addon migrate`, `addon purge` |
-| `secrets.encryptionKey` | `secret set|check`, `auth import-secrets`, `storage` commands that reach a Provider credential, `addon purge` and `addon storage --sweep|--recount` on a Site with an external store, `payment profile probe|enable` and `maintain --task payments` (they reach the Provider's credential) |
+| `secrets.encryptionKey` | `secret set|check`, `auth import-secrets`, `storage` commands that reach a Provider credential, `addon purge` and `addon storage --sweep|--recount` on a Site with an external store, `payment profile probe|enable`, `tax profile probe|enable`, `tax sources add|probe|sync` and `tax rates import` of an Add-on that needs credentials, and `maintain --task payments` (they reach the Provider's credential) |
 | `api.internalToken` | `init` (copied into the Site), `site check` (running Site), `addon job`, `addon command` and `mail drain` (running server) |
 | The Site's `config/site-runtime.json` (`phis.apiBaseUrl`, `phis.internalToken`) and a running Core | `module media sync|list|bind`, `module products sync|list`, and `update` when an installed package declares media (or proposes products and `--as` is given) |
 
@@ -1806,3 +1808,62 @@ phis billing documents retry --site demo --id <document id>
 - `documents list` shows the newest documents (`--failed`: those whose fetching from the Provider was given
   up); `documents retry` makes a failed Provider's document `pending` again and starts its collection task
   over -- the server's job `payments.records.collect` asks the Provider at its next run.
+
+## Tax profiles and rates
+
+Core calculates, records and reverses the tax of a sale (`taxes:v1`, [TAXES.md](../TAXES.md)). `phis tax` sets
+up tax profiles and their grants, keeps a rates profile's registrations and rate table (every change proposed
+and confirmed, the operator being the person who decides), orders the Site's rate sources, and reads the
+ledger. `--site <site key>` is required on every subcommand. A tax service's or rate source's credential is read
+as a payment Provider's is (`secrets.encryptionKey`).
+
+```bash
+# A rates profile of Core's own engine: live, no credentials, no Add-on.
+echo '{"key":"rates","providerKey":"@phis/server/taxes/rates","mode":"live","homeCountry":"CH"}' > /protected/path/rates.json
+phis tax profile add --site demo --file /protected/path/rates.json
+phis tax registrations add --site demo --profile rates --jurisdictions CH --kind domestic --tax-id "CHE-123.456.788 MWST" --from 2024-01-01
+phis tax rates propose --site demo --profile rates --kind open --country CH --category '*' --taxability taxable --rate 8.1 \
+  --jurisdiction CH --label MWST --from 2024-01-01 --flags sourced
+phis tax rates confirm --site demo --change <change id>
+phis tax profile enable --site demo --key rates
+phis tax profile grant --site demo --key rates --addon @phis/shop --operations calculate,record,reverse,read
+
+phis tax rates list --site demo --profile rates [--on 2026-06-01 | --all]
+phis tax rates propose --site demo --profile rates --kind replace --row <row id> --from 2027-01-01 --rate 8.5
+phis tax rates propose --site demo --profile rates --kind close --row <row id> --to 2026-12-31
+phis tax rates changes --site demo [--profile rates] [--state proposed]
+phis tax rates reject --site demo --change <change id> --reason "Not yet in force"
+
+# Rate sources: Add-ons of the service kind tax-rates, in one order per Site.
+phis tax sources add --site demo --key tedb --provider @acme/tedb/rates [--credentials token=<reference>] [--position 1] [--accept-billed]
+phis tax sources order --site demo --keys tedb,stripe
+phis tax sources schedule --site demo --every-days 7
+phis tax sources sync --site demo
+phis tax rates import --site demo --profile rates --source tedb --preset eu-oss [--from 2026-01-01] [--sourced] [--yes]
+
+phis tax journal --site demo [--profile rates] [--from 2026-01-01] [--to 2026-03-31] [--test]
+phis tax report --site demo --from 2026-01-01 --to 2026-03-31 [--profile rates] [--csv]
+```
+
+- `profile add|set` takes a JSON file `{ key, providerKey, mode, homeCountry, credentialReferences? }`. A tax
+  service's `providerKey` is one an installed Add-on declares under `@phis/server/service/taxes`, its references
+  point into that Add-on's Site secrets. Another engine, account or mode is a new profile; `set` raises the
+  revision and disables the profile. `probe` records what the engine declares (a rates profile: what its table
+  says), `enable` probes and checks every ready instance serves `taxes:v1`, `disable` stops new calculations,
+  `retire` is for good -- both still reverse their transactions.
+- `profile grant` names the operations (`calculate` includes `validateTaxId`) and, with `--refresh-roles`,
+  `--refresh-jobs` and `--refresh-events`, who may refresh the profile's features; the Add-on must require
+  `taxes:v1`. `revoke` takes the grant back.
+- A taxable row needs a registration of its jurisdiction on all its dates; one registration per jurisdiction (an
+  OSS registration: one per member state, `--jurisdictions` takes a list). `registrations end` is refused while a
+  taxable row depends on it.
+- Nothing of the table changes on `propose`. `confirm` applies the change (`--from` corrects the date): `replace`
+  closes the row the day before and opens the new one; a change that lies in the past says how many sales were
+  recorded at the old row since. Rows are never edited and never deleted. `--flags` names `reverse-charge` and
+  `sourced` (`none` clears them on `replace`).
+- `sources add` probes the source first; a source that bills each question is added only with `--accept-billed`,
+  after the line that says how many jurisdiction-and-category pairs a run asks. `sync` is "Check now": the
+  server's job `taxes.rates.sync` asks on the schedule. Differences become proposals; `rates changes --state
+  proposed` lists them. `rates import` shows a preset's rows and writes them only with `--yes`.
+- `journal` lists live transactions newest first (`--test` the test ones); `report` sums the live ledger per
+  profile, jurisdiction, rate, currency and taxability, sales and reversals apart, in the sale's currency.
