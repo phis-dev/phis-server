@@ -46,7 +46,9 @@ Every route handler, with the access it checks, is listed in the generated
 - PostgreSQL. The schema is `scripts/sql/001_create_phis.pgsql`, applied by `phis schema apply` or by
   the setup pages.
 - Next.js 16 (`next` is a dependency of this package).
-- In the workspace, pnpm with the workspace root `pnpm-lock.yaml`.
+- In the workspace, pnpm with the workspace root `pnpm-lock.yaml`. Node 26 is the development and release
+  line (the minimum stays 24.21.0). Corepack is no longer bundled with Node 25 and later; install it
+  separately with `npm install -g corepack@0.37.0`.
 
 ## Configuration
 

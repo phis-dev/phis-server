@@ -35,20 +35,27 @@ env:
   APT_SIGNING_FINGERPRINT: B4F38F4BF95F0E3136F3F469F951822510323749
 
 jobs:
+  # Node 26 is the line releases are built and tested on; 24.21.0 is the minimum `engines` states, and
+  # this runs the same checks on it, so the minimum is proven and not only claimed.
   check:
+    name: check (Node ${{ matrix.node }})
     runs-on: ubuntu-24.04
+    strategy:
+      fail-fast: false
+      matrix:
+        node: ["26.14.0", "24.21.0"]
     steps:
       - uses: actions/checkout@v5
 
       - uses: actions/setup-node@v5
         with:
-          # The latest 24, not a pinned one: releases before 24.21 hold on to finished React Flight
-          # renders and run out of memory under load, which is what `engines` states as the minimum.
-          node-version: 24
+          # Releases before 24.21 hold on to finished React Flight renders and run out of memory under
+          # load, which is what `engines` states as the minimum; the matrix covers it and the main line.
+          node-version: ${{ matrix.node }}
 
-      - uses: pnpm/action-setup@v4
+      - uses: pnpm/action-setup@v6.1.1
         with:
-          version: 11
+          version: 12.26.0
 
       # The package is named after the tag twice, by `package.json` and by `debian/changelog`, so the tag is
       # checked against both. A Debian package whose changelog disagrees installs under a version that is not
@@ -107,11 +114,11 @@ jobs:
 
       - uses: actions/setup-node@v5
         with:
-          node-version: 24
+          node-version: '26.14.0'
 
-      - uses: pnpm/action-setup@v4
+      - uses: pnpm/action-setup@v6.1.1
         with:
-          version: 11
+          version: 12.26.0
 
       - name: Install as a package of its own
         run: |

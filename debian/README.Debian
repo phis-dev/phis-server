@@ -15,7 +15,8 @@ the installation guide, step 2, which the package carries as
 https://github.com/phis-dev/phis-server/blob/main/docs/INSTALL.md.
 
 Node 24.21 or later comes from NodeSource: neither trixie nor noble carries it
-in its own archive.
+in its own archive. Node 26 (NodeSource `node_26.x`) is recommended, the line releases are
+built and tested on; 24.21 stays the minimum.
 
 Install layout
 --------------

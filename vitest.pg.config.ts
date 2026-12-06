@@ -23,7 +23,7 @@ export default defineConfig({
     exclude: ["**/node_modules/**", "**/dist/**", "**/.next/**"],
     fileParallelism: false,
     pool: "threads",
-    poolOptions: { threads: { singleThread: true } },
+    maxWorkers: 1,
     testTimeout: 20_000,
     hookTimeout: 20_000,
   },

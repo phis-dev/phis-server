@@ -19,12 +19,12 @@ jobs:
 
       - uses: actions/setup-node@v5
         with:
-          # As release.yml: the latest 24, which `engines` requires (24.21 or later).
-          node-version: 24
+          # As release.yml: the main line, Node 26 (`engines` requires 24.21 or later).
+          node-version: '26.14.0'
 
-      - uses: pnpm/action-setup@v4
+      - uses: pnpm/action-setup@v6.1.1
         with:
-          version: 11
+          version: 12.26.0
 
       # WiX v5 is a .NET tool. The SDK is set up explicitly rather than taken from whatever the image has.
       - uses: actions/setup-dotnet@v4

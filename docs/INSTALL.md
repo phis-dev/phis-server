@@ -63,9 +63,10 @@ The sections below are the same installation step by step, and what a host witho
   under React Flight rendering and run out of memory under load. `@phis/server` declares
   `"engines": {"node": ">=24.21.0"}`, a generated Site the same, the Debian package depends on
   `nodejs (>= 24.21.0)`, and the server's setup page fails its Node check below that. Neither Debian 13
-  (trixie) nor Ubuntu 24.04 (noble) ships Node 24 in its own archive; install it from
+  (trixie) nor Ubuntu 24.04 (noble) ships Node 24 or later in its own archive; install it from
   [NodeSource](https://github.com/nodesource/distributions) first, whose `nodejs` package satisfies that
-  dependency. Without it `apt install phis` stops on the unmet dependency, because noble's own `nodejs`
+  dependency. Node 26 is the recommended line (NodeSource `node_26.x`, which releases are built and
+  tested on); 24.21 stays the minimum and is tested as well. Without it `apt install phis` stops on the unmet dependency, because noble's own `nodejs`
   is 18; a host whose NodeSource Node is older than 24.21 gets it upgraded along with the package, and
   services already running on the old Node keep it until they restart.
 - **No package manager for the server itself** when it is installed from the Debian package or the
