@@ -18,6 +18,7 @@ import { PHI_SITE_SERVER_ADDON_FLAG_REQUESTED_ENABLED, PHIS_ADDON_FLAG_GLOBALLY_
 import { PhisMediaSpaceKind } from "../lib/constants/media-space-kinds.ts";
 import { withPoolTransaction } from "../lib/db-transaction.ts";
 import { splitPhisProductId, type PhisNormalizedProductDraft } from "../lib/addons/product-draft.ts";
+import { PhisProductError } from "../lib/addons/product-error.ts";
 import { computePhiMessageHash, ensurePhiSiteMessageId } from "./translation-message.mts";
 import { PhiCmsReferenceSourceKind } from "./site-revision-pointers.mts";
 import { buildTranslationContext } from "../lib/translation-context.ts";
@@ -107,8 +108,11 @@ export type PhisProductMedia = {
   readonly contentType: string;
 };
 
-/** A rule the product directory enforces; the message says which, for the Add-on or the operator. */
-export class PhisProductRuleError extends Error {}
+/**
+ * A rule the product directory enforces; the message says which, for the Add-on or the operator, and the
+ * code says it to an Add-on (`products:v1`, `PhisProductErrorCode`).
+ */
+export class PhisProductRuleError extends PhisProductError {}
 
 const FLAG = PHIS_PRODUCT_FLAG;
 
@@ -429,7 +433,7 @@ async function assertProductLinkPage(db: DbQueryable, siteId: number, link: Phis
     `SELECT 1 FROM phis.site_page_scopes WHERE id = $1 AND site_id = $2 FOR KEY SHARE`,
     [page.pageScopeId, siteId],
   );
-  if ((rowCount ?? 0) === 0) throw new PhisProductRuleError("`link.target` names no Page of this Site.");
+  if ((rowCount ?? 0) === 0) throw new PhisProductRuleError("invalid_input", "`link.target` names no Page of this Site.");
 }
 
 /** Where a product's button sits in its index row, as the other sources name a location (REFERENCES.md). */
@@ -619,7 +623,7 @@ function encodeCursor(id: number) {
 function decodeCursor(cursor: string | null) {
   if (cursor === null) return 0;
   const text = cursor.startsWith(CURSOR_PREFIX) ? Buffer.from(cursor.slice(CURSOR_PREFIX.length), "base64url").toString() : "";
-  if (!/^\d{1,9}$/.test(text)) throw new PhisProductRuleError("The cursor is not one this directory handed out.");
+  if (!/^\d{1,9}$/.test(text)) throw new PhisProductRuleError("invalid_input", "The cursor is not one this directory handed out.");
   return Number(text);
 }
 
@@ -656,7 +660,7 @@ async function assertParts(db: DbQueryable, siteId: number, ownId: PhisProductId
   );
   const present = new Set(found.map((row) => row.id));
   const missing = parts.find((part) => !present.has(part));
-  if (missing) throw new PhisProductRuleError(`${missing} is not a product of this Site; a part is a product that exists.`);
+  if (missing) throw new PhisProductRuleError("not_found", `${missing} is not a product of this Site; a part is a product that exists.`);
   // The pending parts of a product count as well: they are what it becomes at its release.
   const { rows: circle } = await db.query(
     `WITH RECURSIVE reach(id) AS (
@@ -670,7 +674,7 @@ async function assertParts(db: DbQueryable, siteId: number, ownId: PhisProductId
      SELECT 1 FROM reach WHERE id = $2 LIMIT 1`,
     [siteId, ownId, parts],
   );
-  if (circle.length > 0) throw new PhisProductRuleError(`${ownId} would contain itself through its parts.`);
+  if (circle.length > 0) throw new PhisProductRuleError("invalid_input", `${ownId} would contain itself through its parts.`);
 }
 
 async function isNamedByEntitlement(db: DbQueryable, siteId: number, id: PhisProductId) {
@@ -714,10 +718,11 @@ async function assertProductImage(db: DbQueryable, siteId: number, supplier: str
     [assetId, siteId],
   );
   const asset = rows[0];
-  if (!asset) throw new PhisProductRuleError(`Asset ${assetId} is not an Asset of this Site.`);
+  if (!asset) throw new PhisProductRuleError("invalid_input", `Asset ${assetId} is not an Asset of this Site.`);
   const inReach = asset.kind === PhisMediaSpaceKind.Site || (asset.kind === PhisMediaSpaceKind.Addon && asset.addon_id === supplier);
   if (asset.lifecycle_status !== PhiMediaLifecycleStatus.Ready || asset.delivery_policy !== PhiMediaDeliveryPolicy.Public || !inReach) {
     throw new PhisProductRuleError(
+      "invalid_input",
       `Asset ${assetId} cannot be a product's ${use}: a visitor is served only an Asset that is ready, delivered publicly, and in the Site's Space or the supplier's own Add-on Space.`,
     );
   }
@@ -785,11 +790,11 @@ export async function registerProduct(pool: Pool, input: {
     }
 
     if (row.publisher !== draft.publisher) {
-      throw new PhisProductRuleError(`${id} has a publisher of its own that does not change; register another product instead.`);
+      throw new PhisProductRuleError("invalid_state", `${id} has a publisher of its own that does not change; register another product instead.`);
     }
     const counted = (row.flags & FLAG.Counted) !== 0;
     if (counted !== ((draft.flags & PhisProductFlag.Counted) !== 0) && await isNamedByEntitlement(client, siteId, id)) {
-      throw new PhisProductRuleError(`${id} is named by an entitlement; whether it counts is fixed.`);
+      throw new PhisProductRuleError("invalid_state", `${id} is named by an entitlement; whether it counts is fixed.`);
     }
     const current = termsInForce(row);
     const asked: PhisProductReleasedTerms = {
@@ -914,9 +919,9 @@ export async function setProductState(pool: Pool, input: {
   return withPoolTransaction(pool, async (client) => {
     const row = await selectRow(client, input.siteId, id, true);
     if (!row) return null;
-    if (row.state === "locked") throw new PhisProductRuleError(`${id} is locked; only the Site operator moves it.`);
+    if (row.state === "locked") throw new PhisProductRuleError("invalid_state", `${id} is locked; only the Site operator moves it.`);
     if (input.state === "active" && row.publisher !== null && (row.flags & FLAG.Released) === 0) {
-      throw new PhisProductRuleError(`${id} is a publisher's product that the Site operator has not released; it cannot be active yet.`);
+      throw new PhisProductRuleError("invalid_state", `${id} is a publisher's product that the Site operator has not released; it cannot be active yet.`);
     }
     if (row.state !== input.state) {
       await writeState(client, { siteId: input.siteId, row, state: input.state, listeners: input.listeners });
@@ -1003,10 +1008,11 @@ export async function releaseProduct(pool: Pool, input: {
     if (!row) return null;
     if (input.expectedVersion !== undefined && row.version !== input.expectedVersion) {
       throw new PhisProductRuleError(
+        "conflict",
         `${input.productId} is at version ${row.version}, not ${input.expectedVersion}: it changed since it was read; read it again before releasing.`,
       );
     }
-    if (row.publisher === null) throw new PhisProductRuleError(`${input.productId} is the Site's own product and needs no release.`);
+    if (row.publisher === null) throw new PhisProductRuleError("invalid_state", `${input.productId} is the Site's own product and needs no release.`);
     const released = (row.flags & FLAG.Released) !== 0;
     const pending = row.pending_terms;
     if (released && !pending) return { product: (await readProduct(client, input.siteId, input.productId))!, outcome: "unchanged" as const };

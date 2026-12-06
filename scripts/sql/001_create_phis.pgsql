@@ -368,17 +368,17 @@ CREATE TABLE IF NOT EXISTS phis.site_cdn_file_origins (
   origin SMALLINT NOT NULL,
   addon_id VARCHAR(255) NULL,
   actor_user_id INT NULL REFERENCES phis.user_accounts(id) ON DELETE SET NULL,
-  -- What an Add-on's file was fetched from, or links to.
+  -- What an Add-on's file was fetched from, or links to; null for bytes it put itself (`cdn-publish:v1` put).
   source_url TEXT NULL,
   CONSTRAINT site_cdn_file_origins_origin_check CHECK (
     (origin = 1 AND addon_id IS NULL AND source_url IS NULL) OR
     (origin = 2 AND addon_id IS NULL AND source_url IS NULL) OR
-    (origin = 3 AND addon_id IS NOT NULL AND actor_user_id IS NULL AND source_url IS NOT NULL)
+    (origin = 3 AND addon_id IS NOT NULL AND actor_user_id IS NULL)
   )
 );
 
 -- An upload into the CDN that is not finished: a Maintainer's from the CDN page (origin 2) and an
--- Add-on's import (origin 3) alike. The CLI keeps its own resume state beside the stage.
+-- Add-on's import or put (origin 3, source_url null for a put) alike. The CLI keeps its own resume state beside the stage.
 -- status: 1 pending, 2 uploading, 3 hashing, 4 published, 5 failed, 6 aborted; below 4 is open and holds
 -- a reservation of size_bytes in the Site Space.
 CREATE TABLE IF NOT EXISTS phis.site_cdn_uploads (
@@ -416,7 +416,7 @@ CREATE TABLE IF NOT EXISTS phis.site_cdn_uploads (
   CONSTRAINT site_cdn_uploads_sha256_check CHECK (expected_sha256 IS NULL OR expected_sha256 ~ '^[0-9a-f]{64}$'),
   CONSTRAINT site_cdn_uploads_origin_check CHECK (
     (origin = 2 AND addon_id IS NULL AND source_url IS NULL AND part_sha256 IS NOT NULL) OR
-    (origin = 3 AND addon_id IS NOT NULL AND actor_user_id IS NULL AND source_url IS NOT NULL AND part_sha256 IS NULL)
+    (origin = 3 AND addon_id IS NOT NULL AND actor_user_id IS NULL AND part_sha256 IS NULL)
   )
 );
 

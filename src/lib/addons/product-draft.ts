@@ -9,6 +9,7 @@ import {
 } from "@phis/contracts/products";
 
 import { resolvePhiLocaleBase, resolvePhiLocaleCapability } from "../locale.ts";
+import { PhisProductError } from "./product-error.ts";
 
 /**
  * What a product's draft has to be, judged without the database.
@@ -33,7 +34,12 @@ const SALES: readonly PhisProductSale[] = ["own", "referral", "payout"];
 /** The bits of `PhisProductFlag` a supplier states in a draft; `Supplied` and `Released` are Core's. */
 export const PHIS_PRODUCT_DRAFT_FLAG_MASK = PhisProductFlag.Counted | PhisProductFlag.AccountRequired | PhisProductFlag.Free;
 
-export class PhisProductDraftError extends Error {}
+/** A draft that is not of the contract's shape: always `invalid_input`. */
+export class PhisProductDraftError extends PhisProductError {
+  constructor(message: string) {
+    super("invalid_input", message);
+  }
+}
 
 /**
  * Whether a string is a product id by its grammar and within `PHIS_PRODUCT_ID_MAX`, the length Core holds a

@@ -29,7 +29,8 @@ vi.mock("@/lib/media-response", async (importOriginal) => ({
   ...(await importOriginal<typeof import("@/lib/media-response")>()),
   resolvePhiMediaDeliveryUrl: (asset: { id: number; deliveryRevision: number }) => `/api/site/media/${asset.id}/content?r=${asset.deliveryRevision}`,
 }));
-vi.mock("@/db/products.mts", () => ({
+vi.mock("@/db/products.mts", async () => ({
+  PhisProductRuleError: (await import("./product-error.ts")).PhisProductError,
   PHIS_PRODUCT_TEXT_FIELDS: ["title", "summary", "description", "link_label"],
   phisProductTextContext: (id: number, field: string) => `product ${id} ${field === "link_label" ? "link label" : field}`,
   listProducts: (_pool: unknown, input: Record<string, unknown>) => state.list(input),
@@ -40,7 +41,9 @@ vi.mock("@/db/products.mts", () => ({
   annotateProduct: (_pool: unknown, input: Record<string, unknown>) => state.annotate(input),
 }));
 
-import { PhisProductText } from "@phis/contracts/products";
+import { PhisProductText, isPhisProductError } from "@phis/contracts/products";
+
+import { PhisProductRuleError } from "@/db/products.mts";
 
 import { buildPhisAddonProductsCapability, listPhisProductListeners } from "./products-capability.ts";
 
@@ -71,6 +74,27 @@ describe("products capability", () => {
     await expect(hook.annotate({ id: "@acme/licenses:pro", data: {} })).rejects.toThrow(/unverified hook/);
     for (const call of [state.register, state.setState, state.remove, state.annotate]) expect(call).not.toHaveBeenCalled();
     expect(state.deliver).not.toHaveBeenCalled();
+  });
+
+  it("throws every refusal as a PhisProductError with the contract's code, the directory's rules included", async () => {
+    const code = async (call: Promise<unknown>) => {
+      try {
+        await call;
+        return "resolved";
+      } catch (error) {
+        return isPhisProductError(error) ? error.code : "not-a-refusal";
+      }
+    };
+    expect(await code(capability({ unauthenticated: true }).register({ key: "pro", type: "a", title: "t", summary: "" }))).toBe("forbidden");
+    expect(await code(capability().setState({ key: "pro", state: "locked" as never }))).toBe("forbidden");
+    expect(await code(capability().setState({ key: "pro", state: "gone" as never }))).toBe("invalid_input");
+    expect(await code(capability().list({ limit: 0 }))).toBe("invalid_input");
+    expect(await code(capability().register({ key: "Pro", type: "a", title: "t", summary: "" }))).toBe("invalid_input");
+    expect(await code(capability().annotate({ id: "@acme/licenses:pro", data: [] as never }))).toBe("invalid_input");
+    state.setState.mockRejectedValueOnce(new PhisProductRuleError("invalid_state", "@acme/licenses:pro is locked; only the Site operator moves it."));
+    expect(await code(capability().setState({ key: "pro", state: "active" }))).toBe("invalid_state");
+    state.register.mockRejectedValueOnce(new Error("connection terminated"));
+    expect(await code(capability().register({ key: "pro", type: "a", title: "t", summary: "" }))).toBe("not-a-refusal");
   });
 
   describe("an unverified hook reading the catalogue", () => {

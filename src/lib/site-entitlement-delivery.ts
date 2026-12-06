@@ -64,7 +64,7 @@ export async function answerSiteEntitlementDelivery(request: NextRequest, contex
   if (entry === null) return refuse(404, "entitlement_not_found");
   if (entry === "not-part") return refuse(400, "product is neither the entry's product nor a part of its bundle.");
   // Staff are never refused by the claim rule; the answer is typed for Add-ons too.
-  if (entry === "forbidden") return refuse(403, "forbidden");
+  if (entry === "forbidden" || entry === "claimed" || entry === "no-product") return refuse(403, "forbidden");
   schedulePhisAddonEventDelivery(context.site.id);
   logRuntimeEvent("info", "site.entitlements.delivery", {
     siteKey: context.site.key,

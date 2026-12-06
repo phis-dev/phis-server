@@ -308,7 +308,7 @@ Contract:
 - Index `(site_id, name, published_at DESC)`
 
 Contract:
-- The catalogue of the Site's CDN: every file offered under the Site's name, copied into the bucket or linked to its source. Written only by the pipeline (`src/lib/cdn-publish.mts`) -- `phis cdn publish`, `phis cdn check --adopt` and the CDN page's adopt after the object is in the bucket, a Maintainer's upload after it is hashed from the bucket, an Add-on's import (`cdn-publish:v1.import`) after its bytes matched and its link (`cdn-publish:v1.link`) -- always together with its `site_cdn_file_origins` row. Read by `@phis/server/cdn:v1` and the CDN page.
+- The catalogue of the Site's CDN: every file offered under the Site's name, copied into the bucket or linked to its source. Written only by the pipeline (`src/lib/cdn-publish.mts`) -- `phis cdn publish`, `phis cdn check --adopt` and the CDN page's adopt after the object is in the bucket, a Maintainer's upload after it is hashed from the bucket, an Add-on's import (`cdn-publish:v1.import`) after its bytes matched, its link (`cdn-publish:v1.link`) and its put (`cdn-publish:v1.put`) after the bytes are in the bucket -- always together with its `site_cdn_file_origins` row. Read by `@phis/server/cdn:v1` and the CDN page.
 - A key is written once: a row is never deleted while the CDN stays attached, so a withdrawn or deleted key stays taken.
 - `flags`, three parts in one word (`src/lib/cdn-core.ts`):
   - bits 0-7, the state: `1` Withdrawn (not offered, read as null by `cdn:v1`), `2` Deleted (withdrawn and the bytes removed from the bucket; for a link, withdrawn and the entry kept; always with Withdrawn), `4` Linked (the bytes are not in the bucket and never were: `site_cdn_file_origins.source_url` is where they are);
@@ -323,7 +323,7 @@ Contract:
 - `file_id BIGINT PRIMARY KEY REFERENCES phis.site_cdn_files(id) ON DELETE CASCADE`
 - `origin SMALLINT NOT NULL` -- `PhisCdnFileOrigin`: `1` cli (`phis cdn publish`, an adopt), `2` upload (a Maintainer on the CDN page), `3` addon (`cdn-publish:v1`)
 - `addon_id VARCHAR(255) NULL`, `actor_user_id INT NULL REFERENCES phis.user_accounts(id) ON DELETE SET NULL`, `source_url TEXT NULL`
-- CHECK: origin 1 and 2 have neither `addon_id` nor `source_url`; origin 3 has both and no `actor_user_id`
+- CHECK: origin 1 and 2 have neither `addon_id` nor `source_url`; origin 3 has `addon_id` and no `actor_user_id`, and `source_url` except for a put (bytes the Add-on generated have no address)
 
 Contract:
 - Where a catalogued file came from, one row per file, written in the statement that writes the file. The name binding of `cdn-publish:v1` reads it: an Add-on publishes only under a name whose every file is `origin = 3` with its own `addon_id`.
@@ -336,7 +336,7 @@ Contract:
 - `size_bytes BIGINT NOT NULL`, `content_type VARCHAR(255) NOT NULL`, `part_size_bytes BIGINT NOT NULL` (CHECK both positive)
 - `part_sha256 JSONB NULL` (a browser upload's digest per part), `expected_sha256 CHAR(64) NULL` (an import's, as its source stated it)
 - `file_flags INT NOT NULL DEFAULT 0` -- the platform bits the file is recorded with, laid out as in `site_cdn_files.flags`
-- `origin SMALLINT NOT NULL`, `actor_user_id INT NULL REFERENCES phis.user_accounts(id) ON DELETE SET NULL`, `addon_id VARCHAR(255) NULL`, `source_url TEXT NULL`; CHECK origin 2 with `part_sha256` and without `addon_id`/`source_url`, origin 3 with `addon_id` and `source_url`, without `actor_user_id` and `part_sha256`
+- `origin SMALLINT NOT NULL`, `actor_user_id INT NULL REFERENCES phis.user_accounts(id) ON DELETE SET NULL`, `addon_id VARCHAR(255) NULL`, `source_url TEXT NULL`; CHECK origin 2 with `part_sha256` and without `addon_id`/`source_url`, origin 3 with `addon_id` (and `source_url`, except for a put), without `actor_user_id` and `part_sha256`
 - `status SMALLINT NOT NULL` (CHECK 1-6): `1` pending, `2` uploading, `3` hashing, `4` published, `5` failed, `6` aborted
 - `provider_upload_id VARCHAR(512) NULL` (the Provider's name for a multipart assembly), `error_code VARCHAR(48) NULL`, `error_message VARCHAR(1000) NULL`
 - `heartbeat_at TIMESTAMPTZ NULL`, `expires_at TIMESTAMPTZ NOT NULL`, `created_at`, `updated_at`

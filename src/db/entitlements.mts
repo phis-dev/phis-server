@@ -22,6 +22,7 @@ import { withPoolTransaction } from "../lib/db-transaction.ts";
 import { PHIS_ENTITLEMENT_LIST_MAX, PHIS_ENTITLEMENT_SOURCE_FLAG_ALL_PRODUCTS, PHIS_PRODUCT_FLAG } from "../lib/constants/products.ts";
 import { PHI_SITE_SERVER_ADDON_FLAG_REQUESTED_ENABLED } from "../lib/constants/server-addons.ts";
 import { splitPhisProductId } from "../lib/addons/product-draft.ts";
+import { PhisEntitlementError } from "../lib/addons/entitlement-error.ts";
 import { ENTRY_PRODUCT_JOIN_SQL, claimProductDeliverer, readProductDeliverer } from "./products.mts";
 import { newEntitlementSubjectReference } from "./entitlement-subject-reference.mts";
 
@@ -510,7 +511,7 @@ export async function grantEntitlement(pool: Pool, input: {
     );
     if (!held[0] || held[0].state !== "active") return null;
     if (((held[0].flags & PHIS_PRODUCT_FLAG.Counted) !== 0) !== input.counted) {
-      throw new Error(`${input.product} changed whether it counts while the entry was written; ask again.`);
+      throw new PhisEntitlementError("conflict", `${input.product} changed whether it counts while the entry was written; ask again.`);
     }
     const replaces = input.replaces ?? null;
     if (replaces) {
@@ -571,7 +572,7 @@ export async function updateEntitlement(pool: Pool, input: {
     if (!entry) return null;
     // An entry that stays bound has no written end; its subscription decides. Unbound in the same call, it may.
     if (input.endsAt !== undefined && entry.bound && input.unbind !== true) {
-      throw new Error("An entry bound to a subscription has no written end; its subscription decides.");
+      throw new PhisEntitlementError("invalid_state", "An entry bound to a subscription has no written end; its subscription decides.");
     }
     const unbind = input.unbind === true && entry.bound;
     const setFlags = input.revoke === true ? PhisEntitlementFlag.Revoked : input.setFlags ?? 0;
@@ -623,9 +624,10 @@ export type EntitlementDeliveryReporter =
  *
  * Who may report is decided here, under the product's row lock, so two Add-ons reporting at once cannot both
  * claim it: an Add-on that claimed the product's delivery (`products.deliverer_addon_id`) reports it, and
- * every other Add-on -- the supplier included -- is `forbidden`. While nobody claimed it, its supplier reports
+ * every other Add-on -- the supplier included -- is `claimed`. While nobody claimed it, its supplier reports
  * and claims nothing, and a declaring Add-on that is not the supplier claims it by this report (owed
- * `product.changed` to `productListeners`); any other Add-on is `forbidden`. Staff always report, and claim
+ * `product.changed` to `productListeners`) -- `no-product` where the Site has no such product to claim; any
+ * other Add-on is `forbidden`. Staff always report, and claim
  * nothing. The report replaces the previous one for that entry and product, with who made it; one that
  * changes nothing is not written and owes nothing. A change owes `entitlement.changed` for the entry's
  * subject and its own product only (a report changes no answer, so no part is told). Answers the entry as
@@ -640,7 +642,7 @@ export async function reportEntitlementDelivery(pool: Pool, input: {
   reporter: EntitlementDeliveryReporter;
   listeners: readonly string[];
   productListeners: readonly string[];
-}): Promise<PhisEntitlement | null | "not-part" | "forbidden"> {
+}): Promise<PhisEntitlement | null | "not-part" | "forbidden" | "claimed" | "no-product"> {
   return withPoolTransaction(pool, async (client) => {
     const { rows: found } = await client.query<{ id: number; product: string }>(
       `SELECT id, product FROM phis.entitlements WHERE id = $1 AND site_id = $2 FOR UPDATE`,
@@ -669,10 +671,11 @@ export async function reportEntitlementDelivery(pool: Pool, input: {
       const { supplier, key } = splitPhisProductId(input.product);
       const deliverer = await readProductDeliverer(client, input.siteId, input.product, true);
       if (deliverer.claimedBy !== null) {
-        if (deliverer.claimedBy !== reporter.addonId) return "forbidden";
+        if (deliverer.claimedBy !== reporter.addonId) return "claimed";
       } else if (supplier !== reporter.addonId) {
         // Only a product that exists can be claimed; the claim and this report are one transaction.
-        if (!reporter.declaresDelivery || !deliverer.exists) return "forbidden";
+        if (!reporter.declaresDelivery) return "forbidden";
+        if (!deliverer.exists) return "no-product";
         await claimProductDeliverer(client, { siteId: input.siteId, supplier, key, addonId: reporter.addonId, listeners: input.productListeners });
       }
     }

@@ -10,6 +10,7 @@ import type { Pool, PoolClient } from "pg";
 import {
   PHIS_CDN_FILE_ARCH_MASK,
   PHIS_CDN_FILE_OS_MASK,
+  PHIS_CDN_PUT_MAX_BYTES,
   PhisCdnFileOrigin,
   PhisCdnPublishResultFlags,
   resolvePhiMediaUploadPartCount,
@@ -24,6 +25,9 @@ import type {
   PhisCdnLinkRefusalV1,
   PhisCdnLinkRequestV1,
   PhisCdnLinkResultV1,
+  PhisCdnPutRefusalV1,
+  PhisCdnPutRequestV1,
+  PhisCdnPutResultV1,
   PhisCdnUploadInitV1,
   PhisMediaObjectHead,
   PhisMediaStorageAdapter,
@@ -81,7 +85,7 @@ import {
 
 /*
  * The one pipeline every file takes into a Site's CDN: the operator's `phis cdn publish`, a Maintainer's
- * upload on the CDN page (`/api/site/admin/cdn/uploads`), and an Add-on's import or link through
+ * upload on the CDN page (`/api/site/admin/cdn/uploads`), and an Add-on's import, link or put through
  * `cdn-publish:v1`. Each road moves the bytes its own way -- ranges of a file on disk, parts relayed from
  * a browser, a source Core fetches -- and every one of them goes through the same checks, the same
  * upload plans of the Provider, and the same write of the catalogue row, its origin and the Site Space's
@@ -1411,6 +1415,181 @@ export async function linkPhisCdnFile(
       return refuse("key-taken", error.message, parts.key);
     }
     throw error;
+  }
+}
+
+/** A put that is not of the contract's shape is the caller's fault, and throws; answers its bytes. */
+function readPutShape(request: PhisCdnPutRequestV1) {
+  const fault = (message: string): never => {
+    throw new TypeError(`cdn-publish: ${message}`);
+  };
+  if (!request || typeof request !== "object") fault("a request must be an object.");
+  for (const field of ["name", "version", "fileName"] as const) {
+    if (typeof request[field] !== "string") fault(`\`${field}\` must be a string.`);
+  }
+  if (request.contentType !== undefined && typeof request.contentType !== "string") fault("`contentType` must be a string.");
+  const body = typeof request.body === "string" ? Buffer.from(request.body, "utf8")
+    : request.body instanceof Uint8Array ? Buffer.from(request.body.buffer, request.body.byteOffset, request.body.byteLength)
+    : fault("`body` must be a Uint8Array or a string.");
+  if (body.length === 0) fault("`body` must hold at least one byte.");
+  const os = request.os ?? 0;
+  const arch = request.arch ?? 0;
+  const flags = request.flags ?? 0;
+  if (!Number.isInteger(os) || os < 0 || (os & ~PHIS_CDN_FILE_OS_MASK) !== 0) fault("`os` holds bits PhisCdnFileOs does not name.");
+  if (!Number.isInteger(arch) || arch < 0 || (arch & ~PHIS_CDN_FILE_ARCH_MASK) !== 0) fault("`arch` holds bits PhisCdnFileArch does not name.");
+  // `PhisCdnFileFlag.Private` waits for the tier of private files; until then every file is public.
+  if (flags !== 0) fault("`flags` takes no bit yet: every CDN file is public until the private tier exists.");
+  return { body, os, arch };
+}
+
+const PUT_REFUSALS: readonly PhisCdnPutRefusalV1[] = [
+  "not-configured", "invalid-key", "name-not-yours", "key-taken", "busy", "content-type-refused", "too-large", "quota-exceeded", "storage-failed",
+];
+
+/**
+ * `cdn-publish:v1.put`: bytes the Add-on generated itself, stored at `<name>/<version>/<file>` and recorded
+ * with origin `addon` and no source address. The checks of an import but the host list, which has nothing
+ * to check: the key, the type, the name held by nobody else, at most `PHIS_CDN_PUT_MAX_BYTES` and the
+ * Site's largest object, the Site Space's quota. Core hashes the bytes. One body of one part (16 MiB is
+ * one part, `PHIS_MEDIA_UPLOAD_PART_SIZE_BYTES`), sent as an import's small file is, with the upload row as
+ * the key's lock and the reservation's record, so the prune job ends a put whose instance died.
+ * Idempotent: the key holding the same SHA-256 answers `Already` and stores nothing.
+ */
+export async function putPhisCdnFile(
+  pool: Pool,
+  target: PhisCdnTarget | null,
+  request: PhisCdnPutRequestV1,
+  caller: Pick<PhisCdnAddonCaller, "addonId" | "maxObjectBytes" | "onRefusal">,
+): Promise<PhisCdnPutResultV1> {
+  const { body, os, arch } = readPutShape(request);
+  const refuse = (refusal: PhisCdnPutRefusalV1, message: string, key: string | null): PhisCdnPutResultV1 => {
+    caller.onRefusal?.({ code: refusal, message, key });
+    return { ok: false, refusal, message };
+  };
+  const sizeBytes = body.length;
+  let parts: PhisCdnKeyParts;
+  let contentType: string;
+  let cdn: PhisCdnTarget;
+  try {
+    if (!target) throw new PhisCdnPublishRefusal("not-configured", "This Site has no CDN.");
+    cdn = target;
+    parts = readPhisCdnKeyOrRefuse(request.name, request.version, request.fileName);
+    contentType = resolvePhisCdnContentTypeOrRefuse(parts.fileName, request.contentType);
+    if (sizeBytes > PHIS_CDN_PUT_MAX_BYTES) {
+      throw new PhisCdnPublishRefusal(
+        "too-large",
+        `${sizeBytes} bytes is more than the ${PHIS_CDN_PUT_MAX_BYTES} bytes a put takes; a larger file is imported from where its build put it.`,
+      );
+    }
+    refuseTooLarge(sizeBytes, caller.maxObjectBytes);
+    if (await isSiteCdnNameHeldByOthers(pool, cdn.siteId, parts.name, caller.addonId)) {
+      throw new PhisCdnPublishRefusal(
+        "name-not-yours",
+        `The name ${parts.name} holds files of another origin; ${caller.addonId} puts only under a name that is new or wholly its own.`,
+      );
+    }
+    refuseDisabled(cdn);
+  } catch (error) {
+    const refusal = asRefusal(error, PUT_REFUSALS, "storage-failed");
+    if (!refusal) throw error;
+    return refuse(refusal.code, refusal.message, null);
+  }
+  const sha256 = createHash("sha256").update(body).digest("hex");
+
+  const existing = await readSiteCdnFile(pool, cdn.siteId, parts.key, { includeWithdrawn: true });
+  const same = (row: PhisCdnFileRow) => !isPhisCdnFileLinked(row) && (row.flags & PhisCdnFileFlags.Withdrawn) === 0 && row.sha256 === sha256;
+  const taken = `${parts.key} is published with other bytes, or was and has been withdrawn. A key is written once: put a new version.`;
+  if (existing) {
+    if (same(existing)) return { ok: true, file: presentPhisCdnFile(existing, cdn.cdn.publicBaseUrl), flags: PhisCdnPublishResultFlags.Already };
+    return refuse("key-taken", taken, parts.key);
+  }
+  try {
+    await refuseObjectPresent(cdn, parts.key);
+  } catch (error) {
+    const refusal = asRefusal(error, PUT_REFUSALS, "storage-failed");
+    if (!refusal) throw error;
+    return refuse(refusal.code, refusal.message, parts.key);
+  }
+
+  const token = randomUUID().replace(/-/gu, "") + randomUUID().replace(/-/gu, "");
+  const upload = await insertSiteCdnUpload(pool, {
+    token,
+    siteId: cdn.siteId,
+    key: parts.key,
+    name: parts.name,
+    version: parts.version,
+    fileName: parts.fileName,
+    sizeBytes,
+    contentType,
+    partSizeBytes: resolvePhiMediaUploadPartSizeBytes(sizeBytes),
+    partSha256: null,
+    expectedSha256: sha256,
+    fileFlags: encodePhisCdnPlatformFlags(os, arch),
+    origin: PhisCdnFileOrigin.Addon,
+    actorUserId: null,
+    addonId: caller.addonId,
+    sourceUrl: null,
+    providerUploadId: null,
+    ttlMs: PHIS_CDN_IMPORT_TTL_MS,
+  });
+  if (!upload) return refuse("busy", `An upload of ${parts.key} is open elsewhere.`, parts.key);
+  try {
+    await reserveSiteBytes(pool, cdn.siteId, sizeBytes);
+  } catch (error) {
+    await endSiteCdnUpload(pool, token, PhisCdnUploadStatusCode.Aborted, { code: "quota_exceeded", message: String(error) });
+    const refusal = asRefusal(error, PUT_REFUSALS, "storage-failed");
+    if (!refusal) throw error;
+    return refuse(refusal.code, refusal.message, parts.key);
+  }
+  const stop = async (message: string) => {
+    await abortPhisCdnUpload(pool, cdn, upload, PhisCdnUploadStatusCode.Failed, { code: "storage-failed", message });
+    return refuse("storage-failed", message, parts.key);
+  };
+
+  try {
+    const plan = await cdn.storage.createUploadPlan({
+      token,
+      storageKey: parts.key,
+      contentType,
+      sizeBytes,
+      expiresAt: new Date(Date.now() + PRESIGN_TTL_MS).toISOString(),
+      proxyUploadUrl: "",
+      ...(phisCdnVerifiesSha256(cdn.profile) ? { checksum: { algorithm: "sha256" as const, value: sha256 } } : {}),
+    });
+    if (plan.kind !== "presigned-put") return await stop(`Storage Profile "${cdn.profile.key}" offers no direct upload.`);
+    await withRetry(() => putPhisCdnBody({ url: plan.url, headers: plan.headers, body, length: sizeBytes }));
+    const head = await cdn.storage.completeUpload({ storageKey: parts.key });
+    if (!head || head.byteSize !== sizeBytes) {
+      await cdn.storage.deleteObject(parts.key).catch(() => false);
+      return await stop(`The storage does not hold ${sizeBytes} bytes at ${parts.key}.`);
+    }
+  } catch (error) {
+    if (error instanceof PhisCdnStorageRefusal || error instanceof PhisCdnBodyLengthError) return await stop(error.message);
+    await abortPhisCdnUpload(pool, cdn, upload, PhisCdnUploadStatusCode.Failed, {
+      code: "storage-failed", message: error instanceof Error ? error.message : String(error),
+    });
+    throw error;
+  }
+  try {
+    const row = await recordPhisCdnFile(pool, cdn, {
+      parts,
+      sizeBytes,
+      sha256,
+      contentType,
+      flags: upload.fileFlags,
+      origin: { origin: PhisCdnFileOrigin.Addon, addonId: caller.addonId, actorUserId: null, sourceUrl: null },
+      booking: "reserved",
+      uploadToken: token,
+    });
+    return { ok: true, file: presentPhisCdnFile(row, cdn.cdn.publicBaseUrl), flags: 0 };
+  } catch (error) {
+    // Ending the upload removes the object unless the key was recorded after all -- then it is somebody's.
+    const refusal = asRefusal(error, PUT_REFUSALS, "storage-failed");
+    await abortPhisCdnUpload(pool, cdn, upload, PhisCdnUploadStatusCode.Failed, {
+      code: refusal?.code ?? "storage-failed", message: error instanceof Error ? error.message : String(error),
+    });
+    if (!refusal) throw error;
+    return refuse(refusal.code, refusal.message, parts.key);
   }
 }
 

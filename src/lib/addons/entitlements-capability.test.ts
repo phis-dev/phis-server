@@ -1,5 +1,5 @@
 import { beforeEach, describe, expect, it, vi } from "vitest";
-import type { PhisEntitlementEntryName } from "@phis/contracts/entitlements";
+import { isPhisEntitlementError, type PhisEntitlementEntryName, type PhisEntitlementErrorCode } from "@phis/contracts/entitlements";
 import { createPhiPageReference } from "@phis/contracts/references";
 
 vi.mock("server-only", () => ({}));
@@ -61,6 +61,16 @@ const heldProducts: Record<string, Held> = {
   "@acme/licenses:gratis": { id: "@acme/licenses:gratis", flags: 4, state: "active" },
 };
 
+/** The refusal's code, as an Add-on reads it: through the contract's guard, never by the message. */
+async function refusalCode(call: Promise<unknown>): Promise<PhisEntitlementErrorCode | "not-a-refusal" | "resolved"> {
+  try {
+    await call;
+    return "resolved";
+  } catch (error) {
+    return isPhisEntitlementError(error) ? error.code : "not-a-refusal";
+  }
+}
+
 function capability(overrides: Partial<Parameters<typeof buildPhisAddonEntitlementsCapability>[0]> = {}) {
   return buildPhisAddonEntitlementsCapability({
     addonId: SHOP, siteId: 7, actorUserId: 9, unauthenticated: false, readSiteAccess: async () => state.siteAccess, ...overrides,
@@ -104,6 +114,30 @@ describe("entitlements capability", () => {
     expect(state.grant).not.toHaveBeenCalled();
     expect(state.update).not.toHaveBeenCalled();
     expect(state.readState).not.toHaveBeenCalled();
+  });
+
+  it("throws every refusal as a PhisEntitlementError with the contract's code", async () => {
+    expect(await refusalCode(capability({ unauthenticated: true }).subject())).toBe("forbidden");
+    expect(await refusalCode(capability().checkMany({ products: ["no id" as never] }))).toBe("invalid_input");
+    expect(await refusalCode(capability().subjectForUser({ userId: 12 }))).toBe("forbidden");
+    expect(await refusalCode(capability().redeliver({ product: LICENSE }))).toBe("forbidden");
+    // Not allowed for another supplier's product.
+    expect(await refusalCode(capability().grant({ subject: "sub_x", product: LICENSE, reference: "o1" }))).toBe("forbidden");
+    state.allowed.mockResolvedValue(true);
+    expect(await refusalCode(capability().grant({ subject: "sub_x", product: "@acme/licenses:gone", reference: "o1" }))).toBe("not_found");
+    state.findSubject.mockResolvedValueOnce(null);
+    expect(await refusalCode(capability().grant({ subject: "sub_nobody", product: LICENSE, reference: "o1" }))).toBe("not_found");
+    state.ownSubscription.mockResolvedValueOnce(false);
+    expect(await refusalCode(capability().grant({ subject: "sub_x", product: LICENSE, reference: "o1", subscriptionId: "sub_other" as never }))).toBe("not_found");
+    state.grant.mockResolvedValueOnce(null);
+    expect(await refusalCode(capability().grant({ subject: "sub_x", product: LICENSE, reference: "o1" }))).toBe("invalid_state");
+    expect(await refusalCode(capability().grant({ subject: "sub_x", product: SEATS, reference: "o1" }))).toBe("invalid_input");
+    state.grant.mockRejectedValueOnce(new state.ReplacesMissing());
+    expect(await refusalCode(capability().grant({ subject: "sub_x", product: LICENSE, reference: "o2", replaces: { product: LICENSE, reference: "o0" } }))).toBe("not_found");
+    expect(await refusalCode(capability().update({ product: LICENSE, reference: "o1", subscriptionId: "sub_1" as never }))).toBe("invalid_input");
+    // A fault that is no refusal passes as it is.
+    state.grant.mockRejectedValueOnce(new Error("connection terminated"));
+    expect(await refusalCode(capability().grant({ subject: "sub_x", product: LICENSE, reference: "o1" }))).toBe("not-a-refusal");
   });
 
   describe("checkMany", () => {
@@ -469,7 +503,8 @@ describe("entitlements capability", () => {
 
     it("refuses another Add-on's product, the seller's included, and an unverified hook", async () => {
       state.report.mockClear();
-      await expect(capability().reportDelivery({ entryId: 12, product: LICENSE as never, state: "delivered" })).rejects.toThrow(/neither supplies nor may deliver \(forbidden\)/);
+      await expect(capability().reportDelivery({ entryId: 12, product: LICENSE as never, state: "delivered" })).rejects.toThrow(/neither supplies nor declares that it delivers/);
+      expect(await refusalCode(capability().reportDelivery({ entryId: 12, product: LICENSE as never, state: "delivered" }))).toBe("forbidden");
       await expect(supplier({ unauthenticated: true }).reportDelivery({ entryId: 12, product: LICENSE as never, state: "delivered" })).rejects.toThrow(/unverified hook/);
       expect(state.report).not.toHaveBeenCalled();
     });
@@ -483,9 +518,18 @@ describe("entitlements capability", () => {
       state.installed[SHOP] = { flags: 1, manifest: { entitlements: { delivers: { reason: "Issues licence keys" } } } };
       await capability().reportDelivery({ entryId: 12, product: LICENSE as never, state: "pending" });
       expect(state.report).toHaveBeenLastCalledWith(expect.objectContaining({ reporter: { kind: "addon", addonId: SHOP, declaresDelivery: true } }));
-      // Another Add-on holds the claim: refused as forbidden.
+      // Another Add-on holds the claim: refused as delivery_claimed, which an Add-on tells from any other refusal.
+      state.report.mockResolvedValueOnce("claimed");
+      await expect(capability().reportDelivery({ entryId: 12, product: LICENSE as never, state: "pending" })).rejects.toThrow(/another Add-on delivers/);
+      state.report.mockResolvedValueOnce("claimed");
+      expect(await refusalCode(capability().reportDelivery({ entryId: 12, product: LICENSE as never, state: "pending" }))).toBe("delivery_claimed");
+      // A declaring Add-on without the leave the claim rule gives: forbidden; a product the Site lacks: not_found.
       state.report.mockResolvedValueOnce("forbidden");
-      await expect(capability().reportDelivery({ entryId: 12, product: LICENSE as never, state: "pending" })).rejects.toThrow(/another Add-on delivers .*\(forbidden\)/);
+      expect(await refusalCode(capability().reportDelivery({ entryId: 12, product: LICENSE as never, state: "pending" }))).toBe("forbidden");
+      state.report.mockResolvedValueOnce("no-product");
+      expect(await refusalCode(capability().reportDelivery({ entryId: 12, product: LICENSE as never, state: "pending" }))).toBe("not_found");
+      state.report.mockResolvedValueOnce("not-part");
+      expect(await refusalCode(capability().reportDelivery({ entryId: 12, product: LICENSE as never, state: "pending" }))).toBe("invalid_input");
     });
 
     it("refuses a state, an entry id or a link it does not know, and a path for a page", async () => {

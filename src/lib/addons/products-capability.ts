@@ -14,6 +14,7 @@ import { schedulePhisAddonEventDelivery } from "./event-trigger.ts";
 import { listProductListenersOf } from "./commerce-listeners.ts";
 import { getPhisAddonInstalledManifest } from "./installed.ts";
 import { isPhisProductId, isPhisProductKey, normalizePhisProductDraft, phisProductSourceLocaleAtSite } from "./product-draft.ts";
+import { PhisProductError } from "./product-error.ts";
 import { PHIS_PRODUCT_ATTRIBUTES_MAX_BYTES } from "@/lib/constants/products";
 import { getPool } from "@/lib/db";
 import { PhiImageAssetVariantKey } from "@/lib/constants/media";
@@ -49,7 +50,6 @@ import {
  * Attributes are part of a product and so are public. Every write is refused to it.
  */
 
-export class PhisAddonProductsError extends Error {}
 
 const LIST_LIMIT_DEFAULT = 50;
 const LIST_LIMIT_MAX = 200;
@@ -221,7 +221,8 @@ export function buildPhisAddonProductsCapability(input: {
 
   const requireBelievableCaller = (call: string) => {
     if (input.unauthenticated) {
-      throw new PhisAddonProductsError(
+      throw new PhisProductError(
+        "forbidden",
         `${addonId} called products.${call} from an unverified hook; a hook that touches products declares how its caller can be believed.`,
       );
     }
@@ -234,7 +235,7 @@ export function buildPhisAddonProductsCapability(input: {
   };
 
   const readId = (id: PhisProductId) => {
-    if (!isPhisProductId(id)) throw new PhisAddonProductsError("A product id looks like @scope/name:key.");
+    if (!isPhisProductId(id)) throw new PhisProductError("invalid_input", "A product id looks like @scope/name:key.");
     return id;
   };
 
@@ -247,7 +248,7 @@ export function buildPhisAddonProductsCapability(input: {
    */
   const readLocale = (locale: unknown) => {
     if (locale === undefined || locale === null) return null;
-    if (typeof locale !== "string") throw new PhisAddonProductsError("locale is a locale key such as de, or null for the texts as written.");
+    if (typeof locale !== "string") throw new PhisProductError("invalid_input", "locale is a locale key such as de, or null for the texts as written.");
     return resolvePhiLocaleCapability(locale)?.locale ?? null;
   };
 
@@ -255,7 +256,7 @@ export function buildPhisAddonProductsCapability(input: {
     locale ? translateProducts(products, { siteId, locale, siteSourceLocale }) : products;
 
   const readKey = (key: string) => {
-    if (!isPhisProductKey(key)) throw new PhisAddonProductsError("A product key matches ^[a-z][a-z0-9.-]*$ and has at most 96 characters.");
+    if (!isPhisProductKey(key)) throw new PhisProductError("invalid_input", "A product key matches ^[a-z][a-z0-9.-]*$ and has at most 96 characters.");
     return key;
   };
 
@@ -264,22 +265,22 @@ export function buildPhisAddonProductsCapability(input: {
       const publicView = input.unauthenticated === true;
       const ids = request.ids;
       if (ids !== undefined && (!Array.isArray(ids) || ids.length > LIST_LIMIT_MAX || !ids.every(isPhisProductId))) {
-        throw new PhisAddonProductsError(`ids is a list of at most ${LIST_LIMIT_MAX} product ids.`);
+        throw new PhisProductError("invalid_input", `ids is a list of at most ${LIST_LIMIT_MAX} product ids.`);
       }
       // Named products are asked for whatever state they are in, unless states says otherwise.
       const states = publicView ? ["active" as const]
         : request.states === undefined ? (ids === undefined ? ["active" as const] : [...STATES]) : request.states;
       if (!Array.isArray(states) || states.length === 0 || !states.every((state) => STATES.includes(state))) {
-        throw new PhisAddonProductsError("states is a non-empty list of draft, active, withdrawn or locked.");
+        throw new PhisProductError("invalid_input", "states is a non-empty list of draft, active, withdrawn or locked.");
       }
       const limit = request.limit ?? LIST_LIMIT_DEFAULT;
       if (!Number.isInteger(limit) || limit < 1 || limit > LIST_LIMIT_MAX) {
-        throw new PhisAddonProductsError(`limit is a whole number from 1 to ${LIST_LIMIT_MAX}.`);
+        throw new PhisProductError("invalid_input", `limit is a whole number from 1 to ${LIST_LIMIT_MAX}.`);
       }
       for (const name of ["supplier", "publisher", "type"] as const) {
-        if (request[name] !== undefined && typeof request[name] !== "string") throw new PhisAddonProductsError(`${name} is a string.`);
+        if (request[name] !== undefined && typeof request[name] !== "string") throw new PhisProductError("invalid_input", `${name} is a string.`);
       }
-      if (request.released !== undefined && typeof request.released !== "boolean") throw new PhisAddonProductsError("released is a boolean.");
+      if (request.released !== undefined && typeof request.released !== "boolean") throw new PhisProductError("invalid_input", "released is a boolean.");
       const read = readLocale(request.locale);
       const page = await listProducts(getPool(), {
         siteId, states, limit, cursor: request.cursor ?? null, ids, locale: read,
@@ -311,7 +312,12 @@ export function buildPhisAddonProductsCapability(input: {
 
     async setState({ key, state }) {
       requireBelievableCaller("setState");
-      if (!MOVABLE_STATES.has(state)) throw new PhisAddonProductsError("state is draft, active or withdrawn; locking is the operator's.");
+      if (!MOVABLE_STATES.has(state)) {
+        throw new PhisProductError(
+          (state as string) === "locked" ? "forbidden" : "invalid_input",
+          "state is draft, active or withdrawn; locking is the operator's.",
+        );
+      }
       return written(present(await setProductState(getPool(), {
         siteId, supplier: addonId, key: readKey(key), state, listeners: listPhisProductListeners(),
       }), siteSourceLocale));
@@ -326,12 +332,12 @@ export function buildPhisAddonProductsCapability(input: {
       requireBelievableCaller("annotate");
       readId(id);
       if (data !== null) {
-        if (typeof data !== "object" || Array.isArray(data)) throw new PhisAddonProductsError("data is an object, or null to take the attributes away.");
+        if (typeof data !== "object" || Array.isArray(data)) throw new PhisProductError("invalid_input", "data is an object, or null to take the attributes away.");
         let serialized: string | undefined;
         try { serialized = JSON.stringify(data); } catch { serialized = undefined; }
-        if (serialized === undefined) throw new PhisAddonProductsError("data has to be JSON.");
+        if (serialized === undefined) throw new PhisProductError("invalid_input", "data has to be JSON.");
         if (Buffer.byteLength(serialized) > PHIS_PRODUCT_ATTRIBUTES_MAX_BYTES) {
-          throw new PhisAddonProductsError(`The attributes of one Add-on take at most ${PHIS_PRODUCT_ATTRIBUTES_MAX_BYTES} bytes as JSON.`);
+          throw new PhisProductError("invalid_input", `The attributes of one Add-on take at most ${PHIS_PRODUCT_ATTRIBUTES_MAX_BYTES} bytes as JSON.`);
         }
       }
       return written(present(await annotateProduct(getPool(), {

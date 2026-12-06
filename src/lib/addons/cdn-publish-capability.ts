@@ -6,10 +6,12 @@ import type {
   PhisCdnLinkRequestV1,
   PhisCdnLinkResultV1,
   PhisCdnPublishCapabilityV1,
+  PhisCdnPutRequestV1,
+  PhisCdnPutResultV1,
 } from "./contract.ts";
 import { getPhisConfigSync } from "@/lib/config";
 import { readPhiCdnImportHosts } from "@/lib/config-core";
-import { importPhisCdnFile, linkPhisCdnFile, type PhisCdnAddonCaller } from "@/lib/cdn-publish.mts";
+import { importPhisCdnFile, linkPhisCdnFile, putPhisCdnFile, type PhisCdnAddonCaller } from "@/lib/cdn-publish.mts";
 import { openPhisCdnTarget, readPhisCdnSiteLimits } from "@/lib/cdn-server";
 import { getPool } from "@/lib/db";
 import { logRuntimeEvent } from "@/lib/log";
@@ -22,8 +24,8 @@ export class PhisAddonCdnPublishError extends Error {
 }
 
 /**
- * `cdn-publish:v1`: putting a file into the Site's CDN catalogue from an address Core fetches itself, or
- * recording it as a link.
+ * `cdn-publish:v1`: putting a file into the Site's CDN catalogue from an address Core fetches itself,
+ * recording it as a link, or storing small bytes the Add-on generated (`put`).
  *
  * Bound to the Site and to the calling Add-on, which becomes the file's origin -- and which can therefore
  * only publish under a name that is new or holds nothing but its own. Every hop of an import is on the
@@ -98,6 +100,21 @@ export function buildPhisAddonCdnPublishCapability(input: {
           siteKey,
           pluginKey: addonId,
           meta: { addonId, key: result.file.key, storage: "link", sourceUrl: request.url },
+        });
+      }
+      return result;
+    },
+
+    async put(request: PhisCdnPutRequestV1): Promise<PhisCdnPutResultV1> {
+      refuseUnverified("put");
+      const target = await openPhisCdnTarget(siteId, siteKey);
+      const result = await putPhisCdnFile(getPool(), target, request, await caller());
+      if (result.ok && result.flags === 0) {
+        logRuntimeEvent("info", "cdn.published", {
+          message: `${addonId} put ${result.file.key}.`,
+          siteKey,
+          pluginKey: addonId,
+          meta: { addonId, key: result.file.key, sizeBytes: result.file.sizeBytes, sha256: result.file.sha256, storage: "put" },
         });
       }
       return result;

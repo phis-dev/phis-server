@@ -203,7 +203,8 @@ export async function runPhisEntitlementCommand(root: string, pool: Pool, words:
       listeners: listEntitlementListenersOf(entries), productListeners: listProductListenersOf(entries) });
     if (entry === null) throw new Error(`${selectedSite.key} has no entitlement entry ${entryId}.`);
     if (entry === "not-part") throw new Error(`${product} is neither the entry's product nor a part of its bundle.`);
-    if (entry === "forbidden") throw new Error("Staff report every product."); // never: the rule refuses Add-ons only
+    // never: the claim rule refuses Add-ons only
+    if (entry === "forbidden" || entry === "claimed" || entry === "no-product") throw new Error("Staff report every product.");
     return {
       data: { site: selectedSite.key, entitlement: entry },
       lines: [`Reported ${product} ${state} for entry ${entryId} at ${selectedSite.key}: ${describeEntry(entry)}`],

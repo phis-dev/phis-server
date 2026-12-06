@@ -7,6 +7,7 @@ import { afterAll, beforeAll, beforeEach, describe, expect, it, vi } from "vites
 import type { Pool } from "pg";
 
 import {
+  PHIS_CDN_PUT_MAX_BYTES,
   PHIS_MEDIA_UPLOAD_PART_SIZE_BYTES,
   PhisCdnFileArch,
   PhisCdnFileOrigin,
@@ -34,6 +35,7 @@ import {
   importPhisCdnFile,
   linkPhisCdnFile,
   prunePhisCdnUploads,
+  putPhisCdnFile,
   type PhisCdnAddonCaller,
   type PhisCdnTarget,
 } from "@/lib/cdn-publish.mts";
@@ -350,6 +352,64 @@ describe.skipIf(!configured)("cdn-publish:v1 and the CDN pipeline", () => {
     const capability = buildPhisAddonCdnPublishCapability({ addonId: ADDON, siteId: site.id, siteKey: site.key, unauthenticated: true });
     await expect(capability.import(request("/x.zip", Buffer.from("x")))).rejects.toThrow(/unverified hook/u);
     await expect(capability.link({ ...request("/x.zip", Buffer.from("x")), sha256: "a".repeat(64) })).rejects.toThrow(/unverified hook/u);
+    await expect(capability.put({ name: "models", version: "1", fileName: "manifest.json", body: "{}" })).rejects.toThrow(/unverified hook/u);
+  });
+
+  it("puts bytes the Add-on generated: hashed by Core, counted in the Site Space, without a source; again is Already", async () => {
+    const manifest = JSON.stringify({ sequence: 7, models: [] });
+    const put = { name: "phivision-models", version: "7", fileName: "manifest.json", body: manifest, os: PhisCdnFileOs.MacOS };
+    const first = await putPhisCdnFile(pool, target, put, caller());
+    expect(first).toMatchObject({
+      ok: true, flags: 0,
+      file: { key: "phivision-models/7/manifest.json", storage: "cdn", sha256: sha(manifest), sizeBytes: Buffer.byteLength(manifest), contentType: "application/json", os: PhisCdnFileOs.MacOS },
+    });
+    expect(storage.objects.get("phivision-models/7/manifest.json")?.body.toString("utf8")).toBe(manifest);
+    const { rows } = await pool.query(
+      `SELECT o.origin, o.addon_id, o.source_url FROM phis.site_cdn_file_origins o JOIN phis.site_cdn_files f ON f.id = o.file_id
+        WHERE f.site_id = $1`, [site.id]);
+    expect(rows).toEqual([{ origin: PhisCdnFileOrigin.Addon, addon_id: ADDON, source_url: null }]);
+    expect(await readPhiTestSpaceBytes(site.siteSpaceId)).toEqual({ used: Buffer.byteLength(manifest), reserved: 0 });
+    const { rows: uploads } = await pool.query<{ status: number }>(`SELECT status FROM phis.site_cdn_uploads WHERE site_id = $1`, [site.id]);
+    expect(uploads.map((row) => row.status)).toEqual([PhisCdnUploadStatusCode.Published]);
+
+    // The same bytes, as a Uint8Array this time: nothing stored again.
+    const again = await putPhisCdnFile(pool, target, { ...put, body: new TextEncoder().encode(manifest) }, caller());
+    expect(again).toMatchObject({ ok: true, flags: PhisCdnPublishResultFlags.Already, file: { sha256: sha(manifest) } });
+    expect(await readPhiTestSpaceBytes(site.siteSpaceId)).toEqual({ used: Buffer.byteLength(manifest), reserved: 0 });
+    // Other bytes under the key: a key is written once.
+    expect(await putPhisCdnFile(pool, target, { ...put, body: `${manifest}\n` }, caller())).toMatchObject({ ok: false, refusal: "key-taken" });
+    // Withdrawn, even the same bytes find the key taken.
+    expect(await withdrawSiteCdnFile(pool, site.id, "phivision-models/7/manifest.json")).toBe(true);
+    expect(await putPhisCdnFile(pool, target, put, caller())).toMatchObject({ ok: false, refusal: "key-taken" });
+    expect(await buildPhisAddonCdnCapability({ siteId: site.id }).file("phivision-models/7/manifest.json")).toBeNull();
+  });
+
+  it("refuses a put by the rules of an import, and past 16 MiB or the Site's largest object", async () => {
+    const put = { name: "feeds", version: "2026-12-06", fileName: "snapshot.json", body: "{}" };
+    expect(await putPhisCdnFile(pool, null, put, caller())).toMatchObject({ ok: false, refusal: "not-configured" });
+    expect(await putPhisCdnFile(pool, target, { ...put, name: "api" }, caller())).toMatchObject({ refusal: "invalid-key" });
+    expect(await putPhisCdnFile(pool, target, { ...put, fileName: "feed.html" }, caller())).toMatchObject({ refusal: "content-type-refused" });
+    expect(await putPhisCdnFile(pool, target, { ...put, fileName: "appcast.json", contentType: "application/rss+xml" }, caller()))
+      .toMatchObject({ refusal: "content-type-refused" });
+    expect(await putPhisCdnFile(pool, target, put, caller({ maxObjectBytes: 1 }))).toMatchObject({ refusal: "too-large" });
+    const over = Buffer.alloc(PHIS_CDN_PUT_MAX_BYTES + 1, 1);
+    expect(await putPhisCdnFile(pool, target, { ...put, fileName: "big.bin", body: over }, caller({ maxObjectBytes: 1024 * 1024 * 1024 })))
+      .toMatchObject({ refusal: "too-large" });
+    await expect(putPhisCdnFile(pool, target, { ...put, body: "" }, caller())).rejects.toThrow(/at least one byte/u);
+    await expect(putPhisCdnFile(pool, target, { ...put, body: 7 as unknown as string }, caller())).rejects.toThrow(/body/u);
+    await expect(putPhisCdnFile(pool, target, { ...put, flags: 1 }, caller())).rejects.toThrow(/flags/u);
+    await expect(putPhisCdnFile(pool, target, { ...put, arch: 1 << 9 }, caller())).rejects.toThrow(/arch/u);
+
+    // A name of another origin is not the caller's.
+    expect(await putPhisCdnFile(pool, target, put, caller())).toMatchObject({ ok: true });
+    expect(await putPhisCdnFile(pool, target, { ...put, version: "2026-12-07" }, caller({ addonId: "@pgtest/other" })))
+      .toMatchObject({ refusal: "name-not-yours" });
+
+    // The quota of the Site Space: nothing stored, nothing reserved.
+    await pool.query(`UPDATE phis.media_spaces SET quota_bytes = 0 WHERE id = $1`, [site.siteSpaceId]);
+    expect(await putPhisCdnFile(pool, target, { ...put, version: "2026-12-08" }, caller())).toMatchObject({ refusal: "quota-exceeded" });
+    expect(storage.objects.has("feeds/2026-12-08/snapshot.json")).toBe(false);
+    expect(await readPhiTestSpaceBytes(site.siteSpaceId)).toEqual({ used: 2, reserved: 0 });
   });
 
   it("prunes an import whose instance died: its reservation back, its assembly given up", async () => {

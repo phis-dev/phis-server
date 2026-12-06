@@ -1181,7 +1181,7 @@ dispatch, by the job runner, and when its service factory is resolved.
 | `@phis/server/entitlements:v1` | yes -- [`entitlements:v1`](#entitlementsv1) | who holds which product, from when until when |
 | `@phis/server/products:v1` | yes -- [`products:v1`](#productsv1) | the Site's product directory |
 | `@phis/server/cdn:v1` | yes -- [`cdn:v1`](#cdnv1) | the Site's CDN catalogue, read-only: copies and links |
-| `@phis/server/cdn-publish:v1` | yes -- [`cdn-publish:v1`](#cdn-publishv1) | importing a file into the Site's CDN from an address Core fetches, or recording it as a link |
+| `@phis/server/cdn-publish:v1` | yes -- [`cdn-publish:v1`](#cdn-publishv1) | importing a file into the Site's CDN from an address Core fetches, recording it as a link, or storing small bytes the Add-on generated |
 | `@phis/server/media:v1` | yes -- [`media:v1`](#mediav1) | Media library Assets by id: `flags` (`Servable`), `path` and what a media tile draws |
 | `@phis/server/media-release:v1` | yes -- [`media-release:v1`](#media-releasev1) | giving up Media library Assets; Core deletes one nothing references |
 | `@phis/server/users:v1` | yes -- [`users:v1`](#usersv1) | a person of the Site, field by field by the acting person; the Site's address book |
@@ -2121,7 +2121,7 @@ delivered -- `pending`, `delivered` or `failed` -- and where the person finds it
 `entitlements: { delivers: { reason } }` (one line of 1 to 300 characters, only with `entitlements:v1`): the first
 such Add-on that reports for a product claims it -- recorded as `PhisProduct.deliverer`, with `product.changed`,
 under the product's row lock in the report's own transaction -- and from then on every other Add-on, the
-supplier included, is refused (`forbidden` in the message). While nobody has claimed a product its supplier
+supplier included, is refused with the code `delivery_claimed`. While nobody has claimed a product its supplier
 (the Add-on whose id is the product id's first half) reports and claims nothing by it, declaration or not; an
 Add-on that neither supplies the product nor declares that it delivers is refused, the seller included.
 Staff release a claim (`phis product deliverer release`), after which the supplier reports until the next
@@ -2232,6 +2232,15 @@ unverified hook and for an entry that is no product id. The rows are written by 
 the outbox, addressed to the caller only, and the dispatcher delivers them in its batches. It answers `{
 queued }`; while rows of an earlier call for the same Add-on, product and Site are still owed, a call queues
 nothing and answers `0`, also when two arrive at once.
+
+**Refusals.** Every refusal throws a `PhisEntitlementError` (`src/lib/addons/entitlement-error.ts`; the
+database layer throws it for the two it finds under its locks): `name` `"PhisEntitlementError"` and a `code`
+of `PhisEntitlementErrorCode` -- `invalid_input`, `not_found`, `forbidden`, `invalid_state`, `conflict`,
+`delivery_claimed`. Which method throws which is the contract's JSDoc (`entitlements.ts`); an Add-on reads
+it with `isPhisEntitlementError`, never by the message. `products:v1` throws `PhisProductError` alike
+(`src/lib/addons/product-error.ts`, `isPhisProductError`); the directory's own `PhisProductRuleError` and a
+draft's `PhisProductDraftError` are kinds of it, carrying their code. A fault that is no refusal throws as
+it is.
 
 **Not in it.** Signing a desktop app in, licence keys, devices and seats, reconciling store purchases,
 using a quantity up, an access policy in `@phis/ui` and delivery
@@ -2442,14 +2451,22 @@ Putting a file into the Site's CDN catalogue (`PhisCdnPublishCapabilityV1`), as 
   file itself, uploads it to `<name>/<version>/<fileName>` and records it, before it resolves.
 - `link(request)` takes the same fields with a SHA-256 required, and records the address as a link
   (`storage: "link"`): nothing is fetched and nothing stored.
+- `put({ name, version, fileName, contentType?, body, os?, arch?, flags? })` stores bytes the Add-on generated
+  itself -- an immutable versioned copy of a signed manifest, an appcast snapshot -- `body` a `Uint8Array` or a
+  string (its UTF-8), at least one byte. Core computes the SHA-256, records the file with origin `addon` and no
+  address, and counts it in the Site Space as a copy. At most `PHIS_CDN_PUT_MAX_BYTES` (16 MiB, one part) and
+  the Site's `max_object_bytes`, whichever is less (`too-large`): it is for generated files, a model or a
+  package is imported. `flags` (`PhisCdnFileFlag`) takes no bit yet. No host list applies; every other rule
+  below does. The same bytes under the key again answer `Already`, other bytes `key-taken`: what changes goes
+  under a new version.
 
-Both answer `{ ok: true, file, flags }` -- `PhisCdnPublishResultFlags.Already` where the key was there with
+All three answer `{ ok: true, file, flags }` -- `PhisCdnPublishResultFlags.Already` where the key was there with
 the same SHA-256 (for an import without one: the same size and address, by this Add-on), so a job that lost
 its lease can ask again -- or `{ ok: false, refusal, message }`. A request that is not of the contract's
 shape throws.
 
 Bound to the Site and to the calling Add-on, which becomes the file's origin (`site_cdn_file_origins`,
-origin `addon`, with the address). What bounds it is Core's, not the Add-on's:
+origin `addon`, with the address; none for a put). What bounds it is Core's, not the Add-on's:
 
 - **The operator's host list.** Every hop of an import -- and a link's address -- must be `https` on 443,
   without credentials, its host on the stage's `cdn.importHosts` in `phis-runtime.json`
@@ -2465,7 +2482,7 @@ origin `addon`, with the address). What bounds it is Core's, not the Add-on's:
 - **The bytes.** Read once in 16 MiB parts, two in flight, hashed as they are read and compared before the
   upload is completed: another length is `size-mismatch`, another hash `checksum-mismatch`, and nothing is
   left behind. The signal -- a job's lease -- aborts the import the same way.
-- **One upload per key.** An upload of the key open elsewhere, an import or a Maintainer's, is `busy`.
+- **One upload per key.** An upload of the key open elsewhere, an import, a put or a Maintainer's, is `busy`.
 
 A job, a route and a command get it; an unverified hook gets a capability whose every call throws, because
 nobody stands behind such a request. There is no withdraw and no delete: a file an Add-on published is

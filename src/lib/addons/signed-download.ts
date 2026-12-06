@@ -44,8 +44,8 @@ export async function phisMediaStorageProfilePresignsGet(profile: MediaStoragePr
 }
 
 /**
- * A signed address for one object the caller has already found to exist; `null` where the Profile cannot
- * presign, or the Provider answers that the object is not there.
+ * A signed address for one object the caller has already found to exist -- the Provider checks no
+ * existence; `null` where the Profile cannot presign, or the Provider answers none.
  */
 export async function createPhisSignedDownload(input: {
   profile: MediaStorageProfileRecord;

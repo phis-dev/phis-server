@@ -198,7 +198,7 @@ describe("the operator's commands on one product", () => {
   });
 
   it("refuses the release of the Site's own product as a conflict, and a product it does not have as missing", async () => {
-    mocks.release.mockRejectedValueOnce(new PhisProductRuleError(`${ID} is the Site's own product and needs no release.`));
+    mocks.release.mockRejectedValueOnce(new PhisProductRuleError("invalid_state", `${ID} is the Site's own product and needs no release.`));
     const refused = await command(RELEASE, ID, "release");
     expect(refused.status).toBe(409);
     await expect(refused.json()).resolves.toEqual({ error: `${ID} is the Site's own product and needs no release.` });
@@ -212,7 +212,7 @@ describe("the operator's commands on one product", () => {
     expect((await command(RELEASE, ID, "release", JSON.stringify({ expectedVersion: 4 }))).status).toBe(200);
     expect(mocks.release).toHaveBeenLastCalledWith({}, { siteId: 31, productId: ID, listeners: ["@acme/seller"], expectedVersion: 4 });
 
-    mocks.release.mockRejectedValueOnce(new PhisProductRuleError(`${ID} is at version 5, not 4: it changed since it was read; read it again before releasing.`));
+    mocks.release.mockRejectedValueOnce(new PhisProductRuleError("conflict", `${ID} is at version 5, not 4: it changed since it was read; read it again before releasing.`));
     const moved = await command(RELEASE, ID, "release", JSON.stringify({ expectedVersion: 4 }));
     expect(moved.status).toBe(409);
     await expect(moved.json()).resolves.toMatchObject({ error: expect.stringMatching(/at version 5, not 4/) });

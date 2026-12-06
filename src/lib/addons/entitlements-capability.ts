@@ -14,6 +14,7 @@ import {
 import { readPhiPageReference } from "@phis/contracts/references";
 import type { PhisProduct, PhisProductId } from "@phis/contracts/addon";
 
+import { PhisEntitlementError } from "./entitlement-error.ts";
 import { schedulePhisAddonEventDelivery } from "./event-trigger.ts";
 import { listEntitlementListenersOf, listProductListenersOf } from "./commerce-listeners.ts";
 import { getPhisAddonInstalledManifest } from "./installed.ts";
@@ -57,7 +58,6 @@ import { readProduct } from "@/db/products.mts";
  * `accounting` alone: queuing an event for every holder of a product is a commercial act, not a person's.
  */
 
-export class PhisAddonEntitlementsError extends Error {}
 
 const REFERENCE_MAX_LENGTH = 190;
 /** The most products one `checkMany` answers for (the contract's bound). */
@@ -74,7 +74,7 @@ const listPhisProductListeners = (): string[] => listProductListenersOf(getPhisA
 function readInstant(value: string | null | undefined, name: string): string | null {
   if (value === undefined || value === null) return null;
   if (typeof value !== "string" || Number.isNaN(Date.parse(value))) {
-    throw new PhisAddonEntitlementsError(`${name} must be an ISO instant.`);
+    throw new PhisEntitlementError("invalid_input", `${name} must be an ISO instant.`);
   }
   return new Date(value).toISOString();
 }
@@ -85,7 +85,7 @@ const LIST_FLAGS = PhisEntitlementListFlag.ResolveBundles;
 function readFlagBits(value: unknown, allowed: number, name: string): number {
   if (value === undefined) return 0;
   if (typeof value !== "number" || !Number.isInteger(value) || value < 0 || (value & ~allowed) !== 0) {
-    throw new PhisAddonEntitlementsError(`${name} carries a bit that is not accepted here.`);
+    throw new PhisEntitlementError("invalid_input", `${name} carries a bit that is not accepted here.`);
   }
   return value;
 }
@@ -93,12 +93,12 @@ function readFlagBits(value: unknown, allowed: number, name: string): number {
 function readQuantity(value: number | null | undefined, product: Pick<PhisProduct, "flags"> & { id: string }): number | null {
   if ((product.flags & PhisProductFlag.Counted) === 0) {
     if (value !== undefined && value !== null) {
-      throw new PhisAddonEntitlementsError(`Product "${product.id}" does not count; an entry of it carries no quantity.`);
+      throw new PhisEntitlementError("invalid_input", `Product "${product.id}" does not count; an entry of it carries no quantity.`);
     }
     return null;
   }
   if (typeof value !== "number" || !Number.isInteger(value) || value < 1 || value > QUANTITY_MAX) {
-    throw new PhisAddonEntitlementsError(`Product "${product.id}" counts; an entry of it carries a whole quantity of at least 1.`);
+    throw new PhisEntitlementError("invalid_input", `Product "${product.id}" counts; an entry of it carries a whole quantity of at least 1.`);
   }
   return value;
 }
@@ -117,7 +117,7 @@ export function buildPhisAddonEntitlementsCapability(input: {
 
   const requireBelievableCaller = (call: string) => {
     if (input.unauthenticated) {
-      throw new PhisAddonEntitlementsError(
+      throw new PhisEntitlementError("forbidden",
         `${addonId} called entitlements.${call} from an unverified hook; a hook that touches entitlements declares how its caller can be believed.`,
       );
     }
@@ -134,7 +134,7 @@ export function buildPhisAddonEntitlementsCapability(input: {
 
   const readProductId = (call: string, product: PhisProductId) => {
     if (!isPhisProductId(product)) {
-      throw new PhisAddonEntitlementsError(`${addonId} called entitlements.${call} for "${String(product)}", which is not a product id.`);
+      throw new PhisEntitlementError("invalid_input", `${addonId} called entitlements.${call} for "${String(product)}", which is not a product id.`);
     }
     return product;
   };
@@ -149,13 +149,13 @@ export function buildPhisAddonEntitlementsCapability(input: {
     const { supplier } = splitPhisProductId(readProductId(call, id));
     const ownFree = supplier === addonId && product !== null && (product.flags & PhisProductFlag.Free) !== 0;
     if (!ownFree && !await isEntitlementSourceAllowed(getPool(), siteId, supplier, addonId)) {
-      throw new PhisAddonEntitlementsError(`${addonId} may not write entitlements for product "${id}" on this Site.`);
+      throw new PhisEntitlementError("forbidden", `${addonId} may not write entitlements for product "${id}" on this Site.`);
     }
   };
 
   const readReference = (reference: string) => {
     if (typeof reference !== "string" || !reference.trim() || reference.length > REFERENCE_MAX_LENGTH || /[\u0000-\u001f\u007f]/u.test(reference)) {
-      throw new PhisAddonEntitlementsError(`A reference is 1 to ${REFERENCE_MAX_LENGTH} characters without control characters.`);
+      throw new PhisEntitlementError("invalid_input", `A reference is 1 to ${REFERENCE_MAX_LENGTH} characters without control characters.`);
     }
     return reference;
   };
@@ -163,7 +163,7 @@ export function buildPhisAddonEntitlementsCapability(input: {
   /** A listing longer than the bound is refused, never cut: a part of it would read as all of it. */
   const whole = (entries: Awaited<ReturnType<typeof listEntitlements>>) => {
     if (entries.length > PHIS_ENTITLEMENT_LIST_MAX) {
-      throw new PhisAddonEntitlementsError(
+      throw new PhisEntitlementError("invalid_input",
         `${addonId} called entitlements.list for more than ${PHIS_ENTITLEMENT_LIST_MAX} entries; ask for fewer subjects or one product.`,
       );
     }
@@ -178,18 +178,18 @@ export function buildPhisAddonEntitlementsCapability(input: {
   const readDeliveryLink = async (link: PhisEntitlementDeliveryLink | null | undefined): Promise<PhisEntitlementDeliveryLink | null> => {
     if (link === undefined || link === null) return null;
     if (typeof link !== "object" || Object.keys(link).some((key) => key !== "page" && key !== "label")) {
-      throw new PhisAddonEntitlementsError(`${addonId} called entitlements.reportDelivery with a link that is not { page, label }.`);
+      throw new PhisEntitlementError("invalid_input", `${addonId} called entitlements.reportDelivery with a link that is not { page, label }.`);
     }
     const page = readPhiPageReference(link.page);
     if (!page) {
-      throw new PhisAddonEntitlementsError(`${addonId} called entitlements.reportDelivery with a link whose page is not a Page reference; a link never names a Site path.`);
+      throw new PhisEntitlementError("invalid_input", `${addonId} called entitlements.reportDelivery with a link whose page is not a Page reference; a link never names a Site path.`);
     }
     const label = typeof link.label === "string" ? link.label.trim() : "";
     if (!label || [...label].length > PHIS_ENTITLEMENT_DELIVERY_LABEL_MAX || /[\u0000-\u001f\u007f]/u.test(label)) {
-      throw new PhisAddonEntitlementsError(`A delivery link's label is 1 to ${PHIS_ENTITLEMENT_DELIVERY_LABEL_MAX} characters without control characters.`);
+      throw new PhisEntitlementError("invalid_input", `A delivery link's label is 1 to ${PHIS_ENTITLEMENT_DELIVERY_LABEL_MAX} characters without control characters.`);
     }
     if (page.target.kind === "site" && !await isSitePageOf(getPool(), siteId, page.target.pageScopeId)) {
-      throw new PhisAddonEntitlementsError(`${addonId} called entitlements.reportDelivery with a link to a Page this Site does not have.`);
+      throw new PhisEntitlementError("not_found", `${addonId} called entitlements.reportDelivery with a link to a Page this Site does not have.`);
     }
     return { page: page.reference, label };
   };
@@ -216,7 +216,7 @@ export function buildPhisAddonEntitlementsCapability(input: {
     async checkMany({ products, subject }) {
       requireBelievableCaller("checkMany");
       if (!Array.isArray(products) || products.length > CHECK_MANY_MAX) {
-        throw new PhisAddonEntitlementsError(`${addonId} called entitlements.checkMany with products that is not a list of at most ${CHECK_MANY_MAX} product ids.`);
+        throw new PhisEntitlementError("invalid_input", `${addonId} called entitlements.checkMany with products that is not a list of at most ${CHECK_MANY_MAX} product ids.`);
       }
       const ids = products.map((product) => readProductId("checkMany", product));
       if (ids.length === 0) return [];
@@ -227,11 +227,11 @@ export function buildPhisAddonEntitlementsCapability(input: {
     async subjectForUser({ userId }) {
       requireBelievableCaller("subjectForUser");
       if (!Number.isSafeInteger(userId) || userId <= 0) {
-        throw new PhisAddonEntitlementsError(`${addonId} called entitlements.subjectForUser with a userId that is not a positive whole number.`);
+        throw new PhisEntitlementError("invalid_input", `${addonId} called entitlements.subjectForUser with a userId that is not a positive whole number.`);
       }
       const holds = actorUserId == null ? null : await input.readSiteAccess();
       if (!holds || !(holds(PHIS_SITE_ACCESS.accounting) || holds(PHIS_SITE_ACCESS.support))) {
-        throw new PhisAddonEntitlementsError(
+        throw new PhisEntitlementError("forbidden",
           `${addonId} called entitlements.subjectForUser for a person acting without the Site access accounting or support; another member's subject is for staff acting on their behalf.`,
         );
       }
@@ -243,13 +243,13 @@ export function buildPhisAddonEntitlementsCapability(input: {
       const id = readProductId("redeliver", product);
       const holds = actorUserId == null ? null : await input.readSiteAccess();
       if (!holds || !holds(PHIS_SITE_ACCESS.accounting)) {
-        throw new PhisAddonEntitlementsError(
+        throw new PhisEntitlementError("forbidden",
           `${addonId} called entitlements.redeliver for a person acting without the Site access accounting; delivering a product's holders again is accounting's to ask.`,
         );
       }
       // The listener rule every other entitlement.changed row is written by: enabled and declaring the handler.
       if (!listPhisEntitlementListeners().includes(addonId)) {
-        throw new PhisAddonEntitlementsError(
+        throw new PhisEntitlementError("invalid_state",
           `${addonId} called entitlements.redeliver without a handler for entitlement.changed in its manifest; there is nothing to deliver to.`,
         );
       }
@@ -263,10 +263,10 @@ export function buildPhisAddonEntitlementsCapability(input: {
       const resolveBundles = (readFlagBits(flags, LIST_FLAGS, `${addonId} called entitlements.list with flags that`) & PhisEntitlementListFlag.ResolveBundles) !== 0;
       if (subjects !== undefined) {
         if (subject !== undefined) {
-          throw new PhisAddonEntitlementsError(`${addonId} called entitlements.list with both subject and subjects; one names whom it lists.`);
+          throw new PhisEntitlementError("invalid_input", `${addonId} called entitlements.list with both subject and subjects; one names whom it lists.`);
         }
         if (!Array.isArray(subjects) || subjects.length > LIST_SUBJECTS_MAX || subjects.some((entry) => typeof entry !== "string")) {
-          throw new PhisAddonEntitlementsError(`${addonId} called entitlements.list with subjects that is not a list of at most ${LIST_SUBJECTS_MAX} subjects.`);
+          throw new PhisEntitlementError("invalid_input", `${addonId} called entitlements.list with subjects that is not a list of at most ${LIST_SUBJECTS_MAX} subjects.`);
         }
         if (subjects.length === 0) return [];
         // One statement for all of them; a reference that is nobody here simply has no entries.
@@ -280,13 +280,13 @@ export function buildPhisAddonEntitlementsCapability(input: {
     async listNamed({ entries }) {
       requireBelievableCaller("listNamed");
       if (!Array.isArray(entries) || entries.length > PHIS_ENTITLEMENT_NAMED_MAX) {
-        throw new PhisAddonEntitlementsError(`${addonId} called entitlements.listNamed with entries that is not a list of at most ${PHIS_ENTITLEMENT_NAMED_MAX} names.`);
+        throw new PhisEntitlementError("invalid_input", `${addonId} called entitlements.listNamed with entries that is not a list of at most ${PHIS_ENTITLEMENT_NAMED_MAX} names.`);
       }
       if (entries.length === 0) return [];
       const names = entries.map((entry) => {
         if (!entry || typeof entry !== "object" || typeof entry.source !== "string" || typeof entry.reference !== "string"
           || (entry.subject !== undefined && typeof entry.subject !== "string")) {
-          throw new PhisAddonEntitlementsError(`${addonId} called entitlements.listNamed with a name that is not { source, reference, product, subject? }.`);
+          throw new PhisEntitlementError("invalid_input", `${addonId} called entitlements.listNamed with a name that is not { source, reference, product, subject? }.`);
         }
         return { source: entry.source, reference: entry.reference, product: readProductId("listNamed", entry.product), subject: entry.subject };
       });
@@ -303,33 +303,33 @@ export function buildPhisAddonEntitlementsCapability(input: {
       let replaced: { product: PhisProductId; reference: string } | null = null;
       if (replaces !== undefined) {
         if (!replaces || typeof replaces !== "object" || Object.keys(replaces).some((key) => key !== "product" && key !== "reference")) {
-          throw new PhisAddonEntitlementsError(`${addonId} called entitlements.grant with replaces that is not { product, reference }.`);
+          throw new PhisEntitlementError("invalid_input", `${addonId} called entitlements.grant with replaces that is not { product, reference }.`);
         }
         replaced = { product: readProductId("grant", replaces.product), reference: readReference(replaces.reference) };
         if (replaced.product === id && replaced.reference === ownReference) {
-          throw new PhisAddonEntitlementsError(`${addonId} called entitlements.grant with replaces naming the entry being granted; an entry replaces another one.`);
+          throw new PhisEntitlementError("invalid_input", `${addonId} called entitlements.grant with replaces naming the entry being granted; an entry replaces another one.`);
         }
       }
       const found = await readProduct(getPool(), siteId, id);
-      if (!found) throw new PhisAddonEntitlementsError(`${addonId} called entitlements.grant for product "${id}", which this Site does not have.`);
+      if (!found) throw new PhisEntitlementError("not_found", `${addonId} called entitlements.grant for product "${id}", which this Site does not have.`);
       await requireWritable("grant", id, found);
       if (subscriptionId !== undefined) {
         if (endsAt !== undefined && endsAt !== null) {
-          throw new PhisAddonEntitlementsError("An entry bound to a subscription has no written end; leave endsAt out.");
+          throw new PhisEntitlementError("invalid_input", "An entry bound to a subscription has no written end; leave endsAt out.");
         }
         // A subscription belongs to the Add-on that created it: another's, or one this Site does not have, is refused alike.
         if (typeof subscriptionId !== "string" || !await isSubscriptionOfAddon(getPool(), siteId, subscriptionId, addonId)) {
-          throw new PhisAddonEntitlementsError(`${addonId} called entitlements.grant with a subscription it did not create on this Site.`);
+          throw new PhisEntitlementError("not_found", `${addonId} called entitlements.grant with a subscription it did not create on this Site.`);
         }
       }
       const row = typeof subject === "string" ? await findEntitlementSubject(getPool(), siteId, subject) : null;
       if (!row) {
-        throw new PhisAddonEntitlementsError(`${addonId} called entitlements.grant for a subject this Site does not have.`);
+        throw new PhisEntitlementError("not_found", `${addonId} called entitlements.grant for a subject this Site does not have.`);
       }
       const starts = readInstant(startsAt, "startsAt");
       const ends = readInstant(endsAt, "endsAt");
       if (ends && Date.parse(ends) <= Date.parse(starts ?? new Date().toISOString())) {
-        throw new PhisAddonEntitlementsError("endsAt must be after the start.");
+        throw new PhisEntitlementError("invalid_input", "endsAt must be after the start.");
       }
       const entry = await grantEntitlement(getPool(), {
         siteId, subjectId: row.id, product: id, source: addonId, reference: ownReference,
@@ -337,9 +337,9 @@ export function buildPhisAddonEntitlementsCapability(input: {
         replaces: replaced, listeners: listPhisEntitlementListeners(),
       }).catch((error: unknown) => {
         if (!(error instanceof EntitlementReplacesMissingError)) throw error;
-        throw new PhisAddonEntitlementsError(`${addonId} called entitlements.grant with replaces naming an entry it does not have; an entry replaces one of the same source.`);
+        throw new PhisEntitlementError("not_found", `${addonId} called entitlements.grant with replaces naming an entry it does not have; an entry replaces one of the same source.`);
       });
-      if (!entry) throw new PhisAddonEntitlementsError(`${addonId} called entitlements.grant for product "${id}", which is not active; a new entry needs an active product.`);
+      if (!entry) throw new PhisEntitlementError("invalid_state", `${addonId} called entitlements.grant for product "${id}", which is not active; a new entry needs an active product.`);
       return written(entry);
     },
 
@@ -349,18 +349,18 @@ export function buildPhisAddonEntitlementsCapability(input: {
       const set = readFlagBits(setFlags, PhisEntitlementFlag.Suspended, `${addonId} called entitlements.update with setFlags that`);
       const clear = readFlagBits(clearFlags, PhisEntitlementFlag.Suspended, `${addonId} called entitlements.update with clearFlags that`);
       if ((set & clear) !== 0) {
-        throw new PhisAddonEntitlementsError(`${addonId} called entitlements.update setting and clearing the same bit.`);
+        throw new PhisEntitlementError("invalid_input", `${addonId} called entitlements.update setting and clearing the same bit.`);
       }
       // Only away from a subscription, never onto one.
       if (subscriptionId !== undefined && subscriptionId !== null) {
-        throw new PhisAddonEntitlementsError(`${addonId} called entitlements.update with a subscriptionId; an entry is only taken off its subscription (null).`);
+        throw new PhisEntitlementError("invalid_input", `${addonId} called entitlements.update with a subscriptionId; an entry is only taken off its subscription (null).`);
       }
       // Whether the entry is bound is the entry's to say; the write refuses an end on one that stays bound.
       // An entry is changed whatever became of its product; the product is read for its quantity rule only.
       const found = await readProduct(getPool(), siteId, id);
       await requireWritable("update", id, found);
       if (quantity !== undefined && !found) {
-        throw new PhisAddonEntitlementsError(`${addonId} called entitlements.update with a quantity for product "${id}", which this Site no longer has.`);
+        throw new PhisEntitlementError("not_found", `${addonId} called entitlements.update with a quantity for product "${id}", which this Site no longer has.`);
       }
       return written(await updateEntitlement(getPool(), {
         siteId, source: addonId, product: id, reference: readReference(reference),
@@ -376,7 +376,7 @@ export function buildPhisAddonEntitlementsCapability(input: {
       // No acting user needed -- event and job handlers report -- but never an unverified hook.
       requireBelievableCaller("reportDelivery");
       if (!Number.isSafeInteger(entryId) || entryId <= 0) {
-        throw new PhisAddonEntitlementsError(`${addonId} called entitlements.reportDelivery with an entryId that is not a positive whole number.`);
+        throw new PhisEntitlementError("invalid_input", `${addonId} called entitlements.reportDelivery with an entryId that is not a positive whole number.`);
       }
       const id = readProductId("reportDelivery", product);
       /*
@@ -386,12 +386,13 @@ export function buildPhisAddonEntitlementsCapability(input: {
        * product's row lock, with the report.
        */
       const declaresDelivery = getPhisAddonInstalledManifest()[addonId]?.manifest.entitlements?.delivers !== undefined;
-      const forbidden = () => new PhisAddonEntitlementsError(
-        `${addonId} called entitlements.reportDelivery for product "${id}", which another Add-on delivers or which it neither supplies nor may deliver (forbidden).`,
+      const forbidden = () => new PhisEntitlementError(
+        "forbidden",
+        `${addonId} called entitlements.reportDelivery for product "${id}", which it neither supplies nor declares that it delivers.`,
       );
       if (splitPhisProductId(id).supplier !== addonId && !declaresDelivery) throw forbidden();
       if (state !== "pending" && state !== "delivered" && state !== "failed") {
-        throw new PhisAddonEntitlementsError(`${addonId} called entitlements.reportDelivery with a state that is not pending, delivered or failed.`);
+        throw new PhisEntitlementError("invalid_input", `${addonId} called entitlements.reportDelivery with a state that is not pending, delivered or failed.`);
       }
       const read = await readDeliveryLink(link);
       const entry = await reportEntitlementDelivery(getPool(), {
@@ -399,9 +400,18 @@ export function buildPhisAddonEntitlementsCapability(input: {
         listeners: listPhisEntitlementListeners(), productListeners: listPhisProductListeners(),
       });
       if (entry === "not-part") {
-        throw new PhisAddonEntitlementsError(`${addonId} called entitlements.reportDelivery for product "${id}", which is neither the entry's product nor a part of its bundle.`);
+        throw new PhisEntitlementError("invalid_input", `${addonId} called entitlements.reportDelivery for product "${id}", which is neither the entry's product nor a part of its bundle.`);
       }
       if (entry === "forbidden") throw forbidden();
+      if (entry === "claimed") {
+        throw new PhisEntitlementError(
+          "delivery_claimed",
+          `${addonId} called entitlements.reportDelivery for product "${id}", which another Add-on delivers; the claim is that Add-on's until staff release it.`,
+        );
+      }
+      if (entry === "no-product") {
+        throw new PhisEntitlementError("not_found", `${addonId} called entitlements.reportDelivery for product "${id}", which this Site does not have; there is nothing to claim.`);
+      }
       return entry === null ? null : written(entry);
     },
 

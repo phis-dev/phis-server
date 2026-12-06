@@ -969,7 +969,9 @@ origin row and the Site Space's bytes in one transaction:
   where the bytes come from. An HTML answer is refused. The body is read once in 16 MiB parts, two in
   flight, hashed as it is read and compared before the upload is completed; a different length or hash, or
   the caller's signal, aborts the assembly and leaves nothing behind. A link (`cdn-publish:v1.link`) takes
-  the same checks without fetching anything.
+  the same checks without fetching anything. A put (`cdn-publish:v1.put`) takes bytes the Add-on generated
+  -- at most 16 MiB, one body -- with the same checks but the host list, Core hashing them; its origin row
+  has no `source_url`.
 
 An Add-on publishes only under a name that is new or holds nothing but its own files, so what the operator
 or a Maintainer publishes under a name is never mixed with an Add-on's versions.
@@ -1007,7 +1009,7 @@ storage. `phis cdn check` (and the CDN page's check) lists the bucket and names 
 
 **What reaches an Add-on** is `@phis/server/cdn:v1` ([SERVER_ADDONS.md](./SERVER_ADDONS.md#cdnv1)), the
 catalogue read-only with copies and links alike (`storage`, `os`, `arch`), and, separately,
-`@phis/server/cdn-publish:v1` for an Add-on that imports or links.
+`@phis/server/cdn-publish:v1` for an Add-on that imports, links or puts.
 
 Creating the keys is outside phis. No common storage API makes one, and Garage, MinIO and AWS each have
 their own admin interface for it. The operator creates one key per CDN bucket with read and write rights on

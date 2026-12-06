@@ -98,8 +98,8 @@ describe.skipIf(!configured)("delivery claims and replaced entries", () => {
     // The claim holds for every entry of the product.
     const second = await grant(id);
     expect(await report(second.id, id, addon(KEYS))).toMatchObject({ delivery: [{ state: "delivered" }] });
-    expect(await report(entry.id, id, addon(OTHER_KEYS))).toBe("forbidden");
-    expect(await report(entry.id, id, addon(SUPPLIER, false))).toBe("forbidden");
+    expect(await report(entry.id, id, addon(OTHER_KEYS))).toBe("claimed");
+    expect(await report(entry.id, id, addon(SUPPLIER, false))).toBe("claimed");
     // A report that is refused writes nothing; the claim stays and nothing more is said of the product.
     expect((await listEntitlements(pool, { siteId: site.id, subjectId, product: id })).find(row => row.id === entry.id)!.delivery).toMatchObject([{ state: "pending" }]);
     expect(await productEvents(id)).toBe(1);
