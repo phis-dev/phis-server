@@ -42,6 +42,7 @@
 import { execFileSync, execSync, spawn } from "node:child_process";
 import { createHash } from "node:crypto";
 import {
+  copyFileSync,
   cpSync,
   createReadStream,
   existsSync,
@@ -49,6 +50,7 @@ import {
   mkdirSync,
   readdirSync,
   readFileSync,
+  realpathSync,
   rmSync,
   writeFileSync,
 } from "node:fs";
@@ -197,9 +199,23 @@ function findAppDirectory(standalone) {
   throw new Error(`no server.js in ${standalone} -- did the build run?`);
 }
 
-/** A copy that follows every link: what lands in the layout is files and directories only. */
+/**
+ * A copy that follows every link: what lands in the layout is files and directories only. Not `cpSync`
+ * with `dereference`: Next links its hashed externals (`.next/node_modules/<name>-<hash>`) to the
+ * packages, as junctions where it lacks the right to create symbolic links and as symbolic links where it
+ * has it -- an elevated CI runner -- and `cpSync` copied the second kind as links. Each link is resolved
+ * here to the directory or file it leads to, whatever its kind.
+ */
 function copyResolved(from, to) {
-  cpSync(from, to, { recursive: true, dereference: true });
+  const info = lstatSync(from);
+  if (info.isSymbolicLink()) {
+    copyResolved(realpathSync(from), to);
+  } else if (info.isDirectory()) {
+    mkdirSync(to, { recursive: true });
+    for (const name of readdirSync(from)) copyResolved(path.join(from, name), path.join(to, name));
+  } else {
+    copyFileSync(from, to);
+  }
 }
 
 /**
