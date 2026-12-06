@@ -115,19 +115,27 @@ const PARAMETER_TYPE_SQL: Readonly<Record<PhisAddonQueryParameterType, string>> 
   json: "JSONB",
 };
 
+/** What a query's declared parameters say about each one, by name: its type, and whether it is a list. */
+type ParameterShapes = {
+  types: Map<string, PhisAddonQueryParameterType>;
+  lists: Set<string>;
+};
+
 type Compiler = {
   bindings: PhisAddonQueryBinding[];
   parameterTypes: Map<string, PhisAddonQueryParameterType>;
+  listParameters: Set<string>;
   place(binding: PhisAddonQueryBinding): string;
 };
 
 function createCompiler(
-  parameterTypes: Map<string, PhisAddonQueryParameterType> = new Map(),
+  parameters: ParameterShapes = { types: new Map(), lists: new Set() },
 ): Compiler {
   const bindings: PhisAddonQueryBinding[] = [];
   return {
     bindings,
-    parameterTypes,
+    parameterTypes: parameters.types,
+    listParameters: parameters.lists,
     place(binding) {
       bindings.push(binding);
       return `$${bindings.length}`;
@@ -228,9 +236,14 @@ function conditionSql(
     case "whenPresent": {
       // The parameter is placed twice, which the compiler allows: each `place` binds it again under its
       // own number, and one call resolves both from the same argument.
+      //
+      // A list is tested as the array it is, cast exactly as the `in` it switches binds it. Cast as one
+      // value, `$n::BIGINT` meets the array literal `{1,2}` and PostgreSQL answers 22P02 -- and a `text`
+      // list only escapes that because any literal is valid text.
       const given = compiler.place({ from: "parameter", name: condition.parameter });
       const declared = compiler.parameterTypes.get(condition.parameter);
-      const cast = declared ? `::${PARAMETER_TYPE_SQL[declared]}` : "";
+      const list = compiler.listParameters.has(condition.parameter) ? "[]" : "";
+      const cast = declared ? `::${PARAMETER_TYPE_SQL[declared]}${list}` : "";
       return `(${given}${cast} IS NULL OR ${conditionSql(compiler, condition.condition)})`;
     }
   }
@@ -362,9 +375,9 @@ function compileSelect(
   descriptor: PhisAddonSelectQueryDescriptor,
   ordering: PhisAddonQueryOrdering[],
   continuation: boolean,
-  parameterTypes: Map<string, PhisAddonQueryParameterType>,
+  parameters: ParameterShapes,
 ): PhisAddonCompiledQuery {
-  const compiler = createCompiler(parameterTypes);
+  const compiler = createCompiler(parameters);
   /*
    * The ordering values come back as text, in columns of their own, and the cursor is built from those
    * rather than from the row.
@@ -430,9 +443,9 @@ function compileAggregate(
   table: PhisAddonTableDescriptor,
   descriptor: PhisAddonAggregateQueryDescriptor,
   continuation: boolean,
-  parameterTypes: Map<string, PhisAddonQueryParameterType>,
+  parameters: ParameterShapes,
 ): PhisAddonCompiledQuery {
-  const compiler = createCompiler(parameterTypes);
+  const compiler = createCompiler(parameters);
   const ordering = aggregateOrdering(descriptor);
   const grouping = (descriptor.groupBy ?? []).map((column) => quotePhiIdentifier(column));
   const columns = [
@@ -496,9 +509,9 @@ function compileInsert(
   schemaName: string,
   table: PhisAddonTableDescriptor,
   descriptor: PhisAddonInsertQueryDescriptor,
-  parameterTypes: Map<string, PhisAddonQueryParameterType>,
+  parameters: ParameterShapes,
 ): PhisAddonCompiledQuery {
-  const compiler = createCompiler(parameterTypes);
+  const compiler = createCompiler(parameters);
   const columns: string[] = [];
   const values: string[] = [];
 
@@ -556,9 +569,9 @@ function compileByIdMutation(
   schemaName: string,
   table: PhisAddonTableDescriptor,
   descriptor: PhisAddonQueryDescriptor & { kind: "update" | "delete" },
-  parameterTypes: Map<string, PhisAddonQueryParameterType>,
+  parameters: ParameterShapes,
 ): PhisAddonCompiledQuery {
-  const compiler = createCompiler(parameterTypes);
+  const compiler = createCompiler(parameters);
   const assignments = descriptor.kind === "update"
     ? descriptor.set
       .map((assignment) => {
@@ -626,15 +639,17 @@ export function compilePhisAddonQueries(
      * array, and a `json` parameter wants it to cast a document -- and documents are written, so the
      * kinds that write are exactly the ones that were not being told.
      */
-    const parameterTypes = new Map(
-      (catalog.parameters[descriptor.name] ?? []).map((parameter) =>
-        [parameter.name, parameter.type] as const
+    const declaredParameters = catalog.parameters[descriptor.name] ?? [];
+    const parameters: ParameterShapes = {
+      types: new Map(declaredParameters.map((parameter) => [parameter.name, parameter.type] as const)),
+      lists: new Set(
+        declaredParameters.filter((parameter) => parameter.list === true).map((parameter) => parameter.name),
       ),
-    );
+    };
     if (descriptor.kind === "select") {
       const inOrder = (ordering: PhisAddonQueryOrdering[]): PhisAddonCompiledOrdering => {
-        const first = compileSelect(schemaName, table, descriptor, ordering, false, parameterTypes);
-        const next = compileSelect(schemaName, table, descriptor, ordering, true, parameterTypes);
+        const first = compileSelect(schemaName, table, descriptor, ordering, false, parameters);
+        const next = compileSelect(schemaName, table, descriptor, ordering, true, parameters);
         return {
           ordering,
           first: { sql: first.sql, bindings: first.bindings },
@@ -680,14 +695,14 @@ export function compilePhisAddonQueries(
         },
       });
     } else if (descriptor.kind === "aggregate") {
-      const first = compileAggregate(schemaName, table, descriptor, false, parameterTypes);
+      const first = compileAggregate(schemaName, table, descriptor, false, parameters);
       const ordering = aggregateOrdering(descriptor);
       if (ordering.length === 0) {
         // One row, no order, nothing to continue from.
         compiled.set(descriptor.name, first);
         continue;
       }
-      const next = compileAggregate(schemaName, table, descriptor, true, parameterTypes);
+      const next = compileAggregate(schemaName, table, descriptor, true, parameters);
       compiled.set(descriptor.name, {
         ...first,
         paging: {
@@ -698,11 +713,11 @@ export function compilePhisAddonQueries(
         },
       });
     } else if (descriptor.kind === "insert") {
-      compiled.set(descriptor.name, compileInsert(schemaName, table, descriptor, parameterTypes));
+      compiled.set(descriptor.name, compileInsert(schemaName, table, descriptor, parameters));
     } else if (table.primaryKey.length === 1) {
       compiled.set(
         descriptor.name,
-        compileByIdMutation(schemaName, table, descriptor, parameterTypes),
+        compileByIdMutation(schemaName, table, descriptor, parameters),
       );
     }
   }

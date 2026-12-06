@@ -65,6 +65,7 @@ const manifest = {
       listing: [{ name: "kind", type: "text", nullable: true }],
       by_title: [],
       sorted: [{ name: "kind", type: "text", nullable: true }],
+      among: [{ name: "ids", type: "bigInteger", list: true, nullable: true }],
     },
     queries: [
       {
@@ -111,6 +112,20 @@ const manifest = {
           kind: [{ column: "kind", direction: "asc" }],
         },
         defaultOrdering: { key: "title", direction: "asc" },
+        limit: 25,
+      },
+      // A list switched off by null: the filter a listing writes for "only these", or nothing.
+      {
+        kind: "select",
+        name: "among",
+        table: "offering",
+        columns: ["id", "title"],
+        where: {
+          kind: "whenPresent",
+          parameter: "ids",
+          condition: { kind: "in", column: "id", parameter: "ids" },
+        },
+        orderBy: [{ column: "title", direction: "asc" }],
         limit: 25,
       },
     ],
@@ -241,6 +256,17 @@ describe("paging a declared select", () => {
     expect(filtered.rows).toHaveLength(3);
     const unfiltered = await data().select("listing", { kind: null }, { limit: 25 });
     expect(unfiltered.rows).toHaveLength(7);
+  });
+
+  it("filters by a list given to whenPresent, and not at all when the list is null", async () => {
+    // A bigInteger list cast as one value meets the array literal and PostgreSQL answers 22P02.
+    const all = await data().select("among", { ids: null }, { limit: 25 });
+    expect(all.rows).toHaveLength(7);
+    const picked = all.rows.slice(0, 2).map((row) => String(row.id));
+    const kept = await data().select("among", { ids: picked }, { limit: 25 });
+    expect(kept.rows.map((row) => String(row.id)).sort()).toEqual([...picked].sort());
+    const none = await data().select("among", { ids: [] }, { limit: 25 });
+    expect(none.rows).toHaveLength(0);
   });
 
   it("narrows a page size beyond the Add-on's own ceiling instead of honouring it", async () => {

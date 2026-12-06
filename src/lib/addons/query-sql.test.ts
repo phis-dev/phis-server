@@ -249,6 +249,19 @@ describe("paging a declared select", () => {
       { from: "parameter", name: "kind" },
     ]);
   });
+
+  it("tests a list parameter for presence as the array it is, exactly as the `in` beside it binds it", () => {
+    // Cast as one value, `$2::BIGINT` meets the array literal `{1,2}` and PostgreSQL answers 22P02.
+    const query = paged(
+      { where: { kind: "whenPresent", parameter: "ids", condition: { kind: "in", column: "id", parameter: "ids" } } },
+      [{ name: "ids", type: "bigInteger", list: true, nullable: true }],
+    );
+    expect(query.sql).toContain('($2::BIGINT[] IS NULL OR "id" = ANY($3::BIGINT[]))');
+    expect(query.bindings.slice(1, 3)).toEqual([
+      { from: "parameter", name: "ids" },
+      { from: "parameter", name: "ids" },
+    ]);
+  });
 });
 
 describe("a select read in an order the call chooses", () => {
