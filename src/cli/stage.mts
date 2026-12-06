@@ -3,7 +3,9 @@ import { existsSync, readdirSync, readFileSync, rmSync, writeFileSync } from "no
 import path from "node:path";
 
 import type { PhiConfiguredDirectory } from "../lib/configured-directories.ts";
+import { PHIS_DEFAULT_STAGES_ROOT } from "../lib/host-layout.ts";
 import { readPhiStagePorts } from "./proxy.mts";
+import { resolvePhiServiceManager, resolvePhiStageNameFor, type PhiServiceManager, type PhiServiceState } from "./service.mts";
 
 /**
  * Taking one stage off a host again: `phis stage remove`.
@@ -20,14 +22,16 @@ import { readPhiStagePorts } from "./proxy.mts";
  * creates them, but by default every stage of a host names the same three (`/srv/phis/media`,
  * `/srv/phis/sites`, `/srv/phis/instances`), and they hold the Sites and their uploads rather than anything
  * of the stage's. So they are listed as left in place, never removed, whether or not another stage is left.
+ *
+ * On Windows the stages are under `%ProgramData%\phis\stages` and the service is a Windows service
+ * (`service.mts`); the web server and certificate steps find nothing there, because phis writes none.
  */
 
-export const PHI_STAGES_ROOT = "/srv/phis/stages";
+export const PHI_STAGES_ROOT = PHIS_DEFAULT_STAGES_ROOT;
 
-/** `prod` for `/srv/phis/stages/prod`; null for any root that is not a stage of this host's layout. */
-export function resolvePhiStageName(root: string) {
-  const match = /^\/srv\/phis\/stages\/([a-z0-9_-]+)\/?$/u.exec(path.posix.resolve(root));
-  return match ? match[1]! : null;
+/** `prod` for `/srv/phis/stages/prod` (`%ProgramData%\phis\stages\prod` on Windows); null for any other root. */
+export function resolvePhiStageName(root: string, platform: NodeJS.Platform = process.platform) {
+  return resolvePhiStageNameFor(root, platform);
 }
 
 /** The stages left on this host, the given one excluded. */
@@ -114,20 +118,15 @@ export function archivePhiStageConfig(root: string, file: string) {
 }
 
 /**
- * Stops and disables `phis@<stage>`, and says which of the two there was to do; a host without systemd, or
- * a unit that was never enabled, is no error.
+ * Stops and disables the stage's service -- `phis@<stage>`, or on Windows `phis-<stage>`, which is also
+ * uninstalled -- and says which of the two there was to do; a host without systemd, or a unit that was never
+ * enabled, is no error.
  */
-export function stopPhiStageUnit(unit: string) {
-  if (!existsSync("/run/systemd/system")) return { active: false, enabled: false };
-  const state = (verb: string) => spawnSync("systemctl", ["--quiet", verb, unit]).status === 0;
-  const before = { active: state("is-active"), enabled: state("is-enabled") };
-  if (before.active || before.enabled) {
-    const result = spawnSync("systemctl", ["disable", "--now", unit], { encoding: "utf8" });
-    if (result.status !== 0) {
-      throw new Error(`systemctl disable --now ${unit} failed: ${(result.stderr || result.stdout).trim()}`);
-    }
-  }
-  return before;
+export function stopPhiStageUnit(
+  target: { stage: string; root: string; name: string },
+  manager: PhiServiceManager = resolvePhiServiceManager(),
+): PhiServiceState {
+  return manager.stopAndDisable(target);
 }
 
 /**

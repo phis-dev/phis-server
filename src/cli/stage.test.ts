@@ -100,10 +100,10 @@ describe.skipIf(!CAN_LINK_FILES)("removing a recorded proxy", () => {
 
 describe("a stage", () => {
   it("is named by its directory, and nothing else is one", () => {
-    expect(resolvePhiStageName("/srv/phis/stages/prod")).toBe("prod");
-    expect(resolvePhiStageName("/srv/phis/stages/prod/")).toBe("prod");
-    expect(resolvePhiStageName("/srv/phis/stages")).toBeNull();
-    expect(resolvePhiStageName("/opt/elsewhere")).toBeNull();
+    expect(resolvePhiStageName("/srv/phis/stages/prod", "linux")).toBe("prod");
+    expect(resolvePhiStageName("/srv/phis/stages/prod/", "linux")).toBe("prod");
+    expect(resolvePhiStageName("/srv/phis/stages", "linux")).toBeNull();
+    expect(resolvePhiStageName("/opt/elsewhere", "linux")).toBeNull();
   });
 
   it("lists the other stages, not itself", () => {

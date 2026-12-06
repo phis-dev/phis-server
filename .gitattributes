@@ -1,0 +1,2 @@
+# The Windows wrappers are read by cmd.exe, whose labels and gotos are only reliable with CRLF.
+*.cmd text eol=crlf

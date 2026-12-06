@@ -30,6 +30,7 @@ import {
 import { prunePhisCdnUploads, publishPhisCdnFileFromDisk, type PhisCdnTarget } from "../lib/cdn-publish.mts";
 import { PhiMediaStorageProfileFlags } from "../lib/constants/media.ts";
 import { commandExists, obtainPhiCertificate, runPhiSystemCommand, type PhiCommandStep } from "./proxy.mts";
+import { describePhiLinuxOnly, reloadPhiWebServer } from "./service.mts";
 import { resolvePhiStorageAdapter, type StorageSecretReader } from "./storage.mts";
 
 /**
@@ -396,6 +397,9 @@ function readUpstream(flags: FlagMap) {
 }
 
 function writeNginx(host: string, content: string) {
+  if (process.platform === "win32") {
+    throw new Error(describePhiLinuxOnly("Writing the CDN's nginx site (--write)"));
+  }
   if (!existsSync("/etc/nginx/sites-available") || !commandExists("nginx")) {
     throw new Error("nginx is not installed here. Leave out --write and place the printed file yourself.");
   }
@@ -409,7 +413,7 @@ function writeNginx(host: string, content: string) {
     steps.push({ command: `ln -s ${available} ${enabled}`, ok: true, output: "" });
   }
   steps.push(runPhiSystemCommand("nginx", ["-t"]));
-  steps.push(runPhiSystemCommand("systemctl", ["reload-or-restart", "nginx"]));
+  steps.push(reloadPhiWebServer("nginx", "reload-or-restart"));
   return { path: available, steps };
 }
 

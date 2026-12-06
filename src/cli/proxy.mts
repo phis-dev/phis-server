@@ -1,4 +1,3 @@
-import { spawnSync } from "node:child_process";
 import { createHash } from "node:crypto";
 import { existsSync, lstatSync, mkdirSync, readFileSync, readlinkSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import path from "node:path";
@@ -18,7 +17,17 @@ import {
   readPhiServerProxyRecord,
   resolvePhiProxyRecordPath,
 } from "../lib/server-proxy-record.ts";
+import {
+  commandExists,
+  describePhiLinuxOnly,
+  reloadPhiWebServer,
+  resolvePhiStageNameFor,
+  resolvePhiStageServiceName,
+  runPhiSystemCommand,
+  type PhiCommandStep,
+} from "./service.mts";
 
+export { commandExists, runPhiSystemCommand, type PhiCommandStep } from "./service.mts";
 export { certificatePaths, PHI_ACME_WEBROOT, type PhiProxyKind } from "../lib/proxy-tls-blocks.ts";
 export {
   type PhiServerProxyRecord,
@@ -197,13 +206,18 @@ export function readPhiStagePorts(root: string): number[] {
   return [5301];
 }
 
-/** `phis@<stage>.service` for a root under `/srv/phis/stages/<stage>`; null for any other root. */
-export function resolvePhiStageUnit(root: string) {
-  const match = /^\/srv\/phis\/stages\/([a-z0-9_-]+)\/?$/u.exec(path.posix.resolve(root));
-  return match ? `phis@${match[1]}.service` : null;
+/**
+ * The stage's service for a stage root: `phis@<stage>.service` for `/srv/phis/stages/<stage>`, and on Windows
+ * `phis-<stage>` for `%ProgramData%\phis\stages\<stage>` (`service.mts`); null for any other root.
+ */
+export function resolvePhiStageUnit(root: string, platform: NodeJS.Platform = process.platform) {
+  const stage = resolvePhiStageNameFor(root, platform);
+  return stage ? resolvePhiStageServiceName(stage, platform) : null;
 }
 
-export function isPhiProxyInstalled(kind: PhiProxyKind) {
+/** Whether phis can write this web server here: Apache or nginx as Debian lays them out, so never on Windows. */
+export function isPhiProxyInstalled(kind: PhiProxyKind, platform: NodeJS.Platform = process.platform) {
+  if (platform === "win32") return false;
   return kind === "apache"
     ? existsSync("/etc/apache2/sites-available") && commandExists("apache2ctl")
     : existsSync("/etc/nginx/sites-available") && commandExists("nginx");
@@ -218,22 +232,6 @@ export function detectPhiProxyKind(named: string | null): PhiProxyKind | null {
     throw new Error("Both Apache and nginx are installed: name the one in front of phis with --proxy apache|nginx.");
   }
   return apache ? "apache" : nginx ? "nginx" : null;
-}
-
-export function commandExists(command: string) {
-  return spawnSync("sh", ["-c", `command -v ${command}`], { stdio: "ignore" }).status === 0;
-}
-
-export type PhiCommandStep = { command: string; ok: boolean; output: string };
-
-export function runPhiSystemCommand(command: string, args: readonly string[]): PhiCommandStep {
-  const result = spawnSync(command, args, { encoding: "utf8" });
-  const output = `${result.stdout ?? ""}${result.stderr ?? ""}`.trim();
-  const step = { command: [command, ...args].join(" "), ok: result.status === 0, output };
-  if (!step.ok) {
-    throw new Error(`\`${step.command}\` failed${output ? `:\n${output}` : result.error ? `: ${result.error.message}` : "."}`);
-  }
-  return step;
 }
 
 /**
@@ -268,7 +266,7 @@ export function applyPhiServerProxyConfig(input: PhiServerProxyInput): PhiServer
     const enabledModules = offBefore.filter(isApacheModuleEnabled);
     steps.push(runPhiSystemCommand("a2ensite", ["-q", "phis"]));
     steps.push(runPhiSystemCommand("apache2ctl", ["configtest"]));
-    steps.push(runPhiSystemCommand("systemctl", ["reload-or-restart", "apache2"]));
+    steps.push(reloadPhiWebServer("apache2", "reload-or-restart"));
     return { path: APACHE_SITE, steps, content, enabledModules };
   }
   writeFileSync(NGINX_SITE, content, { mode: 0o644 });
@@ -277,7 +275,7 @@ export function applyPhiServerProxyConfig(input: PhiServerProxyInput): PhiServer
     steps.push({ command: `ln -s ${NGINX_SITE} ${NGINX_ENABLED}`, ok: true, output: "" });
   }
   steps.push(runPhiSystemCommand("nginx", ["-t"]));
-  steps.push(runPhiSystemCommand("systemctl", ["reload-or-restart", "nginx"]));
+  steps.push(reloadPhiWebServer("nginx", "reload-or-restart"));
   return { path: NGINX_SITE, steps, content, enabledModules: [] };
 }
 
@@ -395,7 +393,7 @@ export function removePhiServerProxyConfig(plan: PhiServerProxyRemovalPlan, opti
   }
   if (plan.enabled || plan.fileState === "unchanged" || plan.modules.length > 0) {
     check();
-    runPhiSystemCommand("systemctl", ["reload", service]);
+    reloadPhiWebServer(service, "reload");
     steps.push({ action: `reloaded ${service}`, done: true });
   }
   if (plan.acmeWebroot) {
@@ -421,6 +419,9 @@ export function removePhiServerProxyConfig(plan: PhiServerProxyRemovalPlan, opti
  * with a deploy hook that reloads the web server so the renewed certificate is used.
  */
 export function obtainPhiCertificate(input: { kind: PhiProxyKind; domain: string; email: string | null }) {
+  if (process.platform === "win32") {
+    throw new Error(describePhiLinuxOnly("Obtaining a certificate with certbot"));
+  }
   if (!commandExists("certbot")) {
     throw new Error("certbot is not installed: apt install certbot");
   }

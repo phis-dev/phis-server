@@ -23,12 +23,11 @@ import {
   readPhiStagePorts,
   renderPhiServerProxyConfig,
   requiredApacheModules,
-  resolvePhiStageUnit,
-  runPhiSystemCommand,
   type PhiProxyKind,
   type PhiServerProxyRecord,
 } from "./proxy.mts";
 import { printPhiEmailTestResult, runPhiEmailTest } from "./email-test.mts";
+import { resolvePhiStageService } from "./service.mts";
 import type { FlagMap } from "./argv.mts";
 
 /**
@@ -236,19 +235,21 @@ async function emailTestStep(configRoot: string, flags: FlagMap, prompter: Promp
 
 /**
  * Started, or restarted when it already runs, so it reads the configuration this run just wrote -- the
- * server caches it for hours. Only a stage under /srv/phis/stages has a unit this knows.
+ * server caches it for hours. Only a stage under the host's stages root (/srv/phis/stages, on Windows
+ * %ProgramData%\phis\stages) has a service this knows: the package's systemd unit, or on Windows the
+ * WinSW service this step defines (`service.mts`).
  */
 function serviceStep(configRoot: string) {
   step("Service");
-  const unit = resolvePhiStageUnit(configRoot);
-  if (!unit || !commandExists("systemctl")) {
-    skip(unit ? "no systemctl on this host" : `${configRoot} is no packaged stage; start the server yourself`);
+  const service = resolvePhiStageService(configRoot);
+  const unavailable = service?.manager.unavailableReason() ?? null;
+  if (!service || unavailable) {
+    skip(unavailable ?? `${configRoot} is no packaged stage; start the server yourself`);
     return null;
   }
-  runPhiSystemCommand("systemctl", ["enable", "-q", unit]);
-  runPhiSystemCommand("systemctl", ["restart", unit]);
-  console.log(`   ${unit} enabled and (re)started`);
-  return unit;
+  service.manager.enableAndRestart(service.target);
+  console.log(`   ${service.target.name} enabled and (re)started`);
+  return service.target.name;
 }
 
 /** The port a URL is asked on: its own, else its scheme's. */
@@ -269,7 +270,7 @@ async function waitForOk(url: string, timeoutMs = 60_000) {
     try {
       if (throughProxy) {
         const result = spawnSync("curl", [
-          "-s", "-o", "/dev/null", "-w", "%{http_code}", "--max-time", "5",
+          "-s", "-o", process.platform === "win32" ? "NUL" : "/dev/null", "-w", "%{http_code}", "--max-time", "5",
           "--resolve", `${target.hostname}:${resolvePhiUrlPort(target)}:127.0.0.1`, url,
         ], { encoding: "utf8" });
         const status = Number(result.stdout.trim());

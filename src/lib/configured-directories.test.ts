@@ -21,6 +21,7 @@ import {
   PHIS_DEFAULT_SITE_INSTANCE_ROOT,
   PHIS_DEFAULT_SITE_SOURCE_ROOT,
 } from "./config-core.ts";
+import { resolvePhisHostLayout } from "./host-layout.ts";
 import staticConfig from "../../config/phis-config.json" with { type: "json" };
 
 // Windows has no numeric accounts: stat reports 0:0 there and nothing can be owned by someone else, so what
@@ -41,14 +42,18 @@ function configFor(root: string) {
 
 describe("the configured directories", () => {
   it("default to the host layout, in the code and in the shipped static file alike", () => {
-    expect([PHIS_DEFAULT_MEDIA_ROOT, PHIS_DEFAULT_SITE_SOURCE_ROOT, PHIS_DEFAULT_SITE_INSTANCE_ROOT])
-      .toEqual(["/srv/phis/media", "/srv/phis/sites", "/srv/phis/instances"]);
-    // The listing resolves a path, which on Windows gives a rooted one the current drive.
+    const layout = resolvePhisHostLayout();
+    const defaults = [layout.mediaRoot, layout.siteSourceRoot, layout.siteInstanceRoot];
+    expect([PHIS_DEFAULT_MEDIA_ROOT, PHIS_DEFAULT_SITE_SOURCE_ROOT, PHIS_DEFAULT_SITE_INSTANCE_ROOT]).toEqual(defaults);
+    expect(process.platform === "win32" || defaults.join() === "/srv/phis/media,/srv/phis/sites,/srv/phis/instances")
+      .toBe(true);
     expect(listPhiConfiguredDirectories(DEFAULT_CONFIG).map((entry) => entry.path))
-      .toEqual(["/srv/phis/media", "/srv/phis/sites", "/srv/phis/instances"].map((entry) => path.resolve(entry)));
-    expect(staticConfig.media.local.rootDir).toBe(PHIS_DEFAULT_MEDIA_ROOT);
-    expect(staticConfig.sites.sourcePathRoot).toBe(PHIS_DEFAULT_SITE_SOURCE_ROOT);
-    expect(staticConfig.sites.instancePathRoot).toBe(PHIS_DEFAULT_SITE_INSTANCE_ROOT);
+      .toEqual(defaults.map((entry) => path.resolve(entry)));
+    // The shipped static file is the Debian package's, so it names the Linux layout on every platform.
+    const linux = resolvePhisHostLayout("linux", {});
+    expect(staticConfig.media.local.rootDir).toBe(linux.mediaRoot);
+    expect(staticConfig.sites.sourcePathRoot).toBe(linux.siteSourceRoot);
+    expect(staticConfig.sites.instancePathRoot).toBe(linux.siteInstanceRoot);
   });
 
   it("leaves out a path that is empty or relative", () => {

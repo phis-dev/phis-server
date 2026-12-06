@@ -18,6 +18,8 @@ import { constants as fsConstants } from "node:fs";
 import { access, readFile, stat } from "node:fs/promises";
 import path from "node:path";
 
+import { PHIS_DEFAULT_NPM_CACHE_ROOT } from "./host-layout.ts";
+
 export const PHI_UI_PACKAGE = "@phis/ui";
 /** Where in `@phis/ui`'s `package.json` the tested versions stand, as `npm view` names a nested field. */
 export const PHI_UI_TESTED_WITH_FIELD = "phis.testedWith";
@@ -157,8 +159,9 @@ const NPM_VIEW_TIMEOUT_MS = 30_000;
  * it ran failed with EACCES, before Site versions could be resolved.
  * An operator who creates this directory for the account (`install -d -o phis -g phis /var/cache/phis-npm`)
  * gives those calls a cache; without it npm keeps its default, which serves every account with a home.
+ * On Windows the directory is `%ProgramData%\phis\npm-cache`, for the same account-without-a-profile reason.
  */
-export const PHI_NPM_VIEW_CACHE_DIRECTORY = "/var/cache/phis-npm";
+export const PHI_NPM_VIEW_CACHE_DIRECTORY = PHIS_DEFAULT_NPM_CACHE_ROOT;
 
 /** An environment as `spawn` takes it. */
 type PhiProcessEnvironment = Record<string, string | undefined>;

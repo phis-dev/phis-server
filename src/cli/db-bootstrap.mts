@@ -338,6 +338,11 @@ async function readClusterPort(client: PhiAdminConnection) {
  * header; `t` and `f` are read as booleans, the only other type these queries return being text.
  */
 function createLocalPsqlConnection(): PhiAdminConnection {
+  // Peer authentication over the socket, and `runuser` to reach it, are Linux's; Windows has neither.
+  if (process.platform === "win32") {
+    throw new Error("--local (psql as the postgres account over the local socket) is Linux-only for now; "
+      + "on Windows pass --admin-uri postgres://postgres:<password>@127.0.0.1:5432/postgres.");
+  }
   const asRoot = process.getuid?.() === 0;
   const isPostgres = !asRoot && (process.env.USER === "postgres" || process.env.LOGNAME === "postgres");
   if (!asRoot && !isPostgres) {

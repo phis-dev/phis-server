@@ -30,6 +30,21 @@ const nextConfig: NextConfig = {
   outputFileTracingIncludes: {
     // A glob against the route path, where `[id]` would be a character class: the segments are wildcards.
     "/api/site/media/*/subsets/*": ["./node_modules/harfbuzzjs/dist/harfbuzz-subset.wasm"],
+    /*
+     * sharp's native libraries. The tracer follows sharp to its `.node` binding and no further: the
+     * libraries the binding loads are found by the operating system, not by a `require`. On Linux the
+     * libvips package is traced all the same; on Windows `libvips-42.dll` and `libvips-cpp-*.dll` sit
+     * beside the binding in the package's `lib` directory, were left behind, and the first image conversion
+     * failed. Every route that can reach sharp is a server route, so all of them name the libraries; a
+     * pattern that matches nothing -- the other two of the three layouts -- adds nothing. The layouts:
+     * a hoisted `node_modules`, pnpm's store in this checkout (the release builds the checkout alone),
+     * and pnpm's store in the workspace.
+     */
+    "/*": [
+      "./node_modules/@img/sharp-*/lib/**/*",
+      "./node_modules/.pnpm/@img+sharp-*/node_modules/@img/sharp-*/lib/**/*",
+      "../node_modules/.pnpm/@img+sharp-*/node_modules/@img/sharp-*/lib/**/*",
+    ],
   },
   experimental: {
     externalDir: true,

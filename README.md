@@ -126,6 +126,8 @@ restart or when the cache expires.
 | `PHIS_INSTANCE_ID` | Name of this process in `phis.server_instances`. Defaults to host name and root. |
 | `NEXT_SERVER_ACTIONS_ENCRYPTION_KEY` | Base64 of 32 bytes. Required in production; identical across the instances of one installation. The Debian package generates one per stage. |
 | `PHIS_ADMIN_LOG_JOURNAL_UNITS` | Comma-separated systemd units the Site log feed reads from the journal. |
+| `PHIS_ADMIN_LOG_FILES` | Comma-separated log files or directories the Site log feed reads instead of the journal: a directory stands for its `*.log` files, a file for itself and its rotated predecessors (`core.log.1`, `core.1.log`, `*.old`). Set by the Windows service definition `phis install` writes. |
+| `PHIS_WINSW_EXE` | Windows only: the WinSW executable `phis install` defines the stage's service with. Defaults to `winsw.exe` beside the server directory. |
 | `PHIS_SKIP_VERSION_CHECK` | Lets the CLI operate a root last operated by a newer phis. |
 | `PHIS_PG_TEST` | `1` enables the PostgreSQL integration tests (`pnpm test:pg`). |
 
@@ -167,6 +169,17 @@ of one stage in a pool — `upstream phis` with `keepalive 64` and `keepalive_ti
 timeout answers a `POST` with `502` ([README.Debian](./debian/README.Debian), phis-host `README.md`).
 A second stage is a second installation and gets its own pool and server block.
 
+On Windows the layout moves to `%ProgramData%\phis` -- `stages\<stage>`, `media`, `sites`, `instances`,
+`logs` and `npm-cache` -- and the stage runs as the Windows service `phis-<stage>` instead of
+`phis@<stage>.service`. `phis install` defines it (`src/cli/service.mts`): a copy of WinSW
+(`PHIS_WINSW_EXE`) and its XML in `<stage>\service`, running node with the stage's `.env` and the server,
+with its output rolled by size into `logs\<stage>`, which the admin log reads through `PHIS_ADMIN_LOG_FILES`.
+`phis stage remove` stops and uninstalls it. `phis.cmd` is the `phis` wrapper for Windows, and
+`windows/phis-cli.cmd` the installed command that defaults `PHIS_ROOT` to the `prod` stage, as
+`debian/phis-cli` does. Linux-only for now, and refused on Windows with a message saying so: `phis proxy
+config --write`, `phis proxy tls`, `phis cdn`'s `--write`, `--local-db`/`--local`, and the media
+ownership check.
+
 `src/instrumentation.ts` starts the instance heartbeat into `phis.server_instances` and, in production,
 refuses to start without a valid `NEXT_SERVER_ACTIONS_ENCRYPTION_KEY`.
 
@@ -175,8 +188,10 @@ refuses to start without a valid `NEXT_SERVER_ACTIONS_ENCRYPTION_KEY`.
 Runtime logs are one-line JSON objects on stdout/stderr for journald; there is no log table. The service
 names (`phis`, `ui`, `site`, `cli`), the record fields, and the logger interface are defined in
 `@phis/contracts/logging`. `GET /api/site/admin/logs` reads the journal for the units in
-`PHIS_ADMIN_LOG_JOURNAL_UNITS` and filters by `siteKey`. Passwords, tokens and secret material are never
-logged. CLI commands print human-readable text, or JSON with `--json`.
+`PHIS_ADMIN_LOG_JOURNAL_UNITS` (by default this Core's own unit and the Site's) and filters by
+`siteKey`. Where the processes write to files instead -- a Windows service, whose wrapper keeps their output
+in a log directory -- `PHIS_ADMIN_LOG_FILES` names them; the files are then read from the end and merged by
+time, and the journal is not asked. Passwords, tokens and secret material are never logged. CLI commands print human-readable text, or JSON with `--json`.
 
 ## Operator UI
 

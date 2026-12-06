@@ -50,6 +50,11 @@ export async function checkPhiMediaOwnership(
   pool: Pool,
   options?: { fix?: boolean },
 ): Promise<PhiMediaOwnershipRoot[]> {
+  // Windows reports every file as uid 0 and has no chown: the check would pass everything and fix nothing.
+  if (process.platform === "win32") {
+    throw new Error("The media ownership check compares Unix owners and is Linux-only for now; "
+      + "on Windows the Local Storage root's access is the folder's ACL.");
+  }
   const { rows } = await pool.query<{ id: number; config: Record<string, unknown> }>(
     `SELECT id, config FROM phis.media_storage_profiles WHERE provider_id = $1 ORDER BY id`,
     [PHI_LOCAL_MEDIA_STORAGE_PROVIDER_ID],

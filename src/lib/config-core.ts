@@ -1,13 +1,19 @@
 import { chownSync, readFileSync, renameSync, rmSync, statSync, writeFileSync } from "node:fs";
 import path from "node:path";
 
-export const PHIS_ROOT_ENV = "PHIS_ROOT";
-export const PHIS_DEFAULT_STAGE_ROOT = "/srv/phis/stages/prod";
 import {
   PHIS_DEFAULT_MEDIA_ROOT,
   PHIS_DEFAULT_SITE_INSTANCE_ROOT,
   PHIS_DEFAULT_SITE_SOURCE_ROOT,
+  PHIS_DEFAULT_STAGES_ROOT,
 } from "./host-layout.ts";
+
+export const PHIS_ROOT_ENV = "PHIS_ROOT";
+/**
+ * The stage the packaged server serves when `PHIS_ROOT` names none: `/srv/phis/stages/prod`, on Windows
+ * `%ProgramData%\phis\stages\prod` (`host-layout.ts`).
+ */
+export const PHIS_DEFAULT_STAGE_ROOT = path.join(PHIS_DEFAULT_STAGES_ROOT, "prod");
 
 export { PHIS_DEFAULT_MEDIA_ROOT, PHIS_DEFAULT_SITE_INSTANCE_ROOT, PHIS_DEFAULT_SITE_SOURCE_ROOT };
 

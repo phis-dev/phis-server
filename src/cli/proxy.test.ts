@@ -32,7 +32,7 @@ describe("server proxy config", () => {
   it("checks the domain and finds the stage's unit", () => {
     expect(assertPhiProxyDomain("API.Example.com")).toBe("api.example.com");
     expect(() => assertPhiProxyDomain("api.example.invalid/")).toThrow();
-    expect(resolvePhiStageUnit("/srv/phis/stages/prod")).toBe("phis@prod.service");
-    expect(resolvePhiStageUnit("/opt/elsewhere")).toBeNull();
+    expect(resolvePhiStageUnit("/srv/phis/stages/prod", "linux")).toBe("phis@prod.service");
+    expect(resolvePhiStageUnit("/opt/elsewhere", "linux")).toBeNull();
   });
 });

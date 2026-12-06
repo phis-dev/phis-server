@@ -107,10 +107,12 @@ import {
   findPhiStageProxyLeftovers,
   listPhiOtherStages,
   listPhiStageSharedDirectories,
+  PHI_STAGES_ROOT,
   removePhiStageDirectory,
   resolvePhiStageName,
   stopPhiStageUnit,
 } from "./stage.mts";
+import { describePhiLinuxOnly } from "./service.mts";
 import {
   closePhiSetupWindow,
   ensurePhiStageDirectories,
@@ -393,6 +395,7 @@ Usage:
     --root|-r <path>     The phis root (the directory holding config/). Defaults to $PHIS_ROOT, else the
                          current working directory. The ./phis wrapper sets $PHIS_ROOT to its own directory
                          in a checkout; /usr/bin/phis from the Debian package sets it to /srv/phis/stages/prod.
+                         On Windows the installed phis.cmd sets it to %ProgramData%\\phis\\stages\\prod.
   Flags: --flag value or --flag=value. A flag that takes a value always takes the next word, so
   --password -x works; a switch takes none. A flag the command does not read is refused.
   Environment: PHIS_ROOT, PHIS_APP_ROOT, PHIS_INSTANCE_ID, PHIS_SKIP_VERSION_CHECK=1.
@@ -2191,7 +2194,7 @@ async function runStageRemoveCommand(flags: FlagMap, json: boolean) {
   const stage = resolvePhiStageName(configRoot);
   const unit = resolvePhiStageUnit(configRoot);
   if (!stage || !unit) {
-    throw new Error(`${configRoot} is not a stage under /srv/phis/stages; pass --root /srv/phis/stages/<stage>.`);
+    throw new Error(`${configRoot} is not a stage under ${PHI_STAGES_ROOT}; pass --root ${path.join(PHI_STAGES_ROOT, "<stage>")}.`);
   }
   const confirmed = flags.get("force") === true;
   const keepDatabase = flags.get("keep-database") === true;
@@ -2288,7 +2291,7 @@ async function runStageRemoveCommand(flags: FlagMap, json: boolean) {
     const archive = archivePhiStageConfig(configRoot, backup);
     done.push(`backed up ${archive.entries.join(" and ")} to ${archive.path}`);
   }
-  const unitState = stopPhiStageUnit(unit);
+  const unitState = stopPhiStageUnit({ stage, root: configRoot, name: unit });
   done.push(unitState.active || unitState.enabled
     ? `${[unitState.active ? "stopped" : null, unitState.enabled ? "disabled" : null].filter(Boolean).join(" and ")} ${unit}`
     : `${unit} was neither running nor enabled`);
@@ -2335,7 +2338,9 @@ function printStageLeftovers(
   if (otherStages.length) {
     console.log(`Other stages on this host: ${otherStages.join(", ")}.`);
   } else {
-    console.log("No stage is left on this host. To remove phis entirely: apt purge phis, then deluser phis and delgroup phis.");
+    console.log(process.platform === "win32"
+      ? "No stage is left on this host. To remove phis entirely, uninstall it in the Windows settings."
+      : "No stage is left on this host. To remove phis entirely: apt purge phis, then deluser phis and delgroup phis.");
   }
 }
 
@@ -3268,6 +3273,9 @@ async function main() {
       console.log(renderPhiServerProxyConfig(input));
       return;
     }
+    if (process.platform === "win32") {
+      throw new Error(describePhiLinuxOnly("phis proxy config --write") + " Without --write the file is printed instead.");
+    }
     if (!isPhiProxyInstalled(kind)) {
       throw new Error(`${kind} is not installed on this host; without --write the file is printed instead.`);
     }
@@ -3288,6 +3296,7 @@ async function main() {
   }
 
   if (group === "proxy" && command === "tls") {
+    if (process.platform === "win32") throw new Error(describePhiLinuxOnly("phis proxy tls"));
     const kind = detectPhiProxyKind(getOptionalFlag(flags, "proxy") ?? null);
     if (!kind || !isPhiProxyInstalled(kind)) {
       throw new Error("Neither Apache nor nginx is installed here; phis proxy tls needs the one in front of phis.");

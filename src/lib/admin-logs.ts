@@ -1,10 +1,17 @@
 import "server-only";
 
 import { execFile, spawn } from "node:child_process";
+import { createHash } from "node:crypto";
 import { readFileSync } from "node:fs";
 import { promisify } from "node:util";
 import { createInterface } from "node:readline";
 
+import {
+  parsePhiLogTimeBound,
+  readPhiLogFileLineAt,
+  readPhiLogFileLinesBackward,
+  resolvePhiAdminLogFiles,
+} from "@/lib/admin-log-files";
 import { normalizeString } from "@/lib/helpers/request";
 
 export type PhiAdminLogLevel = "debug" | "info" | "warn" | "error";
@@ -125,7 +132,10 @@ async function resolveJournalUnits(siteKey: string) {
 
   const ownUnit = readOwnServiceUnit();
   if (!ownUnit) {
-    throw new Error("This Core does not run as a systemd service; set PHIS_ADMIN_LOG_JOURNAL_UNITS to read its log.");
+    throw new Error(
+      "This Core does not run as a systemd service; set PHIS_ADMIN_LOG_JOURNAL_UNITS to read its journal, "
+      + "or PHIS_ADMIN_LOG_FILES to read its log files.",
+    );
   }
   return [ownUnit, ...await listSiteServiceUnits(siteKey)];
 }
@@ -207,8 +217,17 @@ function parseJournalRecord(line: string) {
   }
 }
 
-function normalizeLogRecord(raw: Record<string, unknown>, siteKey: string): PhiAdminLogRecord | null {
-  const message = readJournalMessage(raw.MESSAGE);
+/**
+ * One record as the admin log shows it, from the JSON line a process wrote. `id` is the source's own handle
+ * for the detail view -- the journal cursor, a file position -- and `fallbackTs` the time the source
+ * recorded, for a line that carries none.
+ */
+function normalizeLogMessage(
+  message: string,
+  siteKey: string,
+  id: string | null,
+  fallbackTs: string,
+): PhiAdminLogRecord | null {
   if (!message) {
     return null;
   }
@@ -223,14 +242,14 @@ function normalizeLogRecord(raw: Record<string, unknown>, siteKey: string): PhiA
     return null;
   }
 
-  const ts = normalizeString(parsed.ts) || normalizeString(raw.__REALTIME_TIMESTAMP) || new Date().toISOString();
+  const ts = normalizeString(parsed.ts) || fallbackTs || new Date().toISOString();
   const level = normalizeString(parsed.level).toLowerCase();
   if (!["debug", "info", "warn", "error"].includes(level)) {
     return null;
   }
 
   return {
-    id: normalizeString(raw.__CURSOR) || `${ts}:${normalizeString(parsed.event)}:${normalizeString(parsed.requestId)}:${normalizeString(parsed.userId)}`,
+    id: id || `${ts}:${normalizeString(parsed.event)}:${normalizeString(parsed.requestId)}:${normalizeString(parsed.userId)}`,
     ts,
     level: level as PhiAdminLogLevel,
     service: normalizeString(parsed.service) || "site",
@@ -257,6 +276,15 @@ function normalizeLogRecord(raw: Record<string, unknown>, siteKey: string): PhiA
         ? (parsed.error as Record<string, unknown>)
         : null,
   };
+}
+
+function normalizeJournalRecord(raw: Record<string, unknown>, siteKey: string) {
+  return normalizeLogMessage(
+    readJournalMessage(raw.MESSAGE),
+    siteKey,
+    normalizeString(raw.__CURSOR) || null,
+    normalizeString(raw.__REALTIME_TIMESTAMP),
+  );
 }
 
 function createLegacyLogRecordId(record: PhiAdminLogRecord) {
@@ -328,7 +356,19 @@ export function parsePhiAdminLogQuery(searchParams: URLSearchParams): PhiAdminLo
   };
 }
 
-async function readPhiSiteAdminLogRecords(siteKey: string, sinceValue: string, untilValue: string) {
+type PhiAdminLogRecords = { records: PhiAdminLogRecord[]; truncated: boolean };
+
+/**
+ * Where a Site's admin log is read from. Each source hands over the newest records of the period first, at
+ * most `PHI_ADMIN_LOG_RECORD_LIMIT` of them, already narrowed to the Site, and finds one record again by the
+ * id it gave it; an id another source gave is not its own, and it answers null.
+ */
+type PhiAdminLogSource = {
+  readRecords(siteKey: string, since: string, until: string): Promise<PhiAdminLogRecords>;
+  readRecord(siteKey: string, recordId: string): Promise<PhiAdminLogRecord | null>;
+};
+
+async function readJournalRecords(siteKey: string, sinceValue: string, untilValue: string): Promise<PhiAdminLogRecords> {
   const since = sinceValue.trim() || "24 hours ago";
   const args = [
     "--no-pager",
@@ -383,7 +423,7 @@ async function readPhiSiteAdminLogRecords(siteKey: string, sinceValue: string, u
     }
 
     const journalRecord = parseJournalRecord(trimmed);
-    const structured = journalRecord ? normalizeLogRecord(journalRecord, siteKey) : null;
+    const structured = journalRecord ? normalizeJournalRecord(journalRecord, siteKey) : null;
     if (structured) {
       records.push(structured);
       if (records.length >= PHI_ADMIN_LOG_RECORD_LIMIT) {
@@ -412,7 +452,10 @@ async function readPhiSiteAdminLogRecords(siteKey: string, sinceValue: string, u
   return { records, truncated };
 }
 
-async function readPhiSiteAdminLogRecordByCursor(siteKey: string, cursor: string) {
+async function readJournalRecordByCursor(siteKey: string, cursor: string) {
+  if (!cursor.startsWith("s=")) {
+    return null;
+  }
   const args = [
     "--no-pager",
     "-o",
@@ -454,11 +497,117 @@ async function readPhiSiteAdminLogRecordByCursor(siteKey: string, cursor: string
   if (normalizeString(journalRecord?.__CURSOR) !== cursor) {
     return null;
   }
-  return journalRecord ? normalizeLogRecord(journalRecord, siteKey) : null;
+  return journalRecord ? normalizeJournalRecord(journalRecord, siteKey) : null;
+}
+
+/** journald: the default, for a Core that runs as a systemd unit or names its units. */
+const phiJournalLogSource: PhiAdminLogSource = {
+  readRecords: readJournalRecords,
+  readRecord: readJournalRecordByCursor,
+};
+
+/**
+ * A file record's id: a digest of the line, the byte offset it starts at, and the file. The digest is what
+ * tells a record from the one that took its place when the file was rotated: the position then holds
+ * another line, and the detail view says the record is gone rather than show a different one.
+ */
+function createFileRecordId(file: string, offset: number, line: string) {
+  return `f:${digestLogLine(line)}:${offset}:${Buffer.from(file, "utf8").toString("base64url")}`;
+}
+
+function digestLogLine(line: string) {
+  return createHash("sha256").update(line).digest("hex").slice(0, 12);
+}
+
+/** The `ts` a JSON line starts with, without parsing the line: what tells a reader going backwards to stop. */
+function readLineTimestampMs(line: string): number | null {
+  const match = /"ts":"([^"]+)"/u.exec(line);
+  if (!match) return null;
+  const timestamp = Date.parse(match[1]!);
+  return Number.isFinite(timestamp) ? timestamp : null;
+}
+
+type PhiAdminLogFileRecord = { record: PhiAdminLogRecord; tsMs: number };
+
+/**
+ * One file's records of the Site, newest first, down to `sinceMs`. A file is written in order, so the first
+ * line older than the period ends it -- whichever Site wrote that line. A line that is not the Site's is
+ * passed over before it is parsed, as journalctl's `--grep` does for the journal.
+ */
+async function* readFileSiteRecords(file: string, siteKey: string, sinceMs: number): AsyncGenerator<PhiAdminLogFileRecord> {
+  const needle = `"siteKey":${JSON.stringify(siteKey)}`;
+  for await (const { line, offset } of readPhiLogFileLinesBackward(file)) {
+    const lineTs = readLineTimestampMs(line);
+    if (lineTs !== null && lineTs < sinceMs) return;
+    if (!line.includes(needle)) continue;
+    const record = normalizeLogMessage(line.trim(), siteKey, createFileRecordId(file, offset, line), "");
+    if (record) yield { record, tsMs: readTimestampMs(record.ts) };
+  }
+}
+
+/**
+ * Log files: `PHIS_ADMIN_LOG_FILES`, for a Core that runs under a service wrapper writing its output to
+ * files (`phis install` on Windows names its log directory here). The Core's and the Sites' files are read
+ * side by side, from the end, and merged by time, so the newest records of the period are the ones read
+ * whichever process wrote them, and a long period costs what its newest records take rather than the files.
+ */
+function createPhiFileLogSource(spec: string): PhiAdminLogSource {
+  return {
+    async readRecords(siteKey, sinceValue, untilValue) {
+      const sinceMs = parsePhiLogTimeBound(sinceValue.trim() || "24 hours ago");
+      const untilMs = untilValue.trim() ? parsePhiLogTimeBound(untilValue) : Number.POSITIVE_INFINITY;
+      const readers = (await resolvePhiAdminLogFiles(spec)).map((file) => readFileSiteRecords(file, siteKey, sinceMs));
+      try {
+        const heads = await Promise.all(readers.map((reader) => reader.next()));
+        const records: PhiAdminLogRecord[] = [];
+        let truncated = false;
+        for (;;) {
+          let newest = -1;
+          for (let index = 0; index < heads.length; index += 1) {
+            const head = heads[index]!;
+            if (!head.done && (newest < 0 || head.value.tsMs > (heads[newest]!.value as PhiAdminLogFileRecord).tsMs)) {
+              newest = index;
+            }
+          }
+          if (newest < 0) break;
+          const { record, tsMs } = heads[newest]!.value as PhiAdminLogFileRecord;
+          if (tsMs > untilMs) {
+            heads[newest] = await readers[newest]!.next();
+            continue;
+          }
+          if (records.length >= PHI_ADMIN_LOG_RECORD_LIMIT) {
+            truncated = true;
+            break;
+          }
+          records.push(record);
+          heads[newest] = await readers[newest]!.next();
+        }
+        return { records, truncated };
+      } finally {
+        await Promise.all(readers.map((reader) => reader.return(undefined)));
+      }
+    },
+    async readRecord(siteKey, recordId) {
+      const match = /^f:([0-9a-f]{12}):(\d+):([A-Za-z0-9_-]+)$/u.exec(recordId);
+      if (!match) return null;
+      const file = Buffer.from(match[3]!, "base64url").toString("utf8");
+      // Only a file the configuration names is opened: the id comes from the browser.
+      if (!(await resolvePhiAdminLogFiles(spec)).includes(file)) return null;
+      const line = await readPhiLogFileLineAt(file, Number(match[2]));
+      if (line === null || digestLogLine(line) !== match[1]) return null;
+      return normalizeLogMessage(line.trim(), siteKey, recordId, "");
+    },
+  };
+}
+
+/** Log files where `PHIS_ADMIN_LOG_FILES` names them, the journal otherwise. */
+function resolvePhiAdminLogSource(): PhiAdminLogSource {
+  const files = (process.env.PHIS_ADMIN_LOG_FILES ?? "").trim();
+  return files ? createPhiFileLogSource(files) : phiJournalLogSource;
 }
 
 export async function readPhiSiteAdminLogs(siteKey: string, query: PhiAdminLogQuery): Promise<PhiAdminLogResponse> {
-  const { records, truncated } = await readPhiSiteAdminLogRecords(siteKey, query.since, query.until);
+  const { records, truncated } = await resolvePhiAdminLogSource().readRecords(siteKey, query.since, query.until);
 
   const filteredRecords = records
     .filter((entry) => matchesServices(entry, query.services))
@@ -491,8 +640,9 @@ export async function readPhiSiteAdminLog(siteKey: string, recordId: string) {
     return null;
   }
 
-  if (normalizedRecordId.startsWith("s=")) {
-    return readPhiSiteAdminLogRecordByCursor(siteKey, normalizedRecordId);
+  const source = resolvePhiAdminLogSource();
+  if (normalizedRecordId.startsWith("s=") || normalizedRecordId.startsWith("f:")) {
+    return source.readRecord(siteKey, normalizedRecordId);
   }
 
   const timestampMatch = /^(\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d+)?Z):/.exec(normalizedRecordId);
@@ -503,7 +653,7 @@ export async function readPhiSiteAdminLog(siteKey: string, recordId: string) {
   if (!Number.isFinite(timestamp)) {
     return null;
   }
-  const { records } = await readPhiSiteAdminLogRecords(
+  const { records } = await source.readRecords(
     siteKey,
     new Date(timestamp - 1_000).toISOString(),
     new Date(timestamp + 1_000).toISOString(),
