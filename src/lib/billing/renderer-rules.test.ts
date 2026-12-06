@@ -2,7 +2,8 @@ import { describe, expect, it } from "vitest";
 import { PHIS_BILLING_RENDER_LOGO_MAX_BYTES, PHIS_BILLING_RENDER_MAX_BYTES, PhisBillingRendererFlag } from "@phis/contracts/billing-renderer";
 
 import {
-  phisBillingRenderLogoGap, phisBillingRendererGap, readPhisBillingAccentColor, readPhisBillingRenderResult, validatePhisBillingRendererProbe,
+  phisBillingRenderLogoGap, phisBillingRendererGap, phisBillingRendererTextsContext, phisBillingRenderTextsLocale, readPhisBillingAccentColor,
+  readPhisBillingRenderResult, validatePhisBillingRendererProbe,
 } from "./renderer-rules.ts";
 
 const pdf = (size = 32) => { const bytes = new Uint8Array(size); bytes.set(Buffer.from("%PDF-1.7")); return bytes; };
@@ -11,38 +12,72 @@ const content = (locale: string, scheme: "swiss-qr-bill" | "epc-qr" | null = nul
     paymentCode: { scheme, payload: "x" }, payRoute: null },
 });
 
+const texts = { "title.invoice": "Invoice", "payBy": "Please pay %1 by %2.", "taxRate": "VAT", "tax": "VAT" };
+
 describe("a billing renderer's probe", () => {
-  it("is recorded with application/pdf, its locales and its known bits", () => {
-    expect(validatePhisBillingRendererProbe({ formats: ["application/pdf"], flags: PhisBillingRendererFlag.SwissQrBill | PhisBillingRendererFlag.PdfA }))
-      .toEqual({ formats: ["application/pdf"], flags: 5 });
-    expect(validatePhisBillingRendererProbe({ formats: ["application/pdf"], locales: ["de", "de", "en-GB"], flags: 0 }))
-      .toEqual({ formats: ["application/pdf"], locales: ["de", "en-GB"], flags: 0 });
+  it("is recorded with application/pdf, its known bits and its words; a list of locales is not part of it", () => {
+    expect(validatePhisBillingRendererProbe({ formats: ["application/pdf"], flags: PhisBillingRendererFlag.SwissQrBill | PhisBillingRendererFlag.PdfA, texts }))
+      .toEqual({ formats: ["application/pdf"], flags: 5, texts });
+    expect(validatePhisBillingRendererProbe({ formats: ["application/pdf"], locales: ["de"], flags: 0, texts }))
+      .toEqual({ formats: ["application/pdf"], flags: 0, texts });
   });
 
-  it("is refused without PDF, with a bit Core does not know, or with locales that are no tags", () => {
-    expect(() => validatePhisBillingRendererProbe({ formats: [], flags: 0 })).toThrow(/application\/pdf/u);
-    expect(() => validatePhisBillingRendererProbe({ formats: ["application/pdf", "text/html"], flags: 0 })).toThrow(/application\/pdf/u);
-    expect(() => validatePhisBillingRendererProbe({ formats: ["application/pdf"], flags: 8 })).toThrow(/flags/u);
-    expect(() => validatePhisBillingRendererProbe({ formats: ["application/pdf"], flags: 0, locales: [] })).toThrow(/locales/u);
-    expect(() => validatePhisBillingRendererProbe({ formats: ["application/pdf"], flags: 0, locales: ["de CH"] })).toThrow(/locales/u);
+  it("is refused without PDF or with a bit Core does not know", () => {
+    expect(() => validatePhisBillingRendererProbe({ formats: [], flags: 0, texts })).toThrow(/application\/pdf/u);
+    expect(() => validatePhisBillingRendererProbe({ formats: ["application/pdf", "text/html"], flags: 0, texts })).toThrow(/application\/pdf/u);
+    expect(() => validatePhisBillingRendererProbe({ formats: ["application/pdf"], flags: 8, texts })).toThrow(/flags/u);
     expect(() => validatePhisBillingRendererProbe(null)).toThrow();
+  });
+
+  it("is refused without words, or with words the translation store could not keep", () => {
+    const probe = (words: unknown) => () => validatePhisBillingRendererProbe({ formats: ["application/pdf"], flags: 0, texts: words });
+    expect(probe(undefined)).toThrow(/declares no texts/u);
+    expect(probe({})).toThrow(/1 to 200 texts/u);
+    expect(probe(Object.fromEntries(Array.from({ length: 201 }, (_, index) => [`k${index}`, `Word ${index}`])))).toThrow(/1 to 200 texts/u);
+    expect(probe({ "1st": "Word" })).toThrow(/text key/u);
+    expect(probe({ "title invoice": "Word" })).toThrow(/text key/u);
+    expect(probe({ ["k".repeat(65)]: "Word" })).toThrow(/text key/u);
+    expect(probe({ total: "" })).toThrow(/total is not one line/u);
+    expect(probe({ total: " Total" })).toThrow(/total is not one line/u);
+    expect(probe({ total: "Total\nsum" })).toThrow(/total is not one line/u);
+    expect(probe({ total: 7 })).toThrow(/total is not one line/u);
+    expect(probe({ total: "x".repeat(1001) })).toThrow(/total is not one line/u);
+    // Two different words opening with the same 50 characters are one key of the store; the same word twice is one word.
+    const opening = "The seller is not registered for VAT in this country";
+    expect(probe({ a: `${opening}; no VAT.`, b: `${opening}; none charged.` })).toThrow(/same 50 characters/u);
+    expect(probe({ a: `${opening}; no VAT.`, b: `${opening}; no VAT.` })).not.toThrow();
   });
 });
 
 describe("what a recorded probe covers", () => {
-  const probe = { formats: ["application/pdf" as const], locales: ["de", "fr-CH"], flags: PhisBillingRendererFlag.SwissQrBill };
+  const probe = { formats: ["application/pdf" as const], flags: PhisBillingRendererFlag.SwissQrBill, texts };
 
-  it("covers a locale listed exactly or by its language, and every locale without a list", () => {
+  it("covers every locale: the words are the Site's to translate", () => {
     expect(phisBillingRendererGap(probe, content("de-CH"))).toBeNull();
-    expect(phisBillingRendererGap(probe, content("fr-CH"))).toBeNull();
-    expect(phisBillingRendererGap(probe, content("fr-FR"))).toMatch(/fr-FR/u);
-    expect(phisBillingRendererGap({ formats: ["application/pdf"], flags: 0 }, content("it-CH"))).toBeNull();
+    expect(phisBillingRendererGap(probe, content("ja"))).toBeNull();
   });
 
   it("covers a payment code only where its bit is set", () => {
     expect(phisBillingRendererGap(probe, content("de-CH", "swiss-qr-bill"))).toBeNull();
     expect(phisBillingRendererGap(probe, content("de-CH", "epc-qr"))).toMatch(/EPC/u);
     expect(phisBillingRendererGap({ ...probe, flags: 0 }, content("de-CH", "swiss-qr-bill"))).toMatch(/Swiss QR bill/u);
+  });
+});
+
+describe("the words of a document", () => {
+  it("are kept under the renderer Add-on's name, as translations:v1 keeps an Add-on's words", () => {
+    expect(phisBillingRendererTextsContext("@phis/billing-pdf")).toBe("@phis/billing-pdf: billing document");
+  });
+
+  it("are read in the document's locale where the Site offers it, else in the Site's of the same language, else in the document's own", () => {
+    expect(phisBillingRenderTextsLocale("de-CH", ["en", "de-CH", "de"])).toBe("de-CH");
+    expect(phisBillingRenderTextsLocale("de-CH", ["en", "de"])).toBe("de");
+    expect(phisBillingRenderTextsLocale("de", ["en", "de-CH"])).toBe("de-CH");
+    expect(phisBillingRenderTextsLocale("fr-CH", ["en", "de"])).toBe("fr-CH");
+    expect(phisBillingRenderTextsLocale("pt-BR", ["en", "pt-PT"])).toBe("pt-PT");
+    // A script is a language of its own: Traditional Chinese never reads Simplified.
+    expect(phisBillingRenderTextsLocale("zh-Hant", ["en", "zh-Hans"])).toBe("zh-Hant");
+    expect(phisBillingRenderTextsLocale("tlh", ["en"])).toBeNull();
   });
 });
 

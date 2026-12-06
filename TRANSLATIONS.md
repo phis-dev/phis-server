@@ -623,7 +623,7 @@ translated again from the new text on their next read, as any missing answer is.
 Most Site messages enter the store on their first read in another language: a Widget's words are sent by
 the renderer, and the request path keeps a message once a provider answered for it. Words that live in a row
 rather than in a Page are recorded where they are written instead, so a translator finds them under Editor >
-Translations before anybody reads them, and with no provider at all. Three kinds today:
+Translations before anybody reads them, and with no provider at all. Four kinds today:
 
 - **Content entries** (`site_content`): a version's title, subtitle and body, under one phrase per field
   (`news entry title`) shared by every entry, through `site_content_version_text`.
@@ -653,6 +653,14 @@ Translations before anybody reads them, and with no provider at all. Three kinds
   context built by Core as for another application's strings in the global store. One message per text, so a
   hint twenty listings carry is translated once. Read with the Add-on's `translate`, which fills what is
   missing as a Widget's words are filled and never records a text itself.
+- **A billing renderer's words** (`@phis/server/service/billing-renderer`, PAYMENTS.md, rendered documents):
+  the headings, column titles, legal notes and payment sentence its probe declares (`texts`, in its manifest's
+  `sourceLocale`, `%1` for a document's values), recorded by Core -- not by the renderer, which has no
+  capability -- through the same machinery under `<addonId>: billing document` when the operator selects or
+  probes it and again before every rendering, and read for a document in the Site's locale matching the
+  document's (exactly, else by language, else the document's own): a person's translation, else the
+  provider's, asked once and kept, else the word as declared. A word standing in for a failed provider holds
+  the rendering back for two attempts, then the document is printed with the declared word.
 
 **What a translator sees of a text in another language.** Two entries under Editor > Translations, as for a
 content entry written in another language:

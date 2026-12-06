@@ -1180,14 +1180,24 @@ merchant's own, issued by Add-ons -- and shows a person all of theirs and Admin 
   [SERVER_ADDONS.md](./SERVER_ADDONS.md#internal-service-providers)) that every issuer shares. The operator
   selects it per Site with `phis billing renderer set --provider` (probed then, the probe recorded with the
   selection, with an optional logo Asset and accent colour); none selected, Core renders nothing and `issue`
-  refuses `render` (`invalid_state`), as it does for a document whose `content.locale` the recorded probe does
-  not list (exactly or by its language) or whose payment code it does not print (`SwissQrBill`, `EpcQr`) --
-  before a number is taken. `issue` writes a rendering task (`billing_render_tasks`) in its transaction and
+  refuses `render` (`invalid_state`), as it does for a document whose payment code the recorded probe does not
+  print (`SwissQrBill`, `EpcQr`) -- before a number is taken. Every locale is printed (owner, 2026-12-06): the
+  renderer declares its own words once, in its manifest's `sourceLocale`, in its probe (`texts`, keys and
+  words with `%1` placeholders), Core records them in the Site's translation store as the renderer Add-on's
+  words (`<addonId>: billing document`, TRANSLATIONS.md, "Words Core records") and hands each rendering the
+  words in the document's language. `issue` writes a rendering task (`billing_render_tasks`) in its transaction and
   tries it once right after the commit; the job `billing.documents.render` (every 5 minutes, 20 per run)
-  works off the rest under a lease. A run hands the renderer the document as Core stores it (number, dates,
+  works off the rest under a lease. A run asks the renderer's probe again, records its words, reads them in the
+  document's language -- the Site's store for the document's locale where the Site offers it, else for the
+  Site's locale of the same language, else for the document's own; a translator's text, else the translation
+  provider's (asked for what is missing and kept), else the word as declared -- and hands the renderer the
+  document as Core stores it (number, dates,
   issuer, content with seller, buyer, lines, taxes per taxability, payment instructions with the payment
   code, notes, a reminder's level, and for a credit note or reminder the invoice it refers to, as printed),
-  the locale, the Site's time zone and its branding; it takes at most 10 MiB of `application/pdf` starting
+  the locale (which dates and amounts are formatted in), the words, the Site's time zone and its branding. A
+  word standing in for a provider that failed holds the rendering back for its first two attempts (5 and 15
+  minutes later); from the third the document is printed with the declared word -- nobody is waited for
+  longer. Core takes at most 10 MiB of `application/pdf` starting
   with `%PDF-` within 60 seconds, stores it under `<id>.rendered` (counted, hashed and booked as an attached
   file) and marks the document `available` (`rendering.state` `rendered`, `billing-document.changed`). What
   fails -- no renderer selected any more, the Add-on not resolvable, a throw, a timeout, an answer Core

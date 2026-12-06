@@ -29,9 +29,13 @@ describe("the language of what a manifest ships", () => {
   const entry = { key: "pro", type: "a", title: "Pro", summary: "" };
   const issues = (extra: Record<string, unknown>) => validatePhisAddonManifest(manifest(extra)).issues.join("\n");
 
-  it("is required with products and with translations:v1, and nowhere else", () => {
+  it("is required with products, with translations:v1 and with a billing renderer, and nowhere else", () => {
     expect(issues({ products: [entry] })).toMatch(/sourceLocale is required/);
     expect(issues({ requiredCoreCapabilities: ["@phis/server/translations:v1"] })).toMatch(/sourceLocale is required/);
+    const renderer = { serviceKind: "@phis/server/service/billing-renderer", providerKey: "@acme/licenses/pdf",
+      interfaceDigest: "035421cf6e483a92baa30a2199737af34f3a646b3be66534d2f3618241be22ae", factoryExport: "createRenderer", requiredCoreCapabilities: [] };
+    expect(issues({ serviceProviders: [renderer] })).toMatch(/sourceLocale is required.*billing renderer/);
+    expect(issues({ serviceProviders: [renderer], sourceLocale: "en" })).toBe("");
     expect(issues({ products: [] })).toBe("");
     expect(issues({ products: [entry], sourceLocale: "fr" })).toBe("");
     expect(issues({ sourceLocale: "pt-BR" })).toBe("");

@@ -1,6 +1,6 @@
 import { createHash } from "node:crypto";
 
-import { isPhisServiceInterfaceCurrent, isPhisServiceKind } from "./core-services.ts";
+import { isPhisServiceInterfaceCurrent, isPhisServiceKind, PHIS_SERVICE_KINDS } from "./core-services.ts";
 import { validatePhisAddonQueryCatalog } from "./query-descriptor.ts";
 import { findPhisAddonRoleInclusionCycle } from "./role-inclusion.ts";
 import { validatePhisAddonSchemaDescriptor } from "./schema-descriptor.ts";
@@ -777,20 +777,22 @@ export function validatePhisAddonManifest(
   assertUnique(productKeys, "products", issues);
 
   /*
-   * The language the texts this Add-on ships are written in: its products' and what it records through
-   * translations:v1 without naming one. Required where it ships such texts, so a Site never reads an
+   * The language the texts this Add-on ships are written in: its products', what it records through
+   * translations:v1 without naming one, and a billing renderer's words (its probe's `texts`, which Core
+   * records in the Site's store). Required where it ships such texts, so a Site never reads an
    * Add-on's French as its own English; a language Core does not know is refused rather than kept under a
    * spelling nothing reads.
    */
   const shipsTexts = products.length > 0
-    || (Array.isArray(value.requiredCoreCapabilities) && value.requiredCoreCapabilities.includes(PHIS_CORE_CAPABILITIES.translations));
+    || (Array.isArray(value.requiredCoreCapabilities) && value.requiredCoreCapabilities.includes(PHIS_CORE_CAPABILITIES.translations))
+    || (Array.isArray(value.serviceProviders) && value.serviceProviders.some(entry => isPhiRecord(entry) && entry.serviceKind === PHIS_SERVICE_KINDS.billingRenderer));
   if (value.sourceLocale !== undefined) {
     const capability = typeof value.sourceLocale === "string" ? resolvePhiLocaleCapability(value.sourceLocale) : null;
     if (!capability || capability.locale !== value.sourceLocale) {
       issues.push(`sourceLocale must be a locale key Core knows, spelled as Core spells it (en, fr, pt-BR)${capability ? `: ${capability.locale}` : ""}.`);
     }
   } else if (shipsTexts) {
-    issues.push("sourceLocale is required where the manifest declares products or requires translations:v1: the language the Add-on's own texts are written in (its package's phis.sourceLocale).");
+    issues.push("sourceLocale is required where the manifest declares products, requires translations:v1 or provides a billing renderer: the language the Add-on's own texts are written in (its package's phis.sourceLocale).");
   }
 
   const roles = Array.isArray(value.roles) ? value.roles : [];

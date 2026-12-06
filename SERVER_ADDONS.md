@@ -742,11 +742,17 @@ digest included) prints an issued billing document as PDF for Core, the same one
 `probe`, `clear`, `retry`); the selection records the Add-on that declared the provider key, its probe and the
 Site's branding, and resolves only to that Add-on. The factory is called with `(null, context)`
 (`PhisBillingRendererServiceContext`: `providerId`, `providerKey`, `siteKey`): a renderer needs no
-configuration, credential or capability. `probe` answers the formats (`application/pdf` required), the
-locales it prints (absent: all) and `PhisBillingRendererFlag` bits (`SwissQrBill`, `EpcQr`, `PdfA`); Core
-checks it when it is recorded and refuses, at `billing:v1` `issue` with `file: "render"`, what it does not
-cover. `render` is asked by Core's task for a document issued that way, never by an issuer, with the
-document as stored, its locale, the Site's time zone and branding (logo bytes of a PNG, JPEG or SVG Asset of
+configuration, credential or capability. `probe` answers the formats (`application/pdf` required),
+`PhisBillingRendererFlag` bits (`SwissQrBill`, `EpcQr`, `PdfA`) and its own words (`texts`: at most 200 keys
+of the renderer's naming, each word one line of at most 1000 characters with `%1`, `%2` for what a document
+fills in, no two different words sharing their first 50 characters), written in the manifest's
+`sourceLocale`, which a manifest providing a renderer must state; Core checks it when it is recorded and
+refuses, at `billing:v1` `issue` with `file: "render"`, a payment code it does not print. No language is
+refused: Core records the words in the Site's translation store as the Add-on's (`translations:v1`'s
+machinery under `<addonId>: billing document`, at `set`, `probe` and before every rendering) and translates
+them like every other text of the Site. `render` is asked by Core's task for a document issued that way,
+never by an issuer, after the probe is asked again, with the document as stored, its locale, its words in
+that locale (`texts`: every declared key), the Site's time zone and branding (logo bytes of a PNG, JPEG or SVG Asset of
 at most 1 MiB, accent colour), and answers at most `PHIS_BILLING_RENDER_MAX_BYTES` (10 MiB) of PDF. Every call
 carries Core's deadline (probe 15 s, render 60 s). A failure keeps the document `pending` with the reason
 shown to staff and is asked again; an issuer's own attached file wins over it

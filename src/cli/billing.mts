@@ -1,7 +1,7 @@
 import type { Pool } from "pg";
 import type { PhisBillingDocumentKind } from "@phis/contracts/billing";
 import type { PhisAddonManifestV1 } from "@phis/contracts/addon";
-import type { PhisBillingRendererServiceContext, PhisBillingRendererV1 } from "@phis/contracts/billing-renderer";
+import type { PhisBillingRendererProbe, PhisBillingRendererServiceContext, PhisBillingRendererV1 } from "@phis/contracts/billing-renderer";
 import { PHIS_SERVICE_INTERFACE_DIGESTS, PHIS_SERVICE_KINDS, PhisAddonInstallationFlag } from "@phis/contracts/addon";
 
 import {
@@ -10,10 +10,12 @@ import {
   type PhisBillingRendererSelection,
 } from "../db/billing.mts";
 import { retryPhisPaymentRecordTasks } from "../db/payment-records.mts";
+import { ensurePhiSiteMessageId } from "../db/translation-message.mts";
 import { closePhisBillingSeriesOf, createPhisBillingSeriesOf, editPhisBillingSeriesOf, listPhisBillingSeriesOf, previewPhisBillingSeriesOf } from "../lib/billing/series.ts";
 import { PHIS_BILLING_KINDS, PhisBillingError } from "../lib/billing/validation.ts";
 import {
-  PHIS_BILLING_RENDERER_PROBE_TIMEOUT_MS, phisBillingRenderLogoGap, readPhisBillingAccentColor, validatePhisBillingRendererProbe,
+  PHIS_BILLING_RENDERER_PROBE_TIMEOUT_MS, phisBillingRenderLogoGap, phisBillingRendererTextsContext, readPhisBillingAccentColor,
+  validatePhisBillingRendererProbe,
 } from "../lib/billing/renderer-rules.ts";
 import { withPoolTransaction } from "../lib/db-transaction.ts";
 import { digestPhisAddonManifest } from "../lib/addons/manifest.ts";
@@ -108,6 +110,27 @@ async function probeRenderer(renderer: PhisBillingRendererV1) {
   return validatePhisBillingRendererProbe(await renderer.probe({ signal: AbortSignal.timeout(PHIS_BILLING_RENDERER_PROBE_TIMEOUT_MS) }));
 }
 
+/**
+ * Records the renderer's words in the Site's translation store, as Core does again before every rendering
+ * (`lib/billing/render-texts.ts`), so a translator finds them under Editor > Translations before the first
+ * document is printed. A word the store cannot keep -- another of the context opens with the same 50
+ * characters -- is named; the others are recorded.
+ */
+async function recordRendererTexts(pool: Pool, siteId: number, addonId: string, probe: PhisBillingRendererProbe) {
+  const ctx = phisBillingRendererTextsContext(addonId);
+  const words = [...new Set(Object.values(probe.texts))];
+  const refused: string[] = [];
+  for (const word of words) {
+    try {
+      await ensurePhiSiteMessageId(pool, siteId, word, ctx);
+    } catch {
+      refused.push(word);
+    }
+  }
+  return [`${words.length - refused.length} of ${words.length} words recorded in the Site's translations under "${ctx}".`,
+    ...refused.map(word => `not recorded (the store holds another text with the same first 50 characters; phis translations import --replace-source): ${word}`)];
+}
+
 /** A Media Asset of the Site that may be its billing logo; `null` for `none`. */
 async function readLogoAsset(pool: Pool, siteId: number, value: string): Promise<number | null> {
   if (value === "none") return null;
@@ -122,7 +145,8 @@ async function readLogoAsset(pool: Pool, siteId: number, value: string): Promise
 }
 
 function describeRenderer(selection: PhisBillingRendererSelection) {
-  return [`${selection.providerKey} (${selection.providerAddonId})`, `probe ${JSON.stringify(selection.probe)} at ${selection.probedAt}`,
+  const { texts, ...probe } = selection.probe;
+  return [`${selection.providerKey} (${selection.providerAddonId})`, `probe ${JSON.stringify(probe)}, ${Object.keys(texts ?? {}).length} words, at ${selection.probedAt}`,
     `logo ${selection.logoAssetId ?? "none"}  accent ${selection.accentColor ?? "none"}`];
 }
 
@@ -248,7 +272,9 @@ async function run(root: string, pool: Pool, words: readonly string[], flags: Fl
         logoAssetId: logo === undefined ? current?.logoAssetId ?? null : await readLogoAsset(pool, selected.id, logo),
         accentColor: accent === undefined ? current?.accentColor ?? null : accent === "none" ? null : readPhisBillingAccentColor(accent),
       });
-      return { data: { site: selected.key, renderer: selection }, lines: [`${selected.key} renders billing documents with:`, ...describeRenderer(selection)] };
+      const recorded = await recordRendererTexts(pool, selected.id, addonId, probe);
+      return { data: { site: selected.key, renderer: selection },
+        lines: [`${selected.key} renders billing documents with:`, ...describeRenderer(selection), ...recorded] };
     }
     if (command === "probe") {
       if (!current) throw new Error(`${selected.key} has no billing renderer selected.`);
@@ -256,8 +282,9 @@ async function run(root: string, pool: Pool, words: readonly string[], flags: Fl
       if (addonId !== current.providerAddonId) throw new Error(`${current.providerKey} is now declared by ${addonId}; select it again with set.`);
       const probe = await probeRenderer(renderer);
       await recordPhisBillingRendererProbe(pool, selected.id, probe);
+      const recorded = await recordRendererTexts(pool, selected.id, addonId, probe);
       const selection = (await readPhisBillingRenderer(pool, selected.id))!;
-      return { data: { site: selected.key, renderer: selection }, lines: describeRenderer(selection) };
+      return { data: { site: selected.key, renderer: selection }, lines: [...describeRenderer(selection), ...recorded] };
     }
     if (command === "clear") {
       const removed = await deletePhisBillingRenderer(pool, selected.id);

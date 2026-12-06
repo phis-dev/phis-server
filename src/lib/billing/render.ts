@@ -13,6 +13,7 @@ import {
 import { getMediaAssetBySiteAndId } from "@/db/media";
 import { getMediaStorageProfile } from "@/db/media-spaces";
 import { schedulePhisAddonEventDelivery } from "@/lib/addons/event-trigger";
+import { getPhisAddonInstalledManifest } from "@/lib/addons/installed";
 import { resolvePhisServiceProvider } from "@/lib/addons/services";
 import { getPool } from "@/lib/db";
 import { logRuntimeEvent, normalizeLogThrowable } from "@/lib/log";
@@ -20,23 +21,40 @@ import { createPhisMediaStorageServiceForProfile } from "@/lib/media-storage";
 import { nextPhisPaymentRecordAttempt } from "@/lib/payments/records";
 import { listPhisBillingListeners } from "./capability.ts";
 import { storeRenderedPhisBillingFile } from "./documents.ts";
+import { resolvePhisBillingRenderTexts } from "./render-texts.ts";
 import {
-  PHIS_BILLING_RENDER_TIMEOUT_MS, phisBillingRenderLogoGap, phisBillingRendererGap, readPhisBillingRenderResult, type PhisBillingRenderLogoType,
+  PHIS_BILLING_RENDER_TIMEOUT_MS, PHIS_BILLING_RENDERER_PROBE_TIMEOUT_MS, phisBillingRenderLogoGap, phisBillingRendererGap, readPhisBillingRenderResult,
+  validatePhisBillingRendererProbe, type PhisBillingRenderLogoType,
 } from "./renderer-rules.ts";
 
 /**
  * Core's rendering of issued documents (`file: "render"`; PAYMENTS.md, billing documents): the Core job
  * `billing.documents.render`, and the attempt made right after `issue`. Each document is taken under a lease,
- * handed to the Site's selected renderer (`@phis/server/service/billing-renderer`) as Core stores it, and its
- * answer stored as the document's file. What fails is asked again -- after 5 and 15 minutes, an hour, six
- * hours, then daily -- with the reason kept for staff; nothing is given up and nothing is voided for waiting.
+ * handed to the Site's selected renderer (`@phis/server/service/billing-renderer`) as Core stores it, with the
+ * renderer's words in the document's language (`render-texts.ts`), and its answer stored as the document's
+ * file. What fails is asked again -- after 5 and 15 minutes, an hour, six hours, then daily -- with the reason
+ * kept for staff; nothing is given up and nothing is voided for waiting.
  */
 
 export const PHIS_BILLING_RENDER_BATCH = 20;
 const LEASE_SECONDS = 300;
+/**
+ * The attempts that wait for the Site's translation provider: a file is printed once and kept, so a word
+ * standing in for a provider that failed (a paused DeepL, a quota run out) is asked again with the next
+ * attempts (after 5 and 15 minutes) rather than printed for good. From the third attempt on the document is
+ * printed with what the store answers, the declared word where nothing else is -- nobody is waited for longer.
+ */
+export const PHIS_BILLING_RENDER_TRANSLATION_WAITS = 2;
 
-/** The renderer a selection names, built for one Site: the installed Add-on that declares it, and its adapter. */
-export type PhisBillingRendererResolver = (selection: PhisBillingRendererSelection, siteKey: string) => Promise<{ addonId: string; renderer: PhisBillingRendererV1 }>;
+/**
+ * The renderer a selection names, built for one Site: the installed Add-on that declares it, its adapter, and
+ * the language its words are declared in (the manifest's `sourceLocale`).
+ */
+export type PhisBillingRendererResolver = (selection: PhisBillingRendererSelection, siteKey: string) => Promise<{
+  addonId: string;
+  renderer: PhisBillingRendererV1;
+  sourceLocale: string;
+}>;
 /** The Site's branding as a renderer is handed it. */
 export type PhisBillingBrandingReader = (selection: PhisBillingRendererSelection, siteKey: string) => Promise<PhisBillingRenderBranding>;
 
@@ -88,10 +106,20 @@ async function renderOne(task: PhisBillingRenderTask, input: Parameters<typeof r
   if (!selection) throw new Error("This Site has no billing renderer selected (phis billing renderer set).");
   const record = document.record;
   const content = record.content!;
-  const gap = phisBillingRendererGap(selection.probe, content);
-  if (gap) throw new Error(gap);
   const corrected = record.correctsId ? await readPhisBillingDocument(pool, task.siteId, record.correctsId) : null;
-  const { addonId, renderer } = await input.resolveRenderer(selection, task.siteKey);
+  const { addonId, renderer, sourceLocale } = await input.resolveRenderer(selection, task.siteKey);
+  // Asked again here, so the words handed over are those of the renderer that prints, upgraded or not.
+  const probe = validatePhisBillingRendererProbe(await renderer.probe({
+    signal: AbortSignal.any([input.signal, AbortSignal.timeout(PHIS_BILLING_RENDERER_PROBE_TIMEOUT_MS)]),
+  }));
+  const gap = phisBillingRendererGap(probe, content);
+  if (gap) throw new Error(gap);
+  const words = await resolvePhisBillingRenderTexts({
+    addonId, sourceLocale, siteId: task.siteId, siteKey: task.siteKey, locale: content.locale, texts: probe.texts,
+  });
+  if (words.provisional && task.attempts < PHIS_BILLING_RENDER_TRANSLATION_WAITS) {
+    throw new Error("The Site's translation provider did not answer for every word of this document; it is asked again before the document is printed.");
+  }
   const branding = await input.readBranding(selection, task.siteKey);
   const answer = await renderer.render({
     document: {
@@ -99,7 +127,7 @@ async function renderOne(task: PhisBillingRenderTask, input: Parameters<typeof r
       total: record.total, reference: record.reference, content,
       corrects: corrected ? { kind: corrected.record.kind, number: corrected.record.number, issuedAt: corrected.record.issuedAt } : null,
     },
-    locale: content.locale, timeZone: task.timeZone, branding,
+    locale: content.locale, texts: words.texts, timeZone: task.timeZone, branding,
     signal: AbortSignal.any([input.signal, AbortSignal.timeout(PHIS_BILLING_RENDER_TIMEOUT_MS)]),
   });
   const body = readPhisBillingRenderResult(answer);
@@ -110,7 +138,8 @@ async function renderOne(task: PhisBillingRenderTask, input: Parameters<typeof r
 /**
  * The selected renderer, reached through the installed Add-on that declares its provider key, checked as
  * every service provider is; refused where the declaring Add-on is not the one selected. The factory is
- * called with `(null, context)`.
+ * called with `(null, context)`. Its words' language is the installed manifest's `sourceLocale`, which the
+ * manifest must state for a renderer.
  */
 export const resolvePhisBillingRenderer: PhisBillingRendererResolver = async (selection, siteKey) => {
   const resolved = await resolvePhisServiceProvider(PHIS_SERVICE_KINDS.billingRenderer, selection.providerKey, { siteId: selection.siteId });
@@ -118,7 +147,9 @@ export const resolvePhisBillingRenderer: PhisBillingRendererResolver = async (se
   const context: PhisBillingRendererServiceContext = Object.freeze({ providerId: resolved.addonId, providerKey: selection.providerKey, siteKey });
   const renderer = await resolved.factory(null, context) as PhisBillingRendererV1 | null;
   if (!renderer || typeof renderer.probe !== "function" || typeof renderer.render !== "function") throw new Error(`${resolved.addonId} answered no billing renderer.`);
-  return { addonId: resolved.addonId, renderer };
+  const sourceLocale = getPhisAddonInstalledManifest()[resolved.addonId]?.manifest.sourceLocale;
+  if (!sourceLocale) throw new Error(`${resolved.addonId} states no sourceLocale, the language of its words.`);
+  return { addonId: resolved.addonId, renderer, sourceLocale };
 };
 
 /** The Site's branding: the logo Asset's bytes as stored (still a PNG, JPEG or SVG within the bound), the accent colour. */

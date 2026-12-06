@@ -114,8 +114,10 @@ processed.
   PAYMENTS.md section 16, rendered documents): `file: "render"` on `issue`, `PhisBillingDocument.rendering`, the
   job `billing.documents.render`, `phis billing renderer set|show|probe|clear|retry`. Open: the hand script
   `/var/tmp/core-0.11-db/93-billing-renderer.sql` on every installation before the release that carries it
-  (development database done 2026-12-06); a renderer Add-on itself (none exists yet: the Shop and
-  `@phis/invoices` attach their own PDF until one is installed and selected); `phis-ui`'s Accounting document
+  (development database done 2026-12-06); the renderer Add-on `@phis/billing-pdf` (local, not published) is
+  installed and selected on a Site (its words are translated by the Site's store since 2026-12-06; seed
+  translations de/fr/it in `/var/tmp/billing-pdf-seed-translations.<locale>.json` for `phis translations
+  import --site`); `phis-ui`'s Accounting document
   dialog shows `rendering.error` of a waiting document and could offer the retry the CLI has; the Shop issues
   with `render` once a renderer is selected on its Sites.
 - **Signed downloads (`storage:v1`/`assets:v1` `signedDownloadUrl`, contracts 0.11).** Core asks a Profile

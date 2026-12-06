@@ -3476,7 +3476,9 @@ routes and `phis billing`. Kinds are stored as bits wherever a set of them is: 1
   `phis billing renderer set|probe|clear`); no row, Core renders nothing and `issue` refuses `file: "render"`.
 - `provider_addon_id REFERENCES phis.server_addons ON DELETE RESTRICT` and `provider_key`: the Add-on that
   declared the provider key when it was selected; the job resolves only to it.
-- `probe JSONB`, `probed_at`: its last `PhisBillingRendererProbe`; `issue` refuses what it does not cover.
+- `probe JSONB`, `probed_at`: its last `PhisBillingRendererProbe` (formats, flags, its words by key); `issue`
+  refuses a payment code it does not print. The words live in the Site's translation store as well
+  (`tr_site_msg` under `<addonId>: billing document`), where they are translated.
 - `logo_asset_id INT NULL REFERENCES phis.media_assets ON DELETE SET NULL`, `accent_color CHAR(7) NULL`
   (`#rrggbb`): the branding handed to the renderer; `updated_at`.
 

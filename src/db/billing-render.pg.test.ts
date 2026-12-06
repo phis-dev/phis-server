@@ -1,7 +1,7 @@
 import { createHash, randomUUID } from "node:crypto";
 import { readdir, rm } from "node:fs/promises";
 import path from "node:path";
-import { afterAll, beforeAll, describe, expect, it, vi } from "vitest";
+import { afterAll, afterEach, beforeAll, describe, expect, it, vi } from "vitest";
 import type { PhisBillingDocumentIssueInput, PhisBillingDocumentKind } from "@phis/contracts/billing";
 import { PhisBillingRendererFlag, type PhisBillingRenderInput, type PhisBillingRendererV1 } from "@phis/contracts/billing-renderer";
 
@@ -12,12 +12,31 @@ import {
 import { renderDuePhisBillingDocuments, type PhisBillingBrandingReader, type PhisBillingRendererResolver } from "@/lib/billing/render";
 import { PhisBillingError } from "@/lib/billing/validation";
 import { getPhisConfigSync } from "@/lib/config";
+import { resolvePhiSiteSourceLocale } from "@/lib/config-core";
+import type { PhisTranslationUnitRequest, PhisTranslationUnitResult } from "@/lib/translation-unit";
 import { allowPhisBillingSource, readPhisBillingDocument, retryPhisBillingRenderTask, writePhisBillingRenderer } from "./billing.mts";
 import { ensureEntitlementSubject } from "./entitlements.mts";
+import { ensureSiteMessageId } from "./translations";
 import { closePhiTestPool, createPhiTestSite, createPhiTestUser, dropPhiTestSites, requirePhiTestDatabase, type PhiTestSite } from "../../test/pg/harness";
 import { billingContent, billingPayment, swissQrPayload } from "../../test/billing-fixtures";
 
 vi.mock("@/lib/addons/event-trigger.ts", () => ({ schedulePhisAddonEventDelivery: vi.fn() }));
+/** The Site's translation provider, as the store asks it: each test says what it answers; nothing reaches DeepL. */
+const provider = vi.hoisted(() => ({
+  answer: null as null | ((input: PhisTranslationUnitRequest) => PhisTranslationUnitResult),
+  asked: [] as PhisTranslationUnitRequest[],
+}));
+vi.mock("@/lib/translation-unit", async (importOriginal) => ({
+  ...await importOriginal<typeof import("@/lib/translation-unit")>(),
+  requestPhisTranslationUnit: async (input: PhisTranslationUnitRequest): Promise<PhisTranslationUnitResult> => {
+    provider.asked.push(input);
+    return provider.answer?.(input) ?? { translations: input.msgs, succeeded: false, outcome: "unconfigured", detectedSourceLocales: [] };
+  },
+}));
+const translating = (input: PhisTranslationUnitRequest): PhisTranslationUnitResult =>
+  ({ translations: input.msgs.map(msg => `[${input.locale}] ${msg}`), succeeded: true, outcome: "translated", detectedSourceLocales: [] });
+const failing = (input: PhisTranslationUnitRequest): PhisTranslationUnitResult =>
+  ({ translations: input.msgs, succeeded: false, outcome: "failed", detectedSourceLocales: [] });
 /** Runs once a rendered file is in the store and before Core records it: where an issuer's file can still win. */
 const afterRenderedPut: { run: null | (() => Promise<void>) } = { run: null };
 vi.mock("@/lib/billing/store.ts", async (importOriginal) => {
@@ -35,6 +54,9 @@ vi.mock("@/lib/billing/store.ts", async (importOriginal) => {
 const ISSUER = "@pgtest/render-issuer";
 const RENDERER = "@pgtest/render-renderer";
 const PROVIDER_KEY = "@pgtest/render-renderer/pdf";
+/** The renderer's words as its probe declares them, in English; `tax` and `taxRate` are one word. */
+const TEXTS = { "title.invoice": "Invoice", "payBy": "Please pay %1 by %2.", "tax": "VAT", "taxRate": "VAT", "total": "Total" };
+const WORDS_CONTEXT = `${RENDERER}: billing document`;
 const ALL_KINDS: PhisBillingDocumentKind[] = ["invoice", "credit-note", "reminder", "receipt", "confirmation"];
 const listeners = () => [ISSUER];
 const rules = { declaredKinds: ALL_KINDS, mayIssueFor: () => false, payRoutes: [] };
@@ -48,7 +70,7 @@ function fakeRenderer() {
   const calls: PhisBillingRenderInput[] = [];
   const state = { fail: 0, during: null as null | ((input: PhisBillingRenderInput) => Promise<void>) };
   const renderer: PhisBillingRendererV1 = {
-    probe: async () => ({ formats: ["application/pdf"], locales: ["de"], flags: PhisBillingRendererFlag.SwissQrBill }),
+    probe: async () => ({ formats: ["application/pdf"], flags: PhisBillingRendererFlag.SwissQrBill, texts: TEXTS }),
     render: async (input) => {
       calls.push(input);
       if (state.fail > 0) { state.fail -= 1; throw new Error("The template engine is down."); }
@@ -58,7 +80,7 @@ function fakeRenderer() {
   };
   const resolveRenderer: PhisBillingRendererResolver = async (selection) => {
     expect(selection.providerKey).toBe(PROVIDER_KEY);
-    return { addonId: RENDERER, renderer };
+    return { addonId: RENDERER, renderer, sourceLocale: "en" };
   };
   return { calls, state, resolveRenderer };
 }
@@ -86,10 +108,18 @@ describe("billing:v1 documents Core renders through the Site's billing renderer"
     renderDuePhisBillingDocuments({ signal: AbortSignal.timeout(15_000), resolveRenderer: renderer.resolveRenderer, readBranding, listeners, documentId });
   const read = async (id: string) => (await readPhisBillingDocument(await requirePhiTestDatabase(), site.id, id))!;
   const refusal = async (work: Promise<unknown>) => { try { await work; } catch (error) { return error instanceof PhisBillingError ? error.code : String(error); } return "accepted"; };
-  const select = async (locales: string[] | undefined = ["de"], flags: number = PhisBillingRendererFlag.SwissQrBill) => writePhisBillingRenderer(await requirePhiTestDatabase(), {
+  const select = async (flags: number = PhisBillingRendererFlag.SwissQrBill) => writePhisBillingRenderer(await requirePhiTestDatabase(), {
     siteId: site.id, providerAddonId: RENDERER, providerKey: PROVIDER_KEY, logoAssetId: null, accentColor: "#0a7d5a",
-    probe: { formats: ["application/pdf"], ...(locales ? { locales } : {}), flags },
+    probe: { formats: ["application/pdf"], flags, texts: TEXTS },
   });
+  /** A translator's text for one of the renderer's words, as Editor > Translations keeps it. */
+  const translate = async (word: string, locale: string, translation: string) => {
+    const msgId = await ensureSiteMessageId(site.id, word, WORDS_CONTEXT);
+    await (await requirePhiTestDatabase()).query(`INSERT INTO phis.tr_site_lang (msg_id, locale, translation) VALUES ($1, $2, $3)
+      ON CONFLICT (msg_id, locale) DO UPDATE SET translation = EXCLUDED.translation`, [msgId, locale, translation]);
+  };
+  const offer = async (locales: string[]) => (await requirePhiTestDatabase())
+    .query("UPDATE phis.sites SET default_locale = 'en', available_locales = $2 WHERE id = $1", [site.id, locales]);
   /** Content paid by a Swiss QR bill: what a renderer prints only where its probe set `SwissQrBill`. */
   const qrBill = () => ({ ...issueInput().content, payment: { ...billingPayment({ iban: "CH4431999123000889012", referenceType: "qr-reference",
     reference: "21 00000 00003 13947 14300 09017" }), paymentCode: { scheme: "swiss-qr-bill", payload: swissQrPayload() } } }) as PhisBillingDocumentIssueInput["content"];
@@ -126,13 +156,11 @@ describe("billing:v1 documents Core renders through the Site's billing renderer"
     await closePhiTestPool();
   });
 
-  it("refuses render without a selected renderer, or for what its probe does not cover, before a number is taken", async () => {
+  it("refuses render without a selected renderer, or for a payment code its probe does not print, before a number is taken", async () => {
     expect(await refusal(issue())).toBe("invalid_state");
-    await select(["fr"]);
-    expect(await refusal(issue())).toBe("invalid_state");
-    await select(["de"], 0);
+    await select(0);
     expect(await refusal(issue({ content: qrBill() }))).toBe("invalid_state");
-    await select(["de"]);
+    await select();
     // The refusals took no number: the first document issued is the series' first.
     const first = await issue();
     expect(first.number).toBe("RND-2026-0001");
@@ -148,6 +176,7 @@ describe("billing:v1 documents Core renders through the Site's billing renderer"
     expect(renderer.calls).toHaveLength(1);
     const input = renderer.calls[0]!;
     expect(input).toMatchObject({ locale: "de-CH", timeZone: "Europe/Zurich", branding: { logo: null, accentColor: "#0a7d5a" } });
+    expect(Object.keys(input.texts).sort()).toEqual(Object.keys(TEXTS).sort());
     expect(input.document).toMatchObject({ id: invoice.id, kind: "invoice", number: invoice.number, issuedAt: invoice.issuedAt, reference: "R100",
       total: { currency: "CHF", minor: "3600" }, corrects: null, content: { buyer: { name: "Ada Muster" }, payment: { paymentCode: { scheme: "swiss-qr-bill", payload: swissQrPayload() } } } });
     const stored = await read(invoice.id);
@@ -275,5 +304,89 @@ describe("billing:v1 documents Core renders through the Site's billing renderer"
     expect(renderer.calls).toHaveLength(0);
     expect((await read(invoice.id)).record.rendering).toMatchObject({ state: "pending", attempts: 1, error: expect.stringMatching(/no billing renderer selected/u) });
     await select();
+  });
+
+  describe("the renderer's words, in the document's language from the Site's translation store", () => {
+    beforeAll(async () => {
+      // The words are English; the Site's own language is the installation's, which these tests take to be English too.
+      expect(resolvePhiSiteSourceLocale(getPhisConfigSync(), site.key)).toBe("en");
+      await offer(["en", "de-CH", "fr"]);
+    });
+    afterEach(() => { provider.answer = null; });
+
+    it("hands the renderer a translator's word in de-CH, the provider's where none is held, and the declared one with no provider", async () => {
+      await translate("Invoice", "de-CH", "Rechnung");
+      provider.answer = null;
+      const renderer = fakeRenderer();
+      const invoice = await issue();
+      expect(invoice.number).toBeTruthy();
+      expect(await run(renderer, invoice.id)).toMatchObject({ rendered: 1 });
+      // No provider: what nobody translated is printed as declared, and the rendering does not wait for it.
+      expect(renderer.calls[0]!.texts).toEqual({ "title.invoice": "Rechnung", "payBy": "Please pay %1 by %2.", "tax": "VAT", "taxRate": "VAT", "total": "Total" });
+
+      // Every word is recorded under the renderer's name, so a translator finds them under Editor > Translations.
+      const pool = await requirePhiTestDatabase();
+      const recorded = await pool.query<{ msg: string }>("SELECT msg FROM phis.tr_site_msg WHERE site_id = $1 AND ctx = $2", [site.id, WORDS_CONTEXT]);
+      expect(recorded.rows.map(row => row.msg).sort()).toEqual(["Invoice", "Please pay %1 by %2.", "Total", "VAT"]);
+
+      // A provider: it is asked once for what is missing, in the document's locale with the words' context, and its answers are kept.
+      provider.answer = translating;
+      provider.asked.length = 0;
+      const second = await issue();
+      await run(renderer, second.id);
+      expect(renderer.calls[1]!.texts).toEqual({ "title.invoice": "Rechnung", "payBy": "[de-CH] Please pay %1 by %2.", "tax": "[de-CH] VAT",
+        "taxRate": "[de-CH] VAT", "total": "[de-CH] Total" });
+      expect(provider.asked).toHaveLength(1);
+      expect(provider.asked[0]).toMatchObject({ locale: "de-CH", sourceLocale: "en", ctx: "@pgtest/render-renderer: billing document" });
+      expect(provider.asked[0]!.msgs.sort()).toEqual(["Please pay %1 by %2.", "Total", "VAT"]);
+      const kept = await pool.query<{ translation: string }>(`SELECT l.translation FROM phis.tr_site_lang l JOIN phis.tr_site_msg m ON m.id = l.msg_id
+        WHERE m.site_id = $1 AND m.ctx = $2 AND l.locale = 'de-CH'`, [site.id, WORDS_CONTEXT]);
+      expect(kept.rows.map(row => row.translation).sort()).toEqual(["Rechnung", "[de-CH] Please pay %1 by %2.", "[de-CH] Total", "[de-CH] VAT"]);
+      provider.answer = null;
+    });
+
+    it("reads the Site's locale of the same language where the Site does not offer the document's, and the declared words in the renderer's language", async () => {
+      await offer(["en", "de"]);
+      await translate("Invoice", "de", "Rechnung (de)");
+      const renderer = fakeRenderer();
+      const invoice = await issue();
+      await run(renderer, invoice.id);
+      expect(renderer.calls[0]!.locale).toBe("de-CH");
+      expect(renderer.calls[0]!.texts["title.invoice"]).toBe("Rechnung (de)");
+      expect(renderer.calls[0]!.texts["total"]).toBe("Total");
+
+      provider.answer = translating;
+      const english = await issue({ content: { ...issueInput().content, locale: "en-GB" } });
+      await run(renderer, english.id);
+      expect(renderer.calls[1]!.texts).toEqual(TEXTS);
+      provider.answer = null;
+      await offer(["en", "de-CH", "fr"]);
+    });
+
+    it("prints in a language no list names: French from the provider", async () => {
+      provider.answer = translating;
+      const renderer = fakeRenderer();
+      const invoice = await issue({ content: { ...issueInput().content, locale: "fr-CH" } });
+      expect(await run(renderer, invoice.id)).toMatchObject({ rendered: 1 });
+      expect(renderer.calls[0]!.texts["total"]).toBe("[fr] Total");
+      provider.answer = null;
+    });
+
+    it("waits two attempts for a provider that failed, then prints the declared words rather than wait any longer", async () => {
+      provider.answer = failing;
+      const renderer = fakeRenderer();
+      const invoice = await issue({ content: { ...issueInput().content, locale: "it" } });
+      const pool = await requirePhiTestDatabase();
+      expect(await run(renderer, invoice.id)).toMatchObject({ rendered: 0, waiting: 1 });
+      expect((await read(invoice.id)).record.rendering).toMatchObject({ state: "pending", attempts: 1, error: expect.stringMatching(/translation provider/u) });
+      expect(await retryPhisBillingRenderTask(pool, site.id, invoice.id)).toBe(true);
+      expect(await run(renderer, invoice.id)).toMatchObject({ rendered: 0, waiting: 1 });
+      expect(renderer.calls).toHaveLength(0);
+      expect(await retryPhisBillingRenderTask(pool, site.id, invoice.id)).toBe(true);
+      expect(await run(renderer, invoice.id)).toMatchObject({ rendered: 1 });
+      expect(renderer.calls[0]!.texts["title.invoice"]).toBe("Invoice");
+      expect((await read(invoice.id)).record.rendering).toMatchObject({ state: "rendered", attempts: 3 });
+      provider.answer = null;
+    });
   });
 });

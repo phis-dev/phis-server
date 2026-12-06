@@ -1855,9 +1855,12 @@ phis billing renderer retry --site demo --document <document id>
 - `renderer set` selects the installed Add-on that declares the provider key as a billing renderer
   (`@phis/server/service/billing-renderer`) for documents issued with `file: "render"`: it must be enabled,
   built for this release's interface and ready on the Site; it is probed at once and the probe recorded
-  (`application/pdf` required). `--logo-asset` names a PNG, JPEG or SVG Asset of the Site's Media library of at
+  (`application/pdf` required), and the words it declares are recorded in the Site's translation store under
+  `<addonId>: billing document`, so they can be translated (Editor > Translations, `phis translations
+  export|import --site`) before the first document is printed; a word the store cannot keep is named. `--logo-asset` names a PNG, JPEG or SVG Asset of the Site's Media library of at
   most 1 MiB, `--accent` a `#rrggbb` colour; either left out keeps what was set, `none` clears it. `show`
-  prints the selection and every installed renderer; `probe` asks the selected one again; `clear` removes the
+  prints the selection (the probe with the number of its words) and every installed renderer; `probe` asks the
+  selected one again and records its words as `set` does; `clear` removes the
   selection (issuing with `render` is refused from then on, and documents already waiting keep waiting with
   the reason shown); `retry` asks a waiting document's rendering at the next run of `billing.documents.render`.
 
