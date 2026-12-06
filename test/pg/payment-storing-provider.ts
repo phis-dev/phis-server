@@ -1,6 +1,6 @@
 import { randomUUID } from "node:crypto";
 import type {
-  PhisPaymentFeatures, PhisPaymentProviderCommand, PhisPaymentProviderExecution, PhisPaymentProviderObservation,
+  PhisPaymentFeatures, PhisPaymentIntervalFeatures, PhisPaymentProviderCommand, PhisPaymentProviderExecution, PhisPaymentProviderObservation,
   PhisPaymentProviderSettlement, PhisPaymentProviderStoredMethod, PhisPaymentProviderV1,
 } from "@phis/contracts/payments";
 import { TEST_CURRENCY_FEATURES, TEST_EVERY_INTERVAL, TEST_OPEN_REACH, testPricingFeatures } from "../payment-features.ts";
@@ -12,9 +12,9 @@ const STORED_PRICING = testPricingFeatures();
  * A stored method collects `automatic` and on request; one that cannot be stored collects on request only
  * (`payment-request`). `currency` is set by the test where it wants settlements or documents.
  */
-function features(stored: PhisPaymentFeatures["stored"], currency = TEST_CURRENCY_FEATURES): PhisPaymentFeatures {
+function features(stored: PhisPaymentFeatures["stored"], currency = TEST_CURRENCY_FEATURES, every: PhisPaymentIntervalFeatures = TEST_EVERY_INTERVAL): PhisPaymentFeatures {
   return { captureModes: ["automatic"], checkoutKinds: ["redirect"], flags: 14, pricing: PRICING, stored, currency, reach: TEST_OPEN_REACH,
-    collection: { automatic: stored ? TEST_EVERY_INTERVAL : null, paymentRequest: TEST_EVERY_INTERVAL, providerManaged: null } };
+    collection: { automatic: stored ? every : null, paymentRequest: every, providerManaged: null } };
 }
 
 export type ChargeAnswer = "paid" | "declined" | "customer" | "gone" | "pending" | "unknown" | "awaiting";
@@ -34,6 +34,8 @@ export class StoringProvider implements PhisPaymentProviderV1 {
   next: ChargeAnswer = "paid";
   /** What every method declares of currencies and settlements; a test that wants settlement records sets the flag. */
   currency = TEST_CURRENCY_FEATURES;
+  /** The intervals every method declares to collect; a test that wants a limit narrows them. */
+  every: PhisPaymentIntervalFeatures = TEST_EVERY_INTERVAL;
   /** What `observeSettlements` answers per payment id; nothing booked yet where a payment has no entry. */
   settlements = new Map<string, { records: PhisPaymentProviderSettlement[]; state: "complete" | "partial" }>();
   settlementCalls = 0;
@@ -45,9 +47,9 @@ export class StoringProvider implements PhisPaymentProviderV1 {
   async probe(input: Parameters<PhisPaymentProviderV1["probe"]>[0]) {
     this.probes.push(input.usage);
     const all = [
-      { methodKey: "card", title: "Test card", features: features({ setup: ["with-payment", "alone"], chargeResult: "notified", flags: 1, perPayer: "many", pricing: STORED_PRICING }, this.currency) },
-      { methodKey: "wallet", title: "Test wallet", features: features({ setup: ["with-payment"], chargeResult: "immediate", flags: 0, perPayer: "single", pricing: STORED_PRICING }, this.currency) },
-      { methodKey: "invoice", title: "Test invoice", features: features(null, this.currency) },
+      { methodKey: "card", title: "Test card", features: features({ setup: ["with-payment", "alone"], chargeResult: "notified", flags: 1, perPayer: "many", pricing: STORED_PRICING }, this.currency, this.every) },
+      { methodKey: "wallet", title: "Test wallet", features: features({ setup: ["with-payment"], chargeResult: "immediate", flags: 0, perPayer: "single", pricing: STORED_PRICING }, this.currency, this.every) },
+      { methodKey: "invoice", title: "Test invoice", features: features(null, this.currency, this.every) },
     ];
     // Every method here collects in some mode, so the recurring answer is all of them.
     return { merchantIdentity: "acct_stored", mode: "test" as const, methods: all };

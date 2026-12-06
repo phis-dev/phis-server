@@ -90,11 +90,6 @@ processed.
   transaction can be named), and the observed totals under `stated` are checked by shape only (collected by
   the merchant), not against the stated calculation's additions -- which the engine has to keep with the
   operation (`statedTaxes`) and compare once calculations exist.
-- **A subscription change does not check the new interval against the collection mode.** `createSubscription`
-  refuses an interval the method cannot collect (`phisPaymentMethodCollects`); `changeSubscription` and
-  `previewSubscriptionChange` take a new `interval` without that check (month to year under `automatic` with a
-  stored method whose `collection.automatic.maxDays` is below a year, or under `payment-request` against the
-  profile's recording).
 
 ## Shop
 

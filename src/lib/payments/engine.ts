@@ -1340,7 +1340,7 @@ export class PhisPaymentEngine implements PhisPaymentsCapabilityV1 {
   }
 
   /** What a change would cost at `at`, by the one rule (`PhisPaymentSubscriptionChangeQuote`). */
-  private async quote(db: Pick<PoolClient, "query">, subscription: PhisStoredPaymentSubscription, change: ReturnType<PhisPaymentEngine["validateChangeRequest"]>, at: Date): Promise<PhisPaymentSubscriptionChangeQuote> {
+  private async quote(db: Pick<PoolClient, "query">, subscription: PhisStoredPaymentSubscription, profile: PhisPaymentProfile, change: ReturnType<PhisPaymentEngine["validateChangeRequest"]>, at: Date): Promise<PhisPaymentSubscriptionChangeQuote> {
     await this.requireChangeable(db, subscription);
     const { record } = subscription;
     const currency = record.recurring.amount.currency;
@@ -1349,6 +1349,14 @@ export class PhisPaymentEngine implements PhisPaymentsCapabilityV1 {
     if (record.collection.mode === "automatic" && record.storedMethodId) {
       const method = await readPhisPaymentStoredMethod(db, this.scope.siteId, record.storedMethodId, this.scope.consumerAddonId);
       if (!method?.features.stored || !phisPaymentMethodSupports(method.features.stored.pricing, phisPaymentPricingSelector(change.recurring.pricing))) {
+        throw new PhisPaymentError("unsupported_operation");
+      }
+      // ... and the interval has to fit what the method collects, as at creation.
+      if (!phisPaymentMethodCollects(method.features, "automatic", change.interval)) throw new PhisPaymentError("unsupported_operation");
+    } else if (record.collection.mode === "payment-request") {
+      // Each period's checkout runs against the profile's recording, as `chooseCollection` reads it.
+      const recording = readPhisPaymentProfileFeatures(profile, currency);
+      if (!choosePhisPaymentCollection(recording, phisPaymentPricingSelector(change.recurring.pricing), change.interval, ["payment-request"])) {
         throw new PhisPaymentError("unsupported_operation");
       }
     }
@@ -1370,7 +1378,7 @@ export class PhisPaymentEngine implements PhisPaymentsCapabilityV1 {
   async previewSubscriptionChange(input: PhisPaymentSubscriptionChangeRequest): Promise<PhisPaymentSubscriptionChangeQuote> {
     const found = await this.subscription(input?.subscriptionId, "subscription-change");
     if (!found) throw new PhisPaymentError("not_found");
-    return this.quote(this.pool, found.subscription, this.validateChangeRequest(input, found.subscription.record), new Date());
+    return this.quote(this.pool, found.subscription, found.profile, this.validateChangeRequest(input, found.subscription.record), new Date());
   }
 
   /**
@@ -1487,7 +1495,7 @@ export class PhisPaymentEngine implements PhisPaymentsCapabilityV1 {
       return this.changeResult(previous);
     }
     const at = new Date();
-    const quoted = await this.quote(this.pool, found.subscription, change, at);
+    const quoted = await this.quote(this.pool, found.subscription, found.profile, change, at);
     if (quoted.due.currency !== input.expectedDue.currency) throw new PhisPaymentError("invalid_input");
     if (BigInt(quoted.due.minor) > BigInt(input.expectedDue.minor)) throw new PhisPaymentError("quote_outdated");
     const paying = change.timing === "now" && quoted.due.minor !== "0";

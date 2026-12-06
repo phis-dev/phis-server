@@ -13,7 +13,7 @@ import { ensureEntitlementSubject, findEntitlementSubject, grantEntitlement, lis
 import { registerProduct, setProductState } from "./products.mts";
 import { closePhiTestPool, createPhiTestSite, createPhiTestUser, dropPhiTestSites, requirePhiTestDatabase, type PhiTestSite } from "../../test/pg/harness";
 import { StoringProvider } from "../../test/pg/payment-storing-provider";
-import { TEST_CURRENCY_FEATURES } from "../../test/payment-features";
+import { TEST_CURRENCY_FEATURES, TEST_EVERY_INTERVAL } from "../../test/payment-features";
 
 const providerBinding = vi.hoisted(() => ({ addonId: "@pgtest/collection-provider", factory: null as null | (() => unknown) }));
 vi.mock("@/lib/addons/services.ts", () => ({ resolvePhisServiceProvider: async () => ({ addonId: providerBinding.addonId, factory: providerBinding.factory }) }));
@@ -210,6 +210,20 @@ describe("subscriptions collected by request, changed, and what payments settled
       await expect((await service(OTHER_CONSUMER)).previewSubscriptionChange({ subscriptionId: id, recurring: terms("1000"), timing: "period-end" }))
         .rejects.toMatchObject({ code: "not_found" });
       expect((await api.subscriptionCredit(id))!.periodIndex).toBe(0);
+    });
+
+    it("refuses an interval the stored method cannot collect, in the preview as in the change", async () => {
+      remote.every = { units: ["month", "year"], maxDays: 100 };
+      try {
+        const { api, id } = await running();
+        // A year is past what the method declared; a month is within it.
+        const year = { interval: { unit: "year" as const, count: 1 }, graceDays: 14, timing: "period-end" as const };
+        await expect(api.previewSubscriptionChange({ subscriptionId: id, recurring: terms("1000"), ...year })).rejects.toMatchObject({ code: "unsupported_operation" });
+        await expect(api.changeSubscription({ subscriptionId: id, reference: "chg-year", idempotencyKey: randomUUID(), recurring: terms("1000"), ...year,
+          expectedDue: { currency: "CHF", minor: "0" }, checkout: null })).rejects.toMatchObject({ code: "unsupported_operation" });
+        await expect(api.previewSubscriptionChange({ subscriptionId: id, recurring: terms("1000"), interval: { unit: "month", count: 1 }, graceDays: 14, timing: "period-end" }))
+          .resolves.toMatchObject({ timing: "period-end" });
+      } finally { remote.every = TEST_EVERY_INTERVAL; }
     });
 
     it("applies a change now when its due is captured: a new term, a period under the new terms, and the entry's end follows", async () => {
