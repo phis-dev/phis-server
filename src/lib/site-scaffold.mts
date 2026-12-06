@@ -7,6 +7,7 @@ import { PHI_CMS_AREA_KEYS } from "@phis/contracts/cms";
 
 import { buildSiteModuleProjection, siteModuleClientProjectionFile } from "../cli/modules.mts";
 import { toPhiRecord } from "./helpers/record.ts";
+import { precompressStaticDirectory } from "./static-precompress.mts";
 
 export const PHI_SITE_SCAFFOLD_VERSION = 3;
 
@@ -911,6 +912,13 @@ export async function buildPhiSiteReleaseArtifact(root: string): Promise<PhiSite
   });
   await mkdir(path.join(stagingApp, ".next"), { recursive: true });
   await cp(path.join(resolvedRoot, ".next/static"), path.join(stagingApp, ".next/static"), { recursive: true, force: false });
+  // The web server sends these itself, compressed once here at the highest setting (`phis site config`).
+  await precompressStaticDirectory(path.join(stagingApp, ".next/static"));
+  if (appDirectory) {
+    // The web server finds them at `<instance path>/.next/static` whether Next nested the app or not.
+    await mkdir(path.join(staging, ".next"), { recursive: true });
+    await symlink(path.join("..", appDirectory, ".next/static"), path.join(staging, ".next/static"));
+  }
   const publicDirectory = path.join(resolvedRoot, "public");
   if (await exists(publicDirectory)) {
     await cp(publicDirectory, path.join(stagingApp, "public"), { recursive: true, force: false, verbatimSymlinks: true });

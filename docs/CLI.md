@@ -344,7 +344,7 @@ the Sites and their uploads rather than anything of the stage's. With no stage l
 
 ## proxy
 
-The web server in front of the server itself. A Site's own proxy file is `phis site config nginx|apache`.
+The web server in front of the server itself. A Site's own proxy file is `phis site config nginx|apache|caddy`.
 
 ### `phis proxy config apache|nginx --domain <host> [--tls] [--write]`
 
@@ -544,11 +544,12 @@ default instance is no longer used.
 
 Removes every listed instance on that host.
 
-#### `phis site config nginx|apache|systemd|docker-compose|runtime --key <site key>`
+#### `phis site config nginx|apache|caddy|systemd|docker-compose|runtime --key <site key>`
 
 ```text
 phis site config nginx   --key <site key> [--source] [--tls]
 phis site config apache  --key <site key> [--tls]
+phis site config caddy   --key <site key> [--tls]
 phis site config systemd --key <site key> [--instance <n>]
 ```
 
@@ -564,19 +565,34 @@ snippet is in `config` next to the Site record; `runtime --json` prints the stru
     upgrade, else empty;
   - `upstream phis_site_<key>` with a `server` line for **every** instance (`127.0.0.1:<port>` for a
     local host, `<host>:<port>` otherwise), `keepalive 64` and `keepalive_timeout 4s`;
-  - a `server` block for `server_name <hostname>` on port 80 with `client_max_body_size 2g`,
-    proxying `location /` to the upstream with `proxy_http_version 1.1`, `Host $http_host`,
-    `Upgrade $http_upgrade`, `Connection $phis_site_<key>_connection` and the forwarding headers
-    (`X-Forwarded-Host $http_host`).
+  - a `server` block for `server_name <hostname>` on port 80 with `client_max_body_size 2g`;
+    `gzip` for pages, RSC payloads, JSON, scripts and styles (`gzip_proxied any`, 1 kB and up) and the
+    include of `/etc/nginx/snippets/phis-brotli[.]conf`, the Brotli settings the file's header lists,
+    which nginx skips while the file does not exist; `location ^~ /_next/static/` aliased to
+    `<instance path>/.next/static/` of the primary instance when that instance is on this host, with
+    `gzip_static on` and `Cache-Control: public, max-age=31536000, immutable`; and `location /`
+    proxied to the upstream with `proxy_http_version 1.1`, `Host $http_host`,
+    `Upgrade $http_upgrade`, `Connection $phis_site_<key>_connection`, the forwarding headers
+    (`X-Forwarded-Host $http_host`) and an empty `Accept-Encoding`, so the Site answers uncompressed
+    and nginx compresses.
 
   `keepalive_timeout` stays below Node's keep-alive timeout of 5 s: otherwise nginx reuses a
   connection Node has closed and a `POST` fails with `502`. `Host $http_host` keeps a non-default
   port, which the Site's form relay compares with the `Referer`. Names carry the Site key (characters
   other than letters, digits and `_` become `_`), so the files of several Sites can be included
   together. With `--source`, the upstream is the source override instead and a `/_next/webpack-hmr`
-  location for a development server is added. No TLS.
+  location for a development server is added, and `/_next/static/` is proxied like the rest. No TLS.
 - `apache`: a `VirtualHost *:80` with `ProxyPass / http://127.0.0.1:<port>/` for the primary
-  instance (the first local one, else the first).
+  instance (the first local one, else the first); `/_next/static/` served from that instance's
+  `.next/static` with a rewrite to the `.br` or `.gz` copy the browser accepts; `BROTLI_COMPRESS;DEFLATE`
+  (or `DEFLATE` without `mod_brotli`) for the proxied answers, whose request loses `Accept-Encoding`.
+  Needs `proxy proxy_http headers rewrite deflate` (and `brotli`).
+- `caddy`: a Caddyfile site block for `http://<hostname>` (`--tls`: the bare host name, served by
+  Caddy over HTTPS): `handle_path /_next/static/*` with `file_server { precompressed br gzip }` from the
+  primary instance's `.next/static`, and `encode zstd gzip` with `reverse_proxy` to every instance,
+  `header_up -Accept-Encoding`, `transport http { compression off; keepalive 4s }`.
+
+The copies the web servers send are written by `phis update` ([INSTALL.md](./INSTALL.md), steps 7 and 8).
 - `systemd`: a unit for one instance, running `/usr/bin/node server.js` as user `phis` in the
   instance path, with `NODE_ENV=production`, `HOSTNAME=127.0.0.1`, `PORT=<port>`, `Restart=always`,
   and a commented `Environment=PHIS_RENDER_CACHE_MB=128` (the per-process memory bound of the render
@@ -698,7 +714,11 @@ The release:
   workspace: `.next/standalone/<site dir>/server.js`, with `node_modules` at the top). Fails when
   there is none. For a nested build a `server.js` at the release top starts the nested one, so every
   release starts with `node server.js` in its directory.
-- gets `.next/static` and `public/` next to that `server.js`.
+- gets `.next/static` and `public/` next to that `server.js`. Every file in `.next/static` of 1 kB or
+  more whose type compresses gets a `.br` (Brotli, quality 11) and a `.gz` (gzip, level 9) copy beside
+  it, written only where it comes out smaller, for the web server to send as they are
+  (`site config nginx|apache|caddy`). A nested build also gets `.next/static` at the release top, a
+  relative link to the nested one, so the web server reads `<instance path>/.next/static` either way.
 - contains no `config/site-runtime.json`. Next's file tracer copies the file into
   `.next/standalone`; the copy leaves out every file of that name. In its place the app directory
   gets `config/site-runtime.json` as a relative link to the Site root's

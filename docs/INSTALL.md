@@ -489,6 +489,14 @@ it there and writes a `server.js` at the top of the release that starts it, so e
 the same way. Equivalent by hand: `npm install && npm run typecheck && npm run build` in the Site
 directory, without the release copy.
 
+The release's `.next/static` gets a Brotli (`.br`, quality 11) and a gzip (`.gz`, level 9) copy beside
+every file of 1 kB or more whose type compresses (scripts, styles, JSON, SVG, fonts other than WOFF); the
+web server snippets of step 8 send those copies as they are. The names carry a content hash, so they are
+compressed once, at the highest setting, and never go stale. It takes a few seconds per release and about
+doubles the size of `.next/static` on disk (17 MB of scripts and styles came to 5 MB of `.br` and 5.7 MB of
+`.gz`). A release whose app Next nested links `.next/static` at its top as well, so the web server reads
+`<instance path>/.next/static` either way.
+
 The release holds no copy of `config/site-runtime.json` and so no internal token. Its
 `config/site-runtime.json` is a relative link to `/srv/phis/sites/acme/config/site-runtime.json`,
 which the release reads when it starts. A release copied to another host needs that host's own file
@@ -521,7 +529,8 @@ For development, `npm run dev` in the Site directory runs `next dev`.
 
 `phis site config` prints snippets; it writes nothing ([CLI.md](./CLI.md#phis-site-config)). The
 operator UI (`/operator?section=sites`, a Site's deployment action) shows the same snippets, Apache and
-nginx both, the stage's web server first; over HTTPS when `phis proxy tls` set the stage up for it.
+nginx both, the stage's web server first; over HTTPS when `phis proxy tls` set the stage up for it; and
+Caddy collapsed after them.
 
 ```sh
 phis site config systemd --key acme > /etc/systemd/system/phis-site-acme.service
@@ -554,6 +563,45 @@ and the Apache equivalent). Add TLS (a `listen 443 ssl` block and certificates),
 nginx. The Site's proxy routes forward `/api/auth`, `/api/site`, `/api/addons` and `/api/hooks` to the
 server internally, so the server itself needs no public host name for the Site.
 Expose the operator UI (`/operator`) only to operators.
+
+#### Compression and the build files
+
+Every web server snippet (`nginx`, `apache`, `caddy`) does two things the Site itself does not:
+
+- **`/_next/static/` is served from disk**, from `<instance path>/.next/static` of the primary instance --
+  the release the instance path links to -- with `Cache-Control: public, max-age=31536000, immutable`,
+  and the `.br` or `.gz` copy `phis update` wrote (step 7) when the browser accepts it. Only an instance on
+  this host has its files there; a Site whose instances all run elsewhere proxies these requests too, as
+  does `site config nginx --source`. Every instance behind one web server must run the same release: the
+  files on disk are one release's, and a page another release rendered names files it does not hold.
+  Switch the instance link and restart the instances together.
+- **Everything else is compressed live by the web server.** The browser's `Accept-Encoding` is not passed
+  on, so the Site answers uncompressed (Next would only offer gzip), and the web server picks the
+  encoding: pages, RSC payloads (`text/x-component`), JSON, scripts and styles of 1 kB or more.
+
+Per web server:
+
+- **nginx**: `gzip_static` for the copies and `gzip` for the rest, both built in. Brotli needs the module:
+
+  ```sh
+  apt install libnginx-mod-http-brotli-filter libnginx-mod-http-brotli-static
+  ```
+
+  and then, once for every Site on the host, `/etc/nginx/snippets/phis-brotli.conf` with the lines the
+  top of the generated file lists (`brotli on`, `brotli_comp_level 5`, `brotli_types ...`,
+  `brotli_static on`). Each Site's server block includes that file through a pattern
+  (`phis-brotli[.]conf`), which nginx skips when it does not exist: without the module, leave the file out
+  and the Site is served with gzip. Writing the file without the module stops nginx from starting.
+  `add_header` in the `/_next/static/` location replaces the server block's: repeat a server-wide header
+  such as `Strict-Transport-Security` there.
+- **Apache**: `a2enmod proxy proxy_http headers rewrite deflate`, and `brotli` for Brotli. A rewrite in the
+  `<Directory>` of the static files picks the copy, `AddEncoding` labels it, and the type comes from the
+  original's extension. The rest goes through `BROTLI_COMPRESS;DEFLATE` where `mod_brotli` is loaded,
+  `DEFLATE` alone where it is not.
+- **Caddy** (`phis site config caddy --key acme [--tls]`): a site block with `file_server { precompressed br
+  gzip }` for the copies and `encode zstd gzip` for the rest; Caddy has no Brotli encoder. `--tls` makes the
+  address the bare host name, which Caddy serves over HTTPS with a certificate it obtains itself. The pool's
+  `keepalive 4s` is the same rule as nginx's `keepalive_timeout`.
 
 The same keep-alive rule applies to a proxy in front of several server instances. The templates the
 package installs (`/usr/share/phis/templates/nginx/phis.conf` and `.../apache2/phis.conf`, copied to

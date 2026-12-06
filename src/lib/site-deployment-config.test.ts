@@ -2,6 +2,7 @@ import { describe, expect, it } from "vitest";
 
 import {
   buildApacheConfig,
+  buildCaddyConfig,
   buildNginxConfig,
   buildSystemdUnit,
   type SiteDeploymentRecord,
@@ -99,5 +100,91 @@ describe("the web server snippets behind TLS", () => {
     expect(port443).toContain("SSLCertificateFile /etc/letsencrypt/live/www.acme.test/fullchain.pem");
     expect(port443).toContain("ProxyPass / http://127.0.0.1:52007/");
     expect(port443).toContain('RequestHeader set X-Forwarded-Proto "https"');
+  });
+});
+
+describe("compression and the build files on disk", () => {
+  /*
+   * `phis update` writes a `.br` and a `.gz` beside every file of the release's `.next/static`. The web
+   * server sends those from disk, cached for good, and compresses the rest itself: the Site is asked for
+   * no encoding, so it answers uncompressed and the web server can choose Brotli, which Next cannot.
+   */
+  it("nginx serves /_next/static/ from the primary instance's release with its compressed copies", () => {
+    const config = buildNginxConfig(site, settings);
+
+    expect(config).toContain("location ^~ /_next/static/ {\n    alias /srv/phis/instances/acme-shop/.next/static/;");
+    expect(config).toContain("gzip_static on;");
+    expect(config).toContain('add_header Cache-Control "public, max-age=31536000, immutable";');
+    expect(config.indexOf("location ^~ /_next/static/")).toBeLessThan(config.indexOf("location / {"));
+  });
+
+  it("nginx compresses what it proxies, gzip always and Brotli only where its snippet exists", () => {
+    const config = buildNginxConfig(site, settings);
+
+    expect(config).toContain('proxy_set_header Accept-Encoding "";');
+    expect(config).toContain("gzip_proxied any;");
+    expect(config).toMatch(/gzip_types [^;]*text\/x-component[^;]*application\/json/);
+    // nginx implies text/html and warns about a duplicate.
+    expect(config).not.toMatch(/gzip_types [^;]*text\/html/);
+    // A pattern, which nginx skips when it matches nothing: without the module the file is never written.
+    expect(config).toContain("include /etc/nginx/snippets/phis-brotli[.]conf;");
+    expect(config).not.toMatch(/^\s*brotli/m);
+    expect(config).toContain("#   brotli_static on;");
+  });
+
+  it("nginx proxies everything to a development server, which has no release", () => {
+    const withSource = {
+      ...settings,
+      overrides: { "acme-shop": { ...settings.overrides["acme-shop"], source: { host: "localhost", port: 52031, path: "/opt/sites/acme" } } },
+    };
+    const config = buildNginxConfig(site, withSource, { useSource: true });
+
+    expect(config).not.toContain("location ^~ /_next/static/");
+    expect(config).toContain("location = /_next/webpack-hmr");
+    expect(config).toContain("gzip on;");
+  });
+
+  it("serves the build files only from an instance on this host", () => {
+    const remote = { overrides: { "acme-shop": { instances: [{ host: "10.0.0.2", port: 52017, path: "/srv/phis/instances/acme-shop" }] } } };
+
+    expect(buildNginxConfig(site, remote)).not.toContain("location ^~ /_next/static/");
+    expect(buildApacheConfig(site, remote)).not.toContain("/_next/static/ !");
+    expect(buildCaddyConfig(site, remote)).not.toContain("handle_path /_next/static/");
+  });
+
+  it("Apache rewrites to the copy the browser accepts and labels it, and compresses the rest by filter", () => {
+    for (const config of [buildApacheConfig(site, settings), buildApacheConfig(site, settings, { tls: true })]) {
+      expect(config).toContain("a2enmod proxy proxy_http headers rewrite deflate");
+      expect(config).toContain("Alias /_next/static/ /srv/phis/instances/acme-shop/.next/static/");
+      // The exclusion comes before the catch-all, or mod_proxy takes the request first.
+      expect(config.indexOf("ProxyPass /_next/static/ !")).toBeLessThan(config.indexOf("ProxyPass / "));
+      expect(config).toContain(String.raw`RewriteCond %{HTTP:Accept-Encoding} \bbr\b`);
+      expect(config).toContain("RewriteCond %{REQUEST_FILENAME}.br -s");
+      expect(config).toContain("RewriteRule ^(.+)$ $1.br [L]");
+      expect(config).toContain("RewriteRule ^(.+)$ $1.gz [L]");
+      expect(config).toContain("AddEncoding br .br");
+      expect(config).toContain("RemoveType .br .gz");
+      expect(config).toContain('Header set Cache-Control "public, max-age=31536000, immutable"');
+      expect(config).toContain("AddOutputFilterByType BROTLI_COMPRESS;DEFLATE text/html ");
+      expect(config).toContain("<IfModule !mod_brotli.c>");
+      // The rewrite reads the header, so only the proxied requests lose it.
+      expect(config).toContain('RequestHeader unset Accept-Encoding "expr=%{REQUEST_URI} !~ m#^/_next/static/#"');
+    }
+  });
+
+  it("Caddy pools every instance, sends the precompressed copies and encodes the rest", () => {
+    const config = buildCaddyConfig(site, settings);
+
+    expect(config).toMatch(/^http:\/\/www\.acme\.test \{$/m);
+    expect(config).toContain("handle_path /_next/static/* {\n\t\troot * /srv/phis/instances/acme-shop/.next/static");
+    expect(config).toContain("precompressed br gzip");
+    expect(config).toContain('header Cache-Control "public, max-age=31536000, immutable"');
+    expect(config).toContain("encode zstd gzip");
+    expect(config).toContain("reverse_proxy 127.0.0.1:52007 10.0.0.2:52017 {");
+    expect(config).toContain("header_up -Accept-Encoding");
+    expect(config).toContain("compression off");
+    // Below Node's 5 s, as the nginx pool's.
+    expect(config).toContain("keepalive 4s");
+    expect(buildCaddyConfig(site, settings, { tls: true })).toMatch(/^www\.acme\.test \{$/m);
   });
 });

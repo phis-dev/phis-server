@@ -533,6 +533,9 @@ describe("site scaffold", () => {
     expect(await readlink(link)).toBe("../../../../config/site-runtime.json");
     expect(JSON.parse(await readFile(link, "utf8")).phis.internalToken).toBe("server-secret");
     await access(path.join(release.path, ".next/static/chunk.js"));
+    // The web server sends the build files compressed once, at the highest setting.
+    await access(path.join(release.path, ".next/static/chunks/main.js.br"));
+    await access(path.join(release.path, ".next/static/chunks/main.js.gz"));
     // A link in the build stays relative, so the next build cannot pull a release out from under itself.
     expect(await readlink(path.join(release.path, "node_modules/next"))).toBe(".pnpm/next/node_modules/next");
   });
@@ -548,6 +551,9 @@ describe("site scaffold", () => {
     expect(release.appDirectory).toBe(path.join("sites", "acme"));
     expect(await readFile(path.join(release.path, "server.js"), "utf8")).toContain('import("./sites/acme/server.js")');
     await access(path.join(release.path, "sites/acme/.next/static/chunk.js"));
+    // The web server finds the build files at the release's top, as for an app Next did not nest.
+    expect(await readlink(path.join(release.path, ".next/static"))).toBe(path.join("..", "sites", "acme", ".next/static"));
+    await access(path.join(release.path, ".next/static/chunks/main.js.br"));
     const link = path.join(release.path, "sites/acme/config/site-runtime.json");
     expect(JSON.parse(await readFile(link, "utf8")).site.key).toBe("example-site");
     expect(await listFiles(release.path)).not.toContain("server-secret");
@@ -566,6 +572,8 @@ async function fakeStandaloneBuild(root: string, appDirectory: string) {
   await symlink(".pnpm/next/node_modules/next", path.join(modules, "next"));
   await mkdir(path.join(root, ".next/static"), { recursive: true });
   await writeFile(path.join(root, ".next/static/chunk.js"), "", "utf8");
+  await mkdir(path.join(root, ".next/static/chunks"), { recursive: true });
+  await writeFile(path.join(root, ".next/static/chunks/main.js"), "export const value = 1;\n".repeat(200), "utf8");
   await writeFile(path.join(root, ".next/BUILD_ID"), "build-1\n", "utf8");
 }
 

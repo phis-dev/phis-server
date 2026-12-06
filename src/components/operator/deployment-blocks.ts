@@ -2,6 +2,7 @@ import type { OperationalMode } from "@/lib/operator-runtime";
 import type { PhiStageWebServer } from "@/lib/server-proxy-record";
 import {
   buildApacheConfig,
+  buildCaddyConfig,
   buildCustomRuntimeNote,
   buildDockerCompose,
   buildNginxConfig,
@@ -16,6 +17,7 @@ export type DeploymentBlockLabels = {
   customRuntime: string;
   nginxConfig: string;
   apacheConfig: string;
+  caddyConfig: string;
 };
 
 type DeploymentBlock = { title: string; code: string; collapsed?: boolean };
@@ -25,6 +27,9 @@ type DeploymentBlock = { title: string; code: string; collapsed?: boolean };
  * the other collapsed, since a stage moved to the other server needs it too. Without a known server both
  * stay open in the old order, nginx first. TLS follows the stage's proxy record and applies only to the
  * server it names; the other one has no certificate on this host.
+ *
+ * Caddy comes last and collapsed: no proxy record names it, since `phis proxy` sets up Apache or nginx.
+ * Its snippet takes the bare host name, which Caddy serves over HTTPS with a certificate of its own.
  */
 export function buildDeploymentBlocks(
   site: SiteDeploymentRecord,
@@ -47,9 +52,10 @@ export function buildDeploymentBlocks(
     title: labels.apacheConfig,
     code: buildApacheConfig(site, siteSettings, { tls: webServer.kind === "apache" && webServer.tls }),
   };
+  const caddy = { title: labels.caddyConfig, code: buildCaddyConfig(site, siteSettings, { tls: true }), collapsed: true };
   if (webServer.kind === null) {
-    return [runtime, nginx, apache];
+    return [runtime, nginx, apache, caddy];
   }
   const [primary, other] = webServer.kind === "apache" ? [apache, nginx] : [nginx, apache];
-  return [runtime, primary, { ...other, collapsed: true }];
+  return [runtime, primary, { ...other, collapsed: true }, caddy];
 }

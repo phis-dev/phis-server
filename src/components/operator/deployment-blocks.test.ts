@@ -9,6 +9,7 @@ const labels = {
   customRuntime: "runtime",
   nginxConfig: "nginx",
   apacheConfig: "apache",
+  caddyConfig: "caddy",
 };
 const settings = { basePort: 52000 };
 
@@ -22,12 +23,14 @@ describe("the deployment snippets of a Site", () => {
       "unit",
       "apache",
       "nginx (collapsed)",
+      "caddy (collapsed)",
     ]);
     const nginx = { kind: "nginx" as const, tls: false };
     expect(summary(buildDeploymentBlocks(site, "docker", labels, settings, nginx))).toEqual([
       "compose",
       "nginx",
       "apache (collapsed)",
+      "caddy (collapsed)",
     ]);
   });
 
@@ -37,6 +40,7 @@ describe("the deployment snippets of a Site", () => {
       "runtime",
       "nginx",
       "apache",
+      "caddy (collapsed)",
     ]);
   });
 

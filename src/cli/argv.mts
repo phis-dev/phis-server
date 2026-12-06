@@ -100,6 +100,7 @@ export const PHIS_COMMAND_FLAGS: Record<string, FlagSpec> = {
   "site config del": { key: S, "instance-host": S },
   "site config nginx": { key: S, source: B, tls: B },
   "site config apache": { key: S, tls: B },
+  "site config caddy": { key: S, tls: B },
   "site config systemd": { key: S, instance: S },
   "site config docker-compose": { key: S },
   "site config runtime": { key: S },

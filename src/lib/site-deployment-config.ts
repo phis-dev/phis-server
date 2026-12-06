@@ -31,6 +31,7 @@ export type SiteDeploymentRecord = {
 export type SiteConfigTarget =
   | "nginx"
   | "apache"
+  | "caddy"
   | "systemd"
   | "docker-compose"
   | "runtime";
@@ -87,7 +88,8 @@ export type SiteRenderOptions = {
   /**
    * nginx and Apache: serve the Site on 443 and redirect port 80 there, the way `phis proxy tls` serves
    * the server. Set when the stage's proxy record says `tls: true`, so a Site behind that web server
-   * matches it.
+   * matches it. Caddy: the site address is the bare host name, which Caddy serves over HTTPS with a
+   * certificate it obtains itself; without it the address is `http://<host>`.
    */
   tls?: boolean;
 };
@@ -229,10 +231,99 @@ function buildProxyHeaderLines(connectionVariable: string, extraHeaders: string[
     "proxy_set_header X-Forwarded-Host $http_host;",
     "proxy_set_header X-Forwarded-Proto $scheme;",
     "proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;",
+    // The Site answers uncompressed, and nginx compresses: Brotli where it can, which Next cannot.
+    'proxy_set_header Accept-Encoding "";',
     ...extraHeaders,
   ]
     .map((line) => `    ${line}`)
     .join("\n");
+}
+
+/**
+ * What a web server compresses as it answers: the Site's pages, its RSC payloads (`text/x-component`)
+ * and JSON. `text/html` is nginx's default and listed again only where the server does not imply it.
+ */
+const COMPRESSED_TYPES = [
+  "text/plain",
+  "text/css",
+  "text/javascript",
+  "text/x-component",
+  "application/javascript",
+  "application/json",
+  "application/manifest+json",
+  "application/xml",
+  "image/svg+xml",
+];
+
+/** Next's own `Cache-Control` for its hashed build files, which the web server now sends in its place. */
+const STATIC_CACHE_CONTROL = "public, max-age=31536000, immutable";
+
+/**
+ * Where the web server reads `/_next/static/` from: the release behind the Site's instance path
+ * (`phis update` copies `.next/static` there and writes a `.br` and a `.gz` beside every file worth one;
+ * a release whose app Next nested links it to the same place). Only an instance on this host has its
+ * files here, so a Site whose instances all run elsewhere proxies these requests like any other.
+ *
+ * Every instance behind one web server serves the same release: the files on disk are the primary
+ * instance's, and a page rendered by an instance on another release names files they do not hold.
+ */
+function resolveStaticRoot(site: SiteDeploymentRecord, settings?: SiteDeploymentSettings) {
+  const instance = resolvePrimaryInstance(site, settings);
+  return isLocalHost(instance.host) ? `${instance.path.replace(/\/+$/, "")}/.next/static` : null;
+}
+
+/**
+ * nginx's live compression, at server level. gzip is built in; Brotli needs the module (Debian and Ubuntu:
+ * `libnginx-mod-http-brotli-filter` and `-static`), and its directives are an error without it -- so they
+ * live in a snippet the operator writes once the module is installed. The include names it as a pattern
+ * (`[.]`), which nginx skips when nothing matches instead of refusing to start.
+ */
+function renderNginxCompression(staticServed: boolean) {
+  return `  # Compression. The proxied requests below do not pass the browser's Accept-Encoding on, so the Site
+  # answers uncompressed and nginx compresses here${staticServed ? "; Next's build files are compressed on disk" : ""}.
+  gzip on;
+  gzip_vary on;
+  gzip_proxied any;
+  gzip_comp_level 5;
+  gzip_min_length 1024;
+  gzip_types ${COMPRESSED_TYPES.join(" ")};
+  # Brotli, where the module is installed: see the top of this file. Without the snippet this line does nothing.
+  include ${NGINX_BROTLI_SNIPPET.replace(/\.conf$/, "[.]conf")};
+`;
+}
+
+const NGINX_BROTLI_SNIPPET = "/etc/nginx/snippets/phis-brotli.conf";
+
+function renderNginxBrotliNote() {
+  return `# Brotli needs nginx's Brotli module (Debian, Ubuntu: apt install libnginx-mod-http-brotli-filter
+# libnginx-mod-http-brotli-static). Once it is installed, write this snippet, shared by every Site, to
+# ${NGINX_BROTLI_SNIPPET}
+#
+#   brotli on;
+#   brotli_comp_level 5;
+#   brotli_types ${COMPRESSED_TYPES.join(" ")};
+#   brotli_static on;
+#
+# and reload nginx. Without the module, leave the snippet out: the server block below includes it only
+# where it exists, and serves gzip alone.
+`;
+}
+
+/**
+ * nginx: `/_next/static/` from disk. The names carry a content hash, so the files are cached for good,
+ * and `gzip_static` (with `brotli_static` from the snippet) sends the `.br`/`.gz` beside each one.
+ */
+function renderNginxStaticLocation(staticRoot: string) {
+  return `
+  # Next's build files, from the release on disk with the compressed copies \`phis update\` wrote beside
+  # them. All instances behind this file must run the same release. add_header here replaces any of the
+  # server block's: repeat a server-wide one (Strict-Transport-Security) in this location.
+  location ^~ /_next/static/ {
+    alias ${staticRoot}/;
+    gzip_static on;
+    add_header Cache-Control "${STATIC_CACHE_CONTROL}";
+  }
+`;
 }
 
 /**
@@ -314,6 +405,10 @@ export function buildDockerCompose(site: SiteDeploymentRecord, settings?: SiteDe
  * `map` and `upstream` are valid only in nginx's `http` context, so the output is one file included
  * there, which is what Debian's `sites-enabled/*` is. Their names carry the Site key, so the files of
  * several Sites can be included side by side.
+ *
+ * nginx compresses what it proxies (gzip, and Brotli where its module is installed) and sends
+ * `/_next/static/` from the release on disk with the copies `phis update` compressed. A development
+ * server (`useSource`) builds no release, so there everything is proxied.
  */
 export function buildNginxConfig(
   site: SiteDeploymentRecord,
@@ -342,7 +437,8 @@ ${buildProxyHeaderLines(connection, [`proxy_set_header Origin http://${servers[0
 `
     : "";
 
-  const location = `
+  const staticRoot = source ? null : resolveStaticRoot(site, settings);
+  const location = `${staticRoot ? renderNginxStaticLocation(staticRoot) : ""}
   location / {
     proxy_pass http://${name};
 ${buildProxyHeaderLines(connection)}
@@ -360,16 +456,20 @@ ${renderNginxHttpsRedirect()}
 server {
 ${renderNginxSslLines(site.hostname)}
   client_max_body_size ${DEFAULT_NGINX_CLIENT_MAX_BODY_SIZE};
-${hmrLocation}${location}
+
+${renderNginxCompression(staticRoot !== null)}${hmrLocation}${location}
 }`
     : `server {
   listen 80;
   server_name ${site.hostname};
   client_max_body_size ${DEFAULT_NGINX_CLIENT_MAX_BODY_SIZE};
-${hmrLocation}${location}
+
+${renderNginxCompression(staticRoot !== null)}${hmrLocation}${location}
 }`;
 
   return `# Include in nginx's http context (on Debian: /etc/nginx/sites-available/, linked from sites-enabled/).
+#
+${renderNginxBrotliNote()}
 map $http_upgrade $${connection} {
   default upgrade;
   ""      "";
@@ -386,6 +486,63 @@ ${serverBlocks}`;
 }
 
 /**
+ * Apache: the Site's part of a virtual host. Live compression by output filter -- Brotli first where
+ * `mod_brotli` is loaded, gzip (`mod_deflate`) for a browser without it -- on answers the Site sends
+ * uncompressed, because the browser's `Accept-Encoding` is not passed on. `/_next/static/` is served from
+ * the release on disk: a rewrite picks the `.br` or `.gz` copy `phis update` wrote, `AddEncoding` labels
+ * it and the type comes from the original's extension, with `.br`/`.gz` taken out of the type mapping
+ * (Debian's `mime.conf` types `.gz` as `application/x-gzip`).
+ */
+function renderApacheSiteBody(port: number, staticRoot: string | null) {
+  const types = ["text/html", ...COMPRESSED_TYPES].join(" ");
+  const staticBlock = staticRoot
+    ? `
+  # Next's build files, from the release on disk with the compressed copies \`phis update\` wrote beside
+  # them. All instances behind this host must run the same release.
+  ProxyPass /_next/static/ !
+  Alias /_next/static/ ${staticRoot}/
+  <Directory ${staticRoot}>
+    Require all granted
+    Options FollowSymLinks
+    AllowOverride None
+    RemoveType .br .gz
+    AddEncoding br .br
+    AddEncoding gzip .gz
+    Header set Cache-Control "${STATIC_CACHE_CONTROL}"
+    Header merge Vary Accept-Encoding
+    RewriteEngine On
+    RewriteBase /_next/static/
+    # A copy is sent as it is, never compressed a second time.
+    RewriteRule \\.(br|gz)$ - [E=no-gzip:1,E=no-brotli:1,L]
+    RewriteCond %{HTTP:Accept-Encoding} \\bbr\\b
+    RewriteCond %{REQUEST_FILENAME}.br -s
+    RewriteRule ^(.+)$ $1.br [L]
+    RewriteCond %{HTTP:Accept-Encoding} \\bgzip\\b
+    RewriteCond %{REQUEST_FILENAME}.gz -s
+    RewriteRule ^(.+)$ $1.gz [L]
+  </Directory>
+`
+    : "";
+  return `  # Compression: Brotli where mod_brotli is loaded, else gzip. The Site answers uncompressed, because the
+  # browser's Accept-Encoding is not passed on -- except to /_next/static/, whose rewrite reads it.
+  <IfModule mod_brotli.c>
+    AddOutputFilterByType BROTLI_COMPRESS;DEFLATE ${types}
+  </IfModule>
+  <IfModule !mod_brotli.c>
+    <IfModule mod_deflate.c>
+      AddOutputFilterByType DEFLATE ${types}
+    </IfModule>
+  </IfModule>
+  RequestHeader unset Accept-Encoding "expr=%{REQUEST_URI} !~ m#^/_next/static/#"
+${staticBlock}
+  ProxyPreserveHost On
+  ProxyPass / http://127.0.0.1:${port}/
+  ProxyPassReverse / http://127.0.0.1:${port}/`;
+}
+
+const APACHE_MODULES_NOTE = `# Enable these modules first: a2enmod proxy proxy_http headers rewrite deflate (and brotli, for Brotli).`;
+
+/**
  * The Apache virtual host for a Site, proxying to its primary instance.
  *
  * With `tls`, port 80 answers only certbot's challenge and redirects the rest, and 443 tells the runtime
@@ -399,8 +556,11 @@ export function buildApacheConfig(
 ) {
   const instance = resolvePrimaryInstance(site, settings);
   const port = requireInstancePort(instance, "apache");
+  const body = renderApacheSiteBody(port, resolveStaticRoot(site, settings));
   if (options?.tls) {
-    return `<VirtualHost *:80>
+    return `${APACHE_MODULES_NOTE}
+
+<VirtualHost *:80>
   ServerName ${site.hostname}
 
 ${renderApacheAcmeChallenge(siteCertbotCommand(site))}
@@ -413,19 +573,71 @@ ${renderApacheHttpsRedirect(site.hostname)}
 
 ${renderApacheSslLines(site.hostname)}
 
-  ProxyPreserveHost On
-  ProxyPass / http://127.0.0.1:${port}/
-  ProxyPassReverse / http://127.0.0.1:${port}/
+${body}
   RequestHeader set X-Forwarded-Proto "https"
 </VirtualHost>`;
   }
-  return `<VirtualHost *:80>
+  return `${APACHE_MODULES_NOTE}
+
+<VirtualHost *:80>
   ServerName ${site.hostname}
 
-  ProxyPreserveHost On
-  ProxyPass / http://127.0.0.1:${port}/
-  ProxyPassReverse / http://127.0.0.1:${port}/
+${body}
 </VirtualHost>`;
+}
+
+/**
+ * A Caddyfile site block for a Site: every instance behind `reverse_proxy`, `/_next/static/` from the
+ * release on disk.
+ *
+ * - `file_server { precompressed br gzip }` sends the `.br` or `.gz` copy `phis update` wrote beside each
+ *   file, and sets `Vary` itself.
+ * - `encode zstd gzip` compresses the rest live. Caddy has no Brotli encoder; zstd is what it offers the
+ *   browsers that read it. The browser's `Accept-Encoding` is not passed on, and the transport asks for no
+ *   encoding of its own, so the Site answers uncompressed and `encode` is what compresses.
+ * - The pool's `keepalive` sits below Node's keep-alive timeout of 5 s, as nginx's does: Caddy keeps idle
+ *   connections for 2 minutes otherwise, and a POST down one Node has closed fails with 502.
+ *
+ * Caddy passes the Host with its port and sets the `X-Forwarded-*` headers itself.
+ */
+export function buildCaddyConfig(
+  site: SiteDeploymentRecord,
+  settings?: SiteDeploymentSettings,
+  options?: SiteRenderOptions,
+) {
+  const upstreams = resolveSiteInstances(site, settings).map((instance) => {
+    const port = requireInstancePort(instance, "caddy");
+    return `${isLocalHost(instance.host) ? "127.0.0.1" : instance.host}:${port}`;
+  });
+  const staticRoot = resolveStaticRoot(site, settings);
+  const address = options?.tls ? site.hostname : `http://${site.hostname}`;
+  const staticBlock = staticRoot
+    ? `	# Next's build files, from the release on disk with the compressed copies \`phis update\` wrote beside
+	# them. All instances below must run the same release.
+	handle_path /_next/static/* {
+		root * ${staticRoot}
+		header Cache-Control "${STATIC_CACHE_CONTROL}"
+		file_server {
+			precompressed br gzip
+		}
+	}
+
+`
+    : "";
+  return `# A site block for the Caddyfile (/etc/caddy/Caddyfile, or a file it imports); reload Caddy after adding it.
+${address} {
+${staticBlock}	handle {
+		encode zstd gzip
+		reverse_proxy ${upstreams.join(" ")} {
+			header_up X-Real-IP {remote_host}
+			header_up -Accept-Encoding
+			transport http {
+				compression off
+				keepalive 4s
+			}
+		}
+	}
+}`;
 }
 
 export function buildCustomRuntimeNote(
@@ -503,6 +715,8 @@ export function renderSiteConfig(
       return buildNginxConfig(site, settings, options);
     case "apache":
       return buildApacheConfig(site, settings, options);
+    case "caddy":
+      return buildCaddyConfig(site, settings, options);
     case "systemd":
       return buildSystemdUnit(site, settings, options);
     case "docker-compose":

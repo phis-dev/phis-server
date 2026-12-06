@@ -463,6 +463,7 @@ Usage:
   phis site config del --key|-k <site key> --instance-host <host>
   phis site config nginx --key|-k <site key> [--source] [--tls]
   phis site config apache --key|-k <site key> [--tls]
+  phis site config caddy --key|-k <site key> [--tls]
   phis site config systemd --key|-k <site key> [--instance <n>]
   phis site config docker-compose --key|-k <site key>
   phis site config runtime --key|-k <site key>
@@ -2621,6 +2622,7 @@ async function printSiteConfig(targetInput: string, flags: FlagMap, json: boolea
   const allowedTargets = new Set<SiteConfigTarget>([
     "nginx",
     "apache",
+    "caddy",
     "systemd",
     "docker-compose",
     "runtime",
@@ -2646,7 +2648,8 @@ async function printSiteConfig(targetInput: string, flags: FlagMap, json: boolea
   }
 
   // `--tls`: the 443 host and the redirect, for a host whose certificate `phis proxy tls` (or certbot) holds.
-  const tls = (target === "nginx" || target === "apache") && flags.get("tls") === true;
+  // Caddy: the bare host name as the site address, which Caddy serves over HTTPS with its own certificate.
+  const tls = (target === "nginx" || target === "apache" || target === "caddy") && flags.get("tls") === true;
   const config = renderSiteConfig(target, site, siteSettings, {
     useSource,
     instanceIndex,
