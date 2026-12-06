@@ -341,6 +341,13 @@ A successful workflow issues a session bound to exactly one `(user_id, site_id)`
 records authentication time, authentication method references, achieved assurance, expiry, revocation,
 and a hashed secret. Role claims are resolved separately through `AUTHORIZATION.md`.
 
+One browser holds one live session per user and Site. Core gives every browser that signs in a
+`phis_device` cookie (a random UUID, HttpOnly, `SameSite=Lax`, `Secure` in production, host-bound like the
+session cookie, 400 days, renewed at every sign-in) and records it on the session. When a session becomes
+complete -- at sign-in, or when its factor workflow completes -- Core revokes every other live session of
+that user on that Site carrying the same device id. A device is never recognised by IP address or
+User-Agent: those are shared behind NAT and truncated, and would sign out somebody else's browser.
+
 A global user logged into Site A is not implicitly logged into Site B. A future explicit federation/SSO
 feature may streamline authentication between Sites, but it must still create a separate Site B session
 after Site B policy and membership checks.

@@ -15,6 +15,7 @@ import {
   setAreaCookie,
   setCsrfCookie,
   setLocaleCookie,
+  setDeviceCookie,
   setSessionCookie,
   setThemeModeCookie,
 } from "@/lib/auth";
@@ -193,6 +194,7 @@ export async function GET(request: NextRequest, context: Context) {
       availableLocales: runtime.availableLocales.map((option) => option.code),
     });
     setSessionCookie(response, session.id, session.secret, session.expiresAt);
+    setDeviceCookie(response, session.deviceId);
     setCsrfCookie(response, csrfToken);
     if (complete) {
       setAreaCookie(response, area, session.expiresAt);

@@ -16,6 +16,7 @@ import {
   getSessionById,
   listLiveUserSessionsForSite,
   listUserSessionsForSite,
+  revokeOtherDeviceSessions,
   revokeUserSessions,
   updateUserSessionAuthState,
 } from "./user-sessions";
@@ -324,5 +325,115 @@ describe("the live sessions against the login history", () => {
 
     const historyIds = (await listUserSessionsForSite(userId, site.id)).map((session) => session.id);
     expect(historyIds.sort()).toEqual([live, revoked, expired, lapsed, waiting].sort());
+  });
+});
+
+/**
+ * One browser, one session: a completed sign-in revokes the user's other live sessions on the Site that
+ * carry the same device id. Which rows that reaches is the statement's answer, so it runs for real.
+ */
+describe("the sessions of one browser against PostgreSQL", () => {
+  let pool: Pool;
+  let site: PhiTestSite;
+  let otherSite: PhiTestSite;
+  let userId: number;
+
+  const deviceA = "0f1e2d3c-4b5a-4968-8776-655443322110";
+  const deviceB = "1f1e2d3c-4b5a-4968-8776-655443322111";
+
+  beforeAll(async () => {
+    pool = await requirePhiTestDatabase();
+    await dropPhiTestSites();
+    site = await createPhiTestSite("device-sessions");
+    otherSite = await createPhiTestSite("device-sessions-other");
+    userId = await createPhiTestUser(site);
+    await pool.query(
+      `INSERT INTO phis.user_site_memberships (user_id, site_id) VALUES ($1, $2)`,
+      [userId, otherSite.id],
+    );
+  });
+
+  afterAll(async () => {
+    await dropPhiTestSites();
+  });
+
+  async function open(input: { deviceId: string | null; user?: number; siteId?: number }) {
+    const session = await createUserSession({
+      userId: input.user ?? userId,
+      siteId: input.siteId ?? site.id,
+      authMethodKeys: ["password"],
+      deviceId: input.deviceId,
+    });
+    return session.id;
+  }
+
+  async function revokedAt(sessionId: string) {
+    const { rows } = await pool.query<{ revoked_at: Date | null }>(
+      `SELECT revoked_at FROM phis.user_sessions WHERE id = $1`,
+      [sessionId],
+    );
+    if (rows.length === 0) {
+      throw new Error(`Session ${sessionId} is gone; revoking must not delete it.`);
+    }
+    return rows[0]!.revoked_at;
+  }
+
+  it("records the device id the session was signed in with", async () => {
+    const id = await open({ deviceId: deviceA });
+    const { rows } = await pool.query<{ device_id: string | null }>(
+      `SELECT device_id FROM phis.user_sessions WHERE id = $1`,
+      [id],
+    );
+    expect(rows[0]!.device_id).toBe(deviceA);
+  });
+
+  it("revokes the older sessions of the same user on the same browser and keeps the newest", async () => {
+    const older = await open({ deviceId: deviceA });
+    const old = await open({ deviceId: deviceA });
+    const newest = await open({ deviceId: deviceA });
+
+    expect(await revokeOtherDeviceSessions(newest)).toBeGreaterThanOrEqual(2);
+
+    expect(await revokedAt(older)).not.toBeNull();
+    expect(await revokedAt(old)).not.toBeNull();
+    expect(await revokedAt(newest)).toBeNull();
+  });
+
+  it("leaves another browser, another account, another Site and a session without a device alone", async () => {
+    const otherUserId = await createPhiTestUser(site);
+    const otherBrowser = await open({ deviceId: deviceB });
+    const otherAccount = await open({ deviceId: deviceA, user: otherUserId });
+    const elsewhere = await open({ deviceId: deviceA, siteId: otherSite.id });
+    const unknown = await open({ deviceId: null });
+    const newest = await open({ deviceId: deviceA });
+
+    await revokeOtherDeviceSessions(newest);
+
+    expect(await revokedAt(otherBrowser)).toBeNull();
+    expect(await revokedAt(otherAccount)).toBeNull();
+    expect(await revokedAt(elsewhere)).toBeNull();
+    expect(await revokedAt(unknown)).toBeNull();
+  });
+
+  it("matches nothing for a session without a device id, not even other sessions without one", async () => {
+    const first = await open({ deviceId: null });
+    const second = await open({ deviceId: null });
+
+    expect(await revokeOtherDeviceSessions(second)).toBe(0);
+    expect(await revokedAt(first)).toBeNull();
+  });
+
+  it("leaves an expired or already revoked session as it was", async () => {
+    const expired = await open({ deviceId: deviceA });
+    const revoked = await open({ deviceId: deviceA });
+    await pool.query(`UPDATE phis.user_sessions SET expires_at = NOW() - INTERVAL '1 minute' WHERE id = $1`, [expired]);
+    await pool.query(`UPDATE phis.user_sessions SET revoked_at = NOW() - INTERVAL '1 day' WHERE id = $1`, [revoked]);
+    const before = await revokedAt(revoked);
+    const newest = await open({ deviceId: deviceA });
+
+    await revokeOtherDeviceSessions(newest);
+
+    expect(await revokedAt(expired)).toBeNull();
+    expect((await revokedAt(revoked))!.getTime()).toBe(before!.getTime());
   });
 });

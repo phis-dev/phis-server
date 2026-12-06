@@ -13,6 +13,7 @@ import {
   setAreaCookie,
   setCsrfCookie,
   setLocaleCookie,
+  setDeviceCookie,
   setSessionCookie,
   verifyCsrfRequest,
 } from "@/lib/auth";
@@ -100,6 +101,7 @@ export async function POST(request: NextRequest) {
     });
     const csrfToken = createCsrfToken();
     setSessionCookie(response, session.id, session.secret, session.expiresAt);
+    setDeviceCookie(response, session.deviceId);
     setCsrfCookie(response, csrfToken);
     clearAuthLinkCookie(response);
     if (complete) {

@@ -29,6 +29,18 @@ export const AUTH_LINK_COOKIE_NAME = "phis_auth_link";
  * state travels in this cookie as well, and the callback is answered only where the two agree.
  */
 export const AUTH_FLOW_COOKIE_NAME = "phis_auth_flow";
+/**
+ * The browser a session was signed in from: a random id, written at sign-in where the browser carries
+ * none, and recorded on the session (`user_sessions.device_id`). A completed sign-in revokes the other
+ * live sessions of the same user with the same id, so one browser holds one session (owner, 2026-11-26).
+ *
+ * Random rather than derived from what a request shows. IP address and User-Agent are shared behind a NAT
+ * or a carrier and arrive truncated, and a match on them would sign out somebody else's browser.
+ */
+export const DEVICE_COOKIE_NAME = "phis_device";
+
+/** 400 days: the longest lifetime a browser grants a cookie. Renewed at every sign-in. */
+const DEVICE_COOKIE_TTL_SECONDS = 60 * 60 * 24 * 400;
 
 const SESSION_TTL_SECONDS = 60 * 60 * 24 * 14;
 
@@ -62,6 +74,11 @@ export function createSessionId() {
 
 export function createSessionSecret() {
   return randomToken(32);
+}
+
+/** A UUID, like the session id, so the column can be one and a malformed cookie is recognised as such. */
+export function createDeviceId() {
+  return randomUUID();
 }
 
 export function createCsrfToken() {
@@ -108,6 +125,17 @@ export function parseSessionCookieValue(value?: string | null) {
   return { sessionId, sessionSecret };
 }
 
+/**
+ * The device id this browser carries, or null where it carries none or one that is not a UUID.
+ *
+ * Checked here for the reason the session id is: the value goes into a `uuid` column, and anything else
+ * would be refused by PostgreSQL rather than treated as no device.
+ */
+export function parseDeviceCookieValue(value?: string | null) {
+  const raw = value?.trim() ?? "";
+  return SESSION_ID_PATTERN.test(raw) ? raw.toLowerCase() : null;
+}
+
 export function verifySecretHash(secret: string, expectedHash: Buffer) {
   const actual = sha256Bytes(secret);
 
@@ -150,6 +178,18 @@ export function setSessionCookie(response: NextResponse, sessionId: string, sess
     SESSION_COOKIE_NAME,
     buildSessionCookieValue(sessionId, sessionSecret),
     buildPhiCookieOptions({ httpOnly: true, expires: expiresAt }),
+  );
+}
+
+/**
+ * Written at every sign-in, with the id the session recorded, so the cookie lives 400 days from the last
+ * sign-in rather than from the first. Not cleared at logout: it names the browser, not the person.
+ */
+export function setDeviceCookie(response: NextResponse, deviceId: string, now = Date.now()) {
+  response.cookies.set(
+    DEVICE_COOKIE_NAME,
+    deviceId,
+    buildPhiCookieOptions({ httpOnly: true, expires: new Date(now + DEVICE_COOKIE_TTL_SECONDS * 1000) }),
   );
 }
 

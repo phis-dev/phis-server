@@ -9,6 +9,7 @@ const mocks = vi.hoisted(() => ({
   runtime: vi.fn(),
   start: vi.fn(),
   setAuthFlowCookie: vi.fn(),
+  setDeviceCookie: vi.fn(),
   legacyPasswordLogin: vi.fn(),
   complete: vi.fn(),
   createLink: vi.fn(),
@@ -61,6 +62,7 @@ vi.mock("@/lib/auth", () => ({
   clearAreaCookie: vi.fn(),
   setCsrfCookie: vi.fn(),
   setSessionCookie: vi.fn(),
+  setDeviceCookie: mocks.setDeviceCookie,
   setThemeModeCookie: vi.fn(),
   setAuthLinkCookie: vi.fn(),
   clearAuthLinkCookie: vi.fn(),
@@ -95,6 +97,7 @@ beforeEach(() => {
     id: "session-id",
     secret: "session-secret",
     expiresAt: new Date("2030-01-01T00:00:00.000Z"),
+    deviceId: "device-id",
     authState: 3,
     policyRevision: 1,
   });
@@ -252,6 +255,8 @@ describe("canonical Auth endpoints", () => {
       siteId: 7,
       authMethodKeys: ["google"],
     }));
+    // The browser keeps the device id the session recorded, whatever the sign-in method.
+    expect(mocks.setDeviceCookie).toHaveBeenCalledWith(expect.anything(), "device-id");
   });
 
   it("redirects a provider login to the Public factor workflow before granting an Area", async () => {
@@ -272,6 +277,7 @@ describe("canonical Auth endpoints", () => {
       id: "session-id",
       secret: "session-secret",
       expiresAt: new Date("2030-01-01T00:00:00.000Z"),
+      deviceId: "device-id",
       authState: 1,
       policyRevision: 4,
     });
@@ -378,6 +384,7 @@ describe("canonical Auth endpoints", () => {
       authMethodKeys: ["google", "password"],
       nextPath: "/admin",
     }));
+    expect(mocks.setDeviceCookie).toHaveBeenCalledWith(expect.anything(), "device-id");
   });
 
   it("consumes a failed provider link confirmation without exposing account details", async () => {

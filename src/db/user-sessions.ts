@@ -92,6 +92,8 @@ export async function createUserSession(input: {
   nextPath?: string;
   ipAddress?: string | null;
   userAgent?: string | null;
+  /** The browser's `phis_device` id; null where there is none, and then the session never matches one. */
+  deviceId?: string | null;
 }) {
   const sessionId = createSessionId();
   const sessionSecret = createSessionSecret();
@@ -112,9 +114,10 @@ export async function createUserSession(input: {
        next_path,
        expires_at,
        ip_address,
-       user_agent
+       user_agent,
+       device_id
      )
-     VALUES ($1, $2, $3, $4, NOW(), $5, $6, $7, $8::varchar(64)[], $9, $10, $11, $12)`,
+     VALUES ($1, $2, $3, $4, NOW(), $5, $6, $7, $8::varchar(64)[], $9, $10, $11, $12, $13)`,
     [
       sessionId,
       input.userId,
@@ -128,6 +131,7 @@ export async function createUserSession(input: {
       expiresAt.toISOString(),
       input.ipAddress ?? null,
       input.userAgent ?? null,
+      input.deviceId ?? null,
     ],
   );
 
@@ -502,6 +506,32 @@ export async function revokeUserSessions(
        AND ($2::uuid IS NULL OR id <> $2::uuid)`,
     [userId, exceptSessionId],
   );
+}
+
+/**
+ * The other live sessions of the same user on the same Site signed in from the same browser, revoked:
+ * the session named here is the newest sign-in of that browser, and only it counts (owner, 2026-11-26).
+ *
+ * Called once a session is complete, never while it waits for its second factor -- a password alone does
+ * not get to end the sessions of somebody who also has the authenticator. Revoked rather than deleted,
+ * like every other revocation, so the login history still shows them. A session without a device id
+ * matches nothing, on either side: `=` against NULL is never true. Answers how many it revoked.
+ */
+export async function revokeOtherDeviceSessions(sessionId: string) {
+  const { rowCount } = await getPool().query(
+    `UPDATE phis.user_sessions AS other
+     SET revoked_at = NOW()
+     FROM phis.user_sessions AS current
+     WHERE current.id = $1
+       AND other.user_id = current.user_id
+       AND other.site_id = current.site_id
+       AND other.device_id = current.device_id
+       AND other.id <> current.id
+       AND other.revoked_at IS NULL
+       AND other.expires_at > NOW()`,
+    [sessionId],
+  );
+  return rowCount ?? 0;
 }
 
 export async function revokeUserSessionsForSite(userId: number, siteId: number, db?: Pick<PoolClient, "query">) {

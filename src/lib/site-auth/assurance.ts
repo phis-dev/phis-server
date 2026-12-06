@@ -7,9 +7,12 @@ import { hasConfirmedTotpFactor } from "@/db/user-auth-factors";
 import {
   createUserSession,
   getSessionFromRequest,
+  revokeOtherDeviceSessions,
   revokeUserSessionForSite,
   updateUserSessionAuthState,
 } from "@/db/user-sessions";
+import { createDeviceId, DEVICE_COOKIE_NAME, parseDeviceCookieValue } from "@/lib/auth";
+import { logRuntimeEvent } from "@/lib/log";
 import {
   PHI_AUTH_SESSION_STATES,
   type PhiAuthFactorPolicy,
@@ -111,6 +114,23 @@ export async function resolveRequiredSessionState(input: {
 }
 
 /**
+ * A complete sign-in is the newest of its browser: the user's other live sessions on this Site with the
+ * same device id are revoked. Only ever for a complete session (`revokeOtherDeviceSessions`).
+ */
+async function supersedeDeviceSessions(input: { sessionId: string; userId: number; siteId: number }) {
+  const revoked = await revokeOtherDeviceSessions(input.sessionId);
+  if (revoked > 0) {
+    logRuntimeEvent("info", "auth.session.device_superseded", {
+      message: "A sign-in revoked the older sessions of the same browser.",
+      userId: input.userId,
+      targetType: "session",
+      targetId: input.sessionId,
+      meta: { siteId: input.siteId, revoked },
+    });
+  }
+}
+
+/**
  * Starts the session a sign-in ends in, and ends the one the browser arrived with.
  *
  * The response overwrites the session cookie, but overwriting a cookie does not end the session it
@@ -118,6 +138,10 @@ export async function resolveRequiredSessionState(input: {
  * for this Site is revoked, whoever it belonged to, once the new one exists -- revoking first would
  * leave the browser signed out if creating the new one failed. Only a cookie whose secret verifies
  * counts; a forged or foreign one names nothing this browser may end.
+ *
+ * The session records the browser's device id, a new one where it carries none; the caller writes it back
+ * as the `phis_device` cookie (`setDeviceCookie`). A session that is complete at once ends the user's
+ * other sessions of that browser here; one that waits for its second factor does so when it completes.
  */
 export async function beginSiteAuthenticationSession(input: {
   request: NextRequest;
@@ -136,6 +160,7 @@ export async function beginSiteAuthenticationSession(input: {
     authMethodKeys: input.authMethodKeys,
     login: true,
   });
+  const deviceId = parseDeviceCookieValue(input.request.cookies.get(DEVICE_COOKIE_NAME)?.value) ?? createDeviceId();
   const session = await createUserSession({
     userId: input.userId,
     siteId: input.siteId,
@@ -146,6 +171,7 @@ export async function beginSiteAuthenticationSession(input: {
     nextPath: input.nextPath,
     ipAddress: input.ipAddress,
     userAgent: input.userAgent,
+    deviceId,
   });
   const previous = await getSessionFromRequest(input.request, input.siteId, {
     allowDisabled: true,
@@ -159,7 +185,10 @@ export async function beginSiteAuthenticationSession(input: {
       siteId: input.siteId,
     });
   }
-  return { ...session, authState: required.state, policyRevision: required.policyRevision };
+  if (required.state === PHI_AUTH_SESSION_STATES.complete) {
+    await supersedeDeviceSessions({ sessionId: session.id, userId: input.userId, siteId: input.siteId });
+  }
+  return { ...session, deviceId, authState: required.state, policyRevision: required.policyRevision };
 }
 
 export async function completeSiteAuthenticationSession(input: {
@@ -179,6 +208,7 @@ export async function completeSiteAuthenticationSession(input: {
     assuranceLevel: 2,
     authMethodKey: input.completedMethodKey,
   });
+  await supersedeDeviceSessions({ sessionId: input.sessionId, userId: input.userId, siteId: input.siteId });
   return { state: PHI_AUTH_SESSION_STATES.complete, policyRevision } as const;
 }
 

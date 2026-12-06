@@ -5,10 +5,13 @@ import {
   buildSessionCookieValue,
   createSessionId,
   CSRF_COOKIE_NAME,
+  DEVICE_COOKIE_NAME,
   LOCALE_COOKIE_NAME,
+  parseDeviceCookieValue,
   parseSessionCookieValue,
   resolveSignedInLocale,
   setCsrfCookie,
+  setDeviceCookie,
   setLocaleCookie,
 } from "./auth";
 
@@ -129,5 +132,44 @@ describe("setLocaleCookie", () => {
     setLocaleCookie(response, "de");
 
     expect(response.cookies.get(LOCALE_COOKIE_NAME)?.secure).toBeFalsy();
+  });
+});
+
+/**
+ * The device cookie names a browser and nothing else: a random UUID, kept from scripts, as long-lived as
+ * a browser allows, and read back only where it is still a UUID -- it goes into a `uuid` column.
+ */
+describe("the device cookie", () => {
+  afterEach(() => {
+    vi.unstubAllEnvs();
+  });
+
+  it("reads a UUID, in either case, and nothing else", () => {
+    const id = createSessionId();
+    expect(parseDeviceCookieValue(id)).toBe(id);
+    expect(parseDeviceCookieValue(` ${id.toUpperCase()} `)).toBe(id);
+    expect(parseDeviceCookieValue("user@example.test")).toBeNull();
+    expect(parseDeviceCookieValue(`${id}.secret`)).toBeNull();
+    expect(parseDeviceCookieValue("")).toBeNull();
+    expect(parseDeviceCookieValue(null)).toBeNull();
+  });
+
+  it("is HttpOnly, Lax, host-bound, secure in production and lives 400 days", () => {
+    vi.stubEnv("NODE_ENV", "production");
+    const response = NextResponse.json({});
+    const now = Date.UTC(2026, 11, 6);
+
+    setDeviceCookie(response, "0f1e2d3c-4b5a-4968-8776-655443322110", now);
+
+    const cookie = response.cookies.get(DEVICE_COOKIE_NAME);
+    expect(cookie).toMatchObject({
+      value: "0f1e2d3c-4b5a-4968-8776-655443322110",
+      httpOnly: true,
+      secure: true,
+      sameSite: "lax",
+      path: "/",
+    });
+    expect(cookie?.domain).toBeUndefined();
+    expect(new Date(cookie!.expires!).getTime()).toBe(now + 400 * 24 * 60 * 60 * 1000);
   });
 });

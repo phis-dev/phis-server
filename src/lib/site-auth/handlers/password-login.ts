@@ -13,6 +13,7 @@ import {
   resolveSignedInLocale,
   setCsrfCookie,
   setLocaleCookie,
+  setDeviceCookie,
   setSessionCookie,
   setThemeModeCookie,
   createCsrfToken,
@@ -234,6 +235,7 @@ export async function POST(request: NextRequest) {
     });
 
     setSessionCookie(response, session.id, session.secret, session.expiresAt);
+    setDeviceCookie(response, session.deviceId);
     setCsrfCookie(response, csrfToken);
     if (complete) {
       setAreaCookie(response, area, session.expiresAt);

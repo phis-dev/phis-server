@@ -10,6 +10,8 @@ const mocks = vi.hoisted(() => ({
   updateSession: vi.fn(),
   sessionFromRequest: vi.fn(),
   revokeSession: vi.fn(),
+  revokeDevice: vi.fn(),
+  log: vi.fn(),
 }));
 
 // Policy and methods come from one read; the fixtures keep stating them apart.
@@ -25,13 +27,16 @@ vi.mock("@/db/user-sessions", () => ({
   createUserSession: mocks.createSession,
   getSessionFromRequest: mocks.sessionFromRequest,
   revokeUserSessionForSite: mocks.revokeSession,
+  revokeOtherDeviceSessions: mocks.revokeDevice,
   updateUserSessionAuthState: mocks.updateSession,
 }));
+vi.mock("@/lib/log", () => ({ logRuntimeEvent: mocks.log }));
 
 import { NextRequest } from "next/server";
 
 import {
   beginSiteAuthenticationSession,
+  completeSiteAuthenticationSession,
   reevaluateCompleteSession,
   resolveRequiredSessionState,
   siteFactorPolicyRequiresTotp,
@@ -60,6 +65,8 @@ beforeEach(() => {
   mocks.updateSession.mockReset();
   mocks.sessionFromRequest.mockReset().mockResolvedValue(null);
   mocks.revokeSession.mockReset().mockResolvedValue(true);
+  mocks.revokeDevice.mockReset().mockResolvedValue(0);
+  mocks.log.mockReset();
 });
 
 const loginRequest = () => new NextRequest("https://server.test/api/v1/auth/login", { method: "POST" });
@@ -221,5 +228,81 @@ describe("Site authentication assurance", () => {
     // Policy and the factor method live in one row; the reevaluation and the state it resolves share
     // the read instead of each asking for it.
     expect(mocks.policy).toHaveBeenCalledTimes(1);
+  });
+});
+
+describe("one session per browser", () => {
+  const device = "0f1e2d3c-4b5a-4968-8776-655443322110";
+  const signIn = (cookie?: string) => beginSiteAuthenticationSession({
+    request: new NextRequest("https://server.test/api/v1/auth/login", {
+      method: "POST",
+      ...(cookie ? { headers: { cookie } } : {}),
+    }),
+    userId: 42,
+    siteId: 7,
+    coreRoleFlags: 0,
+    authMethodKeys: ["password"],
+    nextPath: "/",
+  });
+
+  beforeEach(() => {
+    // No factor policy: every sign-in here is complete at once.
+    mocks.policy.mockResolvedValue(null);
+  });
+
+  it("records the device id the browser carries and hands it back for the cookie", async () => {
+    const session = await signIn(`phis_device=${device.toUpperCase()}`);
+    expect(mocks.createSession).toHaveBeenCalledWith(expect.objectContaining({ deviceId: device }));
+    expect(session.deviceId).toBe(device);
+  });
+
+  it("gives a browser without one, or with one that is not a UUID, a new random id", async () => {
+    const fresh = await signIn();
+    const malformed = await signIn("phis_device=user%40example.test");
+    for (const session of [fresh, malformed]) {
+      expect(session.deviceId).toMatch(/^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/);
+    }
+    expect(fresh.deviceId).not.toBe(malformed.deviceId);
+    expect(mocks.createSession).toHaveBeenNthCalledWith(2, expect.objectContaining({ deviceId: malformed.deviceId }));
+  });
+
+  it("revokes the browser's other sessions once the new complete one exists", async () => {
+    mocks.revokeDevice.mockResolvedValue(2);
+    await signIn(`phis_device=${device}`);
+    expect(mocks.revokeDevice).toHaveBeenCalledWith("session-id");
+    expect(mocks.createSession.mock.invocationCallOrder[0])
+      .toBeLessThan(mocks.revokeDevice.mock.invocationCallOrder[0]!);
+    expect(mocks.log).toHaveBeenCalledWith("info", "auth.session.device_superseded", expect.objectContaining({
+      userId: 42,
+      meta: { siteId: 7, revoked: 2 },
+    }));
+  });
+
+  it("logs nothing when there was nothing to revoke", async () => {
+    await signIn(`phis_device=${device}`);
+    expect(mocks.revokeDevice).toHaveBeenCalledTimes(1);
+    expect(mocks.log).not.toHaveBeenCalled();
+  });
+
+  it("revokes nothing while the session waits for its second factor", async () => {
+    mocks.policy.mockResolvedValue(requiredPolicy);
+    const session = await signIn(`phis_device=${device}`);
+    expect(session.authState).toBe(PHI_AUTH_SESSION_STATES.factorEnrollmentRequired);
+    expect(mocks.revokeDevice).not.toHaveBeenCalled();
+  });
+
+  it("revokes the browser's other sessions when the factor workflow completes", async () => {
+    mocks.policy.mockResolvedValue(requiredPolicy);
+    await completeSiteAuthenticationSession({
+      sessionId: "waiting-session",
+      siteId: 7,
+      userId: 42,
+      coreRoleFlags: 0,
+      authMethodKeys: ["password"],
+      completedMethodKey: "totp",
+    });
+    expect(mocks.revokeDevice).toHaveBeenCalledWith("waiting-session");
+    expect(mocks.updateSession.mock.invocationCallOrder[0])
+      .toBeLessThan(mocks.revokeDevice.mock.invocationCallOrder[0]!);
   });
 });
