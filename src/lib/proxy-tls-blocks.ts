@@ -7,7 +7,13 @@
  * strings: the operator's Sites panel renders these in the browser.
  */
 
-export type PhiProxyKind = "apache" | "nginx";
+/**
+ * The web servers phis writes. Caddy obtains and renews its certificates itself (automatic HTTPS), so none
+ * of the certbot pieces below apply to it.
+ */
+export type PhiProxyKind = "apache" | "nginx" | "caddy";
+
+export const PHI_PROXY_KINDS: readonly PhiProxyKind[] = ["apache", "nginx", "caddy"];
 
 /**
  * Where certbot's webroot challenge is answered from. Served by the web server itself on port 80, ahead of

@@ -57,6 +57,7 @@ type OperatorSitesLabels = {
   systemdUnit: string;
   nginxConfig: string;
   apacheConfig: string;
+  caddyConfig: string;
   customRuntime: string;
   actions: string;
   addSite: string;

@@ -175,6 +175,7 @@ export const OPERATOR_SITES_LABELS = {
   systemdUnit: "systemd unit",
   nginxConfig: "nginx config",
   apacheConfig: "Apache config",
+  caddyConfig: "Caddy config",
   customRuntime: "Custom runtime",
   actions: "Actions",
   addSite: "New site",

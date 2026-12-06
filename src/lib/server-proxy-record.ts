@@ -9,7 +9,7 @@
 import { existsSync, readFileSync } from "node:fs";
 import path from "node:path";
 
-import type { PhiProxyKind } from "./proxy-tls-blocks.ts";
+import { PHI_PROXY_KINDS, type PhiProxyKind } from "./proxy-tls-blocks.ts";
 
 export type { PhiProxyKind } from "./proxy-tls-blocks.ts";
 
@@ -29,13 +29,19 @@ export type PhiServerProxyRecord = {
   domain: string;
   tls: boolean;
   path: string;
-  /** The enabled link `proxy config` made (nginx) or `a2ensite` made (Apache). */
+  /**
+   * The enabled link `proxy config` made (nginx) or `a2ensite` made (Apache); for Caddy the main Caddyfile,
+   * whose `import` takes the file in.
+   */
   enabledPath: string;
   sha256: string;
   enabledModules: string[];
-  acmeWebroot: string;
-  /** certbot's certificate name, which `proxy tls` makes the domain. */
+  /** certbot's challenge directory; null for Caddy, which answers its challenges itself. */
+  acmeWebroot: string | null;
+  /** certbot's certificate name, which `proxy tls` makes the domain; null for Caddy, which keeps its own. */
   certificate: string | null;
+  /** Caddy only: the ACME account email `proxy tls --email` gave, written into the file on every write. */
+  acmeEmail?: string | null;
   writtenAt: string;
 };
 
@@ -47,7 +53,7 @@ export function readPhiServerProxyRecord(root: string): PhiServerProxyRecord | n
   const file = resolvePhiProxyRecordPath(root);
   if (!existsSync(file)) return null;
   const value = JSON.parse(readFileSync(file, "utf8")) as Partial<PhiServerProxyRecord>;
-  if (value.version !== 1 || (value.kind !== "apache" && value.kind !== "nginx") || typeof value.path !== "string") {
+  if (value.version !== 1 || !PHI_PROXY_KINDS.includes(value.kind as PhiProxyKind) || typeof value.path !== "string") {
     throw new Error(`${file} is not a proxy record this release reads.`);
   }
   return value as PhiServerProxyRecord;
@@ -61,8 +67,8 @@ export type PhiStageWebServer = {
 };
 
 /**
- * The web server in front of this stage: the record's when `phis proxy` wrote one, else whichever of
- * Apache and nginx has a configuration directory on this host.
+ * The web server in front of this stage: the record's when `phis proxy` wrote one, else the one of Apache,
+ * nginx and Caddy that has a configuration directory on this host; none when several have.
  *
  * No `command -v` as `isPhiProxyInstalled` does: the Next server spawns nothing for a page render, and a
  * configuration directory is enough to pick which snippet to show first.
@@ -73,7 +79,8 @@ export function resolvePhiStageWebServer(
 ): PhiStageWebServer {
   const record = readPhiServerProxyRecord(root);
   if (record) return { kind: record.kind, tls: record.tls === true };
-  const apache = exists("/etc/apache2");
-  const nginx = exists("/etc/nginx");
-  return { kind: apache === nginx ? null : apache ? "apache" : "nginx", tls: false };
+  const present = ([["apache", "/etc/apache2"], ["nginx", "/etc/nginx"], ["caddy", "/etc/caddy"]] as const)
+    .filter(([, directory]) => exists(directory))
+    .map(([kind]) => kind);
+  return { kind: present.length === 1 ? present[0] : null, tls: false };
 }

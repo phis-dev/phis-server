@@ -80,6 +80,14 @@ export function planPhiWindowsStageClosing(stageRoot: string): string[] {
 }
 
 /**
+ * The icacls call for the Caddy directory (`%ProgramData%\phis\caddy`): closed to all but SYSTEM, the
+ * Administrators and Caddy's own account, which writes its certificates and their keys there.
+ */
+export function planPhiWindowsCaddyAcls(root: string, serviceName: string): string[] {
+  return closed(root, resolvePhiWindowsServiceSid(serviceName), "M");
+}
+
+/**
  * The icacls calls for one stage, in order, each as its argument list. Every call can run again: `/grant:r`
  * replaces the account's entry rather than adding one, and `/inheritance:r` keeps explicit entries -- those
  * of the other stages on the media root among them.

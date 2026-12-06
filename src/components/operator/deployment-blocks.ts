@@ -2,6 +2,7 @@ import type { OperationalMode } from "@/lib/operator-runtime";
 import type { PhiStageWebServer } from "@/lib/server-proxy-record";
 import {
   buildApacheConfig,
+  buildCaddyConfig,
   buildCustomRuntimeNote,
   buildDockerCompose,
   buildNginxConfig,
@@ -16,15 +17,16 @@ export type DeploymentBlockLabels = {
   customRuntime: string;
   nginxConfig: string;
   apacheConfig: string;
+  caddyConfig: string;
 };
 
 type DeploymentBlock = { title: string; code: string; collapsed?: boolean };
 
 /**
- * The runtime snippet for the mode, then both web server snippets: the one this stage runs open and first,
- * the other collapsed, since a stage moved to the other server needs it too. Without a known server both
- * stay open in the old order, nginx first. TLS follows the stage's proxy record and applies only to the
- * server it names; the other one has no certificate on this host.
+ * The runtime snippet for the mode, then the web server snippets: the one this stage runs open and first,
+ * the others collapsed, since a stage moved to another server needs them too. Without a known server all
+ * stay open in the old order, nginx first and Caddy last. TLS follows the stage's proxy record and applies
+ * only to the server it names; the others have no certificate on this host.
  */
 export function buildDeploymentBlocks(
   site: SiteDeploymentRecord,
@@ -39,17 +41,17 @@ export function buildDeploymentBlocks(
       : mode === "systemd"
         ? { title: labels.systemdUnit, code: buildSystemdUnit(site, siteSettings) }
         : { title: labels.customRuntime, code: buildCustomRuntimeNote(site, siteSettings) };
-  const nginx = {
-    title: labels.nginxConfig,
-    code: buildNginxConfig(site, siteSettings, { tls: webServer.kind === "nginx" && webServer.tls }),
-  };
-  const apache = {
-    title: labels.apacheConfig,
-    code: buildApacheConfig(site, siteSettings, { tls: webServer.kind === "apache" && webServer.tls }),
-  };
+  const tls = (kind: NonNullable<PhiStageWebServer["kind"]>) => webServer.kind === kind && webServer.tls;
+  const servers = [
+    { kind: "nginx", title: labels.nginxConfig, code: buildNginxConfig(site, siteSettings, { tls: tls("nginx") }) },
+    { kind: "apache", title: labels.apacheConfig, code: buildApacheConfig(site, siteSettings, { tls: tls("apache") }) },
+    { kind: "caddy", title: labels.caddyConfig, code: buildCaddyConfig(site, siteSettings, { tls: tls("caddy") }) },
+  ] as const;
+  const block = ({ title, code }: (typeof servers)[number]) => ({ title, code });
   if (webServer.kind === null) {
-    return [runtime, nginx, apache];
+    return [runtime, ...servers.map(block)];
   }
-  const [primary, other] = webServer.kind === "apache" ? [apache, nginx] : [nginx, apache];
-  return [runtime, primary, { ...other, collapsed: true }];
+  const primary = servers.find((server) => server.kind === webServer.kind)!;
+  const others = servers.filter((server) => server !== primary).map((server) => ({ ...block(server), collapsed: true }));
+  return [runtime, block(primary), ...others];
 }

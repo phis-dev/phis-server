@@ -8,10 +8,13 @@ import {
   renderNginxHttpsRedirect,
   renderNginxSslLines,
 } from "./proxy-tls-blocks.ts";
+import { renderCaddySiteBlock } from "./caddy-blocks.ts";
 
 const DEFAULT_LOCAL_HOST = "localhost";
 const DEFAULT_INSTANCE_PORT_BASE = 52000;
 const DEFAULT_NGINX_CLIENT_MAX_BODY_SIZE = "2g";
+/** The same limit in Caddy's units. */
+const DEFAULT_CADDY_MAX_BODY_SIZE = "2GB";
 
 export type SiteDeploymentRecord = {
   id: number;
@@ -31,6 +34,7 @@ export type SiteDeploymentRecord = {
 export type SiteConfigTarget =
   | "nginx"
   | "apache"
+  | "caddy"
   | "systemd"
   | "docker-compose"
   | "runtime";
@@ -428,6 +432,32 @@ ${renderApacheSslLines(site.hostname)}
 </VirtualHost>`;
 }
 
+/**
+ * The Caddyfile site block for a Site: every instance, balanced in turn, as the nginx pool does.
+ *
+ * With `tls` the address is the host name alone, and Caddy obtains the certificate, renews it and
+ * redirects port 80 itself; without it, `http://<host>` serves plain HTTP.
+ */
+export function buildCaddyConfig(
+  site: SiteDeploymentRecord,
+  settings?: SiteDeploymentSettings,
+  options?: SiteRenderOptions,
+) {
+  const upstreams = resolveSiteInstances(site, settings).map((target) => {
+    const port = requireInstancePort(target, "caddy");
+    return `${isLocalHost(target.host) ? "127.0.0.1" : target.host}:${port}`;
+  });
+  const block = renderCaddySiteBlock({
+    host: site.hostname,
+    tls: options?.tls === true,
+    upstreams,
+    maxBodySize: DEFAULT_CADDY_MAX_BODY_SIZE,
+  });
+  return `# A Caddyfile site block: a file of its own in Caddyfile.d beside the one phis proxy writes, which the
+# main Caddyfile imports (/etc/caddy on Debian, %ProgramData%/phis/caddy on Windows).
+${block}`;
+}
+
 export function buildCustomRuntimeNote(
   site: SiteDeploymentRecord,
   settings?: SiteDeploymentSettings,
@@ -503,6 +533,8 @@ export function renderSiteConfig(
       return buildNginxConfig(site, settings, options);
     case "apache":
       return buildApacheConfig(site, settings, options);
+    case "caddy":
+      return buildCaddyConfig(site, settings, options);
     case "systemd":
       return buildSystemdUnit(site, settings, options);
     case "docker-compose":
