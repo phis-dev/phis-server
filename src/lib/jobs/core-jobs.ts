@@ -31,6 +31,7 @@ import { drainPhiNotifications } from "@/lib/notifications/deliver";
 import { collectDuePhisPaymentRecords, reconcileUnresolvedPhisPayments, runDuePhisPaymentSubscriptions } from "@/lib/payments/runtime";
 import { failPhisProviderDocuments, phisProviderDocumentCollector, removeExpiredPhisBillingDocuments, voidIncompletePhisBillingDocuments } from "@/lib/billing/documents";
 import { listPhisBillingListeners } from "@/lib/billing/capability";
+import { runDuePhisBillingRenders } from "@/lib/billing/render";
 import { prunePhisTaxes, recoverUnresolvedPhisTaxOperations, runDuePhisTaxRateSyncs } from "@/lib/taxes/runtime";
 
 import { isPhiJobStepSubHourly } from "./slots";
@@ -119,6 +120,15 @@ export const PHI_CORE_JOBS: readonly PhiCoreJob[] = Object.freeze([
       if (signal.aborted) return;
       // What a void owes is delivered by `addon-events.deliver`, like every outbox row.
       await voidIncompletePhisBillingDocuments(listPhisBillingListeners);
+    },
+  },
+  {
+    id: "billing.documents.render",
+    schedule: { every: "5m" },
+    summary: "Renders the billing documents issued for Core to render through the Site's billing renderer, asking again what failed (5 and 15 minutes, an hour, six hours, then daily).",
+    async run(signal: AbortSignal) {
+      // Bounded per run (PHIS_BILLING_RENDER_BATCH); what is left is offered again in five minutes.
+      await runDuePhisBillingRenders(signal);
     },
   },
   {

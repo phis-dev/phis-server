@@ -32,6 +32,21 @@ export function listPhisBillingIssuers(): string[] {
 }
 
 /**
+ * The first attempt at rendering a document issued with `file: "render"`, right after `issue` committed, so
+ * its PDF does not wait for the next run of `billing.documents.render`. Nothing waits for it and nothing sees
+ * it fail: the task is already written, and the job asks again. Imported when it runs, as the render module
+ * reaches back into this one for the listeners.
+ */
+function schedulePhisBillingRender(documentId: string) {
+  void (async () => {
+    const { runDuePhisBillingRenders } = await import("./render.ts");
+    await runDuePhisBillingRenders(AbortSignal.timeout(120_000), documentId);
+  })().catch(() => {
+    // `runDuePhisBillingRenders` logs a failed attempt itself; the task stays due for the job.
+  });
+}
+
+/**
  * `billing:v1` for one request, job or event (SERVER_ADDONS.md, billing:v1): reading by the access rules,
  * issuing as an allowed source. An unverified hook reaches none of it.
  */
@@ -53,11 +68,15 @@ export function buildPhisAddonBillingCapability(input: {
     list: guard("list", (query) => listPhisBillingDocumentsFor(actor, query)),
     get: guard("get", (documentId) => getPhisBillingDocumentFor(actor, documentId)),
     open: guard("open", (query) => openPhisBillingDocument(actor, query)),
-    issue: guard("issue", (document) => issuePhisBillingDocument(actor, document, {
-      declaredKinds,
-      mayIssueFor: (consumerAddonId) => getPhisAddonInstalledManifest()[consumerAddonId]?.manifest.billing?.issuedBy?.includes(addonId) === true,
-      payRoutes: phisBillingPayRoutesOf(input.manifest),
-    })),
+    issue: guard("issue", async (document) => {
+      const issued = await issuePhisBillingDocument(actor, document, {
+        declaredKinds,
+        mayIssueFor: (consumerAddonId) => getPhisAddonInstalledManifest()[consumerAddonId]?.manifest.billing?.issuedBy?.includes(addonId) === true,
+        payRoutes: phisBillingPayRoutesOf(input.manifest),
+      });
+      if (issued.rendering?.state === "pending") schedulePhisBillingRender(issued.id);
+      return issued;
+    }),
     readFile: guard("readFile", (documentId) => readPhisBillingDocumentFile(actor, documentId)),
     attachFile: guard("attachFile", (file) => attachPhisBillingFile(actor, file)),
     void: guard("void", (query) => voidPhisBillingDocument(actor, query)),

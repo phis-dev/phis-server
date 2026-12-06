@@ -109,6 +109,15 @@ processed.
   a dashboard `summary` (open/overdue per currency, contracts C27) and the tax in a reporting currency (C28)
   are not in 0.11 -- additive later. Accounting records settlements and write-offs by hand and settles an
   `invoice`-mode period with them (built 2026-12-06); `phis-ui` needs the two forms in the document dialog.
+- **Billing renderer of phis-contracts 0.11** (`@phis/server/service/billing-renderer`, built 2026-12-06 against
+  the draft, not released; owner-approved: Core keeps no layout, a replaceable Add-on renders for every issuer;
+  PAYMENTS.md section 16, rendered documents): `file: "render"` on `issue`, `PhisBillingDocument.rendering`, the
+  job `billing.documents.render`, `phis billing renderer set|show|probe|clear|retry`. Open: the hand script
+  `/var/tmp/core-0.11-db/93-billing-renderer.sql` on every installation before the release that carries it
+  (development database done 2026-12-06); a renderer Add-on itself (none exists yet: the Shop and
+  `@phis/invoices` attach their own PDF until one is installed and selected); `phis-ui`'s Accounting document
+  dialog shows `rendering.error` of a waiting document and could offer the retry the CLI has; the Shop issues
+  with `render` once a renderer is selected on its Sites.
 - **Signed downloads (`storage:v1`/`assets:v1` `signedDownloadUrl`, contracts 0.11).** Core asks a Profile
   whose probe set `PresignedGet` and answers `null` elsewhere; `@phis/storage-s3` declares the bit and
   implements `createDownloadUrl` (SigV4 query-signed GET with `response-content-disposition`/`-type`) and is

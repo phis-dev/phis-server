@@ -58,6 +58,11 @@ Media Assets. Some that are easy to miss:
   `serviceProviders` of `@phis/server/service/taxes` (`PhisTaxProviderV1`), a rate source of
   `@phis/server/service/tax-rates` (`PhisTaxRateSourceV1`); a source reports and offers presets, it never
   changes a rate itself.
+- The PDF of an invoice, credit note or reminder you issue: `billing:v1` `issue` with `file: "render"`, and
+  Core has it rendered by the Site's billing renderer; attach your own (`file: "follows"`) only where the Site
+  has none selected. Supplying the layout is a service kind: `serviceProviders` of
+  `@phis/server/service/billing-renderer` (`PhisBillingRendererV1`), stateless, handed the document as Core
+  stores it, answering the PDF bytes.
 - A Widget shown only when the record a Page is about has a field: the `record` condition source
   (`@phis/contracts/conditions`), not a component of your own.
 - Delivering what another Add-on supplies -- licence keys for products `@phis/products` keeps, an instance for a

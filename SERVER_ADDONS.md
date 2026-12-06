@@ -674,7 +674,8 @@ unit ([TRANSLATIONS.md](./TRANSLATIONS.md)), or a place a Support ticket's work 
 (`@phis/server/service/support-forwarding`, [design/THREADS.md](./design/THREADS.md) section 12), a
 place the Media picker can take files from (`@phis/server/service/media-source`), a tax service
 (`@phis/server/service/taxes`, `PhisTaxProviderV1`) or a tax rate source (`@phis/server/service/tax-rates`,
-`PhisTaxRateSourceV1`, both in `@phis/contracts/taxes`); a
+`PhisTaxRateSourceV1`, both in `@phis/contracts/taxes`), or the renderer of billing documents
+(`@phis/server/service/billing-renderer`, `PhisBillingRendererV1` in `@phis/contracts/billing-renderer`); a
 private loopback HTTP route, dynamic import, or Module-owned adapter is not an alternative.
 
 Each manifest descriptor declares:
@@ -735,6 +736,22 @@ for what its probe declared covered, one category per call, never during a check
 itself: what it reports differently becomes a proposal a person confirms (TAXES.md section 3.1). Every call
 carries Core's deadline (15 seconds) as an `AbortSignal`.
 
+A billing renderer (`@phis/server/service/billing-renderer`, registered with the phis-contracts 0.11 draft,
+digest included) prints an issued billing document as PDF for Core, the same one for every issuer (owner,
+2026-12-06). The operator selects one per Site (`phis billing renderer set --site --provider`, `show`,
+`probe`, `clear`, `retry`); the selection records the Add-on that declared the provider key, its probe and the
+Site's branding, and resolves only to that Add-on. The factory is called with `(null, context)`
+(`PhisBillingRendererServiceContext`: `providerId`, `providerKey`, `siteKey`): a renderer needs no
+configuration, credential or capability. `probe` answers the formats (`application/pdf` required), the
+locales it prints (absent: all) and `PhisBillingRendererFlag` bits (`SwissQrBill`, `EpcQr`, `PdfA`); Core
+checks it when it is recorded and refuses, at `billing:v1` `issue` with `file: "render"`, what it does not
+cover. `render` is asked by Core's task for a document issued that way, never by an issuer, with the
+document as stored, its locale, the Site's time zone and branding (logo bytes of a PNG, JPEG or SVG Asset of
+at most 1 MiB, accent colour), and answers at most `PHIS_BILLING_RENDER_MAX_BYTES` (10 MiB) of PDF. Every call
+carries Core's deadline (probe 15 s, render 60 s). A failure keeps the document `pending` with the reason
+shown to staff and is asked again; an issuer's own attached file wins over it
+([PAYMENTS.md](./PAYMENTS.md#16-billing-documents-billingv1), rendered documents).
+
 Payments use the same Provider installation/factory boundary. Their implemented service kind,
 consumer capability, bound credentials and merchant profiles are normative in
 [PAYMENTS.md](./PAYMENTS.md). Payment types are exported from `@phis/contracts/payments` and `/addon`;
@@ -780,7 +797,8 @@ ledger are in [DB.md](./DB.md#phisjob_runs):
 Core's own owed work runs on the same clock as Core jobs owned by `@phis/server`: `addon-events.deliver`
 and `notifications.deliver` every five minutes, the retries behind the two outboxes, `entitlements.expire`
 every five minutes (it announces the entitlements that ended and those whose grace began, see [`entitlements:v1`](#entitlementsv1)),
-`auth.prune` hourly
+`billing.documents.render` every five minutes (the billing documents Core renders through the Site's billing
+renderer, see Internal service providers), `auth.prune` hourly
 for expired sessions and finished sign-in transactions, and `job-runs.prune` daily. The housekeeping that
 used to be `phis maintain` runs there too (see Maintenance without a timer). `phis mail drain` remains for
 a retry the operator wants now.

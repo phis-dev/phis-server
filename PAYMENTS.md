@@ -1171,9 +1171,31 @@ merchant's own, issued by Add-ons -- and shows a person all of theirs and Admin 
   total would pass the invoice's; the invoice's `creditedMinor` is what its credit notes that are not voided
   take off, and `Credited` is set while they reach its total -- voiding a pending credit note takes both back.
   `void` withdraws a document still `pending`; the job `payments.records.collect` voids an issued one still
-  `pending` after 24 hours (reason "not completed"). Idempotent on the source's `idempotencyKey`: the same
+  `pending` after 24 hours (reason "not completed") -- never one Core is still rendering. Idempotent on the source's `idempotencyKey`: the same
   request answers the same document, another `idempotency_conflict`. `issuedBy` names the person who issued it
   by hand and is refused where it is not the acting user's own subject.
+- **Rendered documents.** Core keeps no layout of its own (owner, 2026-12-06): the PDF of an issued document
+  is the issuer's own (`file: "follows"`) or rendered by the Site's billing renderer (`file: "render"`), a
+  replaceable Add-on of the service kind `@phis/server/service/billing-renderer` (`PhisBillingRendererV1`,
+  [SERVER_ADDONS.md](./SERVER_ADDONS.md#internal-service-providers)) that every issuer shares. The operator
+  selects it per Site with `phis billing renderer set --provider` (probed then, the probe recorded with the
+  selection, with an optional logo Asset and accent colour); none selected, Core renders nothing and `issue`
+  refuses `render` (`invalid_state`), as it does for a document whose `content.locale` the recorded probe does
+  not list (exactly or by its language) or whose payment code it does not print (`SwissQrBill`, `EpcQr`) --
+  before a number is taken. `issue` writes a rendering task (`billing_render_tasks`) in its transaction and
+  tries it once right after the commit; the job `billing.documents.render` (every 5 minutes, 20 per run)
+  works off the rest under a lease. A run hands the renderer the document as Core stores it (number, dates,
+  issuer, content with seller, buyer, lines, taxes per taxability, payment instructions with the payment
+  code, notes, a reminder's level, and for a credit note or reminder the invoice it refers to, as printed),
+  the locale, the Site's time zone and its branding; it takes at most 10 MiB of `application/pdf` starting
+  with `%PDF-` within 60 seconds, stores it under `<id>.rendered` (counted, hashed and booked as an attached
+  file) and marks the document `available` (`rendering.state` `rendered`, `billing-document.changed`). What
+  fails -- no renderer selected any more, the Add-on not resolvable, a throw, a timeout, an answer Core
+  refuses -- keeps the document `pending` with the reason in `rendering.error` and asks again after 5 and 15
+  minutes, an hour, six hours, then daily, never giving up; `phis billing renderer retry` asks at the next
+  run. The issuer's own file wins: `attachFile` is taken while no rendering is stored and skips the
+  rendering (`skipped`); a rendering stored meanwhile is removed again and its booking given back. `void`
+  skips it too.
 - **Content.** Every sale is documented by a full invoice (owner, 2026-12-06): an invoice, credit note and
   reminder name their buyer with name and at least one address line; only a receipt or confirmation may have
   none. A seller without a tax number states `taxId: null` and its file prints nothing in its place. Every line
@@ -1257,7 +1279,8 @@ merchant's own, issued by Add-ons -- and shows a person all of theirs and Admin 
   `Cache-Control: private, no-store`. The signature is an HMAC under the installation's
   `auth.transactionEncryptionKey`, which no Site runtime holds. A document not `available` is refused.
 - **Storage.** Core's own private store on the Site's Storage Provider under
-  `core/billing-documents/<site>/<year>/<id>`, never a Media Space's and never an Add-on's, with a quota of its
+  `core/billing-documents/<site>/<year>/<id>` (`<id>.rendered` for a file Core rendered), never a Media Space's
+  and never an Add-on's, with a quota of its
   own (`phis site set --billing-quota-bytes/--billing-quota-objects`; none by default).
 - **Retention.** `retainUntil` is the end of the calendar year of the issue (in the Site's time zone) plus the
   Site's retention period, for every issuer: ten years unless the operator sets another for the Site's law

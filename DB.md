@@ -3470,6 +3470,29 @@ routes and `phis billing`. Kinds are stored as bits wherever a set of them is: 1
   NOT NULL DEFAULT 10` (1 to 30; the Site's retention period of billing documents, `phis site set
   --billing-retention-years`; a Site without a row keeps ten years).
 
+### `phis.billing_renderers`
+
+- `site_id` primary key (`ON DELETE CASCADE`): the Site's billing renderer (`@phis/server/service/billing-renderer`,
+  `phis billing renderer set|probe|clear`); no row, Core renders nothing and `issue` refuses `file: "render"`.
+- `provider_addon_id REFERENCES phis.server_addons ON DELETE RESTRICT` and `provider_key`: the Add-on that
+  declared the provider key when it was selected; the job resolves only to it.
+- `probe JSONB`, `probed_at`: its last `PhisBillingRendererProbe`; `issue` refuses what it does not cover.
+- `logo_asset_id INT NULL REFERENCES phis.media_assets ON DELETE SET NULL`, `accent_color CHAR(7) NULL`
+  (`#rrggbb`): the branding handed to the renderer; `updated_at`.
+
+### `phis.billing_render_tasks`
+
+- `document_id UUID PRIMARY KEY REFERENCES phis.billing_documents ON DELETE CASCADE`, `site_id`: Core's
+  rendering of a document issued with `file: "render"`, written in the issuing transaction and read into
+  `PhisBillingDocument.rendering` (left join).
+- `state` (`pending`, `rendered`, `skipped`), `renderer_addon_id` (set exactly when `rendered`), `attempts`,
+  `next_attempt_at`, `last_error VARCHAR(500)` (the reason shown while it waits), `lease_token`/`lease_until`
+  (the run of `billing.documents.render` working it), `created_at`, `updated_at`. Retries after 5 and 15
+  minutes, an hour, six hours, then daily, never given up; the issuer's `attachFile` or `void` sets `skipped`
+  in its own transaction. Due index on `next_attempt_at` where `pending`. An existing database receives both
+  tables by hand from `/var/tmp/core-0.11-db/93-billing-renderer.sql` (no sweep; applied to the development
+  database on 2026-12-06).
+
 ### Existing databases (phis-contracts 0.11)
 
 No `ALTER` ships before v1. A database of 0.10 receives the billing shape of 0.11 by hand, as the serving role,

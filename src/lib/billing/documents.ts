@@ -17,6 +17,7 @@ import {
   deletePhisBillingDocument, detachPhisBillingDocumentsOfSubject, readOpenPhisBillingSeriesByKey, readPhisBillingDocument, readPhisBillingRetentionYears,
   readPhisBillingSourceKinds, sumPhisBillingCredits, takePhisBillingSerial, writePhisBillingDocument, type PhisBillingDocumentFilter, type PhisStoredBillingDocument,
   type PhisStoredBillingSeries, type PhisStoredBillingSettlement,
+  enqueuePhisBillingRenderTask, finishPhisBillingRenderTask, readPhisBillingRenderer, skipPhisBillingRenderTask, type PhisBillingRenderTask,
 } from "@/db/billing.mts";
 import { listPhisPaymentRefunds } from "@/db/payments.mts";
 import { retryPhisPaymentRecordTasks } from "@/db/payment-records.mts";
@@ -34,7 +35,8 @@ import {
   parsePhisBillingTemplate, phisBillingCalendarOf, phisBillingCounterYear, renderPhisBillingNumber,
 } from "./number-template.ts";
 import { phisBillingDerivePaymentState, phisBillingHasPaymentState } from "./payment-state.ts";
-import { deletePhisBillingFile, phisBillingStorageKey, putPhisBillingFile, readPhisBillingFile } from "./store.ts";
+import { deletePhisBillingFile, phisBillingRenderedStorageKey, phisBillingStorageKey, putPhisBillingFile, readPhisBillingFile } from "./store.ts";
+import { phisBillingRendererGap } from "./renderer-rules.ts";
 import {
   closePhisBillingSeriesOf, createPhisBillingSeriesOf, editPhisBillingSeriesOf, listPhisBillingSeriesOf, previewPhisBillingSeriesOf,
 } from "./series.ts";
@@ -331,7 +333,7 @@ export async function issuePhisBillingDocument(actor: PhisBillingActor, input: P
   if (content.payment?.payRoute && !rules.payRoutes.includes(content.payment.payRoute)) {
     throw new PhisBillingError("invalid_input", `content.payment.payRoute names no GET route of ${issuer} for a signed-in person (auth site-user).`);
   }
-  if (input.file !== "follows" && input.file !== "none") throw new PhisBillingError("invalid_input", "file is follows or none.");
+  if (input.file !== "follows" && input.file !== "render" && input.file !== "none") throw new PhisBillingError("invalid_input", "file is follows, render or none.");
   if (input.file === "none" && numbered) throw new PhisBillingError("invalid_input", "An invoice, credit note or reminder is issued with its file (file: follows).");
   const corrects = input.kind === "credit-note" || input.kind === "reminder";
   if (corrects !== (typeof input.correctsId === "string")) throw new PhisBillingError("invalid_input", corrects ? `A ${input.kind} names the invoice it refers to (correctsId).` : "Only a credit note or a reminder names a document it refers to.");
@@ -354,6 +356,13 @@ export async function issuePhisBillingDocument(actor: PhisBillingActor, input: P
     issuedAt: input.issuedAt === undefined ? null : issuedAt, issuer: merchant, content, correctsId: input.correctsId ?? null, payment, subscription,
     taxTransactionId, issuedBy: input.issuedBy ?? null, file: input.file };
   const timeZone = await siteTimeZone(actor.siteId);
+  if (input.file === "render") {
+    // Refused before a number is taken: the issuer learns at once that it must attach its own file.
+    const renderer = await readPhisBillingRenderer(getPool(), actor.siteId);
+    if (!renderer) throw new PhisBillingError("invalid_state", "This Site has no billing renderer selected (phis billing renderer set); attach the file instead.");
+    const gap = phisBillingRendererGap(renderer.probe, content);
+    if (gap) throw new PhisBillingError("invalid_state", gap);
+  }
 
   const document = await withPoolTransaction(getPool(), async db => {
     const previous = await findPhisBillingDocumentByIdempotency(db, actor.siteId, issuer, idempotencyKey);
@@ -409,6 +418,7 @@ export async function issuePhisBillingDocument(actor: PhisBillingActor, input: P
       record: {
         id: randomUUID(), kind: input.kind, number, label, issuer: merchant, source: { kind: "addon", addonId: issuer }, issuedAt,
         total: { ...content.totals.total }, presentment: null, status: input.file === "none" ? "available" : "pending", file: null, content,
+        rendering: input.file === "render" ? { state: "pending", renderer: null, attempts: 0, error: null, nextAttemptAt: new Date().toISOString() } : null,
         paymentState: null, settlements: [], writtenOff: null, dueAt: content.payment?.dueAt ?? null, creditedMinor: "0",
         subject: input.subject ?? null, consumerAddonId, reference, payment, subscription, taxTransactionId, correctsId: corrected?.record.id ?? null,
         issuedBy: issuedBySubjectId === null ? null : input.issuedBy!,
@@ -421,6 +431,7 @@ export async function issuePhisBillingDocument(actor: PhisBillingActor, input: P
       if ((error as { code?: string }).code === "23505") throw new PhisBillingError("invalid_input", "This number is already used by a document of the issuer.");
       throw error;
     }
+    if (input.file === "render") await enqueuePhisBillingRenderTask(db, actor.siteId, stored.record.id);
     await owe(db, actor, stored);
     if (corrected && input.kind === "credit-note") await recredit(db, actor, corrected.record.id);
     return stored;
@@ -498,7 +509,11 @@ async function issuedBy(db: Db, actor: PhisBillingActor, documentId: unknown) {
   return document;
 }
 
-/** `billing:v1` `attachFile`: the PDF of a `pending` issued document, once; size and digest checked as it is stored. */
+/**
+ * `billing:v1` `attachFile`: the PDF of a `pending` issued document, once; size and digest checked as it is
+ * stored. Of a document Core renders, too, while no rendering is stored: the issuer's own file wins and the
+ * rendering is skipped. Where another file got there first, what was just stored is removed again.
+ */
 export async function attachPhisBillingFile(actor: PhisBillingActor, input: Parameters<import("@phis/contracts/billing").PhisBillingCapabilityV1["attachFile"]>[0]) {
   if (input?.contentType !== "application/pdf") throw new PhisBillingError("invalid_input", "An issued document's file is a PDF.");
   const before = await withPoolTransaction(getPool(), db => issuedBy(db, actor, input.documentId));
@@ -513,17 +528,27 @@ export async function attachPhisBillingFile(actor: PhisBillingActor, input: Para
   } catch (error) {
     throw error instanceof PhisBillingError ? error : new PhisBillingError("invalid_input", error instanceof Error ? error.message : "The file could not be stored.");
   }
-  const document = await withPoolTransaction(getPool(), async db => {
-    const current = await issuedBy(db, actor, input.documentId);
-    if (current.record.status !== "pending" || current.storageKey) throw new PhisBillingError("invalid_state", "Only a pending document takes its file, once.");
-    current.storageKey = storageKey;
-    current.record.file = { contentType: "application/pdf", byteSize: stored.byteSize, sha256: stored.sha256 };
-    current.record.status = "available"; current.record.version += 1;
-    await writePhisBillingDocument(db, current);
-    await owe(db, actor, current);
-    await syncPeriodInvoice(db, current);
-    return current;
-  });
+  let document: PhisStoredBillingDocument;
+  try {
+    document = await withPoolTransaction(getPool(), async db => {
+      const current = await issuedBy(db, actor, input.documentId);
+      if (current.record.status !== "pending" || current.storageKey) throw new PhisBillingError("invalid_state", "Only a pending document takes its file, once.");
+      current.storageKey = storageKey;
+      current.record.file = { contentType: "application/pdf", byteSize: stored.byteSize, sha256: stored.sha256 };
+      current.record.status = "available"; current.record.version += 1;
+      await writePhisBillingDocument(db, current);
+      await skipPhisBillingRenderTask(db, current.record.id);
+      if (current.record.rendering?.state === "pending") current.record.rendering = { ...current.record.rendering, state: "skipped", nextAttemptAt: null };
+      await owe(db, actor, current);
+      await syncPeriodInvoice(db, current);
+      return current;
+    });
+  } catch (error) {
+    // Only where the document holds another object: a file under this same key may be one that won.
+    const now = await readPhisBillingDocument(getPool(), actor.siteId, before.record.id).catch(() => null);
+    if (now?.storageKey !== storageKey) await deletePhisBillingFile(actor.siteId, site.key, storageKey, stored.byteSize).catch(() => {});
+    throw error;
+  }
   return document.record;
 }
 
@@ -536,6 +561,8 @@ export async function voidPhisBillingDocument(actor: PhisBillingActor, input: { 
     if (document.record.status !== "pending") throw new PhisBillingError("invalid_state", "An available document is never withdrawn; a credit note corrects it.");
     voidDocument(document, reason);
     await writePhisBillingDocument(db, document);
+    await skipPhisBillingRenderTask(db, document.record.id);
+    if (document.record.rendering?.state === "pending") document.record.rendering = { ...document.record.rendering, state: "skipped", nextAttemptAt: null };
     await owe(db, actor, document);
     await syncPeriodInvoice(db, document);
     if (document.record.kind === "credit-note" && document.record.correctsId) await recredit(db, actor, document.record.correctsId);
@@ -727,7 +754,7 @@ export function phisProviderDocumentCollector(listeners: () => readonly string[]
             id: randomUUID(), kind: listedDocument.kind, number: listedDocument.number, label: payment.documentLabel ?? (subscription?.record.recurring.description ?? "Payment"),
             issuer: { kind: listedDocument.issuer.kind, name: listedDocument.issuer.name, taxId: listedDocument.issuer.taxId },
             source: { kind: "provider", addonId: profile.providerAddonId }, issuedAt: listedDocument.issuedAt, total: listedDocument.total,
-            presentment: listedDocument.presentment, status: "pending", file: null, content: null, paymentState: null, subject: payment.documentSubject,
+            presentment: listedDocument.presentment, status: "pending", file: null, content: null, rendering: null, paymentState: null, subject: payment.documentSubject,
             settlements: [], writtenOff: null, dueAt: null, creditedMinor: "0", issuedBy: null,
             consumerAddonId: payment.consumerAddonId,
             // The sale's reference: a subscription's number for its periods and changes, the payment's own otherwise.
@@ -845,4 +872,43 @@ export async function retryPhisProviderDocument(siteId: number, documentId: unkn
     await retryPhisPaymentRecordTasks(db, siteId, document.record.payment.paymentId, "documents");
     return document.record;
   });
+}
+
+// ---- Core's rendering of an issued document (`file: "render"`) ----
+
+/**
+ * Stores a rendering of a document Core renders, under the run's lease: the bytes under a key of their own
+ * (an issuer's file racing it never shares the object), then, where the document still waits for its file,
+ * `available` with the rendering `rendered`. Where the issuer's own file or a withdrawal got there first, the
+ * rendering is removed again and `skipped`. Answers which of the two it was.
+ */
+export async function storeRenderedPhisBillingFile(task: Pick<PhisBillingRenderTask, "documentId" | "siteId" | "siteKey" | "leaseToken">, rendered: {
+  renderer: string; body: Uint8Array; sha256: string;
+}, listeners: () => readonly string[]): Promise<"rendered" | "skipped"> {
+  const actor: PhisBillingActor = { siteId: task.siteId, addonId: null, actorUserId: null, billingStaff: async () => false, listeners };
+  const before = await readPhisBillingDocument(getPool(), task.siteId, task.documentId);
+  if (!before || before.record.status !== "pending" || before.storageKey) {
+    await finishPhisBillingRenderTask(getPool(), task, { state: "skipped" });
+    return "skipped";
+  }
+  const storageKey = phisBillingRenderedStorageKey(task.siteKey, new Date(before.record.issuedAt).getUTCFullYear(), task.documentId);
+  const stored = await putPhisBillingFile({ siteId: task.siteId, siteKey: task.siteKey, storageKey, contentType: "application/pdf",
+    body: new ReadableStream<Uint8Array>({ start(controller) { controller.enqueue(rendered.body); controller.close(); } }), declared: { byteSize: rendered.body.byteLength, sha256: rendered.sha256 } });
+  const outcome = await withPoolTransaction(getPool(), async db => {
+    const current = await readPhisBillingDocument(db, task.siteId, task.documentId, true);
+    if (!current || current.record.status !== "pending" || current.storageKey) {
+      await finishPhisBillingRenderTask(db, task, { state: "skipped" });
+      return "skipped" as const;
+    }
+    current.storageKey = storageKey;
+    current.record.file = { contentType: "application/pdf", byteSize: stored.byteSize, sha256: stored.sha256 };
+    current.record.status = "available"; current.record.version += 1;
+    await writePhisBillingDocument(db, current);
+    await finishPhisBillingRenderTask(db, task, { state: "rendered", renderer: rendered.renderer });
+    await owe(db, actor, current);
+    await syncPeriodInvoice(db, current);
+    return "rendered" as const;
+  });
+  if (outcome === "skipped") await deletePhisBillingFile(task.siteId, task.siteKey, storageKey, stored.byteSize).catch(() => {});
+  return outcome;
 }

@@ -1817,8 +1817,8 @@ phis entitlement delivery --site demo --entry 1234 --product @acme/domains:ch --
 
 Core keeps the Site's billing documents and number series (`billing:v1`, [PAYMENTS.md](../PAYMENTS.md) section
 16). `phis billing` allows the Add-ons that issue documents, defines number series (the Accounting page
-"Number series" does the same for Admin and Accountant) and lists and retries documents. `--site <site key>`
-is required on every subcommand.
+"Number series" does the same for Admin and Accountant), lists and retries documents, and selects the Site's
+billing renderer. `--site <site key>` is required on every subcommand.
 
 ```bash
 phis billing source list --site demo
@@ -1832,6 +1832,11 @@ phis billing series edit --site demo --id <series id> [--label <text>] [--kinds 
 phis billing series close --site demo --id <series id>
 phis billing documents list --site demo [--failed] [--limit 50]
 phis billing documents retry --site demo --id <document id>
+phis billing renderer show --site demo
+phis billing renderer set --site demo --provider @phis/billing-pdf/renderer [--logo-asset <asset id|none>] [--accent <#rrggbb|none>]
+phis billing renderer probe --site demo
+phis billing renderer clear --site demo
+phis billing renderer retry --site demo --document <document id>
 ```
 
 - `source allow` allows an installed Add-on to issue the kinds named, at most those its manifest declares in
@@ -1845,7 +1850,16 @@ phis billing documents retry --site demo --id <document id>
   `billing.issues`.
 - `documents list` shows the newest documents (`--failed`: those whose fetching from the Provider was given
   up); `documents retry` makes a failed Provider's document `pending` again and starts its collection task
-  over -- the server's job `payments.records.collect` asks the Provider at its next run.
+  over -- the server's job `payments.records.collect` asks the Provider at its next run. A document waiting for
+  its rendering shows the reason of the last failed attempt.
+- `renderer set` selects the installed Add-on that declares the provider key as a billing renderer
+  (`@phis/server/service/billing-renderer`) for documents issued with `file: "render"`: it must be enabled,
+  built for this release's interface and ready on the Site; it is probed at once and the probe recorded
+  (`application/pdf` required). `--logo-asset` names a PNG, JPEG or SVG Asset of the Site's Media library of at
+  most 1 MiB, `--accent` a `#rrggbb` colour; either left out keeps what was set, `none` clears it. `show`
+  prints the selection and every installed renderer; `probe` asks the selected one again; `clear` removes the
+  selection (issuing with `render` is refused from then on, and documents already waiting keep waiting with
+  the reason shown); `retry` asks a waiting document's rendering at the next run of `billing.documents.render`.
 
 ## Tax profiles and rates
 

@@ -4077,3 +4077,42 @@ CREATE TABLE IF NOT EXISTS phis.billing_storage (
   quota_objects INT NULL CHECK (quota_objects >= 0),
   retention_years SMALLINT NOT NULL DEFAULT 10 CHECK (retention_years BETWEEN 1 AND 30)
 );
+
+-- The Site's billing renderer (`@phis/server/service/billing-renderer`, `phis billing renderer set`): the
+-- installed Add-on Core asks for the PDF of a document issued with `file: "render"`; no row, no rendering.
+-- `probe` is the renderer's last `PhisBillingRendererProbe`, asked when it was selected or probed again;
+-- `issue` refuses what it does not cover. `logo_asset_id` and `accent_color` are the Site's branding handed
+-- along (`PhisBillingRenderBranding`); a logo Asset that is deleted is simply not handed any more.
+CREATE TABLE IF NOT EXISTS phis.billing_renderers (
+  site_id SMALLINT PRIMARY KEY REFERENCES phis.sites(id) ON DELETE CASCADE,
+  provider_addon_id VARCHAR(255) NOT NULL REFERENCES phis.server_addons(addon_id) ON DELETE RESTRICT,
+  provider_key VARCHAR(255) NOT NULL,
+  probe JSONB NOT NULL,
+  probed_at TIMESTAMPTZ NOT NULL,
+  logo_asset_id INT NULL REFERENCES phis.media_assets(id) ON DELETE SET NULL,
+  accent_color CHAR(7) NULL CHECK (accent_color ~ '^#[0-9a-f]{6}$'),
+  updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+);
+
+-- Core's rendering of one document issued with `file: "render"` (`PhisBillingDocument.rendering`), done by
+-- the Core job `billing.documents.render` under a lease and asked again until it is done: after 5 and 15
+-- minutes, an hour, six hours, then daily, never given up. `pending` -> `rendered` (the file stored is the
+-- renderer's, `renderer_addon_id` names it) or `skipped` (the issuer attached its own file first, or
+-- withdrew the document). `last_error` is the reason shown to staff while it waits.
+CREATE TABLE IF NOT EXISTS phis.billing_render_tasks (
+  document_id UUID PRIMARY KEY REFERENCES phis.billing_documents(id) ON DELETE CASCADE,
+  site_id SMALLINT NOT NULL REFERENCES phis.sites(id) ON DELETE CASCADE,
+  state VARCHAR(8) NOT NULL DEFAULT 'pending' CHECK (state IN ('pending','rendered','skipped')),
+  renderer_addon_id VARCHAR(255) NULL,
+  attempts INT NOT NULL DEFAULT 0 CHECK (attempts >= 0),
+  next_attempt_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+  last_error VARCHAR(500) NULL,
+  lease_token UUID NULL,
+  lease_until TIMESTAMPTZ NULL,
+  created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+  updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+  CONSTRAINT billing_render_tasks_lease_check CHECK ((lease_token IS NULL) = (lease_until IS NULL)),
+  CONSTRAINT billing_render_tasks_renderer_check CHECK ((state = 'rendered') = (renderer_addon_id IS NOT NULL))
+);
+CREATE INDEX IF NOT EXISTS billing_render_tasks_due_idx
+  ON phis.billing_render_tasks (next_attempt_at) WHERE state = 'pending';

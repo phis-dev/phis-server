@@ -1,15 +1,24 @@
 import type { Pool } from "pg";
 import type { PhisBillingDocumentKind } from "@phis/contracts/billing";
-import { PhisAddonInstallationFlag } from "@phis/contracts/addon";
+import type { PhisAddonManifestV1 } from "@phis/contracts/addon";
+import type { PhisBillingRendererServiceContext, PhisBillingRendererV1 } from "@phis/contracts/billing-renderer";
+import { PHIS_SERVICE_INTERFACE_DIGESTS, PHIS_SERVICE_KINDS, PhisAddonInstallationFlag } from "@phis/contracts/addon";
 
 import {
-  allowPhisBillingSource, denyPhisBillingSource, listPhisBillingDocuments, listPhisBillingSources, readPhisBillingDocument, writePhisBillingDocument,
+  allowPhisBillingSource, deletePhisBillingRenderer, denyPhisBillingSource, listPhisBillingDocuments, listPhisBillingSources, readPhisBillingDocument,
+  readPhisBillingRenderer, recordPhisBillingRendererProbe, retryPhisBillingRenderTask, writePhisBillingDocument, writePhisBillingRenderer,
+  type PhisBillingRendererSelection,
 } from "../db/billing.mts";
 import { retryPhisPaymentRecordTasks } from "../db/payment-records.mts";
 import { closePhisBillingSeriesOf, createPhisBillingSeriesOf, editPhisBillingSeriesOf, listPhisBillingSeriesOf, previewPhisBillingSeriesOf } from "../lib/billing/series.ts";
 import { PHIS_BILLING_KINDS, PhisBillingError } from "../lib/billing/validation.ts";
+import {
+  PHIS_BILLING_RENDERER_PROBE_TIMEOUT_MS, phisBillingRenderLogoGap, readPhisBillingAccentColor, validatePhisBillingRendererProbe,
+} from "../lib/billing/renderer-rules.ts";
 import { withPoolTransaction } from "../lib/db-transaction.ts";
-import { readAddonDesiredState } from "./addons.mts";
+import { digestPhisAddonManifest } from "../lib/addons/manifest.ts";
+import { PHIS_ADDON_FLAG_GLOBALLY_ENABLED, PHI_SITE_SERVER_ADDON_FLAG_REQUESTED_ENABLED } from "../lib/constants/server-addons.ts";
+import { loadInstalledAddonRuntime, readAddonDesiredState } from "./addons.mts";
 
 type Flags = Map<string, string | boolean>;
 
@@ -23,7 +32,12 @@ export const PHIS_BILLING_USAGE = `Use:
   phis billing series edit    --site <site key> --id <series id> [--label <text>] [--kinds <...>] [--sources <@a/b,...>]
   phis billing series close   --site <site key> --id <series id>
   phis billing documents list  --site <site key> [--failed] [--limit <n>]
-  phis billing documents retry --site <site key> --id <document id>`;
+  phis billing documents retry --site <site key> --id <document id>
+  phis billing renderer show  --site <site key>
+  phis billing renderer set   --site <site key> --provider <provider key> [--logo-asset <asset id|none>] [--accent <#rrggbb|none>]
+  phis billing renderer probe --site <site key>
+  phis billing renderer clear --site <site key>
+  phis billing renderer retry --site <site key> --document <document id>`;
 
 function flag(flags: Flags, key: string) {
   const value = flags.get(key);
@@ -49,6 +63,67 @@ function issuers(root: string) {
   return readAddonDesiredState(root).addons
     .filter(addon => (addon.flags & PhisAddonInstallationFlag.Enabled) !== 0 && (addon.manifest.billing?.issues?.length ?? 0) > 0)
     .map(addon => addon.addonId);
+}
+
+const RENDERER_KIND = PHIS_SERVICE_KINDS.billingRenderer;
+
+/** The installed Add-ons that declare a billing renderer, with their provider keys: what `set` may select. */
+function installedRenderers(root: string) {
+  return readAddonDesiredState(root).addons.flatMap(addon => addon.manifest.serviceProviders
+    .filter(entry => entry.serviceKind === RENDERER_KIND)
+    .map(entry => ({ addonId: addon.addonId, providerKey: entry.providerKey, enabled: (addon.flags & PhisAddonInstallationFlag.Enabled) !== 0,
+      interfaceCurrent: entry.interfaceDigest === PHIS_SERVICE_INTERFACE_DIGESTS[RENDERER_KIND] })));
+}
+
+/**
+ * The renderer a provider key names, built for the Site and checked as the tax commands check a source:
+ * installed and enabled, built against this release's interface, enabled and ready on the Site, migrated,
+ * and the artifact's manifest the one recorded. Called with `(null, context)`, as Core's job calls it.
+ */
+async function resolveRenderer(root: string, pool: Pool, providerKey: string, site: { id: number; key: string }) {
+  const installed = readAddonDesiredState(root).addons.find(addon => addon.manifest.serviceProviders.some(entry => entry.serviceKind === RENDERER_KIND && entry.providerKey === providerKey));
+  const descriptor = installed?.manifest.serviceProviders.find(entry => entry.serviceKind === RENDERER_KIND && entry.providerKey === providerKey);
+  if (!installed || !descriptor) throw new Error(`No installed Add-on declares ${providerKey} as a billing renderer.`);
+  if ((installed.flags & PhisAddonInstallationFlag.Enabled) === 0 || descriptor.interfaceDigest !== PHIS_SERVICE_INTERFACE_DIGESTS[RENDERER_KIND]) {
+    throw new Error(`${installed.addonId} is not enabled or was built against another billing renderer interface.`);
+  }
+  const state = (await pool.query<{ flags: number; site_flags: number; configuration_status: string; manifest_digest: string; migration_version: number }>(
+    `SELECT a.flags, a.manifest_digest, a.migration_version, s.flags AS site_flags, s.configuration_status
+     FROM phis.server_addons a JOIN phis.site_server_addons s ON s.addon_id = a.addon_id
+     WHERE a.addon_id = $1 AND s.site_id = $2`, [installed.addonId, site.id])).rows[0];
+  if (!state || !(state.flags & PHIS_ADDON_FLAG_GLOBALLY_ENABLED) || !(state.site_flags & PHI_SITE_SERVER_ADDON_FLAG_REQUESTED_ENABLED)
+    || state.configuration_status !== "ready" || state.manifest_digest !== installed.manifestDigest
+    || state.migration_version < installed.manifest.migrationVersion) throw new Error(`${installed.addonId} is not ready for ${site.key}.`);
+  const { runtime } = await loadInstalledAddonRuntime(root, installed.addonId);
+  if (digestPhisAddonManifest(runtime.manifest as PhisAddonManifestV1) !== installed.manifestDigest) throw new Error(`${installed.addonId} shipped another manifest than the one installed.`);
+  const factory = runtime.serviceFactories?.[descriptor.factoryExport];
+  if (!factory) throw new Error(`${installed.addonId} exports no factory ${descriptor.factoryExport}.`);
+  const context: PhisBillingRendererServiceContext = Object.freeze({ providerId: installed.addonId, providerKey, siteKey: site.key });
+  const renderer = await factory(null, context) as PhisBillingRendererV1 | null;
+  if (!renderer || typeof renderer.probe !== "function" || typeof renderer.render !== "function") throw new Error(`${installed.addonId} answered no billing renderer.`);
+  return { addonId: installed.addonId, renderer };
+}
+
+async function probeRenderer(renderer: PhisBillingRendererV1) {
+  return validatePhisBillingRendererProbe(await renderer.probe({ signal: AbortSignal.timeout(PHIS_BILLING_RENDERER_PROBE_TIMEOUT_MS) }));
+}
+
+/** A Media Asset of the Site that may be its billing logo; `null` for `none`. */
+async function readLogoAsset(pool: Pool, siteId: number, value: string): Promise<number | null> {
+  if (value === "none") return null;
+  const id = Number(value);
+  if (!Number.isSafeInteger(id) || id < 1) throw new Error("--logo-asset is an Asset id or none.");
+  const asset = (await pool.query<{ content_type: string; bytes: string | null }>("SELECT content_type, bytes::text FROM phis.media_assets WHERE site_id = $1 AND id = $2",
+    [siteId, id])).rows[0];
+  if (!asset) throw new Error(`Asset ${id} is not in this Site's Media library.`);
+  const gap = phisBillingRenderLogoGap({ contentType: asset.content_type, bytes: asset.bytes === null ? null : Number(asset.bytes) });
+  if (gap) throw new Error(gap);
+  return id;
+}
+
+function describeRenderer(selection: PhisBillingRendererSelection) {
+  return [`${selection.providerKey} (${selection.providerAddonId})`, `probe ${JSON.stringify(selection.probe)} at ${selection.probedAt}`,
+    `logo ${selection.logoAssetId ?? "none"}  accent ${selection.accentColor ?? "none"}`];
 }
 
 /** What `phis billing ...` does, as data plus the lines to print. Refusals of `billing:v1` read as errors. */
@@ -133,7 +208,8 @@ async function run(root: string, pool: Pool, words: readonly string[], flags: Fl
       const documents = page.documents.map(document => document.record);
       return { data: { site: selected.key, documents },
         lines: documents.length ? documents.map(document => `${document.id}  ${document.issuedAt}  ${document.kind}  ${document.number ?? "-"}  ${document.status}`
-          + `  ${document.issuer.name}  ${document.total.currency} ${document.total.minor}  ${document.reference}  ${document.label}`) : ["No documents."] };
+          + `  ${document.issuer.name}  ${document.total.currency} ${document.total.minor}  ${document.reference}  ${document.label}`
+          + (document.rendering?.state === "pending" ? `  rendering: ${document.rendering.error ?? "waiting"}` : "")) : ["No documents."] };
     }
     if (command === "retry") {
       const id = flag(flags, "id");
@@ -150,6 +226,49 @@ async function run(root: string, pool: Pool, words: readonly string[], flags: Fl
         return current.record;
       });
       return { data: { site: selected.key, document }, lines: [`${document.id} is pending again; payments.records.collect asks the Provider at its next run.`] };
+    }
+  }
+
+  if (group === "renderer") {
+    const current = await readPhisBillingRenderer(pool, selected.id);
+    if (command === "show") {
+      const installed = installedRenderers(root);
+      return { data: { site: selected.key, renderer: current, installed },
+        lines: [...(current ? describeRenderer(current) : [`${selected.key} has no billing renderer selected; Core renders nothing.`]),
+          ...installed.map(entry => `installed: ${entry.providerKey} (${entry.addonId})${entry.enabled ? "" : " disabled"}${entry.interfaceCurrent ? "" : " built for another interface"}`)] };
+    }
+    if (command === "set") {
+      const providerKey = flag(flags, "provider");
+      const { addonId, renderer } = await resolveRenderer(root, pool, providerKey, selected);
+      const probe = await probeRenderer(renderer);
+      const logo = optional(flags, "logo-asset");
+      const accent = optional(flags, "accent");
+      const selection = await writePhisBillingRenderer(pool, {
+        siteId: selected.id, providerAddonId: addonId, providerKey, probe,
+        logoAssetId: logo === undefined ? current?.logoAssetId ?? null : await readLogoAsset(pool, selected.id, logo),
+        accentColor: accent === undefined ? current?.accentColor ?? null : accent === "none" ? null : readPhisBillingAccentColor(accent),
+      });
+      return { data: { site: selected.key, renderer: selection }, lines: [`${selected.key} renders billing documents with:`, ...describeRenderer(selection)] };
+    }
+    if (command === "probe") {
+      if (!current) throw new Error(`${selected.key} has no billing renderer selected.`);
+      const { addonId, renderer } = await resolveRenderer(root, pool, current.providerKey, selected);
+      if (addonId !== current.providerAddonId) throw new Error(`${current.providerKey} is now declared by ${addonId}; select it again with set.`);
+      const probe = await probeRenderer(renderer);
+      await recordPhisBillingRendererProbe(pool, selected.id, probe);
+      const selection = (await readPhisBillingRenderer(pool, selected.id))!;
+      return { data: { site: selected.key, renderer: selection }, lines: describeRenderer(selection) };
+    }
+    if (command === "clear") {
+      const removed = await deletePhisBillingRenderer(pool, selected.id);
+      return { data: { site: selected.key, removed },
+        lines: [removed ? `${selected.key} has no billing renderer any more; issuing with file "render" is refused, and what waits for a rendering keeps waiting.`
+          : `No change: ${selected.key} had no billing renderer.`] };
+    }
+    if (command === "retry") {
+      const documentId = flag(flags, "document");
+      if (!await retryPhisBillingRenderTask(pool, selected.id, documentId)) throw new Error("That document waits for no rendering.");
+      return { data: { site: selected.key, documentId }, lines: [`${documentId} is rendered at the next run of billing.documents.render.`] };
     }
   }
   throw new Error(PHIS_BILLING_USAGE);

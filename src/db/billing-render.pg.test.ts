@@ -1,0 +1,279 @@
+import { createHash, randomUUID } from "node:crypto";
+import { readdir, rm } from "node:fs/promises";
+import path from "node:path";
+import { afterAll, beforeAll, describe, expect, it, vi } from "vitest";
+import type { PhisBillingDocumentIssueInput, PhisBillingDocumentKind } from "@phis/contracts/billing";
+import { PhisBillingRendererFlag, type PhisBillingRenderInput, type PhisBillingRendererV1 } from "@phis/contracts/billing-renderer";
+
+import {
+  attachPhisBillingFile, createPhisBillingSeries, issuePhisBillingDocument, readPhisBillingDocumentFile, voidIncompletePhisBillingDocuments,
+  voidPhisBillingDocument, type PhisBillingActor,
+} from "@/lib/billing/documents";
+import { renderDuePhisBillingDocuments, type PhisBillingBrandingReader, type PhisBillingRendererResolver } from "@/lib/billing/render";
+import { PhisBillingError } from "@/lib/billing/validation";
+import { getPhisConfigSync } from "@/lib/config";
+import { allowPhisBillingSource, readPhisBillingDocument, retryPhisBillingRenderTask, writePhisBillingRenderer } from "./billing.mts";
+import { ensureEntitlementSubject } from "./entitlements.mts";
+import { closePhiTestPool, createPhiTestSite, createPhiTestUser, dropPhiTestSites, requirePhiTestDatabase, type PhiTestSite } from "../../test/pg/harness";
+import { billingContent, billingPayment, swissQrPayload } from "../../test/billing-fixtures";
+
+vi.mock("@/lib/addons/event-trigger.ts", () => ({ schedulePhisAddonEventDelivery: vi.fn() }));
+/** Runs once a rendered file is in the store and before Core records it: where an issuer's file can still win. */
+const afterRenderedPut: { run: null | (() => Promise<void>) } = { run: null };
+vi.mock("@/lib/billing/store.ts", async (importOriginal) => {
+  const original = await importOriginal<typeof import("@/lib/billing/store")>();
+  return {
+    ...original,
+    putPhisBillingFile: vi.fn(async (input: Parameters<typeof original.putPhisBillingFile>[0]) => {
+      const stored = await original.putPhisBillingFile(input);
+      if (input.storageKey.endsWith(".rendered") && afterRenderedPut.run) { const run = afterRenderedPut.run; afterRenderedPut.run = null; await run(); }
+      return stored;
+    }),
+  };
+});
+
+const ISSUER = "@pgtest/render-issuer";
+const RENDERER = "@pgtest/render-renderer";
+const PROVIDER_KEY = "@pgtest/render-renderer/pdf";
+const ALL_KINDS: PhisBillingDocumentKind[] = ["invoice", "credit-note", "reminder", "receipt", "confirmation"];
+const listeners = () => [ISSUER];
+const rules = { declaredKinds: ALL_KINDS, mayIssueFor: () => false, payRoutes: [] };
+
+/**
+ * A renderer Add-on as Core reaches it: the resolver hands the job this fake for the selection, and the fake
+ * records every input it is asked with. `fail` makes the next calls throw; `during` runs inside a call (an
+ * issuer attaching its own file while the renderer works).
+ */
+function fakeRenderer() {
+  const calls: PhisBillingRenderInput[] = [];
+  const state = { fail: 0, during: null as null | ((input: PhisBillingRenderInput) => Promise<void>) };
+  const renderer: PhisBillingRendererV1 = {
+    probe: async () => ({ formats: ["application/pdf"], locales: ["de"], flags: PhisBillingRendererFlag.SwissQrBill }),
+    render: async (input) => {
+      calls.push(input);
+      if (state.fail > 0) { state.fail -= 1; throw new Error("The template engine is down."); }
+      if (state.during) await state.during(input);
+      return { contentType: "application/pdf", body: new Uint8Array(Buffer.from(`%PDF-1.7 ${input.document.number}`)), pages: 1 };
+    },
+  };
+  const resolveRenderer: PhisBillingRendererResolver = async (selection) => {
+    expect(selection.providerKey).toBe(PROVIDER_KEY);
+    return { addonId: RENDERER, renderer };
+  };
+  return { calls, state, resolveRenderer };
+}
+
+const readBranding: PhisBillingBrandingReader = async (selection) => ({ logo: null, accentColor: selection.accentColor });
+
+const stream = (bytes: Uint8Array) => new ReadableStream<Uint8Array>({ start(controller) { controller.enqueue(bytes); controller.close(); } });
+const text = async (body: ReadableStream<Uint8Array>) => Buffer.from(await new Response(body).arrayBuffer()).toString("latin1");
+
+describe("billing:v1 documents Core renders through the Site's billing renderer", () => {
+  let site: PhiTestSite;
+  let subject: string;
+  const actor = (): PhisBillingActor => ({ siteId: site.id, addonId: ISSUER, actorUserId: null, billingStaff: async () => false, listeners });
+  const issueInput = (overrides: Partial<PhisBillingDocumentIssueInput> = {}): PhisBillingDocumentIssueInput => ({
+    kind: "invoice", series: "invoice", idempotencyKey: randomUUID(), label: "PhiVoice AI Pro, yearly", subject, reference: "R100",
+    issuedAt: "2026-06-01T10:00:00Z", issuer: { kind: "merchant", name: "Phisys AG", taxId: "CHE-123.456.789 MWST" },
+    content: billingContent({
+      lines: [{ description: "Line", quantity: "1", unit: null, unitMinor: "3600", lineMinor: "3600", taxRate: null, taxCategory: "general", servicePeriod: null }],
+      totals: { net: { currency: "CHF", minor: "3600" }, taxes: [], total: { currency: "CHF", minor: "3600" } }, payment: billingPayment(),
+    }) as PhisBillingDocumentIssueInput["content"],
+    file: "render", ...overrides,
+  });
+  const issue = (overrides: Partial<PhisBillingDocumentIssueInput> = {}) => issuePhisBillingDocument(actor(), issueInput(overrides), rules);
+  const run = (renderer: ReturnType<typeof fakeRenderer>, documentId: string) =>
+    renderDuePhisBillingDocuments({ signal: AbortSignal.timeout(15_000), resolveRenderer: renderer.resolveRenderer, readBranding, listeners, documentId });
+  const read = async (id: string) => (await readPhisBillingDocument(await requirePhiTestDatabase(), site.id, id))!;
+  const refusal = async (work: Promise<unknown>) => { try { await work; } catch (error) { return error instanceof PhisBillingError ? error.code : String(error); } return "accepted"; };
+  const select = async (locales: string[] | undefined = ["de"], flags: number = PhisBillingRendererFlag.SwissQrBill) => writePhisBillingRenderer(await requirePhiTestDatabase(), {
+    siteId: site.id, providerAddonId: RENDERER, providerKey: PROVIDER_KEY, logoAssetId: null, accentColor: "#0a7d5a",
+    probe: { formats: ["application/pdf"], ...(locales ? { locales } : {}), flags },
+  });
+  /** Content paid by a Swiss QR bill: what a renderer prints only where its probe set `SwissQrBill`. */
+  const qrBill = () => ({ ...issueInput().content, payment: { ...billingPayment({ iban: "CH4431999123000889012", referenceType: "qr-reference",
+    reference: "21 00000 00003 13947 14300 09017" }), paymentCode: { scheme: "swiss-qr-bill", payload: swissQrPayload() } } }) as PhisBillingDocumentIssueInput["content"];
+
+  beforeAll(async () => {
+    const pool = await requirePhiTestDatabase();
+    site = await createPhiTestSite("render");
+    await pool.query("UPDATE phis.sites SET time_zone = 'Europe/Zurich' WHERE id = $1", [site.id]);
+    for (const addon of [ISSUER, RENDERER]) {
+      await pool.query(`INSERT INTO phis.server_addons (addon_id, package_name, package_version, server_abi, manifest_digest, release_build_id)
+        VALUES ($1, $1, '0.1.0', '^1', repeat('0', 64), 'pgtest') ON CONFLICT (addon_id) DO NOTHING`, [addon]);
+      await pool.query(`INSERT INTO phis.site_server_addons (site_id, addon_id, configuration_status) VALUES ($1, $2, 'ready')`, [site.id, addon]);
+    }
+    await allowPhisBillingSource(pool, site.id, ISSUER, ALL_KINDS);
+    subject = await ensureEntitlementSubject(pool, site.id, await createPhiTestUser(site));
+    await createPhisBillingSeries(site.id, { key: "invoice", label: "Invoices", template: "RND-{YYYY}-{xxxx}", reset: "yearly",
+      kinds: ["invoice", "credit-note", "reminder"], sources: [ISSUER] }, [ISSUER]);
+  });
+
+  afterAll(async () => {
+    const pool = await requirePhiTestDatabase();
+    // Fixture-only teardown; a document is otherwise removed by its retention only.
+    await pool.query("DELETE FROM phis.billing_documents WHERE site_id = $1 AND corrects_id IS NOT NULL", [site.id]);
+    await pool.query("DELETE FROM phis.billing_documents WHERE site_id = $1", [site.id]);
+    await pool.query("DELETE FROM phis.billing_renderers WHERE site_id = $1", [site.id]);
+    await pool.query("DELETE FROM phis.addon_event_outbox WHERE site_id = $1", [site.id]);
+    const root = getPhisConfigSync().media?.local?.rootDir?.trim();
+    if (root && path.isAbsolute(root)) {
+      const dir = path.join(root, "core", "billing-documents");
+      for (const entry of await readdir(dir).catch(() => [] as string[])) if (entry === site.key) await rm(path.join(dir, entry), { recursive: true, force: true });
+    }
+    await dropPhiTestSites();
+    for (const addon of [ISSUER, RENDERER]) await pool.query("DELETE FROM phis.server_addons WHERE addon_id = $1", [addon]);
+    await closePhiTestPool();
+  });
+
+  it("refuses render without a selected renderer, or for what its probe does not cover, before a number is taken", async () => {
+    expect(await refusal(issue())).toBe("invalid_state");
+    await select(["fr"]);
+    expect(await refusal(issue())).toBe("invalid_state");
+    await select(["de"], 0);
+    expect(await refusal(issue({ content: qrBill() }))).toBe("invalid_state");
+    await select(["de"]);
+    // The refusals took no number: the first document issued is the series' first.
+    const first = await issue();
+    expect(first.number).toBe("RND-2026-0001");
+    expect(first.rendering).toMatchObject({ state: "pending", renderer: null, attempts: 0, error: null });
+  });
+
+  it("renders once per document: the PDF stored as its file, available, the rendering recorded", async () => {
+    const renderer = fakeRenderer();
+    const invoice = await issue({ content: qrBill() });
+    expect((await read(invoice.id)).record).toMatchObject({ status: "pending", rendering: { state: "pending", attempts: 0 } });
+    expect(await run(renderer, invoice.id)).toMatchObject({ claimed: 1, rendered: 1, siteIds: [site.id] });
+    expect(await run(renderer, invoice.id)).toMatchObject({ claimed: 0, rendered: 0 });
+    expect(renderer.calls).toHaveLength(1);
+    const input = renderer.calls[0]!;
+    expect(input).toMatchObject({ locale: "de-CH", timeZone: "Europe/Zurich", branding: { logo: null, accentColor: "#0a7d5a" } });
+    expect(input.document).toMatchObject({ id: invoice.id, kind: "invoice", number: invoice.number, issuedAt: invoice.issuedAt, reference: "R100",
+      total: { currency: "CHF", minor: "3600" }, corrects: null, content: { buyer: { name: "Ada Muster" }, payment: { paymentCode: { scheme: "swiss-qr-bill", payload: swissQrPayload() } } } });
+    const stored = await read(invoice.id);
+    expect(stored.record).toMatchObject({ status: "available", version: invoice.version + 1,
+      rendering: { state: "rendered", renderer: RENDERER, attempts: 1, error: null, nextAttemptAt: null } });
+    expect(stored.storageKey).toMatch(/\.rendered$/u);
+    const expected = `%PDF-1.7 ${invoice.number}`;
+    expect(stored.record.file).toEqual({ contentType: "application/pdf", byteSize: expected.length, sha256: createHash("sha256").update(expected).digest("hex") });
+    const file = await readPhisBillingDocumentFile(actor(), invoice.id);
+    expect(await text(file!.body)).toBe(expected);
+    const pool = await requirePhiTestDatabase();
+    const events = await pool.query("SELECT payload FROM phis.addon_event_outbox WHERE site_id = $1 AND addon_id = $2 AND payload->>'documentId' = $3 ORDER BY id",
+      [site.id, ISSUER, invoice.id]);
+    expect(events.rows.map(row => row.payload.version)).toEqual([1, 2]);
+  });
+
+  it("hands a credit note the invoice it corrects, as printed", async () => {
+    const renderer = fakeRenderer();
+    const invoice = await issue();
+    await run(renderer, invoice.id);
+    const credit = await issue({ kind: "credit-note", correctsId: invoice.id, content: billingContent({
+      lines: [{ description: "Refund", quantity: "1", unit: null, unitMinor: "3600", lineMinor: "3600", taxRate: null, taxCategory: "general", servicePeriod: null }],
+      totals: { net: { currency: "CHF", minor: "3600" }, taxes: [], total: { currency: "CHF", minor: "3600" } },
+    }) as PhisBillingDocumentIssueInput["content"] });
+    await run(renderer, credit.id);
+    expect(renderer.calls[1]!.document).toMatchObject({ kind: "credit-note", corrects: { kind: "invoice", number: invoice.number, issuedAt: invoice.issuedAt } });
+  });
+
+  it("keeps a failed rendering pending with its reason, never voids it for waiting, and renders when asked again", async () => {
+    const renderer = fakeRenderer();
+    renderer.state.fail = 1;
+    const invoice = await issue();
+    expect(await run(renderer, invoice.id)).toMatchObject({ claimed: 1, rendered: 0, waiting: 1 });
+    const waiting = (await read(invoice.id)).record;
+    expect(waiting).toMatchObject({ status: "pending", file: null, rendering: { state: "pending", attempts: 1, error: "The template engine is down." } });
+    expect(Date.parse(waiting.rendering!.nextAttemptAt!)).toBeGreaterThan(Date.now() + 4 * 60_000);
+    // Not due yet: the run leaves it alone.
+    expect(await run(renderer, invoice.id)).toMatchObject({ claimed: 0 });
+    // A day later it is still not voided for waiting; an issuer's own `follows` document of the same age is.
+    const pool = await requirePhiTestDatabase();
+    const follows = await issue({ file: "follows" });
+    await pool.query("UPDATE phis.billing_documents SET created_at = NOW() - INTERVAL '25 hours' WHERE id = ANY($1::uuid[])", [[invoice.id, follows.id]]);
+    await voidIncompletePhisBillingDocuments(listeners);
+    expect((await read(invoice.id)).record.status).toBe("pending");
+    expect((await read(follows.id)).record.status).toBe("voided");
+    expect(await retryPhisBillingRenderTask(pool, site.id, invoice.id)).toBe(true);
+    expect(await run(renderer, invoice.id)).toMatchObject({ claimed: 1, rendered: 1 });
+    expect(renderer.calls).toHaveLength(2);
+    expect((await read(invoice.id)).record).toMatchObject({ status: "available", rendering: { state: "rendered", attempts: 2, error: null } });
+    expect(await retryPhisBillingRenderTask(pool, site.id, invoice.id)).toBe(false);
+  });
+
+  it("lets the issuer's own file win: attached first, Core renders nothing", async () => {
+    const renderer = fakeRenderer();
+    const invoice = await issue();
+    const own = new Uint8Array(Buffer.from("%PDF-1.4 own"));
+    const attached = await attachPhisBillingFile(actor(), { documentId: invoice.id, contentType: "application/pdf", byteSize: own.byteLength,
+      sha256: createHash("sha256").update(own).digest("hex"), body: stream(own) });
+    expect(attached).toMatchObject({ status: "available", rendering: { state: "skipped", nextAttemptAt: null } });
+    expect(await run(renderer, invoice.id)).toMatchObject({ claimed: 0 });
+    expect(renderer.calls).toHaveLength(0);
+    expect(await text((await readPhisBillingDocumentFile(actor(), invoice.id))!.body)).toBe("%PDF-1.4 own");
+  });
+
+  it("lets the issuer's own file win while the renderer works, and removes what was rendered", async () => {
+    const renderer = fakeRenderer();
+    const invoice = await issue();
+    const own = new Uint8Array(Buffer.from("%PDF-1.4 raced"));
+    renderer.state.during = async () => {
+      await attachPhisBillingFile(actor(), { documentId: invoice.id, contentType: "application/pdf", byteSize: own.byteLength,
+        sha256: createHash("sha256").update(own).digest("hex"), body: stream(own) });
+    };
+    expect(await run(renderer, invoice.id)).toMatchObject({ claimed: 1, rendered: 0, skipped: 1 });
+    expect(renderer.calls).toHaveLength(1);
+    const stored = await read(invoice.id);
+    expect(stored.record).toMatchObject({ status: "available", rendering: { state: "skipped" } });
+    expect(stored.storageKey).not.toMatch(/\.rendered$/u);
+    expect(await text((await readPhisBillingDocumentFile(actor(), invoice.id))!.body)).toBe("%PDF-1.4 raced");
+    const root = getPhisConfigSync().media?.local?.rootDir?.trim();
+    if (root && path.isAbsolute(root)) {
+      const year = path.join(root, "core", "billing-documents", site.key, "2026");
+      expect((await readdir(year)).filter(entry => entry.startsWith(invoice.id) && entry.includes(".rendered"))).toEqual([]);
+    }
+  });
+
+  it("removes a rendering already stored where the issuer's file was recorded first", async () => {
+    const renderer = fakeRenderer();
+    const invoice = await issue();
+    const own = new Uint8Array(Buffer.from("%PDF-1.4 first"));
+    const pool = await requirePhiTestDatabase();
+    const usage = async () => (await pool.query<{ bytes: string; objects: number }>("SELECT bytes::text, objects FROM phis.billing_storage WHERE site_id = $1", [site.id])).rows[0];
+    afterRenderedPut.run = async () => {
+      await attachPhisBillingFile(actor(), { documentId: invoice.id, contentType: "application/pdf", byteSize: own.byteLength,
+        sha256: createHash("sha256").update(own).digest("hex"), body: stream(own) });
+    };
+    const before = await usage();
+    expect(await run(renderer, invoice.id)).toMatchObject({ claimed: 1, rendered: 0, skipped: 1 });
+    expect(afterRenderedPut.run).toBeNull();
+    expect((await read(invoice.id)).record).toMatchObject({ status: "available", file: { byteSize: own.byteLength }, rendering: { state: "skipped" } });
+    expect(await text((await readPhisBillingDocumentFile(actor(), invoice.id))!.body)).toBe("%PDF-1.4 first");
+    // The store holds the issuer's file only: the rendering's object and its booking are given back.
+    expect(await usage()).toEqual({ bytes: String(Number(before!.bytes) + own.byteLength), objects: before!.objects + 1 });
+    const root = getPhisConfigSync().media?.local?.rootDir?.trim();
+    if (root && path.isAbsolute(root)) {
+      const year = path.join(root, "core", "billing-documents", site.key, "2026");
+      expect((await readdir(year)).filter(entry => entry.startsWith(`${invoice.id}.rendered`))).toEqual([]);
+    }
+  });
+
+  it("skips the rendering of a document its issuer withdrew", async () => {
+    const renderer = fakeRenderer();
+    const invoice = await issue();
+    const voided = await voidPhisBillingDocument(actor(), { documentId: invoice.id, reason: "wrong buyer" });
+    expect(voided).toMatchObject({ status: "voided", rendering: { state: "skipped" } });
+    expect(await run(renderer, invoice.id)).toMatchObject({ claimed: 0 });
+    expect(renderer.calls).toHaveLength(0);
+  });
+
+  it("waits with the reason shown where the Site's renderer was cleared after issue", async () => {
+    const renderer = fakeRenderer();
+    const invoice = await issue();
+    const pool = await requirePhiTestDatabase();
+    await pool.query("DELETE FROM phis.billing_renderers WHERE site_id = $1", [site.id]);
+    expect(await run(renderer, invoice.id)).toMatchObject({ claimed: 1, waiting: 1 });
+    expect(renderer.calls).toHaveLength(0);
+    expect((await read(invoice.id)).record.rendering).toMatchObject({ state: "pending", attempts: 1, error: expect.stringMatching(/no billing renderer selected/u) });
+    await select();
+  });
+});

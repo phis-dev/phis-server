@@ -1,7 +1,9 @@
+import { randomUUID } from "node:crypto";
 import type { PoolClient } from "pg";
+import type { PhisBillingRendererProbe } from "@phis/contracts/billing-renderer";
 import { PhisSupportTicketStatus } from "@phis/contracts/support";
 import type {
-  PhisBillingDocument, PhisBillingDocumentContent, PhisBillingDocumentKind, PhisBillingNumberedDocumentKind, PhisBillingNumberSeriesReset,
+  PhisBillingDocument, PhisBillingDocumentContent, PhisBillingDocumentKind, PhisBillingDocumentRendering, PhisBillingNumberedDocumentKind, PhisBillingNumberSeriesReset,
   PhisBillingPaymentState, PhisBillingSettlement, PhisBillingSettlementMethod,
 } from "@phis/contracts/billing";
 
@@ -173,6 +175,8 @@ type DocumentRow = {
   void_reason: string | null; retain_until: Date; flags: number; created_at: Date; version: number;
   due_at: Date | null; credited_minor: string; issued_by_subject_id: number | null; issued_by: string | null; written_off_at: Date | null;
   written_off_reason: string | null; written_off_by_subject_id: number | null; written_off_by: string | null; written_off_key: string | null; settlements: SettlementJson[];
+  render_state: PhisBillingDocumentRendering["state"] | null; render_renderer: string | null; render_attempts: number | null; render_error: string | null;
+  render_next_attempt_at: Date | null;
 };
 
 const DOCUMENT_COLUMNS = `d.id::text, d.site_id, d.kind, d.number, d.label, d.issuer_kind, d.issuer_name, d.issuer_tax_id, d.source_kind, d.source_addon_id,
@@ -181,11 +185,14 @@ const DOCUMENT_COLUMNS = `d.id::text, d.site_id, d.kind, d.number, d.label, d.is
   d.presentment_minor::text, d.status, d.content, d.payment_state, d.content_type, d.byte_size::text, d.sha256, d.storage_key, d.idempotency_key, d.request,
   d.void_reason, d.retain_until, d.flags, d.created_at, d.version, d.due_at, d.credited_minor::text, d.issued_by_subject_id, ib.reference AS issued_by,
   d.written_off_at, d.written_off_reason, d.written_off_by_subject_id, wb.reference AS written_off_by, d.written_off_key,
+  rt.state AS render_state, rt.renderer_addon_id AS render_renderer, rt.attempts AS render_attempts, rt.last_error AS render_error,
+  rt.next_attempt_at AS render_next_attempt_at,
   COALESCE((SELECT jsonb_agg(jsonb_build_object('at', s.at, 'minor', s.minor::text, 'method', s.method, 'paymentId', s.payment_id::text,
       'reference', s.reference, 'recordedBy', rb.reference, 'recordedAt', s.recorded_at) ORDER BY s.position)
     FROM phis.billing_settlements s LEFT JOIN phis.entitlement_subjects rb ON rb.id = s.recorded_by_subject_id WHERE s.document_id = d.id), '[]'::jsonb) AS settlements`;
 const DOCUMENT_FROM = `phis.billing_documents d LEFT JOIN phis.entitlement_subjects es ON es.id = d.subject_id
-  LEFT JOIN phis.entitlement_subjects ib ON ib.id = d.issued_by_subject_id LEFT JOIN phis.entitlement_subjects wb ON wb.id = d.written_off_by_subject_id`;
+  LEFT JOIN phis.entitlement_subjects ib ON ib.id = d.issued_by_subject_id LEFT JOIN phis.entitlement_subjects wb ON wb.id = d.written_off_by_subject_id
+  LEFT JOIN phis.billing_render_tasks rt ON rt.document_id = d.id`;
 
 const iso = (value: string) => new Date(value).toISOString();
 
@@ -204,6 +211,10 @@ function documentFromRow(row: DocumentRow): PhisStoredBillingDocument {
       status: row.status,
       file: row.content_type && row.byte_size !== null && row.sha256 ? { contentType: row.content_type, byteSize: Number(row.byte_size), sha256: row.sha256 } : null,
       content: row.content, paymentState: row.payment_state, subject: row.subject,
+      rendering: row.render_state === null ? null : {
+        state: row.render_state, renderer: row.render_renderer, attempts: row.render_attempts ?? 0, error: row.render_error,
+        nextAttemptAt: row.render_state === "pending" ? row.render_next_attempt_at?.toISOString() ?? null : null,
+      },
       consumerAddonId: row.consumer_addon_id, reference: row.reference,
       payment: row.payment_id ? { paymentId: row.payment_id, refundId: row.refund_id } : null,
       subscription: row.subscription_id ? { subscriptionId: row.subscription_id, periodIndex: row.period_index } : null,
@@ -371,10 +382,15 @@ export async function listPhisBillingCorrections(db: Db, siteId: number, documen
   return rows.map(documentFromRow);
 }
 
-/** Issued documents still waiting for their file since before `before`: what the job voids. */
+/**
+ * Issued documents still waiting for their file since before `before`: what the job voids. Never one Core is
+ * still rendering: it waits for its renderer however long that takes.
+ */
 export async function listStalePendingPhisBillingDocuments(db: Db, before: Date, limit: number): Promise<{ siteId: number; id: string }[]> {
-  const { rows } = await db.query<{ site_id: number; id: string }>(`SELECT site_id, id::text FROM phis.billing_documents
-    WHERE status = 'pending' AND source_kind = 'addon' AND created_at < $1 ORDER BY created_at LIMIT $2`, [before, limit]);
+  const { rows } = await db.query<{ site_id: number; id: string }>(`SELECT d.site_id, d.id::text FROM phis.billing_documents d
+    WHERE d.status = 'pending' AND d.source_kind = 'addon' AND d.created_at < $1
+      AND NOT EXISTS (SELECT 1 FROM phis.billing_render_tasks t WHERE t.document_id = d.id AND t.state = 'pending')
+    ORDER BY d.created_at LIMIT $2`, [before, limit]);
   return rows.map(row => ({ siteId: row.site_id, id: row.id }));
 }
 
@@ -498,4 +514,118 @@ export async function readPhisBillingDocumentNumbers(db: Db, siteId: number, ids
   const { rows } = await db.query<{ id: string; number: string | null }>(
     "SELECT id::text, number FROM phis.billing_documents WHERE site_id = $1 AND id = ANY($2::uuid[])", [siteId, [...new Set(ids)]]);
   return new Map(rows.map(row => [row.id, row.number]));
+}
+
+// ---- the Site's billing renderer, and Core's rendering of a document ----
+
+/** The installed renderer a Site prints with (`phis billing renderer set`), its recorded probe and the branding handed along. */
+export type PhisBillingRendererSelection = {
+  siteId: number;
+  providerAddonId: string;
+  providerKey: string;
+  probe: PhisBillingRendererProbe;
+  probedAt: string;
+  logoAssetId: number | null;
+  accentColor: string | null;
+  updatedAt: string;
+};
+
+type RendererRow = { site_id: number; provider_addon_id: string; provider_key: string; probe: PhisBillingRendererProbe; probed_at: Date;
+  logo_asset_id: number | null; accent_color: string | null; updated_at: Date };
+
+const rendererFromRow = (row: RendererRow): PhisBillingRendererSelection => ({ siteId: row.site_id, providerAddonId: row.provider_addon_id,
+  providerKey: row.provider_key, probe: row.probe, probedAt: row.probed_at.toISOString(), logoAssetId: row.logo_asset_id, accentColor: row.accent_color,
+  updatedAt: row.updated_at.toISOString() });
+
+/** The Site's renderer; `null` where none is selected (Core renders nothing). */
+export async function readPhisBillingRenderer(db: Db, siteId: number): Promise<PhisBillingRendererSelection | null> {
+  const { rows } = await db.query<RendererRow>(`SELECT site_id, provider_addon_id, provider_key, probe, probed_at, logo_asset_id, accent_color, updated_at
+    FROM phis.billing_renderers WHERE site_id = $1`, [siteId]);
+  return rows[0] ? rendererFromRow(rows[0]) : null;
+}
+
+/** Selects the Site's renderer with the probe it just answered, replacing a selection there was. */
+export async function writePhisBillingRenderer(db: Db, selection: Omit<PhisBillingRendererSelection, "probedAt" | "updatedAt">): Promise<PhisBillingRendererSelection> {
+  const { rows } = await db.query<RendererRow>(`INSERT INTO phis.billing_renderers (site_id, provider_addon_id, provider_key, probe, probed_at, logo_asset_id, accent_color)
+    VALUES ($1, $2, $3, $4::jsonb, NOW(), $5, $6)
+    ON CONFLICT (site_id) DO UPDATE SET provider_addon_id = EXCLUDED.provider_addon_id, provider_key = EXCLUDED.provider_key, probe = EXCLUDED.probe,
+      probed_at = NOW(), logo_asset_id = EXCLUDED.logo_asset_id, accent_color = EXCLUDED.accent_color, updated_at = NOW()
+    RETURNING site_id, provider_addon_id, provider_key, probe, probed_at, logo_asset_id, accent_color, updated_at`,
+  [selection.siteId, selection.providerAddonId, selection.providerKey, JSON.stringify(selection.probe), selection.logoAssetId, selection.accentColor]);
+  return rendererFromRow(rows[0]!);
+}
+
+/** Records what the selected renderer answered when it was probed again. */
+export async function recordPhisBillingRendererProbe(db: Db, siteId: number, probe: PhisBillingRendererProbe) {
+  await db.query("UPDATE phis.billing_renderers SET probe = $2::jsonb, probed_at = NOW(), updated_at = NOW() WHERE site_id = $1", [siteId, JSON.stringify(probe)]);
+}
+
+/** Removes the Site's selection; documents still waiting for a rendering keep waiting with the reason shown. */
+export async function deletePhisBillingRenderer(db: Db, siteId: number): Promise<boolean> {
+  return ((await db.query("DELETE FROM phis.billing_renderers WHERE site_id = $1", [siteId])).rowCount ?? 0) > 0;
+}
+
+/** One document Core still renders, taken under a lease. */
+export type PhisBillingRenderTask = {
+  documentId: string;
+  siteId: number;
+  siteKey: string;
+  timeZone: string;
+  attempts: number;
+  leaseToken: string;
+};
+
+/** Owes the rendering of a document issued with `file: "render"`, in the issuing transaction. */
+export async function enqueuePhisBillingRenderTask(db: Db, siteId: number, documentId: string) {
+  await db.query("INSERT INTO phis.billing_render_tasks (document_id, site_id) VALUES ($1, $2) ON CONFLICT (document_id) DO NOTHING", [documentId, siteId]);
+}
+
+/**
+ * The renderings whose next attempt has come, each under a lease so a second run leaves it alone; `SKIP
+ * LOCKED` keeps two Instances from waiting on each other. `documentId` takes that one only (the attempt right
+ * after `issue`).
+ */
+export async function claimDuePhisBillingRenderTasks(db: Db, limit: number, leaseSeconds: number, documentId: string | null = null): Promise<PhisBillingRenderTask[]> {
+  const token = randomUUID();
+  const { rows } = await db.query<{ document_id: string; site_id: number; site_key: string; time_zone: string; attempts: number }>(`UPDATE phis.billing_render_tasks t
+    SET lease_token = $1, lease_until = NOW() + make_interval(secs => $2)
+    FROM phis.sites s
+    WHERE s.id = t.site_id AND t.document_id IN (
+      SELECT document_id FROM phis.billing_render_tasks
+      WHERE state = 'pending' AND next_attempt_at <= NOW() AND (lease_until IS NULL OR lease_until <= NOW()) AND ($4::uuid IS NULL OR document_id = $4::uuid)
+      ORDER BY next_attempt_at, document_id LIMIT $3 FOR UPDATE SKIP LOCKED)
+    RETURNING t.document_id::text, t.site_id, s.key AS site_key, s.time_zone, t.attempts`, [token, leaseSeconds, limit, documentId]);
+  return rows.map(row => ({ documentId: row.document_id, siteId: row.site_id, siteKey: row.site_key, timeZone: row.time_zone, attempts: row.attempts,
+    leaseToken: token }));
+}
+
+/**
+ * What became of one attempt, written only by the run that holds the lease. `rendered`: the file stored is
+ * the renderer's. `retry`: asked again at `next`, the reason kept for staff. `skipped`: nothing to render any
+ * more (the issuer's own file, a withdrawn document). Every outcome but `skipped` counts an attempt.
+ */
+export async function finishPhisBillingRenderTask(db: Db, task: Pick<PhisBillingRenderTask, "documentId" | "leaseToken">,
+  outcome: { state: "rendered"; renderer: string } | { state: "retry"; next: Date; error: string } | { state: "skipped" }) {
+  await db.query(`UPDATE phis.billing_render_tasks SET lease_token = NULL, lease_until = NULL, state = $3::text, renderer_addon_id = $4,
+      attempts = attempts + CASE WHEN $3::text = 'skipped' THEN 0 ELSE 1 END, next_attempt_at = COALESCE($5::timestamptz, next_attempt_at),
+      last_error = $6, updated_at = NOW()
+    WHERE document_id = $1::uuid AND lease_token = $2`,
+  [task.documentId, task.leaseToken, outcome.state === "retry" ? "pending" : outcome.state, outcome.state === "rendered" ? outcome.renderer : null,
+    outcome.state === "retry" ? outcome.next : null, outcome.state === "retry" ? outcome.error.slice(0, 500) : null]);
+}
+
+/**
+ * Ends a rendering that is still pending without one, whoever holds its lease: the issuer attached its own
+ * file or withdrew the document. In the caller's transaction; a run still rendering finds it settled.
+ */
+export async function skipPhisBillingRenderTask(db: Db, documentId: string) {
+  await db.query(`UPDATE phis.billing_render_tasks SET state = 'skipped', lease_token = NULL, lease_until = NULL, updated_at = NOW()
+    WHERE document_id = $1::uuid AND state = 'pending'`, [documentId]);
+}
+
+/** Asks a pending rendering again now (`phis billing renderer retry`); `false` where the document has none pending. */
+export async function retryPhisBillingRenderTask(db: Db, siteId: number, documentId: string): Promise<boolean> {
+  const { rowCount } = await db.query(`UPDATE phis.billing_render_tasks SET next_attempt_at = NOW(), updated_at = NOW()
+    WHERE site_id = $1 AND document_id::text = $2 AND state = 'pending'`, [siteId, documentId]);
+  return (rowCount ?? 0) > 0;
 }

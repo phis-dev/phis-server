@@ -31,6 +31,11 @@ export function phisBillingStorageKey(siteKey: string, year: number, documentId:
   return `core/billing-documents/${siteKey}/${year}/${documentId}`;
 }
 
+/** The key of a file Core rendered: its own, so an issuer's file attached at the same moment never shares the object. */
+export function phisBillingRenderedStorageKey(siteKey: string, year: number, documentId: string) {
+  return `${phisBillingStorageKey(siteKey, year, documentId)}.rendered`;
+}
+
 /**
  * Streams a file into the store, hashing and counting it, and books it. `declared` (an issuer's attached
  * PDF) must match what arrives in size and digest; without it (a Provider's file) the bytes are what they
