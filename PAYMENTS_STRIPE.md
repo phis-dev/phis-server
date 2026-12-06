@@ -99,9 +99,10 @@ The Stripe adapter establishes the authenticated account identity and mode throu
 responses, rather than accepting an account id supplied by a browser. A successful probe does not
 prove that the configured webhook endpoint is reachable; the sandbox notification test does that.
 
-Credential bundle slots for Stripe are `apiKey` and `webhookSecret`. Each slot references a declared
-secret of `@phis/stripe` on that Site. Distinct named secrets allow several profiles of the same
-Provider. No API key, webhook secret or payment token is a CLI argument or profile export. Secret
+Credential bundle slots for Stripe are `apiKey` and `webhookSecret`. Each slot references a secret
+of the Site that the operator names per profile, so the manifest of `@phis/stripe` declares no `secrets`
+(`secrets: []`): the Add-on reads nothing through `secrets:v1`, and Core hands the profile's references to
+the adapter's `readCredentials()`. Distinct named secrets allow several profiles of the same Provider. No API key, webhook secret or payment token is a CLI argument or profile export. Secret
 values enter through the existing protected secret-write mechanism. The adapter's bound
 `readCredentials()` resolves only that profile's validated references.
 
@@ -174,16 +175,11 @@ operation's idempotency key with `-customer` appended and the payment id in its 
 `customerEmail`, `name`, and `address` with `country`, `postal_code`, `state` (the region), `city`, `line1`
 and `line2`, each part that is `null` left out. The Session passes it as `customer` and therefore neither
 `customer_email` nor `customer_creation`, which Stripe refuses beside it; a stored method is attached to that
-Customer and read from the Session's `customer` as before. Under Managed Payments no `customer_update` is
-sent (Stripe refuses `address` and `name` there): in the sandbox on 2026-12-01 a complete address stood as
-given and was taxed by at once, a country alone stayed open and could be changed. Under Stripe Tax the
-Session sends `customer_update: { address: "auto", name: "auto" }`: with `billing_address_collection:
-"required"` Stripe documents `auto` as calculating "taxes using the collected billing address" and `never` as
-using the Customer's saved one (docs.stripe.com/tax/checkout/page, "Calculate tax for existing customers"),
-so the tax follows what the customer finally entered and `customer_details` reports; `name: "auto"` keeps a
-business name entered with a tax id (docs.stripe.com/tax/checkout/tax-ids, "Existing customers"). Untaxed,
-no `customer_update` is sent. The stated `taxIds` are not passed, since a Customer with a saved tax id hides
-the page's tax id field.
+Customer and read from the Session's `customer` as before. No `customer_update` is sent under any
+policy: Managed Payments refuses `address` and `name` there (in the sandbox on 2026-12-01 a complete address
+stood as given and was taxed by at once, a country alone stayed open and could be changed), and under
+`stated` the tax was calculated for the customer as stated. No address is asked for outside Managed
+Payments (`billing_address_collection` is not set). The stated `taxIds` are not passed.
 
 Without `pricing.customer` (the fixed-total policy, or a line-item policy that states none) a create that
 carries `customerEmail` sets the Session's `customer_email`, so the page's e-mail field starts from it, and
@@ -390,35 +386,57 @@ implied by this implementation design.
 
 ## 8. Pricing policy mapping
 
-The policy's `basis:tax` is written into the Session's and the PaymentIntent's metadata so that an
-observation can read the Session's totals without the stored command. The adapter advertises
-`pricing: { bases: ["final", "net"], tax: ["none", "provider", "merchant-of-record"], maxDiscounts: 1,
-promotionCodes: "alone", flags: CollectsCustomerDetails | CollectsTaxIds | TakesCustomerDetails, merchantOfRecord }` on every method that
-Managed Payments admits (TWINT and stored methods state `merchantOfRecord: null`): one
-Checkout Session carries one coupon, which is either the stated discount or the customer's promotion
+Current mapping of `@phis/stripe` (phis-contracts 0.10); its README is the detailed reference. The
+policy's `basis:tax` is written into the Session's and the PaymentIntent's metadata so that an
+observation can read the Session's totals without the stored command. Tax handling is one of `none`,
+`stated` and `merchant-of-record`; there is no handling in which Stripe Tax calculates the merchant's tax
+in the checkout, and `automatic_tax` is on exactly under Managed Payments. The adapter advertises
+`pricing: { bases: ["final", "net"], tax: ["none", "stated", "merchant-of-record"], maxDiscounts: 1,
+promotionCodes: "alone", flags: CollectsCustomerDetails | TakesCustomerDetails, merchantOfRecord }` on every
+method that Managed Payments admits (TWINT states tax `none` and `stated` and `merchantOfRecord: null`):
+one Checkout Session carries one coupon, which is either the stated discount or the customer's promotion
 code, and a create that asks for both is refused with `method_unavailable` before any Stripe call.
+`CollectsTaxIds` is not declared: no page collects a tax id. Under `stated` Core validated it, and under
+`merchant-of-record` Managed Payments leaves tax id collection out.
 `merchantOfRecord` states Managed Payments' reach as Stripe documents it: the countries of its tax
 coverage (docs.stripe.com/payments/managed-payments/tax-compliance, cross-border list), the categories
-`digital-goods` and `digital-service`, and `businessTaxIds: ["charge"]` -- Managed Payments takes VAT id
-collection out of the Session and documents no reverse charge, so a business pays the price and reclaims
-the tax from Stripe's invoice.
+`digital-goods` and `digital-service`, and `businessTaxIds: ["charge"]` -- a business pays the price and
+reclaims the tax from Stripe's invoice. A create for a customer outside those countries is refused with
+`method_unavailable` before Stripe is called.
 
 Create, line-item policy:
 
-- one `line_items[]` entry per line with `quantity`, `unit_amount`, and under tax handling other than
-  `none` a `tax_behavior` of `inclusive` for `basis: "final"` and `exclusive` for `net`, plus the
-  product tax code of the table below;
-- `shipping_options` with one fixed-amount `shipping_rate_data` for the policy's shipping line, taxed
-  with `txcd_92010001` under the same behaviour;
-- the stated discount as an `amount_off` Coupon created under the create operation's idempotency key
-  with the discount's reference in its metadata, applied through `discounts[]`;
-  `allow_promotion_codes` is true exactly under `promotionCodes: "provider"`;
-- `automatic_tax.enabled` when tax handling is not `none`, then `billing_address_collection:
-  "required"`; under `provider` also `tax_id_collection` with `customer_creation: "always"`, or with the
-  stated customer's Customer and `customer_update` (above), so a business customer's VAT id reaches the
-  calculation for reverse charge;
-- `managed_payments.enabled` under `merchant-of-record`, admitted only when every line is a
-  `digital-goods` or `digital-service` category, since Managed Payments sells digital products only.
+- one `line_items[]` entry per line with `quantity` and `unit_amount`; under `merchant-of-record` also
+  `tax_behavior` (`inclusive` for `basis: "final"`, `exclusive` for `net`) and the product tax code of the
+  table below; under `none` and `stated` no tax code or `tax_behavior` is sent;
+- `shipping_options` with one fixed-amount `shipping_rate_data` for the policy's shipping line, taxed with
+  `txcd_92010001` under the same behaviour only under `merchant-of-record`;
+- the stated discount as an `amount_off` Coupon created under the create operation's idempotency key with
+  the discount's reference in its metadata, applied through `discounts[]`; `allow_promotion_codes` is true
+  exactly under `promotionCodes: "provider"`;
+- `automatic_tax: { enabled: false }` outside Managed Payments; under `merchant-of-record`
+  `automatic_tax.enabled`, `billing_address_collection: "required"` and `managed_payments.enabled`,
+  admitted only when every line is a `digital-goods` or `digital-service` category, since Managed Payments
+  sells digital products only. No `tax_id_collection` and no `customer_update` is ever sent.
+
+**Under `stated`** Core calculated the tax through `taxes:v1` before the payment and hands the Provider its
+tax additions as `statedTaxes` on `create` and `charge` (`null` under every other handling; anything else is
+refused with `invalid_input`). Stripe calculates nothing; each addition is charged and reported exactly as
+given -- a merchant's `tax` addition, `Inclusive` exactly on gross prices:
+
+- `net`: each stated tax with a non-zero amount is a line item of its own (`quantity: 1`, its label, its
+  amount) on top of the policy's lines; base amount = subtotal + shipping - stated discount - the stated
+  tax lines, total = Stripe's `amount_total`;
+- `final`: the lines already hold the tax, and `custom_text.submit.message` names it beside the pay button;
+  base amount = subtotal + shipping - stated discount = total.
+
+The additions are kept in the Session's (and the PaymentIntent's) metadata, one JSON object per key
+`phis_tax_0`, `phis_tax_1`, ... (at most 40; one value at most 500 characters, else `method_unavailable`),
+and the observation reports them from there; a tax Stripe calculated on such a Session, or a stated tax it
+cannot read back, is an inconsistency. A Session carries at most 100 line items, the stated tax lines
+included. Core 0.10.0 refuses `stated` (`tax_unavailable`) until `taxes:v1` exists. Every hosted page
+reports the card's issuing country as the totals' `instrumentCountry`, `null` for TWINT and before a charge
+exists; it is location evidence for the tax transaction and decides nothing.
 
 **Under Managed Payments** (`merchant-of-record`) Stripe refuses three things the other policies send,
 found by test-mode requests on 2026-11-27 and followed by phis-stripe 84924fb:
@@ -435,17 +453,36 @@ found by test-mode requests on 2026-11-27 and followed by phis-stripe 84924fb:
   without `PartialCapture`, Core lists no such method for a manual capture, and a create with manual capture
   is refused with `method_unavailable` before Stripe is called.
 
-TWINT stays excluded under Managed Payments; every other policy sends the Session as before. What else the
-adapter declares per policy in 0.9 -- `collection` (`automatic` where it stores, `paymentRequest` wherever it
-has a checkout), `currency` with the settlement currencies read from the account's payout accounts and
-`SettlementRecords`, `documents` with the issuer per policy, and `listDocuments`, `fetchDocument` and
-`observeSettlements` -- is the phis-stripe side of the same round (the Shop's PLANS.md, sections 5.6, 10 and
-11.3).
+TWINT stays excluded under Managed Payments; every other policy sends the Session as before.
+
+**Reach.** Every method states `features.reach` (`PhisPaymentMethodReach`) in the probed currency, from
+Stripe's documentation, since no Stripe API lists it; a currency the adapter does not charge (the ISO
+three-decimal ones) gets no method at all. `card` and the provider-managed selection: `customerCountries:
+null`, `minMinor` Stripe's minimum charge for the currency, only where the account settles in the probed
+currency (`null` otherwise, and for a converted currency or one Stripe lists no minimum for), `maxMinor` the
+12-digit card amount in Core's minor units. `twint`: `customerCountries: ["CH"]`, `minMinor: "50"`,
+`maxMinor: "500000"`. Under `merchant-of-record` `merchantOfRecord.countries` applies besides. Core offers a
+method only for an amount its reach takes, and a create outside it is refused here as well.
+
+**Stored-charge declarations.** The card declares `stored: { setup: ["with-payment", "alone"],
+chargeResult: "notified", flags: Expires, perPayer: "many" }`; a charge without the customer carries one
+amount (`final` or `net`, tax `none` or `stated`, no stated discount, no promotion code), and nothing is
+stored under `merchant-of-record`, where Stripe keeps no method. TWINT declares `stored: null`. `collection`:
+`automatic` on the card where it stores and the policy is one a stored charge carries, `paymentRequest` on
+every method with a checkout for every interval unit without `maxDays`, `providerManaged: null` (Stripe runs
+no schedule for phis). Core compares a subscription's interval with these declarations
+(`phisPaymentMethodCollects`), at creation and on a change of terms.
+
+Besides these, per policy the adapter declares `currency` with the settlement currencies read from the
+account's payout accounts and `SettlementRecords`, `documents` with the issuer per policy, and implements
+`listDocuments`, `fetchDocument` and `observeSettlements` (the Shop's PLANS.md, sections 5.6, 10 and 11.3).
+
+These codes matter only under Managed Payments, which sells `digital-goods` and `digital-service` alone.
 
 | Category | Stripe product tax code |
 | --- | --- |
 | `general` | `txcd_99999999` (General - Tangible Goods) |
-| `reduced-goods` | none; the consumer sets the exact code in `providerTaxCodes` |
+| `reduced-goods` | `txcd_40040000` (Food for Non-Immediate Consumption); other goods: the consumer sets the exact code in `providerTaxCodes` |
 | `digital-goods` | `txcd_10000000` (General - Electronically Supplied Services) |
 | `digital-service` | `txcd_10103001` (Software as a service, business use) |
 | `service` | `txcd_20030000` (General - Services) |
@@ -454,23 +491,23 @@ has a checkout), `currency` with the settlement currencies read from the account
 
 Observe: the Session is retrieved with `total_details.breakdown` expanded. The base amount is
 `amount_subtotal` plus `amount_shipping` minus the discounts whose coupon metadata names a stated
-reference. Each `breakdown.taxes` entry becomes a `tax` addition with the rate's display name,
-percentage, country and state, the `Inclusive` bit from the rate and `collectedBy: "provider"` when the
-Session has Managed Payments enabled; an enabled calculation without any rate reports one zero tax
-addition labelled "Not collecting". `shipping_cost.amount_subtotal` becomes the `shipping` addition with `Inclusive`
+reference. Under `merchant-of-record` each `breakdown.taxes` entry becomes a `tax` addition with the rate's
+display name, percentage, country and state, the `Inclusive` bit from the rate and `collectedBy: "provider"`;
+an enabled calculation without any rate reports one zero tax addition labelled "Not collecting". Under
+`stated` the tax additions are read from the metadata (`phis_tax_*`) as `collectedBy: "merchant"`, and under
+`none` the Session carries no tax. `shipping_cost.amount_subtotal` becomes the `shipping` addition with `Inclusive`
 addition. Each `breakdown.discounts` entry becomes a `discount` addition whose `code` is the stated
 reference or, for a customer code, the promotion code's `code` (retrieved by id when not expanded).
 `customer_details.address` (`country`, `postal_code`, `state`, `line1`, `line2`, `city`),
 `customer_details.name` and `tax_ids` fill the customer details; a part the page did not collect, or
 left empty, is `null`. Totals are `null` while
-`automatic_tax.status` is `requires_location_inputs`; a `failed` calculation is an availability
+`automatic_tax.status` is `requires_location_inputs` (Managed Payments); a `failed` calculation is an availability
 failure. Under the fixed-total policy any tax, discount or shipping on the Session is an
 inconsistency. The adapter checks that `amount_total` equals the base amount plus exclusive tax minus
 customer-code discounts, and the PaymentIntent amount equals `amount_total`; captured and authorized
 funds are compared to the total. Refund observations report no additions.
 
-Before a Site relies on a taxed policy: Stripe Tax needs the merchant's origin address and a tax
-registration per jurisdiction in the Dashboard, otherwise every calculation returns zero tax with
-`not_collecting`. Managed Payments needs the account's eligibility review. The unit tests run against
+Before a Site relies on a taxed policy: under `stated` the tax comes from Core (`taxes:v1`) and Stripe
+needs nothing; Managed Payments needs the account's eligibility review. The unit tests run against
 recorded Sessions for the fixed, net, Managed Payments and promotion-code cases; a sandbox run per
 policy is listed in [TODOS.md](./TODOS.md).
