@@ -35,8 +35,11 @@
       of the installed version replaces it too, rather than landing beside it with a product code of its own.
     -->
     <!--
-      The old version is removed inside this installation's transaction (afterInstallInitialize), after the
-      stage services are stopped and before the new files go in; a failed upgrade restores it.
+      The old version is removed inside this installation's transaction (afterInstallInitialize), before the
+      new files go in; a failed upgrade restores it. Windows Installer refuses any action that writes to the
+      script between InstallInitialize and RemoveExistingProducts (error 2613), so this package's own
+      StopPhisServices comes after it: on an upgrade the old version's removal stops the services first, by
+      its own StopPhisServices, before it removes its files.
     -->
     <MajorUpgrade
       Schedule="afterInstallInitialize"
@@ -58,7 +61,9 @@
 
         RollbackStartPhisServices  rollback of the stop: a failed install, upgrade or uninstall starts again
                                    what was stopped, on the files the rollback restored
-        StopPhisServices           before RemoveExistingProducts and before any file changes: stops every
+        StopPhisServices           before any file changes; in an upgrade, in the old version's removal,
+                                   then once more, finding nothing running, after RemoveExistingProducts in
+                                   the new version (a stop adds to the record, never clears it): stops every
                                    running stage service and records it (HKLM\SOFTWARE\Phisys\phis\Installer).
                                    A service that does not stop within 60 s fails the install, which then
                                    rolls back, with the service named in the log: files it holds cannot be
@@ -69,13 +74,13 @@
                                    registered with their stages, whose node.exe is gone; `phis install` after
                                    a new install enables and starts the stage's service again.
 
-      NOT UPGRADINGPRODUCTCODE: an old version removed by an upgrade runs none of them; the upgrading
-      installation has stopped the services already and starts them when its files are in place.
+      NOT UPGRADINGPRODUCTCODE: an old version removed by an upgrade runs only the stop and its rollback,
+      neither disables nor starts; the upgrading installation starts the services when its files are in place.
     -->
     <PropertyRef Id="PhisServicesStopCommand" />
-    <SetProperty Id="RollbackStartPhisServices" Sequence="execute" Before="RollbackStartPhisServices" Condition="NOT UPGRADINGPRODUCTCODE"
+    <SetProperty Id="RollbackStartPhisServices" Sequence="execute" Before="RollbackStartPhisServices"
       Value="&quot;[System64Folder]WindowsPowerShell\v1.0\powershell.exe&quot; -NoLogo -NoProfile -NonInteractive -ExecutionPolicy Bypass -EncodedCommand [PhisServicesStartCommand]" />
-    <SetProperty Id="StopPhisServices" Sequence="execute" Before="StopPhisServices" Condition="NOT UPGRADINGPRODUCTCODE"
+    <SetProperty Id="StopPhisServices" Sequence="execute" Before="StopPhisServices"
       Value="&quot;[System64Folder]WindowsPowerShell\v1.0\powershell.exe&quot; -NoLogo -NoProfile -NonInteractive -ExecutionPolicy Bypass -EncodedCommand [PhisServicesStopCommand]" />
     <SetProperty Id="StartPhisServices" Sequence="execute" Before="StartPhisServices" Condition="NOT UPGRADINGPRODUCTCODE AND NOT (REMOVE~=&quot;ALL&quot;)"
       Value="&quot;[System64Folder]WindowsPowerShell\v1.0\powershell.exe&quot; -NoLogo -NoProfile -NonInteractive -ExecutionPolicy Bypass -EncodedCommand [PhisServicesStartCommand]" />
@@ -88,8 +93,8 @@
     <CustomAction Id="DisablePhisServices" BinaryRef="Wix4UtilCA_X64" DllEntry="WixQuietExec" Execute="deferred" Impersonate="no" Return="ignore" HideTarget="yes" />
 
     <InstallExecuteSequence>
-      <Custom Action="RollbackStartPhisServices" Before="StopPhisServices" Condition="NOT UPGRADINGPRODUCTCODE" />
-      <Custom Action="StopPhisServices" Before="RemoveExistingProducts" Condition="NOT UPGRADINGPRODUCTCODE" />
+      <Custom Action="RollbackStartPhisServices" Before="StopPhisServices" />
+      <Custom Action="StopPhisServices" After="RemoveExistingProducts" />
       <Custom Action="StartPhisServices" Before="InstallFinalize" Condition="NOT UPGRADINGPRODUCTCODE AND NOT (REMOVE~=&quot;ALL&quot;)" />
       <Custom Action="DisablePhisServices" Before="InstallFinalize" Condition="NOT UPGRADINGPRODUCTCODE AND REMOVE~=&quot;ALL&quot;" />
     </InstallExecuteSequence>
