@@ -20,9 +20,18 @@ export type PhiCaddySiteInput = {
   maxBodySize?: string | null;
 };
 
+/**
+ * Names no public authority issues for, which Caddy serves from its own local authority instead. The
+ * ACME email is left out for them: a site's `tls <email>` asks for ACME explicitly, and Caddy would then
+ * retry a certificate it can never get.
+ */
+export function isPhiCaddyInternalHost(host: string) {
+  return /(?:^|\.)(?:localhost|local|internal|home\.arpa)$/iu.test(host);
+}
+
 export function renderCaddySiteBlock(input: PhiCaddySiteInput) {
   const lines = [`${input.tls ? input.host : `http://${input.host}`} {`];
-  if (input.tls && input.email) lines.push(`\ttls ${input.email}`);
+  if (input.tls && input.email && !isPhiCaddyInternalHost(input.host)) lines.push(`\ttls ${input.email}`);
   if (input.maxBodySize) {
     lines.push("\trequest_body {", `\t\tmax_size ${input.maxBodySize}`, "\t}");
   }

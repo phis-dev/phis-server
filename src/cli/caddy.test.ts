@@ -58,6 +58,17 @@ describe("Caddy's site file", () => {
     expect(tls).not.toContain("letsencrypt");
   });
 
+  it("leaves the ACME email out for a name only Caddy's local authority can certify", () => {
+    const local = renderPhiServerProxyConfig({ kind: "caddy", domain: "phis.localhost", tls: true, ports: [5301], email: "ops@example.com" });
+    expect(local).toMatch(/^phis\.localhost \{$/mu);
+    expect(local).not.toContain("\ttls ");
+    for (const host of ["box.local", "api.corp.internal", "nas.home.arpa"]) {
+      expect(renderPhiServerProxyConfig({ kind: "caddy", domain: host, tls: true, ports: [5301], email: "ops@example.com" })).not.toContain("\ttls ");
+    }
+    expect(renderPhiServerProxyConfig({ kind: "caddy", domain: "localhost.example.com", tls: true, ports: [5301], email: "ops@example.com" }))
+      .toContain("\ttls ops@example.com");
+  });
+
   it("is taken in by one import line, added once and with the rest of the main Caddyfile kept", () => {
     const linux = resolvePhiCaddyLayout("linux");
     expect(renderPhiCaddyImport(linux)).toBe("import /etc/caddy/Caddyfile.d/*.caddyfile");
