@@ -434,7 +434,8 @@ The additions are kept in the Session's (and the PaymentIntent's) metadata, one 
 `phis_tax_0`, `phis_tax_1`, ... (at most 40; one value at most 500 characters, else `method_unavailable`),
 and the observation reports them from there; a tax Stripe calculated on such a Session, or a stated tax it
 cannot read back, is an inconsistency. A Session carries at most 100 line items, the stated tax lines
-included. Core 0.10.0 refuses `stated` (`tax_unavailable`) until `taxes:v1` exists. Every hosted page
+included. Core checks what is read back against what it stated and keeps the stated tax once (PAYMENTS.md
+section 12); it records the tax itself at capture. Every hosted page
 reports the card's issuing country as the totals' `instrumentCountry`, `null` for TWINT and before a charge
 exists; it is location evidence for the tax transaction and decides nothing.
 

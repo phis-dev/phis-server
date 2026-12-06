@@ -1843,6 +1843,10 @@ phis tax rates import --site demo --profile rates --source tedb --preset eu-oss 
 
 phis tax journal --site demo [--profile rates] [--from 2026-01-01] [--to 2026-03-31] [--test]
 phis tax report --site demo --from 2026-01-01 --to 2026-03-31 [--profile rates] [--csv]
+
+# The tax Core records for payments under stated: failed (default) or pending recordings, and Retry.
+phis tax recordings --site demo [--state failed|pending|done] [--limit 100]
+phis tax recordings retry --site demo --payment <payment id> [--refund <refund id> | --capture]
 ```
 
 - `profile add|set` takes a JSON file `{ key, providerKey, mode, homeCountry, credentialReferences? }`. A tax
@@ -1867,3 +1871,8 @@ phis tax report --site demo --from 2026-01-01 --to 2026-03-31 [--profile rates] 
   proposed` lists them. `rates import` shows a preset's rows and writes them only with `--yes`.
 - `journal` lists live transactions newest first (`--test` the test ones); `report` sums the live ledger per
   profile, jurisdiction, rate, currency and taxability, sales and reversals apart, in the sale's currency.
+- `recordings` lists the `tax` record tasks of payments under `stated` (PAYMENTS.md section 15): the sale Core
+  records at a capture, a refund's reversal. A task fails at once when the engine refused (`last_error` names
+  the code) and after 14 days when a tax service never answered. `retry` starts the payment's failed ones (or
+  only the capture's, `--capture`, or one refund's) again; the server's `payments.records.collect` records them
+  at its next run, under a new attempt, posted when the capture or refund happened.

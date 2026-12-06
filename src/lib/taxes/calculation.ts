@@ -190,6 +190,27 @@ export function splitPhisTaxReversal(
   });
 }
 
+/**
+ * A refund's money over what is left of a sale's lines (design/TAXES.md section 11: "absent means in proportion
+ * to the refunded money over the lines"): `minor` spread by largest remainder in proportion to what each line
+ * still holds, tax included, as the line amounts `splitPhisTaxReversal` takes. A refund of everything left, or
+ * more (a credit note without money back took part of it), is `all`.
+ */
+export function phisTaxProportionalReversal(
+  sale: readonly PhisTaxCalculationLine[], basis: PhisPaymentPricingBasis, reversed: PhisTaxReversed, minor: bigint,
+): "all" | { reference: string; minor: string }[] {
+  const left = sale.map(line => {
+    const done = reversed.get(line.reference) ?? { amount: BigInt(0), tax: BigInt(0) };
+    const amount = BigInt(line.amountMinor) - done.amount;
+    const tax = BigInt(line.taxMinor) - done.tax;
+    return basis === "final" ? amount : amount + tax;
+  });
+  const total = left.reduce((sum, value) => sum + value, BigInt(0));
+  if (minor >= total) return "all";
+  const shares = spreadPhisTaxAmount(minor, left);
+  return sale.flatMap((line, index) => (shares[index]! > BigInt(0) ? [{ reference: line.reference, minor: shares[index]!.toString() }] : []));
+}
+
 /** The rate a line carries, in thousandths, for the ledger; `null` where it carries none. */
 export function phisTaxLineRateMilli(line: PhisTaxCalculationLine): number | null {
   return line.rate === null ? null : parsePhisTaxRate(line.rate);

@@ -1,15 +1,15 @@
 # Taxes: `taxes:v1`
 
-**Status: stage A built (2026-12-06), not released.** The design, its reasons and the owner's decisions are
-[design/TAXES.md](./design/TAXES.md); this document states what Core does. The types are
+**Status: stages A and B built (2026-12-06), not released.** The design, its reasons and the owner's
+decisions are [design/TAXES.md](./design/TAXES.md); this document states what Core does. The types are
 `@phis/contracts/taxes` (phis-contracts 0.10.0, `src/taxes.ts`), which is the contract: they are not copied
 here. Built: tax profiles and grants, Core's rates engine, the rate table with its change log and rate
 sources, `calculate`, `record`, `reverse`, `validateTaxId` at the level `format`, the reads, the ledger and the
-report, and `phis tax`. **Not built yet:** payments under `stated` (design section 11 -- a payment, stored
-charge or subscription under `stated` is still refused with `tax_unavailable`, `taxTransactionId` stays
-`null`, and a billing document cannot name a tax transaction yet), registry checks of tax ids (VIES, the Swiss
-UID register), the Accounting > Taxes pages and their routes ([proposal](#admin-routes)), and every Add-on
-side: no tax service and no rate source exists yet.
+report, `phis tax` (stage A); payments, stored charges, subscriptions and changes under `stated`, the tax Core
+records at capture and reverses for a refund, and billing documents that name their recorded tax (stage B,
+section 8). **Not built yet:** registry checks of tax ids (VIES, the Swiss UID register), the Accounting >
+Taxes pages and their routes ([proposal](#admin-routes)), and every Add-on side: no tax service, no rate
+source and no Provider that charges `stated` exists yet.
 
 ## 1. Boundaries
 
@@ -119,8 +119,9 @@ new proposal (Accounting notice, mail) is not built yet; the job logs `tax.rates
   Its additions are labelled `Tax`, and its seller tax id is `null` (see design section 20).
 - **`record`.** Under `record`, from an enabled profile: the same key answers the same transaction, another
   request under it is `idempotency_conflict`, another key for a recorded calculation `already_recorded`, an
-  expired calculation `calculation_expired`, a `postedAt` before the tax date's day `invalid_input`. The mode
-  is the profile's (a payment's mode comes with section 11).
+  expired calculation `calculation_expired`, a `postedAt` before the tax date's day `invalid_input`, and a
+  calculation a payment that may still be captured states `invalid_state` -- Core records that one (section 8).
+  The mode is the profile's; a sale Core records for a payment takes the payment's.
 - **`reverse`.** Under `reverse`, any state of the profile. `all` takes what is left of every line; a line
   names what is given back tax included and is split in the original line's proportion (half up), the reversal
   that empties a line taking its exact remainder; never past zero (`reversal_exceeds`), never recalculated.
@@ -163,8 +164,38 @@ unrecorded and tax id checks older than 30 days that nothing refers to.
 
 ## 7. Operator commands
 
-`phis tax profile|registrations|rates|sources|journal|report` ([docs/CLI.md](./docs/CLI.md#tax-profiles-and-rates)).
+`phis tax profile|registrations|rates|sources|journal|report|recordings` ([docs/CLI.md](./docs/CLI.md#tax-profiles-and-rates)).
 The operator at the shell is the person who proposes, confirms and rejects (`operator` in the change log).
+
+## 8. Payments under `stated`
+
+What a payment under `stated` does is [PAYMENTS.md](./PAYMENTS.md) sections 12, 13.4, 15 and 16; where it meets
+this engine (`src/lib/payments/tax.ts`):
+
+- **Checked when it is made.** The calculation a payment states is the consumer's under the named profile,
+  still recordable and made for exactly the payment's lines, shipping, discounts, basis, currency, customer and
+  tax id handling, with `amount` its `base`; the profile is granted `calculate`, enabled, and a tax service's is
+  in the payment's mode. One calculation is stated by one payment that may still be captured.
+- **Recorded at capture, by Core** (owner, decision 2): a `tax` record task (`payments.records.collect`) calls
+  the engine's `recordPayment` -- not part of `taxes:v1`, under no grant -- with the payment's consumer and
+  mode, the instant Core observed the capture as `postedAt`, and the card's country as evidence. Core's keys are
+  `phis:payment:<id>:<attempt>`: an attempt still open at a tax service is settled first (as
+  `taxes.operations.recover` does), a refused one leaves the next attempt to staff's retry
+  (`phis tax recordings retry`). The rates engine records whatever its profile's state and the calculation's
+  expiry; a tax service's profile only calculations of its current revision. The payment's `taxTransactionId`
+  is written in the transaction that writes the sale, beside whoever holds the payment, with `payment.changed`.
+- **Reversed for a refund**, once it succeeded and the sale is recorded: `reversePayment` (keys
+  `phis:refund:<id>:<attempt>`) by the lines the refund named, `all`, or the refund's money spread over what is
+  left of the lines (`phisTaxProportionalReversal`, largest remainder; everything left is `all`). The refund
+  gets the reversal's id and its tax as `additions`. A consumer's own `reverse` of the same sale (a credit note
+  without money back) counts against what is left as any reversal does.
+- **Calculated by Core** for a subscription's period (tax date its start) and a change's due (today), through
+  `calculate` under the consumer's grant; a refusal it cannot overcome sets `TaxRefused`.
+- **Printed.** A merchant's billing document that prints tax names the transaction; Core compares its taxes
+  per jurisdiction and rate (PAYMENTS.md section 16). The column references the ledger.
+- **Kept.** `taxes.prune` keeps every calculation a payment that may still be captured, or was, states.
+
+**Open (owner):** see design/TAXES.md section 20, questions 12 to 16 (stage B).
 
 ## Admin routes
 

@@ -5,7 +5,7 @@ import type {
   PhisPaymentTaxHandling,
 } from "@phis/contracts/payments";
 import { longestPhisPaymentPeriodDays } from "./schedule.ts";
-import { validatePhisPaymentProviderProbe } from "./validation.ts";
+import { phisPaymentMethodSupports, validatePhisPaymentProviderProbe } from "./validation.ts";
 import type { PhisPaymentProfile } from "./types.ts";
 
 type FeatureProbe = Omit<Parameters<PhisPaymentProviderV1["probe"]>[0], "signal">;
@@ -118,10 +118,15 @@ export function phisPaymentPolicyRecording(
 ): PhisPaymentPolicyRecording {
   const asked = phisPaymentFeatureProbe("XXX", policy.basis, policy.tax);
   const usable = methods.filter(method => method.features.captureModes.includes(asked.captureMode) && method.features.checkoutKinds.includes(asked.checkoutKind));
-  const collections: (PhisPaymentCollectionFeatures | null | undefined)[] = usable.map(method =>
-    recurring.find(entry => entry.methodKey === method.methodKey)?.features.collection ?? method.features.collection);
-  const automatic = unionIntervals(collections.map(entry => entry?.automatic));
-  const paymentRequest = unionIntervals(collections.map(entry => entry?.paymentRequest));
+  const collections: { method: ProbedMethods[number]; collection: PhisPaymentCollectionFeatures | null | undefined }[] = usable.map(method => {
+    const asRecurring = recurring.find(entry => entry.methodKey === method.methodKey);
+    return { method: asRecurring ?? method, collection: asRecurring?.features.collection ?? method.features.collection };
+  });
+  // `automatic` charges the stored method each period: only a method whose stored charges carry this policy (under
+  // `stated`, the tax stated in full) collects it so; the others still ask the customer on a checkout.
+  const automatic = unionIntervals(collections.filter(entry => !!entry.method.features.stored
+    && phisPaymentMethodSupports(entry.method.features.stored.pricing, asked.pricing)).map(entry => entry.collection?.automatic));
+  const paymentRequest = unionIntervals(collections.map(entry => entry.collection?.paymentRequest));
   const reaches = usable.flatMap(method => method.features.pricing.merchantOfRecord ? [method.features.pricing.merchantOfRecord] : []);
   const merchantOfRecord: PhisPaymentMerchantOfRecordFeatures | null = reaches.length === 0 ? null : {
     countries: union(reaches.map(reach => reach.countries)),

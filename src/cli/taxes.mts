@@ -14,6 +14,7 @@ import {
   recordPhisTaxProfileFeatures, recordPhisTaxRateSourceProbe, setPhisTaxProfileState, setPhisTaxRateSyncEvery, writePhisTaxGrant, writePhisTaxProfile,
 } from "../db/taxes.mts";
 import { listPhisTaxJournal, sumPhisTaxReport } from "../db/tax-ledger.mts";
+import { listPhisPaymentRecordTasks, retryPhisPaymentRecordTasks } from "../db/payment-records.mts";
 import { PHIS_CORE_CAPABILITIES } from "../lib/addons/core-capabilities.ts";
 import { digestPhisAddonManifest } from "../lib/addons/manifest.ts";
 import { PHIS_PAYMENT_INSTANCE_STALE_SECONDS } from "../lib/constants/payments.ts";
@@ -71,7 +72,9 @@ export const PHIS_TAX_USAGE = `Use:
   phis tax sources sync     --site <site key>
   phis tax sources schedule --site <site key> --every-days <1-366>
   phis tax journal --site <site key> [--profile <profile>] [--addon <@scope/name>] [--from <date>] [--to <date>] [--limit <n>] [--test]
-  phis tax report  --site <site key> --from <date> --to <date> [--profile <profile>] [--csv]`;
+  phis tax report  --site <site key> --from <date> --to <date> [--profile <profile>] [--csv]
+  phis tax recordings       --site <site key> [--state <pending|done|failed>] [--limit <n>]
+  phis tax recordings retry --site <site key> --payment <payment id> [--refund <refund id> | --capture]`;
 
 function flag(flags: Flags, key: string) {
   const value = flags.get(key);
@@ -436,6 +439,31 @@ async function runReport(pool: Pool, flags: Flags) {
       : [`Nothing recorded at ${selected.key} from ${from} to ${to}.`] };
 }
 
+/**
+ * The tax Core records for payments under `stated` (`tax` record tasks): what failed -- design/TAXES.md section 14,
+ * "Failed recordings" -- or is pending, and Retry, which starts a given-up task again from its first attempt.
+ */
+async function runRecordings(pool: Pool, command: string | undefined, flags: Flags) {
+  const selected = await site(pool, flag(flags, "site").toLowerCase());
+  if (command === "retry") {
+    const paymentId = flag(flags, "payment");
+    if (flags.has("refund") && flags.get("capture") === true) throw new PhisTaxError("invalid_input", "Name --refund or --capture, not both.");
+    const refundId = flags.get("capture") === true ? null : optional(flags, "refund");
+    const retried = await retryPhisPaymentRecordTasks(pool, selected.id, paymentId, "tax", refundId);
+    return { data: { site: selected.key, paymentId, retried },
+      lines: [retried ? `${retried} tax recording(s) of ${paymentId} pending again; payments.records.collect records them at its next run.` : `No failed tax recording of ${paymentId}.`] };
+  }
+  if (command !== undefined) throw new Error(PHIS_TAX_USAGE);
+  const state = optional(flags, "state") ?? "failed";
+  if (state !== "pending" && state !== "done" && state !== "failed") throw new PhisTaxError("invalid_input", "--state is pending, done or failed.");
+  const limit = Number(optional(flags, "limit") ?? "100");
+  if (!Number.isInteger(limit) || limit < 1 || limit > 1000) throw new PhisTaxError("invalid_input", "--limit is 1 to 1000.");
+  const tasks = await listPhisPaymentRecordTasks(pool, selected.id, "tax", state, limit);
+  return { data: { site: selected.key, state, tasks },
+    lines: tasks.length ? tasks.map(t => `${t.factAt}  ${t.state}  ${t.consumerAddonId}  ${t.reference}  payment ${t.paymentId}${t.refundId ? `  refund ${t.refundId}` : "  capture"}`
+      + `${t.lastError ? `  ${t.lastError}` : ""}`) : [`No ${state} tax recording at ${selected.key}.`] };
+}
+
 /** What `phis tax ...` does, as data plus the lines to print. Refusals of `taxes:v1` read as errors with their code. */
 export async function runPhisTaxCommand(root: string, pool: Pool, words: readonly string[], flags: Flags, readSecret: SecretReader) {
   const [group, command] = words;
@@ -446,6 +474,7 @@ export async function runPhisTaxCommand(root: string, pool: Pool, words: readonl
     if (group === "sources") return await runSources(root, pool, command, flags, readSecret);
     if (group === "journal") return await runJournal(pool, flags);
     if (group === "report") return await runReport(pool, flags);
+    if (group === "recordings") return await runRecordings(pool, command, flags);
   } catch (error) {
     if (error instanceof PhisTaxError) throw new Error(`${error.code}: ${error.message}`);
     throw error;

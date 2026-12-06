@@ -22,7 +22,7 @@ describe("Core-bound Payment merchant authority", () => {
     const policy = { roles: ["merchant"], jobs: ["settle"], events: ["payment.changed"] };
     dependencies.profile = { key: "sandbox", siteId: 1, providerKey: "@test/provider/main", providerAddonId: "@test/provider", mode: "test",
       credentialReferences: {}, observers: [], merchantIdentity: "acct_test", revision: 1, enabled: true, retired: false, probedAt: "2026-10-04T00:00:00.000Z", features: {}, grants: [{ consumerAddonId: manifest.addonId, operations: ["read", "refund"], merchantActions: { capture: policy, cancel: policy, refund: policy } }] } as PhisPaymentProfile;
-    dependencies.payment = { record: { id: "payment-1", profileKey: "sandbox", status: "captured" }, consumerAddonId: manifest.addonId, siteId: 1 } as PhisStoredPayment;
+    dependencies.payment = { record: { id: "payment-1", profileKey: "sandbox", status: "captured", pricing: { basis: "final", tax: "none" } }, consumerAddonId: manifest.addonId, siteId: 1 } as PhisStoredPayment;
   });
   function capability(authority: PhisPaymentAuthority) {
     return buildPhisPaymentsCapability({ scope: { siteId: 1, siteKey: "demo", consumerAddonId: manifest.addonId }, manifest, authority, signal: new AbortController().signal });
@@ -81,7 +81,7 @@ describe("a profile's recorded features, the two operations a hook may call", ()
       features: { CHF: recording },
       grants: [{ consumerAddonId: manifest.addonId, operations: ["read", "method-read", "subscription-read", "settlement-read"],
         merchantActions: { capture: policy, cancel: policy, refund: policy, profileRefresh: policy } }] } as unknown as PhisPaymentProfile;
-    dependencies.payment = { record: { id: "payment-1", profileKey: "sandbox", status: "captured" }, consumerAddonId: manifest.addonId, siteId: 1 } as PhisStoredPayment;
+    dependencies.payment = { record: { id: "payment-1", profileKey: "sandbox", status: "captured", pricing: { basis: "final", tax: "none" } }, consumerAddonId: manifest.addonId, siteId: 1 } as PhisStoredPayment;
   });
   const hook = () => buildPhisPaymentsCapability({ scope: { siteId: 1, siteKey: "demo", consumerAddonId: manifest.addonId }, manifest, authority: { kind: "hook" }, signal: new AbortController().signal });
   const selector = (tax: "none" | "merchant-of-record") => ({ basis: "final" as const, tax, discounts: 0, promotionCodes: "none" as const });

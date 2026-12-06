@@ -86,6 +86,23 @@ describe("recording a profile per pricing policy", () => {
     expect(phisPaymentPolicyRecording(policy, [], []).reach).toEqual({ customerCountries: [], minMinor: null, maxMinor: null });
   });
 
+  it("records automatic collection under stated only for a method whose stored charges carry the stated tax", () => {
+    const policy = { basis: "net" as const, tax: "stated" as const };
+    const pricing = testPricingFeatures({ bases: ["final", "net"], tax: ["none", "stated"] });
+    const collection = { automatic: TEST_EVERY_INTERVAL, paymentRequest: TEST_EVERY_INTERVAL, providerManaged: null };
+    const method = (storedPricing: typeof pricing | null) => ({ methodKey: "card", title: "Card",
+      features: testMethodFeatures({ pricing, collection, stored: storedPricing ? { ...stored, pricing: storedPricing } : null }) });
+    // A stored charge that carries only final prices without tax: the customer pays each period on a checkout.
+    const finalOnly = phisPaymentPolicyRecording(policy, [method(testPricingFeatures())], []);
+    expect(finalOnly.collection).toEqual({ automatic: null, paymentRequest: TEST_EVERY_INTERVAL, providerManaged: null });
+    expect(choosePhisPaymentCollection({ currency: "CHF", probedAt: "2026-12-06T00:00:00.000Z", policies: [finalOnly] }, policy, { unit: "month", count: 1 },
+      ["automatic", "payment-request"])?.mode).toBe("payment-request");
+    // One that charges the stated tax in full (`stated` in `stored.pricing`): renewed without the customer.
+    const carries = phisPaymentPolicyRecording(policy, [method(pricing)], []);
+    expect(choosePhisPaymentCollection({ currency: "CHF", probedAt: "2026-12-06T00:00:00.000Z", policies: [carries] }, policy, { unit: "month", count: 1 },
+      ["automatic", "payment-request"])?.mode).toBe("automatic");
+  });
+
   it("answers no mode without a recording of the policy", () => {
     expect(choosePhisPaymentCollection(null, { basis: "final", tax: "none" }, { unit: "month", count: 1 }, ["automatic"])).toBeNull();
   });

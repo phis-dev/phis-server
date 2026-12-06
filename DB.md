@@ -2739,13 +2739,18 @@ there is no product purge command. Fixture teardown in database tests is not an 
   bounded, `pricing` is an object, captured amount cannot exceed the validated total when `totals` is
   present and the base amount otherwise, and successful refunds cannot exceed captured funds.
 - phis-contracts 0.10 (2026-12-06) added to the stored JSON: `record.consumerAddonId`, `record.taxTransactionId`
-  (`null` until `taxes:v1`), `record.totals.instrumentCountry`, `product` and `payee` on every line item (also
+  (`null` until Core records the stated tax at capture), `record.totals.instrumentCountry`, `product` and `payee` on every line item (also
   in `payment_operations`, `payment_subscriptions` and `payment_subscription_changes`), `statedTaxes` on create
   and charge commands, `reach` in `method_features` (here and in `payment_stored_methods`) and in every
   recorded policy of `payment_profiles.features`, and `taxTransactionId` on refunds. An existing database
   completes them by hand, as the serving role, and probes its profiles again once the Provider reports
   `reach`; no reader completes an older object.
 - Index `payments_profile_listing_idx` on `(site_id, profile_key, created_at DESC, id DESC)`: `listPayments`.
+- Unique index `payments_stated_calculation_idx` on `(site_id, record->'pricing'->'taxes'->>'calculationId')`
+  where the pricing is `stated` and the payment has not ended (or needs reconciliation): one calculation is
+  stated by one payment that may still be captured, and Core records it at that capture (TAXES.md section 8).
+  `insertPhisPayment` refuses a second one first (`active_attempt_exists`) under an advisory lock per
+  calculation. Added 2026-12-06 (taxes:v1, stage B; `50-taxes-payments.sql` for an existing database).
 - Every customer object stored with a payment (`PhisPaymentCustomerDetails`: `record.pricing.customer`,
   `record.totals.customer`, and the same policy in `payment_operations`, `payment_subscriptions` and
   `payment_subscription_changes`) spells all nine keys. `name`, `line1`, `line2` and `city` were added on
@@ -2890,16 +2895,22 @@ A change of a subscription's terms ([PAYMENTS.md](./PAYMENTS.md#133-changes-of-t
 
 ### `phis.payment_record_tasks`
 
-What Core still collects from a Provider after a capture or a succeeded refund (PAYMENTS.md, sections 15
-and 16).
+What Core still does after a capture or a succeeded refund (PAYMENTS.md, sections 12, 15 and 16).
 
 - `id BIGSERIAL`; `site_id`; `payment_id` and `refund_id NULL` (NULL: the capture), both `ON DELETE CASCADE`;
-  `kind` `documents` or `settlements`; unique `NULLS NOT DISTINCT (payment_id, refund_id, kind)`, so the same
-  fact observed twice owes nothing more.
-- `state` `pending`, `done` or `failed`; `attempts` (counted only where the Provider answered),
-  `next_attempt_at` (after 5 and 15 minutes, 1 and 6 hours, then daily), `last_error`, the job's lease
-  (`lease_token`/`lease_until`, both or neither), `created_at` (from which the 14 days are counted).
+  `kind` `documents`, `settlements` or `tax` (`payment_record_tasks_kind_check`; `tax`: under `stated` the
+  sale recorded at the capture or a refund's reversal, through `taxes:v1`); unique `NULLS NOT DISTINCT
+  (payment_id, refund_id, kind)`, so the same fact observed twice owes nothing more. A fact's tasks are written
+  `tax` first, and a run works them in that order.
+- `state` `pending`, `done` or `failed`; `attempts` (counted only where the Provider answered; a `tax` task
+  never counts one, and fails at once on the engine's refusal), `next_attempt_at` (after 5 and 15 minutes, 1
+  and 6 hours, then daily), `last_error`, the job's lease (`lease_token`/`lease_until`, both or neither),
+  `fact_at` (when Core observed the capture or refund: the instant a tax is posted at; a retry never moves it),
+  `created_at` (from which the 14 days are counted; a retry resets it).
 - Partial index on `next_attempt_at` where `pending`: what the Core job `payments.records.collect` claims.
+  Index `payment_record_tasks_site_kind_idx` on `(site_id, kind, fact_at DESC)`: `phis tax recordings`.
+- `tax` and `fact_at` added 2026-12-06 (taxes:v1, stage B): an existing database widens the check, adds the
+  column (existing rows take their `created_at`) and the index by hand with `50-taxes-payments.sql`.
 
 ### `phis.payment_settlements`
 
@@ -3312,12 +3323,13 @@ routes and `phis billing`. Kinds are stored as bits wherever a set of them is: 1
   before the account and its subjects go.
 - `payment_id`, `refund_id`, `subscription_id`, `period_index` (the links), `corrects_id` (a credit note's or
   reminder's invoice; `ON DELETE RESTRICT`).
-- `tax_transaction_id UUID NULL`: the recorded tax the document prints (`taxes:v1`, a sale for an invoice, a
-  reversal for a credit note); NULL where none. No foreign key yet: the ledger (`phis.tax_transactions`) exists since
-  taxes:v1 stage A, but a document names a transaction only once payments under `stated` are built, and the key comes then. A merchant's document
-  whose `content.totals.taxes` holds a non-zero tax must name one, and every `totals.taxes` entry names its
-  `jurisdiction` (or `null`). Added 2026-12-06 (phis-contracts 0.10); an existing database adds the column and
-  completes the stored content and issue requests by hand, as the serving role.
+- `tax_transaction_id UUID NULL REFERENCES phis.tax_transactions ON DELETE RESTRICT`: the recorded tax the
+  document prints (`taxes:v1`, a sale for an invoice, a reversal for a credit note); NULL where none. A
+  merchant's document whose `content.totals.taxes` holds a non-zero tax must name one, and every `totals.taxes`
+  entry names its `jurisdiction` (or `null`); Core compares them with the transaction when it is issued
+  (PAYMENTS.md section 16). A Provider's document copies the payment's or refund's. Added 2026-12-06
+  (phis-contracts 0.10); an existing database adds the column and completes the stored content and issue
+  requests by hand (`31-billing-0.10.sql`), and the foreign key with `50-taxes-payments.sql` (taxes:v1, stage B).
 - `provider_reference` (a Provider's document: its own id, unique per Site and source, and present exactly
   for `source_kind = 'provider'`); `series_id` and `series_year` (an issued number's series and counter
   period; unique `(site_id, series_id, number)`); an issuer's own number for a receipt or confirmation is
@@ -3475,8 +3487,10 @@ consumer Add-on goes), a Site's rate sources and its sync schedule.
 - `id UUID`, `site_id`, `consumer_addon_id`, `(site_id, profile_key)`, `action` (`record`, `reverse`),
   `idempotency_key` (unique per Site, consumer and action), `request JSONB`, `transaction_id UNIQUE` (reserved
   before the engine is asked), `calculation_id` (exactly for `record`) or `reverses_id` (exactly for `reverse`),
-  `command JSONB` (`{ provider, lines, reference, postedAt, mode }`: the stored provider command without its
-  signal, and a reversal's split lines), `provider_idempotency_key`, `state` (`reserved`, `pending`,
+  `command JSONB` (`{ provider, lines, reference, postedAt, mode, payment }`: the stored provider command
+  without its signal, a reversal's split lines, and the payment Core records or reverses for -- `{ paymentId,
+  refundId, mode, instrumentCountry }`, `null` for a consumer's own operation; Core's keys are
+  `phis:payment:<id>:<attempt>` and `phis:refund:<id>:<attempt>`), `provider_idempotency_key`, `state` (`reserved`, `pending`,
   `succeeded`, `failed`, `indeterminate`), `error_code`, `binding`, `created_at`, `updated_at`.
 - One calculation records once: a partial unique index on `calculation_id` where `action = 'record'` and the
   operation has not failed. Index of unresolved operations for `taxes.operations.recover`.
@@ -3487,6 +3501,14 @@ No `ALTER` ships before v1. The tables above are new; an existing database recei
 serving role, with the prepared, transactional `40-taxes.sql` (only `CREATE ... IF NOT EXISTS`, ending with
 `OWNER TO CURRENT_USER` for each table; safe to run twice). The development database received it on
 2026-12-06.
+
+### Existing databases (taxes:v1, stage B: payments under `stated`)
+
+`50-taxes-payments.sql`, as the serving role, transactional and safe to run twice, after `30-`, `31-` and
+`40-`: widens `payment_record_tasks_kind_check` by `tax`, adds `payment_record_tasks.fact_at` (existing rows
+take their `created_at`) and `payment_record_tasks_site_kind_idx`, creates `payments_stated_calculation_idx`,
+adds `billing_documents_tax_transaction_id_fkey`, and gives every stored tax operation's `command` its
+`payment: null`. It creates no table. The development database received it on 2026-12-06.
 
 ## Content and Translation Model
 

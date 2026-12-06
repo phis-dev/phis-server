@@ -1,0 +1,474 @@
+import { randomUUID } from "node:crypto";
+import type { Pool } from "pg";
+import { afterAll, beforeAll, describe, expect, it, vi } from "vitest";
+import type { PhisBillingDocumentIssueInput } from "@phis/contracts/billing";
+import {
+  PhisPaymentAdditionFlag, PhisPaymentSubscriptionFlag, type PhisPaymentAddition, type PhisPaymentCustomerDetails, type PhisPaymentLineItem, type PhisPaymentPricing,
+  type PhisPaymentProviderCommand, type PhisPaymentProviderExecution, type PhisPaymentProviderObservation, type PhisPaymentProviderV1, type PhisPaymentSubscription,
+} from "@phis/contracts/payments";
+import {
+  PHIS_TAX_RATES_PROVIDER_KEY, type PhisTaxCalculateInput, type PhisTaxCalculation, type PhisTaxProviderExecution, type PhisTaxProviderV1,
+} from "@phis/contracts/taxes";
+import { PhisPaymentEngine } from "@/lib/payments/engine";
+import { collectPhisPaymentRecords } from "@/lib/payments/records";
+import { phisPaymentTaxRecorder } from "@/lib/payments/tax";
+import { PhisTaxEngine } from "@/lib/taxes/engine";
+import { addPhisTaxRegistrations, confirmPhisTaxRateChange, proposePhisTaxRateChange, recordPhisTaxRatesFeatures } from "@/lib/taxes/rate-table";
+import { PhisTaxError } from "@/lib/taxes/validation";
+import { createPhisBillingSeries, issuePhisBillingDocument, type PhisBillingActor } from "@/lib/billing/documents";
+import { PhisBillingError } from "@/lib/billing/validation";
+import { TEST_ALL_METHOD_FLAGS, TEST_CURRENCY_FEATURES, TEST_EVERY_INTERVAL, TEST_OPEN_REACH, testPricingFeatures } from "../../test/payment-features.ts";
+import { billingContent } from "../../test/billing-fixtures";
+import { allowPhisBillingSource } from "./billing.mts";
+import { readPhisPaymentProfile, recordPhisPaymentProfileFeatures, setPhisPaymentProfileEnabled, writePhisPaymentProfile } from "./payments.mts";
+import { readPhisTaxProfile, recordPhisTaxProfileFeatures, setPhisTaxProfileState, writePhisTaxGrant, writePhisTaxProfile } from "./taxes.mts";
+import { closePhiTestPool, createPhiTestSite, dropPhiTestSites, requirePhiTestDatabase, type PhiTestSite } from "../../test/pg/harness";
+
+const providerBinding = vi.hoisted(() => ({ addonId: "@pgtest/stated-provider", factory: null as null | (() => unknown) }));
+vi.mock("@/lib/addons/services.ts", () => ({ resolvePhisServiceProvider: async () => ({ addonId: providerBinding.addonId, factory: providerBinding.factory }) }));
+vi.mock("@/lib/addons/event-trigger.ts", () => ({ schedulePhisAddonEventDelivery: vi.fn() }));
+
+const SHOP = "@pgtest/stated-shop";
+const UNTAXED = "@pgtest/stated-untaxed";
+const SERVICE = "@pgtest/stated-tax-service";
+const INVOICES = "@pgtest/stated-invoices";
+const ADDONS = [providerBinding.addonId, SHOP, UNTAXED, SERVICE, INVOICES];
+const DAY = 86_400_000;
+
+const item = (reference: string, unitMinor: string, taxCategory: PhisPaymentLineItem["taxCategory"] = "general", quantity = 1): PhisPaymentLineItem =>
+  ({ reference, description: reference, quantity, unitMinor, taxCategory, providerTaxCodes: null, product: null, payee: null });
+const customer = (country = "CH"): PhisPaymentCustomerDetails =>
+  ({ country, postalCode: "8000", region: null, addressSource: "billing", taxIds: [], name: "Ada Muster", line1: null, line2: null, city: null });
+const LINES = [item("print", "5000", "general", 2), item("ebook", "3000", "reduced-goods")];
+const SHIPPING = { minor: "1000", taxCategory: "shipping" as const };
+const DISCOUNTS = [{ reference: "ten", label: "Ten percent", minor: "1400" }];
+const inclusive = (addition: PhisPaymentAddition) => (addition.flags & PhisPaymentAdditionFlag.Inclusive) !== 0;
+const code = async (work: Promise<unknown>) => {
+  try { await work; } catch (error) { return error instanceof PhisTaxError || error instanceof PhisBillingError ? error.code : (error as { code?: string }).code ?? String(error); }
+  return "accepted";
+};
+
+/**
+ * A Provider that charges what it is told under `stated`: the base plus the exclusive stated tax, the stated
+ * discounts and shipping as its additions, no tax of its own; it reports the stated tax back as given where
+ * `echo` is set (as `@phis/stripe` does). A refund comes back with a tax addition of its own, which Core does not
+ * take under `stated`.
+ */
+class StatedProvider implements PhisPaymentProviderV1 {
+  echo = false;
+  states = new Map<string, PhisPaymentProviderObservation>();
+  stores = new Map<string, string>();
+  commands: Omit<PhisPaymentProviderCommand, "signal">[] = [];
+  async probe() {
+    const pricing = testPricingFeatures({ bases: ["final", "net"], tax: ["none", "stated"], maxDiscounts: 2, promotionCodes: "none", collectsCustomerDetails: true });
+    return { merchantIdentity: "acct_stated", mode: "test" as const, methods: [{ methodKey: "card", title: "Card", features: {
+      captureModes: ["automatic", "manual"] as const, checkoutKinds: ["redirect"] as const, flags: TEST_ALL_METHOD_FLAGS, pricing, currency: TEST_CURRENCY_FEATURES,
+      reach: TEST_OPEN_REACH, stored: { setup: ["with-payment"] as const, chargeResult: "immediate" as const, flags: 0, perPayer: "many" as const, pricing },
+      collection: { automatic: TEST_EVERY_INTERVAL, paymentRequest: TEST_EVERY_INTERVAL, providerManaged: null } } }] };
+  }
+  private totals(command: { amount: { currency: string; minor: string }; pricing: PhisPaymentPricing; statedTaxes: readonly PhisPaymentAddition[] | null }) {
+    const extra = (command.statedTaxes ?? []).filter(addition => !inclusive(addition)).reduce((sum, addition) => sum + BigInt(addition.minor), BigInt(0));
+    const additions: PhisPaymentAddition[] = "lineItems" in command.pricing ? [
+      ...(command.pricing.shipping ? [{ kind: "shipping" as const, minor: command.pricing.shipping.minor, label: "Shipping", flags: PhisPaymentAdditionFlag.Inclusive,
+        rate: null, jurisdiction: null, collectedBy: "merchant" as const, code: null }] : []),
+      ...command.pricing.discounts.map(discount => ({ kind: "discount" as const, minor: discount.minor, label: discount.label, flags: 0, rate: null, jurisdiction: null,
+        collectedBy: "merchant" as const, code: discount.reference })),
+    ] : [];
+    if (this.echo) additions.push(...(command.statedTaxes ?? []));
+    return { total: { currency: command.amount.currency, minor: (BigInt(command.amount.minor) + extra).toString() }, additions, customer: null, presentment: null,
+      instrumentCountry: "CH" };
+  }
+  async execute(command: PhisPaymentProviderCommand): Promise<PhisPaymentProviderExecution> {
+    this.commands.push(structuredClone({ ...command, signal: undefined }) as Omit<PhisPaymentProviderCommand, "signal">);
+    if (command.action === "create" || command.action === "charge") {
+      const charged = command.action === "charge";
+      const totals = this.totals(command);
+      const state: PhisPaymentProviderObservation = { binding: { reference: `remote-${command.paymentId}`, data: { id: command.paymentId } }, merchantIdentity: "acct_stated",
+        mode: "test", status: charged ? "captured" : "awaiting_customer", amount: command.amount, authorizedMinor: "0", capturedMinor: charged ? totals.total.minor : "0",
+        authorizationExpiresAt: null, totals, checkout: charged ? null : { kind: "redirect", url: "https://provider.example/checkout", expiresAt: null }, refunds: [] };
+      this.states.set(command.paymentId, state);
+      if (command.action === "create" && command.store) this.stores.set(command.paymentId, command.store.payerReference);
+      return { outcome: "applied", observation: structuredClone(state) };
+    }
+    const state = this.states.get(command.paymentId)!;
+    if (command.action === "refund") state.refunds = [...state.refunds, { operationId: command.operationId, minor: command.minor, status: "succeeded",
+      binding: { reference: randomUUID(), data: {} }, additions: [{ kind: "tax", minor: "9", label: "Provider's idea", flags: 0, rate: null, jurisdiction: null, collectedBy: "merchant", code: null }] }];
+    return { outcome: "applied", observation: structuredClone(state) };
+  }
+  customerPays(paymentId: string) {
+    const state = this.states.get(paymentId)!;
+    state.status = "captured"; state.capturedMinor = state.totals!.total.minor; state.checkout = null;
+    if (this.stores.has(paymentId)) state.storedMethod = { binding: { reference: `pm-${randomUUID()}`, data: {} }, display: { title: "Visa", hint: "ends 4242" },
+      status: "active", expiresAt: null };
+  }
+  async observe({ binding }: Parameters<PhisPaymentProviderV1["observe"]>[0]) { return structuredClone(this.states.get(binding.data.id!)!); }
+  async recover({ command }: Parameters<PhisPaymentProviderV1["recover"]>[0]): Promise<PhisPaymentProviderExecution> {
+    const state = this.states.get(command.paymentId);
+    return state ? { outcome: "applied", observation: structuredClone(state) } : { outcome: "unknown" };
+  }
+  async verifyNotification() { return { outcome: "irrelevant" as const }; }
+}
+
+/** A tax service at 8 % on every line; the first record answer of a payment is lost, its recovery finds it. */
+class FakeTaxService implements PhisTaxProviderV1 {
+  recorded = new Map<string, string>();
+  loseNext = true;
+  async probe(): ReturnType<PhisTaxProviderV1["probe"]> { throw new Error("not used"); }
+  async calculate(input: Parameters<PhisTaxProviderV1["calculate"]>[0]) {
+    return { outcome: "calculated" as const, binding: { reference: `calc_${randomUUID()}`, data: {} }, expiresAt: new Date(Date.now() + 7 * DAY).toISOString(),
+      lines: input.lines.map(line => ({ reference: line.reference, taxCategory: line.taxCategory, amountMinor: line.amountMinor,
+        taxMinor: String(Math.round(Number(line.amountMinor) * 8 / 100)), rate: "8", jurisdiction: "CH", taxability: "taxable" as const })) };
+  }
+  async record(command: Parameters<PhisTaxProviderV1["record"]>[0]): Promise<PhisTaxProviderExecution> {
+    this.recorded.set(command.providerIdempotencyKey, `tx_${command.transactionId}`);
+    if (this.loseNext) { this.loseNext = false; throw new Error("connection reset"); }
+    return { outcome: "applied", binding: { reference: this.recorded.get(command.providerIdempotencyKey)!, data: {} } };
+  }
+  async reverse(command: Parameters<PhisTaxProviderV1["reverse"]>[0]): Promise<PhisTaxProviderExecution> {
+    return { outcome: "applied", binding: { reference: `rev_${command.transactionId}`, data: {} } };
+  }
+  async recover(input: Parameters<PhisTaxProviderV1["recover"]>[0]): Promise<PhisTaxProviderExecution> {
+    const found = this.recorded.get(input.command.providerIdempotencyKey);
+    return found ? { outcome: "applied", binding: { reference: found, data: {} } } : { outcome: "unknown" };
+  }
+}
+
+describe("payments under stated tax", () => {
+  let site: PhiTestSite;
+  let pool: Pool;
+  const remote = new StatedProvider();
+  const service = new FakeTaxService();
+  const signal = new AbortController().signal;
+
+  const payments = (consumerAddonId = SHOP) => new PhisPaymentEngine({ pool, scope: { siteId: site.id, siteKey: site.key, consumerAddonId }, signal,
+    publicBaseUrl: async () => `https://${site.key}.invalid`, resolveProvider: async () => remote, merchantAuthorized: async () => true,
+    resolveTaxProvider: async () => service });
+  const taxes = (consumerAddonId = SHOP) => new PhisTaxEngine({ pool, scope: { siteId: site.id, siteKey: site.key, consumerAddonId }, signal,
+    resolveProvider: async () => service, merchantAuthorized: async () => true });
+  const collect = () => collectPhisPaymentRecords({ pool, signal, resolveProvider: async () => remote,
+    recordTax: phisPaymentTaxRecorder({ pool, resolveProvider: async () => service }) });
+  const calculate = (overrides: Partial<PhisTaxCalculateInput> = {}) => taxes().calculate({ profileKey: "rates", reference: `order-${randomUUID()}`, currency: "CHF",
+    basis: "net", customer: customer(), businessTaxIds: "charge", lineItems: LINES, shipping: SHIPPING, discounts: DISCOUNTS, evidence: { ipCountry: "CH" }, ...overrides });
+  const stated = (calculation: PhisTaxCalculation, overrides: Record<string, unknown> = {}): PhisPaymentPricing => ({ basis: calculation.basis, tax: "stated",
+    lineItems: LINES, shipping: SHIPPING, discounts: DISCOUNTS, promotionCodes: "none", customer: customer(),
+    taxes: { profileKey: calculation.profileKey, calculationId: calculation.id, businessTaxIds: "charge" }, ...overrides } as PhisPaymentPricing);
+  const create = (calculation: PhisTaxCalculation, overrides: Record<string, unknown> = {}) => ({ profileKey: "sandbox", reference: `order-${randomUUID()}`,
+    idempotencyKey: randomUUID(), amount: calculation.base, pricing: stated(calculation), description: "Order", captureMode: "automatic" as const, methodKey: "card",
+    checkoutKind: "redirect" as const, returnPath: "/return", ...overrides });
+  const tasks = async (paymentId: string) => (await pool.query<{ kind: string; refund_id: string | null; state: string; last_error: string | null }>(
+    "SELECT kind, refund_id::text, state, last_error FROM phis.payment_record_tasks WHERE payment_id = $1 ORDER BY id", [paymentId])).rows;
+  /** A paid order under `stated`, with its tax recorded. */
+  async function paid(overrides: Partial<PhisTaxCalculateInput> = {}) {
+    const calculation = await calculate(overrides);
+    const api = payments();
+    const created = await api.create(create(calculation));
+    remote.customerPays(created.payment.id);
+    await api.refresh(created.payment.id);
+    await collect();
+    return { api, calculation, payment: (await api.get(created.payment.id))! };
+  }
+
+  beforeAll(async () => {
+    pool = await requirePhiTestDatabase();
+    site = await createPhiTestSite("stated");
+    providerBinding.factory = () => remote;
+    await pool.query("UPDATE phis.sites SET time_zone = 'Europe/Zurich' WHERE id = $1", [site.id]);
+    for (const addon of ADDONS) {
+      await pool.query(`INSERT INTO phis.server_addons (addon_id, package_name, package_version, server_abi, manifest_digest, release_build_id)
+        VALUES ($1, $1, '0.1.0', '^1', repeat('0', 64), 'pgtest') ON CONFLICT (addon_id) DO NOTHING`, [addon]);
+      await pool.query("INSERT INTO phis.site_server_addons (site_id, addon_id, configuration_status) VALUES ($1, $2, 'ready')", [site.id, addon]);
+    }
+    const policy = { roles: [], jobs: [], events: [] };
+    const operations = ["read", "create", "complete", "refresh", "capture", "cancel", "refund", "method-store", "method-read", "subscription-read",
+      "subscription-create", "subscription-cancel", "subscription-change"] as const;
+    const profile = await writePhisPaymentProfile(pool, site.id, providerBinding.addonId, { key: "sandbox", providerKey: "@pgtest/stated-provider/test", mode: "test",
+      credentialReferences: {}, observers: [], grants: [SHOP, UNTAXED].map(consumerAddonId => ({ consumerAddonId, operations: [...operations],
+        merchantActions: { capture: policy, cancel: policy, refund: policy, subscriptionEnd: policy, subscriptionPrice: policy } })) }, false);
+    await recordPhisPaymentProfileFeatures(pool, profile, "acct_stated", "test", "CHF", []);
+    await setPhisPaymentProfileEnabled(pool, (await readPhisPaymentProfile(pool, site.id, "sandbox"))!, true);
+
+    const rates = await writePhisTaxProfile(pool, site.id, null, { key: "rates", providerKey: PHIS_TAX_RATES_PROVIDER_KEY, mode: "live", homeCountry: "CH",
+      credentialReferences: {} }, false);
+    await recordPhisTaxRatesFeatures(pool, rates);
+    await addPhisTaxRegistrations(pool, site.id, "rates", { jurisdictions: ["CH"], kind: "domestic", taxId: "CHE-123.456.788 MWST", activeFrom: "2024-01-01", expiresAt: null });
+    for (const row of [
+      { country: "CH", region: null, category: "*", taxability: "taxable", rate: "8.1", jurisdiction: "CH", label: "MWST", flags: 0 },
+      { country: "CH", region: null, category: "reduced-goods", taxability: "taxable", rate: "2.6", jurisdiction: "CH", label: "MWST", flags: 0 },
+      { country: "*", region: null, category: "general", taxability: "zero-rated", rate: "0", jurisdiction: "CH", label: "Export", flags: 0 },
+    ]) {
+      const change = await proposePhisTaxRateChange(pool, site.id, "rates", { kind: "open", row, validFrom: "2024-01-01" }, { kind: "operator" });
+      await confirmPhisTaxRateChange(pool, site.id, change.id, { kind: "operator" });
+    }
+    await setPhisTaxProfileState(pool, (await readPhisTaxProfile(pool, site.id, "rates"))!, "enabled");
+    await writePhisTaxGrant(pool, site.id, "rates", { consumerAddonId: SHOP, operations: ["calculate", "record", "reverse", "read"], merchantActions: {} });
+    await writePhisTaxGrant(pool, site.id, "rates", { consumerAddonId: INVOICES, operations: ["calculate", "record", "reverse", "read"], merchantActions: {} });
+    for (const [key, mode] of [["service", "test"], ["live-service", "live"]] as const) {
+      const remoteProfile = await writePhisTaxProfile(pool, site.id, SERVICE, { key, providerKey: `${SERVICE}/tax`, mode, homeCountry: "CH", credentialReferences: {} }, false);
+      await recordPhisTaxProfileFeatures(pool, remoteProfile, "acct_tax", { bases: ["final", "net"], categories: ["general", "reduced-goods", "shipping"],
+        businessTaxIds: ["charge"], registrations: [], location: [{ country: "*", requires: [] }], calculationSeconds: 14 * 86_400, maxPartialReversals: 30, flags: 0 });
+      await setPhisTaxProfileState(pool, (await readPhisTaxProfile(pool, site.id, key))!, "enabled");
+      await writePhisTaxGrant(pool, site.id, key, { consumerAddonId: SHOP, operations: ["calculate", "record", "reverse", "read"], merchantActions: {} });
+    }
+    await allowPhisBillingSource(pool, site.id, SHOP, ["invoice", "credit-note"]);
+    await createPhisBillingSeries(site.id, { key: "invoice", label: "Invoices", template: "ST-{YYYY}-{xxxx}", reset: "yearly", kinds: ["invoice", "credit-note"],
+      sources: [SHOP] }, [SHOP]);
+  });
+
+  afterAll(async () => {
+    if (site) {
+      // Fixture-only teardown; the product keeps its ledger and its payments.
+      await pool.query("DELETE FROM phis.billing_documents WHERE site_id = $1 AND corrects_id IS NOT NULL", [site.id]);
+      await pool.query("DELETE FROM phis.billing_documents WHERE site_id = $1", [site.id]);
+      await pool.query("DELETE FROM phis.tax_transaction_lines WHERE transaction_id IN (SELECT id FROM phis.tax_transactions WHERE site_id = $1)", [site.id]);
+      await pool.query("DELETE FROM phis.tax_operations WHERE site_id = $1", [site.id]);
+      await pool.query("DELETE FROM phis.tax_transactions WHERE site_id = $1 AND kind = 'reversal'", [site.id]);
+      await pool.query("DELETE FROM phis.tax_transactions WHERE site_id = $1", [site.id]);
+      for (const table of ["addon_event_outbox", "payment_record_tasks", "payment_settlements", "payment_subscription_changes"]) {
+        await pool.query(`DELETE FROM phis.${table} WHERE site_id = $1`, [site.id]);
+      }
+      await pool.query("DELETE FROM phis.payment_subscription_periods WHERE subscription_id IN (SELECT id FROM phis.payment_subscriptions WHERE site_id = $1)", [site.id]);
+      await pool.query("DELETE FROM phis.payment_subscriptions WHERE site_id = $1", [site.id]);
+      await pool.query("DELETE FROM phis.payment_refunds WHERE payment_id IN (SELECT id FROM phis.payments WHERE site_id = $1)", [site.id]);
+      await pool.query("DELETE FROM phis.payment_operations WHERE site_id = $1", [site.id]);
+      await pool.query("DELETE FROM phis.payment_stored_methods WHERE site_id = $1", [site.id]);
+      await pool.query("DELETE FROM phis.payments WHERE site_id = $1", [site.id]);
+      await pool.query("DELETE FROM phis.payment_profiles WHERE site_id = $1", [site.id]);
+      for (const table of ["tax_calculations", "tax_id_checks", "tax_rate_changes", "tax_rates", "tax_registrations", "tax_profile_grants", "tax_profiles"]) {
+        await pool.query(`DELETE FROM phis.${table} WHERE site_id = $1`, [site.id]);
+      }
+    }
+    await dropPhiTestSites();
+    for (const addon of ADDONS) await pool.query("DELETE FROM phis.server_addons WHERE addon_id = $1", [addon]);
+    await closePhiTestPool();
+  });
+
+  it("charges a checked calculation as stated, and refuses one made for something else, expired, recorded or stated twice", async () => {
+    const calculation = await calculate();
+    const api = payments();
+    // Made for another customer, or by a consumer the tax profile is not granted to.
+    expect(await code(api.create(create(calculation, { pricing: stated(calculation, { customer: customer("LI") }) })))).toBe("tax_calculation_mismatch");
+    expect(await code(payments(UNTAXED).create(create(calculation)))).toBe("tax_unavailable");
+    // A tax service's profile in another mode than the payment's never records a test payment's tax.
+    const live = await calculate({ profileKey: "live-service" });
+    expect(await code(api.create(create(live)))).toBe("tax_unavailable");
+
+    const created = await api.create(create(calculation));
+    const command = remote.commands.at(-1) as Extract<PhisPaymentProviderCommand, { action: "create" }>;
+    expect(command.statedTaxes).toEqual(calculation.additions);
+    expect(calculation.additions.every(addition => !inclusive(addition) && addition.collectedBy === "merchant")).toBe(true);
+    // One calculation is stated by one payment that may still be captured; and it is Core's to record.
+    expect(await code(api.create(create(calculation)))).toBe("active_attempt_exists");
+    expect(await code(taxes().record({ calculationId: calculation.id, idempotencyKey: randomUUID() }))).toBe("invalid_state");
+
+    // The Provider charges the base and the exclusive stated tax; Core keeps the stated tax in the totals.
+    await api.refresh(created.payment.id);
+    const observed = (await api.get(created.payment.id))!;
+    expect(observed.totals!.total).toEqual(calculation.total);
+    expect(observed.totals!.additions.filter(addition => addition.kind === "tax")).toEqual(calculation.additions);
+    expect(observed.taxTransactionId).toBeNull();
+    // A Provider that reports the stated tax back as given is taken, and the tax is kept once.
+    remote.echo = true;
+    const echoed = await api.create(create(await calculate()));
+    remote.echo = false;
+    await api.refresh(echoed.payment.id);
+    expect((await api.get(echoed.payment.id))!.totals!.additions.filter(addition => addition.kind === "tax")).toHaveLength(calculation.additions.length);
+
+    // A Provider that adds a tax of its own under `stated` is refused.
+    const other = await calculate();
+    const refused = await api.create(create(other));
+    const totals = remote.states.get(refused.payment.id)!.totals!;
+    totals.additions = [...totals.additions.filter(addition => addition.kind !== "tax"), { kind: "tax", minor: "1", label: "Tax", flags: 0, rate: null,
+      jurisdiction: null, collectedBy: "merchant", code: null }];
+    expect(await code(api.refresh(refused.payment.id))).toBe("provider_unavailable");
+
+    const expired = await calculate();
+    await pool.query("UPDATE phis.tax_calculations SET record = jsonb_set(record, '{expiresAt}', '\"2020-01-01T00:00:00.000Z\"') WHERE id = $1", [expired.id]);
+    expect(await code(api.create(create(expired)))).toBe("tax_calculation_expired");
+  });
+
+  it("records the sale when the payment is captured, posted then, and names it on the payment once", async () => {
+    const calculation = await calculate();
+    const api = payments();
+    const created = await api.create(create(calculation));
+    remote.customerPays(created.payment.id);
+    await api.refresh(created.payment.id);
+    expect(await tasks(created.payment.id)).toEqual([{ kind: "tax", refund_id: null, state: "pending", last_error: null }]);
+    const before = (await api.get(created.payment.id))!;
+    await collect();
+    const after = (await api.get(created.payment.id))!;
+    expect(after.taxTransactionId).not.toBeNull();
+    expect(after.version).toBe(before.version + 1);
+    expect(await tasks(created.payment.id)).toEqual([{ kind: "tax", refund_id: null, state: "done", last_error: null }]);
+    const sale = (await taxes().getTransaction(after.taxTransactionId!))!;
+    expect(sale).toMatchObject({ kind: "sale", mode: "test", calculationId: calculation.id, payment: { paymentId: created.payment.id, refundId: null },
+      evidence: { ipCountry: "CH", instrumentCountry: "CH" }, tax: calculation.tax, total: calculation.total });
+    const factAt = (await pool.query<{ fact_at: Date }>("SELECT fact_at FROM phis.payment_record_tasks WHERE payment_id = $1", [created.payment.id])).rows[0]!.fact_at;
+    expect(sale.postedAt).toBe(factAt.toISOString());
+    // The consumer learns it from `payment.changed`.
+    const events = (await pool.query<{ payload: { version: number } }>(`SELECT payload FROM phis.addon_event_outbox
+      WHERE payment_id = $1 AND event = 'payment.changed' ORDER BY id`, [created.payment.id])).rows;
+    expect(events.at(-1)!.payload.version).toBe(after.version);
+    // Run again, nothing more is recorded.
+    await collect();
+    expect((await taxes().listTransactions({ reference: calculation.reference })).map(entry => entry.id)).toEqual([sale.id]);
+  });
+
+  it("reverses a refund once it succeeded: by the lines it names, or in proportion, and carries the reversal's tax", async () => {
+    const { api, payment, calculation } = await paid();
+    const ebook = calculation.lines.find(line => line.reference === "ebook")!;
+    const ebookPaid = (BigInt(ebook.amountMinor) + BigInt(ebook.taxMinor)).toString();
+    const refund = (minor: string, tax?: unknown) => api.refund({ paymentId: payment.id, idempotencyKey: randomUUID(), minor, reason: "Return", tax: tax as never });
+    expect(await code(refund(ebookPaid, [{ reference: "ebook", minor: "1" }]))).toBe("invalid_input");
+    expect(await code(refund(ebookPaid, [{ reference: "nothing", minor: ebookPaid }]))).toBe("invalid_input");
+    expect(await code(refund("100", "all"))).toBe("invalid_input");
+
+    const returned = await refund(ebookPaid, [{ reference: "ebook", minor: ebookPaid }]);
+    expect(await tasks(payment.id)).toContainEqual({ kind: "tax", refund_id: returned.refund!.id, state: "pending", last_error: null });
+    await collect();
+    const first = (await api.getRefund(returned.refund!.id))!;
+    expect(first.taxTransactionId).not.toBeNull();
+    // The refund's additions are the reversal's tax, never what the Provider says it was.
+    expect(first.additions).toEqual([{ kind: "tax", minor: ebook.taxMinor, label: "MWST", flags: 0, rate: "2.6", jurisdiction: "CH", collectedBy: "merchant", code: null }]);
+    const reversal = (await taxes().getTransaction(first.taxTransactionId!))!;
+    expect(reversal).toMatchObject({ kind: "reversal", reversesId: payment.taxTransactionId, reference: returned.refund!.id,
+      payment: { paymentId: payment.id, refundId: returned.refund!.id } });
+    expect(reversal.lines.map(line => [line.reference, line.amountMinor, line.taxMinor])).toEqual([["ebook", ebook.amountMinor, ebook.taxMinor]]);
+    await api.refresh(payment.id);
+    expect((await api.getRefund(returned.refund!.id))!.additions).toEqual(first.additions);
+
+    // A refund that names nothing is reversed in proportion over what is left of the lines.
+    const goodwill = await refund("1000");
+    await collect();
+    const second = (await taxes().getTransaction((await api.getRefund(goodwill.refund!.id))!.taxTransactionId!))!;
+    expect(second.lines.map(line => line.reference)).toEqual(["print", "shipping"]);
+    expect(second.lines.reduce((sum, line) => sum + BigInt(line.amountMinor) + BigInt(line.taxMinor), BigInt(0))).toBe(BigInt(1000));
+    expect((await taxes().listTransactions({ reversesId: payment.taxTransactionId! })).map(entry => entry.id)).toEqual([reversal.id, second.id]);
+  });
+
+  it("records through a tax service whose answer was lost, by asking it again", async () => {
+    service.loseNext = true;
+    const calculation = await calculate({ profileKey: "service" });
+    const api = payments();
+    const created = await api.create(create(calculation));
+    remote.customerPays(created.payment.id);
+    await api.refresh(created.payment.id);
+    await collect();
+    // Not known yet: asked again, nothing failed.
+    expect((await tasks(created.payment.id))[0]).toMatchObject({ kind: "tax", state: "pending" });
+    expect((await api.get(created.payment.id))!.taxTransactionId).toBeNull();
+    await pool.query("UPDATE phis.payment_record_tasks SET next_attempt_at = NOW() WHERE payment_id = $1", [created.payment.id]);
+    await collect();
+    const payment = (await api.get(created.payment.id))!;
+    expect(payment.taxTransactionId).not.toBeNull();
+    expect((await taxes().getTransaction(payment.taxTransactionId!))).toMatchObject({ providerKey: `${SERVICE}/tax`, mode: "test",
+      payment: { paymentId: created.payment.id, refundId: null }, evidence: { instrumentCountry: "CH" } });
+    expect(service.recorded.size).toBe(1);
+  });
+
+  it("issues a merchant's invoice only with the recorded tax it prints, and a credit note with its reversal", async () => {
+    const { api, payment, calculation } = await paid({ basis: "final" });
+    const actor: PhisBillingActor = { siteId: site.id, addonId: SHOP, actorUserId: null, billingStaff: async () => false, listeners: () => [] };
+    const rules = { declaredKinds: ["invoice", "credit-note"] as const, mayIssueFor: () => false };
+    const taxes8 = calculation.additions.map(addition => ({ rate: addition.rate!, jurisdiction: addition.jurisdiction, base: { currency: "CHF", minor: "0" },
+      tax: { currency: "CHF", minor: addition.minor } }));
+    const content = (entries: typeof taxes8, total: string) => {
+      const tax = entries.reduce((sum, entry) => sum + BigInt(entry.tax.minor), BigInt(0));
+      return billingContent({ lines: [{ description: "Order", quantity: "1", unit: null, unitMinor: total, lineMinor: total, taxRate: null, taxCategory: "general", servicePeriod: null }],
+        totals: { net: { currency: "CHF", minor: (BigInt(total) - tax).toString() }, taxes: entries, total: { currency: "CHF", minor: total } } }) as PhisBillingDocumentIssueInput["content"];
+    };
+    const issue = (overrides: Partial<PhisBillingDocumentIssueInput>) => issuePhisBillingDocument(actor, { kind: "invoice", series: "invoice", idempotencyKey: randomUUID(),
+      label: "Order", subject: null, reference: calculation.reference, issuer: { kind: "merchant", name: "Phisys AG", taxId: calculation.seller.taxId },
+      content: content(taxes8, calculation.total.minor), file: "follows", payment: { paymentId: payment.id, refundId: null }, ...overrides }, { ...rules, declaredKinds: [...rules.declaredKinds] });
+
+    expect(await code(issue({}))).toBe("invalid_input");
+    const wrong = taxes8.map((entry, index) => index === 0 ? { ...entry, tax: { currency: "CHF", minor: (BigInt(entry.tax.minor) + BigInt(1)).toString() } } : entry);
+    expect(await code(issue({ taxTransactionId: payment.taxTransactionId, content: content(wrong, calculation.total.minor) }))).toBe("invalid_input");
+    const invoice = await issue({ taxTransactionId: payment.taxTransactionId, content: content(taxes8.map(entry => ({ ...entry, rate: `${entry.rate}0` })), calculation.total.minor) });
+    expect(invoice.taxTransactionId).toBe(payment.taxTransactionId);
+
+    const everything = await api.refund({ paymentId: payment.id, idempotencyKey: randomUUID(), minor: calculation.total.minor, reason: "Return", tax: "all" });
+    await collect();
+    const reversal = (await taxes().getTransaction((await api.getRefund(everything.refund!.id))!.taxTransactionId!))!;
+    const credited = await issue({ kind: "credit-note", correctsId: invoice.id, taxTransactionId: reversal.id, payment: { paymentId: payment.id, refundId: everything.refund!.id },
+      content: content(reversal.additions.map(addition => ({ rate: addition.rate!, jurisdiction: addition.jurisdiction, base: { currency: "CHF", minor: "0" },
+        tax: { currency: "CHF", minor: addition.minor } })), calculation.total.minor) });
+    expect(credited.taxTransactionId).toBe(reversal.id);
+    // A credit note does not print the sale, and an invoice does not print a reversal.
+    expect(await code(issue({ kind: "credit-note", correctsId: invoice.id, taxTransactionId: payment.taxTransactionId, payment: null }))).toBe("invalid_input");
+  });
+
+  describe("subscriptions", () => {
+    const PLAN = item("plan", "2700", "general");
+    const recurring = (country = "CH", category: PhisPaymentLineItem["taxCategory"] = "general") => ({ amount: { currency: "CHF", minor: "2700" }, description: "Plan, monthly",
+      pricing: { basis: "final", tax: "stated", lineItems: [{ ...PLAN, taxCategory: category }], shipping: null, discounts: [], promotionCodes: "none", customer: customer(country),
+        taxes: { profileKey: "rates", calculationId: null, businessTaxIds: "charge" } } as PhisPaymentPricing });
+    async function running() {
+      const first = await calculate({ basis: "final", lineItems: [PLAN], shipping: null, discounts: [] });
+      const api = payments();
+      const agreement = { profileKey: "sandbox", reference: `sub-${randomUUID()}`, idempotencyKey: randomUUID(), payerReference: `payer-${randomUUID()}`,
+        interval: { unit: "month" as const, count: 1 }, recurring: recurring(), first: { amount: first.base, description: "Plan, first month",
+          pricing: { ...stated(first), lineItems: [PLAN], shipping: null, discounts: [] } as PhisPaymentPricing },
+        collection: { mode: "automatic" as const, dunning: { retryAfterDays: [3] } }, graceDays: 10, methodKey: "card", checkoutKind: "redirect" as const, returnPath: "/return" };
+      // Recurring terms leave every period's calculation to Core.
+      expect(await code(api.createSubscription({ ...agreement, recurring: { ...recurring(), pricing: { ...recurring().pricing, taxes: { profileKey: "rates", calculationId: first.id,
+        businessTaxIds: "charge" } } as PhisPaymentPricing } }))).toBe("invalid_input");
+      const created = await api.createSubscription(agreement);
+      remote.customerPays(created.payment.payment.id);
+      await api.refresh(created.payment.payment.id);
+      return { api, id: created.subscription.id, subscription: (await api.getSubscription(created.subscription.id))! };
+    }
+    const read = async (api: PhisPaymentEngine, id: string) => (await api.getSubscription(id)) as PhisPaymentSubscription;
+
+    it("calculates each period at its start before the stored method is charged, and records it at capture", async () => {
+      const { api, id, subscription } = await running();
+      expect(subscription.status).toBe("active");
+      const count = remote.commands.length;
+      await api.advanceSubscription(id, new Date(Date.parse(subscription.period!.endsAt) + 1000));
+      const charge = remote.commands.slice(count).find(command => command.action === "charge") as Extract<PhisPaymentProviderCommand, { action: "charge" }>;
+      expect(charge.statedTaxes).toEqual([{ kind: "tax", minor: "202", label: "MWST", flags: PhisPaymentAdditionFlag.Inclusive, rate: "8.1", jurisdiction: "CH",
+        collectedBy: "merchant", code: null }]);
+      const [latest] = await api.listSubscriptionPeriods(id);
+      const payment = (await api.get(latest!.paymentIds[0]!))!;
+      expect(payment).toMatchObject({ status: "captured", initiator: "schedule" });
+      expect(payment.pricing.tax === "stated" && payment.pricing.taxes.calculationId).toBeTruthy();
+      const calculation = (await taxes().getCalculation((payment.pricing as Extract<PhisPaymentPricing, { tax: "stated" }>).taxes.calculationId!))!;
+      expect(calculation.taxDate).toBe(new Intl.DateTimeFormat("en-CA", { timeZone: "Europe/Zurich" }).format(new Date(subscription.period!.endsAt)));
+      await collect();
+      expect((await api.get(payment.id))!.taxTransactionId).not.toBeNull();
+    });
+
+    it("holds the period with TaxRefused where no rate applies, until the terms change, and charges it then", async () => {
+      const { api, id, subscription } = await running();
+      // The customer moved where the table has no row for what is sold.
+      await api.changeSubscriptionPrice({ subscriptionId: id, recurring: recurring("US", "service") });
+      const due = new Date(Date.parse(subscription.period!.endsAt) + 1000);
+      const count = remote.commands.length;
+      await api.advanceSubscription(id, due);
+      const held = await read(api, id);
+      expect(held.flags & PhisPaymentSubscriptionFlag.TaxRefused).toBe(PhisPaymentSubscriptionFlag.TaxRefused);
+      expect(held.status).toBe("past_due");
+      expect(remote.commands.slice(count).some(command => command.action === "charge")).toBe(false);
+      // Nothing is charged while it is held, however often the schedule looks.
+      await api.advanceSubscription(id, new Date(due.getTime() + 4 * DAY));
+      expect(remote.commands.slice(count).some(command => command.action === "charge")).toBe(false);
+      expect((await read(api, id)).status).toBe("past_due");
+
+      // The terms change back: the flag is lifted and the open period charged at the next run.
+      await api.changeSubscriptionPrice({ subscriptionId: id, recurring: recurring() });
+      const lifted = await read(api, id);
+      expect(lifted.flags & PhisPaymentSubscriptionFlag.TaxRefused).toBe(0);
+      await api.advanceSubscription(id, new Date(due.getTime() + 5 * DAY));
+      expect(remote.commands.slice(count).filter(command => command.action === "charge")).toHaveLength(1);
+      expect((await read(api, id)).status).toBe("active");
+    });
+
+    it("ends a held period unpaid when its grace ends", async () => {
+      const { api, id, subscription } = await running();
+      await api.changeSubscriptionPrice({ subscriptionId: id, recurring: recurring("US", "service") });
+      const due = new Date(Date.parse(subscription.period!.endsAt) + 1000);
+      await api.advanceSubscription(id, due);
+      await api.advanceSubscription(id, new Date(due.getTime() + 11 * DAY));
+      expect((await read(api, id)).status).toBe("canceled");
+    });
+  });
+});

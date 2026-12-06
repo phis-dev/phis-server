@@ -202,6 +202,15 @@ export async function insertPhisPayment(db: Db, payment: PhisStoredPayment) {
     AND (p.record->>'status' NOT IN ('failed','expired','canceled') OR ${PAYMENT_RECONCILIATION_SQL("p")}) LIMIT 1`,
     [payment.siteId, payment.consumerAddonId, payment.record.reference]);
   if (active.rowCount) throw new PhisPaymentError("active_attempt_exists");
+  const pricing = payment.record.pricing;
+  if (pricing.tax === "stated" && pricing.taxes.calculationId !== null) {
+    // One calculation is recorded once, at the capture of the one payment that may still capture it.
+    await db.query("SELECT pg_advisory_xact_lock(hashtextextended($1, 0))", [JSON.stringify(["payment-tax-calculation", payment.siteId, pricing.taxes.calculationId])]);
+    const carried = await db.query(`SELECT p.id FROM phis.payments p WHERE p.site_id = $1 AND p.record->'pricing'->>'tax' = 'stated'
+      AND p.record->'pricing'->'taxes'->>'calculationId' = $2 AND (p.record->>'status' NOT IN ('failed','expired','canceled') OR ${PAYMENT_RECONCILIATION_SQL("p")}) LIMIT 1`,
+    [payment.siteId, pricing.taxes.calculationId]);
+    if (carried.rowCount) throw new PhisPaymentError("active_attempt_exists", "Another payment that may still be captured states this calculation.");
+  }
   await db.query(`INSERT INTO phis.payments (id, site_id, consumer_addon_id, profile_key, provider_key, merchant_identity,
     profile_revision, currency_exponent, method_features, record, document_subject, document_label)
     VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9::jsonb, $10::jsonb, $11, $12)`,
@@ -255,8 +264,15 @@ export async function settlePhisPaymentNotification(db: Db, paymentId: string, c
   await db.query("UPDATE phis.payments SET notified_generation = NULL WHERE id = $1 AND notified_generation < $2", [paymentId, claimedGeneration]);
 }
 
-export async function writePhisPayment(db: Db, payment: PhisStoredPayment, event: { operationId: string | null; refundId: string | null } | null) {
-  await db.query(`UPDATE phis.payments SET record = $2::jsonb, binding = $3::jsonb, lease_token = NULL, lease_until = NULL, updated_at = NOW() WHERE id = $1`,
+/**
+ * Writes the record and owes `payment.changed` where `event` is given. It lets go of the lease, as a command or
+ * an observation does when it is done -- except `keepLease`: a fact Core adds beside whoever holds the payment
+ * (the tax recorded at capture), written under the row lock without taking or ending anybody's claim.
+ */
+export async function writePhisPayment(db: Db, payment: PhisStoredPayment, event: { operationId: string | null; refundId: string | null } | null,
+  options: { keepLease?: boolean } = {}) {
+  await db.query(`UPDATE phis.payments SET record = $2::jsonb, binding = $3::jsonb, updated_at = NOW()
+      ${options.keepLease ? "" : ", lease_token = NULL, lease_until = NULL"} WHERE id = $1`,
     [payment.record.id, JSON.stringify(payment.record), JSON.stringify(payment.binding)]);
   if (event) {
     const facts = JSON.stringify({ paymentId: payment.record.id, reference: payment.record.reference,

@@ -153,7 +153,7 @@ describe("subscriptions on Core's own schedule", () => {
     // The checkout takes net prices; the charges that follow could not.
     await expect(api.createSubscription(agreement({ recurring: { amount: { currency: "CHF", minor: "2700" }, pricing: net, description: "Plan" } })))
       .rejects.toMatchObject({ code: "unsupported_operation" });
-    // Under `stated` Core calculates each period's tax, which this release cannot yet: refused before anything is stored.
+    // Under `stated` Core calculates each period's tax under the recurring terms' tax profile, which has to be granted: refused before anything is stored.
     const customer = { country: "CH", postalCode: null, region: null, addressSource: "billing" as const, taxIds: [], name: null, line1: null, line2: null, city: null };
     const stated = { ...net, tax: "stated", customer, taxes: { profileKey: "ch-rates", calculationId: null, businessTaxIds: "charge" } } as PhisPaymentPricing;
     await expect(api.createSubscription(agreement({ recurring: { amount: { currency: "CHF", minor: "2700" }, pricing: stated, description: "Plan" } })))

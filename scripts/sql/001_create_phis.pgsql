@@ -2682,6 +2682,11 @@ CREATE INDEX IF NOT EXISTS payments_profile_listing_idx
 CREATE UNIQUE INDEX IF NOT EXISTS payments_active_reference_idx
   ON phis.payments (site_id, consumer_addon_id, (record->>'reference'))
   WHERE record->>'status' NOT IN ('failed','expired','canceled') OR ((record->>'flags')::int & 1) <> 0;
+-- Under `stated` one calculation is recorded once, at the capture of the one payment that may still capture it
+-- (or did): a second payment stating it is refused while the first has not ended (`taxes:v1`, TAXES.md).
+CREATE UNIQUE INDEX IF NOT EXISTS payments_stated_calculation_idx
+  ON phis.payments (site_id, (record->'pricing'->'taxes'->>'calculationId'))
+  WHERE record->'pricing'->>'tax' = 'stated' AND (record->>'status' NOT IN ('failed','expired','canceled') OR ((record->>'flags')::int & 1) <> 0);
 
 -- A payment method a Provider holds for a payer (PAYMENTS.md, stored methods). Core keeps the Provider's
 -- opaque binding and the record a consumer reads; payment details never reach this database. The
@@ -2834,22 +2839,26 @@ CREATE TABLE IF NOT EXISTS phis.payment_subscription_changes (
 CREATE UNIQUE INDEX IF NOT EXISTS payment_subscription_changes_pending_idx
   ON phis.payment_subscription_changes (subscription_id) WHERE record->>'status' IN ('scheduled','awaiting_payment');
 
--- What Core still collects from a Provider after a capture or a succeeded refund (PAYMENTS.md, records):
--- one task per payment, refund (NULL: the capture) and kind, written with the fact and done by the Core job
--- `payments.records.collect`. Retried after 5 and 15 minutes, 1 and 6 hours, then daily, for 14 days from
--- `created_at`; then `failed`. An attempt the Provider could not be reached for is not counted.
+-- What Core still does after a capture or a succeeded refund (PAYMENTS.md, records): the Provider's documents,
+-- what was settled, and under `stated` the tax (`tax`: the sale recorded at the capture, a refund's reversal;
+-- TAXES.md). One task per payment, refund (NULL: the capture) and kind, written with the fact and done by the
+-- Core job `payments.records.collect`. Retried after 5 and 15 minutes, 1 and 6 hours, then daily, for 14 days
+-- from `created_at`; then `failed`. An attempt the Provider could not be reached for is not counted; a tax the
+-- engine refused fails at once. `fact_at` is when Core observed the capture or refund -- the instant a tax is
+-- posted at -- and a retry never moves it.
 CREATE TABLE IF NOT EXISTS phis.payment_record_tasks (
   id BIGSERIAL PRIMARY KEY,
   site_id SMALLINT NOT NULL REFERENCES phis.sites(id) ON DELETE CASCADE,
   payment_id UUID NOT NULL REFERENCES phis.payments(id) ON DELETE CASCADE,
   refund_id UUID NULL REFERENCES phis.payment_refunds(id) ON DELETE CASCADE,
-  kind VARCHAR(16) NOT NULL CHECK (kind IN ('documents','settlements')),
+  kind VARCHAR(16) NOT NULL CONSTRAINT payment_record_tasks_kind_check CHECK (kind IN ('documents','settlements','tax')),
   state VARCHAR(8) NOT NULL DEFAULT 'pending' CHECK (state IN ('pending','done','failed')),
   attempts SMALLINT NOT NULL DEFAULT 0 CHECK (attempts >= 0),
   next_attempt_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
   last_error TEXT NULL,
   lease_token UUID NULL,
   lease_until TIMESTAMPTZ NULL,
+  fact_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
   created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
   updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
   CONSTRAINT payment_record_tasks_unique UNIQUE NULLS NOT DISTINCT (payment_id, refund_id, kind),
@@ -2857,6 +2866,9 @@ CREATE TABLE IF NOT EXISTS phis.payment_record_tasks (
 );
 CREATE INDEX IF NOT EXISTS payment_record_tasks_due_idx
   ON phis.payment_record_tasks (next_attempt_at) WHERE state = 'pending';
+-- A Site's tasks of one kind, newest fact first: the failed tax recordings staff are shown (`phis tax recordings`).
+CREATE INDEX IF NOT EXISTS payment_record_tasks_site_kind_idx
+  ON phis.payment_record_tasks (site_id, kind, fact_at DESC);
 
 -- What one balance movement of a payment did to the merchant's balance at the Provider (`payments:v1`
 -- `listSettlements`): a capture, a refund (with `refund_id`, also a failed refund coming back), a dispute.
@@ -3883,7 +3895,8 @@ CREATE TABLE IF NOT EXISTS phis.billing_documents (
   period_index INT NULL,
   corrects_id UUID NULL REFERENCES phis.billing_documents(id) ON DELETE RESTRICT,
   -- The recorded tax it prints (`taxes:v1`): a sale for an invoice, a reversal for a credit note; NULL where none.
-  tax_transaction_id UUID NULL,
+  -- The ledger outlives every document (ten years after the year posted), so it never cascades.
+  tax_transaction_id UUID NULL REFERENCES phis.tax_transactions(id) ON DELETE RESTRICT,
   -- A Provider's document: its own id for it, unique per Site and source.
   provider_reference VARCHAR(255) NULL,
   series_id UUID NULL REFERENCES phis.billing_number_series(id) ON DELETE RESTRICT,

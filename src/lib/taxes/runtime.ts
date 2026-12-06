@@ -17,8 +17,8 @@ import { syncPhisTaxRates } from "./rate-sync.ts";
 import { PhisTaxError } from "./validation.ts";
 import type { PhisTaxAuthority, PhisTaxProfile, PhisTaxRateSourceRecord, PhisTaxScope } from "./types.ts";
 
-/** A profile's tax service, reached through the installed Add-on the way a payment Provider is. */
-async function provider(profile: PhisTaxProfile, siteKey: string) {
+/** A profile's tax service, reached through the installed Add-on the way a payment Provider is; also for what payments under `stated` ask. */
+export async function resolvePhisTaxProvider(profile: PhisTaxProfile, siteKey: string) {
   if (profile.providerAddonId === null) throw new PhisTaxError("invalid_state");
   const resolved = await resolvePhisServiceProvider(PHIS_SERVICE_KINDS.taxes, profile.providerKey, { siteId: profile.siteId });
   if (resolved.addonId !== profile.providerAddonId) throw new PhisTaxError("profile_unavailable");
@@ -33,7 +33,7 @@ async function rateSource(source: PhisTaxRateSourceRecord, siteKey: string) {
   return createPhisTaxRateSource(resolved.factory, source, siteKey, reference => resolvePhiSecret({ kind: "addon", addonId: source.providerAddonId }, reference));
 }
 
-function logPhisTaxProviderFailure(failure: PhisTaxProviderFailure) {
+export function logPhisTaxProviderFailure(failure: PhisTaxProviderFailure) {
   logRuntimeEvent("error", "tax.provider.failed", {
     message: `The tax service failed on ${failure.call}.`,
     pluginKey: failure.meta.consumerAddonId,
@@ -52,7 +52,7 @@ export function buildPhisTaxesCapability(input: { scope: PhisTaxScope; manifest:
     actorUserId: authority.kind === "request" ? authority.actorUserId : null, declared: manifest.roles ?? [] });
   const engine = new PhisTaxEngine({
     pool: getPool(), scope, signal: input.signal, providerFailed: logPhisTaxProviderFailure,
-    resolveProvider: profile => provider(profile, scope.siteKey),
+    resolveProvider: profile => resolvePhisTaxProvider(profile, scope.siteKey),
     unauthenticated: authority.kind === "hook",
     merchantAuthorized: async (_action, policy) => {
       if (authority.kind === "hook") return false;
@@ -119,7 +119,7 @@ export async function recoverUnresolvedPhisTaxOperations(signal: AbortSignal) {
     if (signal.aborted) break;
     const scope = { siteId: operation.siteId, siteKey: operation.siteKey, consumerAddonId: operation.consumerAddonId };
     const engine = new PhisTaxEngine({ pool: getPool(), scope, signal, providerFailed: logPhisTaxProviderFailure,
-      resolveProvider: profile => provider(profile, scope.siteKey), merchantAuthorized: async () => false });
+      resolveProvider: profile => resolvePhisTaxProvider(profile, scope.siteKey), merchantAuthorized: async () => false });
     try { await engine.recover(operation); settled += 1; }
     catch (error) {
       if (!(error instanceof PhisTaxError) || error.code === "provider_unavailable") continue;

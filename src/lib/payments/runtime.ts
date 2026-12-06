@@ -21,6 +21,8 @@ import { PhisPaymentEngine, type PhisPaymentProviderFailure } from "./engine.ts"
 import { createPhisPaymentProvider } from "./provider.ts";
 import { reconcilePhisPayments } from "./recovery.ts";
 import { collectPhisPaymentRecords, type PhisPaymentRecordCollector } from "./records.ts";
+import { phisPaymentTaxRecorder } from "./tax.ts";
+import { logPhisTaxProviderFailure, resolvePhisTaxProvider } from "../taxes/runtime.ts";
 import { PhisPaymentError, requirePhisPaymentReference } from "./validation.ts";
 import type { PhisPaymentAuthority, PhisPaymentProfile, PhisPaymentScope } from "./types.ts";
 
@@ -72,6 +74,7 @@ export function buildPhisPaymentsCapability(input: {
     pool: getPool(), scope, signal: input.signal,
     publicBaseUrl: async () => { const site = await getSiteByKey(scope.siteKey); if (!site) throw new PhisPaymentError("not_found"); return site.publicBaseUrl; },
     resolveProvider: profile => provider(profile, scope.siteKey),
+    resolveTaxProvider: profile => resolvePhisTaxProvider(profile, scope.siteKey), taxProviderFailed: logPhisTaxProviderFailure,
     unauthenticated: authority.kind === "hook",
     // The Site role, never the Site access `accounting`, and only of a person acting (owner, 2026-11-27).
     billingStaff: async () => authority.kind === "request" && authority.actorUserId !== null && holdsPhisBillingRole(scope.siteId, authority.actorUserId),
@@ -132,7 +135,8 @@ export async function runDuePhisPaymentSubscriptions(limit = 50, signal: AbortSi
     try {
       const engine = new PhisPaymentEngine({ providerFailed: logPhisPaymentProviderFailure, reconcileRepeated: logPhisPaymentReconcileRepeated, entitlementListeners: listPhisEntitlementListeners, pool, scope, signal,
         publicBaseUrl: async () => { const site = await getSiteByKey(scope.siteKey); if (!site) throw new PhisPaymentError("not_found"); return site.publicBaseUrl; },
-        resolveProvider: profile => provider(profile, scope.siteKey), merchantAuthorized: async () => false });
+        resolveProvider: profile => provider(profile, scope.siteKey), merchantAuthorized: async () => false,
+        resolveTaxProvider: profile => resolvePhisTaxProvider(profile, scope.siteKey), taxProviderFailed: logPhisTaxProviderFailure });
       const outcome = await engine.advanceSubscription(subscription.record.id);
       if (outcome) {
         logRuntimeEvent("warn", "payment.subscription.postponed", {
@@ -189,6 +193,8 @@ export async function collectDuePhisPaymentRecords(signal: AbortSignal = new Abo
   const result = await collectPhisPaymentRecords({
     pool: getPool(), signal, resolveProvider: (profile, siteKey) => provider(profile, siteKey), collectDocuments: archive?.collectDocuments,
     gaveUp: archive?.gaveUp,
+    // Under `stated` the tax: reached through `taxes:v1`'s engine, never the payment Provider.
+    recordTax: phisPaymentTaxRecorder({ pool: getPool(), resolveProvider: resolvePhisTaxProvider, providerFailed: logPhisTaxProviderFailure }),
     failed: (task, error) => logRuntimeEvent("warn", "payment.records.attempt_failed", {
       message: `Collecting the ${task.kind} of a payment did not succeed this time.`,
       siteKey: task.siteKey,

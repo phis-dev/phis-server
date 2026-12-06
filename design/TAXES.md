@@ -1,8 +1,10 @@
 # Taxes: `taxes:v1`, a tax capability beside payments
 
-**Status: design; stage A built (2026-12-06), not released** -- section 19 step 2 and the Core part of step 7 (profiles, grants,
-the rates engine, the rate table with its change log and rate sources, calculate, record, reverse, `validateTaxId`
-at `format`, the ledger and the report); what is built is stated in [TAXES.md](../TAXES.md). The four tax handlings, the facts about Stripe and the rules for own
+**Status: design; stages A and B built (2026-12-06), not released** -- section 19 steps 2 and 3 and the Core part of step 7
+(profiles, grants, the rates engine, the rate table with its change log and rate sources, calculate, record, reverse,
+`validateTaxId` at `format`, the ledger and the report; payments, stored charges, subscriptions and changes under
+`stated` with the tax recorded at capture and reversed for refunds, and billing documents naming their recorded tax);
+what is built is stated in [TAXES.md](../TAXES.md). Questions 12 to 16 of section 20 came up while building stage B. The four tax handlings, the facts about Stripe and the rules for own
 invoices and pay on account in section 2 were decided by the owner on 2026-12-01. Everything else is **proposed**
 and marked so where it matters; the questions only the owner can answer are in section 20, each with a
 recommendation. Every contract change is listed in section 17 so that it ships in one phis-contracts release.
@@ -798,3 +800,31 @@ The Shop's order follows in its TAXES.md section 7.
     changes ahead), weekly; Stripe Tax as a source only for operators who are registered through Stripe anyway, since
     every sync is billed and unregistered countries come back `unknown`; Swiss rows stay manual. A source only ever
     proposes; a person confirms.*
+12. *Open (stage B, 2026-12-06).* **Reverse charge under `final` on a payment.** The rates engine reduces a
+    reverse-charged line under `final` to its gross less its tax share (section 8), so the calculation's `base` is
+    below the lines' sum; a payment's `amount` equals the lines' sum less the stated discounts by its shape, and
+    `PhisPaymentStatedTaxes` asks for "exactly these lines" and `amount` its `base` -- both cannot hold. Core now
+    refuses such a calculation (`tax_calculation_mismatch`; `TaxRefused` for a period). *Recommendation: a
+    contract note, no new type: under `stated` the consumer states the reduction as one more stated discount with
+    the reserved reference `reverse-charge`, which Core checks equals the calculation's reduction and leaves out
+    when it compares the discounts; the Provider shows it as a discount ("Reverse charge"). Core calculates a
+    period the same way. Until then a Shop offers reverse charge under `net` only.*
+13. *Open (stage B).* **A change's due under `net` has no tax in its quote.** `PhisPaymentSubscriptionChangeQuote`
+    and `expectedDue` are base amounts; Core calculates the due's tax only when the change is made.
+    *Recommendation: add `tax: PhisPaymentMoney | null` (and the additions) to the quote in the next contracts
+    release, calculated as the change would be; until then the consumer shows "plus VAT" under `net`.*
+14. *Open (stage B).* **A change's one-time part under `stated`.** Its terms are not recurring, so the contract
+    asks for a calculation, which Core does not use: it calculates the due (new period, one-time part, credit)
+    as one sale. *Recommendation: a contract note that a `oneTime` under `stated` names `calculationId: null`;
+    Core already accepts both.*
+15. *Open (stage B).* **A document without tax naming a transaction.** `PhisBillingDocumentIssueInput.taxTransactionId`
+    is "required where any `totals.taxes` entry has a non-zero `tax`; absent or `null` otherwise". Core reads the
+    second half as "may be absent" and checks a named one the same way, so a reverse-charged invoice names its
+    sale. *Recommendation: say "optional otherwise, and checked where given" in the JSDoc.* Core compares the tax
+    per jurisdiction and rate, not the printed `base` (a tax service may state no rate; under `final` the base
+    holds the tax): *recommendation: keep it so.*
+16. *Open (stage B).* **Write-off.** Decision 6 says the tax of an invoice on account is reversed on write-off;
+    the contract leaves the reversal to the issuer (`reverse` "for a credit note without money back and a
+    write-off"), and section 12 makes it a setting of `@phis/invoices`. Core does not reverse when an invoice's
+    payment state becomes `written-off`. *Recommendation: keep it the issuer's (the accountant decides whether a
+    bad debt reduces tax).*

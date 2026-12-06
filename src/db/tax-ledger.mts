@@ -36,12 +36,13 @@ export async function insertPhisTaxIdCheck(db: Db, siteId: number, id: string, c
 /* Calculations */
 
 type CalculationRow = {
-  site_id: number; consumer_addon_id: string; profile_revision: number; fingerprint: string; record: PhisTaxCalculation; binding: PhisPaymentProviderBinding | null;
-  engine: { rateIds: (string | null)[] } | null; tax_id_check_id: string | null; evidence: { ipCountry: string | null }; created_at: Date;
+  site_id: number; consumer_addon_id: string; profile_revision: number; fingerprint: string; request: PhisStoredTaxCalculation["request"]; record: PhisTaxCalculation;
+  binding: PhisPaymentProviderBinding | null; engine: { rateIds: (string | null)[] } | null; tax_id_check_id: string | null; evidence: { ipCountry: string | null }; created_at: Date;
 };
 function calculationFromRow(row: CalculationRow): PhisStoredTaxCalculation {
-  return { siteId: row.site_id, consumerAddonId: row.consumer_addon_id, profileRevision: row.profile_revision, fingerprint: row.fingerprint, record: row.record,
-    binding: row.binding, rateIds: row.engine?.rateIds ?? null, taxIdCheckId: row.tax_id_check_id, evidence: row.evidence, createdAt: row.created_at.toISOString() };
+  return { siteId: row.site_id, consumerAddonId: row.consumer_addon_id, profileRevision: row.profile_revision, fingerprint: row.fingerprint, request: row.request,
+    record: row.record, binding: row.binding, rateIds: row.engine?.rateIds ?? null, taxIdCheckId: row.tax_id_check_id, evidence: row.evidence,
+    createdAt: row.created_at.toISOString() };
 }
 
 /**
@@ -150,6 +151,26 @@ export async function findPhisTaxRecordOperation(db: Db, calculationId: string) 
   return rows[0] ? operationFromRow(rows[0]) : null;
 }
 
+/**
+ * The operations of one consumer whose idempotency key starts with `prefix`, oldest first: the attempts Core
+ * made under its own keys for one payment's capture or one refund (`phis:payment:<id>:<n>`, `phis:refund:<id>:<n>`).
+ */
+export async function listPhisTaxOperationsByKeyPrefix(db: Db, scope: Pick<PhisTaxScope, "siteId" | "consumerAddonId">, action: "record" | "reverse", prefix: string) {
+  const { rows } = await db.query<OperationRow>(`SELECT * FROM phis.tax_operations WHERE site_id = $1 AND consumer_addon_id = $2 AND action = $3
+      AND left(idempotency_key, length($4)) = $4 ORDER BY created_at, id LIMIT 100`, [scope.siteId, scope.consumerAddonId, action, prefix]);
+  return rows.map(operationFromRow);
+}
+
+/**
+ * Whether a payment that has not ended states this calculation (`PhisPaymentStatedTaxes.calculationId`): Core
+ * records it when the payment is captured, so nobody else may.
+ */
+export async function isPhisTaxCalculationCarriedByPayment(db: Db, siteId: number, calculationId: string): Promise<boolean> {
+  const { rowCount } = await db.query(`SELECT 1 FROM phis.payments WHERE site_id = $1 AND record->'pricing'->>'tax' = 'stated'
+      AND record->'pricing'->'taxes'->>'calculationId' = $2 AND record->>'status' NOT IN ('failed','expired','canceled') LIMIT 1`, [siteId, calculationId]);
+  return (rowCount ?? 0) > 0;
+}
+
 /** Every reversal of a sale that succeeded or may still: what is no longer left of its lines. */
 export async function listPhisTaxReversalOperations(db: Db, reversesId: string) {
   const { rows } = await db.query<OperationRow>("SELECT * FROM phis.tax_operations WHERE reverses_id = $1::uuid AND action = 'reverse' AND state <> 'failed' ORDER BY created_at, id",
@@ -235,14 +256,18 @@ export async function sumPhisTaxReport(db: Db, siteId: number, timeZone: string,
 /* Retention */
 
 /**
- * Forgets what nothing needs any more: calculations past their expiry that were never recorded, and tax id
- * checks older than `checkDays` that no calculation or transaction names. Bounded per call.
+ * Forgets what nothing needs any more: calculations past their expiry that were never recorded and that no
+ * payment which may still be captured (or was) states, and tax id checks older than `checkDays` that no
+ * calculation or transaction names. Bounded per call.
  */
 export async function prunePhisTaxLedger(db: Db, checkDays: number, limit: number) {
   const calculations = await db.query(`DELETE FROM phis.tax_calculations c WHERE c.id IN (
       SELECT c2.id FROM phis.tax_calculations c2 WHERE c2.expires_at < NOW()
         AND NOT EXISTS (SELECT 1 FROM phis.tax_transactions t WHERE t.calculation_id = c2.id)
         AND NOT EXISTS (SELECT 1 FROM phis.tax_operations o WHERE o.calculation_id = c2.id)
+        -- A payment that may still be captured, or was, is recorded by Core from its calculation.
+        AND NOT EXISTS (SELECT 1 FROM phis.payments p WHERE p.site_id = c2.site_id AND p.record->'pricing'->>'tax' = 'stated'
+          AND p.record->'pricing'->'taxes'->>'calculationId' = c2.id::text AND p.record->>'status' NOT IN ('failed','expired','canceled'))
       ORDER BY c2.expires_at LIMIT $1)`, [limit]);
   const checks = await db.query(`DELETE FROM phis.tax_id_checks k WHERE k.id IN (
       SELECT k2.id FROM phis.tax_id_checks k2 WHERE k2.checked_at < NOW() - $1::int * INTERVAL '1 day'

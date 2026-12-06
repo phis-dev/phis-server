@@ -115,7 +115,7 @@ flag object named beside it, never a boolean (13.1 item 28 of the Shop's PLANS.m
 | `PhisPaymentStoredFeatures.flags` | `PhisPaymentStoredFeatureFlag` | `Expires` |
 | `PhisPaymentPricingFeatures.flags` | `PhisPaymentPricingFeatureFlag` | `CollectsCustomerDetails`, `CollectsTaxIds`, `TakesCustomerDetails`, `SplitsAmongPayees` |
 | `PhisPaymentAddition.flags` | `PhisPaymentAdditionFlag` | `Inclusive` (never on a `discount`) |
-| `PhisPaymentSubscription.flags` | `PhisPaymentSubscriptionFlag` | `CustomerActionRequired`, `CancelAtPeriodEnd`, `TaxRefused` (under `stated`; never set before `taxes:v1`) |
+| `PhisPaymentSubscription.flags` | `PhisPaymentSubscriptionFlag` | `CustomerActionRequired`, `CancelAtPeriodEnd`, `TaxRefused` (under `stated`, section 13.4) |
 | `PhisPaymentScheduleFeatures.flags` | `PhisPaymentScheduleFeatureFlag` | `IntervalChange`, `ChangedOutside` (prepared) |
 | `PhisPaymentCurrencyFeatures.flags` | `PhisPaymentCurrencyFeatureFlag` | `SettlementRecords` |
 | `PhisPaymentDocumentFeatures.kinds[].flags` | `PhisPaymentDocumentFeatureFlag` | `Fetchable`, `Delayed` |
@@ -139,8 +139,7 @@ binding, which no other part of the totals may.
 
 Error codes beyond those of a single payment: `rate_limited` (section 14), `quote_outdated` (a change that
 now costs more than the `expectedDue` the customer was shown, section 13), and for `stated` (section 12)
-`tax_calculation_mismatch`, `tax_calculation_expired` and `tax_unavailable` -- the only one this release
-answers.
+`tax_calculation_mismatch`, `tax_calculation_expired` and `tax_unavailable`.
 
 **Consumer and observers.** A payment names the Add-on that created it (`PhisPayment.consumerAddonId`), whose
 `reference` and line-item `payee`s these are. The operator may let other Add-ons observe one profile's
@@ -650,12 +649,37 @@ handling), checks the calculation against the lines, records the tax transaction
 (`PhisPayment.taxTransactionId`) and the reversal once a refund succeeded
 (`PhisPaymentRefund.taxTransactionId`).
 
-**This release does not charge stated tax yet.** `taxes:v1` calculates, records and reverses
-([TAXES.md](./TAXES.md), stage A), but its side of a payment -- checking the stated calculation, recording it
-at capture, reversing a refund, calculating a period -- is the next stage; until then a payment, a stored
-charge, a subscription or a change under `stated` is refused with `tax_unavailable` before anything is reserved, `taxTransactionId` is always `null`, and `refund`'s `tax`
-(only under `stated`, `invalid_input` otherwise) is never reached. The shape is validated in full so that
-consumers and Providers build against it now.
+**Under `stated`** ([TAXES.md](./TAXES.md) section 8; design/TAXES.md section 11, owner decision 2):
+
+- **The tax profile** the policy names must be granted to the consumer with `calculate`, enabled, offer the
+  basis and the tax id handling, and -- for a tax service -- be in the payment profile's mode, so a test
+  payment never records into a live service (`tax_unavailable`, `invalid_input` for basis or handling).
+- **`create`** (and a stored charge Core makes) checks the calculation before anything is reserved, after an
+  idempotent retry is answered: this consumer's under the named profile (`tax_calculation_mismatch`), still
+  recordable -- not expired, not recorded, of a tax service's current revision (`tax_calculation_expired`) --,
+  made for exactly the payment's lines, shipping, discounts, basis, currency, customer and tax id handling, and
+  `amount` its `base` (`tax_calculation_mismatch`). One calculation is stated by one payment that may still be
+  captured or was (`active_attempt_exists`; `payments_stated_calculation_idx`), and a consumer's own `record`
+  of a calculation such a payment states is refused (`invalid_state`): Core records it. The calculation's `tax`
+  additions are the command's `statedTaxes`, kept with the operation.
+- **At capture** the transaction that observes it writes a `tax` record task (section 15); the job records
+  the calculation under the payment's consumer, mode and the instant Core observed the capture, with the
+  card's country as evidence, and sets `taxTransactionId` (a new `version`, `payment.changed`) in the
+  transaction that writes the sale. Core records whatever the rates profile's state and the calculation's
+  expiry, since the money was taken at that tax; a tax service's profile only calculations of its current
+  revision. Not before the tax date's day is not asked of Core's own record (a period paid early is posted
+  when it is paid).
+- **A refund** under `stated` keeps its `tax` in the request. Once the refund succeeded, a `tax` task reverses
+  the recorded sale (waiting for it where it is not recorded yet): by the lines it names, `all`, or -- absent
+  -- the refund's money spread over what is left of the lines in proportion (largest remainder; a refund of
+  everything left is `all`). The reversal's `tax` additions become the refund's `additions` and its id the
+  refund's `taxTransactionId`; what the Provider reports as a refund's additions is not taken under `stated`.
+  A list names lines of the payment (or `shipping`) once each and adds up to `minor`; `all` is only for a refund
+  of everything still captured (`invalid_input` otherwise).
+- **Not representable yet:** under `final` a reverse-charged line costs less than its gross price (TAXES.md,
+  rates engine), so the calculation's `base` is below the lines' sum; a payment's `amount` is that sum by its
+  shape, so such a calculation is refused (`tax_calculation_mismatch`, and `TaxRefused` for a period). See
+  design/TAXES.md section 20, question 12.
 
 **Line items** name the product of the Site's directory they sell (`product`, a product id, or `null` for
 a fee or a custom line) and whose money they are (`payee`, the consumer's own opaque reference, or `null`
@@ -669,8 +693,8 @@ own, the consumer's stated discounts and whether the customer may enter a promot
 Provider's page. The base amount then equals the lines' sum plus shipping minus the stated discounts;
 Core refuses a create whose `amount` disagrees with its own lines. A tax category names what is sold,
 never a rate; a consumer that needs a finer Provider code sets it in `providerTaxCodes` under that
-Provider's key. `exempt` is a consumer assertion. Reverse charge is detected by the Provider from the
-customer's tax ids and reported as a zero tax addition. Gift cards, store credit and loyalty balances
+Provider's key. `exempt` is a consumer assertion. Reverse charge is the calculation's under `stated`
+(TAXES.md) and the Provider's own under `merchant-of-record`. Gift cards, store credit and loyalty balances
 are consumer state: the consumer lowers a unit price or states a discount, and Core keeps no balance.
 
 **Ownership does not move.** The consumer keeps catalogue, prices, tax categories, listing mode, orders
@@ -699,17 +723,21 @@ Provider's create command. The policy is part of the idempotent request.
 `authorized` or `captured` on it is required. When present, Core checks:
 
 - Under `final`/`none` there are no additions and the total equals the base amount.
-- A `tax` addition exists only when the policy's tax handling is not `none`; it carries `Inclusive`
-  exactly under `basis: "final"`, and `collectedBy` is `provider` under `merchant-of-record` and
-  `merchant` under `stated`.
+- A `tax` addition of the Provider's exists only under `merchant-of-record`; it carries `Inclusive` exactly
+  under `basis: "final"` and `collectedBy: "provider"`. Under `stated` the Provider reports none of its own --
+  no `tax` addition, or the stated ones back exactly as given (`@phis/stripe` reads them from its metadata) --
+  and no customer's promotion code: Core stores the stated additions (`collectedBy: "merchant"`, `Inclusive`
+  under `final`) once, after the Provider's others, and counts them below; the customer details the Provider
+  reports may differ from the stated ones, and the tax does not follow them.
 - A `shipping` addition carries `Inclusive`, appears once, and only with the policy's shipping line, whose
   amount it repeats.
 - Every stated discount appears exactly once as a `discount` addition whose `code` is its reference
   and whose amount is the stated one. A further `discount` addition is admitted only under
   `promotionCodes: "provider"` and carries the customer's code. All discounts together are at most
   the lines plus shipping.
-- The total equals the base amount plus exclusive `tax` additions minus the discounts that are not
-  stated ones (those are already inside the base amount). Inclusive additions sum to at most the total.
+- The total equals the base amount plus exclusive `tax` additions (under `stated` the stated ones) minus the
+  discounts that are not stated ones (those are already inside the base amount). Inclusive additions sum to
+  at most the total.
 - Authorized and captured minors are at most the total (the base amount while no total is known).
 
 While a total is not bound, a later observation may replace it: a hosted page recomputes tax when the
@@ -724,8 +752,8 @@ digital supplies, kept with the tax transaction under `stated`; it decides nothi
 **Refunds** are issued against captured money, which includes tax. A Provider that knows a refund's
 tax or discount share reports it as the refund's `additions`; Core stores it, requires it to be at
 most the refund's amount and never to change once reported, and derives nothing from it. Under `stated`
-the refund's additions are the reversal's tax, and `refund`'s `tax` says how it is reversed (in proportion,
-per line, or `all`).
+the refund's additions are the reversal's tax, written by Core once the reversal is recorded, and `refund`'s
+`tax` says how it is reversed (in proportion, per line, or `all`; above).
 
 **Consumers** read `totals` from the payment after `payment.changed`, keep it verbatim next to their
 own lines, and use `totals.total` rather than recomputing it. When a tax addition says
@@ -881,6 +909,36 @@ the stored method can carry under `automatic`.
   ends the subscription for a purchase. Each change, schedule, application and void is `payment.changed`
   with the subscription subject and its `changeId`.
 
+### 13.4 Under `stated`
+
+Recurring terms under `stated` name no calculation (`calculationId` `null`, required; `invalid_input`
+otherwise): Core calculates each period itself through `taxes:v1` under the consumer's grant, with the period's
+start as tax date (in the Site's time zone) -- under `automatic` before it charges the stored method, under
+`payment-request` when the customer comes to pay (`settleSubscription`, also for a `past_due` period under
+`automatic`). The first period's terms (`first`) state the calculation the customer was shown, checked as for
+`create`. A calculation a former attempt of the period stated is taken again while it stays recordable and has
+the same tax date; otherwise `taxes:v1` answers the same input within the hour without asking the engine.
+`createSubscription`, `changeSubscriptionPrice` and `changeSubscription` check the recurring terms' tax profile
+as `create` does.
+
+- **An engine that cannot answer** (a tax service unreachable, a profile disabled, a grant withdrawn) postpones
+  the attempt by an hour like an unreachable Provider and uses no attempt; `settleSubscription` answers
+  `tax_unavailable`.
+- **A refusal Core will not overcome by itself** (`no_rate`, `location_insufficient`,
+  `business_tax_ids_unsupported`, an input the engine refuses, or a `base` that is not the terms' amount) sets
+  `TaxRefused` with `payment.changed`: nothing is charged or requested (no reminder, no `grace-ending`), the
+  period becomes `past_due` once it has started (`due` under `payment-request`), and it fails when its grace
+  ends. `changeSubscriptionPrice` lifts the bit -- also with the same terms, after the operator added the
+  missing row -- and the schedule looks at the open period at its next run (a period whose first attempt
+  was never made is charged then); an applied change and a paid period lift it too. `settleSubscription`
+  answers `tax_unavailable` while it is set.
+- **A change's due** is calculated by Core today, over the new period's lines and the one-time part (a
+  one-time part names the recurring terms' tax profile and handling; a calculation it names is not used),
+  less the credit as a stated discount; `expectedDue` and the quote stay base amounts. A refused calculation
+  voids the change (`tax_calculation_mismatch` or `tax_unavailable`).
+- `chooseCollection` answers `automatic` under `stated` only where a method's `stored.pricing` carries it
+  (section 14).
+
 **Ending.** `cancelSubscription` at `period-end` charges or requests nothing further and ends the
 subscription with the paid period; `resumeSubscription` takes it back until then. A subscription with
 nothing paid ahead ends at once. `now` ends a paid subscription at once and is a merchant action under
@@ -920,7 +978,9 @@ under `final`/`none` -- which every method supports, so the Provider answers eve
 once per further pricing policy the methods declare (`pricing.bases` × `pricing.tax`, `merchant-of-record`
 only where declared), each policy in both usages (one-time and `recurring`). Each `PhisPaymentPolicyRecording`
 is the union over the methods a hosted payment could use: capture modes; `collection` per mode (every unit,
-the longest `maxDays`; `providerManaged` always recorded `null` until built); `currency` (the strictest
+the longest `maxDays`; `automatic` only from methods whose `stored.pricing` carries the policy -- under
+`stated` the tax stated in full --, since each period is charged to the stored method; `providerManaged`
+always recorded `null` until built); `currency` (the strictest
 conversion and who bears it, the union of conversion and settlement currencies, the bits OR-ed); `documents`
 (each kind once with its bits OR-ed, the first method's issuer); `merchantOfRecord` (countries, categories,
 business tax id handling). `probed_at` is the last time Core asked about the profile in any currency. Three
@@ -968,7 +1028,14 @@ the same `refundId`. `gross` stays the payment's or refund's magnitude in its ow
 
 - **Collecting.** The transaction that records a capture or a succeeded refund writes a task per kind the
   method declared (`phis.payment_record_tasks`: `settlements`, and `documents` where a declared kind is
-  `Fetchable`). The Core job `payments.records.collect` (every five minutes, bounded per run) asks
+  `Fetchable`), and under `stated` a `tax` task (section 12), written first. A `tax` task is done through the
+  engine of `taxes:v1`, never the payment Provider: a tax service that does not answer, or a refund whose sale
+  is not recorded yet, is asked again without an attempt (every five minutes, 14 days from the fact); a
+  refusal of the engine fails the task at once. `fact_at` is when Core observed the capture or refund -- the
+  instant the tax is posted at -- and a retry never moves it. Failed and pending recordings are listed by
+  `phis tax recordings`, and `phis tax recordings retry` starts a failed one again (design/TAXES.md section 14;
+  the Accounting page waits for its routes). A `documents` task of the same fact waits while its `tax` task is
+  pending, so a Provider's document names the transaction. The Core job `payments.records.collect` (every five minutes, bounded per run) asks
   `observeSettlements` and records each record once by its reference per profile, never rewritten (a
   correction is a further record). The task is done once the Provider answers `complete` and the capture
   or refund it stands for has a record; otherwise it is asked again after 5 minutes, 15 minutes, 1 hour,
@@ -1002,6 +1069,16 @@ merchant's own, issued by Add-ons -- and shows a person all of theirs and Admin 
   subscription's number for a subscription's payments and the payment's reference otherwise. A task given up
   after 14 days leaves its documents `failed`; Accounting's **Retry** (and `phis billing documents retry`)
   starts it again.
+- **Recorded tax.** A merchant's document that prints a non-zero tax names its recorded tax transaction
+  (`taxTransactionId`, required; `invalid_input` otherwise); one without tax may name one (a reverse-charged
+  invoice). Core checks it in the issuing transaction: a transaction of the sale's Add-on or of the issuer, in
+  the document's currency; a sale for an invoice, receipt or confirmation, for a reminder its invoice's sale,
+  for a credit note a reversal of the sale its invoice names; of the document's payment and refund where both
+  name one; and `content.totals.taxes` equal to its tax per jurisdiction, and per jurisdiction and rate wherever
+  the transaction states a rate (rates compare without trailing zeros). An invoice on account is recorded by its
+  issuer through `taxes:v1` `record` before it is issued (owner, decision 6) and reversed by `reverse` on a
+  credit note or a write-off; a payment's sale and a refund's reversal are Core's (section 12). The column
+  references the ledger (`billing_documents.tax_transaction_id`), which never cascades.
 - **Issued documents.** An Add-on the Site's operator allowed as a source (`phis billing source allow`, for
   kinds its manifest declares in `billing.issues`) issues for its own sales, or for an Add-on whose manifest
   names it in `billing.issuedBy`. `issue` writes the document and, for an invoice, credit note or reminder,

@@ -21,6 +21,7 @@ import {
 import { listPhisPaymentRefunds } from "@/db/payments.mts";
 import { retryPhisPaymentRecordTasks } from "@/db/payment-records.mts";
 import { readPhisPaymentSubscription } from "@/db/payment-subscriptions.mts";
+import { readPhisTaxTransaction } from "@/db/tax-ledger.mts";
 import { getSiteByKey, getSiteIdentityById } from "@/db/sites";
 import { getPool } from "@/lib/db";
 import { withPoolTransaction } from "@/lib/db-transaction";
@@ -254,17 +255,12 @@ export async function issuePhisBillingDocument(actor: PhisBillingActor, input: P
       ? input.subscription.periodIndex : (() => { throw new PhisBillingError("invalid_input", "subscription.periodIndex is a period's index or null."); })(),
   };
   /*
-   * A document never prints a tax the ledger does not hold: where any tax line is not zero it names the
-   * recorded tax transaction, whose taxes Core compares per jurisdiction and rate. `taxes:v1` records tax
-   * now, but naming a transaction on a document and the comparison are the next stage (design/TAXES.md
-   * section 13, step 3 of section 19): until then a merchant's document that prints tax is refused, and one
-   * without names none.
+   * A document never prints a tax the ledger does not hold (design/TAXES.md section 13): where any tax line is
+   * not zero it names the recorded tax transaction, whose taxes Core compares per jurisdiction and rate below.
+   * One without tax may name one too (a reverse-charged invoice), and is compared the same way.
    */
-  const taxTransactionId = input.taxTransactionId ?? null;
-  if (taxTransactionId !== null) {
-    throw new PhisBillingError("invalid_input", "taxTransactionId is not taken yet: a document naming its recorded tax follows with payments under stated.");
-  }
-  if (content.totals.taxes.some(entry => entry.tax.minor !== "0")) {
+  const taxTransactionId = input.taxTransactionId == null ? null : readPhisBillingText(input.taxTransactionId, "taxTransactionId", 64);
+  if (taxTransactionId === null && content.totals.taxes.some(entry => entry.tax.minor !== "0")) {
     throw new PhisBillingError("invalid_input", "A document that prints tax names the recorded tax transaction (taxTransactionId).");
   }
   const request = { kind: input.kind, series: input.series ?? null, number: ownNumber, label, subject: input.subject ?? null, consumerAddonId, reference,
@@ -300,6 +296,7 @@ export async function issuePhisBillingDocument(actor: PhisBillingActor, input: P
         }
       }
     }
+    if (taxTransactionId !== null) await checkPrintedTax(db, actor.siteId, { kind: input.kind, issuer, consumerAddonId, content, payment, corrected, taxTransactionId });
     const calendar = phisBillingCalendarOf(new Date(issuedAt), timeZone);
     let number = ownNumber;
     let series: PhisStoredBillingSeries | null = null;
@@ -336,6 +333,53 @@ export async function issuePhisBillingDocument(actor: PhisBillingActor, input: P
     return stored;
   });
   return document.record;
+}
+
+/** A tax rate as printed, compared without trailing zeros ("8.10" is "8.1"). */
+const plainRate = (rate: string) => rate.includes(".") ? rate.replace(/0+$/u, "").replace(/\.$/u, "") : rate;
+
+/**
+ * The recorded tax a merchant's document names (`PhisBillingDocumentIssueInput.taxTransactionId`): a sale of
+ * this sale's Add-on or of the issuer for an invoice, receipt or confirmation; for a credit note a reversal of
+ * the sale its invoice names; for a reminder its invoice's sale -- in the document's currency, of the payment
+ * the document names where both name one. Its `totals.taxes` equal the transaction's tax per jurisdiction, and
+ * per jurisdiction and rate wherever the transaction states a rate (a tax service may state none).
+ */
+async function checkPrintedTax(db: Db, siteId: number, input: {
+  kind: PhisBillingDocumentKind; issuer: string; consumerAddonId: string; content: NonNullable<PhisBillingDocument["content"]>;
+  payment: PhisBillingDocument["payment"]; corrected: PhisStoredBillingDocument | null; taxTransactionId: string;
+}) {
+  const invalid = (message: string) => new PhisBillingError("invalid_input", message);
+  const stored = await readPhisTaxTransaction(db, siteId, input.taxTransactionId, null);
+  if (!stored || (stored.consumerAddonId !== input.consumerAddonId && stored.consumerAddonId !== input.issuer)) {
+    throw invalid("taxTransactionId is not a recorded tax of this sale's Add-on or of the issuer.");
+  }
+  const transaction = stored.record;
+  if (transaction.currency !== input.content.currency) throw invalid("The recorded tax is in another currency than the document.");
+  if (input.kind === "credit-note") {
+    if (transaction.kind !== "reversal" || !input.corrected?.record.taxTransactionId || transaction.reversesId !== input.corrected.record.taxTransactionId) {
+      throw invalid("A credit note prints a reversal of the sale its invoice names.");
+    }
+  } else if (transaction.kind !== "sale") throw invalid("Only a credit note prints a reversal.");
+  if (input.kind === "reminder" && input.corrected?.record.taxTransactionId !== transaction.id) throw invalid("A reminder prints its invoice's recorded tax.");
+  if (input.payment && transaction.payment && (input.payment.paymentId !== transaction.payment.paymentId || input.payment.refundId !== transaction.payment.refundId)) {
+    throw invalid("The recorded tax belongs to another payment or refund than the document.");
+  }
+  const add = (sums: Map<string, bigint>, key: string, minor: string) => { if (minor !== "0") sums.set(key, (sums.get(key) ?? BigInt(0)) + BigInt(minor)); };
+  const recordedByJurisdiction = new Map<string, bigint>(); const printedByJurisdiction = new Map<string, bigint>();
+  const recordedByRate = new Map<string, bigint>(); const printedByRate = new Map<string, bigint>();
+  for (const addition of transaction.additions.filter(entry => entry.kind === "tax")) {
+    add(recordedByJurisdiction, addition.jurisdiction ?? "", addition.minor);
+    if (addition.rate !== null) add(recordedByRate, `${addition.jurisdiction ?? ""}|${plainRate(addition.rate)}`, addition.minor);
+  }
+  for (const entry of input.content.totals.taxes) {
+    add(printedByJurisdiction, entry.jurisdiction ?? "", entry.tax.minor);
+    add(printedByRate, `${entry.jurisdiction ?? ""}|${plainRate(entry.rate)}`, entry.tax.minor);
+  }
+  const same = (a: Map<string, bigint>, b: Map<string, bigint>) => a.size === b.size && [...a].every(([key, value]) => b.get(key) === value);
+  if (!same(recordedByJurisdiction, printedByJurisdiction) || [...recordedByRate].some(([key, value]) => printedByRate.get(key) !== value)) {
+    throw invalid("content.totals.taxes are not the recorded tax per jurisdiction and rate.");
+  }
 }
 
 /** A document of this issuer's, under its row lock; `not_found` for anybody else's. */

@@ -1,7 +1,8 @@
 import type { Pool } from "pg";
 import type { PhisPaymentProviderSettlement, PhisPaymentProviderV1, PhisPaymentSettlement } from "@phis/contracts/payments";
 import {
-  claimDuePhisPaymentRecordTasks, finishPhisPaymentRecordTask, insertPhisPaymentSettlements, listSettledPhisPaymentParts, type PhisPaymentRecordTask,
+  claimDuePhisPaymentRecordTasks, finishPhisPaymentRecordTask, insertPhisPaymentSettlements, listSettledPhisPaymentParts, readPhisPaymentRecordTaskState,
+  type PhisPaymentRecordKind, type PhisPaymentRecordTask,
 } from "../../db/payment-records.mts";
 import { listPhisPaymentRefunds, readPhisPayment, readPhisPaymentProfile } from "../../db/payments.mts";
 import { withPoolTransaction } from "../db-transaction.ts";
@@ -101,9 +102,25 @@ export type PhisPaymentRecordCollector = (input: {
 }) => Promise<"done" | "partial">;
 
 /**
+ * One `tax` task (design/TAXES.md section 11): the sale recorded at the capture, or the reversal of a refund,
+ * through `taxes:v1`'s engine and never the payment Provider. `done` once the payment or refund names its
+ * transaction; `wait` where it cannot yet (a refund whose sale is not recorded, a tax service that did not
+ * answer): asked again without counting an attempt. A refusal of the engine is thrown as a `PhisTaxError`-like
+ * error with a `code`; it gives the task up at once, for staff to retry.
+ */
+export type PhisPaymentTaxRecorder = (input: { task: PhisPaymentRecordTask; payment: PhisStoredPayment; signal: AbortSignal }) => Promise<"done" | "wait">;
+
+/** A refusal that a retry of the same will not change; anything else is asked again. */
+export class PhisPaymentTaxRefusal extends Error {
+  readonly code: string;
+  constructor(code: string, message: string) { super(message); this.code = code; this.name = "PhisPaymentTaxRefusal"; }
+}
+
+/**
  * One run of the job: the tasks that are due, each done, asked again later, or given up. `resolveProvider`
- * reaches the Provider as the schedule does; `collectDocuments` is the archive's (`billing:v1`). Answers
- * the Sites whose documents changed, for the event delivery, and what was done.
+ * reaches the Provider as the schedule does; `collectDocuments` is the archive's (`billing:v1`), `recordTax`
+ * the tax's (`taxes:v1`). Answers the Sites whose documents or payments changed, for the event delivery, and
+ * what was done.
  */
 export async function collectPhisPaymentRecords(input: {
   pool: Pool;
@@ -111,12 +128,14 @@ export async function collectPhisPaymentRecords(input: {
   resolveProvider: (profile: PhisPaymentProfile, siteKey: string) => Promise<PhisPaymentProviderV1>;
   /** Absent: documents tasks wait for a run that has the archive. */
   collectDocuments?: PhisPaymentRecordCollector;
+  /** Absent: tax tasks wait for a run that has `taxes:v1`'s engine (the CLI's has none). */
+  recordTax?: PhisPaymentTaxRecorder;
   failed?: (task: PhisPaymentRecordTask, error: unknown) => void;
   /** A task given up after its 14 days: what it was collecting is marked as given up (documents `failed`). */
   gaveUp?: (task: PhisPaymentRecordTask) => Promise<void>;
   limit?: number;
 }): Promise<{ claimed: number; done: number; failed: number; siteIds: number[] }> {
-  const kinds = input.collectDocuments ? ["documents", "settlements"] as const : ["settlements"] as const;
+  const kinds: PhisPaymentRecordKind[] = ["settlements", ...(input.collectDocuments ? ["documents" as const] : []), ...(input.recordTax ? ["tax" as const] : [])];
   const tasks = await withPoolTransaction(input.pool, db => claimDuePhisPaymentRecordTasks(db, input.limit ?? PHIS_PAYMENT_RECORDS_BATCH, PHIS_PAYMENT_LEASE_SECONDS * 5, kinds));
   let done = 0; let failed = 0;
   const siteIds = new Set<number>();
@@ -126,6 +145,19 @@ export async function collectPhisPaymentRecords(input: {
       continue;
     }
     let outcome: Parameters<typeof finishPhisPaymentRecordTask>[2];
+    if (task.kind === "tax") {
+      outcome = await recordTaxTask(input.pool, task, input.recordTax!, input.signal, input.failed);
+      await finishPhisPaymentRecordTask(input.pool, task, outcome);
+      // A recorded tax changed the payment or the refund, which owes `payment.changed`.
+      if (outcome.state === "done") { done += 1; siteIds.add(task.siteId); }
+      if (outcome.state === "failed") failed += 1;
+      continue;
+    }
+    // Under `stated` a fact's documents name its tax transaction: they wait while its tax task is still pending.
+    if (task.kind === "documents" && await readPhisPaymentRecordTaskState(input.pool, task.paymentId, task.refundId, "tax") === "pending") {
+      await finishPhisPaymentRecordTask(input.pool, task, phisPaymentRecordRetry(task, false, "The tax of this payment is not recorded yet."));
+      continue;
+    }
     try {
       const payment = await readPhisPayment(input.pool, task.siteId, task.paymentId);
       const profile = payment ? await readPhisPaymentProfile(input.pool, task.siteId, payment.record.profileKey) : null;
@@ -157,4 +189,19 @@ export async function collectPhisPaymentRecords(input: {
     if (outcome.state === "failed") { failed += 1; await input.gaveUp?.(task).catch(error => input.failed?.(task, error)); }
   }
   return { claimed: tasks.length, done, failed, siteIds: [...siteIds] };
+}
+
+/** One tax task: done, asked again without counting, or given up -- at once on a refusal, after 14 days otherwise. */
+async function recordTaxTask(pool: Pool, task: PhisPaymentRecordTask, recordTax: PhisPaymentTaxRecorder, signal: AbortSignal,
+  failed?: (task: PhisPaymentRecordTask, error: unknown) => void): Promise<Parameters<typeof finishPhisPaymentRecordTask>[2]> {
+  try {
+    const payment = await readPhisPayment(pool, task.siteId, task.paymentId);
+    if (!payment) return { state: "failed", error: "The payment of this task is gone." };
+    const result = await recordTax({ task, payment, signal });
+    return result === "done" ? { state: "done" } : phisPaymentRecordRetry(task, false, null);
+  } catch (error) {
+    failed?.(task, error);
+    if (error instanceof PhisPaymentTaxRefusal) return { state: "failed", error: `${error.code}: ${error.message}` };
+    return phisPaymentRecordRetry(task, false, error instanceof Error ? error.message : String(error));
+  }
 }

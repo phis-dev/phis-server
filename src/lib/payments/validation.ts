@@ -160,7 +160,13 @@ export function validatePhisPaymentProfileDraft(
   return structuredClone(draft);
 }
 
-export function validatePhisPaymentObservation(payment: PhisStoredPayment, profile: PhisPaymentProfile, observation: PhisPaymentProviderObservation): void {
+/**
+ * `statedTaxes`: under `stated`, the tax Core handed the Provider with `create` or `charge`
+ * (`phisPaymentStatedTaxesOf`); the observation's total is checked against it, never against a tax of the
+ * Provider's own.
+ */
+export function validatePhisPaymentObservation(payment: PhisStoredPayment, profile: PhisPaymentProfile, observation: PhisPaymentProviderObservation,
+  statedTaxes: readonly PhisPaymentAddition[] | null = null): void {
   const fail = (): never => { throw new PhisPaymentError("provider_unavailable", "Provider returned inconsistent Payment facts."); };
   const previous = payment.record;
   if (!observation || observation.merchantIdentity !== payment.merchantIdentity || observation.merchantIdentity !== profile.merchantIdentity
@@ -172,7 +178,7 @@ export function validatePhisPaymentObservation(payment: PhisStoredPayment, profi
       || Object.entries(payment.binding.data).some(([k, v]) => observation.binding.data[k] !== v))) return fail();
     requirePhisPaymentMinor(observation.authorizedMinor);
     requirePhisPaymentMinor(observation.capturedMinor);
-    const payable = validateObservedTotals(previous, observation);
+    const payable = validateObservedTotals(previous, observation, statedTaxes);
     if (BigInt(observation.capturedMinor) > payable || BigInt(observation.authorizedMinor) > payable
       || BigInt(observation.capturedMinor) < BigInt(previous.capturedMinor)
       || (previous.status === "captured" && observation.status !== "captured")
@@ -620,8 +626,23 @@ export function copyPhisPaymentAdditions(value: readonly PhisPaymentAddition[] |
   return value === null ? null : validateAdditions(value);
 }
 
-/** Returns the amount the customer owes: the validated total, or the base amount while no total is known. */
-function validateObservedTotals(previous: PhisPayment, observation: PhisPaymentProviderObservation): bigint {
+/**
+ * The totals Core stores for an observation: the Provider's, and under `stated` the tax Core stated after
+ * its other additions -- the Provider computes none of its own there, and one that reports the stated tax
+ * back (as `@phis/stripe` does) reports nothing Core does not already hold (PAYMENTS.md section 12).
+ */
+export function phisPaymentTotalsWithStated<T extends PhisPaymentObservedTotals>(totals: T, statedTaxes: readonly PhisPaymentAddition[] | null): T {
+  return statedTaxes === null ? totals
+    : { ...totals, additions: [...totals.additions.filter(addition => addition.kind !== "tax"), ...validateAdditions(statedTaxes)] };
+}
+
+/**
+ * Returns the amount the customer owes: the validated total, or the base amount while no total is known.
+ * Under `stated` the Provider reports no `tax` addition of its own -- none, or the stated ones back exactly as
+ * given -- and no customer's promotion code; its total is the base plus the exclusive stated tax, and the
+ * customer details it reports may differ from the stated ones without the tax following them.
+ */
+function validateObservedTotals(previous: PhisPayment, observation: PhisPaymentProviderObservation, statedTaxes: readonly PhisPaymentAddition[] | null): bigint {
   const settled = observation.status === "authorized" || observation.status === "captured";
   if (observation.totals === null) {
     if (settled || previous.totals?.frozenAt) invalid();
@@ -634,15 +655,20 @@ function validateObservedTotals(previous: PhisPayment, observation: PhisPaymentP
   if (!("lineItems" in pricing)) {
     if (totals.additions.length > 0 || totals.total.minor !== previous.amount.minor) invalid();
   } else {
+    if (pricing.tax === "stated") {
+      const reported = totals.additions.filter(addition => addition.kind === "tax");
+      if (statedTaxes === null || (reported.length > 0 && !isDeepStrictEqual(reported, validateAdditions(statedTaxes)))) invalid();
+    }
     const stated = new Map(pricing.discounts.map(d => [d.reference, d.minor]));
     const seen = new Set<string>();
     let exclusiveTax = BigInt(0); let inclusive = BigInt(0); let providerDiscounts = BigInt(0); let discounts = BigInt(0); let shipping = 0;
     for (const addition of totals.additions) {
       if (addition.kind === "tax") {
+        // Under `stated` the tax is Core's, counted below from what it stated; what was reported back is checked above.
+        if (pricing.tax === "stated") continue;
         const inclusiveTax = (addition.flags & PhisPaymentAdditionFlag.Inclusive) !== 0;
-        // Under `stated` the tax is the merchant's, charged as Core stated it; under `merchant-of-record` the Provider's.
-        if (pricing.tax === "none" || inclusiveTax !== (pricing.basis === "final")
-          || addition.collectedBy !== (pricing.tax === "merchant-of-record" ? "provider" : "merchant")) invalid();
+        // Only a Merchant of Record adds a tax of its own.
+        if (pricing.tax !== "merchant-of-record" || inclusiveTax !== (pricing.basis === "final") || addition.collectedBy !== "provider") invalid();
         if (inclusiveTax) inclusive += BigInt(addition.minor); else exclusiveTax += BigInt(addition.minor);
       } else if (addition.kind === "shipping") {
         if ((addition.flags & PhisPaymentAdditionFlag.Inclusive) === 0 || addition.collectedBy !== "merchant" || pricing.shipping === null || addition.minor !== pricing.shipping.minor || shipping++ > 0) invalid();
@@ -655,6 +681,11 @@ function validateObservedTotals(previous: PhisPayment, observation: PhisPaymentP
       }
     }
     if (seen.size !== stated.size) invalid();
+    if (pricing.tax === "stated") {
+      for (const addition of statedTaxes!) {
+        if ((addition.flags & PhisPaymentAdditionFlag.Inclusive) !== 0) inclusive += BigInt(addition.minor); else exclusiveTax += BigInt(addition.minor);
+      }
+    }
     const gross = pricing.lineItems.reduce((sum, l) => sum + BigInt(l.quantity) * BigInt(l.unitMinor), BigInt(0)) + BigInt(pricing.shipping?.minor ?? "0");
     if (discounts > gross || providerDiscounts > base + exclusiveTax) invalid();
     if ((base + exclusiveTax - providerDiscounts).toString() !== totals.total.minor || inclusive > BigInt(totals.total.minor)) invalid();
@@ -663,7 +694,8 @@ function validateObservedTotals(previous: PhisPayment, observation: PhisPaymentP
     const { frozenAt: _frozenAt, ...frozen } = previous.totals;
     // `presentment` and `instrumentCountry` are informational and may arrive after the total became binding; the binding parts may not move.
     const { presentment: _presentment, instrumentCountry: _instrumentCountry, ...binding } = frozen;
-    if (!isDeepStrictEqual(binding, { total: totals.total, additions: totals.additions, customer: totals.customer })) invalid();
+    const observed = phisPaymentTotalsWithStated(totals, pricing.tax === "stated" ? statedTaxes : null);
+    if (!isDeepStrictEqual(binding, { total: observed.total, additions: observed.additions, customer: observed.customer })) invalid();
   }
   return BigInt(totals.total.minor);
 }

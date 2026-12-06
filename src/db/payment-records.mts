@@ -6,11 +6,12 @@ import type { PhisStoredPayment } from "../lib/payments/types.ts";
 type Db = Pick<PoolClient, "query">;
 
 /**
- * What Core collects from a Provider after a capture or a succeeded refund (PAYMENTS.md, records): the
- * Provider's documents into `billing:v1` and what the payment settled. One task per payment, refund and
- * kind, written in the transaction that recorded the fact, done by the Core job `payments.records.collect`.
+ * What Core still does after a capture or a succeeded refund (PAYMENTS.md, records): the Provider's documents
+ * into `billing:v1`, what the payment settled, and under `stated` the tax -- the sale recorded at the capture,
+ * the reversal of a refund (`taxes:v1`, TAXES.md). One task per payment, refund and kind, written in the
+ * transaction that recorded the fact, done by the Core job `payments.records.collect`.
  */
-export type PhisPaymentRecordKind = "documents" | "settlements";
+export type PhisPaymentRecordKind = "documents" | "settlements" | "tax";
 
 export type PhisPaymentRecordTask = {
   id: string;
@@ -22,17 +23,21 @@ export type PhisPaymentRecordTask = {
   kind: PhisPaymentRecordKind;
   attempts: number;
   createdAt: string;
+  /** When Core observed the capture or the refund: the instant a tax is posted at, never moved by a retry. */
+  factAt: string;
   leaseToken: string;
 };
 
 /** Writes the tasks a fact owes, once each: the same capture observed twice owes nothing more. */
 export async function enqueuePhisPaymentRecordTasks(db: Db, payment: Pick<PhisStoredPayment, "siteId" | "record">,
-  refundIds: readonly (string | null)[], kinds: { documents: boolean; settlements: boolean }) {
-  const wanted = (["documents", "settlements"] as const).filter(kind => kinds[kind]);
+  refundIds: readonly (string | null)[], kinds: { documents: boolean; settlements: boolean; tax: boolean }) {
+  // The tax first: written first, it is taken first in a run, and the documents of the same fact wait for it.
+  const wanted = (["tax", "documents", "settlements"] as const).filter(kind => kinds[kind]);
   if (wanted.length === 0 || refundIds.length === 0) return;
   await db.query(`INSERT INTO phis.payment_record_tasks (site_id, payment_id, refund_id, kind)
     SELECT $1::smallint, $2::uuid, refund.id, kind.kind
-    FROM unnest($3::uuid[]) AS refund(id) CROSS JOIN unnest($4::text[]) AS kind(kind)
+    FROM unnest($3::uuid[]) WITH ORDINALITY AS refund(id, position) CROSS JOIN unnest($4::text[]) WITH ORDINALITY AS kind(kind, position)
+    ORDER BY refund.position, kind.position
     ON CONFLICT (payment_id, refund_id, kind) DO NOTHING`,
   [payment.siteId, payment.record.id, refundIds, wanted]);
 }
@@ -42,20 +47,50 @@ export async function enqueuePhisPaymentRecordTasks(db: Db, payment: Pick<PhisSt
  * `SKIP LOCKED` keeps two Instances from waiting on each other.
  */
 export async function claimDuePhisPaymentRecordTasks(db: Db, limit: number, leaseSeconds: number,
-  kinds: readonly PhisPaymentRecordKind[] = ["documents", "settlements"]): Promise<PhisPaymentRecordTask[]> {
+  kinds: readonly PhisPaymentRecordKind[] = ["documents", "settlements", "tax"]): Promise<PhisPaymentRecordTask[]> {
   const token = randomUUID();
   const { rows } = await db.query<{ id: string; site_id: number; site_key: string; consumer_addon_id: string; payment_id: string; refund_id: string | null;
-    kind: PhisPaymentRecordKind; attempts: number; created_at: Date }>(`UPDATE phis.payment_record_tasks t
+    kind: PhisPaymentRecordKind; attempts: number; created_at: Date; fact_at: Date }>(`UPDATE phis.payment_record_tasks t
     SET lease_token = $1, lease_until = NOW() + make_interval(secs => $2)
     FROM phis.payments p, phis.sites s
     WHERE p.id = t.payment_id AND s.id = t.site_id AND t.id IN (
       SELECT id FROM phis.payment_record_tasks
       WHERE state = 'pending' AND next_attempt_at <= NOW() AND (lease_until IS NULL OR lease_until <= NOW()) AND kind = ANY($4::text[])
       ORDER BY next_attempt_at, id LIMIT $3 FOR UPDATE SKIP LOCKED)
-    RETURNING t.id::text, t.site_id, s.key AS site_key, p.consumer_addon_id, t.payment_id::text, t.refund_id::text, t.kind, t.attempts, t.created_at`,
+    RETURNING t.id::text, t.site_id, s.key AS site_key, p.consumer_addon_id, t.payment_id::text, t.refund_id::text, t.kind, t.attempts, t.created_at, t.fact_at`,
   [token, leaseSeconds, limit, kinds]);
-  return rows.map(row => ({ id: row.id, siteId: row.site_id, siteKey: row.site_key, consumerAddonId: row.consumer_addon_id, paymentId: row.payment_id,
-    refundId: row.refund_id, kind: row.kind, attempts: row.attempts, createdAt: row.created_at.toISOString(), leaseToken: token }));
+  // The order the run works them in: by when they fall due, a fact's tax before its documents.
+  return rows.sort((a, b) => Number(BigInt(a.id) - BigInt(b.id))).map(row => ({ id: row.id, siteId: row.site_id, siteKey: row.site_key,
+    consumerAddonId: row.consumer_addon_id, paymentId: row.payment_id, refundId: row.refund_id, kind: row.kind, attempts: row.attempts,
+    createdAt: row.created_at.toISOString(), factAt: row.fact_at.toISOString(), leaseToken: token }));
+}
+
+/** The state of one task of a fact; `null` where none was written (the fact owes no such task). */
+export async function readPhisPaymentRecordTaskState(db: Db, paymentId: string, refundId: string | null, kind: PhisPaymentRecordKind) {
+  const { rows } = await db.query<{ state: "pending" | "done" | "failed" }>(`SELECT state FROM phis.payment_record_tasks
+    WHERE payment_id::text = $1 AND refund_id IS NOT DISTINCT FROM $2::uuid AND kind = $3`, [paymentId, refundId, kind]);
+  return rows[0]?.state ?? null;
+}
+
+export type PhisPaymentRecordTaskRow = {
+  paymentId: string; refundId: string | null; consumerAddonId: string; reference: string; state: "pending" | "done" | "failed"; attempts: number;
+  lastError: string | null; factAt: string; createdAt: string; nextAttemptAt: string;
+};
+
+/**
+ * A Site's tasks of one kind, newest fact first, in one state or every state: for the tax, the failed
+ * recordings Admin and Accountant are shown (design/TAXES.md section 14) and what is still pending.
+ */
+export async function listPhisPaymentRecordTasks(db: Db, siteId: number, kind: PhisPaymentRecordKind, state: "pending" | "done" | "failed" | null, limit: number)
+  : Promise<PhisPaymentRecordTaskRow[]> {
+  const { rows } = await db.query<{ payment_id: string; refund_id: string | null; consumer_addon_id: string; reference: string; state: PhisPaymentRecordTaskRow["state"];
+    attempts: number; last_error: string | null; fact_at: Date; created_at: Date; next_attempt_at: Date }>(`SELECT t.payment_id::text, t.refund_id::text,
+      p.consumer_addon_id, p.record->>'reference' AS reference, t.state, t.attempts, t.last_error, t.fact_at, t.created_at, t.next_attempt_at
+    FROM phis.payment_record_tasks t JOIN phis.payments p ON p.id = t.payment_id
+    WHERE t.site_id = $1 AND t.kind = $2 AND ($3::text IS NULL OR t.state = $3) ORDER BY t.fact_at DESC, t.id DESC LIMIT $4`, [siteId, kind, state, limit]);
+  return rows.map(row => ({ paymentId: row.payment_id, refundId: row.refund_id, consumerAddonId: row.consumer_addon_id, reference: row.reference, state: row.state,
+    attempts: row.attempts, lastError: row.last_error, factAt: row.fact_at.toISOString(), createdAt: row.created_at.toISOString(),
+    nextAttemptAt: row.next_attempt_at.toISOString() }));
 }
 
 /**
@@ -73,11 +108,16 @@ export async function finishPhisPaymentRecordTask(db: Db, task: Pick<PhisPayment
     outcome.state === "retry" ? outcome.next : null, outcome.state === "done" ? null : outcome.error]);
 }
 
-/** Starts a task that was given up again from its first retry (`phis billing documents retry`). */
-export async function retryPhisPaymentRecordTasks(db: Db, siteId: number, paymentId: string, kind: PhisPaymentRecordKind): Promise<number> {
+/**
+ * Starts a task that was given up again from its first retry (`phis billing documents retry`, `phis tax
+ * recordings retry`): every failed one of the payment's of this kind, or only the refund's (`null`: the capture's)
+ * where `refundId` is given. `fact_at` stays: a retried tax is posted when the fact happened.
+ */
+export async function retryPhisPaymentRecordTasks(db: Db, siteId: number, paymentId: string, kind: PhisPaymentRecordKind, refundId?: string | null): Promise<number> {
   const { rowCount } = await db.query(`UPDATE phis.payment_record_tasks SET state = 'pending', attempts = 0, next_attempt_at = NOW(), created_at = NOW(),
       last_error = NULL, updated_at = NOW()
-    WHERE site_id = $1 AND payment_id::text = $2 AND kind = $3 AND state = 'failed'`, [siteId, paymentId, kind]);
+    WHERE site_id = $1 AND payment_id::text = $2 AND kind = $3 AND state = 'failed' AND ($4::boolean IS FALSE OR refund_id IS NOT DISTINCT FROM $5::uuid)`,
+  [siteId, paymentId, kind, refundId !== undefined, refundId ?? null]);
   return rowCount ?? 0;
 }
 

@@ -3,7 +3,7 @@ import type {
   PhisTaxCalculation, PhisTaxCalculationLine, PhisTaxGrantedOperation, PhisTaxProviderCommand, PhisTaxProviderFeatures, PhisTaxRateReport,
   PhisTaxRateSourceProbe, PhisTaxTransaction,
 } from "@phis/contracts/taxes";
-import type { PhisTaxRateRowDraft } from "./validation.ts";
+import type { PhisTaxNormalizedCalculateInput, PhisTaxRateRowDraft } from "./validation.ts";
 
 /** A tax profile as Core keeps it (`phis.tax_profiles`). `providerAddonId` is `null` for Core's rates engine. */
 export type PhisTaxProfile = {
@@ -95,6 +95,8 @@ export type PhisStoredTaxCalculation = {
   consumerAddonId: string;
   profileRevision: number;
   fingerprint: string;
+  /** The normalized input it answered, with its tax date: what a payment under `stated` is compared with. */
+  request: Omit<PhisTaxNormalizedCalculateInput, "taxDate"> & { taxDate: string };
   record: PhisTaxCalculation;
   binding: PhisPaymentProviderBinding | null;
   /** The rates engine's: the row each line took, in the order of the lines. */
@@ -112,6 +114,13 @@ export type PhisStoredTaxTransaction = {
   record: PhisTaxTransaction;
 };
 
+/**
+ * The payment a transaction is recorded for by Core (design/TAXES.md section 11): the capture of a payment
+ * under `stated` (`refundId` `null`) or one of its refunds, the payment's mode, and the country that issued
+ * the instrument (location evidence). `null` for what a consumer records or reverses itself.
+ */
+export type PhisTaxPaymentLink = { paymentId: string; refundId: string | null; mode: "test" | "live"; instrumentCountry: string | null };
+
 /** The command an operation sends a tax service, as stored: without the signal, which only a call has. */
 export type PhisStoredTaxCommand = PhisTaxProviderCommand extends infer T ? T extends PhisTaxProviderCommand ? Omit<T, "signal"> : never : never;
 
@@ -127,7 +136,11 @@ export type PhisStoredTaxOperation = {
   calculationId: string | null;
   reversesId: string | null;
   /** The provider command, and for a reversal Core's split lines (`lines`) whatever the engine. */
-  command: { provider: PhisStoredTaxCommand | null; lines: PhisTaxCalculationLine[]; reference: string; postedAt: string; mode: "full" | "partial" | null };
+  command: {
+    provider: PhisStoredTaxCommand | null; lines: PhisTaxCalculationLine[]; reference: string; postedAt: string; mode: "full" | "partial" | null;
+    /** The payment Core records or reverses for; `null` for a consumer's own `record` or `reverse`. */
+    payment: PhisTaxPaymentLink | null;
+  };
   providerIdempotencyKey: string;
   state: "reserved" | "pending" | "succeeded" | "failed" | "indeterminate";
   errorCode: string | null;

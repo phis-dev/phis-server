@@ -50,7 +50,7 @@ describe("billing:v1 documents and number series", () => {
     ({ siteId: site.id, addonId: null, actorUserId, billingStaff: async () => staff, listeners });
   const issueInput = (overrides: Partial<PhisBillingDocumentIssueInput> = {}): PhisBillingDocumentIssueInput => ({
     kind: "invoice", series: "invoice", idempotencyKey: randomUUID(), label: "PhiVoice AI Pro, yearly", subject: ownerSubject, reference: "S100",
-    // Without tax: a document that prints tax names a recorded tax transaction, and this Core records none yet.
+    // Without tax: a document that prints tax names a recorded tax transaction (payments-stated.pg.test.ts issues those).
     issuedAt: "2026-06-01T10:00:00Z", issuer: { kind: "merchant", name: "Phisys AG", taxId: "CHE-123.456.789 MWST" }, content: chf("3600") as PhisBillingDocumentIssueInput["content"],
     file: "follows", consumerAddonId: SELLER, ...overrides,
   });
@@ -168,7 +168,7 @@ describe("billing:v1 documents and number series", () => {
       expect(await refusal(issue({ payment: { paymentId: randomUUID(), refundId: null } }))).toBe("invalid_input");
     });
 
-    it("prints no tax the ledger does not hold: a non-zero tax names its transaction, and this Core records none yet", async () => {
+    it("prints no tax the ledger does not hold: a non-zero tax names its transaction, which has to be a recorded one", async () => {
       expect(await refusal(issue({ content: billingContent() as PhisBillingDocumentIssueInput["content"] }))).toBe("invalid_input");
       expect(await refusal(issue({ taxTransactionId: randomUUID() }))).toBe("invalid_input");
       // A zero line per jurisdiction and rate is printed without a transaction.
@@ -396,7 +396,7 @@ describe("billing:v1 documents and number series", () => {
       const payment = (await readPhisPayment(pool, site.id, paymentId))!;
       const profile = (await readPhisPaymentProfile(pool, site.id, "docs"))!;
       const task = (refund: string | null) => ({ id: "0", siteId: site.id, siteKey: site.key, consumerAddonId: SELLER, paymentId, refundId: refund, kind: "documents" as const,
-        attempts: 0, createdAt: new Date().toISOString(), leaseToken: randomUUID() });
+        attempts: 0, createdAt: new Date().toISOString(), factAt: new Date().toISOString(), leaseToken: randomUUID() });
       const run = (refund: string | null) => collect({ task: task(refund), payment, profile, provider, signal: new AbortController().signal });
 
       expect(await run(null)).toBe("partial");

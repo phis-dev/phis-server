@@ -2323,8 +2323,9 @@ reversed when money goes back. The capability: `listTaxProfiles`, `taxProfileFea
   the same calculation. Show it with the code that shows a payment's totals (`base`, `additions`, `total`).
   No row is `no_rate`: a destination that sells where the table says nothing does not sell there.
 - **Recording** is for a sale no payment carries (an invoice on account, at issue); `record` and `reverse` take
-  an idempotency key, the same key answering the same transaction. A payment under `stated` is not built yet:
-  it is refused with `tax_unavailable` (PAYMENTS.md section 12).
+  an idempotency key, the same key answering the same transaction. A payment under `stated` names its
+  calculation and Core records it when the payment is captured, and reverses it for a refund (PAYMENTS.md
+  section 12): `record` of a calculation such a payment states is refused (`invalid_state`).
 - Every refusal throws a `PhisTaxError` with its `PhisTaxErrorCode`.
 
 ### `cdn:v1`

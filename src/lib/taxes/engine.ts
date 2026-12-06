@@ -1,6 +1,6 @@
 import { createHash, randomUUID } from "node:crypto";
 import { isDeepStrictEqual } from "node:util";
-import type { Pool } from "pg";
+import type { Pool, PoolClient } from "pg";
 import type { PhisPaymentMerchantActionPolicy, PhisPaymentProviderBinding } from "@phis/contracts/payments";
 import {
   type PhisTaxCalculation, type PhisTaxCalculationLine, type PhisTaxCoverage, type PhisTaxGrantedOperation, type PhisTaxIdCheck, type PhisTaxIdType,
@@ -13,8 +13,8 @@ import {
 } from "../../db/taxes.mts";
 import {
   findPhisTaxOperation, findPhisTaxRecordOperation, findReusablePhisTaxCalculation, findReusablePhisTaxIdCheck, insertPhisTaxCalculation, insertPhisTaxIdCheck,
-  insertPhisTaxOperation, insertPhisTaxTransaction, listPhisTaxReversalOperations, listPhisTaxTransactionsOf, readPhisTaxCalculation, readPhisTaxOperation,
-  readPhisTaxTransaction, writePhisTaxOperation,
+  insertPhisTaxOperation, insertPhisTaxTransaction, isPhisTaxCalculationCarriedByPayment, listPhisTaxOperationsByKeyPrefix, listPhisTaxReversalOperations,
+  listPhisTaxTransactionsOf, readPhisTaxCalculation, readPhisTaxOperation, readPhisTaxTransaction, writePhisTaxOperation,
 } from "../../db/tax-ledger.mts";
 import { withPoolTransaction } from "../db-transaction.ts";
 import { PHIS_PAYMENT_TAX_CATEGORIES } from "../constants/payments.ts";
@@ -23,7 +23,7 @@ import {
   PHIS_TAX_PROFILE_REFRESH_SECONDS, PHIS_TAX_RETENTION_YEARS, PHIS_TAX_SERVICE_ADDITION_LABEL,
 } from "../constants/taxes.ts";
 import {
-  calculatePhisTaxWithRates, composePhisTaxTotals, lookupPhisTaxRate, phisTaxEngineLines, splitPhisTaxReversal, type PhisTaxEngineLine,
+  calculatePhisTaxWithRates, composePhisTaxTotals, lookupPhisTaxRate, phisTaxEngineLines, phisTaxProportionalReversal, splitPhisTaxReversal, type PhisTaxEngineLine,
 } from "./calculation.ts";
 import { recordPhisTaxRatesFeatures } from "./rate-table.ts";
 import { checkPhisTaxIdFormat, phisTaxIdRegistryFor } from "./tax-id.ts";
@@ -33,7 +33,7 @@ import {
   validatePhisTaxProviderExecution, validatePhisTaxProviderExpiry, validatePhisTaxProviderFeatures, validatePhisTaxProviderLines,
   type PhisTaxNormalizedCalculateInput,
 } from "./validation.ts";
-import type { PhisStoredTaxOperation, PhisStoredTaxTransaction, PhisTaxProfile, PhisTaxScope } from "./types.ts";
+import type { PhisStoredTaxOperation, PhisStoredTaxTransaction, PhisTaxPaymentLink, PhisTaxProfile, PhisTaxScope } from "./types.ts";
 
 export type PhisTaxProviderFailure = {
   call: "probe" | "calculate" | "record" | "reverse" | "recover";
@@ -65,6 +65,12 @@ function canonical(value: unknown): string {
 }
 
 const money = (currency: string, minor: bigint) => ({ currency, minor: minor.toString() });
+/** Written in the transaction that writes the transaction: what a payment learns of the tax Core recorded for it. */
+type Linked = (db: PoolClient, transaction: PhisTaxTransaction) => Promise<void>;
+/** What a reversal gives back: everything left, named lines, or a refund's money in proportion over what is left. */
+type Asked = "all" | { reference: string; minor: string }[] | { proportional: string };
+/** The most attempts Core makes under its own keys for one payment's capture or one refund before it stops. */
+const CORE_ATTEMPTS = 50;
 const retainUntil = (postedDate: string) => `${Number(postedDate.slice(0, 4)) + PHIS_TAX_RETENTION_YEARS}-12-31`;
 
 /**
@@ -332,6 +338,10 @@ export class PhisTaxEngine implements PhisTaxesCapabilityV1 {
     const previous = await findPhisTaxOperation(this.pool, this.scope, "record", input.idempotencyKey);
     if (previous) return this.replay(previous, request);
     if (await findPhisTaxRecordOperation(this.pool, calculation.record.id)) throw new PhisTaxError("already_recorded");
+    // A payment that states it is recorded by Core at capture (owner, decision 2); a second record would count the tax twice.
+    if (await isPhisTaxCalculationCarriedByPayment(this.pool, this.scope.siteId, calculation.record.id)) {
+      throw new PhisTaxError("invalid_state", "A payment states this calculation; Core records it when the payment is captured.");
+    }
     // A tax service's profile that changed since (another credential, a new probe) records none of its older calculations.
     if (!profile.enabled || profile.retired || (profile.providerAddonId !== null && profile.revision !== calculation.profileRevision)) throw new PhisTaxError("profile_unavailable");
     const now = this.now();
@@ -350,7 +360,7 @@ export class PhisTaxEngine implements PhisTaxesCapabilityV1 {
     const operation: PhisStoredTaxOperation = {
       id: randomUUID(), siteId: this.scope.siteId, consumerAddonId: this.scope.consumerAddonId, profileKey: profile.key, action: "record",
       idempotencyKey: input.idempotencyKey, request, transactionId: transaction.id, calculationId: c.id, reversesId: null,
-      command: { provider: null, lines: [...c.lines], reference: c.reference, postedAt, mode: null }, providerIdempotencyKey: "",
+      command: { provider: null, lines: [...c.lines], reference: c.reference, postedAt, mode: null, payment: null }, providerIdempotencyKey: "",
       state: "succeeded", errorCode: null, binding: null,
     };
     operation.providerIdempotencyKey = `phis-tax-${operation.id}`;
@@ -413,13 +423,31 @@ export class PhisTaxEngine implements PhisTaxesCapabilityV1 {
     const { profile } = await this.granted(sale.record.profileKey, "reverse");
     const previous = await findPhisTaxOperation(this.pool, this.scope, "reverse", input.idempotencyKey);
     if (previous) return this.replay(previous, request);
+    const reservation = await this.reserved(() => this.reserveReversal({ sale, profile, idempotencyKey: input.idempotencyKey, request, reference: input.reference,
+      asked, payment: null, linked: null }), request, "reverse", input.idempotencyKey);
+    if ("replayed" in reservation) return reservation.replayed;
+    const { operation, insert } = reservation.value;
+    if (profile.providerAddonId === null) return insert.record;
+    return this.send(profile, operation, insert, false);
+  }
+
+  /**
+   * Reserves a reversal of `sale` in one database transaction: the split of each line against what every open
+   * or succeeded reversal already took, the operation, and -- for the rates engine -- the transaction with
+   * whatever `linked` writes beside it. A tax service is asked afterwards (`send`).
+   */
+  private async reserveReversal(input: {
+    sale: PhisStoredTaxTransaction; profile: PhisTaxProfile; idempotencyKey: string; request: Record<string, unknown>; reference: string; asked: Asked;
+    payment: PhisTaxPaymentLink | null; linked: Linked | null;
+  }) {
+    const { sale, profile } = input;
     const now = this.now();
     const postedAt = now.toISOString();
     const postedDate = phisTaxDateIn(now, await this.timeZone());
     const operationId = randomUUID();
     const transactionId = randomUUID();
-    const reservation = await this.reserved(() => withPoolTransaction(this.pool, async db => {
-      await readPhisTaxTransaction(db, this.scope.siteId, sale.record.id, this.scope.consumerAddonId, true);
+    return withPoolTransaction(this.pool, async db => {
+      await readPhisTaxTransaction(db, this.scope.siteId, sale.record.id, sale.consumerAddonId, true);
       const reversals = await listPhisTaxReversalOperations(db, sale.record.id);
       const reversed = new Map<string, { amount: bigint; tax: bigint }>();
       for (const reversal of reversals) {
@@ -428,6 +456,8 @@ export class PhisTaxEngine implements PhisTaxesCapabilityV1 {
           reversed.set(line.reference, { amount: sum.amount + BigInt(line.amountMinor), tax: sum.tax + BigInt(line.taxMinor) });
         }
       }
+      const asked = typeof input.asked === "object" && !Array.isArray(input.asked)
+        ? phisTaxProportionalReversal(sale.record.lines, sale.record.basis, reversed, BigInt(input.asked.proportional)) : input.asked;
       const lines = splitPhisTaxReversal(sale.record.lines, sale.record.basis, reversed, asked);
       const mode = asked === "all" && reversals.length === 0 ? "full" as const : "partial" as const;
       const partials = reversals.filter(reversal => reversal.command.mode === "partial").length;
@@ -435,8 +465,8 @@ export class PhisTaxEngine implements PhisTaxesCapabilityV1 {
       if (mode === "partial" && max !== null && partials + 1 > max) throw new PhisTaxError("too_many_reversals");
       const operation: PhisStoredTaxOperation = {
         id: operationId, siteId: this.scope.siteId, consumerAddonId: this.scope.consumerAddonId, profileKey: profile.key, action: "reverse",
-        idempotencyKey: input.idempotencyKey, request, transactionId, calculationId: null, reversesId: sale.record.id,
-        command: { provider: null, lines, reference: input.reference, postedAt, mode }, providerIdempotencyKey: `phis-tax-${operationId}`,
+        idempotencyKey: input.idempotencyKey, request: input.request, transactionId, calculationId: null, reversesId: sale.record.id,
+        command: { provider: null, lines, reference: input.reference, postedAt, mode, payment: input.payment }, providerIdempotencyKey: `phis-tax-${operationId}`,
         state: profile.providerAddonId === null ? "succeeded" : "pending", errorCode: null, binding: null,
       };
       if (profile.providerAddonId !== null) {
@@ -446,13 +476,118 @@ export class PhisTaxEngine implements PhisTaxesCapabilityV1 {
       }
       await insertPhisTaxOperation(db, operation);
       const insert = this.reversalInsert(sale, operation, postedDate);
-      if (profile.providerAddonId === null) await insertPhisTaxTransaction(db, insert);
+      if (profile.providerAddonId === null) {
+        await insertPhisTaxTransaction(db, insert);
+        await input.linked?.(db, insert.record);
+      }
       return { operation, insert };
-    }), request, "reverse", input.idempotencyKey);
-    if ("replayed" in reservation) return reservation.replayed;
-    const { operation, insert } = reservation.value;
+    });
+  }
+
+  /**
+   * Core's own record of a payment's stated tax at capture (design/TAXES.md section 11, owner decision 2):
+   * not part of `taxes:v1` and under no grant -- Core charged the tax as stated, so Core reports it, under
+   * the payment's consumer, mode and capture instant, with the instrument's country as evidence. The rates
+   * engine records whatever its profile's state and the calculation's expiry, since the money was taken at
+   * that tax; a tax service's profile records only calculations of its current revision and decides on
+   * expiry itself. Idempotent per payment: Core's keys are `phis:payment:<id>:<attempt>`, and an attempt that
+   * is still open is settled first; one the service refused leaves the next attempt to a retry.
+   * `linked` writes, in the transaction that writes the sale, what the payment learns of it.
+   */
+  async recordPayment(input: { calculationId: string; payment: PhisTaxPaymentLink; postedAt: string; linked: Linked }): Promise<PhisTaxTransaction> {
+    const calculation = await readPhisTaxCalculation(this.pool, this.scope.siteId, input.calculationId, this.scope.consumerAddonId);
+    if (!calculation) throw new PhisTaxError("not_found", "The payment's calculation is gone.");
+    const profile = await readPhisTaxProfile(this.pool, this.scope.siteId, calculation.record.profileKey);
+    if (!profile) throw new PhisTaxError("not_found", "The calculation's tax profile is gone.");
+    const prefix = `phis:payment:${input.payment.paymentId}:`;
+    const settled = await this.settledAttempt("record", prefix, input.linked);
+    if (settled.transaction) return settled.transaction;
+    if (await findPhisTaxRecordOperation(this.pool, calculation.record.id)) throw new PhisTaxError("already_recorded");
+    if (profile.providerAddonId !== null && profile.revision !== calculation.profileRevision) {
+      throw new PhisTaxError("profile_unavailable", "The tax service's profile changed since the calculation; it records none of its older calculations.");
+    }
+    const postedAt = new Date(input.postedAt).toISOString();
+    const postedDate = phisTaxDateIn(new Date(postedAt), await this.timeZone());
+    const c = calculation.record;
+    const transaction: PhisTaxTransaction = {
+      id: randomUUID(), kind: "sale", profileKey: c.profileKey, providerKey: c.providerKey, mode: input.payment.mode, reference: c.reference, calculationId: c.id,
+      reversesId: null, postedAt, currency: c.currency, basis: c.basis, customer: c.customer, taxId: c.taxId, seller: c.seller,
+      evidence: { ipCountry: calculation.evidence.ipCountry, instrumentCountry: input.payment.instrumentCountry }, lines: c.lines, additions: c.additions, base: c.base,
+      tax: c.tax, total: c.total, payment: { paymentId: input.payment.paymentId, refundId: null }, flags: c.flags, createdAt: this.now().toISOString(),
+    };
+    const operation: PhisStoredTaxOperation = {
+      id: randomUUID(), siteId: this.scope.siteId, consumerAddonId: this.scope.consumerAddonId, profileKey: profile.key, action: "record",
+      idempotencyKey: `${prefix}${settled.attempts + 1}`, request: { calculationId: c.id, postedAt, paymentId: input.payment.paymentId }, transactionId: transaction.id,
+      calculationId: c.id, reversesId: null, command: { provider: null, lines: [...c.lines], reference: c.reference, postedAt, mode: null, payment: input.payment },
+      providerIdempotencyKey: "", state: profile.providerAddonId === null ? "succeeded" : "pending", errorCode: null, binding: null,
+    };
+    operation.providerIdempotencyKey = `phis-tax-${operation.id}`;
+    const insert = { record: transaction, consumerAddonId: this.scope.consumerAddonId, siteId: this.scope.siteId, reversalMode: null, binding: null,
+      taxIdCheckId: calculation.taxIdCheckId, rateIds: calculation.rateIds ?? [], retainUntil: retainUntil(postedDate) };
+    if (profile.providerAddonId === null) {
+      await this.coreReservation(() => withPoolTransaction(this.pool, async db => {
+        await insertPhisTaxOperation(db, operation);
+        await insertPhisTaxTransaction(db, insert);
+        await input.linked(db, transaction);
+      }));
+      return transaction;
+    }
+    operation.command.provider = { action: "record", operationId: operation.id, transactionId: transaction.id, providerIdempotencyKey: operation.providerIdempotencyKey,
+      calculation: calculation.binding!, postedAt };
+    await this.coreReservation(() => insertPhisTaxOperation(this.pool, operation));
+    return this.send(profile, operation, insert, false, input.linked);
+  }
+
+  /**
+   * Core's own reversal of a refund of a payment under `stated` (design/TAXES.md section 11), once the refund
+   * succeeded: `lines` as the consumer named them on `refund`, or `null` -- the refund's money in proportion
+   * over what is left of the sale's lines. Under no grant, any state of the profile; keys
+   * `phis:refund:<id>:<attempt>`, settled as `recordPayment`'s are.
+   */
+  async reversePayment(input: { saleId: string; payment: PhisTaxPaymentLink & { refundId: string }; refundMinor: string;
+    lines: "all" | { reference: string; minor: string }[] | null; linked: Linked }): Promise<PhisTaxTransaction> {
+    const sale = await readPhisTaxTransaction(this.pool, this.scope.siteId, input.saleId, this.scope.consumerAddonId);
+    if (!sale || sale.record.kind !== "sale") throw new PhisTaxError("not_found", "The payment's recorded sale is gone.");
+    const profile = await readPhisTaxProfile(this.pool, this.scope.siteId, sale.record.profileKey);
+    if (!profile) throw new PhisTaxError("not_found", "The sale's tax profile is gone.");
+    const prefix = `phis:refund:${input.payment.refundId}:`;
+    const settled = await this.settledAttempt("reverse", prefix, input.linked);
+    if (settled.transaction) return settled.transaction;
+    const asked: Asked = input.lines ?? { proportional: input.refundMinor };
+    const request = { transactionId: sale.record.id, reference: input.payment.refundId, lines: asked, paymentId: input.payment.paymentId };
+    const { operation, insert } = await this.coreReservation(() => this.reserveReversal({ sale, profile, idempotencyKey: `${prefix}${settled.attempts + 1}`, request,
+      reference: input.payment.refundId, asked, payment: input.payment, linked: input.linked }));
     if (profile.providerAddonId === null) return insert.record;
-    return this.send(profile, operation, insert, false);
+    return this.send(profile, operation, insert, false, input.linked);
+  }
+
+  /**
+   * Core's earlier attempts under one key prefix: a succeeded one answers its transaction (and writes `linked`
+   * again, which the caller keeps idempotent), an open one is settled with the service first, failed ones only
+   * count. Answers the transaction, or how many attempts there were.
+   */
+  private async settledAttempt(action: "record" | "reverse", prefix: string, linked: Linked): Promise<{ transaction: PhisTaxTransaction | null; attempts: number }> {
+    const attempts = await listPhisTaxOperationsByKeyPrefix(this.pool, this.scope, action, prefix);
+    const live = attempts.find(operation => operation.state !== "failed");
+    if (!live) {
+      if (attempts.length >= CORE_ATTEMPTS) throw new PhisTaxError("provider_rejected", "Core stopped after as many refused attempts.");
+      return { transaction: null, attempts: attempts.length };
+    }
+    const transaction = live.state === "succeeded"
+      ? (await readPhisTaxTransaction(this.pool, this.scope.siteId, live.transactionId, this.scope.consumerAddonId))?.record ?? null
+      : await this.recover(live);
+    if (!transaction) throw new PhisTaxError("not_found");
+    await withPoolTransaction(this.pool, db => linked(db, transaction));
+    return { transaction, attempts: attempts.length };
+  }
+
+  /** A reservation of Core's own that met a concurrent one is told to the caller as "ask again": the next run settles it. */
+  private async coreReservation<T>(work: () => Promise<T>): Promise<T> {
+    try { return await work(); }
+    catch (error) {
+      if (error instanceof PhisTaxError && error.code === "idempotency_conflict") throw new PhisTaxError("provider_unavailable", "Another run is recording this tax; it is asked again.");
+      throw error;
+    }
   }
 
   /** The reversal as it is written once applied: the sale's facts, the split lines and their totals. */
@@ -460,11 +595,13 @@ export class PhisTaxEngine implements PhisTaxesCapabilityV1 {
     const s = sale.record;
     const labels = new Map(s.additions.map(addition => [`${addition.jurisdiction ?? ""}|${addition.rate ?? ""}`, addition.label]));
     const totals = composePhisTaxTotals(operation.command.lines, s.basis, line => labels.get(`${line.jurisdiction ?? ""}|${line.rate ?? ""}`) ?? PHIS_TAX_SERVICE_ADDITION_LABEL);
+    const link = operation.command.payment;
     const record: PhisTaxTransaction = {
       id: operation.transactionId, kind: "reversal", profileKey: s.profileKey, providerKey: s.providerKey, mode: s.mode, reference: operation.command.reference,
       calculationId: null, reversesId: s.id, postedAt: operation.command.postedAt, currency: s.currency, basis: s.basis, customer: s.customer, taxId: s.taxId,
       seller: s.seller, evidence: s.evidence, lines: operation.command.lines, additions: totals.additions, base: money(s.currency, totals.base),
-      tax: money(s.currency, totals.tax), total: money(s.currency, totals.total), payment: null, flags: totals.flags, createdAt: new Date().toISOString(),
+      tax: money(s.currency, totals.tax), total: money(s.currency, totals.total), payment: link ? { paymentId: link.paymentId, refundId: link.refundId } : null,
+      flags: totals.flags, createdAt: new Date().toISOString(),
     };
     return { record, consumerAddonId: sale.consumerAddonId, siteId: sale.siteId, reversalMode: operation.command.mode, binding: null as PhisPaymentProviderBinding | null,
       taxIdCheckId: null, rateIds: [] as (string | null)[], retainUntil: retainUntil(postedDate) };
@@ -475,7 +612,8 @@ export class PhisTaxEngine implements PhisTaxesCapabilityV1 {
    * database transaction, then applies what it answered: `applied` writes the transaction with its binding,
    * `rejected` fails the operation with the refusal, anything it cannot tell leaves it `indeterminate`.
    */
-  private async send(profile: PhisTaxProfile, operation: PhisStoredTaxOperation, insert: Parameters<typeof insertPhisTaxTransaction>[1], recover: boolean): Promise<PhisTaxTransaction> {
+  private async send(profile: PhisTaxProfile, operation: PhisStoredTaxOperation, insert: Parameters<typeof insertPhisTaxTransaction>[1], recover: boolean,
+    linked?: Linked): Promise<PhisTaxTransaction> {
     const command = operation.command.provider!;
     let execution: PhisTaxProviderExecution;
     try {
@@ -499,10 +637,14 @@ export class PhisTaxEngine implements PhisTaxesCapabilityV1 {
     const binding = execution.binding;
     return withPoolTransaction(this.pool, async db => {
       const current = await readPhisTaxOperation(db, operation.id, true);
-      if (current?.state === "succeeded") return (await readPhisTaxTransaction(db, operation.siteId, operation.transactionId, null))!.record;
-      await insertPhisTaxTransaction(db, { ...insert, binding });
-      await writePhisTaxOperation(db, operation.id, { state: "succeeded", binding });
-      return insert.record;
+      let record = insert.record;
+      if (current?.state === "succeeded") record = (await readPhisTaxTransaction(db, operation.siteId, operation.transactionId, null))!.record;
+      else {
+        await insertPhisTaxTransaction(db, { ...insert, binding });
+        await writePhisTaxOperation(db, operation.id, { state: "succeeded", binding });
+      }
+      await linked?.(db, record);
+      return record;
     });
   }
 
@@ -517,10 +659,13 @@ export class PhisTaxEngine implements PhisTaxesCapabilityV1 {
       const calculation = await readPhisTaxCalculation(this.pool, operation.siteId, operation.calculationId!, operation.consumerAddonId);
       if (!calculation) throw new PhisTaxError("not_found");
       const c = calculation.record;
-      insert = { record: { id: operation.transactionId, kind: "sale", profileKey: c.profileKey, providerKey: c.providerKey, mode: profile.mode, reference: c.reference,
-        calculationId: c.id, reversesId: null, postedAt: operation.command.postedAt, currency: c.currency, basis: c.basis, customer: c.customer, taxId: c.taxId,
-        seller: c.seller, evidence: { ipCountry: calculation.evidence.ipCountry, instrumentCountry: null }, lines: c.lines, additions: c.additions, base: c.base,
-        tax: c.tax, total: c.total, payment: null, flags: c.flags, createdAt: new Date().toISOString() },
+      // A sale Core recorded for a payment keeps the payment's mode, link and evidence through its recovery.
+      const link = operation.command.payment;
+      insert = { record: { id: operation.transactionId, kind: "sale", profileKey: c.profileKey, providerKey: c.providerKey, mode: link?.mode ?? profile.mode,
+        reference: c.reference, calculationId: c.id, reversesId: null, postedAt: operation.command.postedAt, currency: c.currency, basis: c.basis, customer: c.customer,
+        taxId: c.taxId, seller: c.seller, evidence: { ipCountry: calculation.evidence.ipCountry, instrumentCountry: link?.instrumentCountry ?? null }, lines: c.lines,
+        additions: c.additions, base: c.base, tax: c.tax, total: c.total, payment: link ? { paymentId: link.paymentId, refundId: null } : null, flags: c.flags,
+        createdAt: new Date().toISOString() },
       consumerAddonId: operation.consumerAddonId, siteId: operation.siteId, reversalMode: null, binding: null, taxIdCheckId: calculation.taxIdCheckId,
       rateIds: [], retainUntil: retainUntil(postedDate) };
     } else {
