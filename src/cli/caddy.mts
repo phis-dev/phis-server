@@ -134,8 +134,8 @@ export function renderPhiCaddyWinswXml(input: { executable: string; layout: PhiC
   const account = resolvePhiWindowsServiceAccount(PHIS_CADDY_SERVICE);
   const escape = (value: string) => value.replace(/&/gu, "&amp;").replace(/</gu, "&lt;").replace(/>/gu, "&gt;").replace(/"/gu, "&quot;");
   return `<!--
-  Written by \`phis proxy\`. Written again, as a whole, by the next \`phis proxy config --write\` or
-  \`phis proxy tls\`.
+  Written by \`phis proxy\`, and written again, as a whole, each time it writes Caddy's files.
+  No double hyphen in here: an XML comment must not hold one, and WinSW refuses the file.
 -->
 <service>
   <id>${PHIS_CADDY_SERVICE}</id>

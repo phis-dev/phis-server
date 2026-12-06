@@ -105,6 +105,8 @@ describe("Caddy on Windows", () => {
     expect(xml).toContain(String.raw`run --config "C:\ProgramData\phis\caddy\Caddyfile" --adapter caddyfile`);
     expect(xml).toContain(String.raw`<env name="XDG_DATA_HOME" value="C:\ProgramData\phis\caddy\data" />`);
     expect(xml).toContain("<user>phis.caddy</user>");
+    // WinSW loads it as XML, which refuses `--` inside a comment.
+    for (const comment of xml.match(/<!--([\s\S]*?)-->/gu) ?? []) expect(comment.slice(4, -3)).not.toContain("--");
   });
 
   it("installs, closes the directory to all but the account, opens 80 and 443, and starts it the first time", () => {
