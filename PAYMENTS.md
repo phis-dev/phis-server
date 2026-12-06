@@ -1246,7 +1246,7 @@ merchant's own, issued by Add-ons -- and shows a person all of theirs and Admin 
 - **Settlements and write-off.** `paymentState` is derived, never set: from the total, `creditedMinor`, the
   settlements and a write-off -- `paid` once the settlements reach what credit notes leave (a fully credited
   invoice at once), `partially-paid`, `open`, or `written-off`; `at` the latest settlement's or the
-  write-off's moment, the issue while nothing happened. `recordSettlement` (issuer only) appends one receipt
+  write-off's moment, the issue while nothing happened. `issue` may carry the first settlement (`settlement`, an invoice paid at issue: same transaction, so the render prints "paid"). `recordSettlement` (issuer only) appends one receipt
   of money (`payment` -- any payment through `payments:v1`, card, TWINT or another method -- exactly with the
   payment of the sale it came through; `transfer`, `cash`,
   `offset`, `other`), at most 100, never past what is open, never on a written-off document; idempotent per

@@ -5,6 +5,7 @@ import { createHash } from "node:crypto";
 import type { PhisBillingRenderBranding, PhisBillingRendererServiceContext, PhisBillingRendererV1 } from "@phis/contracts/billing-renderer";
 import { PHIS_BILLING_RENDER_LOGO_MAX_BYTES } from "@phis/contracts/billing-renderer";
 import { PHIS_SERVICE_KINDS } from "@phis/contracts/addon";
+import { phisBillingOpenMinor } from "@phis/contracts/billing";
 
 import {
   claimDuePhisBillingRenderTasks, finishPhisBillingRenderTask, readPhisBillingDocument, readPhisBillingRenderer, readPhisBillingSiteTheme,
@@ -35,6 +36,11 @@ import {
  * renderer's words in the document's language (`render-texts.ts`), and its answer stored as the document's
  * file. What fails is asked again -- after 5 and 15 minutes, an hour, six hours, then daily -- with the reason
  * kept for staff; nothing is given up and nothing is voided for waiting.
+ *
+ * The renderer is told the document's payment state as it stands when it is asked (`document.paymentState`), and
+ * the file is kept as printed. An issuer that has the document paid at issue passes the settlement with `issue`
+ * (recorded in the same transaction, before the first render attempt exists), so it is printed as paid; a
+ * payment recorded afterwards (`recordSettlement`) never changes a rendered file.
  */
 
 export const PHIS_BILLING_RENDER_BATCH = 20;
@@ -127,6 +133,8 @@ async function renderOne(task: PhisBillingRenderTask, input: Parameters<typeof r
       id: record.id, kind: record.kind, number: record.number, label: record.label, issuer: record.issuer, issuedAt: record.issuedAt, dueAt: record.dueAt,
       total: record.total, reference: record.reference, content,
       corrects: corrected ? { kind: corrected.record.kind, number: corrected.record.number, issuedAt: corrected.record.issuedAt } : null,
+      // Read with the document just above, when the renderer is asked: a document paid at issue is paid here already.
+      paymentState: record.paymentState ? { state: record.paymentState.state, at: record.paymentState.at, openMinor: phisBillingOpenMinor(record) } : null,
     },
     locale: content.locale, texts: words.texts, timeZone: task.timeZone, branding,
     signal: AbortSignal.any([input.signal, AbortSignal.timeout(PHIS_BILLING_RENDER_TIMEOUT_MS)]),

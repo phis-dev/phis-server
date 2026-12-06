@@ -195,6 +195,30 @@ describe("billing:v1 documents Core renders through the Site's billing renderer"
     expect(events.rows.map(row => row.payload.version)).toEqual([1, 2]);
   });
 
+  it("tells the renderer the payment state when it is asked: open, paid at issue, partly paid and the open amount", async () => {
+    const renderer = fakeRenderer();
+    const settlement = (minor: string) => ({ at: "2026-06-01T10:00:00Z", minor, method: "transfer" as const, paymentId: null, reference: "paid at issue", recordedBy: null });
+    const open = await issue();
+    await run(renderer, open.id);
+    expect(renderer.calls.at(-1)!.document.paymentState).toEqual({ state: "open", at: open.issuedAt, openMinor: "3600" });
+    // Paid at issue: the settlement is in the issue's transaction, so the first render already prints it as paid.
+    const paid = await issue({ settlement: settlement("3600") });
+    expect(paid.paymentState).toMatchObject({ state: "paid", paidMinor: "3600" });
+    expect(paid.settlements).toHaveLength(1);
+    await run(renderer, paid.id);
+    expect(renderer.calls.at(-1)!.document.paymentState).toEqual({ state: "paid", at: "2026-06-01T10:00:00.000Z", openMinor: "0" });
+    const part = await issue({ settlement: settlement("1000") });
+    await run(renderer, part.id);
+    expect(renderer.calls.at(-1)!.document.paymentState).toEqual({ state: "partially-paid", at: "2026-06-01T10:00:00.000Z", openMinor: "2600" });
+    // The same key answers the same document; a settlement above the total, or on a document without a state, is refused.
+    const key = randomUUID();
+    const first = await issue({ idempotencyKey: key, settlement: settlement("3600") });
+    expect((await issue({ idempotencyKey: key, settlement: settlement("3600") })).id).toBe(first.id);
+    expect(await refusal(issue({ idempotencyKey: key, settlement: settlement("3000") }))).toBe("idempotency_conflict");
+    expect(await refusal(issue({ settlement: settlement("3601") }))).toBe("invalid_input");
+    expect(await refusal(issue({ settlement: { ...settlement("100"), method: "payment" } }))).toBe("invalid_input");
+  });
+
   it("hands a credit note the invoice it corrects, as printed", async () => {
     const renderer = fakeRenderer();
     const invoice = await issue();

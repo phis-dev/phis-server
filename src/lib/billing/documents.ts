@@ -352,9 +352,18 @@ export async function issuePhisBillingDocument(actor: PhisBillingActor, input: P
   if (taxTransactionId === null && content.totals.taxes.some(entry => entry.tax.minor !== "0")) {
     throw new PhisBillingError("invalid_input", "A document that prints tax names the recorded tax transaction (taxTransactionId).");
   }
+  const hasState = phisBillingHasPaymentState(input.kind, content);
+  const settled = input.settlement == null ? null : (() => {
+    if (!hasState) throw new PhisBillingError("invalid_input", "Only a document with a payment state is issued with a settlement.");
+    const read = readSettlementInput(input.settlement);
+    if (BigInt(read.minor) > BigInt(content.totals.total.minor)) throw new PhisBillingError("invalid_input", "The settlement is more than the document's total.");
+    return read;
+  })();
   const request = { kind: input.kind, series: input.series ?? null, number: ownNumber, label, subject: input.subject ?? null, consumerAddonId, reference,
     issuedAt: input.issuedAt === undefined ? null : issuedAt, issuer: merchant, content, correctsId: input.correctsId ?? null, payment, subscription,
-    taxTransactionId, issuedBy: input.issuedBy ?? null, file: input.file };
+    taxTransactionId, issuedBy: input.issuedBy ?? null, file: input.file,
+    // Only where given: a document issued without one keeps the request it always had.
+    ...(settled ? { settlement: { at: settled.at, minor: settled.minor, method: settled.given.method, paymentId: settled.paymentId, reference: settled.reference, recordedBy: settled.given.recordedBy ?? null } } : {}) };
   const timeZone = await siteTimeZone(actor.siteId);
   if (input.file === "render") {
     // Refused before a number is taken: the issuer learns at once that it must attach its own file.
@@ -425,11 +434,26 @@ export async function issuePhisBillingDocument(actor: PhisBillingActor, input: P
         retainUntil: phisBillingRetainUntil(calendar.year, await siteRetentionYears(db, actor.siteId)), flags: 0, createdAt: new Date().toISOString(), version: 1,
       },
     };
-    if (phisBillingHasPaymentState(input.kind, content)) stored.record.paymentState = phisBillingDerivePaymentState(stored.record);
+    if (hasState) stored.record.paymentState = phisBillingDerivePaymentState(stored.record);
     try { await insertPhisBillingDocument(db, stored); }
     catch (error) {
       if ((error as { code?: string }).code === "23505") throw new PhisBillingError("invalid_input", "This number is already used by a document of the issuer.");
       throw error;
+    }
+    if (settled) {
+      // Paid at issue: recorded in this transaction, before the render task can be claimed, so the rendering prints it as paid.
+      if (settled.paymentId !== null && !await isPhisBillingSaleLinkOf(db, actor.siteId, consumerAddonId, { paymentId: settled.paymentId })) {
+        throw new PhisBillingError("invalid_input", "settlement.paymentId is not a payment of this sale's Add-on.");
+      }
+      const recordedBySubjectId = await actingPersonSubjectId(db, actor, settled.given.recordedBy, "settlement.recordedBy");
+      await insertPhisBillingSettlement(db, stored.record.id, {
+        at: settled.at, minor: settled.minor, method: settled.given.method as PhisBillingSettlementMethod, paymentId: settled.paymentId, reference: settled.reference,
+        recordedBySubjectId, idempotencyKey: `issue:${idempotencyKey}`,
+      });
+      const withSettlement = (await readPhisBillingDocument(db, actor.siteId, stored.record.id, true))!;
+      rederive(withSettlement);
+      await writePhisBillingDocument(db, withSettlement);
+      stored.record = withSettlement.record;
     }
     if (input.file === "render") await enqueuePhisBillingRenderTask(db, actor.siteId, stored.record.id);
     await owe(db, actor, stored);
@@ -584,6 +608,19 @@ function requireSettleable(document: PhisStoredBillingDocument) {
   if (document.record.status === "voided" || document.record.status === "failed") throw new PhisBillingError("invalid_state", "A voided document has no payment state.");
 }
 
+/** A settlement as given, checked for its shape (`recordSettlement` and the `settlement` of `issue`). */
+function readSettlementInput(given: Parameters<PhisBillingCapabilityV1["recordSettlement"]>[0]["settlement"]) {
+  const at = readPhisBillingInstant(given.at, "settlement.at");
+  const minor = readPhisBillingMinor(given.minor, "settlement.minor");
+  if (minor === "0") throw new PhisBillingError("invalid_input", "settlement.minor is more than nothing.");
+  if (!PHIS_BILLING_SETTLEMENT_METHODS.includes(given.method)) throw new PhisBillingError("invalid_input", `settlement.method is one of ${PHIS_BILLING_SETTLEMENT_METHODS.join(", ")}.`);
+  const paymentId = given.paymentId == null ? null : readPhisBillingText(given.paymentId, "settlement.paymentId", 64);
+  // `payment` is exactly a payment through payments:v1, whatever its method, and names it.
+  if ((given.method === "payment") !== (paymentId !== null)) throw new PhisBillingError("invalid_input", "settlement.paymentId names the payment of a settlement by payment, and only of one.");
+  const reference = given.reference == null ? null : readPhisBillingText(given.reference, "settlement.reference", 255);
+  return { given, at, minor, paymentId, reference };
+}
+
 /**
  * `billing:v1` `recordSettlement`: money received for a merchant document, by its issuer, appended and never
  * changed; the payment state follows. The same key answers the document as it stands and refuses another
@@ -594,15 +631,7 @@ export async function recordPhisBillingSettlement(actor: PhisBillingActor, input
   locate: PhisBillingDocumentLocator = issuedBy) {
   if (!input || typeof input !== "object" || !input.settlement || typeof input.settlement !== "object") throw new PhisBillingError("invalid_input", "recordSettlement takes { documentId, settlement, idempotencyKey }.");
   const idempotencyKey = readPhisBillingText(input.idempotencyKey, "idempotencyKey", 255);
-  const given = input.settlement;
-  const at = readPhisBillingInstant(given.at, "settlement.at");
-  const minor = readPhisBillingMinor(given.minor, "settlement.minor");
-  if (minor === "0") throw new PhisBillingError("invalid_input", "settlement.minor is more than nothing.");
-  if (!PHIS_BILLING_SETTLEMENT_METHODS.includes(given.method)) throw new PhisBillingError("invalid_input", `settlement.method is one of ${PHIS_BILLING_SETTLEMENT_METHODS.join(", ")}.`);
-  const paymentId = given.paymentId == null ? null : readPhisBillingText(given.paymentId, "settlement.paymentId", 64);
-  // `payment` is exactly a payment through payments:v1, whatever its method, and names it.
-  if ((given.method === "payment") !== (paymentId !== null)) throw new PhisBillingError("invalid_input", "settlement.paymentId names the payment of a settlement by payment, and only of one.");
-  const reference = given.reference == null ? null : readPhisBillingText(given.reference, "settlement.reference", 255);
+  const { given, at, minor, paymentId, reference } = readSettlementInput(input.settlement);
   return (await withPoolTransaction(getPool(), async db => {
     const document = await locate(db, actor, input.documentId);
     const recordedBySubjectId = await actingPersonSubjectId(db, actor, given.recordedBy, "settlement.recordedBy");

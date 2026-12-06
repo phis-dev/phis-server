@@ -2431,7 +2431,7 @@ reaches none of it.
   payment code checked by its scheme, and `payRoute`, the id of one of the issuer's own `GET` `site-user`
   routes, which Core's Billing page links to with `?documentId=`. A reminder is its own document referring to
   its invoice (`content.reminder`; its own lines only a fee or interest). `recordSettlement` and `writeOff` are
-  the issuer's; `paymentState` follows from them and is never set. `issuedBy` and `recordedBy` are only ever
+  the issuer's; `paymentState` follows from them and is never set. An invoice paid at issue passes `settlement` with `issue`, recorded in the same transaction, so the renderer (which is told `document.paymentState` when it is asked) prints it as paid -- `recordSettlement` after `issue` races with the first rendering, and a rendered PDF is never printed again. `issuedBy` and `recordedBy` are only ever
   the acting user's own subject. Every refusal throws a `PhisBillingError` with its code.
 - **The event.** `billing-document.changed` (`{ kind: "billing-document", documentId, reference, version }`,
   no state) reaches the document's source Add-on and, where different, its consumer Add-on, where they
