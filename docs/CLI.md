@@ -747,7 +747,11 @@ a tarball or a registry is compiled only when named there, and its `./fonts` bou
 otherwise. Everything that is not in the
 desired state is read from each package's manifest in the Site's `node_modules`, because no command runs
 a Module: the Areas in its `package.json#phis` (`modules[].eligibleAreas`) are written into the Server
-file as placements and decide which Area files import the package's Client door; its `exports` decide
+file as placements and decide which Area files carry the package's Client door. A door is not an
+import: the Area file writes it as `{ moduleIds, Door: dynamic(() => import("<pkg>/client").then(openPhiSiteModuleClientDoor)) }`,
+and the Site opens it where a rendered Page or shell uses one of those Modules, so a Page that uses none of
+them loads none of the package's code (phis-ui MODULES.md, "Client code loads only where the Page uses the
+Module"); the Builder and the Editor open every door of their Area. Its `exports` decide
 whether the fonts file imports `./fonts` — that boundary calls `next/font/local` and throws outside a
 Next build. A package that is not installed yet has neither answer: it stays in the Server file, where
 the Site's build refuses it by name, and `add` and `sync` say to run `sync` once it is installed.

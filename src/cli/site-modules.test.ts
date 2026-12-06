@@ -28,8 +28,8 @@ describe("the generated Site Module projection", () => {
     const { server, clients, authoringClient } = buildSiteModuleProjection([], [], new Map());
     expect(server).toContain("placements: [\n  ],\n  contributions: [\n  ],");
     for (const client of Object.values(clients)) {
-      expect(client).toContain("placements: [\n  ],");
-      expect(client).toContain("clients: []");
+      expect(client).toContain("doors: [\n  ],");
+      expect(client).not.toContain("import dynamic");
       // A Site without Modules still gets a Client file per Area, or its hosts are handed nothing.
       expect(client.startsWith('"use client";')).toBe(true);
     }
@@ -62,9 +62,10 @@ describe("the generated Site Module projection", () => {
   /*
    * The cut this projection exists for. A package's Client door belongs only in the files of the Areas
    * its Modules serve, and no live file reaches a package's root -- its definition, with every preset
-   * and descriptor, rode along on every Area's pages while one file served them all.
+   * and descriptor, rode along on every Area's pages while one file served them all. Nor does a live file
+   * import the door itself: it is a `next/dynamic` call, opened where a rendered tree uses the Module.
    */
-  it("imports a package's Client door only into the Areas it serves, and never its root", () => {
+  it("writes a package's Client door only into the Areas it serves, lazily, and never its root", () => {
     const { server, clients } = buildSiteModuleProjection([
       { packageName: "@acme/status", origin: "local" },
     ], [], status);
@@ -75,16 +76,16 @@ describe("the generated Site Module projection", () => {
       '{ moduleId: "@acme/status/modules/status", eligibleAreas: ["app", "builder"] },',
     );
     const door =
-      'import { phiModuleClientContributions as m_acme_status_client } from "@acme/status/client";';
+      'Door: dynamic(() => import("@acme/status/client").then(openPhiSiteModuleClientDoor)),';
     expect(clients.app).toContain(door);
     expect(clients.builder).toContain(door);
-    expect(clients.app)
-      .toContain('{ moduleId: "@acme/status/modules/status", eligibleAreas: ["app"] },');
+    expect(clients.app).toContain('moduleIds: ["@acme/status/modules/status"],');
+    expect(clients.app).toContain('import dynamic from "next/dynamic";');
     for (const area of ["public", "admin", "editor", "accounting"] as const) {
       expect(clients[area]).not.toContain("@acme/status");
     }
     for (const client of Object.values(clients)) {
-      expect(client).not.toMatch(/from "@acme\/status";/u);
+      expect(client).not.toMatch(/^import .*"@acme\/status/mu);
       expect(client).not.toContain("phiModuleDefinitions");
     }
   });
@@ -260,7 +261,7 @@ describe("writing the projection into a Site", () => {
     expect(result.unplacedPackages).toEqual([]);
     const publicClient =
       await readFile(path.join(root, "src/generated/site-modules-client-public.ts"), "utf8");
-    expect(publicClient).toContain('from "@acme/plain/client";');
+    expect(publicClient).toContain('import("@acme/plain/client").then(openPhiSiteModuleClientDoor)');
     expect(publicClient).not.toContain("@acme/status");
     expect(result.fontPackages).toEqual(["@acme/status"]);
     const fonts = await readFile(path.join(root, "src/generated/site-modules-fonts.ts"), "utf8");
