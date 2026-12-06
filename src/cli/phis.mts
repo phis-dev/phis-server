@@ -1105,6 +1105,12 @@ async function createSite(flags: FlagMap, json: boolean) {
     );
   }
 
+  // `uploads-temp` is the staging folder beside every Site's folder under the storage prefix
+  // (`sites/uploads-temp/<site>/`); a Site of that name would share it.
+  if (key === "uploads-temp") {
+    throw new Error(`Site key "${key}" is reserved: it names the upload staging folder beside the Sites' folders.`);
+  }
+
   try {
     new URL(publicBaseUrl);
   } catch {
