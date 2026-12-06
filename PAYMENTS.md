@@ -1202,8 +1202,15 @@ merchant's own, issued by Add-ons -- and shows a person all of theirs and Admin 
   the locale (which dates and amounts are formatted in), the words, the Site's time zone and its branding --
   from the Site itself (owner, 2026-12-06), so nothing is kept twice: the accent is the published Theme's
   primary colour (light mode's where the Theme sets one per mode), the logo its brand logo for light
-  backgrounds (else its only one) as a PNG or JPEG -- an SVG logo is handed as none, since the Media library
-  keeps no PNG or JPEG rendition of one, and the renderer prints the seller's name in its place --; `phis
+  backgrounds (else its only one) as a PNG or JPEG; an SVG logo (the Site's own Media Asset, also as a
+  `--logo-asset` override) Core rasterises to a PNG itself with sharp before handing it (at most 600 x 600 px,
+  aspect kept, transparent background kept, at most `PHIS_BILLING_RENDER_LOGO_MAX_BYTES`; per rendering, nothing
+  is stored). The renderer's input stays PNG/JPEG. An SVG that references anything outside itself -- a script,
+  a DOCTYPE/entity, an `href`/`src`/`url()`/`@import` that is not an in-document `#id` or a `data:` URI -- is
+  refused by Core before rasterising (a Theme logo that fails is handed as none and the renderer prints the
+  seller's name; an override that fails holds the rendering back with the reason). Beyond that check,
+  librsvg (which libvips renders SVG with) reads a relative file only below the SVG's base directory, and a
+  buffer has none, and it fetches no `http(s)` address; sharp offers no switch for it --; `phis
   billing renderer set --accent/--logo-asset` override either. A
   word standing in for a provider that failed holds the rendering back for its first two attempts (5 and 15
   minutes later); from the third the document is printed with the declared word -- nobody is waited for

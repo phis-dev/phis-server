@@ -134,11 +134,11 @@ describe("a rendering", () => {
 });
 
 describe("the Site's branding", () => {
-  it("takes a PNG or JPEG logo within its bound, never an SVG, and a #rrggbb accent", () => {
+  it("takes a PNG, JPEG or SVG (Core rasterises it) logo within its bound, no other type, and a #rrggbb accent", () => {
     expect(phisBillingRenderLogoGap({ contentType: "image/png", bytes: 1200 })).toBeNull();
     expect(phisBillingRenderLogoGap({ contentType: "image/jpeg", bytes: PHIS_BILLING_RENDER_LOGO_MAX_BYTES })).toBeNull();
-    expect(phisBillingRenderLogoGap({ contentType: "image/svg+xml", bytes: 1200 })).toMatch(/PNG or JPEG/u);
-    expect(phisBillingRenderLogoGap({ contentType: "image/webp", bytes: 1200 })).toMatch(/PNG or JPEG/u);
+    expect(phisBillingRenderLogoGap({ contentType: "image/svg+xml", bytes: 1200 })).toBeNull();
+    expect(phisBillingRenderLogoGap({ contentType: "image/webp", bytes: 1200 })).toMatch(/PNG, JPEG or SVG/u);
     expect(phisBillingRenderLogoGap({ contentType: "image/png", bytes: PHIS_BILLING_RENDER_LOGO_MAX_BYTES + 1 })).toMatch(/at most/u);
     expect(phisBillingRenderLogoGap({ contentType: "image/png", bytes: null })).toMatch(/at most/u);
     expect(readPhisBillingAccentColor(" #A1B2C3 ")).toBe("#a1b2c3");

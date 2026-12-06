@@ -20,6 +20,7 @@ import { logRuntimeEvent, normalizeLogThrowable } from "@/lib/log";
 import { createPhisMediaStorageServiceForProfile } from "@/lib/media-storage";
 import { nextPhisPaymentRecordAttempt } from "@/lib/payments/records";
 import { listPhisBillingListeners } from "./capability.ts";
+import { rasterisePhisBillingSvgLogo } from "./logo-raster.ts";
 import { storeRenderedPhisBillingFile } from "./documents.ts";
 import { resolvePhisBillingRenderTexts } from "./render-texts.ts";
 import {
@@ -157,10 +158,11 @@ export const resolvePhisBillingRenderer: PhisBillingRendererResolver = async (se
  * colour as the accent and its brand logo for light backgrounds (`readPhisBillingThemeBranding`), each unless
  * the operator set an override with the selection (`phis billing renderer set --accent/--logo-asset`).
  *
- * The logo is handed as stored where it is a PNG or JPEG within the bound. A Theme logo that is not -- an SVG,
- * for which the Media library keeps only WebP renditions a renderer does not draw -- is handed as none, and the
- * renderer prints the seller's name in its place; so is one whose Asset is gone. An override that is no longer
- * a logo Core hands is the operator's to fix, and the rendering waits with the reason.
+ * The logo is handed as stored where it is a PNG or JPEG within the bound; an SVG (the Site's own Asset) is
+ * rasterised to a PNG by Core first (`rasterisePhisBillingSvgLogo`: 600 px at most, transparent, nothing
+ * kept). A Theme logo that is none of these, whose SVG cannot be rasterised, or whose Asset is gone is handed
+ * as none, and the renderer prints the seller's name in its place. An override that is no longer a logo Core
+ * hands is the operator's to fix, and the rendering waits with the reason.
  */
 export const readPhisBillingBranding: PhisBillingBrandingReader = async (selection, siteKey) => {
   const theme = readPhisBillingThemeBranding(await readPhisBillingSiteTheme(getPool(), selection.siteId));
@@ -184,6 +186,14 @@ async function readLogo(siteId: number, siteKey: string, assetId: number, requir
   if (!stream) throw new Error("The logo's file is missing from its storage.");
   const bytes = new Uint8Array(await new Response(stream).arrayBuffer());
   if (bytes.byteLength === 0 || bytes.byteLength > PHIS_BILLING_RENDER_LOGO_MAX_BYTES) throw new Error(`The logo is at most ${PHIS_BILLING_RENDER_LOGO_MAX_BYTES} bytes.`);
+  if (asset.contentType === "image/svg+xml") {
+    try {
+      return { contentType: "image/png", bytes: await rasterisePhisBillingSvgLogo(bytes) };
+    } catch (error) {
+      if (required) throw error;
+      return null;
+    }
+  }
   return { contentType: asset.contentType as PhisBillingRenderLogoType, bytes };
 }
 

@@ -152,12 +152,14 @@ export function readPhisBillingRenderResult(value: unknown): Uint8Array {
 
 /** The logo types and size a renderer is handed (`PhisBillingRenderBranding.logo`): raster pictures it draws. */
 export const PHIS_BILLING_RENDER_LOGO_TYPES = ["image/png", "image/jpeg"] as const;
+/** The Asset types Core takes as the Site's logo: those, and an SVG, which Core rasterises to a PNG itself. */
+export const PHIS_BILLING_RENDER_LOGO_SOURCE_TYPES = [...PHIS_BILLING_RENDER_LOGO_TYPES, "image/svg+xml"] as const;
 export type PhisBillingRenderLogoType = NonNullable<PhisBillingRenderBranding["logo"]>["contentType"];
 
 /** Whether a Media Asset may be the Site's billing logo; the reason where it may not. */
 export function phisBillingRenderLogoGap(asset: { contentType: string; bytes: number | null }): string | null {
-  if (!PHIS_BILLING_RENDER_LOGO_TYPES.includes(asset.contentType as PhisBillingRenderLogoType)) {
-    return "The logo is a PNG or JPEG Asset: a renderer draws no SVG, and the Media library keeps no PNG or JPEG rendition of one.";
+  if (!(PHIS_BILLING_RENDER_LOGO_SOURCE_TYPES as readonly string[]).includes(asset.contentType)) {
+    return "The logo is a PNG, JPEG or SVG Asset (Core rasterises an SVG to a PNG for the renderer).";
   }
   if (asset.bytes === null || asset.bytes <= 0 || asset.bytes > PHIS_BILLING_RENDER_LOGO_MAX_BYTES) return `The logo is at most ${PHIS_BILLING_RENDER_LOGO_MAX_BYTES} bytes.`;
   return null;

@@ -452,7 +452,9 @@ describe("billing:v1 documents Core renders through the Site's billing renderer"
       return id;
     };
     const png = new Uint8Array([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 1, 2, 3]);
-    const svg = new Uint8Array(Buffer.from("<svg xmlns=\"http://www.w3.org/2000/svg\"/>"));
+    const svg = new Uint8Array(Buffer.from("<svg xmlns=\"http://www.w3.org/2000/svg\" width=\"60\" height=\"20\"><rect width=\"30\" height=\"20\" fill=\"#c35800\"/></svg>"));
+    const scripted = new Uint8Array(Buffer.from("<svg xmlns=\"http://www.w3.org/2000/svg\" width=\"60\" height=\"20\"><script>1</script></svg>"));
+    const isPng = (logo: { contentType: string; bytes: Uint8Array } | null) => logo?.contentType === "image/png" && Buffer.from(logo.bytes.subarray(1, 4)).toString() === "PNG";
     const theme = async (value: unknown) => (await requirePhiTestDatabase()).query("UPDATE phis.sites SET theme = $2::jsonb WHERE id = $1", [site.id, JSON.stringify(value)]);
     const selection = async (overrides: { logoAssetId?: number | null; accentColor?: string | null } = {}) => {
       const pool = await requirePhiTestDatabase();
@@ -474,9 +476,14 @@ describe("billing:v1 documents Core renders through the Site's billing renderer"
       expect(await readPhisBillingBranding(await selection(), site.key)).toEqual({ accentColor: "#c35800", logo: { contentType: "image/png", bytes: png } });
     });
 
-    it("hands no logo for an SVG brand logo or one whose Asset is gone, and nothing where the Theme states none", async () => {
+    it("rasterises an SVG brand logo to a PNG, hands none for one that cannot be or whose Asset is gone, and nothing where the Theme states none", async () => {
       const vector = await logoAsset("logo.svg", "image/svg+xml", svg);
       await theme({ palette: { seed: { colorPrimary: "#C35800" } }, brand: { logo: { light: { sourceKind: "asset", assetId: vector } } } });
+      const branded = await readPhisBillingBranding(await selection(), site.key);
+      expect(branded.accentColor).toBe("#c35800");
+      expect(isPng(branded.logo)).toBe(true);
+      const bad = await logoAsset("scripted.svg", "image/svg+xml", scripted);
+      await theme({ palette: { seed: { colorPrimary: "#C35800" } }, brand: { logo: { light: { sourceKind: "asset", assetId: bad } } } });
       expect(await readPhisBillingBranding(await selection(), site.key)).toEqual({ accentColor: "#c35800", logo: null });
       await theme({ brand: { logo: { light: { sourceKind: "asset", assetId: 2_000_000_000 } } } });
       expect(await readPhisBillingBranding(await selection(), site.key)).toEqual({ accentColor: null, logo: null });
@@ -485,7 +492,7 @@ describe("billing:v1 documents Core renders through the Site's billing renderer"
       expect(await readPhisBillingBranding(await selection(), site.key)).toEqual({ accentColor: null, logo: null });
     });
 
-    it("lets the operator's accent and logo win over the Theme, and refuses an override that is no logo it hands", async () => {
+    it("lets the operator's accent and logo (an SVG too) win over the Theme, and refuses an override that is no logo it takes", async () => {
       const themed = await logoAsset("theme.png", "image/png", png);
       const chosen = new Uint8Array([0xff, 0xd8, 0xff, 0xe0, 9, 9]);
       const override = await logoAsset("override.jpg", "image/jpeg", chosen);
@@ -493,7 +500,11 @@ describe("billing:v1 documents Core renders through the Site's billing renderer"
       expect(await readPhisBillingBranding(await selection({ accentColor: "#0a7d5a", logoAssetId: override }), site.key))
         .toEqual({ accentColor: "#0a7d5a", logo: { contentType: "image/jpeg", bytes: chosen } });
       const vector = await logoAsset("override.svg", "image/svg+xml", svg);
-      await expect(readPhisBillingBranding(await selection({ logoAssetId: vector }), site.key)).rejects.toThrow(/PNG or JPEG/u);
+      expect(isPng((await readPhisBillingBranding(await selection({ logoAssetId: vector }), site.key)).logo)).toBe(true);
+      const bad = await logoAsset("override-scripted.svg", "image/svg+xml", scripted);
+      await expect(readPhisBillingBranding(await selection({ logoAssetId: bad }), site.key)).rejects.toThrow(/outside itself/u);
+      const other = await logoAsset("override.gif", "image/gif", png);
+      await expect(readPhisBillingBranding(await selection({ logoAssetId: other }), site.key)).rejects.toThrow(/PNG, JPEG or SVG/u);
     });
   });
 });
