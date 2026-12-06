@@ -239,6 +239,19 @@ async function emailTestStep(configRoot: string, flags: FlagMap, prompter: Promp
  * %ProgramData%\phis\stages) has a service this knows: the package's systemd unit, or on Windows the
  * WinSW service this step defines (`service.mts`).
  */
+/**
+ * The stage root before the first step writes a secret to it. On Windows nothing has created it yet --
+ * the MSI installs the program, not a stage -- and `%ProgramData%` would leave what is written there
+ * readable by every local user, so it is created and closed here; on Linux the package did both.
+ */
+function stageStep(configRoot: string) {
+  const service = resolvePhiStageService(configRoot);
+  if (!service?.manager.prepareStage) return;
+  step("Stage");
+  service.manager.prepareStage(service.target);
+  console.log(`   ${service.target.root} closed to SYSTEM and the Administrators`);
+}
+
 function serviceStep(configRoot: string) {
   step("Service");
   const service = resolvePhiStageService(configRoot);
@@ -406,6 +419,7 @@ export async function runPhiInstall(configRoot: string, flags: FlagMap, operatio
   try {
     const mode = await chooseMode(flags, prompter);
     const port = readPhiStagePorts(configRoot)[0];
+    stageStep(configRoot);
 
     if (mode === "browser") {
       keysStep(configRoot);

@@ -179,6 +179,13 @@ describe("WinSW", () => {
     expect(windowsManager({}, ["C:\\Program Files\\phis\\winsw.exe"]).manager.unavailableReason()).toBeNull();
   });
 
+  it("prepares a stage before its first secret: creates its config directory and closes the root", () => {
+    const { manager, calls, directories } = windowsManager({});
+    manager.prepareStage!(target);
+    expect(directories).toEqual([`${stageRoot}\\config`]);
+    expect(calls).toEqual([closing]);
+  });
+
   it("defines, installs, closes the stage to all but its account, and starts a new service", () => {
     const { manager, calls, files, directories, copies, staticConfigs } = windowsManager({});
     manager.enableAndRestart(target);
