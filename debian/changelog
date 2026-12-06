@@ -1,3 +1,10 @@
+phis (0.10.1-1) unstable; urgency=medium
+
+  * phis install on Windows: the stage's config directory is created and
+    the stage root closed before the first secret is written.
+
+ -- Marius Schumacher <marius.schumacher@phisys.com>  Sun, 06 Dec 2026 15:50:19 +0000
+
 phis (0.10.0-1) unstable; urgency=medium
 
   * Needs @phis/contracts 0.10.0: payments without provider tax (stated,
