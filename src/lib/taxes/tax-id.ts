@@ -145,16 +145,24 @@ function compact(value: string) {
 }
 
 /**
+ * The countries a `ch_vat` id is taken for: Switzerland and Liechtenstein form one VAT area (owner, 2026-12-06,
+ * answer 4). Liechtenstein's own five-digit MWST number is not taken: no official text could be read that
+ * settles its format (llv.li refuses automated reading), so a customer in Liechtenstein is checked against the
+ * Swiss UID, which a Liechtenstein firm may also hold (see TAXES.md section 8).
+ */
+const CH_VAT_COUNTRIES: readonly string[] = ["CH", "LI"];
+
+/**
  * The format check: the id as Core keeps it (compact, upper case) and whether it is well formed with a right
  * check digit for `country`. An id of another country than the one named is `invalid`: a reverse charge is
- * decided for the customer's country, and the id has to be of it.
+ * decided for the customer's country, and the id has to be of it -- a `ch_vat` id is of the VAT area CH/LI.
  */
 export function checkPhisTaxIdFormat(type: PhisTaxIdType, value: string, country: string): { value: string; result: "valid" | "invalid" } {
   let id = compact(value);
   if (type === "ch_vat") {
     // A Swiss UID as printed for VAT carries the register's suffix ("MWST", "TVA", "IVA", "VAT").
     id = id.replace(/(MWST|TVA|IVA|VAT)$/, "");
-    const valid = country === "CH" && /^CHE[0-9]{9}$/.test(id) && chUidValid(id.slice(3));
+    const valid = CH_VAT_COUNTRIES.includes(country) && /^CHE[0-9]{9}$/.test(id) && chUidValid(id.slice(3));
     return { value: id, result: valid ? "valid" : "invalid" };
   }
   const format = EU_VAT_FORMATS[country];

@@ -207,7 +207,11 @@ export async function listUnresolvedPhisTaxOperations(db: Db, limit: number): Pr
 
 /* Accounting: journal and report */
 
-export type PhisTaxJournalFilter = { profileKey?: string | null; consumerAddonId?: string | null; from?: string | null; to?: string | null; limit: number; mode?: "test" | "live" | null };
+export type PhisTaxJournalFilter = {
+  profileKey?: string | null; consumerAddonId?: string | null; from?: string | null; to?: string | null; limit: number; mode?: "test" | "live" | null;
+  /** The id of the last transaction a page answered; the next page starts behind it. */
+  after?: string | null;
+};
 
 /**
  * The Site's recorded transactions, newest first, posted in `[from, to]` (dates in the Site's time zone).
@@ -217,8 +221,10 @@ export async function listPhisTaxJournal(db: Db, siteId: number, timeZone: strin
       AND ($2::text IS NULL OR profile_key = $2) AND ($3::text IS NULL OR consumer_addon_id = $3)
       AND ($4::date IS NULL OR (posted_at AT TIME ZONE $6)::date >= $4::date) AND ($5::date IS NULL OR (posted_at AT TIME ZONE $6)::date <= $5::date)
       AND ($8::text IS NULL OR mode = $8)
+      AND ($9::uuid IS NULL OR (posted_at, id) < (SELECT t.posted_at, t.id FROM phis.tax_transactions t WHERE t.site_id = $1 AND t.id = $9::uuid))
     ORDER BY posted_at DESC, id DESC LIMIT $7`,
-  [siteId, filter.profileKey ?? null, filter.consumerAddonId ?? null, filter.from ?? null, filter.to ?? null, timeZone, filter.limit, filter.mode ?? null]);
+  [siteId, filter.profileKey ?? null, filter.consumerAddonId ?? null, filter.from ?? null, filter.to ?? null, timeZone, filter.limit, filter.mode ?? null,
+    filter.after ?? null]);
   return rows.map(row => row.record);
 }
 

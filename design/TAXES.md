@@ -4,7 +4,7 @@
 (profiles, grants, the rates engine, the rate table with its change log and rate sources, calculate, record, reverse,
 `validateTaxId` at `format`, the ledger and the report; payments, stored charges, subscriptions and changes under
 `stated` with the tax recorded at capture and reversed for refunds, and billing documents naming their recorded tax);
-what is built is stated in [TAXES.md](../TAXES.md). Questions 12 to 16 of section 20 came up while building stage B. The four tax handlings, the facts about Stripe and the rules for own
+what is built is stated in [TAXES.md](../TAXES.md). **The Accounting > Taxes admin routes were approved by the owner on 2026-12-06 as proposed, with answers 1-4: (1) an Accountant may propose and confirm the same change, the log records who did each, no four eyes; (2) source order and schedule under Settings, Admin only, Accountants read the order; (3) a source run's proposals notify the Site's Admins and Accountants once per run through Core's notifications; (4) CH and LI are one VAT area, `ch_vat` is taken for customers in both -- built, [TAXES.md](../TAXES.md#admin-routes).** Questions 12 to 16 of section 20 came up while building stage B. The four tax handlings, the facts about Stripe and the rules for own
 invoices and pay on account in section 2 were decided by the owner on 2026-12-01. Everything else is **proposed**
 and marked so where it matters; the questions only the owner can answer are in section 20, each with a
 recommendation. Every contract change is listed in section 17 so that it ships in one phis-contracts release.

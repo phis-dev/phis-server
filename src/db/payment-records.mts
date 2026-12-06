@@ -79,15 +79,20 @@ export type PhisPaymentRecordTaskRow = {
 
 /**
  * A Site's tasks of one kind, newest fact first, in one state or every state: for the tax, the failed
- * recordings Admin and Accountant are shown (design/TAXES.md section 14) and what is still pending.
+ * recordings Admin and Accountant are shown (design/TAXES.md section 14) and what is still pending. `after`
+ * names the fact of the last task a page answered (its payment, and its refund or `null` for the capture);
+ * the next page starts behind it.
  */
-export async function listPhisPaymentRecordTasks(db: Db, siteId: number, kind: PhisPaymentRecordKind, state: "pending" | "done" | "failed" | null, limit: number)
-  : Promise<PhisPaymentRecordTaskRow[]> {
+export async function listPhisPaymentRecordTasks(db: Db, siteId: number, kind: PhisPaymentRecordKind, state: "pending" | "done" | "failed" | null, limit: number,
+  after: { paymentId: string; refundId: string | null } | null = null): Promise<PhisPaymentRecordTaskRow[]> {
   const { rows } = await db.query<{ payment_id: string; refund_id: string | null; consumer_addon_id: string; reference: string; state: PhisPaymentRecordTaskRow["state"];
     attempts: number; last_error: string | null; fact_at: Date; created_at: Date; next_attempt_at: Date }>(`SELECT t.payment_id::text, t.refund_id::text,
       p.consumer_addon_id, p.record->>'reference' AS reference, t.state, t.attempts, t.last_error, t.fact_at, t.created_at, t.next_attempt_at
     FROM phis.payment_record_tasks t JOIN phis.payments p ON p.id = t.payment_id
-    WHERE t.site_id = $1 AND t.kind = $2 AND ($3::text IS NULL OR t.state = $3) ORDER BY t.fact_at DESC, t.id DESC LIMIT $4`, [siteId, kind, state, limit]);
+    WHERE t.site_id = $1 AND t.kind = $2 AND ($3::text IS NULL OR t.state = $3)
+      AND ($5::uuid IS NULL OR (t.fact_at, t.id) < (SELECT c.fact_at, c.id FROM phis.payment_record_tasks c
+        WHERE c.site_id = $1 AND c.kind = $2 AND c.payment_id = $5::uuid AND c.refund_id IS NOT DISTINCT FROM $6::uuid))
+    ORDER BY t.fact_at DESC, t.id DESC LIMIT $4`, [siteId, kind, state, limit, after?.paymentId ?? null, after?.refundId ?? null]);
   return rows.map(row => ({ paymentId: row.payment_id, refundId: row.refund_id, consumerAddonId: row.consumer_addon_id, reference: row.reference, state: row.state,
     attempts: row.attempts, lastError: row.last_error, factAt: row.fact_at.toISOString(), createdAt: row.created_at.toISOString(),
     nextAttemptAt: row.next_attempt_at.toISOString() }));

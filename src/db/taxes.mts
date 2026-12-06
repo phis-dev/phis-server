@@ -301,10 +301,18 @@ export async function readPhisTaxRateChange(db: Db, siteId: number, id: string, 
   return rows[0] ? changeFromRow(rows[0]) : null;
 }
 
-export async function listPhisTaxRateChanges(db: Db, siteId: number, filter: { profileKey?: string | null; state?: PhisTaxRateChange["state"] | null; limit?: number }): Promise<PhisTaxRateChange[]> {
+/**
+ * The change log, newest first. `after` is the id of the last change a page answered: the next page starts
+ * behind it (the Accounting list's cursor); a change of another Site names no position and answers nothing.
+ */
+export async function listPhisTaxRateChanges(db: Db, siteId: number, filter: {
+  profileKey?: string | null; state?: PhisTaxRateChange["state"] | null; limit?: number; after?: string | null;
+}): Promise<PhisTaxRateChange[]> {
   const { rows } = await db.query<ChangeRow>(`SELECT ${CHANGE_COLUMNS} FROM phis.tax_rate_changes WHERE site_id = $1
-    AND ($2::text IS NULL OR profile_key = $2) AND ($3::text IS NULL OR state = $3) ORDER BY proposed_at DESC, id LIMIT $4`,
-  [siteId, filter.profileKey ?? null, filter.state ?? null, filter.limit ?? 200]);
+    AND ($2::text IS NULL OR profile_key = $2) AND ($3::text IS NULL OR state = $3)
+    AND ($5::uuid IS NULL OR (proposed_at, id) < (SELECT c.proposed_at, c.id FROM phis.tax_rate_changes c WHERE c.site_id = $1 AND c.id = $5::uuid))
+    ORDER BY proposed_at DESC, id DESC LIMIT $4`,
+  [siteId, filter.profileKey ?? null, filter.state ?? null, filter.limit ?? 200, filter.after ?? null]);
   return rows.map(changeFromRow);
 }
 
@@ -406,6 +414,19 @@ export async function setPhisTaxRateSyncEvery(db: Db, siteId: number, everyDays:
 export async function writePhisTaxRateSyncRun(db: Db, siteId: number, result: unknown) {
   await db.query(`INSERT INTO phis.tax_rate_sync (site_id, last_run_at, last_result) VALUES ($1, NOW(), $2::jsonb)
     ON CONFLICT (site_id) DO UPDATE SET last_run_at = NOW(), last_result = EXCLUDED.last_result`, [siteId, JSON.stringify(result)]);
+}
+
+/**
+ * Claims a "Check now" of the Site's sources: at most one run in `seconds`, counted from the last run of the
+ * job or a person. Answers `false` while one ran within that time. The claim is the run's start; the run
+ * itself writes its end and result (`writePhisTaxRateSyncRun`).
+ */
+export async function claimPhisTaxRateSyncCheck(db: Db, siteId: number, seconds: number): Promise<boolean> {
+  const { rows } = await db.query(`INSERT INTO phis.tax_rate_sync (site_id, last_run_at) VALUES ($1, NOW())
+    ON CONFLICT (site_id) DO UPDATE SET last_run_at = NOW()
+      WHERE phis.tax_rate_sync.last_run_at IS NULL OR phis.tax_rate_sync.last_run_at <= NOW() - make_interval(secs => $2)
+    RETURNING site_id`, [siteId, seconds]);
+  return rows.length === 1;
 }
 
 /**

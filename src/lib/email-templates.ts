@@ -8,7 +8,8 @@ export type SupportedEmailTemplate =
   | "registration_verify"
   | "registration_welcome"
   | "registration_account_exists"
-  | "password_reset";
+  | "password_reset"
+  | "tax_rates_proposed";
 
 type TemplateContext = {
   recipientName: string;
@@ -75,6 +76,15 @@ const TEMPLATE_DEFAULTS: Record<
       { text: "If you did not request this, you can ignore this email." },
     ],
     ctaLabel: "Reset password",
+  },
+  // To the Site's Admins and Accountants, once per run of its tax rate sources that proposed changes (TAXES.md 6.1).
+  tax_rates_proposed: {
+    subject: { text: "Tax rate changes wait for confirmation at %1", params: ["siteName"] },
+    lines: [
+      { text: "Hello %1,", params: ["recipientName"] },
+      { text: "The tax rate sources of %1 reported rates that differ from its rate table.", params: ["siteName"] },
+      { text: "The proposed changes wait in Accounting under Taxes. Nothing changes until a person confirms them." },
+    ],
   },
 };
 

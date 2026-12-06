@@ -3,18 +3,19 @@ import type { PhisAddonManifestV1 } from "@phis/contracts/addon";
 import { PHIS_SERVICE_KINDS, PHIS_SITE_ACCESS } from "@phis/contracts/addon";
 import type { PhisTaxesCapabilityV1 } from "@phis/contracts/taxes";
 import { getPool } from "../db";
-import { listDuePhisTaxRateSyncSites } from "../../db/taxes.mts";
+import { listDuePhisTaxRateSyncSites, readPhisTaxRateSource } from "../../db/taxes.mts";
 import { listUnresolvedPhisTaxOperations, prunePhisTaxLedger } from "../../db/tax-ledger.mts";
 import { resolvePhisServiceProvider } from "../addons/services.ts";
 import { holdsPhisSiteAccess } from "../addons/site-access.ts";
 import { buildPhisAddonRolesCapability } from "../addons/roles-capability.ts";
 import { resolvePhiSecret } from "../secrets/resolver";
 import { logRuntimeEvent, normalizeLogThrowable } from "../log";
-import { PHIS_TAX_ID_CHECK_KEEP_DAYS, PHIS_TAX_RECOVERY_LIMIT } from "../constants/taxes.ts";
+import { PHIS_TAX_CALL_TIMEOUT_MS, PHIS_TAX_ID_CHECK_KEEP_DAYS, PHIS_TAX_RECOVERY_LIMIT } from "../constants/taxes.ts";
 import { PhisTaxEngine, type PhisTaxProviderFailure } from "./engine.ts";
 import { createPhisTaxProvider, createPhisTaxRateSource } from "./provider.ts";
-import { syncPhisTaxRates } from "./rate-sync.ts";
-import { PhisTaxError } from "./validation.ts";
+import { noticePhisTaxRatesProposed } from "./notice.ts";
+import { syncPhisTaxRates, type PhisTaxRateSyncResult } from "./rate-sync.ts";
+import { PhisTaxError, validatePhisTaxRatePreset, validatePhisTaxRateSourceProbe } from "./validation.ts";
 import type { PhisTaxAuthority, PhisTaxProfile, PhisTaxRateSourceRecord, PhisTaxScope } from "./types.ts";
 
 /** A profile's tax service, reached through the installed Add-on the way a payment Provider is; also for what payments under `stated` ask. */
@@ -81,6 +82,46 @@ export function buildPhisTaxesCapability(input: { scope: PhisTaxScope; manifest:
 }
 
 /**
+ * One run of a Site's rate sources, the job's or a person's "Check now": the sources asked in their order,
+ * and where the run proposed changes the Accounting notice to the Site's Admins and Accountants. A notice that
+ * cannot be written is logged; the run and its proposals stand.
+ */
+export async function runPhisTaxRateSync(site: { siteId: number; siteKey: string; timeZone: string }, signal: AbortSignal): Promise<PhisTaxRateSyncResult> {
+  const result = await syncPhisTaxRates({
+    pool: getPool(), siteId: site.siteId, timeZone: site.timeZone, signal,
+    resolveSource: source => rateSource(source, site.siteKey),
+    failed: (source, error) => logRuntimeEvent("warn", "tax.rates.source_failed", {
+      message: "A tax rate source did not answer; its rows stay as confirmed.", siteKey: site.siteKey, pluginKey: source.providerAddonId,
+      error: normalizeLogThrowable(error), meta: { sourceKey: source.key },
+    }),
+  });
+  if (result.proposed > 0) {
+    logRuntimeEvent("info", "tax.rates.proposed", {
+      message: "Tax rate sources proposed changes that wait for a person's confirmation.", siteKey: site.siteKey,
+      meta: { proposed: result.proposed, checked: result.checked, silent: result.silent, blocked: result.blocked },
+    });
+    try { await noticePhisTaxRatesProposed(site.siteId, result); }
+    catch (error) {
+      logRuntimeEvent("error", "tax.rates.notice_failed", { message: "The notice of proposed tax rates could not be written.", siteKey: site.siteKey, error: normalizeLogThrowable(error) });
+    }
+  }
+  return result;
+}
+
+/**
+ * What a rate source offers as a preset, asked now and nothing written (Accounting's preview and its import):
+ * the source probed for the presets it names, then the preset itself, checked as Core takes one.
+ */
+export async function readPhisTaxRatePreset(site: { siteId: number; siteKey: string }, sourceKey: string, presetKey: string) {
+  const record = await readPhisTaxRateSource(getPool(), site.siteId, sourceKey);
+  if (!record) throw new PhisTaxError("not_found", "No such rate source at this Site.");
+  const source = await rateSource(record, site.siteKey);
+  const probe = validatePhisTaxRateSourceProbe(await source.probe({ signal: AbortSignal.timeout(PHIS_TAX_CALL_TIMEOUT_MS) }));
+  if (!probe.presets.some(preset => preset.key === presetKey) || !source.preset) throw new PhisTaxError("not_found", `${record.key} offers no preset ${presetKey}.`);
+  return { sourceKey: record.key, preset: validatePhisTaxRatePreset(await source.preset({ key: presetKey, signal: AbortSignal.timeout(PHIS_TAX_CALL_TIMEOUT_MS) }), presetKey) };
+}
+
+/**
  * The Core job `taxes.rates.sync`: every Site whose rate sources are due by its schedule (weekly unless the
  * administrator set another), asked one after another. A Site that fails does not stop the others.
  */
@@ -88,20 +129,7 @@ export async function runDuePhisTaxRateSyncs(signal: AbortSignal) {
   for (const site of await listDuePhisTaxRateSyncSites(getPool())) {
     if (signal.aborted) return;
     try {
-      const result = await syncPhisTaxRates({
-        pool: getPool(), siteId: site.siteId, timeZone: site.timeZone, signal,
-        resolveSource: source => rateSource(source, site.siteKey),
-        failed: (source, error) => logRuntimeEvent("warn", "tax.rates.source_failed", {
-          message: "A tax rate source did not answer; its rows stay as confirmed.", siteKey: site.siteKey, pluginKey: source.providerAddonId,
-          error: normalizeLogThrowable(error), meta: { sourceKey: source.key },
-        }),
-      });
-      if (result.proposed > 0) {
-        logRuntimeEvent("info", "tax.rates.proposed", {
-          message: "Tax rate sources proposed changes that wait for a person's confirmation.", siteKey: site.siteKey,
-          meta: { proposed: result.proposed, checked: result.checked, silent: result.silent, blocked: result.blocked },
-        });
-      }
+      await runPhisTaxRateSync(site, signal);
     } catch (error) {
       logRuntimeEvent("error", "tax.rates.sync_failed", { message: "The tax rate sources of a Site could not be asked.", siteKey: site.siteKey, error: normalizeLogThrowable(error) });
     }

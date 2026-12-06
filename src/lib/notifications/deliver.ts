@@ -42,6 +42,7 @@ const CORE_OCCASION_TEMPLATES: Record<string, SupportedEmailTemplate> = {
   registration_welcome: "registration_welcome",
   registration_account_exists: "registration_account_exists",
   password_reset: "password_reset",
+  tax_rates_proposed: "tax_rates_proposed",
 };
 
 /**

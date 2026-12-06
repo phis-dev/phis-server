@@ -7,9 +7,10 @@ here. Built: tax profiles and grants, Core's rates engine, the rate table with i
 sources, `calculate`, `record`, `reverse`, `validateTaxId` at the level `format`, the reads, the ledger and the
 report, `phis tax` (stage A); payments, stored charges, subscriptions and changes under `stated`, the tax Core
 records at capture and reverses for a refund, and billing documents that name their recorded tax (stage B,
-section 8). **Not built yet:** registry checks of tax ids (VIES, the Swiss UID register), the Accounting >
-Taxes pages and their routes ([proposal](#admin-routes)), and every Add-on side: no tax service, no rate
-source and no Provider that charges `stated` exists yet.
+section 8), and the Accounting > Taxes routes of the Site API with the notice of a source's proposals
+([Admin routes](#admin-routes), approved by the owner 2026-12-06). **Not built yet:** registry checks of tax ids
+(VIES, the Swiss UID register), the Accounting > Taxes pages (phis-ui), and every Add-on side: no tax service,
+no rate source and no Provider that charges `stated` exists yet.
 
 ## 1. Boundaries
 
@@ -95,8 +96,12 @@ per Site (`phis.tax_rate_sources.position`, a Core setting, not a contract shape
    the same proposal is already pending or a person's proposal is.
 
 A source is never asked during a checkout and changes nothing by itself. Adding a source that declares
-`Billed` shows how many pairs a run would ask and needs `--accept-billed`. Telling Admin and Accountant of a
-new proposal (Accounting notice, mail) is not built yet; the job logs `tax.rates.proposed`.
+`Billed` shows how many pairs a run would ask and needs `--accept-billed`. A run that proposed changes -- the
+job's or a person's "Check now" -- logs `tax.rates.proposed` and writes one Core notification (occasion
+`tax_rates_proposed`, mail through the notification drain) to each enabled member of the Site whose Core role
+is Admin or Accountant (owner, 2026-12-06, answer 3); a run that proposed nothing writes to nobody. A notice
+that cannot be written is logged (`tax.rates.notice_failed`) and the run stands. `phis tax sources sync` asks
+the sources without a notice: the operator sees its answer.
 
 ## 4. Operations
 
@@ -145,7 +150,11 @@ new proposal (Accounting notice, mail) is not built yet; the job logs `tax.rates
 (`src/lib/taxes/tax-id.ts`), kept in `phis.tax_id_checks` and reused for 24 hours per value and level. The
 level `format` checks the shape per member state (VIES formats; Greece `EL`; Northern Ireland's `XI` ids are
 not taken) and the check digit where the module knows the rule: CH UID, AT, BE, DE, DK, FI, FR (numeric key),
-IT, LU, NL, PL, PT, SE, SI; the other states by shape only. `ch_vat` is a Swiss UID for the country `CH`. A
+IT, LU, NL, PL, PT, SE, SI; the other states by shape only. `ch_vat` is a Swiss UID (CHE, modulo 11) for a
+customer in `CH` or `LI`: one VAT area (owner, 2026-12-06, answer 4). Liechtenstein's own five-digit MWST
+number is not taken: Liechtenstein's tax administration (llv.li) states, as far as could be seen, that its
+firms keep a five-digit MWST number beside an optional CHE UID, but the official page could not be read in
+full (it refuses automated reading) and no check digit is published, so the format waits for the owner. A
 check asked at `registry` answers at `format` (the contract allows it: lower than asked where Core's settings
 name no registry). The seam is `phisTaxIdRegistryFor`: the registry checks of design section 19 step 5,
 configured by an administrator in Core's Settings (decision 3), answer there; an `unavailable` registry never
@@ -199,5 +208,33 @@ this engine (`src/lib/payments/tax.ts`):
 
 ## Admin routes
 
-The Accounting > Taxes routes for Admin and Accountant are a new API shape and wait for the owner's approval;
-nothing of them is built.
+The Accounting > Taxes routes of the Site API (`/api/site/*` through the Site's proxy, session-guarded), as the
+owner approved them on 2026-12-06 with answers 1 to 4 (design/TAXES.md status). Every route calls the functions
+the CLI calls; each is listed with its request and answer in [docs/API.md](./docs/API.md).
+
+- **Who.** The Site roles Admin and Accountant (`requireSiteBillingApiContext`, as billing documents), never
+  a Maintainer; Settings routes the Admin alone (`requireSiteAdminOnlyApiContext`). An Accountant may propose
+  and confirm the same change; the log records the person for each (`proposedBy`/`decidedBy` `user` with the
+  user id; the CLI records `operator`).
+- **Refusals** `{ error, code }` with the `PhisTaxErrorCode`: `400` invalid_input, `403` forbidden, `404`
+  not_found, `409` invalid_state and idempotency_conflict (and any other code), `429` rate_limited, `503`
+  provider_unavailable and profile_unavailable (also a rate source that is not installed or ready).
+- **Lists** newest first, `limit` 1 to 100 (default 50) and an opaque `cursor` (the last row's id; for
+  recordings its payment and refund); dates `YYYY-MM-DD` in the Site's time zone.
+
+| Route | What |
+| --- | --- |
+| `GET accounting/taxes/profiles` | profiles without credentials, account identity or grants |
+| `GET accounting/taxes/profiles/:key/rates` | rows on a day (`on`, default today) or `all=1`, with `silentSince` |
+| `GET`, `POST accounting/taxes/profiles/:key/registrations`, `POST .../registrations/:id/end` | registrations; ending one a taxable row depends on is `409` |
+| `GET`, `POST accounting/taxes/profiles/:key/changes` | the change log; a proposal (`open`, `replace` -- only rate, taxability, label, jurisdiction, flags -- or `close`) |
+| `POST accounting/taxes/changes/:id/confirm`, `.../reject` | the decision, `{ change, openedRateId, recordedSince }` or `{ change }` |
+| `GET accounting/taxes/sources` | the sources in their order with the schedule, without credentials |
+| `POST accounting/taxes/sources/sync` | "Check now": once in 10 minutes per Site, counted from any run (`429`) |
+| `GET accounting/taxes/sources/:key/presets/:preset`, `POST accounting/taxes/profiles/:key/import` | a preset asked now; its import, all or none |
+| `PUT settings/taxes/sources/order`, `PUT settings/taxes/sources/schedule` | Admin only: the order (every source once) and `everyDays` 1-366 |
+| `GET accounting/taxes/transactions`, `.../transactions/:id` | the ledger (`mode` live by default), one transaction with its reversals |
+| `GET accounting/taxes/report` | `from`, `to` required; `format=csv` downloads |
+| `GET accounting/taxes/recordings`, `POST .../recordings/:paymentId/retry` | "Failed recordings" (`state` failed by default) and Retry (`refundId` absent: all of the payment, `null`: the capture) |
+
+Setting up profiles and grants and adding or removing a source stay the operator's (`phis tax`).

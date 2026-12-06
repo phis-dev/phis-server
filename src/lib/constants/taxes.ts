@@ -52,6 +52,8 @@ export const PHIS_TAX_RETENTION_YEARS = 10;
 export const PHIS_TAX_RATES_LOOKAHEAD_DAYS = 60;
 /** How many days apart `taxes.rates.sync` asks a Site's sources unless the administrator set another. */
 export const PHIS_TAX_RATES_SYNC_DEFAULT_DAYS = 7;
+/** "Check now" asks a Site's rate sources at most once in this long, counted from the last run of the job or a person. */
+export const PHIS_TAX_RATES_CHECK_NOW_SECONDS = 10 * 60;
 /** The most pairs one `reportRates` call is asked about; more are asked in further calls. */
 export const PHIS_TAX_RATES_REPORT_BATCH = 400;
 export const PHIS_TAX_LABEL_LENGTH = 40;

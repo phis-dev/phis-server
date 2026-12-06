@@ -88,10 +88,12 @@ processed.
 - **`taxes:v1` in Core** (0.10.x patches, design/TAXES.md; stage A -- profiles, rates engine, rate table and
   sources, calculate/record/reverse, ledger, report, `phis tax` -- and stage B -- payments, stored charges,
   subscriptions and changes under `stated`, the `tax` record task, refund reversals, `TaxRefused`, documents
-  naming their recorded tax, `phis tax recordings` -- built 2026-12-06, [TAXES.md](./TAXES.md)). Open:
-  registry checks (VIES, UID register) configured in Core's Settings, the Accounting > Taxes routes and pages
-  with "Failed recordings" and Retry (proposal waiting for the owner; the CLI has both), telling Admin and
-  Accountant of a rate source's proposal, and design/TAXES.md section 20 questions 12 to 16 (reverse charge
+  naming their recorded tax, `phis tax recordings` -- built 2026-12-06, [TAXES.md](./TAXES.md); the
+  Accounting > Taxes routes with "Failed recordings" and Retry, and the notice of a source's proposals to
+  Admin and Accountant, built 2026-12-06 as approved, TAXES.md "Admin routes"). Open: registry checks (VIES,
+  UID register) configured in Core's Settings, the Accounting > Taxes pages in phis-ui, Liechtenstein's own
+  five-digit MWST number for `ch_vat` (only the CHE UID is taken for `LI` until an official source settles the
+  format, TAXES.md section 5), and design/TAXES.md section 20 questions 12 to 16 (reverse charge
   under `final` on a payment is refused until 12 is decided). No Provider charges `stated` yet
   (`@phis/stripe`, design section 19 step 4); a sandbox run follows it.
 - **Existing databases for stage B:** `50-taxes-payments.sql` (prepared under `/var/tmp/core-0.10-db/`, applied

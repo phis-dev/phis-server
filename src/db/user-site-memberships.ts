@@ -10,7 +10,7 @@ import {
   type PhiViewerGroupClaim,
   type PhiViewerRoleClaim,
 } from "@/lib/authorization";
-import { isUserSiteEnabled } from "@/lib/user-site-flags";
+import { USER_SITE_FLAG_DISABLED, isUserSiteEnabled } from "@/lib/user-site-flags";
 import { resolveEffectivePhiViewerRoleClaims } from "@/lib/effective-authorization";
 import { resolveEffectivePhiViewerGroupClaims } from "@/db/site-groups";
 import { readAvailablePhisProviderIds } from "@/lib/addons/capability-snapshot";
@@ -354,4 +354,24 @@ export async function clearPhiUserModuleStateKey(userId: number, siteId: number,
     [userId, siteId, key],
   );
   return (rowCount ?? 0) > 0;
+}
+
+/**
+ * The members of a Site whose own Core role claim holds one of `roleFlags` and whose membership is enabled,
+ * by user id: who Core writes to in a Site role (the Accounting notice of proposed tax rates goes to Admin
+ * and Accountant). The claim as stored; a Core Admin without a membership of the Site is not a member here.
+ */
+export async function listPhiSiteUserIdsWithCoreRoles(siteId: number, roleFlags: number): Promise<number[]> {
+  const { rows } = await getPool().query<{ user_id: number }>(
+    `SELECT claim.user_id
+     FROM phis.user_site_role_claims claim
+     JOIN phis.user_site_memberships membership ON membership.user_id = claim.user_id AND membership.site_id = claim.site_id
+     WHERE claim.site_id = $1
+       AND claim.provider_id = $2
+       AND (claim.role_flags & $3) <> 0
+       AND (membership.user_site_flags & $4) = 0
+     ORDER BY claim.user_id`,
+    [siteId, PHI_CORE_ROLE_PROVIDER_ID, roleFlags, USER_SITE_FLAG_DISABLED],
+  );
+  return rows.map((row) => row.user_id);
 }
