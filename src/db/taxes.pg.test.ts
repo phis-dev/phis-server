@@ -16,7 +16,7 @@ import {
   insertPhisTaxRateSource, listPhisTaxRateChanges, listPhisTaxRates, readPhisTaxProfile, recordPhisTaxProfileFeatures, setPhisTaxProfileState, writePhisTaxGrant,
   writePhisTaxProfile,
 } from "./taxes.mts";
-import { listPhisTaxJournal, readPhisTaxOperation, sumPhisTaxReport, findPhisTaxOperation } from "./tax-ledger.mts";
+import { listPhisTaxJournal, readPhisTaxOperation, sumPhisTaxReport, findPhisTaxOperation, prunePhisTaxLedger } from "./tax-ledger.mts";
 import { closePhiTestPool, createPhiTestSite, dropPhiTestSites, requirePhiTestDatabase, type PhiTestSite } from "../../test/pg/harness";
 
 const SHOP = "@pgtest/tax-shop";
@@ -37,13 +37,16 @@ const sale = (overrides: Partial<PhisTaxCalculateInput> = {}): PhisTaxCalculateI
 const code = async (work: Promise<unknown>) => { try { await work; } catch (error) { return error instanceof PhisTaxError ? error.code : String(error); } return "accepted"; };
 const operator = { kind: "operator" as const };
 
-/** A tax service that answers 8 % on every line; its first record answer is lost, the recovery finds it. */
+/** A tax service that answers 8 % on every line, recordable for nearly two hours; its first record answer is lost, the recovery finds it. */
 class FakeService implements PhisTaxProviderV1 {
   recorded = new Map<string, string>();
   loseNext = true;
+  /** How often it was asked to calculate: each call is billed. */
+  calculations = 0;
   async probe(): ReturnType<PhisTaxProviderV1["probe"]> { throw new Error("not used"); }
   async calculate(input: Parameters<PhisTaxProviderV1["calculate"]>[0]) {
-    return { outcome: "calculated" as const, binding: { reference: `calc_${randomUUID()}`, data: {} }, expiresAt: new Date(Date.now() + 3600_000).toISOString(),
+    this.calculations += 1;
+    return { outcome: "calculated" as const, binding: { reference: `calc_${randomUUID()}`, data: {} }, expiresAt: new Date(Date.now() + 7_000_000).toISOString(),
       lines: input.lines.map(line => ({ reference: line.reference, taxCategory: line.taxCategory, amountMinor: line.amountMinor,
         taxMinor: String(Math.round(Number(line.amountMinor) * 8 / 108)), rate: "8", jurisdiction: "CH", taxability: "taxable" as const })) };
   }
@@ -253,5 +256,99 @@ describe("taxes:v1 on Core's rates engine and a tax service", () => {
     expect(report.some(row => row.profileKey === "service")).toBe(false);
     const journal = await listPhisTaxJournal(pool, site.id, "Europe/Zurich", { limit: 10 });
     expect(journal.map(entry => entry.kind)).toEqual(["reversal", "sale", "reversal", "reversal", "sale"]);
+  });
+
+  it("answers the same input under another reference with a calculation of its own, copied without asking the engine, within the hour", async () => {
+    const pool = await requirePhiTestDatabase();
+    const input = sale({ profileKey: "service", taxDate: null, reference: "review", lineItems: [item("poster", "2400")], shipping: null, discounts: [] });
+    const asked = service.calculations;
+    const review = await engine().calculate(input);
+    expect(service.calculations).toBe(asked + 1);
+    expect((await engine().calculate(input)).id).toBe(review.id);
+
+    // The order placed after the Review step: the same tax under its own id and the order's reference.
+    const order = await engine().calculate({ ...input, reference: "order-1" });
+    expect(service.calculations).toBe(asked + 1);
+    expect(order.id).not.toBe(review.id);
+    expect(order).toEqual({ ...review, id: order.id, reference: "order-1" });
+    const rows = (await pool.query<{ id: string; binding: unknown; fingerprint: string; created_at: Date; reference: string; asked: string }>(
+      `SELECT id::text, binding, fingerprint, created_at, record->>'reference' AS reference, request->>'reference' AS asked FROM phis.tax_calculations
+        WHERE id = ANY($1::uuid[]) ORDER BY record->>'reference' DESC`, [[review.id, order.id]])).rows;
+    expect(rows.map(row => [row.id, row.reference, row.asked])).toEqual([[review.id, "review", "review"], [order.id, "order-1", "order-1"]]);
+    expect(rows[1]!.binding).toEqual(rows[0]!.binding);
+    expect(rows[1]!.fingerprint).toBe(rows[0]!.fingerprint);
+    // A copy's hour is the engine's answer's: it never starts again.
+    expect(rows[1]!.created_at.getTime()).toBe(rows[0]!.created_at.getTime());
+    // Each answers its own reference again.
+    expect((await engine().calculate({ ...input, reference: "order-1" })).id).toBe(order.id);
+    expect((await engine().calculate(input)).id).toBe(review.id);
+    expect(service.calculations).toBe(asked + 1);
+
+    // Other lines are another calculation.
+    const changed = await engine().calculate({ ...input, reference: "order-1", lineItems: [item("poster", "2400", "general", 2)] });
+    expect(service.calculations).toBe(asked + 2);
+    expect([review.id, order.id]).not.toContain(changed.id);
+    expect(changed.base.minor).toBe("4800");
+
+    // After the hour the engine is asked again, whatever the reference.
+    await pool.query("UPDATE phis.tax_calculations SET created_at = created_at - INTERVAL '61 minutes' WHERE id = ANY($1::uuid[])", [[review.id, order.id]]);
+    const later = await engine().calculate({ ...input, reference: "order-2" });
+    expect(service.calculations).toBe(asked + 3);
+    expect([review.id, order.id]).not.toContain(later.id);
+    const binding = async (id: string) => (await pool.query<{ binding: unknown }>("SELECT binding FROM phis.tax_calculations WHERE id = $1", [id])).rows[0]!.binding;
+    expect(await binding(later.id)).not.toEqual(await binding(review.id));
+  });
+
+  it("takes no calculation of a rates profile again once a change is confirmed or a registration added or ended, under any reference", async () => {
+    const pool = await requirePhiTestDatabase();
+    // A rate confirmed between the Review step and placing: placing calculates at the new rate, so the Shop refuses the order.
+    const [reduced] = (await listPhisTaxRates(pool, site.id, "rates", "2026-09-01")).filter(row => row.category === "reduced-goods");
+    const change = await proposePhisTaxRateChange(pool, site.id, "rates", { kind: "replace", rateId: reduced!.id, validFrom: "2026-09-01", changes: { rate: "3.2" } }, operator);
+    const input = sale({ reference: "review-rate", taxDate: "2026-09-01" });
+    const review = await engine().calculate(input);
+    expect(review.lines[1]!.rate).toBe("3");
+    expect((await engine().calculate(input)).id).toBe(review.id);
+    const copy = await engine().calculate({ ...input, reference: "order-before" });
+    expect(copy).toEqual({ ...review, id: copy.id, reference: "order-before" });
+    await confirmPhisTaxRateChange(pool, site.id, change.id, operator);
+    const placed = await engine().calculate({ ...input, reference: "order-rate" });
+    expect(placed.lines[1]!.rate).toBe("3.2");
+    expect(placed.tax.minor).not.toBe(review.tax.minor);
+    const again = await engine().calculate(input);
+    expect(again.id).not.toBe(review.id);
+    expect(again.lines[1]!.rate).toBe("3.2");
+    // From the new table on, reuse holds again.
+    expect((await engine().calculate(input)).id).toBe(again.id);
+
+    // A registration added, then ended.
+    const registered = sale({ reference: "review-registration", taxDate: "2026-09-02" });
+    const first = await engine().calculate(registered);
+    expect((await engine().calculate(registered)).id).toBe(first.id);
+    const [added] = await addPhisTaxRegistrations(pool, site.id, "rates", { jurisdictions: ["AT"], kind: "other", taxId: null, activeFrom: "2026-01-01", expiresAt: null });
+    const afterAdd = await engine().calculate(registered);
+    expect(afterAdd.id).not.toBe(first.id);
+    expect((await engine().calculate(registered)).id).toBe(afterAdd.id);
+    await endPhisTaxRegistrationOf(pool, site.id, "rates", added!, "2026-12-31");
+    const afterEnd = await engine().calculate({ ...registered, reference: "order-registration" });
+    expect([first.id, afterAdd.id]).not.toContain(afterEnd.id);
+    const engines = (await pool.query<{ id: string; engine: { tableAt: string | null } }>("SELECT id::text, engine FROM phis.tax_calculations WHERE id = ANY($1::uuid[])",
+      [[first.id, afterAdd.id, afterEnd.id]])).rows;
+    expect(new Set(engines.map(row => row.engine.tableAt)).size).toBe(3);
+  });
+
+  it("prunes an expired copy nobody recorded and keeps the one recorded beside it", async () => {
+    const pool = await requirePhiTestDatabase();
+    const input = sale({ reference: "prune-review", lineItems: [item("print", "700")], shipping: null, discounts: [] });
+    const review = await engine().calculate(input);
+    const order = await engine().calculate({ ...input, reference: "prune-order" });
+    expect(order.id).not.toBe(review.id);
+    const recorded = await engine().record({ calculationId: order.id, idempotencyKey: "prune-rec", postedAt: "2026-06-02T08:00:00Z" });
+    expect(recorded).toMatchObject({ calculationId: order.id, reference: "prune-order" });
+    await pool.query("UPDATE phis.tax_calculations SET expires_at = NOW() - INTERVAL '1 minute' WHERE id = ANY($1::uuid[])", [[review.id, order.id]]);
+    await prunePhisTaxLedger(pool, 36_500, 1000);
+    expect(await engine().getCalculation(review.id)).toBeNull();
+    expect((await engine().getCalculation(order.id))?.reference).toBe("prune-order");
+    expect(await engine().listTransactions({ reference: "prune-review" })).toEqual([]);
+    expect((await engine().listTransactions({ reference: "prune-order" })).map(entry => entry.id)).toEqual([recorded.id]);
   });
 });

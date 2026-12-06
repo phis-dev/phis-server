@@ -111,9 +111,23 @@ the sources without a notice: the operator sees its answer.
   named `shipping`; tax id types `eu_vat`, `ch_vat`). The profile must be enabled, offer the basis and
   `businessTaxIds` (`business_tax_ids_unsupported`), and have the location its features require
   (`location_insufficient`). The tax date defaults to today in the Site's time zone. An input whose canonical
-  fingerprint matches a calculation of the same consumer and profile revision made under 60 minutes ago (and
-  recordable for another hour) answers that calculation. Under `reverse-charge` the first tax id is checked
-  (section 5) and handed to an engine only where `valid`. Discounts are spread over all lines, shipping
+  fingerprint (everything but `reference`) matches a calculation of the same consumer and profile revision made
+  under 60 minutes ago (and recordable for another hour) is not asked of any engine again: under the same
+  `reference` it answers that calculation; under another it answers a new calculation of its own -- a new id and
+  that reference, with the lines, totals, seller, tax id check, binding, rate rows, evidence, tax date, expiry,
+  profile revision and creation time copied -- so the Review step's calculation, made before the order has its
+  number, serves the order placed after it, and each calculation keeps exactly one reference (one payment may
+  state it, one sale records it). The copy's hour is the first answer's and never starts again. Under a rates
+  profile only a calculation made from the table as it is now is taken: every confirmed change and every
+  registration added or ended records the profile's features again (`probed_at`), the calculation keeps the
+  instant it read (`engine.tableAt`), and one made before a change is never answered again -- the next
+  calculation, the order placed after a Review step included, is at the new rate. The profile revision is not
+  raised for that: it stays the mark of a changed engine, account, mode or state, which a tax service's
+  recording and the enable/disable forms are keyed on. A tax service's binding can be held by more than one
+  calculation; each one recorded is its own `record` command (own transaction id and provider key) on that
+  binding. Whether one service calculation may become two transactions is the Stripe Tax adapter's to decide
+  (TODOS.md). Under `reverse-charge` the first tax id is checked (section 5) and handed to an engine only where
+  `valid`. Discounts are spread over all lines, shipping
   included, by largest remainder before any engine is asked. The rates engine taxes per jurisdiction-and-rate
   group (`final`: gross x rate / (100 + rate), `net`: net x rate / 100, half up) and spreads each group's tax
   over its lines by largest remainder; a reverse-charged line is `reverse-charge` at rate 0 in the customer's

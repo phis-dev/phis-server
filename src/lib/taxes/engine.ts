@@ -217,9 +217,25 @@ export class PhisTaxEngine implements PhisTaxesCapabilityV1 {
     const timeZone = await this.timeZone();
     const taxDate = input.taxDate ?? phisTaxDateIn(this.now(), timeZone);
     const request = { ...input, taxDate };
-    const fingerprint = createHash("sha256").update(canonical(request)).digest("hex");
-    const reused = await findReusablePhisTaxCalculation(this.pool, this.scope, profile.key, profile.revision, fingerprint, PHIS_TAX_CALCULATION_REUSE_SECONDS);
-    if (reused) return reused.record;
+    // The consumer's reference is no part of what is taxed: the Review step's calculation, made before the order has its
+    // number, serves the order placed after it (TAXES.md section 4).
+    const { reference: _reference, ...taxed } = request;
+    const fingerprint = createHash("sha256").update(canonical(taxed)).digest("hex");
+    // The rates engine's table as read below: every confirmed change and registration change records the profile's
+    // features again, so a calculation made before one is never taken again -- the next one is at the new rate.
+    const tableAt = profile.providerAddonId === null ? profile.probedAt : null;
+    const reused = profile.providerAddonId !== null || tableAt !== null
+      ? await findReusablePhisTaxCalculation(this.pool, this.scope, profile.key, profile.revision, fingerprint, PHIS_TAX_CALCULATION_REUSE_SECONDS, input.reference, tableAt)
+      : null;
+    if (reused?.record.reference === input.reference) return reused.record;
+    if (reused) {
+      // Under another reference: a calculation of its own, so each keeps exactly one reference (one payment may state it,
+      // one sale records it), with everything else the engine answered -- no engine is asked again.
+      const record: PhisTaxCalculation = { ...reused.record, id: randomUUID(), reference: input.reference };
+      await insertPhisTaxCalculation(this.pool, this.scope, { record, profileRevision: reused.profileRevision, fingerprint, request, binding: reused.binding,
+        rateIds: reused.rateIds, tableAt, taxIdCheckId: reused.taxIdCheckId, evidence: reused.evidence, createdAt: reused.createdAt });
+      return record;
+    }
 
     // Core validates before it hands an id to any engine, and hands it over only where it passed.
     const asked = input.businessTaxIds === "reverse-charge" ? input.customer.taxIds[0] ?? null : null;
@@ -237,7 +253,7 @@ export class PhisTaxEngine implements PhisTaxesCapabilityV1 {
       flags: totals.flags,
     };
     await insertPhisTaxCalculation(this.pool, this.scope, { record, profileRevision: profile.revision, fingerprint, request, binding: outcome.binding,
-      rateIds: outcome.rateIds, taxIdCheckId: checked?.id ?? null, evidence: input.evidence });
+      rateIds: outcome.rateIds, tableAt, taxIdCheckId: checked?.id ?? null, evidence: input.evidence });
     return record;
   }
 

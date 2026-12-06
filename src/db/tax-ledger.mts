@@ -46,27 +46,39 @@ function calculationFromRow(row: CalculationRow): PhisStoredTaxCalculation {
 }
 
 /**
- * A calculation of the same canonical input by the same consumer and profile at the same profile revision,
- * younger than `seconds` and still recordable: what `calculate` answers again without asking the engine.
+ * A calculation of the same canonical input (its `reference` aside) by the same consumer and profile at the same
+ * profile revision, younger than `seconds` and still recordable: what `calculate` answers again, or copies under
+ * another reference, without asking the engine. One made under `reference` comes first. `tableAt` is a rates
+ * profile's: only a calculation made from the table as it is now (the features recorded at that instant, which
+ * every confirmed change and every registration change records again) is taken; `null` for a tax service.
  */
-export async function findReusablePhisTaxCalculation(db: Db, scope: PhisTaxScope, profileKey: string, profileRevision: number, fingerprint: string, seconds: number) {
+export async function findReusablePhisTaxCalculation(db: Db, scope: PhisTaxScope, profileKey: string, profileRevision: number, fingerprint: string, seconds: number,
+  reference: string, tableAt: string | null) {
   const { rows } = await db.query<CalculationRow>(`SELECT * FROM phis.tax_calculations WHERE site_id = $1 AND consumer_addon_id = $2 AND profile_key = $3
       AND fingerprint = $4 AND profile_revision = $5 AND created_at > NOW() - $6::int * INTERVAL '1 second' AND expires_at > NOW() + INTERVAL '1 hour'
-    ORDER BY created_at DESC LIMIT 1`, [scope.siteId, scope.consumerAddonId, profileKey, fingerprint, profileRevision, seconds]);
+      AND ($8::text IS NULL OR engine->>'tableAt' = $8)
+    ORDER BY (record->>'reference' = $7) DESC, created_at DESC LIMIT 1`,
+  [scope.siteId, scope.consumerAddonId, profileKey, fingerprint, profileRevision, seconds, reference, tableAt]);
   return rows[0] ? calculationFromRow(rows[0]) : null;
 }
 
+/**
+ * Writes a calculation. `createdAt` is when its engine answered: absent, now; a copy under another reference keeps
+ * the one of the calculation it copies, so its reuse window is that calculation's and never starts again.
+ * `tableAt`, beside the rates engine's rate rows, names the table the calculation was made from (the profile's
+ * features as recorded before the rows were read).
+ */
 export async function insertPhisTaxCalculation(db: Db, scope: PhisTaxScope, calculation: {
   record: PhisTaxCalculation; profileRevision: number; fingerprint: string; request: unknown; binding: PhisPaymentProviderBinding | null;
-  rateIds: (string | null)[] | null; taxIdCheckId: string | null; evidence: { ipCountry: string | null };
+  rateIds: (string | null)[] | null; tableAt: string | null; taxIdCheckId: string | null; evidence: { ipCountry: string | null }; createdAt?: string;
 }) {
   await db.query(`INSERT INTO phis.tax_calculations (id, site_id, consumer_addon_id, profile_key, profile_revision, provider_key, fingerprint, tax_date, request, record,
-      binding, engine, evidence, tax_id_check_id, expires_at)
-    VALUES ($1, $2, $3, $4, $5, $6, $7, $8::date, $9::jsonb, $10::jsonb, $11::jsonb, $12::jsonb, $13::jsonb, $14, $15::timestamptz)`,
+      binding, engine, evidence, tax_id_check_id, expires_at, created_at)
+    VALUES ($1, $2, $3, $4, $5, $6, $7, $8::date, $9::jsonb, $10::jsonb, $11::jsonb, $12::jsonb, $13::jsonb, $14, $15::timestamptz, COALESCE($16::timestamptz, NOW()))`,
   [calculation.record.id, scope.siteId, scope.consumerAddonId, calculation.record.profileKey, calculation.profileRevision, calculation.record.providerKey,
     calculation.fingerprint, calculation.record.taxDate, JSON.stringify(calculation.request), JSON.stringify(calculation.record),
-    calculation.binding ? JSON.stringify(calculation.binding) : null, calculation.rateIds ? JSON.stringify({ rateIds: calculation.rateIds }) : null,
-    JSON.stringify(calculation.evidence), calculation.taxIdCheckId, calculation.record.expiresAt]);
+    calculation.binding ? JSON.stringify(calculation.binding) : null, calculation.rateIds ? JSON.stringify({ rateIds: calculation.rateIds, tableAt: calculation.tableAt }) : null,
+    JSON.stringify(calculation.evidence), calculation.taxIdCheckId, calculation.record.expiresAt, calculation.createdAt ?? null]);
 }
 
 /** A calculation of the Site, of one consumer where `consumerAddonId` is given. */

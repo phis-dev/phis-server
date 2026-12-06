@@ -95,6 +95,11 @@ processed.
   design/TAXES.md section 20 decisions 12 to 16 for the next contracts release (reverse charge under `final` on a
   payment is refused until then). No Provider charges `stated` yet
   (`@phis/stripe`, design section 19 step 4); a sandbox run follows it.
+- **Stripe Tax adapter** (`@phis/stripe`'s tax service, `@phis/server/service/taxes`; not built). Must decide
+  whether one Stripe Tax calculation may become more than one transaction: Core's reuse copies a calculation
+  under another reference with the same binding (TAXES.md section 4), so two identical orders within the hour
+  each record against the same service calculation. If Stripe allows only one transaction per calculation,
+  the adapter (or Core, by not copying a binding already recorded) has to answer for the second.
 - **Existing databases for stage B:** `50-taxes-payments.sql` (prepared under `/var/tmp/core-0.10-db/`, applied
   to the development database 2026-12-06) on every other installation before the release that carries it.
 

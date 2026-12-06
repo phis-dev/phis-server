@@ -282,7 +282,8 @@ describe("payments under stated tax", () => {
     expect(await code(api.refresh(refused.payment.id))).toBe("provider_unavailable");
 
     const expired = await calculate();
-    await pool.query("UPDATE phis.tax_calculations SET record = jsonb_set(record, '{expiresAt}', '\"2020-01-01T00:00:00.000Z\"') WHERE id = $1", [expired.id]);
+    await pool.query(`UPDATE phis.tax_calculations SET record = jsonb_set(record, '{expiresAt}', '"2020-01-01T00:00:00.000Z"'), expires_at = '2020-01-01T00:00:00Z'
+      WHERE id = $1`, [expired.id]);
     expect(await code(api.create(create(expired)))).toBe("tax_calculation_expired");
   });
 
@@ -311,6 +312,23 @@ describe("payments under stated tax", () => {
     // Run again, nothing more is recorded.
     await collect();
     expect((await taxes().listTransactions({ reference: calculation.reference })).map(entry => entry.id)).toEqual([sale.id]);
+  });
+
+  it("states and records the order's copy of the Review step's calculation under the order's reference", async () => {
+    const review = await calculate({ reference: `review-${randomUUID()}` });
+    const order = await calculate({ reference: `order-${randomUUID()}` });
+    expect(order.id).not.toBe(review.id);
+    expect(order).toEqual({ ...review, id: order.id, reference: order.reference });
+    const api = payments();
+    const created = await api.create(create(order));
+    // One payment that may still capture per calculation, each copy its own.
+    expect(await code(api.create(create(order)))).toBe("active_attempt_exists");
+    remote.customerPays(created.payment.id);
+    await api.refresh(created.payment.id);
+    await collect();
+    const sale = (await taxes().getTransaction((await api.get(created.payment.id))!.taxTransactionId!))!;
+    expect(sale).toMatchObject({ kind: "sale", calculationId: order.id, reference: order.reference, tax: review.tax, total: review.total });
+    expect(await taxes().listTransactions({ reference: review.reference })).toEqual([]);
   });
 
   it("reverses a refund once it succeeded: by the lines it names, or in proportion, and carries the reversal's tax", async () => {
