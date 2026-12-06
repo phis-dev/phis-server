@@ -79,14 +79,16 @@ function Clear-PhisRecord {
   if (Test-Path -LiteralPath $RecordKey) { Remove-Item -LiteralPath $RecordKey -Recurse -Force }
 }
 
+# The controller from Get-Service, not New-Object: Windows PowerShell 5.1 under -NoProfile has not loaded
+# System.ServiceProcess until a cmdlet of Microsoft.PowerShell.Management has run, and the type is unknown.
 function Stop-PhisService([string]$Name) {
-  $service = New-Object System.ServiceProcess.ServiceController $Name
+  $service = Get-Service -Name $Name
   if ($service.Status -ne 'Stopped' -and $service.Status -ne 'StopPending') { $service.Stop() }
   $service.WaitForStatus('Stopped', $Timeout)
 }
 
 function Start-PhisService([string]$Name) {
-  $service = New-Object System.ServiceProcess.ServiceController $Name
+  $service = Get-Service -Name $Name
   if ($service.Status -ne 'Running' -and $service.Status -ne 'StartPending') { $service.Start() }
   $service.WaitForStatus('Running', $Timeout)
 }
