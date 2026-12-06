@@ -468,7 +468,8 @@ async function checkPrintedTax(db: Db, siteId: number, input: {
   }
   for (const entry of input.content.totals.taxes) {
     add(printedByJurisdiction, entry.jurisdiction ?? "", entry.tax.minor);
-    add(printedByRate, `${entry.jurisdiction ?? ""}|${plainRate(entry.rate)}`, entry.tax.minor);
+    // An entry without a rate is compared by its jurisdiction alone; where the recorded tax states a rate, so must the print.
+    if (entry.rate !== null) add(printedByRate, `${entry.jurisdiction ?? ""}|${plainRate(entry.rate)}`, entry.tax.minor);
   }
   const same = (a: Map<string, bigint>, b: Map<string, bigint>) => a.size === b.size && [...a].every(([key, value]) => b.get(key) === value);
   if (!same(recordedByJurisdiction, printedByJurisdiction) || [...recordedByRate].some(([key, value]) => printedByRate.get(key) !== value)) {
@@ -571,8 +572,8 @@ export async function recordPhisBillingSettlement(actor: PhisBillingActor, input
   if (minor === "0") throw new PhisBillingError("invalid_input", "settlement.minor is more than nothing.");
   if (!PHIS_BILLING_SETTLEMENT_METHODS.includes(given.method)) throw new PhisBillingError("invalid_input", `settlement.method is one of ${PHIS_BILLING_SETTLEMENT_METHODS.join(", ")}.`);
   const paymentId = given.paymentId == null ? null : readPhisBillingText(given.paymentId, "settlement.paymentId", 64);
-  // `card` is exactly a payment through payments:v1, and names it.
-  if ((given.method === "card") !== (paymentId !== null)) throw new PhisBillingError("invalid_input", "settlement.paymentId names the payment of a card settlement, and only of one.");
+  // `payment` is exactly a payment through payments:v1, whatever its method, and names it.
+  if ((given.method === "payment") !== (paymentId !== null)) throw new PhisBillingError("invalid_input", "settlement.paymentId names the payment of a settlement by payment, and only of one.");
   const reference = given.reference == null ? null : readPhisBillingText(given.reference, "settlement.reference", 255);
   return (await withPoolTransaction(getPool(), async db => {
     const document = await locate(db, actor, input.documentId);

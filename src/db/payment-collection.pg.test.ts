@@ -290,7 +290,8 @@ describe("subscriptions collected by request, changed, and what payments settled
       expect(result.payment).toBeNull();
       expect(result.change).toMatchObject({ status: "applied", due: { minor: "0" }, paymentId: null, periodIndex: 1 });
       expect(result.subscription).toMatchObject({ interval: { unit: "month", count: 1 }, period: { index: 1 }, pendingChange: null });
-      expect((await api.listSubscriptionPeriods(id))[0]).toMatchObject({ index: 1, status: "paid", paymentIds: [], changeId: result.change.id });
+      expect((await api.listSubscriptionPeriods(id))[0]).toMatchObject({ index: 1, status: "paid", paymentIds: [], changeId: result.change.id,
+        paidAt: result.change.effectiveAt });
     });
 
     it("applies a period-end change at the boundary, before the period is charged, and starts a new term there", async () => {

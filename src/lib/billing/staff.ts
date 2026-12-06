@@ -80,12 +80,12 @@ export async function settlePhisBillingPeriodOf(staff: Staff, document: PhisBill
 
 /**
  * `POST .../billing-documents/:id/settlements`: `{ at, minor, method, reference?, idempotencyKey }`, `at` a day in
- * the Site's time zone or an instant; `card` is refused here -- a card settlement comes with its payment.
+ * the Site's time zone or an instant; `payment` is refused here -- a settlement by payment comes with its payment.
  */
 export async function recordPhisBillingSettlementByStaff(staff: Staff, documentId: string, input: unknown) {
   const given = body(input);
-  if (given.method === "card" || !PHIS_BILLING_SETTLEMENT_METHODS.includes(given.method as never)) {
-    throw new PhisBillingError("invalid_input", "method is transfer, cash, offset or other; a card settlement comes with its payment.");
+  if (given.method === "payment" || !PHIS_BILLING_SETTLEMENT_METHODS.includes(given.method as never)) {
+    throw new PhisBillingError("invalid_input", "method is transfer, cash, offset or other; a settlement by payment comes with its payment.");
   }
   const at = readPhisBillingDayOrInstant(given.at, "at", staff.timeZone);
   const document = await recordPhisBillingSettlement(actorOf(staff), {

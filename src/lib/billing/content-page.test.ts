@@ -24,6 +24,14 @@ describe("Core's page of an issued document's content", () => {
     expect(html).toContain("CHE-123.456.789 MWST");
   });
 
+  it("prints a tax without a rate where the tax service stated none", () => {
+    const content = readPhisBillingContent(billingContent({ totals: { net: { currency: "CHF", minor: "3330" }, total: { currency: "CHF", minor: "3600" },
+      taxes: [{ rate: null, jurisdiction: "US-CA", taxability: "taxable", base: { currency: "CHF", minor: "3330" }, tax: { currency: "CHF", minor: "270" } }] } }), "confirmation");
+    const html = page(content);
+    expect(html).toMatch(/<td colspan="2">[^<]* \(US-CA\)<\/td>/u);
+    expect(html).not.toMatch(/null|undefined| %/u);
+  });
+
   it("prints nothing for a seller without a tax number, and says why an untaxed line and base carry no tax", () => {
     const content = readPhisBillingContent(billingContent({
       locale: "en-CH",

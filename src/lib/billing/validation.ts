@@ -30,7 +30,7 @@ export const PHIS_BILLING_KINDS: readonly PhisBillingDocumentKind[] = ["invoice"
 export const PHIS_BILLING_NUMBERED_KINDS: readonly PhisBillingDocumentKind[] = ["invoice", "credit-note", "reminder"];
 export const PHIS_BILLING_PAYMENT_STATES: readonly PhisBillingPaymentState[] = ["open", "partially-paid", "paid", "written-off"];
 export const PHIS_BILLING_LINE_KINDS: readonly PhisBillingDocumentLineKind[] = ["item", "shipping", "discount", "fee", "interest"];
-export const PHIS_BILLING_SETTLEMENT_METHODS: readonly PhisBillingSettlementMethod[] = ["card", "transfer", "cash", "offset", "other"];
+export const PHIS_BILLING_SETTLEMENT_METHODS: readonly PhisBillingSettlementMethod[] = ["payment", "transfer", "cash", "offset", "other"];
 export const PHIS_BILLING_TAXABILITIES: readonly PhisTaxability[] = ["taxable", "zero-rated", "exempt", "outside-scope", "reverse-charge", "not-registered"];
 /** The kinds that are addressed to a buyer by name and address: every sale is documented by a full invoice. */
 export const PHIS_BILLING_ADDRESSED_KINDS: readonly PhisBillingDocumentKind[] = ["invoice", "credit-note", "reminder"];
@@ -191,7 +191,10 @@ export function readPhisBillingContent(value: unknown, kind: PhisBillingDocument
   if (!isRecord(value.totals) || !Array.isArray(value.totals.taxes) || value.totals.taxes.length > 20) invalid("content.totals is { net, taxes, total }.");
   const totals = value.totals as Record<string, unknown>;
   const taxes = (totals.taxes as unknown[]).map((entry, index) => {
-    if (!isRecord(entry) || typeof entry.rate !== "string" || !/^[0-9]{1,3}(\.[0-9]{1,4})?$/.test(entry.rate)) return invalid(`content.totals.taxes[${index}] is { rate, jurisdiction, taxability, base, tax }.`);
+    // A tax service may state no rate (`null`); a rate stated is a percentage ("8.1").
+    if (!isRecord(entry) || (entry.rate !== null && (typeof entry.rate !== "string" || !/^[0-9]{1,3}(\.[0-9]{1,4})?$/.test(entry.rate)))) {
+      return invalid(`content.totals.taxes[${index}] is { rate, jurisdiction, taxability, base, tax }, rate a percentage or null.`);
+    }
     // Spelled as a payment addition's jurisdiction ("DE", "US-CA"); null where the document states none.
     if (entry.jurisdiction !== null && (typeof entry.jurisdiction !== "string" || !/^[A-Z]{2}(-[A-Z0-9]{1,8})?$/.test(entry.jurisdiction))) {
       return invalid(`content.totals.taxes[${index}].jurisdiction is an ISO country code, optionally with a region ("DE", "US-CA"), or null.`);
@@ -200,9 +203,9 @@ export function readPhisBillingContent(value: unknown, kind: PhisBillingDocument
     const tax = readPhisBillingMoney(entry.tax, `content.totals.taxes[${index}].tax`, currency);
     // Only a taxable base carries tax; a reverse-charged, exempt or zero-rated one is printed with zero beside it.
     if (taxability !== "taxable" && tax.minor !== "0") invalid(`content.totals.taxes[${index}] is ${taxability}, which carries no tax.`);
-    return { rate: entry.rate, jurisdiction: entry.jurisdiction as string | null, taxability, base: readPhisBillingMoney(entry.base, `content.totals.taxes[${index}].base`, currency), tax };
+    return { rate: entry.rate as string | null, jurisdiction: entry.jurisdiction as string | null, taxability, base: readPhisBillingMoney(entry.base, `content.totals.taxes[${index}].base`, currency), tax };
   });
-  const keys = taxes.map(entry => `${entry.jurisdiction ?? ""}|${entry.rate.includes(".") ? entry.rate.replace(/0+$/u, "").replace(/\.$/u, "") : entry.rate}|${entry.taxability}`);
+  const keys = taxes.map(entry => `${entry.jurisdiction ?? ""}|${entry.rate === null ? "-" : entry.rate.includes(".") ? entry.rate.replace(/0+$/u, "").replace(/\.$/u, "") : entry.rate}|${entry.taxability}`);
   if (new Set(keys).size !== keys.length) invalid("content.totals.taxes hold one entry per jurisdiction, rate and taxability.");
   const net = readPhisBillingMoney(totals.net, "content.totals.net", currency);
   const total = readPhisBillingMoney(totals.total, "content.totals.total", currency);

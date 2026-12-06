@@ -110,8 +110,15 @@ describe("subscriptions on Core's own schedule", () => {
     // One quarter from the capture, and that is when Core next acts.
     expect(active.period!.endsAt).toBe(addPhisPaymentIntervals(new Date(active.period!.startsAt), QUARTER, 1).toISOString());
     expect(active.nextChargeAt).toBe(active.period!.endsAt);
+    // The payment's capture dates it, as Core first observed it; the period is paid then.
+    const captured = await api.get(created.payment!.payment.id);
+    expect(captured!.capturedAt).not.toBeNull();
+    expect(Date.parse(captured!.capturedAt!)).toBeLessThanOrEqual(Date.parse(active.period!.startsAt));
     expect(await api.listSubscriptionPeriods(active.id)).toMatchObject([{ index: 0, status: "paid", paymentIds: [created.payment!.payment.id], amount: { minor: "6300" },
-      requestedAt: null, changeId: null, endedEarlyAt: null, graceEndsAt: new Date(Date.parse(active.period!.startsAt) + 14 * DAY).toISOString() }]);
+      paidAt: captured!.capturedAt, requestedAt: null, changeId: null, endedEarlyAt: null, graceEndsAt: new Date(Date.parse(active.period!.startsAt) + 14 * DAY).toISOString() }]);
+    // A later observation leaves the capture's date where it was.
+    await api.refresh(created.payment!.payment.id);
+    expect((await api.get(created.payment!.payment.id))!.capturedAt).toBe(captured!.capturedAt);
     // The consumer is told of the subscription itself, beside the payment.
     const { rows } = await (await requirePhiTestDatabase()).query<{ n: string }>(
       "SELECT count(*) AS n FROM phis.addon_event_outbox WHERE subscription_id = $1 AND subject_kind = 'subscription' AND event = 'payment.changed'", [active.id]);

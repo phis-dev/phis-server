@@ -66,7 +66,7 @@ export function renderPhisBillingContentPage(document: PhisBillingDocument, opti
   const taxes = content.totals.taxes.map(tax => {
     const why = note(tax.taxability);
     const label = why ? `${escape(why)}${tax.jurisdiction ? ` (${escape(tax.jurisdiction)})` : ""}`
-      : `${escape(words.tax)} ${escape(tax.rate)} %${tax.jurisdiction ? ` (${escape(tax.jurisdiction)})` : ""}`;
+      : `${escape(words.tax)}${tax.rate === null ? "" : ` ${escape(tax.rate)} %`}${tax.jurisdiction ? ` (${escape(tax.jurisdiction)})` : ""}`;
     return `<tr><td colspan="2">${label}</td><td class="n">${escape(money(tax.base.minor, content.currency, locale))}</td>`
       + `<td class="n">${escape(money(tax.tax.minor, content.currency, locale))}</td></tr>`;
   }).join("");

@@ -2755,6 +2755,8 @@ there is no product purge command. Fixture teardown in database tests is not an 
   `consumer_addon_id` (`payments_record_consumer_check`), the base minor amount is positive and
   bounded, `pricing` is an object, captured amount cannot exceed the validated total when `totals` is
   present and the base amount otherwise, and successful refunds cannot exceed captured funds.
+  `record.capturedAt` (phis-contracts 0.11) is when Core first observed the capture, set once, a string or
+  null (`payments_captured_at_check`).
 - phis-contracts 0.10 (2026-12-06) added to the stored JSON: `record.consumerAddonId`, `record.taxTransactionId`
   (`null` until Core records the stated tax at capture), `record.totals.instrumentCountry`, `product` and `payee` on every line item (also
   in `payment_operations`, `payment_subscriptions` and `payment_subscription_changes`), `statedTaxes` on create
@@ -2886,7 +2888,11 @@ end belong to Core.
   that is not fully credited, re-linked by `syncPhisPaymentSubscriptionPeriodDocument` in the transaction of
   billing that changes such an invoice -- and once settled the one that paid it; `null` otherwise; checked a
   string or null, `payment_subscription_periods_document_check`), `changeId` (the change that opened it, the
-  first of its term) and `endedEarlyAt` (where a change cut it short; `endsAt` stays as planned).
+  first of its term), `endedEarlyAt` (where a change cut it short; `endsAt` stays as planned) and `paidAt`
+  (when it became paid: the paying payment's `capturedAt`, the settlement of its invoice, or the moment a
+  change's term began; set exactly on a paid period, `payment_subscription_periods_paid_at_check`).
+- An existing database adds `paidAt`/`capturedAt` and their checks with a sweep, and renames the settlement
+  method `card` to `payment` (`/var/tmp/core-0.11-db/92-settlement-payment-paid-at-captured-at.sql`).
 - An existing database adds `settlement_key`, its index and the document check, and sweeps `documentId: null`
   into every period record and `dueDays: null` into every change record (and a pending change mirrored on its
   subscription) by hand, as the serving role (`/var/tmp/core-0.11-db/10_payment_subscriptions_invoice.sql`).
@@ -3435,7 +3441,7 @@ routes and `phis billing`. Kinds are stored as bits wherever a set of them is: 1
 
 - `(document_id, position)` primary key (`position` 1 to 100, the next one under the document's row lock),
   `document_id REFERENCES phis.billing_documents ON DELETE CASCADE`; `idempotency_key` unique per document;
-  `at`, `minor BIGINT > 0`, `method` (`card`, `transfer`, `cash`, `offset`, `other`; `card` exactly with
+  `at`, `minor BIGINT > 0`, `method` (`payment`, `transfer`, `cash`, `offset`, `other`; `payment` -- any payment through `payments:v1` -- exactly with
   `payment_id REFERENCES phis.payments`), `reference`, `recorded_by_subject_id` (`ON DELETE SET NULL`),
   `recorded_at`. Every receipt of money for a merchant document (`recordSettlement`), appended, never
   changed or removed; read back with the document as `settlements`, oldest first.

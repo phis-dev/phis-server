@@ -233,7 +233,7 @@ only redirect checkout; provider-ui is available only when its registered client
 | `awaiting_customer` | A checkout/approval action is available |
 | `processing` | The Provider has not confirmed a final result |
 | `authorized` | Funds are authorized, with a provider-reported expiry where available |
-| `captured` | The Provider confirmed collection of `capturedMinor` |
+| `captured` | The Provider confirmed collection of `capturedMinor`; `capturedAt` is when Core first observed it, set once |
 | `canceled` / `expired` / `failed` | The Provider or a confirmed local pre-submission result ended the attempt |
 
 A successful command operation is not necessarily a captured payment. Creating a checkout can succeed
@@ -1151,7 +1151,9 @@ merchant's own, issued by Add-ons -- and shows a person all of theirs and Admin 
   the document's currency; a sale for an invoice, receipt or confirmation, for a reminder the sale of its own
   taxed lines (a fee) and never its invoice's, for a credit note a reversal of the sale its invoice names; of the document's payment and refund where both
   name one; and `content.totals.taxes` equal to its tax per jurisdiction, and per jurisdiction and rate wherever
-  the transaction states a rate (rates compare without trailing zeros). An invoice on account is recorded by its
+  the transaction states a rate (rates compare without trailing zeros). An entry's `rate` is `null` where the
+  tax service stated none (decision 15): it is compared by jurisdiction only, and the document prints the tax
+  without a rate. An invoice on account is recorded by its
   issuer through `taxes:v1` `record` before it is issued (owner, decision 6) and reversed by `reverse` on a
   credit note or a write-off; a payment's sale and a refund's reversal are Core's (section 12). The column
   references the ledger (`billing_documents.tax_transaction_id`), which never cascades.
@@ -1196,7 +1198,8 @@ merchant's own, issued by Add-ons -- and shows a person all of theirs and Admin 
   settlements and a write-off -- `paid` once the settlements reach what credit notes leave (a fully credited
   invoice at once), `partially-paid`, `open`, or `written-off`; `at` the latest settlement's or the
   write-off's moment, the issue while nothing happened. `recordSettlement` (issuer only) appends one receipt
-  of money (`card` exactly with the `payments:v1` payment of the sale it came through; `transfer`, `cash`,
+  of money (`payment` -- any payment through `payments:v1`, card, TWINT or another method -- exactly with the
+  payment of the sale it came through; `transfer`, `cash`,
   `offset`, `other`), at most 100, never past what is open, never on a written-off document; idempotent per
   document on its key. `writeOff` (issuer only) gives up what is open of a document that is not paid; Core
   reverses no tax -- an issuer whose settings reduce the tax for a bad debt calls `taxes.reverse` itself.
@@ -1207,7 +1210,7 @@ merchant's own, issued by Add-ons -- and shows a person all of theirs and Admin 
   the other Accounting billing routes; owner, 2026-12-06), for any merchant document of the Site, as the issuer
   would through `billing:v1`, with the acting person as `recordedBy`. A settlement takes `at` as a day
   (`YYYY-MM-DD`, its start in the Site's time zone) or an instant, never in the future, `minor`, `method`
-  (`transfer`, `cash`, `offset`, `other`; `card` is refused -- a card settlement comes with its payment),
+  (`transfer`, `cash`, `offset`, `other`; `payment` is refused -- a settlement by payment comes with its payment),
   `reference` (at most 255) and `idempotencyKey`; a write-off `reason` (1 to 500) and `idempotencyKey`, written
   off now (the key is kept, `written_off_key`, so a repeat answers the document as it stands). Core reverses no
   tax on a write-off: the issuer, told by `billing-document.changed`, reverses it where its settings reduce the

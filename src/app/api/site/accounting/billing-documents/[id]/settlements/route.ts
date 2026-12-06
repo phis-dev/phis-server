@@ -11,7 +11,7 @@ export const dynamic = "force-dynamic";
  * Records money received for a merchant document by hand (Admin and Accountant): a bank transfer, a QR
  * payment, cash. Body `{ at, minor, method, reference?, idempotencyKey }` -- `at` a day (`YYYY-MM-DD`, its
  * start in the Site's time zone) or an instant, never in the future; `minor` a positive whole number of minor
- * units; `method` `transfer`, `cash`, `offset` or `other` (a `card` settlement comes with its payment);
+ * units; `method` `transfer`, `cash`, `offset` or `other` (a settlement by `payment` comes with its payment);
  * `reference` the bank's or payer's, at most 255 characters. It is `billing:v1` `recordSettlement` with the
  * acting person as `recordedBy`; the same key answers the document as it stands. Where it pays a subscription
  * period's invoice (collection mode `invoice`) the period is settled with it. Answers `{ document, period,

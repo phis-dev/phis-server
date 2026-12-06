@@ -116,7 +116,7 @@ describe.skipIf(!configured)("Accounting > Documents: settlements and write-offs
     } finally { state.deny = false; }
     const refused = async (handler: typeof settle, id: string, body: unknown) => { const response = await call(handler, id, body); return [response.status, (await response.json()).code]; };
     const ok = { at: "2026-06-10", minor: "100", method: "transfer", idempotencyKey: randomUUID() };
-    expect(await refused(settle, invoice.id, { ...ok, method: "card" })).toEqual([400, "invalid_input"]);
+    expect(await refused(settle, invoice.id, { ...ok, method: "payment" })).toEqual([400, "invalid_input"]);
     expect(await refused(settle, invoice.id, { ...ok, at: "2026-02-30" })).toEqual([400, "invalid_input"]);
     expect(await refused(settle, invoice.id, { ...ok, at: "2999-01-01" })).toEqual([400, "invalid_input"]);
     expect(await refused(settle, invoice.id, { ...ok, minor: "15001" })).toEqual([400, "invalid_input"]);

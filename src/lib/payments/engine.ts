@@ -743,7 +743,7 @@ export class PhisPaymentEngine implements PhisPaymentsCapabilityV1 {
       documentSubject: documents.subject, documentLabel: documents.label,
       record: { id, reference: input.reference, consumerAddonId: this.scope.consumerAddonId, profileKey: profile.key, mode: profile.mode, amount: request.amount, pricing,
         totals: null, captureMode: input.captureMode, status: "created", authorizedMinor: "0", capturedMinor: "0", refundedMinor: "0", authorizationExpiresAt: null,
-        checkout: null, flags: PhisPaymentFlag.ReconciliationRequired, version: 1, lastObservedAt: null, initiator: "customer", storedMethodId: storedMethod?.record.id ?? null,
+        checkout: null, flags: PhisPaymentFlag.ReconciliationRequired, version: 1, lastObservedAt: null, capturedAt: null, initiator: "customer", storedMethodId: storedMethod?.record.id ?? null,
         subscriptionId: link?.subscriptionId ?? null, periodIndex: link?.periodIndex ?? null, taxTransactionId: null },
     };
     const operation: PhisStoredPaymentOperation = {
@@ -820,7 +820,7 @@ export class PhisPaymentEngine implements PhisPaymentsCapabilityV1 {
       documentSubject: documents.subject, documentLabel: documents.label,
       record: { id, reference: input.reference, consumerAddonId: this.scope.consumerAddonId, profileKey: profile.key, mode: profile.mode, amount: request.amount, pricing,
         totals: null, captureMode: "automatic", status: "created", authorizedMinor: "0", capturedMinor: "0", refundedMinor: "0", authorizationExpiresAt: null,
-        checkout: null, flags: PhisPaymentFlag.ReconciliationRequired, version: 1, lastObservedAt: null, initiator: input.initiator, storedMethodId: method.record.id,
+        checkout: null, flags: PhisPaymentFlag.ReconciliationRequired, version: 1, lastObservedAt: null, capturedAt: null, initiator: input.initiator, storedMethodId: method.record.id,
         subscriptionId: input.subscription?.subscriptionId ?? null, periodIndex: input.subscription?.periodIndex ?? null, taxTransactionId: null },
     };
     const operation: PhisStoredPaymentOperation = {
@@ -1082,7 +1082,7 @@ export class PhisPaymentEngine implements PhisPaymentsCapabilityV1 {
       if (found) { if (!isDeepStrictEqual(found.request, request)) throw new PhisPaymentError("idempotency_conflict"); return found; }
       if (!await insertPhisPaymentSubscription(db, subscription, input.idempotencyKey)) throw new PhisPaymentError("active_attempt_exists");
       const period = await ensurePhisPaymentSubscriptionPeriod(db, { subscriptionId: subscription.record.id, index: 0, startsAt,
-        endsAt: addPhisPaymentIntervals(now, interval, 1).toISOString(), amount: { ...first.amount }, status: "open", paymentIds: [], documentId: null,
+        endsAt: addPhisPaymentIntervals(now, interval, 1).toISOString(), amount: { ...first.amount }, status: "open", paidAt: null, paymentIds: [], documentId: null,
         requestedAt: null, graceEndsAt: addPhisPaymentDays(now, graceDays).toISOString(), changeId: null, endedEarlyAt: null });
       period.moments |= PHIS_PAYMENT_PERIOD_MOMENT_FLAG.requested;
       await writePhisPaymentSubscriptionPeriod(db, period);
@@ -1292,7 +1292,8 @@ export class PhisPaymentEngine implements PhisPaymentsCapabilityV1 {
         || document.record.total.currency !== open.record.amount.currency || !paid || Date.parse(paid.at) !== Date.parse(at)) {
         throw new PhisPaymentError("invalid_input", "documentId is not a paid, available invoice of this subscription's period, or at is not its latest settlement.");
       }
-      Object.assign(open.record, { status: "paid", documentId: document.record.id });
+      // Paid when its invoice was settled: the settlement's moment, which `at` names.
+      Object.assign(open.record, { status: "paid", paidAt: new Date(paid.at).toISOString(), documentId: document.record.id });
       open.settlementKey = input.idempotencyKey;
       await writePhisPaymentSubscriptionPeriod(db, open);
       Object.assign(record, { status: "active", period: { index: open.record.index, startsAt: open.record.startsAt, endsAt: open.record.endsAt },
@@ -1356,7 +1357,7 @@ export class PhisPaymentEngine implements PhisPaymentsCapabilityV1 {
         const startsAt = now.toISOString();
         const endsAt = addPhisPaymentIntervals(now, record.interval, 1).toISOString();
         await ensurePhisPaymentSubscriptionPeriod(db, { subscriptionId: record.id, index: 0, startsAt, endsAt, amount: payment.record.amount, status: "paid",
-          paymentIds: [payment.record.id], documentId: null, requestedAt: null, graceEndsAt: addPhisPaymentDays(now, record.graceDays).toISOString(), changeId: null, endedEarlyAt: null });
+          paidAt: payment.record.capturedAt ?? startsAt, paymentIds: [payment.record.id], documentId: null, requestedAt: null, graceEndsAt: addPhisPaymentDays(now, record.graceDays).toISOString(), changeId: null, endedEarlyAt: null });
         subscription.anchorAt = startsAt; subscription.termFirstIndex = 0;
         Object.assign(record, { status: "active", period: { index: 0, startsAt, endsAt }, term: { startsAt, firstIndex: 0 },
           storedMethodId: record.collection.mode === "automatic" ? payment.record.storedMethodId : null, nextChargeAt: this.nextAfterPaid(record, endsAt) });
@@ -1373,6 +1374,7 @@ export class PhisPaymentEngine implements PhisPaymentsCapabilityV1 {
       || index !== (record.period?.index ?? -1) + 1) return;
     if (status === "captured") {
       period.record.status = "paid";
+      period.record.paidAt = payment.record.capturedAt ?? now.toISOString();
       await writePhisPaymentSubscriptionPeriod(db, period);
       Object.assign(record, { status: "active", nextChargeAt: this.nextAfterPaid(record, period.record.endsAt),
         period: { index, startsAt: period.record.startsAt, endsAt: period.record.endsAt } });
@@ -1453,7 +1455,7 @@ export class PhisPaymentEngine implements PhisPaymentsCapabilityV1 {
           const voided = await this.voidPendingChange(db, subscription, "awaiting_payment");
           const applied = await this.applyScheduledChange(db, subscription, boundary, index);
           const period = await ensurePhisPaymentSubscriptionPeriod(db, { subscriptionId: record.id, index, startsAt: boundary,
-            endsAt: this.periodEnd(subscription, index), amount: record.recurring.amount, status: "open", paymentIds: [], documentId: null, requestedAt: null,
+            endsAt: this.periodEnd(subscription, index), amount: record.recurring.amount, status: "open", paidAt: null, paymentIds: [], documentId: null, requestedAt: null,
             graceEndsAt: addPhisPaymentDays(new Date(boundary), record.graceDays).toISOString(), changeId: applied?.id ?? null, endedEarlyAt: null });
           if (voided || applied) await say(null, { changeId: applied?.id ?? voided });
           return { subscription, period, index };
@@ -1466,7 +1468,7 @@ export class PhisPaymentEngine implements PhisPaymentsCapabilityV1 {
           const voided = await this.voidPendingChange(db, subscription, "awaiting_payment");
           const applied = await this.applyScheduledChange(db, subscription, boundary, index);
           const period = await ensurePhisPaymentSubscriptionPeriod(db, { subscriptionId: record.id, index, startsAt: boundary,
-            endsAt: this.periodEnd(subscription, index), amount: record.recurring.amount, status: "open", paymentIds: [], documentId: null, requestedAt: now.toISOString(),
+            endsAt: this.periodEnd(subscription, index), amount: record.recurring.amount, status: "open", paidAt: null, paymentIds: [], documentId: null, requestedAt: now.toISOString(),
             graceEndsAt: addPhisPaymentDays(new Date(boundary), record.graceDays).toISOString(), changeId: applied?.id ?? null, endedEarlyAt: null });
           period.moments |= PHIS_PAYMENT_PERIOD_MOMENT_FLAG.requested;
           record.flags |= PhisPaymentSubscriptionFlag.CustomerActionRequired;
@@ -1598,7 +1600,7 @@ export class PhisPaymentEngine implements PhisPaymentsCapabilityV1 {
       if (now < new Date(requestAt)) { await quietly(requestAt); return; }
       const applied = await this.applyScheduledChange(db, subscription, boundary, index);
       const period = await ensurePhisPaymentSubscriptionPeriod(db, { subscriptionId: record.id, index, startsAt: boundary,
-        endsAt: this.periodEnd(subscription, index), amount: record.recurring.amount, status: "open", paymentIds: [], documentId: null, requestedAt: null,
+        endsAt: this.periodEnd(subscription, index), amount: record.recurring.amount, status: "open", paidAt: null, paymentIds: [], documentId: null, requestedAt: null,
         graceEndsAt: addPhisPaymentDays(new Date(boundary), record.graceDays).toISOString(), changeId: applied?.id ?? null, endedEarlyAt: null });
       period.moments |= PHIS_PAYMENT_PERIOD_MOMENT_FLAG.requested;
       record.flags |= PhisPaymentSubscriptionFlag.CustomerActionRequired;
@@ -1840,7 +1842,7 @@ export class PhisPaymentEngine implements PhisPaymentsCapabilityV1 {
     this.takeTerms(subscription, change.record, at.toISOString(), index);
     const endsAt = addPhisPaymentIntervals(at, record.interval, 1).toISOString();
     await ensurePhisPaymentSubscriptionPeriod(db, { subscriptionId: record.id, index, startsAt: at.toISOString(), endsAt, amount: { ...change.record.recurring.amount },
-      status: "paid", paymentIds: payment ? [payment.record.id] : [], documentId: null, requestedAt: null, graceEndsAt: addPhisPaymentDays(at, record.graceDays).toISOString(),
+      status: "paid", paidAt: payment?.record.capturedAt ?? at.toISOString(), paymentIds: payment ? [payment.record.id] : [], documentId: null, requestedAt: null, graceEndsAt: addPhisPaymentDays(at, record.graceDays).toISOString(),
       changeId: change.record.id, endedEarlyAt: null });
     Object.assign(record, { status: "active", period: { index, startsAt: at.toISOString(), endsAt }, nextChargeAt: this.nextAfterPaid(record, endsAt), pendingChange: null });
     record.flags &= ~PhisPaymentSubscriptionFlag.CustomerActionRequired;
@@ -1878,7 +1880,7 @@ export class PhisPaymentEngine implements PhisPaymentsCapabilityV1 {
     await this.endPaidPeriodsAt(db, subscription, at);
     this.takeTerms(subscription, change.record, at.toISOString(), index);
     const period = await ensurePhisPaymentSubscriptionPeriod(db, { subscriptionId: record.id, index, startsAt: at.toISOString(),
-      endsAt: addPhisPaymentIntervals(at, record.interval, 1).toISOString(), amount: { ...due }, status: "open", paymentIds: [], documentId: null, requestedAt: null,
+      endsAt: addPhisPaymentIntervals(at, record.interval, 1).toISOString(), amount: { ...due }, status: "open", paidAt: null, paymentIds: [], documentId: null, requestedAt: null,
       graceEndsAt: addPhisPaymentDays(at, record.graceDays).toISOString(), changeId: change.record.id, endedEarlyAt: null });
     period.moments |= PHIS_PAYMENT_PERIOD_MOMENT_FLAG.requested;
     await writePhisPaymentSubscriptionPeriod(db, period);
@@ -2358,7 +2360,9 @@ export class PhisPaymentEngine implements PhisPaymentsCapabilityV1 {
     Object.assign(payment.record, { status: observation.status, authorizedMinor: observation.authorizedMinor, capturedMinor: observation.capturedMinor,
       refundedMinor, totals, authorizationExpiresAt: observation.authorizationExpiresAt,
       checkout: observation.checkout?.kind === "redirect" ? { kind: "redirect", url: new URL(observation.checkout.url).href, expiresAt: observation.checkout.expiresAt } : null,
-      lastObservedAt: new Date().toISOString() });
+      lastObservedAt: new Date().toISOString(),
+      // The first observation of the capture dates it; a later one (a refund) leaves it.
+      capturedAt: payment.record.capturedAt ?? (observation.status === "captured" ? new Date().toISOString() : null) });
     // Resolve earlier create/complete/capture/cancel commands only from current authoritative evidence.
     for (const operation of operations.filter(o => ["reserved", "pending", "indeterminate"].includes(o.record.state))) {
       if (operation.record.action === "create" || operation.record.action === "charge"

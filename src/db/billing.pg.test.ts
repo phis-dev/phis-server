@@ -374,9 +374,9 @@ describe("billing:v1 documents and number series", () => {
       expect(await refusal(settle(invoice.id, "2601"))).toBe("invalid_input");
       expect(await refusal(settle(invoice.id, "100", randomUUID(), addonActor(SELLER)))).toBe("not_found");
       expect(await refusal(recordPhisBillingSettlement(issuerActor(), { documentId: invoice.id, idempotencyKey: randomUUID(),
-        settlement: { ...transfer("100"), method: "card" } }))).toBe("invalid_input");
+        settlement: { ...transfer("100"), method: "payment" } }))).toBe("invalid_input");
       expect(await refusal(recordPhisBillingSettlement(issuerActor(), { documentId: invoice.id, idempotencyKey: randomUUID(),
-        settlement: { ...transfer("100"), method: "card", paymentId: randomUUID() } }))).toBe("invalid_input");
+        settlement: { ...transfer("100"), method: "payment", paymentId: randomUUID() } }))).toBe("invalid_input");
       const paid = await settle(invoice.id, "2600", randomUUID(), issuerActor(), "2026-06-20T00:00:00Z");
       expect(paid.paymentState).toEqual({ state: "paid", paidMinor: "3600", at: "2026-06-20T00:00:00.000Z" });
       expect(await refusal(settle(invoice.id, "1"))).toBe("invalid_input");

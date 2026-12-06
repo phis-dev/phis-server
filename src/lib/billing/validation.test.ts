@@ -34,6 +34,13 @@ describe("issued document content", () => {
     refused(billingContent({ totals: { net: { currency: "CHF", minor: "3330" }, taxes: [{ ...tax, jurisdiction: "ch" }], total: { currency: "CHF", minor: "3600" } } }));
     expect(admitted(billingContent({ totals: { net: { currency: "CHF", minor: "3330" }, taxes: [{ ...tax, jurisdiction: null }],
       total: { currency: "CHF", minor: "3600" } } })).totals.taxes[0]!.jurisdiction).toBeNull();
+    // A tax service may state no rate: null is read as none, never as 0; anything but a percentage or null is refused.
+    expect(admitted(billingContent({ totals: { net: { currency: "CHF", minor: "3330" }, taxes: [{ ...tax, rate: null, jurisdiction: "US-CA", taxability: "taxable" }],
+      total: { currency: "CHF", minor: "3600" } } })).totals.taxes[0]!.rate).toBeNull();
+    refused(billingContent({ totals: { net: { currency: "CHF", minor: "3330" }, taxes: [{ ...tax, rate: undefined, jurisdiction: "CH", taxability: "taxable" }],
+      total: { currency: "CHF", minor: "3600" } } }));
+    refused(billingContent({ totals: { net: { currency: "CHF", minor: "3330" }, taxes: [{ ...tax, rate: 8.1, jurisdiction: "CH", taxability: "taxable" }],
+      total: { currency: "CHF", minor: "3600" } } }));
     refused(billingContent({ payment: billingPayment() }), "receipt");
   });
 

@@ -2672,6 +2672,8 @@ CREATE TABLE IF NOT EXISTS phis.payments (
   CHECK ((record->>'capturedMinor')::numeric BETWEEN 0 AND COALESCE((record->'totals'->'total'->>'minor')::numeric, (record->'amount'->>'minor')::numeric)),
   CHECK ((record->>'refundedMinor')::numeric BETWEEN 0 AND (record->>'capturedMinor')::numeric),
   CHECK (record->>'status' IN ('created','awaiting_customer','processing','authorized','captured','canceled','expired','failed')),
+  -- When Core first observed the capture (`PhisPayment.capturedAt`); null before.
+  CONSTRAINT payments_captured_at_check CHECK (jsonb_typeof(record->'capturedAt') IN ('null','string')),
   CHECK ((lease_token IS NULL) = (lease_until IS NULL))
 );
 CREATE UNIQUE INDEX IF NOT EXISTS payments_remote_binding_idx
@@ -2821,7 +2823,11 @@ CREATE TABLE IF NOT EXISTS phis.payment_subscription_periods (
   PRIMARY KEY (subscription_id, period_index),
   CHECK ((record->>'index')::int = period_index),
   CHECK (record->>'status' IN ('open','paid','failed','void')),
-  CONSTRAINT payment_subscription_periods_document_check CHECK (jsonb_typeof(record->'documentId') IN ('null','string'))
+  CONSTRAINT payment_subscription_periods_document_check CHECK (jsonb_typeof(record->'documentId') IN ('null','string')),
+  -- `paidAt` stands exactly on a paid period: the capture that paid it, or the settlement of its invoice.
+  CONSTRAINT payment_subscription_periods_paid_at_check CHECK (
+    jsonb_typeof(record->'paidAt') IN ('null','string') AND ((record->>'status' = 'paid') = (record->'paidAt' <> 'null'::jsonb))
+  )
 );
 CREATE UNIQUE INDEX IF NOT EXISTS payment_subscription_periods_settlement_key_idx
   ON phis.payment_subscription_periods (subscription_id, settlement_key) WHERE settlement_key IS NOT NULL;
@@ -4046,7 +4052,8 @@ CREATE TABLE IF NOT EXISTS phis.billing_settlements (
   idempotency_key VARCHAR(255) NOT NULL,
   at TIMESTAMPTZ NOT NULL,
   minor BIGINT NOT NULL CHECK (minor > 0),
-  method VARCHAR(8) NOT NULL CHECK (method IN ('card','transfer','cash','offset','other')),
+  -- `payment`: a payment through payments:v1, whatever its method (card, TWINT, ...), named by payment_id.
+  method VARCHAR(8) NOT NULL CHECK (method IN ('payment','transfer','cash','offset','other')),
   payment_id UUID NULL REFERENCES phis.payments(id),
   reference VARCHAR(255) NULL,
   -- The person who recorded it by hand; NULL where the issuer recorded it on its own.
@@ -4054,7 +4061,7 @@ CREATE TABLE IF NOT EXISTS phis.billing_settlements (
   recorded_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
   PRIMARY KEY (document_id, position),
   CONSTRAINT billing_settlements_idempotency_unique UNIQUE (document_id, idempotency_key),
-  CHECK ((method = 'card') = (payment_id IS NOT NULL))
+  CHECK ((method = 'payment') = (payment_id IS NOT NULL))
 );
 
 -- Core's private billing store per Site: what it holds, its own ceiling (`phis site set

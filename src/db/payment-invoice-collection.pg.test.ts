@@ -191,7 +191,8 @@ describe("subscriptions collected by invoice", () => {
       .rejects.toMatchObject({ code: "invalid_state" });
 
     const settled = await settle({ documentId: paid, at: paidAt });
-    expect(settled).toMatchObject({ index: 0, status: "paid", documentId: paid, paymentIds: [] });
+    // Paid when its invoice was settled, not when Core was told.
+    expect(settled).toMatchObject({ index: 0, status: "paid", paidAt, documentId: paid, paymentIds: [] });
     const active = await read(api, subscription.id);
     expect(active).toMatchObject({ status: "active", flags: 0, period: { index: 0, startsAt: settled.startsAt, endsAt: settled.endsAt } });
     // The next period is opened lead days before this one ends.
