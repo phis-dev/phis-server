@@ -63,11 +63,13 @@ describe.skipIf(!configured)("entitlements", () => {
   async function grant(input: {
     counted?: boolean; product?: PhisProductId; source?: string; reference?: string;
     startsAt?: string | null; endsAt?: string | null; quantity?: number | null; recipients?: readonly string[];
+    replaces?: { product: PhisProductId; reference: string };
   } = {}) {
     return (await grantEntitlement(pool, {
       siteId: site.id, subjectId, product: input.product ?? LICENSE, source: input.source ?? SHOP,
       reference: input.reference ?? ref("order"), startsAt: input.startsAt ?? null,
       endsAt: input.endsAt ?? null, quantity: input.quantity ?? null, counted: input.counted ?? false, listeners: input.recipients ?? [],
+      replaces: input.replaces ?? null,
     }))!;
   }
 
@@ -152,6 +154,29 @@ describe.skipIf(!configured)("entitlements", () => {
     expect(await stateOf(SEATS)).toMatchObject({ flags: PhisEntitlementStateFlag.Entitled, quantity: 7 });
     // A product that does not count carries no quantity, whatever its entries say.
     expect(await stateOf(LICENSE)).toMatchObject({ quantity: null });
+  });
+
+  it("leaves an entry out of the sum once a valid entry replaces it, and counts it again while the replacement does not count", async () => {
+    const small = await product("@pgtest/licenses:team-small" as PhisProductId, { counted: true });
+    const large = await product("@pgtest/licenses:team-large" as PhisProductId, { counted: true });
+    await grant({ product: large, counted: true, quantity: 2 });
+    const old = await grant({ product: large, counted: true, quantity: 5, reference: ref("plan-5") });
+    expect(await stateOf(large)).toMatchObject({ quantity: 7 });
+    // An upgrade on the same product: between the grant and the revoke the old entry no longer adds up.
+    const upgrade = await grant({ product: large, counted: true, quantity: 10, replaces: { product: large, reference: old.reference } });
+    expect(await stateOf(large)).toMatchObject({ flags: PhisEntitlementStateFlag.Entitled, quantity: 12 });
+    await updateEntitlement(pool, { siteId: site.id, source: SHOP, product: large, reference: old.reference, revoke: true, listeners: [] });
+    expect(await stateOf(large)).toMatchObject({ quantity: 12 });
+    // A replacement that does not count yet (or no longer) leaves the old entry counting.
+    const before = await grant({ product: small, counted: true, quantity: 3 });
+    await grant({ product: large, counted: true, quantity: 4, startsAt: hours(1), replaces: { product: small, reference: before.reference } });
+    expect(await stateOf(small)).toMatchObject({ flags: PhisEntitlementStateFlag.Entitled, quantity: 3 });
+    // Across products the old product is still held, with nothing counted on it.
+    await grant({ product: large, counted: true, quantity: 4, replaces: { product: small, reference: before.reference } });
+    expect(await stateOf(small)).toMatchObject({ flags: PhisEntitlementStateFlag.Entitled, quantity: 0 });
+    await updateEntitlement(pool, { siteId: site.id, source: SHOP, product: large, reference: upgrade.reference, revoke: true, listeners: [] });
+    // The not yet started replacement counts for nothing, the one that replaced `small` for its own 4.
+    expect(await stateOf(large)).toMatchObject({ quantity: 2 + 4 });
   });
 
   it("does not count a suspended or revoked entry, and does not let an update revive a revoked one", async () => {

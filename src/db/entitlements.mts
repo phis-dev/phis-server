@@ -295,7 +295,10 @@ export async function listEntitlements(pool: Pool, input: {
  * counting -- `COUNTS_UNTIL_SQL`, the rule `valid` follows, so for a bound entry its paid period's end plus
  * the grace and not the `endsAt` it shows -- and null as soon as one of them has no end; `via` names the products whose entries they are, the product itself first. Whether
  * quantities add up is the product's own word (its `Counted` bit), and only its own entries are summed --
- * a bundle is never counted. One round trip; `readEntitlementStates` for one product.
+ * a bundle is never counted. An entry another valid entry of the same subject and source `replaces` is left
+ * out of the sum (`replaced`), so an upgrade does not count twice between the source's `grant` with
+ * `replaces` and its revoking the old entry; it still holds the product meanwhile. One round trip;
+ * `readEntitlementStates` for one product.
  */
 export async function readEntitlementState(pool: Pool, input: {
   siteId: number;
@@ -325,8 +328,16 @@ export async function readEntitlementStates(pool: Pool, input: {
     in_grace: boolean | null; via: string[] | null; counted: boolean;
   }>(
     `WITH RECURSIVE ${holdersSql("$1::smallint", "$3::text[]", true)},
+     replaced AS (
+       SELECT DISTINCT e.source, e.replaces_product AS product, e.replaces_reference AS reference
+       FROM phis.entitlements e
+       WHERE e.site_id = $1 AND e.subject_id = $2 AND e.replaces_product IS NOT NULL AND ${VALID_SQL}
+     ),
      held AS (
-       SELECT h.asked, COUNT(*) AS entries, SUM(e.quantity) FILTER (WHERE e.product = h.asked) AS quantity,
+       SELECT h.asked, COUNT(*) AS entries,
+              SUM(e.quantity) FILTER (WHERE e.product = h.asked AND NOT EXISTS (
+                SELECT 1 FROM replaced rp WHERE rp.source = e.source AND rp.product = e.product AND rp.reference = e.reference
+              )) AS quantity,
               BOOL_OR(${OPEN_ENDED_SQL}) AS open_ended, MAX(${COUNTS_UNTIL_SQL}) AS until, MAX(${SHOWN_END_SQL}) AS paid_until,
               BOOL_OR(${RENEWS_SQL}) AS renews, ARRAY_AGG(DISTINCT e.product) AS via,
               BOOL_AND(COALESCE(${OVERDUE_SINCE_SQL} <= NOW(), FALSE)) AS overdue
