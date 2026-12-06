@@ -159,7 +159,10 @@ describe("Accounting > Taxes routes", () => {
     expect(added.status).toBe(201);
     expect(await added.json()).toMatchObject({ ids: ["r2"], registrations: [{ id: "r1" }] });
     expect(mocks.addRegistrations).toHaveBeenCalledWith({}, 7, "rates", body);
-    expect((await call(addRegistration, "/x", { method: "POST", body: { ...body, taxId: undefined }, params: { key: "rates" } })).status).toBe(400);
+    mocks.addRegistrations.mockClear();
+    await call(addRegistration, "/x", { method: "POST", body: { ...body, taxId: "", expiresAt: "" }, params: { key: "rates" } });
+    expect(mocks.addRegistrations).toHaveBeenCalledWith({}, 7, "rates", { ...body, taxId: null, expiresAt: null });
+    expect((await call(addRegistration, "/x", { method: "POST", body: { ...body, taxId: 5 }, params: { key: "rates" } })).status).toBe(400);
     mocks.endRegistration.mockRejectedValue(new PhisTaxError("invalid_state", "Taxable row x of CH applies past 2025-12-31; close it first."));
     const ended = await call(endRegistration, "/x", { method: "POST", body: { expiresAt: "2025-12-31" }, params: { key: "rates", id: "r1" } });
     expect(ended.status).toBe(409);
@@ -182,23 +185,35 @@ describe("Accounting > Taxes routes", () => {
 
   it("proposes as the acting person, only with the fields a kind takes", async () => {
     mocks.propose.mockResolvedValue(changeOf(CHANGE_ID));
-    const row = { country: "CH", region: null, category: "general", taxability: "taxable", rate: "8.1", jurisdiction: "CH", label: "MWST", flags: 0 };
-    const opened = await call(propose, "/x", { method: "POST", body: { kind: "open", row, validFrom: "2027-01-01" }, params: { key: "rates" } });
+    const row = { country: "CH", region: null, category: "general", taxability: "taxable", rate: "8.1", jurisdiction: "CH", label: "MWST", flags: ["reverse-charge", "sourced"] };
+    const opened = await call(propose, "/x", { method: "POST", body: { kind: "open", ...row, validFrom: "2027-01-01", validTo: "" }, params: { key: "rates" } });
     expect(opened.status).toBe(201);
-    expect(mocks.propose).toHaveBeenLastCalledWith({}, 7, "rates", { kind: "open", row, validFrom: "2027-01-01", validTo: null }, { kind: "user", userId: USER });
-    await call(propose, "/x", { method: "POST", body: { kind: "replace", rateId: "row", validFrom: "2027-01-01", changes: { rate: "8.5" } }, params: { key: "rates" } });
+    expect(mocks.propose).toHaveBeenLastCalledWith({}, 7, "rates", { kind: "open", row: { ...row, flags: 3 }, validFrom: "2027-01-01", validTo: null }, { kind: "user", userId: USER });
+    await call(propose, "/x", { method: "POST", body: { kind: "open", ...row, region: "", flags: [], validFrom: "2027-01-01" }, params: { key: "rates" } });
+    expect(mocks.propose).toHaveBeenLastCalledWith({}, 7, "rates", { kind: "open", row: { ...row, flags: 0 }, validFrom: "2027-01-01", validTo: null }, { kind: "user", userId: USER });
+    await call(propose, "/x", { method: "POST", body: { kind: "replace", rateId: "row", validFrom: "2027-01-01", rate: "8.5", label: "", taxability: null }, params: { key: "rates" } });
     expect(mocks.propose).toHaveBeenLastCalledWith({}, 7, "rates", { kind: "replace", rateId: "row", validFrom: "2027-01-01", changes: { rate: "8.5" } }, { kind: "user", userId: USER });
+    await call(propose, "/x", { method: "POST", body: { kind: "replace", rateId: "row", validFrom: "2027-01-01", flags: [] }, params: { key: "rates" } });
+    expect(mocks.propose).toHaveBeenLastCalledWith({}, 7, "rates", { kind: "replace", rateId: "row", validFrom: "2027-01-01", changes: { flags: 0 } }, { kind: "user", userId: USER });
     await call(propose, "/x", { method: "POST", body: { kind: "close", rateId: "row", validTo: "2027-06-30" }, params: { key: "rates" } });
     expect(mocks.propose).toHaveBeenLastCalledWith({}, 7, "rates", { kind: "close", rateId: "row", validTo: "2027-06-30" }, { kind: "user", userId: USER });
     mocks.propose.mockClear();
     // A replacement keeps the row's country, region and category: naming them is refused, not ignored.
     for (const body of [
-      { kind: "replace", rateId: "row", validFrom: "2027-01-01", changes: { country: "DE", rate: "19" } },
-      { kind: "replace", rateId: "row", validFrom: "2027-01-01", changes: {} },
-      { kind: "open", row: { ...row, id: "x" }, validFrom: "2027-01-01" },
+      { kind: "replace", rateId: "row", validFrom: "2027-01-01", country: "DE", rate: "19" },
+      { kind: "replace", rateId: "row", validFrom: "2027-01-01" },
+      { kind: "replace", rateId: "row", validFrom: "2027-01-01", rate: "", label: "", flags: null },
+      { kind: "replace", rateId: "row", validFrom: "2027-01-01", changes: { rate: "8.5" } },
+      { kind: "open", ...row, id: "x", validFrom: "2027-01-01" },
+      { kind: "open", ...row, label: "", validFrom: "2027-01-01" },
+      { kind: "open", ...row, flags: ["nope"], validFrom: "2027-01-01" },
+      { kind: "open", row, validFrom: "2027-01-01" },
+      { kind: "open", ...row, validFrom: "" },
       { kind: "close", validTo: "2027-06-30" },
+      { kind: "close", rateId: "row", validTo: "" },
       { kind: "edit" },
     ]) expect((await call(propose, "/x", { method: "POST", body, params: { key: "rates" } })).status).toBe(400);
+    expect((await (await call(propose, "/x", { method: "POST", body: { kind: "open", ...row, label: "", validFrom: "2027-01-01" }, params: { key: "rates" } })).json()).error).toBe("label is required.");
     expect(mocks.propose).not.toHaveBeenCalled();
   });
 
@@ -208,6 +223,8 @@ describe("Accounting > Taxes routes", () => {
     expect(await confirmed.json()).toEqual({ change: changeOf(CHANGE_ID), openedRateId: "row-2", recordedSince: 3 });
     expect(mocks.confirm).toHaveBeenLastCalledWith({}, 7, CHANGE_ID, { kind: "user", userId: USER }, "2026-11-01");
     await call(confirm, "/x", { method: "POST", body: {}, params: { id: CHANGE_ID } });
+    expect(mocks.confirm).toHaveBeenLastCalledWith({}, 7, CHANGE_ID, { kind: "user", userId: USER }, null);
+    await call(confirm, "/x", { method: "POST", body: { effectiveOn: "" }, params: { id: CHANGE_ID } });
     expect(mocks.confirm).toHaveBeenLastCalledWith({}, 7, CHANGE_ID, { kind: "user", userId: USER }, null);
     mocks.confirm.mockRejectedValue(new PhisTaxError("invalid_state", "The change is confirmed."));
     expect((await call(confirm, "/x", { method: "POST", body: {}, params: { id: CHANGE_ID } })).status).toBe(409);
@@ -247,6 +264,8 @@ describe("Accounting > Taxes routes", () => {
     expect(imported.status).toBe(201);
     expect(await imported.json()).toEqual({ preset: { source: "estv", key: "ch", asOf: "2026-01-01" }, rows: ["row-1"] });
     expect(mocks.importPreset).toHaveBeenCalledWith({}, 7, "rates", shown, { sourceKey: "estv", from: "2027-01-01", sourced: true, actor: { kind: "user", userId: USER } });
+    await call(importPreset, "/x", { method: "POST", body: { source: "estv", preset: "ch", from: "", sourced: false }, params: { key: "rates" } });
+    expect(mocks.importPreset).toHaveBeenLastCalledWith({}, 7, "rates", shown, { sourceKey: "estv", from: null, sourced: false, actor: { kind: "user", userId: USER } });
     for (const body of [{ source: "estv", preset: "ch", from: null }, { source: "estv", preset: "ch", from: "soon", sourced: false }]) {
       expect((await call(importPreset, "/x", { method: "POST", body, params: { key: "rates" } })).status).toBe(400);
     }

@@ -97,7 +97,7 @@ describe.skipIf(!configured)("Accounting > Taxes routes on the database", () => 
 
   it("records the acting person as proposer and as decider, the same Accountant for both", async () => {
     const row = (await (await call(rates, "/x?on=2026-06-01", { params: { key: "rates" } })).json()).rows[0];
-    const proposed = await call(propose, "/x", { method: "POST", body: { kind: "replace", rateId: row.id, validFrom: "2027-01-01", changes: { rate: "8.5" } }, params: { key: "rates" } });
+    const proposed = await call(propose, "/x", { method: "POST", body: { kind: "replace", rateId: row.id, validFrom: "2027-01-01", rate: "8.5" }, params: { key: "rates" } });
     expect(proposed.status).toBe(201);
     const { change } = await proposed.json();
     expect(change).toMatchObject({ kind: "replace", state: "proposed", proposedBy: "user", proposedByUserId: people.accountant, effectiveOn: "2027-01-01" });
@@ -111,7 +111,7 @@ describe.skipIf(!configured)("Accounting > Taxes routes on the database", () => 
   it("pages the change log by its cursor without repeating or skipping a change", async () => {
     const row = (await (await call(rates, "/x?on=2027-06-01", { params: { key: "rates" } })).json()).rows[0];
     for (const rate of ["9", "9.5", "10"]) {
-      await call(propose, "/x", { method: "POST", body: { kind: "replace", rateId: row.id, validFrom: "2028-01-01", changes: { rate } }, params: { key: "rates" } });
+      await call(propose, "/x", { method: "POST", body: { kind: "replace", rateId: row.id, validFrom: "2028-01-01", rate }, params: { key: "rates" } });
     }
     const seen: string[] = [];
     let cursor: string | null = "";

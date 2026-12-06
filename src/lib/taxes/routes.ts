@@ -1,7 +1,7 @@
 import "server-only";
 
 import { NextResponse } from "next/server";
-import type { PhisTaxErrorCode } from "@phis/contracts/taxes";
+import { PhisTaxRateFlag, type PhisTaxErrorCode } from "@phis/contracts/taxes";
 
 import type { PhisStoredTaxRate } from "@/db/taxes.mts";
 import { PhiServiceProviderUnavailableError } from "@/lib/addons/services";
@@ -94,4 +94,43 @@ export function phisTaxSourceView(source: PhisTaxRateSourceRecord) {
 export function phisTaxRateView(row: PhisStoredTaxRate) {
   const { rateMilli: _milli, ...rate } = row;
   return rate;
+}
+
+/**
+ * An optional text of a request: absent, `null` and `""` (a form field that was cleared) are `null`; anything
+ * but a string otherwise is `400` naming the field.
+ */
+export function phisTaxOptionalText(value: unknown, name: string): string | null {
+  if (value === undefined || value === null || value === "") return null;
+  if (typeof value !== "string") throw new PhisTaxError("invalid_input", `${name} is a text.`);
+  return value;
+}
+
+/** A required text of a request: `400` naming the field when it is missing, empty or not a text. */
+export function phisTaxRequiredText(value: unknown, name: string): string {
+  if (typeof value !== "string" || value === "") throw new PhisTaxError("invalid_input", `${name} is required.`);
+  return value;
+}
+
+/** An optional date `YYYY-MM-DD`; absent, `null` and `""` are `null`. */
+export function phisTaxOptionalDate(value: unknown, name: string): string | null {
+  const text = phisTaxOptionalText(value, name);
+  return text === null ? null : requirePhisTaxDate(text, name);
+}
+
+/** A required date `YYYY-MM-DD`; `""` is `400` as missing. */
+export function phisTaxRequiredDate(value: unknown, name: string): string {
+  return requirePhisTaxDate(phisTaxRequiredText(value, name), name);
+}
+
+/** The names of a rate row's flags (`reverse-charge`, `sourced`) as `PhisTaxRateFlag` bits; `[]` is none. */
+export function phisTaxRateFlagsOf(value: unknown): number {
+  if (!Array.isArray(value)) throw new PhisTaxError("invalid_input", "flags is a list of reverse-charge and sourced, or empty.");
+  let flags = 0;
+  for (const name of value) {
+    if (name === "reverse-charge") flags |= PhisTaxRateFlag.ReverseChargeEligible;
+    else if (name === "sourced") flags |= PhisTaxRateFlag.Sourced;
+    else throw new PhisTaxError("invalid_input", "flags names reverse-charge and sourced.");
+  }
+  return flags;
 }

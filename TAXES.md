@@ -232,6 +232,9 @@ the CLI calls; each is listed with its request and answer in [docs/API.md](./doc
 - **Refusals** `{ error, code }` with the `PhisTaxErrorCode`: `400` invalid_input, `403` forbidden, `404`
   not_found, `409` invalid_state and idempotency_conflict (and any other code), `429` rate_limited, `503`
   provider_unavailable and profile_unavailable (also a rate source that is not installed or ready).
+- **Forms.** Bodies are flat (a relay form sends no objects), and an optional text or date sent as `""` counts as `null`
+  (proposal `region`, `validTo` and the replaced fields, registration `taxId` and `expiresAt`, confirm `effectiveOn`,
+  import `from`); a required one sent as `""` is `400` naming the field.
 - **Lists** newest first, `limit` 1 to 100 (default 50) and an opaque `cursor` (the last row's id; for
   recordings its payment and refund); dates `YYYY-MM-DD` in the Site's time zone.
 
@@ -240,7 +243,7 @@ the CLI calls; each is listed with its request and answer in [docs/API.md](./doc
 | `GET accounting/taxes/profiles` | profiles without credentials, account identity or grants |
 | `GET accounting/taxes/profiles/:key/rates` | rows on a day (`on`, default today) or `all=1`, with `silentSince` |
 | `GET`, `POST accounting/taxes/profiles/:key/registrations`, `POST .../registrations/:id/end` | registrations; ending one a taxable row depends on is `409` |
-| `GET`, `POST accounting/taxes/profiles/:key/changes` | the change log; a proposal (`open`, `replace` -- only rate, taxability, label, jurisdiction, flags -- or `close`) |
+| `GET`, `POST accounting/taxes/profiles/:key/changes` | the change log; a proposal with flat fields (`open`, `replace` -- only rate, taxability, label, jurisdiction, flags -- or `close`; `flags` the names `reverse-charge`, `sourced`) |
 | `POST accounting/taxes/changes/:id/confirm`, `.../reject` | the decision, `{ change, openedRateId, recordedSince }` or `{ change }` |
 | `GET accounting/taxes/sources` | the sources in their order with the schedule, without credentials |
 | `POST accounting/taxes/sources/sync` | "Check now": once in 10 minutes per Site, counted from any run (`429`) |
