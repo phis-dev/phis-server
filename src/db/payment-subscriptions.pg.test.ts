@@ -79,10 +79,10 @@ describe("subscriptions on Core's own schedule", () => {
   async function running(overrides: { collection?: PhisPaymentCollection; graceDays?: number; methodKey?: string; interval?: typeof QUARTER | { unit: "year" | "month"; count: number } } = {}) {
     const api = await service();
     const created = await api.createSubscription(agreement(overrides));
-    remote.customerPays(created.payment.payment.id);
-    await api.refresh(created.payment.payment.id);
+    remote.customerPays(created.payment!.payment.id);
+    await api.refresh(created.payment!.payment.id);
     const subscription = (await api.getSubscription(created.subscription.id))!;
-    return { api, id: subscription.id, subscription, firstPaymentId: created.payment.payment.id };
+    return { api, id: subscription.id, subscription, firstPaymentId: created.payment!.payment.id };
   }
   const after = (iso: string, ms = 1_000) => new Date(new Date(iso).getTime() + ms);
   const read = async (api: PhisPaymentEngine, id: string) => (await api.getSubscription(id)) as PhisPaymentSubscription;
@@ -96,21 +96,21 @@ describe("subscriptions on Core's own schedule", () => {
     expect(created.subscription).toMatchObject({ status: "pending", period: null, term: null, storedMethodId: null, nextChargeAt: null, reference: input.reference,
       collection: { mode: "automatic", dunning: { retryAfterDays: [3, 5, 7] } }, graceDays: 14, flags: 0, pendingChange: null });
     // The first payment is an ordinary hosted payment that also stores the method.
-    expect(created.payment.payment).toMatchObject({ status: "awaiting_customer", reference: `${input.reference}#0`, subscriptionId: created.subscription.id,
+    expect(created.payment!.payment).toMatchObject({ status: "awaiting_customer", reference: `${input.reference}#0`, subscriptionId: created.subscription.id,
       periodIndex: 0, initiator: "customer", amount: { currency: "CHF", minor: "6300" } });
-    expect(created.payment.payment.storedMethodId).not.toBeNull();
+    expect(created.payment!.payment.storedMethodId).not.toBeNull();
 
-    remote.customerPays(created.payment.payment.id);
-    await api.refresh(created.payment.payment.id);
+    remote.customerPays(created.payment!.payment.id);
+    await api.refresh(created.payment!.payment.id);
     const active = await read(api, created.subscription.id);
 
-    expect(active).toMatchObject({ status: "active", flags: 0, storedMethodId: created.payment.payment.storedMethodId });
+    expect(active).toMatchObject({ status: "active", flags: 0, storedMethodId: created.payment!.payment.storedMethodId });
     expect(active.period).toMatchObject({ index: 0 });
     expect(active.term).toEqual({ startsAt: active.period!.startsAt, firstIndex: 0 });
     // One quarter from the capture, and that is when Core next acts.
     expect(active.period!.endsAt).toBe(addPhisPaymentIntervals(new Date(active.period!.startsAt), QUARTER, 1).toISOString());
     expect(active.nextChargeAt).toBe(active.period!.endsAt);
-    expect(await api.listSubscriptionPeriods(active.id)).toMatchObject([{ index: 0, status: "paid", paymentIds: [created.payment.payment.id], amount: { minor: "6300" },
+    expect(await api.listSubscriptionPeriods(active.id)).toMatchObject([{ index: 0, status: "paid", paymentIds: [created.payment!.payment.id], amount: { minor: "6300" },
       requestedAt: null, changeId: null, endedEarlyAt: null, graceEndsAt: new Date(Date.parse(active.period!.startsAt) + 14 * DAY).toISOString() }]);
     // The consumer is told of the subscription itself, beside the payment.
     const { rows } = await (await requirePhiTestDatabase()).query<{ n: string }>(
@@ -121,10 +121,10 @@ describe("subscriptions on Core's own schedule", () => {
   it("ends without ever running when its first payment is never made", async () => {
     const api = await service();
     const created = await api.createSubscription(agreement());
-    const state = remote.states.get(created.payment.payment.id)!;
+    const state = remote.states.get(created.payment!.payment.id)!;
     state.status = "expired"; state.checkout = null;
 
-    await api.refresh(created.payment.payment.id);
+    await api.refresh(created.payment!.payment.id);
 
     const ended = await read(api, created.subscription.id);
     expect(ended).toMatchObject({ status: "canceled", period: null, nextChargeAt: null });
@@ -140,7 +140,7 @@ describe("subscriptions on Core's own schedule", () => {
     const again = await api.createSubscription(input);
 
     expect(again.subscription.id).toBe(first.subscription.id);
-    expect(again.payment.payment.id).toBe(first.payment.payment.id);
+    expect(again.payment!.payment.id).toBe(first.payment!.payment.id);
     await expect(api.createSubscription({ ...input, interval: { unit: "month", count: 1 } })).rejects.toMatchObject({ code: "idempotency_conflict" });
     await expect(api.createSubscription({ ...input, idempotencyKey: randomUUID() })).rejects.toMatchObject({ code: "active_attempt_exists" });
   });

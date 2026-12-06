@@ -79,3 +79,45 @@ describe("calculate's reuse", () => {
     expect(stored[1]!.fingerprint).not.toBe(stored[0]!.fingerprint);
   });
 });
+
+describe("a tax service's seller id and labels", () => {
+  beforeEach(() => { stored.length = 0; });
+
+  it("names the seller's tax id it declared for the registration taxed, and the tax as it names it", async () => {
+    const declared = profile.features!.registrations;
+    profile.features!.registrations = [{ jurisdiction: "CH", kind: "domestic", activeFrom: "2024-01-01", expiresAt: null, taxId: "CHE-123.456.788 MWST" }];
+    calculate.mockImplementationOnce(async request => ({
+      outcome: "calculated", binding: { reference: `calc_${randomUUID()}`, data: {} }, expiresAt: new Date(Date.now() + 3_600_000 * 2).toISOString(),
+      lines: request.lines.map(line => ({ reference: line.reference, taxCategory: line.taxCategory, amountMinor: line.amountMinor,
+        taxMinor: "400", rate: "8", jurisdiction: "CH", taxability: "taxable" as const, label: "MWST" })),
+    }));
+    try {
+      const calculation = await engine().calculate(input({ lineItems: [item("print", "5400"), item("ebook", "1000")] }));
+      expect(calculation.seller).toEqual({ country: "CH", taxId: "CHE-123.456.788 MWST" });
+      expect(calculation.lines.map(line => line.label)).toEqual(["MWST", "MWST"]);
+      expect(calculation.additions).toMatchObject([{ kind: "tax", label: "MWST", rate: "8", jurisdiction: "CH" }]);
+      // Without a declared id the seller prints none; without a label the tax is called Tax.
+      profile.features!.registrations = [];
+      const plain = await engine().calculate(input({ lineItems: [item("print", "999")] }));
+      expect(plain.seller).toEqual({ country: "CH", taxId: null });
+      expect(plain.additions[0]!.label).toBe("Tax");
+      expect(plain.lines[0]!.label).toBeUndefined();
+    } finally {
+      profile.features!.registrations = declared;
+    }
+  });
+
+  it("refuses a label or a seller id it cannot print", async () => {
+    const { validatePhisTaxProviderFeatures, validatePhisTaxProviderLines } = await import("./validation.ts");
+    const sent = [{ reference: "print", taxCategory: "general" as const, amountMinor: "5400" }];
+    const line = { reference: "print", taxCategory: "general", amountMinor: "5400", taxMinor: "400", rate: "8", jurisdiction: "CH", taxability: "taxable" };
+    expect(validatePhisTaxProviderLines([{ ...line, label: null }], sent, "final")[0]).not.toHaveProperty("label");
+    for (const label of ["", "x".repeat(41), "two\nlines", 7]) expect(() => validatePhisTaxProviderLines([{ ...line, label }], sent, "final")).toThrow();
+    const features = { ...profile.features!, registrations: [{ jurisdiction: "DE", kind: "oss-union", activeFrom: "2024-01-01", expiresAt: null, taxId: "DE123456789" }] };
+    expect(validatePhisTaxProviderFeatures(features).registrations[0]).toMatchObject({ taxId: "DE123456789" });
+    expect(validatePhisTaxProviderFeatures({ ...features, registrations: [{ ...features.registrations[0], taxId: null }] }).registrations[0]).not.toHaveProperty("taxId");
+    for (const taxId of ["", "x".repeat(65), 12]) {
+      expect(() => validatePhisTaxProviderFeatures({ ...features, registrations: [{ ...features.registrations[0], taxId }] })).toThrow();
+    }
+  });
+});

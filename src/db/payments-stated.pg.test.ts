@@ -7,7 +7,7 @@ import {
   type PhisPaymentProviderCommand, type PhisPaymentProviderExecution, type PhisPaymentProviderObservation, type PhisPaymentProviderV1, type PhisPaymentSubscription,
 } from "@phis/contracts/payments";
 import {
-  PHIS_TAX_RATES_PROVIDER_KEY, type PhisTaxCalculateInput, type PhisTaxCalculation, type PhisTaxProviderExecution, type PhisTaxProviderV1,
+  PHIS_TAX_RATES_PROVIDER_KEY, PhisTaxCalculationFlag, PhisTaxRateFlag, type PhisTaxCalculateInput, type PhisTaxCalculation, type PhisTaxProviderExecution, type PhisTaxProviderV1,
 } from "@phis/contracts/taxes";
 import { PhisPaymentEngine } from "@/lib/payments/engine";
 import { collectPhisPaymentRecords } from "@/lib/payments/records";
@@ -191,10 +191,13 @@ describe("payments under stated tax", () => {
       credentialReferences: {} }, false);
     await recordPhisTaxRatesFeatures(pool, rates);
     await addPhisTaxRegistrations(pool, site.id, "rates", { jurisdictions: ["CH"], kind: "domestic", taxId: "CHE-123.456.788 MWST", activeFrom: "2024-01-01", expiresAt: null });
+    await addPhisTaxRegistrations(pool, site.id, "rates", { jurisdictions: ["AT"], kind: "oss-non-union", taxId: null, activeFrom: "2024-01-01", expiresAt: null });
     for (const row of [
       { country: "CH", region: null, category: "*", taxability: "taxable", rate: "8.1", jurisdiction: "CH", label: "MWST", flags: 0 },
       { country: "CH", region: null, category: "reduced-goods", taxability: "taxable", rate: "2.6", jurisdiction: "CH", label: "MWST", flags: 0 },
       { country: "*", region: null, category: "general", taxability: "zero-rated", rate: "0", jurisdiction: "CH", label: "Export", flags: 0 },
+      // A business customer in AT is reverse-charged for a digital service (decision 12's case).
+      { country: "AT", region: null, category: "digital-service", taxability: "taxable", rate: "20", jurisdiction: "AT", label: "USt", flags: PhisTaxRateFlag.ReverseChargeEligible },
     ]) {
       const change = await proposePhisTaxRateChange(pool, site.id, "rates", { kind: "open", row, validFrom: "2024-01-01" }, { kind: "operator" });
       await confirmPhisTaxRateChange(pool, site.id, change.id, { kind: "operator" });
@@ -285,6 +288,32 @@ describe("payments under stated tax", () => {
     await pool.query(`UPDATE phis.tax_calculations SET record = jsonb_set(record, '{expiresAt}', '"2020-01-01T00:00:00.000Z"'), expires_at = '2020-01-01T00:00:00Z'
       WHERE id = $1`, [expired.id]);
     expect(await code(api.create(create(expired)))).toBe("tax_calculation_expired");
+  });
+
+  it("states a reverse charge under final as the reserved discount, checked against the calculation's reduction", async () => {
+    const business = { ...customer("AT"), taxIds: [{ type: "eu_vat", value: "ATU13585627" }] } as PhisPaymentCustomerDetails;
+    const app = [item("app", "12000", "digital-service")];
+    const calculation = await calculate({ basis: "final", businessTaxIds: "reverse-charge", customer: business, lineItems: app, shipping: null, discounts: [] });
+    expect(calculation.flags & PhisTaxCalculationFlag.ReverseCharge).toBe(PhisTaxCalculationFlag.ReverseCharge);
+    // The gross price less its tax share: 12000 less 20/120 of it.
+    expect(calculation.base.minor).toBe("10000");
+    const api = payments();
+    const pricing = (discounts: { reference: string; label: string; minor: string }[], basis = "final") => stated(calculation, { basis, customer: business, lineItems: app,
+      shipping: null, discounts, taxes: { profileKey: "rates", calculationId: calculation.id, businessTaxIds: "reverse-charge" } });
+    const reverse = (minor: string) => ({ reference: "reverse-charge", label: "Reverse charge", minor });
+    // Without the reduction the lines do not add up to the base; a reduction other than the calculation's is no reverse charge.
+    expect(await code(api.create(create(calculation, { amount: { currency: "CHF", minor: "12000" }, pricing: pricing([]) })))).toBe("tax_calculation_mismatch");
+    expect(await code(api.create(create(calculation, { amount: { currency: "CHF", minor: "10001" }, pricing: pricing([reverse("1999")]) })))).toBe("tax_calculation_mismatch");
+    // The reference is reserved: under any other basis or handling it is refused, and a calculation is never asked for it.
+    expect(await code(api.create(create(calculation, { pricing: pricing([reverse("2000")], "net") })))).toBe("invalid_input");
+    expect(await code(api.create({ ...create(calculation), amount: { currency: "CHF", minor: "10000" }, pricing: { ...pricing([reverse("2000")]), tax: "merchant-of-record" } as never })))
+      .toBe("invalid_input");
+    expect(await code(calculate({ basis: "final", businessTaxIds: "reverse-charge", customer: business, lineItems: app, shipping: null, discounts: [reverse("2000")] })))
+      .toBe("invalid_input");
+
+    const created = await api.create(create(calculation, { pricing: pricing([reverse("2000")]) }));
+    expect(created.payment).toMatchObject({ amount: { minor: "10000" } });
+    expect(created.payment.pricing).toMatchObject({ discounts: [reverse("2000")] });
   });
 
   it("records the sale when the payment is captured, posted then, and names it on the payment once", async () => {
@@ -386,7 +415,7 @@ describe("payments under stated tax", () => {
   it("issues a merchant's invoice only with the recorded tax it prints, and a credit note with its reversal", async () => {
     const { api, payment, calculation } = await paid({ basis: "final" });
     const actor: PhisBillingActor = { siteId: site.id, addonId: SHOP, actorUserId: null, billingStaff: async () => false, listeners: () => [] };
-    const rules = { declaredKinds: ["invoice", "credit-note"] as const, mayIssueFor: () => false };
+    const rules = { declaredKinds: ["invoice", "credit-note"] as const, mayIssueFor: () => false, payRoutes: [] };
     const taxes8 = calculation.additions.map(addition => ({ rate: addition.rate!, jurisdiction: addition.jurisdiction, base: { currency: "CHF", minor: "0" },
       tax: { currency: "CHF", minor: addition.minor } }));
     const content = (entries: typeof taxes8, total: string) => {
@@ -431,8 +460,8 @@ describe("payments under stated tax", () => {
       expect(await code(api.createSubscription({ ...agreement, recurring: { ...recurring(), pricing: { ...recurring().pricing, taxes: { profileKey: "rates", calculationId: first.id,
         businessTaxIds: "charge" } } as PhisPaymentPricing } }))).toBe("invalid_input");
       const created = await api.createSubscription(agreement);
-      remote.customerPays(created.payment.payment.id);
-      await api.refresh(created.payment.payment.id);
+      remote.customerPays(created.payment!.payment.id);
+      await api.refresh(created.payment!.payment.id);
       return { api, id: created.subscription.id, subscription: (await api.getSubscription(created.subscription.id))! };
     }
     const read = async (api: PhisPaymentEngine, id: string) => (await api.getSubscription(id)) as PhisPaymentSubscription;
@@ -453,6 +482,68 @@ describe("payments under stated tax", () => {
       expect(calculation.taxDate).toBe(new Intl.DateTimeFormat("en-CA", { timeZone: "Europe/Zurich" }).format(new Date(subscription.period!.endsAt)));
       await collect();
       expect((await api.get(payment.id))!.taxTransactionId).not.toBeNull();
+    });
+
+    it("charges a reverse-charged period under final at its calculation's base, stating the reduction itself", async () => {
+      const { api, id, subscription } = await running();
+      const business = { ...customer("AT"), taxIds: [{ type: "eu_vat", value: "ATU13585627" }] } as PhisPaymentCustomerDetails;
+      await api.changeSubscriptionPrice({ subscriptionId: id, recurring: { amount: { currency: "CHF", minor: "2700" }, description: "Plan, monthly",
+        pricing: { basis: "final", tax: "stated", lineItems: [{ ...PLAN, taxCategory: "digital-service" }], shipping: null, discounts: [], promotionCodes: "none", customer: business,
+          taxes: { profileKey: "rates", calculationId: null, businessTaxIds: "reverse-charge" } } as PhisPaymentPricing } });
+      const count = remote.commands.length;
+      await api.advanceSubscription(id, new Date(Date.parse(subscription.period!.endsAt) + 1000));
+      const charge = remote.commands.slice(count).find(command => command.action === "charge") as Extract<PhisPaymentProviderCommand, { action: "charge" }>;
+      expect(charge).toBeDefined();
+      expect((await read(api, id)).flags & PhisPaymentSubscriptionFlag.TaxRefused).toBe(0);
+      const [latest] = await api.listSubscriptionPeriods(id);
+      const payment = (await api.get(latest!.paymentIds[0]!))!;
+      // 2700 less 20/120 of it, the reduction stated as the reserved discount; the period keeps what its terms say.
+      expect(payment.amount).toEqual({ currency: "CHF", minor: "2250" });
+      expect(payment.pricing).toMatchObject({ discounts: [{ reference: "reverse-charge", label: "Reverse charge", minor: "450" }] });
+      expect(latest!.amount).toEqual({ currency: "CHF", minor: "2700" });
+    });
+
+    it("quotes a change's tax as the change would be made: under final contained in the due, nothing at the period end", async () => {
+      const { api, id } = await running();
+      const atEnd = await api.previewSubscriptionChange({ subscriptionId: id, recurring: recurring(), timing: "period-end" });
+      expect(atEnd).toMatchObject({ tax: { currency: "CHF", minor: "0" }, additions: [] });
+      const upgrade = { ...recurring(), amount: { currency: "CHF", minor: "5400" },
+        pricing: { ...recurring().pricing, lineItems: [{ ...PLAN, unitMinor: "5400" }] } as PhisPaymentPricing };
+      const now = await api.previewSubscriptionChange({ subscriptionId: id, recurring: upgrade, timing: "now" });
+      expect(BigInt(now.due.minor)).toBeGreaterThan(BigInt(0));
+      expect(now.additions).toHaveLength(1);
+      expect(now.additions![0]).toMatchObject({ kind: "tax", rate: "8.1", jurisdiction: "CH", flags: PhisPaymentAdditionFlag.Inclusive });
+      expect(now.tax).toEqual({ currency: "CHF", minor: now.additions![0]!.minor });
+      // 8.1 % contained in the due, half up.
+      expect(now.tax!.minor).toBe(((BigInt(now.due.minor) * BigInt(81) + BigInt(540)) / BigInt(1081)).toString());
+      // The change made at that price charges what was quoted.
+      const made = await api.changeSubscription({ subscriptionId: id, reference: "up", idempotencyKey: randomUUID(), recurring: upgrade, timing: "now", expectedDue: now.due,
+        checkout: { methodKey: "card", checkoutKind: "redirect", returnPath: "/return" } });
+      expect(made.payment!.payment.amount).toEqual(now.due);
+    });
+
+    it("quotes no tax under a tax service's profile, asking it nothing, and calculates it when the change is made", async () => {
+      const { api, id } = await running();
+      const onService = (minor: string) => ({ ...recurring(), amount: { currency: "CHF", minor },
+        pricing: { ...recurring().pricing, lineItems: [{ ...PLAN, unitMinor: minor }], taxes: { profileKey: "service", calculationId: null, businessTaxIds: "charge" } } as PhisPaymentPricing });
+      await api.changeSubscriptionPrice({ subscriptionId: id, recurring: onService("2700") });
+      const asked = vi.spyOn(service, "calculate");
+      try {
+        const now = await api.previewSubscriptionChange({ subscriptionId: id, recurring: onService("5400"), timing: "now" });
+        expect(now).toMatchObject({ tax: null, additions: null });
+        expect(BigInt(now.due.minor)).toBeGreaterThan(BigInt(0));
+        expect(await api.previewSubscriptionChange({ subscriptionId: id, recurring: onService("1000"), timing: "period-end" })).toMatchObject({ tax: null, additions: null });
+        expect(asked).not.toHaveBeenCalled();
+        // Made, the change's due is calculated by the service and charged with it.
+        const made = await api.changeSubscription({ subscriptionId: id, reference: "svc", idempotencyKey: randomUUID(), recurring: onService("5400"), timing: "now",
+          expectedDue: now.due, checkout: { methodKey: "card", checkoutKind: "redirect", returnPath: "/return" } });
+        expect(asked).toHaveBeenCalledTimes(1);
+        const pricing = made.payment!.payment.pricing as Extract<PhisPaymentPricing, { tax: "stated" }>;
+        expect(pricing.taxes).toMatchObject({ profileKey: "service" });
+        expect(pricing.taxes.calculationId).not.toBeNull();
+      } finally {
+        asked.mockRestore();
+      }
     });
 
     it("holds the period with TaxRefused where no rate applies, until the terms change, and charges it then", async () => {

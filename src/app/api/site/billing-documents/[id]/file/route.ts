@@ -1,6 +1,6 @@
 import { NextRequest, NextResponse } from "next/server";
 
-import { readPhisBillingDocument } from "@/db/billing.mts";
+import { readPhisBillingDocument, readPhisBillingDocumentNumbers } from "@/db/billing.mts";
 import { getPool } from "@/lib/db";
 import { guardApiV1 } from "@/lib/api-v1-guard";
 import { verifyPhisBillingOpen } from "@/lib/billing/documents";
@@ -12,7 +12,7 @@ export const dynamic = "force-dynamic";
 
 /**
  * Serves one billing document's file -- or, for a receipt or confirmation issued without one, Core's page of
- * its content -- to the browser that was given the address by `open` (`billing:v1`, the account and
+ * its content (a reminder's names the invoice it refers to) -- to the browser that was given the address by `open` (`billing:v1`, the account and
  * Accounting routes). The signature names the document, the disposition and the end; nothing else opens
  * it, and nothing is cached. `404` for a signature that does not hold, a document gone or not available.
  */
@@ -29,7 +29,9 @@ export async function GET(request: NextRequest, { params }: { params: Promise<{ 
   const headers = { "cache-control": "private, no-store", "x-content-type-options": "nosniff", "referrer-policy": "no-referrer" };
   if (!document.record.file || !document.storageKey) {
     if (!document.record.content) return NextResponse.json({ error: "Not found." }, { status: 404 });
-    return new NextResponse(renderPhisBillingContentPage(document.record), { headers: { ...headers, "content-type": "text/html; charset=utf-8",
+    const correctsNumber = document.record.correctsId
+      ? (await readPhisBillingDocumentNumbers(getPool(), site.id, [document.record.correctsId])).get(document.record.correctsId) ?? null : null;
+    return new NextResponse(renderPhisBillingContentPage(document.record, { correctsNumber }), { headers: { ...headers, "content-type": "text/html; charset=utf-8",
       "content-security-policy": "default-src 'none'; style-src 'unsafe-inline'", "content-disposition": `${disposition}; filename="${name}.html"` } });
   }
   const body = await readPhisBillingFile(site.id, site.key, document.storageKey);

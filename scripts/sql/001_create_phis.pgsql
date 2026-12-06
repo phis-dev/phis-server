@@ -2769,7 +2769,8 @@ CREATE TABLE IF NOT EXISTS phis.payment_notification_receipts (
 -- `anchor_at` is the start of the current term and `term_first_index` the index of its first period, from
 -- which every later boundary is computed (the record's `term`, mirrored); `next_charge_at` mirrors the
 -- record for the scheduler's index; the lease keeps two scheduler runs from working on one subscription
--- at a time.
+-- at a time. Under the collection mode `invoice` the record's collection carries `leadDays` (0 to 30) and
+-- `dueDays` (0 to 90), the days from an invoice's issue to its due date.
 CREATE TABLE IF NOT EXISTS phis.payment_subscriptions (
   id UUID PRIMARY KEY,
   site_id SMALLINT NOT NULL REFERENCES phis.sites(id) ON DELETE RESTRICT,
@@ -2789,7 +2790,9 @@ CREATE TABLE IF NOT EXISTS phis.payment_subscriptions (
   UNIQUE (site_id, consumer_addon_id, idempotency_key),
   CHECK (record->>'id' = id::text),
   CHECK (record->>'status' IN ('pending','active','past_due','canceled')),
-  CONSTRAINT payment_subscriptions_collection_check CHECK (record->'collection'->>'mode' IN ('automatic','payment-request')),
+  CONSTRAINT payment_subscriptions_collection_check CHECK (record->'collection'->>'mode' IN ('automatic','payment-request','invoice')),
+  CONSTRAINT payment_subscriptions_due_days_check CHECK (record->'collection'->>'mode' <> 'invoice'
+    OR (record->'collection'->>'dueDays')::int BETWEEN 0 AND 90),
   CONSTRAINT payment_subscriptions_grace_check CHECK ((record->>'graceDays')::int BETWEEN 0 AND 30),
   CHECK ((lease_token IS NULL) = (lease_until IS NULL))
 );
@@ -2801,19 +2804,27 @@ CREATE INDEX IF NOT EXISTS payment_subscriptions_method_idx
   ON phis.payment_subscriptions ((record->>'storedMethodId')) WHERE record->>'status' <> 'canceled';
 
 -- One row per period. The key is what makes a period exist once however often the scheduler tries.
+-- Under `invoice` the record's `documentId` is the invoice of billing:v1 that asks for the period (linked when
+-- it becomes available) and, once settled, the one that paid it; `settlement_key` is the consumer's
+-- idempotency key of `settlePeriodByDocument`, once per subscription.
 CREATE TABLE IF NOT EXISTS phis.payment_subscription_periods (
   subscription_id UUID NOT NULL REFERENCES phis.payment_subscriptions(id) ON DELETE RESTRICT,
   period_index INT NOT NULL CHECK (period_index >= 0),
   -- How many charges the schedule has made for this period; what the dunning policy counts.
   attempts SMALLINT NOT NULL DEFAULT 0 CHECK (attempts >= 0),
   -- Under `payment-request`, the moments of the requested period already said, each once:
-  -- 1 = requested, 2 = reminder, 4 = due, 8 = grace-ending.
+  -- 1 = requested, 2 = reminder, 4 = due, 8 = grace-ending. Under `invoice`, 1 and 4 mark the period opened
+  -- and its invoice overdue; nothing is said for them.
   moments SMALLINT NOT NULL DEFAULT 0 CHECK (moments BETWEEN 0 AND 15),
+  settlement_key VARCHAR(255) NULL,
   record JSONB NOT NULL,
   PRIMARY KEY (subscription_id, period_index),
   CHECK ((record->>'index')::int = period_index),
-  CHECK (record->>'status' IN ('open','paid','failed','void'))
+  CHECK (record->>'status' IN ('open','paid','failed','void')),
+  CONSTRAINT payment_subscription_periods_document_check CHECK (jsonb_typeof(record->'documentId') IN ('null','string'))
 );
+CREATE UNIQUE INDEX IF NOT EXISTS payment_subscription_periods_settlement_key_idx
+  ON phis.payment_subscription_periods (subscription_id, settlement_key) WHERE settlement_key IS NOT NULL;
 
 -- A change of a subscription's terms (PAYMENTS.md, changes). `record` is what a consumer reads; the request
 -- is kept for idempotency. At most one change of a subscription is pending (`scheduled` or
@@ -3251,7 +3262,9 @@ CREATE INDEX IF NOT EXISTS addon_event_outbox_delivered_idx
 -- `description` is the long text, Markdown, in the source language like `title` and `summary`; '' for none.
 -- `source_locale` is the language the three are written in, a locale key in the catalogue's spelling, NULL
 -- for the Site's source language (never the Site's own spelled out: Core writes NULL for it).
--- The gallery is `phis.product_gallery`.
+-- The gallery is `phis.product_gallery`. `deliverer_addon_id` is the Add-on that claimed the product's delivery
+-- by reporting it first with a manifest that declares it delivers (entitlements:v1 `reportDelivery`); NULL:
+-- nobody did, and the supplier reports. Released by staff only.
 CREATE TABLE IF NOT EXISTS phis.products (
   id SERIAL PRIMARY KEY,
   site_id SMALLINT NOT NULL REFERENCES phis.sites(id) ON DELETE CASCADE,
@@ -3271,13 +3284,18 @@ CREATE TABLE IF NOT EXISTS phis.products (
   flags INT NOT NULL DEFAULT 0,
   parts TEXT[] NOT NULL DEFAULT '{}',
   pending_terms JSONB NULL,
+  deliverer_addon_id VARCHAR(255) NULL,
   version INT NOT NULL DEFAULT 1,
   created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
   updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
   CONSTRAINT products_identity_unique UNIQUE (site_id, supplier_addon_id, key),
+  CONSTRAINT products_deliverer_check CHECK (deliverer_addon_id IS NULL
+    OR (deliverer_addon_id ~ '^@[a-z0-9][a-z0-9._-]*/[a-z0-9][a-z0-9._-]*$' AND deliverer_addon_id <> supplier_addon_id)),
   CONSTRAINT products_id_site_unique UNIQUE (id, site_id),
   CONSTRAINT products_supplier_check CHECK (supplier_addon_id ~ '^@[a-z0-9][a-z0-9._-]*/[a-z0-9][a-z0-9._-]*$'),
   CONSTRAINT products_key_check CHECK (key ~ '^[a-z][a-z0-9.-]*$'),
+  -- A product id is held in 255 characters wherever a product is held (PHIS_PRODUCT_ID_MAX).
+  CONSTRAINT products_id_length_check CHECK (char_length(supplier_addon_id) + 1 + char_length(key) <= 255),
   CONSTRAINT products_publisher_check CHECK (publisher IS NULL OR publisher <> ''),
   CONSTRAINT products_sale_check CHECK (sale IN ('own', 'referral', 'payout')),
   CONSTRAINT products_referral_check CHECK ((sale = 'referral') = (referral_url IS NOT NULL)),
@@ -3389,7 +3407,9 @@ CREATE TABLE IF NOT EXISTS phis.entitlement_subjects (
 -- which is what makes stating it twice harmless. `product` is a product id (`phis.products`) and no
 -- foreign key: an entry whose product is gone is kept and does not count.
 -- flags: 1 = revoked, 2 = suspended. Whether an entry counts is derived from the flags and the two
--- instants, never stored; `ended_event_at` only records that its ending was announced.
+-- instants, never stored; `ended_event_at` only records that its ending was announced, `grace_event_at` that
+-- the grace after its paid period's end was (a bound entry). `replaces_product` and `replaces_reference` name
+-- the entry of the same source this one took the place of (`grant` with `replaces`), both or neither.
 CREATE TABLE IF NOT EXISTS phis.entitlements (
   id SERIAL PRIMARY KEY,
   site_id SMALLINT NOT NULL REFERENCES phis.sites(id) ON DELETE CASCADE,
@@ -3406,9 +3426,13 @@ CREATE TABLE IF NOT EXISTS phis.entitlements (
   -- `graceDays` after it, derived on every read.
   subscription_id UUID NULL REFERENCES phis.payment_subscriptions(id) ON DELETE RESTRICT,
   ended_event_at TIMESTAMPTZ NULL,
+  grace_event_at TIMESTAMPTZ NULL,
+  replaces_product VARCHAR(255) NULL,
+  replaces_reference VARCHAR(190) NULL,
   created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
   updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
   CONSTRAINT entitlements_reference_unique UNIQUE (site_id, source, product, reference),
+  CONSTRAINT entitlements_replaces_check CHECK ((replaces_product IS NULL) = (replaces_reference IS NULL)),
   CONSTRAINT entitlements_product_check CHECK (product ~ '^@[a-z0-9][a-z0-9._-]*/[a-z0-9][a-z0-9._-]*:[a-z][a-z0-9.-]*$'),
   CONSTRAINT entitlements_source_check CHECK (source ~ '^@[a-z0-9][a-z0-9._-]*/[a-z0-9][a-z0-9._-]*$'),
   CONSTRAINT entitlements_reference_check CHECK (reference <> ''),
@@ -3434,17 +3458,22 @@ CREATE INDEX IF NOT EXISTS entitlements_ending_idx
   ON phis.entitlements (ends_at)
   WHERE ends_at IS NOT NULL AND ended_event_at IS NULL;
 
--- A supplier's report on how far it delivered one entry (entitlements:v1 `reportDelivery`): one row per
--- entry and product delivered -- the entry's own, or a part of the bundle the entry is on, reported by
--- that part's supplier. `link` is `{ page, label }`, the page a Page reference and never a Site path.
+-- A report on how far one entry is delivered (entitlements:v1 `reportDelivery`): one row per entry and
+-- product delivered -- the entry's own, or a part of the bundle the entry is on -- by the product's
+-- deliverer, else its supplier, or by staff through Core. `link` is `{ page, label }`, the page a Page
+-- reference and never a Site path. `reporter` is the Add-on that reported, or '@phis/server' for staff;
+-- `reported_by_user_id` the person acting for staff (NULL: the operator at the shell, or an Add-on).
 -- A report changes no answer: whether the entry counts stays its own.
 CREATE TABLE IF NOT EXISTS phis.entitlement_deliveries (
   entitlement_id INT NOT NULL REFERENCES phis.entitlements(id) ON DELETE CASCADE,
   product VARCHAR(255) NOT NULL,
   state VARCHAR(10) NOT NULL,
   link JSONB NULL,
+  reporter VARCHAR(255) NOT NULL,
+  reported_by_user_id INT NULL REFERENCES phis.user_accounts(id) ON DELETE SET NULL,
   reported_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
   PRIMARY KEY (entitlement_id, product),
+  CONSTRAINT entitlement_deliveries_reporter_check CHECK (reporter ~ '^@[a-z0-9][a-z0-9._-]*/[a-z0-9][a-z0-9._-]*$'),
   CONSTRAINT entitlement_deliveries_state_check CHECK (state IN ('pending', 'delivered', 'failed')),
   CONSTRAINT entitlement_deliveries_product_check CHECK (product ~ '^@[a-z0-9][a-z0-9._-]*/[a-z0-9][a-z0-9._-]*:[a-z][a-z0-9.-]*$'),
   CONSTRAINT entitlement_deliveries_link_check CHECK (link IS NULL OR (jsonb_typeof(link) = 'object'
@@ -3826,9 +3855,11 @@ CREATE TABLE IF NOT EXISTS phis.notification_opt_outs (
 -- Billing documents (`billing:v1`, PAYMENTS.md, billing documents): every invoice, receipt, credit note,
 -- reminder and confirmation of a Site, the Provider's (fetched after a capture or a succeeded refund) and
 -- those an Add-on issues. Immutable once issued: kind, number, issuer, content, subject, reference and the
--- links never change; only the file (once), `status`, `payment_state`, `flags` (1 = Voided, 2 = Credited,
--- 4 = Detached) and `version` move. `subject_id` goes to NULL with `Detached` when the person asks to be
--- deleted; the row and its file stay until `retain_until` (end of the issue year plus ten years). The file
+-- links never change; only the file (once), `status`, the settlements (`billing_settlements`, appended), a
+-- write-off (`written_off_*`), `credited_minor`, `payment_state` (derived from those), `flags` (1 = Voided,
+-- 2 = Credited, 4 = Detached) and `version` move. `subject_id` goes to NULL with `Detached` when the person asks
+-- to be deleted; the row and its file stay until `retain_until` (end of the issue year plus the Site's retention
+-- period, `billing_storage.retention_years`, fixed at issue). The file
 -- lives in Core's private store on the Site's Storage Provider under `storage_key`, never in the Media
 -- library. Numbers of issued invoices, credit notes and reminders come from `billing_number_series`.
 -- kinds of a source or a series, as bits: 1 = invoice, 2 = credit-note, 4 = reminder, 8 = receipt, 16 = confirmation.
@@ -3908,7 +3939,22 @@ CREATE TABLE IF NOT EXISTS phis.billing_documents (
   presentment_minor BIGINT NULL CHECK (presentment_minor >= 0),
   status VARCHAR(10) NOT NULL CHECK (status IN ('pending','available','voided','failed')),
   content JSONB NULL,
+  -- `PhisBillingDocument.paymentState`, derived from total, credited_minor, the settlements and a write-off;
+  -- stored so lists filter by it. NULL for every document without one (only invoices, and reminders that
+  -- charge something of their own, have one).
   payment_state JSONB NULL,
+  -- `content.payment.dueAt`, so lists and the open/overdue filters need no content.
+  due_at TIMESTAMPTZ NULL,
+  -- For an invoice: what credit notes that are not voided took off it; 0 for every other document.
+  credited_minor BIGINT NOT NULL DEFAULT 0 CHECK (credited_minor >= 0),
+  -- The person who issued it by hand (`issuedBy`); NULL where an Add-on issued it on its own.
+  issued_by_subject_id INT NULL REFERENCES phis.entitlement_subjects(id) ON DELETE SET NULL,
+  -- The write-off: when, why and by whom (NULL: the issuer on its own); all NULL where it was not written off.
+  written_off_at TIMESTAMPTZ NULL,
+  written_off_reason VARCHAR(500) NULL,
+  written_off_by_subject_id INT NULL REFERENCES phis.entitlement_subjects(id) ON DELETE SET NULL,
+  -- The key staff wrote it off under (Accounting's write-off route): a repeat answers the document as it stands.
+  written_off_key VARCHAR(255) NULL,
   content_type VARCHAR(32) NULL CHECK (content_type IN ('application/pdf','text/html')),
   byte_size BIGINT NULL CHECK (byte_size > 0),
   sha256 CHAR(64) NULL,
@@ -3927,7 +3973,10 @@ CREATE TABLE IF NOT EXISTS phis.billing_documents (
   CHECK (status <> 'voided' OR (flags & 1) <> 0),
   CHECK ((source_kind = 'provider') = (provider_reference IS NOT NULL)),
   CHECK ((series_id IS NULL) = (series_year IS NULL)),
-  CHECK (series_id IS NULL OR number IS NOT NULL)
+  CHECK (series_id IS NULL OR number IS NOT NULL),
+  CONSTRAINT billing_documents_written_off_check CHECK ((written_off_at IS NULL) = (written_off_reason IS NULL)),
+  CONSTRAINT billing_documents_written_off_by_check CHECK (written_off_at IS NOT NULL OR written_off_by_subject_id IS NULL),
+  CONSTRAINT billing_documents_written_off_key_check CHECK (written_off_at IS NOT NULL OR written_off_key IS NULL)
 );
 CREATE UNIQUE INDEX IF NOT EXISTS billing_documents_provider_reference_idx
   ON phis.billing_documents (site_id, source_addon_id, provider_reference) WHERE provider_reference IS NOT NULL;
@@ -3945,14 +3994,42 @@ CREATE INDEX IF NOT EXISTS billing_documents_payment_idx ON phis.billing_documen
 CREATE INDEX IF NOT EXISTS billing_documents_corrects_idx ON phis.billing_documents (corrects_id) WHERE corrects_id IS NOT NULL;
 CREATE INDEX IF NOT EXISTS billing_documents_pending_idx ON phis.billing_documents (created_at) WHERE status = 'pending';
 CREATE INDEX IF NOT EXISTS billing_documents_retain_idx ON phis.billing_documents (retain_until);
+CREATE INDEX IF NOT EXISTS billing_documents_due_idx ON phis.billing_documents (site_id, due_at) WHERE due_at IS NOT NULL;
+CREATE INDEX IF NOT EXISTS billing_documents_number_idx ON phis.billing_documents (site_id, number) WHERE number IS NOT NULL;
+-- The invoice of a subscription's period (`payments:v1` `period.documentId`, `findPhisBillingPeriodInvoice`).
+CREATE INDEX IF NOT EXISTS billing_documents_period_idx
+  ON phis.billing_documents (subscription_id, period_index, issued_at DESC) WHERE subscription_id IS NOT NULL AND kind = 'invoice';
 
--- Core's private billing store per Site: what it holds, and its own ceiling (`phis site set
--- --billing-quota-bytes/--billing-quota-objects`; NULL: no ceiling of its own). Booked before a file is
--- written and given back when it is not, as an Add-on's store is.
+-- Every receipt of money for a merchant document (`billing:v1` `recordSettlement`), appended by its issuer,
+-- never changed or removed; at most 100 per document (`position` 1..100). `idempotency_key` answers a repeat.
+-- method: card (a payment through payments:v1, `payment_id` set), transfer, cash, offset, other.
+CREATE TABLE IF NOT EXISTS phis.billing_settlements (
+  document_id UUID NOT NULL REFERENCES phis.billing_documents(id) ON DELETE CASCADE,
+  position SMALLINT NOT NULL CHECK (position BETWEEN 1 AND 100),
+  idempotency_key VARCHAR(255) NOT NULL,
+  at TIMESTAMPTZ NOT NULL,
+  minor BIGINT NOT NULL CHECK (minor > 0),
+  method VARCHAR(8) NOT NULL CHECK (method IN ('card','transfer','cash','offset','other')),
+  payment_id UUID NULL REFERENCES phis.payments(id),
+  reference VARCHAR(255) NULL,
+  -- The person who recorded it by hand; NULL where the issuer recorded it on its own.
+  recorded_by_subject_id INT NULL REFERENCES phis.entitlement_subjects(id) ON DELETE SET NULL,
+  recorded_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+  PRIMARY KEY (document_id, position),
+  CONSTRAINT billing_settlements_idempotency_unique UNIQUE (document_id, idempotency_key),
+  CHECK ((method = 'card') = (payment_id IS NOT NULL))
+);
+
+-- Core's private billing store per Site: what it holds, its own ceiling (`phis site set
+-- --billing-quota-bytes/--billing-quota-objects`; NULL: no ceiling of its own), and how long it keeps a
+-- document (`--billing-retention-years`, the Site's retention period: 10 unless the Site's law says other,
+-- 8 in Germany; a document keeps the `retain_until` it was issued with). Booked before a file is written and
+-- given back when it is not, as an Add-on's store is.
 CREATE TABLE IF NOT EXISTS phis.billing_storage (
   site_id SMALLINT PRIMARY KEY REFERENCES phis.sites(id) ON DELETE CASCADE,
   bytes BIGINT NOT NULL DEFAULT 0 CHECK (bytes >= 0),
   objects INT NOT NULL DEFAULT 0 CHECK (objects >= 0),
   quota_bytes BIGINT NULL CHECK (quota_bytes >= 0),
-  quota_objects INT NULL CHECK (quota_objects >= 0)
+  quota_objects INT NULL CHECK (quota_objects >= 0),
+  retention_years SMALLINT NOT NULL DEFAULT 10 CHECK (retention_years BETWEEN 1 AND 30)
 );

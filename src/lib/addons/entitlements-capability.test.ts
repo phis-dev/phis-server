@@ -8,7 +8,8 @@ type Held = { id: string; flags: number; state: string };
 
 const state = vi.hoisted(() => ({
   deliver: vi.fn(),
-  installed: {} as Record<string, { flags: number; manifest: { eventHandlers?: { event: string }[] } }>,
+  ReplacesMissing: class extends Error {},
+  installed: {} as Record<string, { flags: number; manifest: { eventHandlers?: { event: string }[]; entitlements?: { delivers?: { reason: string } } } }>,
   ensureSubject: vi.fn(async () => "sub_actor"),
   findSubject: vi.fn(async (): Promise<{ id: number; userId: number } | null> => ({ id: 5, userId: 9 })),
   grant: vi.fn(async (input: Record<string, unknown>): Promise<unknown> => ({ ...input, id: 1 })),
@@ -31,6 +32,7 @@ vi.mock("./installed.ts", () => ({ getPhisAddonInstalledManifest: () => state.in
 vi.mock("./event-trigger.ts", () => ({ schedulePhisAddonEventDelivery: (...args: unknown[]) => state.deliver(...args) }));
 vi.mock("@/lib/db", () => ({ getPool: () => ({}) }));
 vi.mock("@/db/entitlements.mts", () => ({
+  EntitlementReplacesMissingError: state.ReplacesMissing,
   ensureEntitlementSubject: (_pool: unknown, ...args: unknown[]) => state.ensureSubject(...(args as [])),
   findEntitlementSubject: (_pool: unknown, ...args: unknown[]) => state.findSubject(...(args as [])),
   grantEntitlement: (_pool: unknown, input: Record<string, unknown>) => state.grant(input),
@@ -210,6 +212,25 @@ describe("entitlements capability", () => {
       expect(state.allowed).not.toHaveBeenCalled();
       expect(state.grant).toHaveBeenCalledWith(expect.objectContaining({ source: "@acme/licenses" }));
       await expect(supplier.grant({ subject: "sub_x", product: LICENSE, reference: "o2" })).rejects.toThrow(/may not write/);
+    });
+
+    it("records which entry of the same source it replaces, and refuses itself, a shape it does not know and an entry the source lacks", async () => {
+      state.allowed.mockResolvedValue(true);
+      await capability().grant({ subject: "sub_x", product: SEATS, reference: "o2", quantity: 2, replaces: { product: LICENSE, reference: "o1" } });
+      expect(state.grant).toHaveBeenLastCalledWith(expect.objectContaining({ product: SEATS, reference: "o2", replaces: { product: LICENSE, reference: "o1" } }));
+      await capability().grant({ subject: "sub_x", product: LICENSE, reference: "o3" });
+      expect(state.grant).toHaveBeenLastCalledWith(expect.objectContaining({ replaces: null }));
+      state.grant.mockClear();
+      await expect(capability().grant({ subject: "sub_x", product: LICENSE, reference: "o1", replaces: { product: LICENSE, reference: "o1" } }))
+        .rejects.toThrow(/naming the entry being granted/);
+      await expect(capability().grant({ subject: "sub_x", product: LICENSE, reference: "o1", replaces: { product: LICENSE, reference: "o0", source: SHOP } as never }))
+        .rejects.toThrow(/not \{ product, reference \}/);
+      await expect(capability().grant({ subject: "sub_x", product: LICENSE, reference: "o1", replaces: { product: "licenses" as never, reference: "o0" } }))
+        .rejects.toThrow(/not a product id/);
+      expect(state.grant).not.toHaveBeenCalled();
+      state.grant.mockRejectedValueOnce(new state.ReplacesMissing());
+      await expect(capability().grant({ subject: "sub_x", product: LICENSE, reference: "o4", replaces: { product: LICENSE, reference: "gone" } }))
+        .rejects.toThrow(/replaces naming an entry it does not have/);
     });
 
     it("is refused for a product that is not active, which the write itself judges", async () => {
@@ -448,9 +469,23 @@ describe("entitlements capability", () => {
 
     it("refuses another Add-on's product, the seller's included, and an unverified hook", async () => {
       state.report.mockClear();
-      await expect(capability().reportDelivery({ entryId: 12, product: LICENSE as never, state: "delivered" })).rejects.toThrow(/does not supply \(forbidden\)/);
+      await expect(capability().reportDelivery({ entryId: 12, product: LICENSE as never, state: "delivered" })).rejects.toThrow(/neither supplies nor may deliver \(forbidden\)/);
       await expect(supplier({ unauthenticated: true }).reportDelivery({ entryId: 12, product: LICENSE as never, state: "delivered" })).rejects.toThrow(/unverified hook/);
       expect(state.report).not.toHaveBeenCalled();
+    });
+
+    it("hands the supplier's report to the claim rule as the supplier's, and a declaring Add-on's as a deliverer's", async () => {
+      state.report.mockClear();
+      await supplier().reportDelivery({ entryId: 12, product: LICENSE as never, state: "delivered" });
+      expect(state.report).toHaveBeenLastCalledWith(expect.objectContaining({ reporter: { kind: "addon", addonId: LICENSES, declaresDelivery: false },
+        productListeners: ["@acme/showcase"] }));
+      // A deliverer that does not supply the product: what it may report is decided with the claim, under the product's lock.
+      state.installed[SHOP] = { flags: 1, manifest: { entitlements: { delivers: { reason: "Issues licence keys" } } } };
+      await capability().reportDelivery({ entryId: 12, product: LICENSE as never, state: "pending" });
+      expect(state.report).toHaveBeenLastCalledWith(expect.objectContaining({ reporter: { kind: "addon", addonId: SHOP, declaresDelivery: true } }));
+      // Another Add-on holds the claim: refused as forbidden.
+      state.report.mockResolvedValueOnce("forbidden");
+      await expect(capability().reportDelivery({ entryId: 12, product: LICENSE as never, state: "pending" })).rejects.toThrow(/another Add-on delivers .*\(forbidden\)/);
     });
 
     it("refuses a state, an entry id or a link it does not know, and a path for a page", async () => {

@@ -61,7 +61,7 @@ describe("putting bytes the Add-on holds", () => {
   let otherShopId: string;
   let actor: number;
 
-  function assets(options: { actorUserId?: number | null; mayActOnRow?: boolean; announces?: boolean } = {}) {
+  function assets(options: { actorUserId?: number | null; mayActOnRow?: boolean; announces?: boolean; unauthenticated?: boolean } = {}) {
     return buildPhisAddonAssetsCapability({
       addonId: ADDON,
       siteId: site.id,
@@ -72,6 +72,7 @@ describe("putting bytes the Add-on holds", () => {
       hasRole: async () => false,
       proxyUploadUrl: ({ token }) => `/api/site/media/uploads/${token}`,
       announcesChanges: options.announces ?? false,
+      unauthenticated: options.unauthenticated ?? false,
     });
   }
 
@@ -252,5 +253,21 @@ describe("putting bytes the Add-on holds", () => {
     await pool.query(`UPDATE phis.media_spaces SET quota_bytes = NULL WHERE id = $1`, [current.id]);
     await assets().put({ table: "shop", ownerId: shopId, slot: "shots", contentType: "image/png", bytes });
     expect((await space()).usedBytes).toBe(before.usedBytes + bytes.byteLength);
+  });
+
+  it("hands out no signed download address where the storage cannot presign, and checks the ask and the row first", async () => {
+    const view = await assets().put({ table: "shop", ownerId: shopId, slot: "package", contentType: "application/gzip",
+      bytes: new Uint8Array([0x1f, 0x8b, 0x08, 0, 0, 0, 0, 0, 0, 3, 3, 0, 0, 0, 0, 0, 0, 0, 0, 0]) });
+    const ask = { table: "shop", id: view.id, expiresInSeconds: 300 };
+    // The Local storage only Core serves: no presigned address, the Add-on streams the file itself.
+    expect(await assets().signedDownloadUrl(ask)).toBeNull();
+    expect(await assets().signedDownloadUrl({ ...ask, id: "999999999" })).toBeNull();
+    expect(await assets().signedDownloadUrl({ ...ask, id: "../x" })).toBeNull();
+    await expect(assets().signedDownloadUrl({ ...ask, expiresInSeconds: 59 })).rejects.toThrow(/expiresInSeconds/u);
+    await expect(assets().signedDownloadUrl({ ...ask, expiresInSeconds: 3601 })).rejects.toThrow(/expiresInSeconds/u);
+    await expect(assets().signedDownloadUrl({ ...ask, filename: "../etc/passwd" })).rejects.toThrow(/filename/u);
+    await expect(assets({ unauthenticated: true }).signedDownloadUrl(ask)).rejects.toThrow(/unverified hook/u);
+    await expect(assets({ actorUserId: actor, mayActOnRow: false }).signedDownloadUrl(ask)).rejects.toThrow(/not this caller's/u);
+    await expect(assets().signedDownloadUrl({ ...ask, table: "nope" })).rejects.toThrow(/declares no asset slots/u);
   });
 });

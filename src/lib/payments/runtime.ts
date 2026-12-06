@@ -105,6 +105,7 @@ export function buildPhisPaymentsCapability(input: {
     cancelSubscription: afterPaymentCommit(scope.siteId, engine.cancelSubscription.bind(engine)),
     resumeSubscription: afterPaymentCommit(scope.siteId, engine.resumeSubscription.bind(engine)),
     settleSubscription: afterPaymentCommit(scope.siteId, engine.settleSubscription.bind(engine)),
+    settlePeriodByDocument: afterPaymentCommit(scope.siteId, engine.settlePeriodByDocument.bind(engine)),
     replaceSubscriptionMethod: afterPaymentCommit(scope.siteId, engine.replaceSubscriptionMethod.bind(engine)),
     setupMethod: afterPaymentCommit(scope.siteId, engine.setupMethod.bind(engine)),
     refreshStoredMethod: afterPaymentCommit(scope.siteId, engine.refreshStoredMethod.bind(engine)),

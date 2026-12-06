@@ -56,6 +56,16 @@ Media Assets. Some that are easy to miss:
   changes a rate itself.
 - A Widget shown only when the record a Page is about has a field: the `record` condition source
   (`@phis/contracts/conditions`), not a component of your own.
+- Delivering what another Add-on supplies -- licence keys for products `@phis/products` keeps, an instance for a
+  product staff made by hand: declare `entitlements: { delivers: { reason } }` in the manifest and report through
+  `entitlements:v1` `reportDelivery`; the first report claims the product for you, recorded by Core
+  ([SERVER_ADDONS.md](./SERVER_ADDONS.md#entitlementsv1)). Not a list of products of your own.
+- A service stopped when a subscription's period ends unpaid: `PhisEntitlementStateFlag.InGrace` and the
+  `entitlement.changed` Core emits when the grace begins and when a payment clears it -- never `Suspended` on
+  somebody else's entry, and never polling. An upgrade that moves a customer to another product: `grant` with
+  `replaces`, read as one move.
+- A service billed on account with a yearly invoice: a subscription with the collection mode `invoice`
+  (`payments:v1`, [PAYMENTS.md](./PAYMENTS.md) 13.5), settled by its paid invoice (`settlePeriodByDocument`).
 
 When you report something as missing, say what you checked: which of the places above you read, and what
 each answered. "Core has no X" without that is a guess the next reader cannot tell from a finding. What is

@@ -3,6 +3,7 @@ import { randomUUID } from "node:crypto";
 import type { Pool, PoolClient } from "pg";
 
 import {
+  PHIS_ENTITLEMENT_CORE_SOURCE,
   PhisEntitlementFlag,
   PhisEntitlementStateFlag,
   type PhisEntitlement,
@@ -21,7 +22,7 @@ import { withPoolTransaction } from "../lib/db-transaction.ts";
 import { PHIS_ENTITLEMENT_LIST_MAX, PHIS_ENTITLEMENT_SOURCE_FLAG_ALL_PRODUCTS, PHIS_PRODUCT_FLAG } from "../lib/constants/products.ts";
 import { PHI_SITE_SERVER_ADDON_FLAG_REQUESTED_ENABLED } from "../lib/constants/server-addons.ts";
 import { splitPhisProductId } from "../lib/addons/product-draft.ts";
-import { ENTRY_PRODUCT_JOIN_SQL } from "./products.mts";
+import { ENTRY_PRODUCT_JOIN_SQL, claimProductDeliverer, readProductDeliverer } from "./products.mts";
 import { newEntitlementSubjectReference } from "./entitlement-subject-reference.mts";
 
 /** Pool or client alike: every read here is equally correct inside a caller's transaction and outside. */
@@ -46,19 +47,44 @@ type DbQueryable = Pick<PoolClient, "query">;
 const BLOCKING_FLAGS = PhisEntitlementFlag.Revoked | PhisEntitlementFlag.Suspended;
 /**
  * What an entry bound to a subscription follows, read from the subscription's record on every use.
- * `period` is the latest paid period, null until the first payment: such an entry counts for nothing.
- * It counts until that period's end, and -- while the subscription has not ended -- for the subscription's
- * own `graceDays` after it (`BOUND_COUNTS_UNTIL_SQL`; none once it is cancelled at its period end, since no
- * renewal is coming for the grace to wait on), read from the same record, so an applied change that
- * moves the grace needs no write here. The end the entry shows is the period's, without the grace.
+ * `period` is the latest paid period, null until the first payment is captured or, under `invoice`, the
+ * first period settled. It counts until that period's end, and -- while the subscription has not ended --
+ * through the grace after it (`BOUND_COUNTS_UNTIL_SQL`; none once it is cancelled at its period end, since no
+ * renewal is coming for the grace to wait on): the subscription's own `graceDays` after the paid end, or the
+ * open period's `graceEndsAt` where that is later -- the moment the open period fails, which under `invoice`
+ * counts from its invoice's due date and, for the first period, holds an entry nothing was paid for yet from
+ * the start. Read from the same records, so an applied change or a linked invoice that moves the grace needs
+ * no write here. The end the entry shows is the paid period's, without the grace.
  */
 const PAID_END_SQL = `(SELECT (sx.record->'period'->>'endsAt')::timestamptz FROM phis.payment_subscriptions sx WHERE sx.id = e.subscription_id)`;
-const BOUND_COUNTS_UNTIL_SQL = `(SELECT (sx.record->'period'->>'endsAt')::timestamptz
-  + CASE WHEN sx.record->>'status' = 'canceled' OR sx.record->>'endedAt' IS NOT NULL
-              OR (COALESCE((sx.record->>'flags')::int, 0) & ${PhisPaymentSubscriptionFlag.CancelAtPeriodEnd}) <> 0 THEN 0
-         ELSE (sx.record->>'graceDays')::int END * INTERVAL '1 day'
+const BOUND_COUNTS_UNTIL_SQL = `(SELECT CASE
+    WHEN sx.record->>'status' = 'canceled' OR sx.record->>'endedAt' IS NOT NULL
+      OR (COALESCE((sx.record->>'flags')::int, 0) & ${PhisPaymentSubscriptionFlag.CancelAtPeriodEnd}) <> 0
+    THEN (sx.record->'period'->>'endsAt')::timestamptz
+    ELSE GREATEST((sx.record->'period'->>'endsAt')::timestamptz + (sx.record->>'graceDays')::int * INTERVAL '1 day',
+      (SELECT (px.record->>'graceEndsAt')::timestamptz FROM phis.payment_subscription_periods px
+       WHERE px.subscription_id = sx.id AND px.period_index = COALESCE((sx.record->'period'->>'index')::int + 1, 0)
+         AND px.record->>'status' = 'open'))
+  END
   FROM phis.payment_subscriptions sx WHERE sx.id = e.subscription_id)`;
 const SHOWN_END_SQL = `COALESCE(e.ends_at, ${PAID_END_SQL})`;
+/**
+ * The instant a bound entry's payment is overdue from (`PhisEntitlementStateFlag.InGrace`): the paid period's
+ * end -- except under the collection mode `invoice`, where it is the due date of the open period's linked
+ * invoice (its `graceEndsAt` less the subscription's grace, never before the period starts), and never before
+ * the paid end, since a period still paid counts by its payment. Under `invoice` a period without a linked
+ * invoice is overdue for nobody (NULL): a renewal invoice not yet issued, or not yet due, is not overdue,
+ * whatever its `dueDays`. NULL for an entry without a subscription.
+ */
+const OVERDUE_SINCE_SQL = `(SELECT CASE WHEN sx.record->'collection'->>'mode' = 'invoice' THEN
+    (SELECT GREATEST((px.record->>'startsAt')::timestamptz,
+        (px.record->>'graceEndsAt')::timestamptz - (sx.record->>'graceDays')::int * INTERVAL '1 day',
+        (sx.record->'period'->>'endsAt')::timestamptz)
+     FROM phis.payment_subscription_periods px
+     WHERE px.subscription_id = sx.id AND px.period_index = COALESCE((sx.record->'period'->>'index')::int + 1, 0)
+       AND px.record->>'status' = 'open' AND px.record->>'documentId' IS NOT NULL)
+    ELSE (sx.record->'period'->>'endsAt')::timestamptz END
+  FROM phis.payment_subscriptions sx WHERE sx.id = e.subscription_id)`;
 /**
  * A bound entry that renews (`PhisEntitlementStateFlag.Renews`): its subscription has not ended and is not
  * cancelled at its period end -- `past_due` included. An unbound entry never renews.
@@ -101,7 +127,7 @@ const DELIVERY_SQL = `COALESCE((SELECT jsonb_agg(jsonb_build_object('product', d
   FROM phis.entitlement_deliveries d WHERE d.entitlement_id = e.id), '[]'::jsonb)`;
 
 const ENTRY_COLUMNS = `e.id, e.product, s.reference AS subject, e.source, e.reference, e.starts_at, ${SHOWN_END_SQL} AS ends_at, e.subscription_id::text AS subscription_id,
-  e.quantity, e.flags, ${STANDING_SQL} AS standing, ${DELIVERY_SQL} AS delivery, e.created_at, e.updated_at`;
+  e.replaces_product, e.replaces_reference, e.quantity, e.flags, ${STANDING_SQL} AS standing, ${DELIVERY_SQL} AS delivery, e.created_at, e.updated_at`;
 
 /**
  * The products whose entries speak for each product in `products` (a `text[]`) of the Site in `site`: the
@@ -136,6 +162,8 @@ type EntryRow = {
   starts_at: Date;
   ends_at: Date | null;
   subscription_id: string | null;
+  replaces_product: string | null;
+  replaces_reference: string | null;
   quantity: number | null;
   flags: number;
   standing: PhisEntitlementStanding;
@@ -154,6 +182,8 @@ function mapEntry(row: EntryRow): PhisEntitlement {
     startsAt: row.starts_at.toISOString(),
     endsAt: row.ends_at ? row.ends_at.toISOString() : null,
     subscriptionId: row.subscription_id,
+    replaces: row.replaces_product !== null && row.replaces_reference !== null
+      ? { product: row.replaces_product as PhisProductId, reference: row.replaces_reference } : null,
     quantity: row.quantity,
     flags: row.flags,
     delivery: row.delivery,
@@ -284,19 +314,21 @@ export async function readEntitlementStates(pool: Pool, input: {
   }
   const { rows } = await pool.query<{
     product: string; entries: string | null; quantity: string | null; open_ended: boolean | null; until: Date | null; paid_until: Date | null; renews: boolean | null;
-    via: string[] | null; counted: boolean;
+    in_grace: boolean | null; via: string[] | null; counted: boolean;
   }>(
     `WITH RECURSIVE ${holdersSql("$1::smallint", "$3::text[]", true)},
      held AS (
        SELECT h.asked, COUNT(*) AS entries, SUM(e.quantity) FILTER (WHERE e.product = h.asked) AS quantity,
               BOOL_OR(${OPEN_ENDED_SQL}) AS open_ended, MAX(${COUNTS_UNTIL_SQL}) AS until, MAX(${SHOWN_END_SQL}) AS paid_until,
-              BOOL_OR(${RENEWS_SQL}) AS renews, ARRAY_AGG(DISTINCT e.product) AS via
+              BOOL_OR(${RENEWS_SQL}) AS renews, ARRAY_AGG(DISTINCT e.product) AS via,
+              BOOL_AND(COALESCE(${OVERDUE_SINCE_SQL} <= NOW(), FALSE)) AS overdue
        FROM holders h
        JOIN phis.entitlements e ON e.site_id = $1 AND e.subject_id = $2 AND e.product = h.product
        WHERE ${VALID_SQL}
        GROUP BY h.asked
      )
      SELECT a.product, held.entries, held.quantity, held.open_ended, held.until, held.paid_until, held.renews, held.via,
+            (NOT held.open_ended AND held.overdue AND held.until > NOW()) AS in_grace,
             COALESCE((cp.flags & ${PHIS_PRODUCT_FLAG.Counted}) <> 0, FALSE) AS counted
      FROM (SELECT DISTINCT unnest($3::text[]) AS product) a
      LEFT JOIN held ON held.asked = a.product
@@ -314,7 +346,8 @@ export async function readEntitlementStates(pool: Pool, input: {
     const bundles = via.filter((id) => id !== product).sort();
     return {
       product,
-      flags: PhisEntitlementStateFlag.Entitled | (row.renews ? PhisEntitlementStateFlag.Renews : 0),
+      // `InGrace`: what was paid has ended and the answer counts by the grace alone, by the database's clock.
+      flags: PhisEntitlementStateFlag.Entitled | (row.renews ? PhisEntitlementStateFlag.Renews : 0) | (row.in_grace ? PhisEntitlementStateFlag.InGrace : 0),
       quantity: row.counted ? Number(row.quantity ?? 0) : null,
       until: !row.open_ended && row.until ? row.until.toISOString() : null,
       // The end of what was paid, without the grace: the latest end the counting entries show.
@@ -430,6 +463,9 @@ async function readEntry(db: DbQueryable, id: number) {
   return mapEntry(rows[0]!);
 }
 
+/** `grant`'s `replaces` names an entry its source does not have on the Site. */
+export class EntitlementReplacesMissingError extends Error {}
+
 /**
  * A source's statement, written once.
  *
@@ -438,6 +474,11 @@ async function readEntry(db: DbQueryable, id: number) {
  * product was withdrawn. A new entry needs its product to exist and be `active`, judged under a lock on
  * the product row so that it cannot be removed or moved between the check and the write; otherwise the
  * answer is null. `counted` is what the caller read the product to say, and is checked there again.
+ *
+ * `replaces` names the entry of the same source the new one takes the place of (`grant`'s `replaces`): it is
+ * recorded on the new entry and nothing else, the old entry is not touched. `EntitlementReplacesMissingError`
+ * where the source has no entry by that product and reference on this Site; the caller has refused the entry
+ * being granted itself. A repeated grant answers the first entry whatever it names.
  */
 export async function grantEntitlement(pool: Pool, input: {
   siteId: number;
@@ -451,6 +492,7 @@ export async function grantEntitlement(pool: Pool, input: {
   counted: boolean;
   /** A subscription of this source, which has no written end. The caller has checked it is the source's own. */
   subscriptionId?: string | null;
+  replaces?: { product: PhisProductId; reference: string } | null;
   listeners: readonly string[];
 }): Promise<PhisEntitlement | null> {
   return withPoolTransaction(pool, async (client) => {
@@ -470,12 +512,22 @@ export async function grantEntitlement(pool: Pool, input: {
     if (((held[0].flags & PHIS_PRODUCT_FLAG.Counted) !== 0) !== input.counted) {
       throw new Error(`${input.product} changed whether it counts while the entry was written; ask again.`);
     }
+    const replaces = input.replaces ?? null;
+    if (replaces) {
+      // Any standing, a revoked one included: the source names what it moved from, which may be taken back already.
+      const { rowCount } = await client.query(
+        `SELECT 1 FROM phis.entitlements WHERE site_id = $1 AND source = $2 AND product = $3 AND reference = $4`,
+        [input.siteId, input.source, replaces.product, replaces.reference],
+      );
+      if ((rowCount ?? 0) === 0) throw new EntitlementReplacesMissingError();
+    }
     const inserted = await client.query<{ id: number }>(
-      `INSERT INTO phis.entitlements (site_id, subject_id, product, source, reference, starts_at, ends_at, quantity, subscription_id)
-       VALUES ($1::smallint, $2::int, $3, $4, $5, COALESCE($6::timestamptz, NOW()), $7::timestamptz, $8::int, $9::uuid)
+      `INSERT INTO phis.entitlements (site_id, subject_id, product, source, reference, starts_at, ends_at, quantity, subscription_id, replaces_product, replaces_reference)
+       VALUES ($1::smallint, $2::int, $3, $4, $5, COALESCE($6::timestamptz, NOW()), $7::timestamptz, $8::int, $9::uuid, $10, $11)
        ON CONFLICT (site_id, source, product, reference) DO NOTHING
        RETURNING id`,
-      [input.siteId, input.subjectId, input.product, input.source, input.reference, input.startsAt, input.endsAt, input.quantity, input.subscriptionId ?? null],
+      [input.siteId, input.subjectId, input.product, input.source, input.reference, input.startsAt, input.endsAt, input.quantity, input.subscriptionId ?? null,
+        replaces?.product ?? null, replaces?.reference ?? null],
     );
     if (inserted.rows[0]) {
       const entry = await readEntry(client, inserted.rows[0].id);
@@ -556,13 +608,28 @@ export async function updateEntitlement(pool: Pool, input: {
 }
 
 /**
- * A supplier's report on how far one entry is delivered (`entitlements:v1` `reportDelivery`). The caller
- * has checked that the reporter supplies `product` and has read the link. Under the entry's row lock:
- * `product` is the entry's own, or a part of the bundle it is on through the `parts` in force, directly
- * or through nested bundles; `not-part` otherwise. The report replaces the previous one for that entry and
- * product; one that changes nothing is not written and owes nothing. A change owes `entitlement.changed`
- * for the entry's subject and its own product only (a report changes no answer, so no part is told).
- * Answers the entry as it now stands, or null where the Site has none by that id.
+ * Who reports a delivery: an Add-on -- the product's deliverer, else its supplier, and `declaresDelivery`
+ * whether its manifest declares that it delivers (`entitlements.delivers`) -- or staff through Core, with
+ * the person acting (`null`: the operator at the shell).
+ */
+export type EntitlementDeliveryReporter =
+  | { kind: "addon"; addonId: string; declaresDelivery: boolean }
+  | { kind: "staff"; userId: number | null };
+
+/**
+ * A report on how far one entry is delivered (`entitlements:v1` `reportDelivery`, or staff by hand). The
+ * caller has read the link. Under the entry's row lock: `product` is the entry's own, or a part of the
+ * bundle it is on through the `parts` in force, directly or through nested bundles; `not-part` otherwise.
+ *
+ * Who may report is decided here, under the product's row lock, so two Add-ons reporting at once cannot both
+ * claim it: an Add-on that claimed the product's delivery (`products.deliverer_addon_id`) reports it, and
+ * every other Add-on -- the supplier included -- is `forbidden`. While nobody claimed it, its supplier reports
+ * and claims nothing, and a declaring Add-on that is not the supplier claims it by this report (owed
+ * `product.changed` to `productListeners`); any other Add-on is `forbidden`. Staff always report, and claim
+ * nothing. The report replaces the previous one for that entry and product, with who made it; one that
+ * changes nothing is not written and owes nothing. A change owes `entitlement.changed` for the entry's
+ * subject and its own product only (a report changes no answer, so no part is told). Answers the entry as
+ * it now stands, or null where the Site has none by that id.
  */
 export async function reportEntitlementDelivery(pool: Pool, input: {
   siteId: number;
@@ -570,8 +637,10 @@ export async function reportEntitlementDelivery(pool: Pool, input: {
   product: PhisProductId;
   state: PhisEntitlementDeliveryState;
   link: PhisEntitlementDeliveryLink | null;
+  reporter: EntitlementDeliveryReporter;
   listeners: readonly string[];
-}): Promise<PhisEntitlement | null | "not-part"> {
+  productListeners: readonly string[];
+}): Promise<PhisEntitlement | null | "not-part" | "forbidden"> {
   return withPoolTransaction(pool, async (client) => {
     const { rows: found } = await client.query<{ id: number; product: string }>(
       `SELECT id, product FROM phis.entitlements WHERE id = $1 AND site_id = $2 FOR UPDATE`,
@@ -595,12 +664,26 @@ export async function reportEntitlementDelivery(pool: Pool, input: {
       );
       if ((rowCount ?? 0) === 0) return "not-part";
     }
+    const reporter = input.reporter;
+    if (reporter.kind === "addon") {
+      const { supplier, key } = splitPhisProductId(input.product);
+      const deliverer = await readProductDeliverer(client, input.siteId, input.product, true);
+      if (deliverer.claimedBy !== null) {
+        if (deliverer.claimedBy !== reporter.addonId) return "forbidden";
+      } else if (supplier !== reporter.addonId) {
+        // Only a product that exists can be claimed; the claim and this report are one transaction.
+        if (!reporter.declaresDelivery || !deliverer.exists) return "forbidden";
+        await claimProductDeliverer(client, { siteId: input.siteId, supplier, key, addonId: reporter.addonId, listeners: input.productListeners });
+      }
+    }
     const { rowCount: changed } = await client.query(
-      `INSERT INTO phis.entitlement_deliveries (entitlement_id, product, state, link)
-       VALUES ($1, $2, $3, $4::jsonb)
-       ON CONFLICT (entitlement_id, product) DO UPDATE SET state = EXCLUDED.state, link = EXCLUDED.link, reported_at = NOW()
+      `INSERT INTO phis.entitlement_deliveries (entitlement_id, product, state, link, reporter, reported_by_user_id)
+       VALUES ($1, $2, $3, $4::jsonb, $5, $6::int)
+       ON CONFLICT (entitlement_id, product) DO UPDATE SET state = EXCLUDED.state, link = EXCLUDED.link,
+         reporter = EXCLUDED.reporter, reported_by_user_id = EXCLUDED.reported_by_user_id, reported_at = NOW()
        WHERE (phis.entitlement_deliveries.state, phis.entitlement_deliveries.link) IS DISTINCT FROM (EXCLUDED.state, EXCLUDED.link)`,
-      [entry.id, input.product, input.state, input.link === null ? null : JSON.stringify(input.link)],
+      [entry.id, input.product, input.state, input.link === null ? null : JSON.stringify(input.link),
+        reporter.kind === "addon" ? reporter.addonId : PHIS_ENTITLEMENT_CORE_SOURCE, reporter.kind === "staff" ? reporter.userId : null],
     );
     const written = await readEntry(client, entry.id);
     if ((changed ?? 0) > 0) {
@@ -714,11 +797,14 @@ export async function disallowEntitlementSource(pool: Pool, input: { siteId: num
 }
 
 /**
- * Owes the event of every entry that has ended since the last run, once each.
+ * Owes the event of every entry that has ended since the last run, once each, and of every bound entry
+ * whose paid period ended unpaid so that it now counts by its grace alone (`InGrace`), once per entry and
+ * paid period.
  *
- * An ending is the one change nobody writes. The listeners are the caller's reading of the installed
- * manifests, the same for every Site; the insert narrows them to each Site's own. The mark and the outbox
- * rows are one transaction, so an entry is announced or still owed, never lost.
+ * An ending and a grace's beginning are the two changes nobody writes. The listeners are the caller's
+ * reading of the installed manifests, the same for every Site; the insert narrows them to each Site's own.
+ * The marks and the outbox rows are one transaction, so an entry is announced or still owed, never lost.
+ * A payment that clears the grace moves the paid end, which `writePhisPaymentSubscription` announces itself.
  * Answers the Sites that now have something to deliver.
  */
 export async function announceEndedEntitlements(pool: Pool, listeners: readonly string[]): Promise<number[]> {
@@ -743,10 +829,27 @@ export async function announceEndedEntitlements(pool: Pool, listeners: readonly 
          )
        RETURNING e.site_id, s.reference AS subject, e.product`,
     );
+    /*
+     * A grace begins when the entry's payment is overdue (`OVERDUE_SINCE_SQL`: the paid end, or under `invoice`
+     * the period invoice's due date) and the entry still counts. `grace_event_at` older than that instant owes
+     * it again: after a renewal the next one lies beyond the last announcement, so one announcement serves one
+     * period, as `ended_event_at` does for an ending.
+     */
+    const { rows: graced } = await client.query<{ site_id: number; subject: string; product: string }>(
+      `UPDATE phis.entitlements e
+       SET grace_event_at = NOW()
+       FROM phis.entitlement_subjects s
+       WHERE s.id = e.subject_id
+         AND e.subscription_id IS NOT NULL
+         AND (e.flags & ${BLOCKING_FLAGS}) = 0
+         AND ${OVERDUE_SINCE_SQL} <= NOW() AND ${BOUND_COUNTS_UNTIL_SQL} > NOW()
+         AND (e.grace_event_at IS NULL OR e.grace_event_at < ${OVERDUE_SINCE_SQL})
+       RETURNING e.site_id, s.reference AS subject, e.product`,
+    );
     // Two entries of one subject ending together change each answer once: the products are gathered per
     // Site and subject, and the parts they lead to are counted once among them.
     const ended = new Map<string, { siteId: number; subject: string; products: Set<string> }>();
-    for (const row of rows) {
+    for (const row of [...rows, ...graced]) {
       const key = `${row.site_id}|${row.subject}`;
       const group = ended.get(key) ?? { siteId: row.site_id, subject: row.subject, products: new Set<string>() };
       group.products.add(row.product);
@@ -755,7 +858,7 @@ export async function announceEndedEntitlements(pool: Pool, listeners: readonly 
     for (const group of ended.values()) {
       await enqueueEntitlementChanged(client, { siteId: group.siteId, recipients: listeners, subject: group.subject, products: [...group.products] });
     }
-    return [...new Set(rows.map((row) => row.site_id))];
+    return [...new Set([...rows, ...graced].map((row) => row.site_id))];
   });
 }
 

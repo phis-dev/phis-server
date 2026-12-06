@@ -118,6 +118,43 @@ export async function listSiteCdnFiles(
   return rows;
 }
 
+/** Where a page of `cdn:v1` `filesPage` resumes: the last row's name, publication instant in microseconds and key. */
+export type SiteCdnFilesPagePosition = { name: string; publishedMicros: string; key: string };
+
+/**
+ * One page of the offered files, in `listSiteCdnFiles`'s order (name, then newest first, then key), after
+ * `after`, and the position of its last row where more follow. Keyset over the exact microsecond, so a page
+ * boundary never skips or repeats a row published in the same millisecond.
+ */
+export async function listSiteCdnFilesPage(
+  db: Queryable,
+  siteId: number,
+  options: { name: string | null; limit: number; after: SiteCdnFilesPagePosition | null },
+): Promise<{ rows: PhisCdnFileRow[]; next: SiteCdnFilesPagePosition | null }> {
+  const { rows } = await db.query<PhisCdnFileRow & { published_us: string }>(
+    `SELECT m.*, (EXTRACT(EPOCH FROM m.published_at) * 1000000)::bigint::text AS published_us FROM (
+       ${FILE_SELECT}
+        WHERE f.site_id = $1 AND ($2::text IS NULL OR f.name = $2) AND (f.flags & $3::int) = 0
+     ) m
+     WHERE $4::text IS NULL
+        OR m.name > $4
+        OR (m.name = $4 AND ((EXTRACT(EPOCH FROM m.published_at) * 1000000)::bigint < $5::bigint
+          OR ((EXTRACT(EPOCH FROM m.published_at) * 1000000)::bigint = $5::bigint AND m.object_key > $6)))
+     ORDER BY m.name, m.published_at DESC, m.object_key
+     LIMIT $7`,
+    [
+      siteId, options.name, PhisCdnFileFlags.Withdrawn, options.after?.name ?? null, options.after?.publishedMicros ?? null,
+      options.after?.key ?? null, options.limit + 1,
+    ],
+  );
+  const page = rows.slice(0, options.limit);
+  const last = page.at(-1);
+  return {
+    rows: page,
+    next: rows.length > options.limit && last ? { name: last.name, publishedMicros: last.published_us, key: last.object_key } : null,
+  };
+}
+
 export type SiteCdnAdminListQuery = {
   q: string | null;
   name: string | null;

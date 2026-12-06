@@ -7,7 +7,7 @@ import {
 } from "../../db/taxes.mts";
 import { withPoolTransaction } from "../db-transaction.ts";
 import { PHIS_PAYMENT_TAX_CATEGORIES } from "../constants/payments.ts";
-import { PHIS_TAX_RATES_CALCULATION_SECONDS, PHIS_TAX_REGISTRATION_KINDS } from "../constants/taxes.ts";
+import { PHIS_TAX_PRINTED_ID_LENGTH, PHIS_TAX_RATES_CALCULATION_SECONDS, PHIS_TAX_REGISTRATION_KINDS } from "../constants/taxes.ts";
 import { parsePhisTaxRate } from "./arithmetic.ts";
 import type { PhisTaxRateRow } from "./calculation.ts";
 import {
@@ -235,7 +235,9 @@ export async function addPhisTaxRegistrations(pool: Pool, siteId: number, profil
     throw new PhisTaxError("invalid_input", "Name 1 to 60 jurisdictions (DE, US-CA).");
   }
   if (!(PHIS_TAX_REGISTRATION_KINDS as readonly string[]).includes(input.kind)) throw new PhisTaxError("invalid_input", `kind is one of ${PHIS_TAX_REGISTRATION_KINDS.join(", ")}.`);
-  if (input.taxId !== null && (input.taxId.trim() === "" || input.taxId.length > 64)) throw new PhisTaxError("invalid_input", "The tax id as printed has at most 64 characters.");
+  if (input.taxId !== null && (input.taxId.trim() === "" || input.taxId.length > PHIS_TAX_PRINTED_ID_LENGTH)) {
+    throw new PhisTaxError("invalid_input", `The tax id as printed has at most ${PHIS_TAX_PRINTED_ID_LENGTH} characters.`);
+  }
   const from = requirePhisTaxDate(input.activeFrom, "from");
   if (input.expiresAt !== null && requirePhisTaxDate(input.expiresAt, "to") < from) throw new PhisTaxError("invalid_input", "A registration ends on or after it starts.");
   return withPoolTransaction(pool, async db => {

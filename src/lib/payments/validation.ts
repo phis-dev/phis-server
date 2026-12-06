@@ -14,7 +14,7 @@ import type { PhisAddonManifestV1 } from "@phis/contracts/addon";
 import {
   PHIS_PAYMENT_MAX_ADDITIONS, PHIS_PAYMENT_MAX_CHECKOUT_EXPIRY_SECONDS, PHIS_PAYMENT_MAX_DISCOUNTS, PHIS_PAYMENT_MAX_LINE_ITEMS,
   PHIS_PAYMENT_MAX_LINE_QUANTITY, PHIS_PAYMENT_MAX_PROVIDER_TAX_CODES, PHIS_PAYMENT_MAX_REFUNDS, PHIS_PAYMENT_MAX_TAX_IDS,
-  PHIS_PAYMENT_TAX_CATEGORIES, PHIS_PAYMENT_TEXT_LENGTH,
+  PHIS_PAYMENT_REVERSE_CHARGE_DISCOUNT, PHIS_PAYMENT_TAX_CATEGORIES, PHIS_PAYMENT_TEXT_LENGTH,
 } from "../constants/payments.ts";
 import { isPhiEmailAddress } from "../helpers/normalize.ts";
 import { isPhisProductId } from "../addons/product-draft.ts";
@@ -356,12 +356,17 @@ export function validatePhisPaymentPricing(value: unknown, amount: PhisPaymentMo
   const { lineItems, shipping, discounts, gross, reductions } = validatePhisPaymentLines(value);
   if ((gross - reductions).toString() !== amount.minor) invalid();
   const customer = validatePhisPaymentCustomerDetails(value.customer);
+  // The reserved reverse-charge discount states a calculation's reduction under `stated` and `final` (Core checks it
+  // against the calculation when the payment is made); a policy with no calculation to check it against has none.
+  const reverseCharged = discounts.some(discount => discount.reference === PHIS_PAYMENT_REVERSE_CHARGE_DISCOUNT);
   if (value.tax === "stated") {
     // A code entered on the Provider's page would change the taxed base after the tax was stated; who was taxed is required.
     if (value.promotionCodes !== "none" || customer === null) invalid();
-    return { basis: value.basis, tax: "stated", lineItems, shipping, discounts, promotionCodes: "none", customer,
-      taxes: validatePhisPaymentStatedTaxes(value.taxes, options.recurring === true) };
+    const taxes = validatePhisPaymentStatedTaxes(value.taxes, options.recurring === true);
+    if (reverseCharged && (value.basis !== "final" || taxes.calculationId === null)) invalid();
+    return { basis: value.basis, tax: "stated", lineItems, shipping, discounts, promotionCodes: "none", customer, taxes };
   }
+  if (reverseCharged) invalid();
   return { basis: value.basis, tax: value.tax, lineItems, shipping, discounts, promotionCodes: value.promotionCodes, customer };
 }
 

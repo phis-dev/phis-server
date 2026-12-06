@@ -169,7 +169,7 @@ import {
 import { runPhisEntitlementCommand } from "./entitlements.mts";
 import { PHIS_BILLING_USAGE, runPhisBillingCommand } from "./billing.mts";
 import { PHIS_TAX_USAGE, runPhisTaxCommand } from "./taxes.mts";
-import { setPhisBillingStorageQuota } from "../db/billing.mts";
+import { setPhisBillingRetentionYears, setPhisBillingStorageQuota } from "../db/billing.mts";
 import { runPhisAddonUsersCommand } from "./users.mts";
 import { listUserListenersOf } from "../lib/addons/commerce-listeners.ts";
 import { PHIS_USERS_ACCESS_LOG_MAX_DAYS } from "../lib/constants/users.ts";
@@ -445,6 +445,7 @@ Usage:
                 --support-email|-e <email> [--time-zone <iana zone>]
   phis site set --key|-k <site key> [--name|-n <site name>] [--hostname|-h <hostname>] [--public-base-url|-u <url>] [--support-email|-e <email>] [--time-zone <iana zone>]
                  [--users-access-log-days <1-3650>] [--billing-quota-bytes <n|none>] [--billing-quota-objects <n|none>]
+                 [--billing-retention-years <1-30>]
   phis site enable --key|-k <site key>
   phis site disable --key|-k <site key>
   phis site del --key|-k <site key>
@@ -551,6 +552,7 @@ Usage:
   phis product lock   --site <site key> --product <product id>
   phis product unlock --site <site key> --product <product id>
   phis product withdraw --site <site key> (--product <product id> | --supplier <@scope/name> | --publisher <reference>)
+  phis product deliverer release --site <site key> --product <product id>
 
   phis entitlement source list --site <site key>
   phis entitlement source allow --site <site key> --source <@scope/name> (--all-products | --suppliers <@scope/name,...>)
@@ -559,6 +561,8 @@ Usage:
   phis entitlement grant  --site <site key> --user <user id> --product <product id> --reference <text>
                           [--ends <ISO instant>] [--quantity <n>]
   phis entitlement revoke --site <site key> --product <product id> --reference <text>
+  phis entitlement delivery --site <site key> --entry <entry id> --product <product id> --state <pending|delivered|failed>
+                          [--page <Page reference> --label <text>]
 
 ${PHIS_BILLING_USAGE.replace(/^Use:\n/u, "")}
 
@@ -2717,11 +2721,18 @@ async function updateSiteFields(flags: FlagMap, json: boolean) {
   };
   const billingQuotaBytes = readQuota("billing-quota-bytes");
   const billingQuotaObjects = readQuota("billing-quota-objects");
+  // How long billing documents are kept: ten years unless the Site's law says other (eight in Germany).
+  // A document keeps the end it was issued with; only documents issued afterwards follow a change.
+  const retentionFlag = getOptionalFlag(flags, "billing-retention-years");
+  if (retentionFlag !== undefined && (!/^\d{1,2}$/.test(retentionFlag) || Number(retentionFlag) < 1 || Number(retentionFlag) > 30)) {
+    throw new Error("--billing-retention-years is a whole number of years from 1 to 30.");
+  }
+  const billingRetentionYears = retentionFlag === undefined ? undefined : Number(retentionFlag);
 
   if (!name && !supportEmail && !hostname && !publicBaseUrl && !timeZone && usersAccessLogDays === undefined
-    && billingQuotaBytes === undefined && billingQuotaObjects === undefined) {
+    && billingQuotaBytes === undefined && billingQuotaObjects === undefined && billingRetentionYears === undefined) {
     throw new Error(
-      "Nothing to set. Provide at least --name, --hostname, --public-base-url, --support-email, --time-zone, --users-access-log-days, --billing-quota-bytes or --billing-quota-objects.",
+      "Nothing to set. Provide at least --name, --hostname, --public-base-url, --support-email, --time-zone, --users-access-log-days, --billing-quota-bytes, --billing-quota-objects or --billing-retention-years.",
     );
   }
 
@@ -2751,6 +2762,9 @@ async function updateSiteFields(flags: FlagMap, json: boolean) {
   }
   if (billingQuotaBytes !== undefined || billingQuotaObjects !== undefined) {
     await setPhisBillingStorageQuota(getPool(), updated.id, { bytes: billingQuotaBytes, objects: billingQuotaObjects });
+  }
+  if (billingRetentionYears !== undefined) {
+    await setPhisBillingRetentionYears(getPool(), updated.id, billingRetentionYears);
   }
 
   if (json) {

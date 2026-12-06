@@ -57,6 +57,7 @@ import type {
   PhisMediaStorageServiceContext,
 } from "@phis/contracts/addon";
 import { PHI_LOCAL_MEDIA_STORAGE_PROVIDER_ID, PhisMediaStorageProbeFlag } from "@phis/contracts/addon";
+import { assertPhisMediaStorageProbeHonest } from "./media-storage-probe-check.ts";
 
 export type PhisMediaStorageServiceOptions = {
   profile?: {
@@ -814,8 +815,21 @@ export class PhisMediaStorageService {
     return this.adapter.resumeUploadPlan(input);
   }
 
-  probeCapabilities() {
-    return this.adapter.probeCapabilities();
+  /**
+   * What the Provider found it can do, refused where it claims what it cannot: a Provider that declares
+   * `PresignedGet` must implement `createDownloadUrl`, which Core then relies on without asking again.
+   */
+  async probeCapabilities() {
+    return assertPhisMediaStorageProbeHonest(await this.adapter.probeCapabilities(), this.adapter);
+  }
+
+  /**
+   * A time-limited address the Provider serves one object from directly (`PhisMediaStorageAdapter
+   * .createDownloadUrl`). `null` where the Provider has no such method; the caller asks only a Profile
+   * whose probe set `PresignedGet` (`phisMediaStorageProfilePresignsGet`).
+   */
+  async createDownloadUrl(input: Parameters<NonNullable<PhisMediaStorageAdapter["createDownloadUrl"]>>[0]) {
+    return this.adapter.createDownloadUrl ? this.adapter.createDownloadUrl(input) : null;
   }
 
   completeUpload(input: PhiMediaUploadCompletionInput) {

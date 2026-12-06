@@ -9,6 +9,7 @@ import {
   readPhisAddonStorageUsage,
 } from "@/db/server-addon-storage-usage.mts";
 import { getPool } from "@/lib/db";
+import { createPhisSignedDownload, readPhisSignedDownloadOptions } from "./signed-download.ts";
 
 /**
  * A private object store for one Add-on on one Site.
@@ -98,7 +99,7 @@ async function resolveStorage(siteId: number, siteKey: string, addonId: string, 
     throw new PhisAddonStorageError("This Site's Storage Profile is disabled and takes no new objects.");
   }
   const service = await createPhisMediaStorageServiceForProfile(profile, siteKey);
-  return { service, prefix: phisAddonStoragePrefix(addonId, siteKey) };
+  return { service, profile, prefix: phisAddonStoragePrefix(addonId, siteKey) };
 }
 
 export function buildPhisAddonStorageCapability(input: {
@@ -106,6 +107,8 @@ export function buildPhisAddonStorageCapability(input: {
   siteId: number;
   siteKey: string;
   readMaxObjectBytes: () => Promise<number>;
+  /** An unverified hook: it gets no signed address, since one hands an object to whoever holds it. */
+  unauthenticated?: boolean;
 }): PhisStorageCapabilityV1 {
   const { addonId, siteId, siteKey, readMaxObjectBytes } = input;
   return Object.freeze({
@@ -247,6 +250,31 @@ export function buildPhisAddonStorageCapability(input: {
       return head
         ? { key: relative, byteSize: head.byteSize, contentType: head.contentType }
         : null;
+    },
+
+    /*
+     * A signed address instead of the bytes, for a gated download that should not stream through Core. The
+     * Add-on decides who may have the object; Core only checks that the key is the Add-on's own and the
+     * object is there, and answers `null` where the Site's storage cannot presign.
+     */
+    async signedDownloadUrl(options) {
+      if (input.unauthenticated) {
+        throw new PhisAddonStorageError("An unverified hook gets no signed download address.");
+      }
+      const request = readPhisSignedDownloadOptions(options);
+      if (typeof request === "string") {
+        throw new PhisAddonStorageError(request);
+      }
+      const relative = requireKey(options.key);
+      const { service, profile, prefix } = await resolveStorage(siteId, siteKey, addonId);
+      const storageKey = `${prefix}/${relative}`;
+      const head = await service.headObject(storageKey);
+      if (!head) {
+        return null;
+      }
+      return createPhisSignedDownload({
+        profile, siteKey, storageKey, contentType: head.contentType, fileName: relative.split("/").at(-1)!, request,
+      });
     },
 
     async remove(key) {

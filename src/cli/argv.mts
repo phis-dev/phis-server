@@ -87,7 +87,7 @@ export const PHIS_COMMAND_FLAGS: Record<string, FlagSpec> = {
     key: S, name: S, hostname: S, "public-base-url": S, "source-locale": S, "default-locale": S,
     "available-locales": S, "support-email": S, email: S, "time-zone": S,
   },
-  "site set": { key: S, name: S, hostname: S, "public-base-url": S, "support-email": S, email: S, "time-zone": S, "users-access-log-days": S, "billing-quota-bytes": S, "billing-quota-objects": S },
+  "site set": { key: S, name: S, hostname: S, "public-base-url": S, "support-email": S, email: S, "time-zone": S, "users-access-log-days": S, "billing-quota-bytes": S, "billing-quota-objects": S, "billing-retention-years": S },
   "site enable": { key: S },
   "site disable": { key: S },
   "site del": { key: S },
@@ -184,6 +184,7 @@ export const PHIS_COMMAND_FLAGS: Record<string, FlagSpec> = {
   "product lock": { site: S, product: S },
   "product unlock": { site: S, product: S },
   "product withdraw": { site: S, product: S, supplier: S, publisher: S },
+  "product deliverer release": { site: S, product: S },
 
   "billing source list": { site: S },
   "billing source allow": { site: S, addon: S, kinds: S },
@@ -231,6 +232,7 @@ export const PHIS_COMMAND_FLAGS: Record<string, FlagSpec> = {
   "entitlement list": { site: S, user: S, product: S },
   "entitlement grant": { site: S, user: S, product: S, reference: S, ends: S, quantity: S },
   "entitlement revoke": { site: S, product: S, reference: S },
+  "entitlement delivery": { site: S, entry: S, product: S, state: S, page: S, label: S },
 
   "secret init-key": {},
   "secret set": { name: S, site: S, addon: S, value: S },

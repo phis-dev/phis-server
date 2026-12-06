@@ -15,6 +15,7 @@ import {
   readPhiNotificationLinkSalt,
   ensurePhiNotificationLinkSalt,
   enqueuePhiNotification,
+  findPhiNotificationSubjectUser,
   hasPhiNotificationOptOut,
   markPhiNotificationDropped,
   markPhiNotificationFailed,
@@ -23,6 +24,7 @@ import {
   PHI_NOTIFICATION_FLAG_SENT,
   recordPhiNotificationOptOut,
 } from "./notifications";
+import { ensureEntitlementSubject } from "./entitlements.mts";
 
 /**
  * The outbox is three single statements whose answers depend on what PostgreSQL does when two drains
@@ -217,6 +219,15 @@ describe("the notification outbox against PostgreSQL", () => {
       [userId, site.id, salt],
     );
     expect(await readPhiNotificationLinkSalt(userId, site.id)).toBe(salt);
+  });
+
+  it("finds the member a subject stands for on its own Site only, and nobody for a subject that is not there", async () => {
+    const userId = await createPhiTestUser(site);
+    const subject = await ensureEntitlementSubject(pool, site.id, userId);
+    expect(await findPhiNotificationSubjectUser(site.id, subject)).toBe(userId);
+    const other = await createPhiTestSite("notifications-other");
+    expect(await findPhiNotificationSubjectUser(other.id, subject)).toBeNull();
+    expect(await findPhiNotificationSubjectUser(site.id, "sub_aaaaaaaaaaaaaaaaaaaaaaaa")).toBeNull();
   });
 
   it("refuses a salt that is not 16 bytes", async () => {

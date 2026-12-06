@@ -1,0 +1,114 @@
+import "server-only";
+
+import type { PhisBillingDocument } from "@phis/contracts/billing";
+import type { PhisPaymentSubscriptionPeriod } from "@phis/contracts/payments";
+
+import { readPhisPaymentSubscription } from "@/db/payment-subscriptions.mts";
+import { ensureEntitlementSubject } from "@/db/entitlements.mts";
+import { listEntitlementListenersOf } from "@/lib/addons/commerce-listeners";
+import { schedulePhisAddonEventDelivery } from "@/lib/addons/event-trigger";
+import { getPhisAddonInstalledManifest } from "@/lib/addons/installed";
+import { getPool } from "@/lib/db";
+import { PhisPaymentEngine } from "@/lib/payments/engine";
+import { PhisPaymentError } from "@/lib/payments/validation";
+
+import { listPhisBillingListeners } from "./capability.ts";
+import {
+  phisBillingStaffDocument, recordPhisBillingSettlement, writeOffPhisBillingDocument, type PhisBillingActor,
+} from "./documents.ts";
+import { PHIS_BILLING_SETTLEMENT_METHODS, PhisBillingError, readPhisBillingDayOrInstant, readPhisBillingText } from "./validation.ts";
+
+/**
+ * Accounting's own writes to a merchant document, for Admin and Accountant (the route's guard,
+ * `requireSiteBillingApiContext`): a receipt of money recorded by hand -- a bank transfer, a QR payment, cash
+ * -- and a write-off. They are `billing:v1` `recordSettlement` and `writeOff` as the issuer would make them,
+ * with the acting person as `recordedBy`, and owe `billing-document.changed` to the issuer and the seller.
+ *
+ * A settlement that pays a subscription period's invoice (collection mode `invoice`) settles the period in
+ * the same request, through `payments:v1` `settlePeriodByDocument` under the subscription's consumer and its
+ * grant (`subscription-cancel`), so staff need no second step.
+ */
+
+type Staff = { siteId: number; siteKey: string; timeZone: string; actorUserId: number };
+
+function actorOf(staff: Staff): PhisBillingActor {
+  return { siteId: staff.siteId, addonId: null, actorUserId: staff.actorUserId, billingStaff: async () => true, listeners: listPhisBillingListeners };
+}
+
+/** The acting person's subject, made where they never needed one: what `recordedBy` names. */
+async function actingSubject(staff: Staff) {
+  return ensureEntitlementSubject(getPool(), staff.siteId, staff.actorUserId);
+}
+
+function body(value: unknown): Record<string, unknown> {
+  if (!value || typeof value !== "object" || Array.isArray(value)) throw new PhisBillingError("invalid_input", "The body is a JSON object.");
+  return value as Record<string, unknown>;
+}
+
+/** What settling the period answered: the period, or why it was not settled (the settlement stands either way). */
+export type PhisBillingPeriodSettlement = { period: PhisPaymentSubscriptionPeriod | null; periodRefusal: { code: string; error: string } | null };
+
+/**
+ * The subscription period a paid invoice asks for, settled by it: only an `available` merchant invoice naming
+ * a period of a subscription under `invoice`, once `paid`. Repeating it answers the period as it is (the key is
+ * the invoice's). Nothing for any other document.
+ */
+export async function settlePhisBillingPeriodOf(staff: Staff, document: PhisBillingDocument): Promise<PhisBillingPeriodSettlement> {
+  const link = document.subscription;
+  if (document.kind !== "invoice" || document.source.kind !== "addon" || document.status !== "available" || !link || link.periodIndex === null
+    || document.paymentState?.state !== "paid") return { period: null, periodRefusal: null };
+  const subscription = await readPhisPaymentSubscription(getPool(), staff.siteId, link.subscriptionId, document.consumerAddonId);
+  if (!subscription || subscription.record.collection.mode !== "invoice") return { period: null, periodRefusal: null };
+  const engine = new PhisPaymentEngine({
+    pool: getPool(), scope: { siteId: staff.siteId, siteKey: staff.siteKey, consumerAddonId: document.consumerAddonId },
+    signal: AbortSignal.timeout(15_000),
+    publicBaseUrl: async () => { throw new PhisPaymentError("unsupported_operation"); },
+    // Settling by a document reaches no Provider and authorizes no merchant action.
+    resolveProvider: async () => { throw new PhisPaymentError("unsupported_operation"); },
+    merchantAuthorized: async () => false,
+    entitlementListeners: () => listEntitlementListenersOf(getPhisAddonInstalledManifest()),
+  });
+  try {
+    const period = await engine.settlePeriodByDocument({ subscriptionId: link.subscriptionId, periodIndex: link.periodIndex, documentId: document.id,
+      at: document.paymentState.at, idempotencyKey: `billing-document-${document.id}` });
+    return { period, periodRefusal: null };
+  } catch (error) {
+    if (error instanceof PhisPaymentError) return { period: null, periodRefusal: { code: error.code, error: error.message || error.code } };
+    throw error;
+  }
+}
+
+/**
+ * `POST .../billing-documents/:id/settlements`: `{ at, minor, method, reference?, idempotencyKey }`, `at` a day in
+ * the Site's time zone or an instant; `card` is refused here -- a card settlement comes with its payment.
+ */
+export async function recordPhisBillingSettlementByStaff(staff: Staff, documentId: string, input: unknown) {
+  const given = body(input);
+  if (given.method === "card" || !PHIS_BILLING_SETTLEMENT_METHODS.includes(given.method as never)) {
+    throw new PhisBillingError("invalid_input", "method is transfer, cash, offset or other; a card settlement comes with its payment.");
+  }
+  const at = readPhisBillingDayOrInstant(given.at, "at", staff.timeZone);
+  const document = await recordPhisBillingSettlement(actorOf(staff), {
+    documentId,
+    idempotencyKey: readPhisBillingText(given.idempotencyKey, "idempotencyKey", 255),
+    settlement: { at, minor: given.minor as string, method: given.method as "transfer", paymentId: null,
+      reference: given.reference === undefined || given.reference === null ? null : given.reference as string, recordedBy: await actingSubject(staff) },
+  }, phisBillingStaffDocument);
+  const settled = await settlePhisBillingPeriodOf(staff, document);
+  schedulePhisAddonEventDelivery(staff.siteId);
+  return { document, ...settled };
+}
+
+/**
+ * `POST .../billing-documents/:id/write-off`: `{ reason, idempotencyKey }`, now, by the acting person. Core
+ * reverses no tax: the issuer, told by `billing-document.changed`, reverses it where its settings reduce the
+ * tax for a bad debt (`taxes.reverse`).
+ */
+export async function writeOffPhisBillingDocumentByStaff(staff: Staff, documentId: string, input: unknown) {
+  const given = body(input);
+  const document = await writeOffPhisBillingDocument(actorOf(staff), {
+    documentId, reason: given.reason as string, at: new Date().toISOString(), recordedBy: await actingSubject(staff),
+  }, { locate: phisBillingStaffDocument, idempotencyKey: given.idempotencyKey as string });
+  schedulePhisAddonEventDelivery(staff.siteId);
+  return { document };
+}

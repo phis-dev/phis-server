@@ -285,8 +285,10 @@ Every Add-on exports a server-only manifest, `PhisAddonManifestV1` from `@phis/c
 - `jobs`
 - `schema`: the schema descriptor, or `null` when the Add-on owns no tables, and `migrationVersion`
 - `queries`: the declared query catalog
-- optional `settings`, `roles`, `groups`, `groupWriter`, `occasions`, `products`, `modules`, `media`, and
-  `users` (required with `users:v1`, see [`users:v1`](#usersv1))
+- optional `settings`, `roles`, `groups`, `groupWriter`, `occasions`, `products`, `modules`, `media`,
+  `users` (required with `users:v1`, see [`users:v1`](#usersv1)), `billing`, `payments` and `entitlements`
+  (`delivers: { reason }` with `entitlements:v1`: it delivers products it does not supply, see
+  [`entitlements:v1`](#entitlementsv1))
 
 The manifest digest is the SHA-256 of the manifest's canonical JSON and therefore covers every field. The
 manifest never contains runtime secrets.
@@ -777,7 +779,7 @@ ledger are in [DB.md](./DB.md#phisjob_runs):
 
 Core's own owed work runs on the same clock as Core jobs owned by `@phis/server`: `addon-events.deliver`
 and `notifications.deliver` every five minutes, the retries behind the two outboxes, `entitlements.expire`
-every five minutes (it announces the entitlements that ended, see [`entitlements:v1`](#entitlementsv1)),
+every five minutes (it announces the entitlements that ended and those whose grace began, see [`entitlements:v1`](#entitlementsv1)),
 `auth.prune` hourly
 for expired sessions and finished sign-in transactions, and `job-runs.prune` daily. The housekeeping that
 used to be `phis maintain` runs there too (see Maintenance without a timer). `phis mail drain` remains for
@@ -1322,7 +1324,8 @@ systems, and taking it would buy back the dependency the descriptor exists to re
 
 ### `storage:v1`
 
-A private object store for one Add-on on one Site: `put`, `get`, `head`, `remove`, `list`, `usage`.
+A private object store for one Add-on on one Site: `put`, `get`, `head`, `signedDownloadUrl`, `remove`,
+`list`, `usage`.
 
 Keys are the Add-on's own and relative. Core puts them under a prefix it derives from the Add-on id and
 the Site key, and never hands the physical key back -- so there is no address an Add-on can store,
@@ -1385,6 +1388,18 @@ nothing points at with a join rather than a bucket listing. They arise because t
 way -- removing an Add-on's parent row takes its link rows, and a file is not the Add-on's to cascade.
 The sweep clears expired upload reservations in the same pass.
 
+**Signed downloads.** `signedDownloadUrl({ key, expiresInSeconds, disposition?, filename? })` answers a
+time-limited address the Site's storage serves the object from, `{ url, expiresAt }`, so a gated download
+does not stream through Core: the Add-on's route checks who may have it (`entitlements.check`) and then
+redirects (`302`, `Cache-Control: no-store`). `expiresInSeconds` is 60 to 3600 (`PHIS_SIGNED_DOWNLOAD_MIN_SECONDS`,
+`_MAX_SECONDS`), `disposition` `attachment` by default, `filename` (no path, quote or control character) what
+a browser saves it as, the key's last segment by default. It answers `null` for an object that is not there
+and wherever the storage cannot presign -- the Local storage, a Provider whose probe did not set
+`PresignedGet` -- and the Add-on then streams the object from `get` through its route as before. Core asks
+the Provider (`PhisMediaStorageAdapter.createDownloadUrl`, S3: a SigV4 query-signed `GET`) only on a Profile
+whose recorded probe set `PresignedGet`, and refuses at probe a Provider that declares the bit without the
+method (the probe is recorded as claiming nothing). An unverified hook is refused; no acting user is needed.
+
 `usage()` is what an Add-on may do with the figures: read them. It exists so a refusal can be explained
 before it happens rather than arriving as an error, and a vendor who can see they are at their limit
 does not file a bug about it.
@@ -1407,9 +1422,18 @@ put(table, ownerId, slot, contentType, bytes, fileName?)
                                  -> the finished file, from bytes the Add-on holds
 abandon(table, token)               -> gives an unredeemed reservation up
 list(table, ownerId, slot?)         -> the files of a row
+signedDownloadUrl(table, id, expiresInSeconds, disposition?, filename?)
+                                 -> a time-limited address of one file, or null
 remove(table, id)                   -> takes a file out of its slot, and the file with it
 usage()                             -> what the Space holds, reserves, and is allowed
 ```
+
+**Signed downloads.** `signedDownloadUrl` is `storage:v1`'s (above) for a file of the Add-on's slots, by
+`{ table, id }` (`PhisAddonAssetView.id`): for a slot whose `delivery` keeps it from the public, the
+Add-on's route checks who may have it and redirects. Reading the file is reading the row -- the slot's
+roles and the row's read authority apply as for `list`, and a job's system authority passes them as the
+Add-on's own. `null` for a file that is not there and where the file's storage cannot presign; the default
+file name is the one it was uploaded with.
 
 **The event.** When a file has finally arrived in a slot (`finalize`, `put`) or has been removed from it (`remove`),
 Core owes the owning Add-on `asset.changed` with the subject `{ kind: "asset", table, ownerId, slot }` (see
@@ -1975,9 +1999,19 @@ withdrawn for that reason; when the Add-on is switched on again, exactly those r
 and entries stay. A product the supplier left in `draft`, or the operator moved, is not touched. This runs
 in `phis addon site` and `phis addon reconcile`, the commands that switch an Add-on on and off.
 
+**The deliverer (phis-contracts 0.11).** `PhisProduct.deliverer` names the Add-on that claimed the product's
+delivery by reporting it first with a manifest that declares it delivers ([`entitlements:v1`](#entitlementsv1),
+Delivery), `null` where nobody did and the supplier reports; every reader sees it, and so does Accounting's
+directory (`GET /api/site/products` rows carry `deliverer`). Only staff release it -- Admin and Accountant with
+`POST /api/site/accounting/products/{id}/deliverer/release`, the operator with `phis product deliverer release`
+([CLI.md](docs/CLI.md#products)) -- with who released it logged; the column is
+`phis.products.deliverer_addon_id`. A product id is at most `PHIS_PRODUCT_ID_MAX` (255) characters as a whole:
+`isPhisProductId` refuses a longer one, and registering a product whose supplier id and key make one is
+refused, since no entitlement could hold it.
+
 **The event.** Core emits `product.changed` when a product is registered, changed (its description, its
 link -- another target, another label, or none -- and its gallery -- another picture or another order -- included), released, moved to
-another state, loses or regains its supplier, or has its attributes changed (not when a call changes
+another state, loses or regains its supplier, its deliverer claims or is released, or has its attributes changed (not when a call changes
 nothing, and not when a product is removed). The subject is typed, `{ kind: "product", productId }`, and
 carries no state; the handler reads the product through the capability. It goes to every enabled,
 configured Add-on of the Site that declares a handler for it, through the existing outbox, at least once.
@@ -2033,6 +2067,9 @@ supplier.
   after it (0 to 30, set from what was sold and by an applied change; phis-contracts 0.9);
   an ended subscription counts to the paid period's end and no longer. A renewal therefore needs no call, a late
   payment does not switch anything off at once, and a period that stays unpaid ends the entitlement by itself.
+  Under the collection mode `invoice` the open period's own grace counts too (`graceEndsAt`, from its invoice's
+  due date): the entry counts until the later of the paid end plus `graceDays` and that instant -- for the first
+  period, nothing paid yet, from the start until its grace ends (PAYMENTS.md 13.5).
   The entry's `endsAt` in an answer is the end of the latest paid period, without the grace; `state.until`
   is the instant the entry stops counting, so the period's end plus the grace while the subscription runs
   and the period's end once it has ended. During the grace an answer therefore carries `Entitled` with an
@@ -2058,19 +2095,51 @@ never stands without `Entitled`. Both are derived on every read, in the one quer
 Cancelling or resuming at the period end moves `Renews`, so it is announced as the other subscription changes
 are (`writePhisPaymentSubscription`).
 
-**Delivery.** `reportDelivery({ entryId, product, state, link? })` is a supplier's report on how far it
-delivered one entry -- `pending`, `delivered` or `failed` -- and where the person finds it. Only the supplier
-of `product` (the Add-on whose id is the product id's first half) reports, the seller included in "nobody
-else" (refused, `forbidden` in the message); `product` is the entry's own or a part of the bundle the entry is
-on, directly or through nested bundles (otherwise refused), so each part's supplier reports its own part. Any
-entry of the Site, of any source and standing; no acting user is needed, an unverified hook is refused. The
+**In the grace (phis-contracts 0.11).** `PhisEntitlementStateFlag.InGrace` is set exactly while the payment for
+the current period is overdue -- for every counting entry -- and `until` lies ahead: the answer counts by a grace
+alone. Overdue means past the paid end (`paidUntil`), except under the collection mode `invoice`, where it means
+past the due date of the open period's linked invoice, never before the paid end: a renewal invoice not yet
+issued or not yet due is not overdue, whatever its `dueDays` (`OVERDUE_SINCE_SQL`). A supplier that stops a service at the paid
+end (its own setting, D1) does so on it in its own system; Core never sets `Suspended` for an unpaid period --
+only an entry's own source sets it, on its own decision. Core emits `entitlement.changed` once per entry and paid
+period when the grace begins -- the job `entitlements.expire` marks the bound entry's `grace_event_at`, owed again
+once the overdue instant moved past it --, when a period paid during the grace clears the bit (the paid end moves,
+announced by `writePhisPaymentSubscription`), and when the grace ends unpaid (the ending, as before).
+
+**Replaced entries (phis-contracts 0.11).** `grant({ ..., replaces: { product, reference } })` records the entry of
+the same source the new one takes the place of -- the product a subscription moved from on an upgrade or a
+downgrade -- on the new entry (`PhisEntitlement.replaces`, `phis.entitlements.replaces_product` and
+`replaces_reference`) and nothing else: the old entry is not touched, and the source revokes it itself. It must
+name an entry this source has on the Site by that product and reference, whatever its standing, and not the
+entry being granted; a repeated grant answers the first entry whatever it names. A supplier reads a switch as
+one move from it (re-point a key, resize a service) rather than a deprovisioning and a provisioning.
+
+**Delivery.** `reportDelivery({ entryId, product, state, link? })` is the report on how far one entry is
+delivered -- `pending`, `delivered` or `failed` -- and where the person finds it, by the product's
+**deliverer**, else its supplier (D13, phis-contracts 0.11). A deliverer is an Add-on whose manifest declares
+`entitlements: { delivers: { reason } }` (one line of 1 to 300 characters, only with `entitlements:v1`): the first
+such Add-on that reports for a product claims it -- recorded as `PhisProduct.deliverer`, with `product.changed`,
+under the product's row lock in the report's own transaction -- and from then on every other Add-on, the
+supplier included, is refused (`forbidden` in the message). While nobody has claimed a product its supplier
+(the Add-on whose id is the product id's first half) reports and claims nothing by it, declaration or not; an
+Add-on that neither supplies the product nor declares that it delivers is refused, the seller included.
+Staff release a claim (`phis product deliverer release`), after which the supplier reports until the next
+declaring Add-on that reports claims it. Staff report and correct by hand through Core whatever the claim --
+a product no Add-on delivers, such as a domain registered by staff -- with
+`POST /api/site/accounting/entitlements/{entryId}/delivery` (Admin and Accountant, `{ product, state, link? }`) or
+`phis entitlement delivery` ([CLI.md](docs/CLI.md#entitlements)); they claim nothing, and the row records
+`@phis/server` as reporter and the acting person (`reported_by_user_id`: the signed-in Admin or Accountant; the
+operator at the shell is nobody's user). `product` is the entry's own
+or a part of the bundle the entry is on, directly or through nested bundles (otherwise refused), so each part
+is reported on its own. Any entry of the Site, of any source and standing; no acting user is needed, an
+unverified hook is refused. The
 `link` is `{ page, label }`: `page` a Page reference (a Module Page of the supplier usually; a Site Page must
 be one of this Site), never a Site path, and `label` 1 to 80 characters in the supplier's `sourceLocale`;
 absent or `null` removes one. A report replaces the previous one for that entry and product
 (`phis.entitlement_deliveries`); one that changes nothing writes and announces nothing; one that does is
 announced as `entitlement.changed` for the entry's subject and its own product only -- the bundle, for a part
 -- since a report changes no answer. Every entry answers `delivery`: one report per product, in product id
-order, empty until a supplier reports. A delivery never makes an entry count or stop counting. The answer is
+order, empty until somebody reports; `phis.entitlement_deliveries.reporter` keeps who did. A delivery never makes an entry count or stop counting. The answer is
 the entry as it now stands, or `null` for an entry id the Site does not have. A link is resolved to an
 address wherever it is drawn; Core keeps the reference.
 
@@ -2143,8 +2212,10 @@ event too, with the part as `product`: one event per subject and product and lis
 changed entries lead to it, the changed product first. That holds for every source of the event below. An ending is the one change nobody writes: the Core job `entitlements.expire`, every five minutes,
 marks each ended entry once and enqueues one event per subject and product. For a bound entry the job
 announces the expiry -- the period's end plus the grace, or the period's end for an ended subscription --
-once per expiry (a renewal that later runs out is owed again), and payments' own writes announce the two other
-changes: when a paid period is booked and when the subscription ends. Those two ride on the one place where
+once per expiry (a renewal that later runs out is owed again), and the beginning of its grace once per paid
+period (`InGrace`); payments' own writes announce the other changes: when a paid period is booked (which also
+clears `InGrace`), when the subscription ends, and when an invoice linked to an open period under `invoice`
+moves its grace. Those two ride on the one place where
 payments writes a subscription (`writePhisPaymentSubscription`) and change nothing of what payments does. A product that is locked or
 unlocked changes the answer without an entry changing; that is announced as `product.changed`, for that
 product only -- also when it is a bundle whose parts it changes, and when a bundle's `parts` are released.
@@ -2288,15 +2359,20 @@ Page's words are, by the same people, the same files and the same provider. `rec
 `@phis/server/billing:v1` (`@phis/contracts/billing`, `PhisBillingCapabilityV1`; owner, 2026-11-27): every
 billing document of the Site in one place -- the Provider's, archived by Core after a payment, and those
 Add-ons issue -- read by the access rules of PAYMENTS.md section 16. The capability: `list`, `get`, `open`,
-`issue`, `attachFile`, `void`, `setPaymentState`, `listSeries`. An unverified hook reaches none of it.
+`issue`, `readFile`, `attachFile`, `void`, `recordSettlement`, `writeOff`, `listSeries`. An unverified hook
+reaches none of it.
 
 - **Reading.** Without `subject`, `list` answers what the Add-on issued and what documents its own sales
   (`consumerAddonId`); `references` (at most 100) narrows to its own sales' references; with `subject` it
   answers that person's documents across issuers, and only for an acting person who is that subject or holds
   the Site role Admin or Accountant (otherwise it throws). Newest first, `limit` 1 to 100 (default 50), the
-  answer's `cursor` to go on. `get` answers `null` for a document the caller may not read. `open` answers a
-  signed address (300 seconds by default, at most 900) for an acting person who may open the document, and
-  throws for a document that is not `available`.
+  answer's `cursor` to go on. Every further filter narrows: `paymentStates`, `dueBefore`/`dueAfter`,
+  `issuedFrom`/`issuedTo`, `number` (exact), `correctsId` and `issuerAddonId` (overdue: `paymentStates: ["open",
+  "partially-paid"]` with `dueBefore` now). `get` answers `null` for a document the caller may not read. `open`
+  answers a signed address (300 seconds by default, at most 900) for an acting person who may open the
+  document, and throws for a document that is not `available`. `readFile` streams the stored file of an
+  `available` document to the Add-on that issued it or whose sale it documents, without an acting user;
+  `null` for anybody else and for a document without a file.
 - **Issuing.** The manifest states the kinds the Add-on issues, `billing: { issues: [...] }` (only with
   `billing:v1` required), and the Site's operator allows it as a source for some of them (`phis billing source
   allow --site <key> --addon <id> --kinds invoice,credit-note`); an Add-on issues for another Add-on's sales
@@ -2304,8 +2380,13 @@ Add-ons issue -- read by the access rules of PAYMENTS.md section 16. The capabil
   invoice, credit note or reminder, numbers it from the open series of the key it names, which must list the
   Add-on in its sources and the kind in its kinds. `listSeries` answers the open series it may number from.
   `attachFile` streams the PDF of a `pending` document once (size and sha256 checked); `void` withdraws one
-  still `pending`; `setPaymentState` is the issuer's, for an invoice or reminder. Every refusal throws a
-  `PhisBillingError` with its code.
+  still `pending`. The content is a full invoice's (PAYMENTS.md section 16, Content): a buyer with address on an
+  invoice, credit note and reminder, each line's `reference`, `kind` and `taxability`, payment terms with a
+  payment code checked by its scheme, and `payRoute`, the id of one of the issuer's own `GET` `site-user`
+  routes, which Core's Billing page links to with `?documentId=`. A reminder is its own document referring to
+  its invoice (`content.reminder`; its own lines only a fee or interest). `recordSettlement` and `writeOff` are
+  the issuer's; `paymentState` follows from them and is never set. `issuedBy` and `recordedBy` are only ever
+  the acting user's own subject. Every refusal throws a `PhisBillingError` with its code.
 - **The event.** `billing-document.changed` (`{ kind: "billing-document", documentId, reference, version }`,
   no state) reaches the document's source Add-on and, where different, its consumer Add-on, where they
   declare a handler.
@@ -2330,9 +2411,9 @@ reversed when money goes back. The capability: `listTaxProfiles`, `taxProfileFea
 
 ### `cdn:v1`
 
-The Site's CDN catalogue, read-only: `configured()`, `file(key)` and `files({ name?, limit? })`, each file as
-`PhisCdnFileV1` with its key, name, version, file name, size, SHA-256, content type, publication time,
-`url`, `storage`, `os` and `arch`. Bound to the Site of the call; nothing in it depends on who asks, so a
+The Site's CDN catalogue, read-only: `configured()`, `file(key)`, `files({ name?, limit? })` and
+`filesPage({ name?, limit?, cursor? })`, each file as `PhisCdnFileV1` with its key, name, version, file
+name, size, SHA-256, content type, publication time, `url`, `storage`, `os`, `arch` and `flags`. Bound to the Site of the call; nothing in it depends on who asks, so a
 public hook may read it.
 
 Copies and links are read alike. `storage: "cdn"` is a file Core holds in the bucket, its `url` the CDN's
@@ -2342,7 +2423,12 @@ nobody stated them.
 
 A Site without a CDN is not an error: `configured()` is false and the reads answer empty, so an Add-on can
 offer CDN files wherever the operator set one up. A withdrawn file is not listed and reads as null. `files`
-is ordered by name, newest first within a name, and capped at 500. Writing is not `cdn:v1`'s: it is
+is ordered by name, newest first within a name, and capped at 500, cut without saying so; `filesPage` reads
+the same order a page at a time (`limit` 100 by default, at most `PHIS_CDN_FILES_PAGE_MAX` 500) and answers
+`{ files, cursor }`, the cursor opaque and `null` on the last page, so a public listing passes it on rather
+than stopping at one page. Everything `cdn:v1` lists is public at its `url`: `PhisCdnFileFlag.Private` is
+reserved for a later, opt-in tier of gated files, Core sets it on no file and every file answers `flags: 0`;
+a listing an Add-on hands to the public skips a `Private` file whatever it was given. Writing is not `cdn:v1`'s: it is
 [`cdn-publish:v1`](#cdn-publishv1), so being able to read the catalogue is not being able to publish under
 the Site's name. What a CDN is and how it is run is [GROUPS_AND_STORAGE.md](./GROUPS_AND_STORAGE.md#a-sites-cdn).
 
@@ -2485,7 +2571,7 @@ consent for it (owner, 2026-11-24): the Add-on that sends a circular will hold i
 name them, and Core will add the footer and the headers it owes and skip whoever left the occasion
 ([design/NOTIFICATIONS.md](./design/NOTIFICATIONS.md) section 9).
 
-**Two recipients.** `{ kind: "user", userId, locale? }` is a member of this Site, named by id: the
+**Three recipients.** `{ kind: "user", userId, locale? }` is a member of this Site, named by id: the
 address is resolved when the row is drained, so a corrected address is used and a membership that is gone
 takes the message with it; somebody who is not a member of this Site is refused before anything is
 written. `{ kind: "contact", address, locale, name? }` is a person who has no account here and gave the
@@ -2493,7 +2579,12 @@ Add-on their address for exactly this purpose -- a guest who placed an order, so
 form. It is the one place an Add-on hands Core an address, and the rule of [ADDON_HOWTO.md](./ADDON_HOWTO.md)
 §4 still holds in the direction that matters: the Add-on never *obtains* an address from Core. The
 address sits on the outbox row only while the message is owed and is cleared with the other parameters
-once it is settled; `locale` is required because there is no profile to ask.
+once it is settled; `locale` is required because there is no profile to ask. `{ kind: "subject", subject,
+locale? }` is a person named by their entitlement subject (`entitlements:v1`), which is all an event handler
+knows of a buyer: Core turns it into the member it stands for and writes to them as to a `user`, so the
+Add-on never learns the user id or the address. A subject that stands for nobody on this Site any more --
+gone, no longer a member -- is not written to, and the call answers `{ notificationId: null }`, as for a
+repeat, because a handler cannot know beforehand.
 
 **Parameters are values about the event, never about the person.** A `text` parameter is inserted as
 written, escaped where it lands. A `path` parameter is a Site-relative path (`/shop/order/1234`) that

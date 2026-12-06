@@ -106,4 +106,10 @@ describe("recording a profile per pricing policy", () => {
   it("answers no mode without a recording of the policy", () => {
     expect(choosePhisPaymentCollection(null, { basis: "final", tax: "none" }, { unit: "month", count: 1 }, ["automatic"])).toBeNull();
   });
+
+  it("answers invoice last, only where the consumer lists it, for every interval and without a recording", () => {
+    const every = { units: ["day", "week", "month", "year"], maxDays: null };
+    expect(choosePhisPaymentCollection(null, { basis: "final", tax: "none" }, { unit: "year", count: 5 }, ["invoice"])).toEqual({ mode: "invoice", features: every });
+    expect(choosePhisPaymentCollection(null, { basis: "net", tax: "stated" }, { unit: "day", count: 1 }, ["automatic", "payment-request"])).toBeNull();
+  });
 });

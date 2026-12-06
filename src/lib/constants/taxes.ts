@@ -57,6 +57,8 @@ export const PHIS_TAX_RATES_CHECK_NOW_SECONDS = 10 * 60;
 /** The most pairs one `reportRates` call is asked about; more are asked in further calls. */
 export const PHIS_TAX_RATES_REPORT_BATCH = 400;
 export const PHIS_TAX_LABEL_LENGTH = 40;
+/** A seller's tax id as printed (a registration's `taxId`), at most this many characters. */
+export const PHIS_TAX_PRINTED_ID_LENGTH = 64;
 /** The most rows a preset may hand over for one import. */
 export const PHIS_TAX_PRESET_MAX_ROWS = 2_000;
 /** Operations a tax service left open, asked again per run of `taxes.operations.recover`. */

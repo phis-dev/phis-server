@@ -7,12 +7,21 @@ import { getPhisAddonInstalledManifest } from "@/lib/addons/installed";
 import { listBillingListenersOf } from "@/lib/addons/commerce-listeners";
 import {
   attachPhisBillingFile, getPhisBillingDocumentFor, issuePhisBillingDocument, listPhisBillingDocumentsFor, listPhisBillingSeriesRecords,
-  openPhisBillingDocument, setPhisBillingPaymentState, voidPhisBillingDocument, type PhisBillingActor,
+  openPhisBillingDocument, readPhisBillingDocumentFile, recordPhisBillingSettlement, voidPhisBillingDocument, writeOffPhisBillingDocument,
+  type PhisBillingActor,
 } from "./documents.ts";
 import { PhisBillingError } from "./validation.ts";
 
 /** The enabled Add-ons that declare a handler for `billing-document.changed`. */
 export const listPhisBillingListeners = (): string[] => listBillingListenersOf(getPhisAddonInstalledManifest());
+
+/**
+ * The routes a document of this issuer may name as where it is paid online (`content.payment.payRoute`): its
+ * own `GET` routes for a signed-in person (`auth: "site-user"`).
+ */
+export function phisBillingPayRoutesOf(manifest: Pick<PhisAddonManifestV1, "apiRoutes">): string[] {
+  return (manifest.apiRoutes ?? []).filter(route => route.method === "GET" && route.auth === "site-user").map(route => route.id);
+}
 
 /** The installed Add-ons whose manifest declares that they issue documents: the only ones a series may name. */
 export function listPhisBillingIssuers(): string[] {
@@ -47,10 +56,13 @@ export function buildPhisAddonBillingCapability(input: {
     issue: guard("issue", (document) => issuePhisBillingDocument(actor, document, {
       declaredKinds,
       mayIssueFor: (consumerAddonId) => getPhisAddonInstalledManifest()[consumerAddonId]?.manifest.billing?.issuedBy?.includes(addonId) === true,
+      payRoutes: phisBillingPayRoutesOf(input.manifest),
     })),
+    readFile: guard("readFile", (documentId) => readPhisBillingDocumentFile(actor, documentId)),
     attachFile: guard("attachFile", (file) => attachPhisBillingFile(actor, file)),
     void: guard("void", (query) => voidPhisBillingDocument(actor, query)),
-    setPaymentState: guard("setPaymentState", (query) => setPhisBillingPaymentState(actor, query)),
+    recordSettlement: guard("recordSettlement", (query) => recordPhisBillingSettlement(actor, query)),
+    writeOff: guard("writeOff", (query) => writeOffPhisBillingDocument(actor, query)),
     listSeries: guard("listSeries", () => listPhisBillingSeriesRecords(input.siteId, { open: true, source: addonId })),
   } satisfies PhisBillingCapabilityV1);
 }

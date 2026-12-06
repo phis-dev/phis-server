@@ -29,7 +29,7 @@ import {
 } from "./entitlements.mts";
 import { createPhiPageReference, type PhiPageReference } from "@phis/contracts/references";
 import { moveProductsAsOperator, registerProduct, setProductState } from "./products.mts";
-import { normalizePhisProductDraft } from "../lib/addons/product-draft.ts";
+import { normalizePhisProductDraft, splitPhisProductId } from "../lib/addons/product-draft.ts";
 
 const configured = process.env.PHIS_PG_TEST === "1";
 
@@ -356,7 +356,8 @@ describe.skipIf(!configured)("entitlements through bundles", () => {
     await clearOutbox();
     const page = createPhiPageReference({ kind: "module", ownerModuleId: "@pgtest/bundle-parts", presetKey: "licences" }) as PhiPageReference;
     const report = (input: { product: PhisProductId; state: "pending" | "delivered" | "failed"; link?: { page: PhiPageReference; label: string } | null; entryId?: number }) =>
-      reportEntitlementDelivery(pool, { siteId: site.id, entryId: input.entryId ?? entry.id, product: input.product, state: input.state, link: input.link ?? null, listeners: [LISTENER] });
+      reportEntitlementDelivery(pool, { siteId: site.id, entryId: input.entryId ?? entry.id, product: input.product, state: input.state, link: input.link ?? null,
+        reporter: { kind: "addon", addonId: splitPhisProductId(input.product).supplier, declaresDelivery: false }, listeners: [LISTENER], productListeners: [] });
 
     const pending = await report({ product: part, state: "pending" });
     expect(pending).toMatchObject({ id: entry.id, delivery: [{ product: part, state: "pending", link: null }] });

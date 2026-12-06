@@ -443,11 +443,13 @@ the runtime file is restored. Refuses when an override with a `sourceLocale` alr
 key. Then creates the configured directories that are missing, as `phis install` does; one that cannot
 be made or is wrong is a warning (JSON `directoryProblems`), and the Site stays created.
 
-### `phis site set --key <site key> [--name] [--hostname] [--public-base-url] [--support-email] [--time-zone] [--users-access-log-days] [--billing-quota-bytes] [--billing-quota-objects]`
+### `phis site set --key <site key> [--name] [--hostname] [--public-base-url] [--support-email] [--time-zone] [--users-access-log-days] [--billing-quota-bytes] [--billing-quota-objects] [--billing-retention-years]`
 
 Updates the given fields; at least one is required. `--billing-quota-bytes <n|none>` and
 `--billing-quota-objects <n|none>` set the ceiling of Core's private billing store on the Site (PAYMENTS.md,
-section 16; none by default, `none` lifts it). The Site-wide `--entitlement-grace-days` is gone with
+section 16; none by default, `none` lifts it). `--billing-retention-years <1-30>` sets the Site's retention
+period of billing documents (default 10; 8 for a German Site): a document is kept until the end of its issue
+year plus this period, fixed when it is issued, so a change applies to documents issued afterwards. The Site-wide `--entitlement-grace-days` is gone with
 phis-contracts 0.9: every subscription carries its own grace. Also rewrites the mail sender
 (`no-reply@<hostname>`), the sender name and the contact recipient from the resulting values.
 
@@ -1719,13 +1721,21 @@ phis product release --site demo --product @acme/licenses:pro
 phis product lock --site demo --product @acme/licenses:pro
 phis product unlock --site demo --product @acme/licenses:pro
 phis product withdraw --site demo (--product @acme/licenses:pro | --supplier @acme/licenses | --publisher <reference>)
+phis product deliverer release --site demo --product @acme/licenses:pro
 ```
 
 - `list` shows every product of the Site in every state, one line each: id, state, type, title, publisher,
   and whether it is released, has terms pending release, or has a supplier that is switched off. `--state`
   takes one or several of `draft`, `active`, `withdrawn`, `locked`. `--unreleased` shows what waits for the
   operator: publisher's products not yet released, and released ones with pending terms.
-- `show` prints one product with its terms (sale, free, whether an account is required, parts), pending terms and which Add-ons attached attributes.
+- `show` prints one product with its terms (sale, free, whether an account is required, parts), pending terms,
+  its deliverer and which Add-ons attached attributes. `list` names a product's deliverer (`delivered by
+  @acme/keys`) where one claimed it.
+- `deliverer release` releases the claim an Add-on made on the product's delivery by reporting it first with a
+  manifest that declares it delivers (`PhisProduct.deliverer`, [`entitlements:v1`](../SERVER_ADDONS.md#entitlementsv1)):
+  the supplier reports again until the next declaring Add-on that reports claims it; the reports made stay.
+  It owes `product.changed`; a product nobody claimed is answered `No change`. Admin and Accountant do the same
+  in Accounting (`POST /api/site/accounting/products/{id}/deliverer/release`, docs/API.md).
 - `release` releases a publisher's product, or applies the pending terms of a released one; the Site's own
   product needs none and the command says so. A product cannot be `active` before it is released.
 - `lock` stops every entitlement entry for the product from counting while it is locked -- a locked bundle
@@ -1755,6 +1765,8 @@ phis entitlement list --site demo --user 42 [--product @acme/licenses:pro]
 phis entitlement grant --site demo --user 42 --product @acme/licenses:pro --reference support-case-17 \
   [--ends 2027-01-01T00:00:00Z] [--quantity 3]
 phis entitlement revoke --site demo --product @acme/licenses:pro --reference support-case-17
+phis entitlement delivery --site demo --entry 1234 --product @acme/domains:ch --state delivered \
+  [--page <Page reference> --label "Your domains"]
 ```
 
 - `source allow` allows an installed Add-on to write entitlements, for every product (`--all-products`) or
@@ -1765,7 +1777,8 @@ phis entitlement revoke --site demo --product @acme/licenses:pro --reference sup
 - `list` shows one user's entries on the Site, every source's: product, source, reference, start and end
   (for an entry bound to a subscription, the end of its latest paid period, and the subscription's id),
   quantity, flags and its standing now (`valid`, `not-started`, `ended`, `revoked`, `suspended`,
-  `product-locked` -- the last while its product is locked or gone). A
+  `product-locked` -- the last while its product is locked or gone), the entry it replaces, its delivery
+  reports, and its entry id (what `delivery` takes). A
   user id that names no account is refused with `No such user at <site>.` (exit code 1, like the other
   not-found answers), and `list` leaves no subject behind for it. More than 500 entries are refused, never
   cut: name one `--product`.
@@ -1774,6 +1787,14 @@ phis entitlement revoke --site demo --product @acme/licenses:pro --reference sup
   product must exist and be `active`, `--quantity` is required exactly when the product is counted, and
   `--ends` must be an ISO instant in the future. The operator's entry is never bound to a subscription; that is a source's own. Granting the same `--reference` again answers the first
   entry and writes nothing. `revoke` revokes the `@phis/server` entry of that product and reference.
+- `delivery` reports by hand how far one entry is delivered (`pending`, `delivered`, `failed`) for its own
+  product or a part of the bundle it is on: a product no Add-on delivers -- a domain registered by staff -- or a
+  correction of what an Add-on reported. Staff report whatever Add-on claimed the product, and claim nothing;
+  the row records `@phis/server` as reporter and no user (the operator at the shell). `--page` and `--label`
+  together set the link the person finds it at (a Page reference, never a Site path; a Site Page must be one of
+  this Site), and a report without them removes the link. It owes `entitlement.changed` where it changed
+  something. The entry id is the one `list` answers. Admin and Accountant report the same in Accounting
+  (`POST /api/site/accounting/entitlements/{entryId}/delivery`), recorded as themselves.
 
 ## Billing
 

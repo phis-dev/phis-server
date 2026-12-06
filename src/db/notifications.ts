@@ -155,6 +155,18 @@ export async function enqueuePhiNotificationWithDb(
   return rows[0]?.id ?? null;
 }
 
+/**
+ * The member an entitlement subject stands for on a Site (`notifications:v1` recipient `subject`); `null`
+ * where it stands for nobody here any more. Read, never created: a subject is made by whoever needed it.
+ */
+export async function findPhiNotificationSubjectUser(siteId: number, subject: string): Promise<number | null> {
+  const { rows } = await getPool().query<{ user_id: number }>(
+    "SELECT user_id FROM phis.entitlement_subjects WHERE site_id = $1 AND reference = $2",
+    [siteId, subject],
+  );
+  return rows[0]?.user_id ?? null;
+}
+
 export async function enqueuePhiNotification(input: {
   siteId: number;
   occasion: string;

@@ -290,11 +290,20 @@ export class PhisTaxEngine implements PhisTaxesCapabilityV1 {
     let binding: PhisPaymentProviderBinding;
     try { binding = validatePhisTaxProviderBinding(answer.binding); }
     catch { throw new PhisTaxError("provider_unavailable", "The tax service answered no binding."); }
+    const calculated = validatePhisTaxProviderLines(answer.lines, lines, input.basis);
+    /*
+     * Who sells is the profile's home country, with the tax id the service declared for its registration where it
+     * declared one (`registrations[].taxId`): the single jurisdiction taxed, else the home one -- the rule of the
+     * rates engine. A line's tax is named as the service names it, else `Tax`.
+     */
+    const active = (jurisdiction: string) => profile.features!.registrations.find(entry => entry.jurisdiction === jurisdiction && entry.activeFrom <= taxDate
+      && (entry.expiresAt === null || entry.expiresAt >= taxDate));
+    const taxed = [...new Set(calculated.filter(line => line.taxability === "taxable" && line.jurisdiction !== null).map(line => line.jurisdiction!))];
+    const sellerTaxId = (taxed.length === 1 ? active(taxed[0]!)?.taxId : null) ?? active(profile.homeCountry)?.taxId ?? null;
     return {
-      lines: validatePhisTaxProviderLines(answer.lines, lines, input.basis), rateIds: null, binding,
-      // Who sells is the profile's home country; a tax service names no printed tax id of the seller (TAXES.md section 20, open).
-      seller: { country: profile.homeCountry, taxId: null },
-      labelOf: () => PHIS_TAX_SERVICE_ADDITION_LABEL,
+      lines: calculated, rateIds: null, binding,
+      seller: { country: profile.homeCountry, taxId: sellerTaxId },
+      labelOf: (line: PhisTaxCalculationLine) => line.label ?? PHIS_TAX_SERVICE_ADDITION_LABEL,
       expiresAt: validatePhisTaxProviderExpiry(answer.expiresAt, profile.features!.calculationSeconds, this.now()),
     };
   }

@@ -1,7 +1,7 @@
 import { describe, expect, it } from "vitest";
 
 import {
-  addPhisPaymentIntervals, nextPhisPaymentDunningAttempt, phisPaymentUnusedShare, validatePhisPaymentDays,
+  addPhisPaymentIntervals, nextPhisPaymentDunningAttempt, phisInvoicePeriodDueAt, phisPaymentUnusedShare, validatePhisPaymentDays, validatePhisPaymentDueDays,
   validatePhisPaymentDunningPolicy, validatePhisPaymentInterval,
 } from "./schedule.ts";
 
@@ -88,6 +88,25 @@ describe("lead and grace", () => {
       expect(() => validatePhisPaymentDays(days, interval, 30)).toThrow();
     }
     expect(validatePhisPaymentDays(27, { unit: "month", count: 1 }, 30)).toBe(27);
+  });
+});
+
+describe("the invoice term under invoice", () => {
+  it("is whole days from 0 to 90, whatever the interval", () => {
+    for (const days of [0, 45, 90]) expect(validatePhisPaymentDueDays(days)).toBe(days);
+    for (const days of [-1, 91, 1.5, "30", null, undefined]) expect(() => validatePhisPaymentDueDays(days)).toThrow();
+  });
+
+  it("makes a period overdue at its invoice's due date, never before its start, and never without an invoice", () => {
+    const period = { startsAt: "2027-01-01T00:00:00.000Z", graceEndsAt: "2027-02-04T00:00:00.000Z", documentId: "doc" };
+    // The grace counts from the due date: 14 days of it before 4 February is 21 January.
+    expect(iso(phisInvoicePeriodDueAt(period, 14))).toBe("2027-01-21T00:00:00.000Z");
+    // An invoice due before the period starts is overdue from the start.
+    expect(iso(phisInvoicePeriodDueAt({ ...period, graceEndsAt: "2027-01-10T00:00:00.000Z" }, 14))).toBe("2027-01-01T00:00:00.000Z");
+    expect(phisInvoicePeriodDueAt({ ...period, documentId: null }, 14)).toBeNull();
+    // A period still paid is not overdue: never before the paid end.
+    expect(iso(phisInvoicePeriodDueAt(period, 14, "2027-01-25T00:00:00.000Z"))).toBe("2027-01-25T00:00:00.000Z");
+    expect(iso(phisInvoicePeriodDueAt(period, 14, "2027-01-01T00:00:00.000Z"))).toBe("2027-01-21T00:00:00.000Z");
   });
 });
 

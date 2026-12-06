@@ -578,6 +578,7 @@ export function buildPhisAddonCapabilities(input: {
         siteId,
         siteKey,
         readMaxObjectBytes: async () => (await ensureSiteMediaConfig(siteId)).maxObjectBytes,
+        unauthenticated: input.unauthenticated === true && input.systemAuthority !== true,
       });
     }
     if (required.includes(PHIS_CORE_CAPABILITIES.assets)) {
@@ -603,6 +604,7 @@ export function buildPhisAddonCapabilities(input: {
         // lifecycle and therefore one address it can be delivered to.
         proxyUploadUrl: ({ token }) => `/api/site/media/uploads/${token}`,
         announcesChanges: (input.manifest.eventHandlers ?? []).some((handler) => handler.event === PHIS_ADDON_EVENTS.assetChanged),
+        unauthenticated: input.unauthenticated === true && input.systemAuthority !== true,
       });
     }
     if (required.includes(PHIS_CORE_CAPABILITIES.secrets)) {

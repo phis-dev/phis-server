@@ -80,7 +80,7 @@ describe("core capability deliverability", () => {
     expect(capabilities.paymentNotifications).toBeUndefined();
     expect(Object.keys(capabilities.payments!).sort()).toEqual(["listProfiles", "listMethods", "profileFeatures", "refreshProfileFeatures", "chooseCollection", "create", "get", "listPayments", "getOperation", "getRefund", "complete", "refresh", "capture", "cancel", "refund",
       "getStoredMethod", "listStoredMethods", "removeStoredMethod", "createSubscription", "getSubscription", "listSubscriptionPeriods",
-      "cancelSubscription", "resumeSubscription", "settleSubscription", "replaceSubscriptionMethod",
+      "cancelSubscription", "resumeSubscription", "settleSubscription", "settlePeriodByDocument", "replaceSubscriptionMethod",
       "setupMethod", "refreshStoredMethod", "changeSubscriptionPrice", "previewSubscriptionChange", "changeSubscription", "cancelSubscriptionChange",
       "listSubscriptionChanges", "subscriptionCredit", "listSettlements"].sort());
     expect(isPhisAddonCapabilityDeliverable(PHIS_CORE_CAPABILITIES.payments)).toBe(true);

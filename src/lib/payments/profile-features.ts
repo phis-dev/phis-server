@@ -155,9 +155,18 @@ export function readPhisPaymentProfileFeatures(profile: Pick<PhisPaymentProfile,
 const COLLECTION_ORDER: readonly PhisPaymentCollectionMode[] = ["automatic", "provider-managed", "payment-request"];
 
 /**
+ * What `invoice` runs: every unit, no limit beyond Core's own. It needs no Provider, so no recording declares
+ * it; `chooseCollection` answers it for every interval, and last.
+ */
+export const PHIS_PAYMENT_INVOICE_COLLECTION_FEATURES: PhisPaymentIntervalFeatures = Object.freeze({
+  units: Object.freeze(["day", "week", "month", "year"] as const), maxDays: null,
+});
+
+/**
  * The first mode in Core's order that the consumer allows and the recording declares for the interval's
- * unit and length under the policy of `pricing`; `null` where none. `provider-managed` is never answered
- * until it is built.
+ * unit and length under the policy of `pricing`, and then `invoice` where the consumer lists it, which
+ * needs no Provider and so no recording; `null` where none. `provider-managed` is never answered until it
+ * is built.
  */
 export function choosePhisPaymentCollection(
   recording: PhisPaymentProfileFeatures | null,
@@ -166,12 +175,12 @@ export function choosePhisPaymentCollection(
   modes: readonly PhisPaymentCollectionMode[],
 ): { mode: PhisPaymentCollectionMode; features: PhisPaymentIntervalFeatures } | null {
   const policy = recording?.policies.find(entry => entry.basis === pricing.basis && entry.tax === pricing.tax);
-  if (!policy?.collection) return null;
-  for (const mode of COLLECTION_ORDER) {
+  for (const mode of policy?.collection ? COLLECTION_ORDER : []) {
     if (!modes.includes(mode) || mode === "provider-managed") continue;
-    const features = mode === "automatic" ? policy.collection.automatic : policy.collection.paymentRequest;
+    const features = mode === "automatic" ? policy!.collection!.automatic : policy!.collection!.paymentRequest;
     if (phisPaymentIntervalFits(features, interval)) return { mode, features: structuredClone(features!) };
   }
+  if (modes.includes("invoice")) return { mode: "invoice", features: { units: [...PHIS_PAYMENT_INVOICE_COLLECTION_FEATURES.units], maxDays: null } };
   return null;
 }
 

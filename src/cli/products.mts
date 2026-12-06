@@ -2,7 +2,7 @@ import type { Pool } from "pg";
 
 import { PhisProductFlag, type PhisProductId, type PhisProductState } from "@phis/contracts/products";
 
-import { listProducts, moveProductsAsOperator, readProduct, releaseProduct, type PhisStoredProduct as PhisProduct } from "../db/products.mts";
+import { listProducts, moveProductsAsOperator, readProduct, releaseProduct, releaseProductDeliverer, type PhisStoredProduct as PhisProduct } from "../db/products.mts";
 import { listProductListenersOf, type PhisInstalledManifestEntries } from "../lib/addons/commerce-listeners.ts";
 import { isPhisProductId } from "../lib/addons/product-draft.ts";
 import { PHIS_ADDON_ID_PATTERN } from "../lib/addons/schema-name.ts";
@@ -10,7 +10,7 @@ import { readAddonDesiredState } from "./addons.mts";
 
 type Flags = Map<string, string | boolean>;
 
-const USAGE = "Use product list, show, release, lock, unlock or withdraw.";
+const USAGE = "Use product list, show, release, lock, unlock, withdraw or deliverer release.";
 const STATES: readonly PhisProductState[] = ["draft", "active", "withdrawn", "locked"];
 
 function flag(flags: Flags, key: string) {
@@ -40,6 +40,7 @@ function describeProduct(product: PhisProduct) {
     (product.flags & PhisProductFlag.Released) !== 0 ? "released" : "not released",
     ...(product.pendingTerms ? ["terms pending release"] : []),
     ...((product.flags & PhisProductFlag.Supplied) !== 0 ? [] : ["supplier off"]),
+    ...(product.deliverer ? [`delivered by ${product.deliverer}`] : []),
   ];
   return `${product.id}  ${product.state}  ${product.type}  "${product.title}"  publisher ${product.publisher ?? "-"}  ${notes.join(", ")}`;
 }
@@ -59,6 +60,7 @@ function showProduct(product: PhisProduct) {
     `  summary    ${product.summary || "-"}`,
     `  type       ${product.type}${(product.flags & PhisProductFlag.Counted) !== 0 ? ", counted" : ""}`,
     `  supplier   ${product.supplier} (${(product.flags & PhisProductFlag.Supplied) !== 0 ? "switched on for the Site" : "switched off"})`,
+    `  deliverer  ${product.deliverer ?? "- (the supplier reports delivery)"}`,
     `  publisher  ${product.publisher ?? "- (the Site's own)"}  ${(product.flags & PhisProductFlag.Released) !== 0 ? "released" : "not released"}`,
     `  image      ${product.imageAssetId === null ? "-" : `Asset ${product.imageAssetId}`}`,
     `  icon       ${product.iconAssetId === null ? "-" : `Asset ${product.iconAssetId}`}`,
@@ -77,7 +79,7 @@ export async function runPhisProductCommand(root: string, pool: Pool, words: rea
   const addons = readAddonDesiredState(root).addons;
   const entries: PhisInstalledManifestEntries = Object.fromEntries(addons.map((a) => [a.addonId, { flags: a.flags, manifest: a.manifest }]));
   const listeners = listProductListenersOf(entries);
-  const [command] = words;
+  const [command, subcommand] = words;
 
   if (command === "list") {
     const supplier = optionalFlag(flags, "supplier");
@@ -128,6 +130,22 @@ export async function runPhisProductCommand(root: string, pool: Pool, words: rea
       data: { site: selectedSite.key, moved },
       lines: [command === "lock" ? `Locked ${id}. No entry for it counts while it is locked.`
         : `Unlocked ${id}; it is withdrawn now, because the state before the lock is not kept. Its supplier can move it on.`],
+    };
+  }
+
+  /*
+   * Staff release a product's delivery claim (D13): the Add-on that claimed it by reporting first no longer
+   * reports for it, and the supplier does again until the next declaring Add-on that reports claims it.
+   */
+  if (command === "deliverer") {
+    if (subcommand !== "release") throw new Error(USAGE);
+    const id = productId(flags);
+    const released = await releaseProductDeliverer(pool, { siteId: selectedSite.id, productId: id, listeners });
+    if (released === undefined) throw new Error(`${selectedSite.key} has no product ${id}.`);
+    return {
+      data: { site: selectedSite.key, product: id, released },
+      lines: [released === null ? `No change: no Add-on has claimed the delivery of ${id}; its supplier reports.`
+        : `Released ${released}'s claim on the delivery of ${id}; its supplier reports until the next declaring Add-on that reports claims it.`],
     };
   }
 

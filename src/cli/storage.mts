@@ -8,6 +8,7 @@ import type { PhisMediaStorageAdapter, PhisMediaStorageProbe, PhisMediaStoragePr
 
 import { loadInstalledAddonRuntime, readAddonDesiredState } from "./addons.mts";
 import { checkPhisStorageProviderReadiness } from "../lib/media-storage-readiness.ts";
+import { assertPhisMediaStorageProbeHonest, phisMediaStorageFailedProbe } from "../lib/media-storage-probe-check.ts";
 import { PhiMediaStorageProfileFlags } from "../lib/constants/media.ts";
 import { PHIS_SERVICE_KINDS } from "../lib/addons/core-services.ts";
 import {
@@ -298,14 +299,14 @@ async function resolveProbeAdapter(
   config: Record<string, unknown>,
   secretReference: string | null,
   readSecret: StorageSecretReader,
-): Promise<Pick<PhisMediaStorageAdapter, "probeCapabilities">> {
+): Promise<Pick<PhisMediaStorageAdapter, "probeCapabilities" | "createDownloadUrl">> {
   const adapter = await resolveProviderAdapter(root, providerId, config, secretReference, readSecret);
   if (!adapter || typeof (adapter as { probeCapabilities?: unknown }).probeCapabilities !== "function") {
     throw new Error(
       `${providerId} does not offer a capability probe. Rebuild the Add-on against the current contract.`,
     );
   }
-  return adapter as unknown as Pick<PhisMediaStorageAdapter, "probeCapabilities">;
+  return adapter as unknown as Pick<PhisMediaStorageAdapter, "probeCapabilities" | "createDownloadUrl">;
 }
 
 /**
@@ -449,17 +450,11 @@ export async function probeOneStorageProfile(
     const adapter = await resolveProbeAdapter(
       root, profile.providerId, profile.config, profile.secretReference, readSecret,
     );
-    probe = await adapter.probeCapabilities();
+    probe = assertPhisMediaStorageProbeHonest(await adapter.probeCapabilities(), adapter);
   } catch (error) {
-    // A Provider that cannot be built or refuses outright is an answer, and the operator wants it
-    // recorded next to the ones that answered rather than losing the whole run to it.
-    probe = {
-      flags: 0,
-      verifiedAlgorithms: [],
-      findings: [`The Provider could not be reached: ${
-        error instanceof Error ? error.message.trim() : "no reason given"
-      }`],
-    };
+    // A Provider that cannot be built, refuses outright, or claims what it does not implement is an
+    // answer, and the operator wants it recorded next to the ones that answered rather than losing the run.
+    probe = phisMediaStorageFailedProbe(error);
   }
 
   // The digest this Profile will record, settled here rather than per upload: duplicate detection

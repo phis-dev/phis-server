@@ -154,7 +154,7 @@ function termsInForce(row: Pick<ProductRow, "sale" | "referral_url" | "flags" | 
  * and an address of a variant needs the Asset's content type and variant version beside the revision.
  */
 const PRODUCT_COLUMNS = `p.id, p.supplier_addon_id, p.key, p.publisher, p.type, p.title, p.summary, p.description, p.source_locale, p.image_asset_id,
-  p.icon_asset_id, p.sale, p.referral_url, p.state, p.flags, p.parts, p.pending_terms, p.version, p.created_at, p.updated_at,
+  p.icon_asset_id, p.sale, p.referral_url, p.state, p.flags, p.parts, p.pending_terms, p.deliverer_addon_id, p.version, p.created_at, p.updated_at,
   ${suppliedSql("p")} AS supplied,
   image.delivery_revision AS image_media_revision, image.variant_version AS image_media_variant_version,
   image.content_type AS image_media_content_type,
@@ -203,6 +203,7 @@ type ProductRow = {
   flags: number;
   parts: string[];
   pending_terms: PhisProductReleasedTerms | null;
+  deliverer_addon_id: string | null;
   version: number;
   created_at: Date;
   updated_at: Date;
@@ -234,6 +235,7 @@ function mapProduct(
     id: `${row.supplier_addon_id}:${row.key}` as PhisProductId,
     rowId: row.id,
     supplier: row.supplier_addon_id,
+    deliverer: row.deliverer_addon_id,
     publisher: row.publisher,
     type: row.type,
     title: row.title,
@@ -826,6 +828,58 @@ export async function registerProduct(pool: Pool, input: {
     if (!sameLink(row, draft.link)) await writeLink(client, siteId, row.id, draft.link);
     await enqueueProductChanged(client, { siteId, recipients: input.listeners, productId: id });
     return { product: (await readProduct(client, siteId, id))!, outcome: "updated" as const };
+  });
+}
+
+/**
+ * Whether the product exists on the Site, and the Add-on that claimed its delivery (`PhisProduct.deliverer`);
+ * `lock` takes the product's row lock, under which a claim is decided.
+ */
+export async function readProductDeliverer(db: DbQueryable, siteId: number, id: PhisProductId, lock = false): Promise<{ exists: boolean; claimedBy: string | null }> {
+  const { supplier, key } = splitPhisProductId(id);
+  const { rows } = await db.query<{ deliverer_addon_id: string | null }>(
+    `SELECT deliverer_addon_id FROM phis.products WHERE site_id = $1 AND supplier_addon_id = $2 AND key = $3${lock ? " FOR UPDATE" : ""}`,
+    [siteId, supplier, key],
+  );
+  return { exists: rows.length > 0, claimedBy: rows[0]?.deliverer_addon_id ?? null };
+}
+
+/**
+ * Records `addonId` as the deliverer of an unclaimed product (`entitlements:v1` `reportDelivery`): its first
+ * report claims it. In the caller's transaction, which holds the product's row lock and decided the claim;
+ * owes `product.changed`, as any change of the product does.
+ */
+export async function claimProductDeliverer(db: DbQueryable, input: {
+  siteId: number; supplier: string; key: string; addonId: string; listeners: readonly string[];
+}) {
+  const { rowCount } = await db.query(
+    `UPDATE phis.products SET deliverer_addon_id = $4, version = version + 1, updated_at = NOW()
+     WHERE site_id = $1 AND supplier_addon_id = $2 AND key = $3 AND deliverer_addon_id IS NULL`,
+    [input.siteId, input.supplier, input.key, input.addonId],
+  );
+  if ((rowCount ?? 0) > 0) {
+    await enqueueProductChanged(db, { siteId: input.siteId, recipients: input.listeners, productId: `${input.supplier}:${input.key}` });
+  }
+}
+
+/**
+ * Staff release a product's delivery claim (Accounting > Products, `phis product deliverer release`): from
+ * then on the supplier reports again, until the next declaring Add-on that reports claims it. The reports
+ * made so far stay. Answers the Add-on that held the claim, `null` where nobody did, or `undefined` where the
+ * Site has no such product; owes `product.changed` when it released one.
+ */
+export async function releaseProductDeliverer(pool: Pool, input: { siteId: number; productId: PhisProductId; listeners: readonly string[] }): Promise<string | null | undefined> {
+  return withPoolTransaction(pool, async (client) => {
+    const held = await readProductDeliverer(client, input.siteId, input.productId, true);
+    if (!held.exists) return undefined;
+    if (held.claimedBy === null) return null;
+    const { supplier, key } = splitPhisProductId(input.productId);
+    await client.query(
+      `UPDATE phis.products SET deliverer_addon_id = NULL, version = version + 1, updated_at = NOW() WHERE site_id = $1 AND supplier_addon_id = $2 AND key = $3`,
+      [input.siteId, supplier, key],
+    );
+    await enqueueProductChanged(client, { siteId: input.siteId, recipients: input.listeners, productId: input.productId });
+    return held.claimedBy;
   });
 }
 

@@ -2,6 +2,7 @@ import type { PhisProductDraft, PhisProductId, PhisProductSale } from "@phis/con
 import {
   PHIS_PRODUCT_DESCRIPTION_MAX,
   PHIS_PRODUCT_GALLERY_MAX,
+  PHIS_PRODUCT_ID_MAX,
   PhisProductFlag,
   readPhisProductLink,
   type PhisProductLink,
@@ -34,9 +35,13 @@ export const PHIS_PRODUCT_DRAFT_FLAG_MASK = PhisProductFlag.Counted | PhisProduc
 
 export class PhisProductDraftError extends Error {}
 
-/** Whether a string is a product id by its grammar; whether anybody registered it is another question. */
+/**
+ * Whether a string is a product id by its grammar and within `PHIS_PRODUCT_ID_MAX`, the length Core holds a
+ * product id in everywhere (an entitlement, a delivery report); whether anybody registered it is another
+ * question. A supplier id and a key each within their own bounds may still make a longer id, which is no id.
+ */
 export function isPhisProductId(value: unknown): value is PhisProductId {
-  return typeof value === "string" && value.length <= 255 + 1 + PHIS_PRODUCT_KEY_MAX_LENGTH && PRODUCT_ID_PATTERN.test(value)
+  return typeof value === "string" && value.length <= PHIS_PRODUCT_ID_MAX && PRODUCT_ID_PATTERN.test(value)
     && value.slice(value.lastIndexOf(":") + 1).length <= PHIS_PRODUCT_KEY_MAX_LENGTH;
 }
 
@@ -109,6 +114,10 @@ export function normalizePhisProductDraft(draft: PhisProductDraft, ownId?: PhisP
   if (typeof draft !== "object" || draft === null) throw new PhisProductDraftError("A product draft is an object.");
   if (!isPhisProductKey(draft.key)) {
     throw new PhisProductDraftError(`A product key matches ^[a-z][a-z0-9.-]*$ and has at most ${PHIS_PRODUCT_KEY_MAX_LENGTH} characters.`);
+  }
+  // A product whose whole id Core could not hold where a product is held -- an entitlement -- is no product.
+  if (ownId !== undefined && !isPhisProductId(ownId)) {
+    throw new PhisProductDraftError(`A product id (supplier, colon and key) has at most ${PHIS_PRODUCT_ID_MAX} characters.`);
   }
   const publisher = draft.publisher === undefined || draft.publisher === null
     ? null

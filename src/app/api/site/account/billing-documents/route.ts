@@ -14,8 +14,9 @@ export const dynamic = "force-dynamic";
  * "Invoices and receipts": the signed-in person's own billing documents on this Site, every issuer and
  * source, newest first, never a detached one (`billing:v1`). Query: `kinds` (comma-separated), `year`,
  * `cursor`, `limit` (1 to 100, default 50). Answers `{ documents, cursor }`, each a list row: the document
- * without its structured content, with `dueAt` (a merchant's invoice's or reminder's due date, else null)
- * and `correctsNumber` (the number of the invoice a credit note or reminder refers to, else null).
+ * without its structured content (with its `dueAt`, settlements and payment state), with `correctsNumber`
+ * (the number of the invoice a credit note or reminder refers to, else null) and `payPath` (where an open
+ * document is paid online -- its issuer's `payRoute` with `documentId` -- else null).
  */
 export async function GET(request: NextRequest) {
   const { context, error } = await requireSiteAuthenticatedApiContext(request);
@@ -29,7 +30,8 @@ export async function GET(request: NextRequest) {
       siteId: context.site.id, subjectId, kinds: readPhisBillingKindsParam(query.get("kinds")),
       issuedFrom: year?.from ?? null, issuedTo: year?.to ?? null,
     }, { cursor: decodePhisBillingCursor(query.get("cursor")), limit: readPhisBillingLimitParam(query.get("limit")) });
-    return NextResponse.json({ documents: await phisBillingListRows(context.site.id, page.documents.map(document => document.record)), cursor: encodePhisBillingCursor(page.next) });
+    return NextResponse.json({ documents: await phisBillingListRows(context.site.id, page.documents.map(document => document.record), { payLinks: true }),
+      cursor: encodePhisBillingCursor(page.next) });
   } catch (failure) {
     return phisBillingErrorResponse(failure);
   }

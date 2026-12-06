@@ -8,22 +8,31 @@ import { PhisPaymentDocumentFeatureFlag, type PhisPaymentProviderDocument, type 
 import {
   attachPhisBillingFile, closePhisBillingSeriesById, createPhisBillingSeries, detachPhisBillingDocumentsOfUser, editPhisBillingSeries,
   failPhisProviderDocuments, getPhisBillingDocumentFor, issuePhisBillingDocument, listPhisBillingDocumentsFor, listPhisBillingSeriesRecords,
-  openPhisBillingDocument, phisProviderDocumentCollector, previewPhisBillingSeries, removeExpiredPhisBillingDocuments, retryPhisProviderDocument,
-  setPhisBillingPaymentState, verifyPhisBillingOpen, voidIncompletePhisBillingDocuments, voidPhisBillingDocument, type PhisBillingActor,
+  openPhisBillingDocument, phisProviderDocumentCollector, previewPhisBillingSeries, readPhisBillingDocumentFile, recordPhisBillingSettlement,
+  removeExpiredPhisBillingDocuments, retryPhisProviderDocument, verifyPhisBillingOpen, voidIncompletePhisBillingDocuments, voidPhisBillingDocument,
+  writeOffPhisBillingDocument, type PhisBillingActor,
 } from "@/lib/billing/documents";
 import { phisBillingListRows } from "@/lib/billing/routes";
 import { readPhisBillingFile } from "@/lib/billing/store";
 import { PhisBillingError } from "@/lib/billing/validation";
 import { getPhisConfigSync } from "@/lib/config";
 import { SITE_FLAG_ACTIVE } from "@/lib/site-flags";
-import { allowPhisBillingSource, readPhisBillingDocument, takePhisBillingSerial } from "./billing.mts";
+import {
+  allowPhisBillingSource, readPhisBillingDocument, setPhisBillingRetentionYears, takePhisBillingSerial,
+} from "./billing.mts";
 import { ensureEntitlementSubject } from "./entitlements.mts";
 import { readPhisPayment, readPhisPaymentProfile } from "./payments.mts";
+import { syncPhisPaymentSubscriptionPeriodDocument } from "./payment-subscriptions.mts";
 import { deleteUserAccount } from "./user-accounts";
 import { closePhiTestPool, createPhiTestSite, createPhiTestUser, dropPhiTestSites, requirePhiTestDatabase, type PhiTestSite } from "../../test/pg/harness";
-import { billingContent } from "../../test/billing-fixtures";
+import { billingContent, billingPayment } from "../../test/billing-fixtures";
 
 vi.mock("@/lib/addons/event-trigger.ts", () => ({ schedulePhisAddonEventDelivery: vi.fn() }));
+// The seam to payments:v1 runs as it is; the spy only records that billing called it, and for which period.
+vi.mock("@/db/payment-subscriptions.mts", async (importOriginal) => {
+  const original = await importOriginal<typeof import("./payment-subscriptions.mts")>();
+  return { ...original, syncPhisPaymentSubscriptionPeriodDocument: vi.fn(original.syncPhisPaymentSubscriptionPeriodDocument) };
+});
 
 const ISSUER = "@pgtest/billing-issuer";
 const SELLER = "@pgtest/billing-seller";
@@ -31,12 +40,19 @@ const OTHER = "@pgtest/billing-other";
 const PROVIDER = "@pgtest/billing-provider";
 const ALL_KINDS: PhisBillingDocumentKind[] = ["invoice", "credit-note", "reminder", "receipt", "confirmation"];
 const listeners = () => [ISSUER, SELLER];
-const rules = { declaredKinds: ALL_KINDS, mayIssueFor: (id: string) => id === SELLER };
+const rules = { declaredKinds: ALL_KINDS, mayIssueFor: (id: string) => id === SELLER, payRoutes: ["pay-invoice"] };
 
-const chf = (minor: string) => billingContent({
+const chf = (minor: string, overrides: Record<string, unknown> = {}) => billingContent({
   lines: [{ description: "Line", quantity: "1", unit: null, unitMinor: minor, lineMinor: minor, taxRate: null, taxCategory: "general", servicePeriod: null }],
-  totals: { net: { currency: "CHF", minor }, taxes: [], total: { currency: "CHF", minor } },
+  totals: { net: { currency: "CHF", minor }, taxes: [], total: { currency: "CHF", minor } }, ...overrides,
 });
+/** A reminder's content: its level, what is open of the invoice, a new due date, and a fee of its own (`fee` "0": none). */
+const reminderContent = (openMinor: string, fee = "0", level = 1) => billingContent({
+  lines: fee === "0" ? [] : [{ reference: "fee", kind: "fee", description: "Reminder fee", quantity: "1", unit: null, unitMinor: fee, lineMinor: fee, taxRate: null,
+    taxCategory: "general", taxability: "outside-scope", servicePeriod: null }],
+  totals: { net: { currency: "CHF", minor: fee }, taxes: [], total: { currency: "CHF", minor: fee } },
+  payment: billingPayment({ dueAt: "2026-07-15T00:00:00.000Z" }), reminder: { level, openMinor },
+}) as PhisBillingDocumentIssueInput["content"];
 
 describe("billing:v1 documents and number series", () => {
   let site: PhiTestSite;
@@ -81,6 +97,7 @@ describe("billing:v1 documents and number series", () => {
     // Fixture-only teardown; a document is otherwise removed by its retention only.
     await pool.query("DELETE FROM phis.billing_documents WHERE site_id = $1 AND corrects_id IS NOT NULL", [site.id]);
     await pool.query("DELETE FROM phis.billing_documents WHERE site_id = $1", [site.id]);
+    await pool.query("DELETE FROM phis.payment_subscriptions WHERE site_id = $1", [site.id]);
     for (const table of ["addon_event_outbox", "payment_record_tasks"]) await pool.query(`DELETE FROM phis.${table} WHERE site_id = $1`, [site.id]);
     await pool.query("DELETE FROM phis.payment_refunds WHERE payment_id IN (SELECT id FROM phis.payments WHERE site_id = $1)", [site.id]);
     await pool.query("DELETE FROM phis.payments WHERE site_id = $1", [site.id]);
@@ -195,21 +212,113 @@ describe("billing:v1 documents and number series", () => {
       await credit("1600");
       expect((await readPhisBillingDocument(await requirePhiTestDatabase(), site.id, invoice.id))!.record.flags & PhisBillingDocumentFlag.Credited).toBeTruthy();
       expect(await refusal(credit("1"))).toBe("invalid_input");
-      expect(await refusal(issue({ kind: "reminder" }))).toBe("invalid_input");
+      expect(await refusal(issue({ kind: "reminder", content: reminderContent("1") }))).toBe("invalid_input");
       expect(await refusal(issue({ kind: "invoice", correctsId: invoice.id }))).toBe("invalid_input");
-      expect((await issue({ kind: "reminder", correctsId: invoice.id })).correctsId).toBe(invoice.id);
+      const credited = (await readPhisBillingDocument(await requirePhiTestDatabase(), site.id, invoice.id))!.record;
+      expect(credited.creditedMinor).toBe("3600");
+      // Nothing is owed any more: nothing is open, and nothing is reminded of.
+      expect(credited.paymentState).toMatchObject({ state: "paid", paidMinor: "0" });
+      expect(await refusal(issue({ kind: "reminder", correctsId: invoice.id, content: reminderContent("1") }))).toBe("invalid_input");
     });
 
+    it("takes back what a voided credit note took off its invoice, and Credited with it", async () => {
+      const invoice = await issue();
+      const note = await issue({ kind: "credit-note", correctsId: invoice.id, content: chf("3600") as PhisBillingDocumentIssueInput["content"] });
+      const pool = await requirePhiTestDatabase();
+      expect((await readPhisBillingDocument(pool, site.id, invoice.id))!.record.flags & PhisBillingDocumentFlag.Credited).toBeTruthy();
+      await voidPhisBillingDocument(issuerActor(), { documentId: note.id, reason: "wrong amount" });
+      const after = (await readPhisBillingDocument(pool, site.id, invoice.id))!.record;
+      expect(after.flags & PhisBillingDocumentFlag.Credited).toBe(0);
+      expect(after).toMatchObject({ creditedMinor: "0", paymentState: { state: "open" } });
+      expect(after.version).toBeGreaterThan(invoice.version + 1);
+    });
+
+    it("issues a reminder as its own document: of an open invoice, up to what is owed, with a payment state only for a fee", async () => {
+      const invoice = await issue({ content: chf("3600", { payment: billingPayment() }) as PhisBillingDocumentIssueInput["content"] });
+      const plain = await issue({ kind: "reminder", correctsId: invoice.id, content: reminderContent("3600") });
+      expect(plain).toMatchObject({ correctsId: invoice.id, paymentState: null, dueAt: "2026-07-15T00:00:00.000Z", content: { reminder: { level: 1, openMinor: "3600" } } });
+      const withFee = await issue({ kind: "reminder", correctsId: invoice.id, content: reminderContent("3600", "2000", 2) });
+      expect(withFee).toMatchObject({ paymentState: { state: "open", paidMinor: "0" }, total: { minor: "2000" } });
+      expect(await refusal(issue({ kind: "reminder", correctsId: invoice.id, content: reminderContent("3601") }))).toBe("invalid_input");
+      // A reminder prints the tax of its own lines, never its invoice's: it names no transaction of the invoice.
+      expect(await refusal(issue({ kind: "reminder", correctsId: invoice.id, content: { ...reminderContent("3600"), reminder: null } as PhisBillingDocumentIssueInput["content"] }))).toBe("invalid_input");
+      expect((await listPhisBillingDocumentsFor(issuerActor(), { correctsId: invoice.id })).documents.map(document => document.id).sort()).toEqual([plain.id, withFee.id].sort());
+      await writeOffPhisBillingDocument(issuerActor(), { documentId: invoice.id, reason: "Gone", at: "2026-09-01T00:00:00Z" });
+      expect(await refusal(issue({ kind: "reminder", correctsId: invoice.id, content: reminderContent("3600", "0", 3) }))).toBe("invalid_state");
+    });
+
+    it("refuses an invoice without a buyer, and a payRoute that is not one of the issuer's", async () => {
+      expect(await refusal(issue({ content: chf("100", { buyer: null }) as PhisBillingDocumentIssueInput["content"] }))).toBe("invalid_input");
+      expect(await refusal(issue({ content: chf("100", { payment: billingPayment({ payRoute: "other-route" }) }) as PhisBillingDocumentIssueInput["content"] }))).toBe("invalid_input");
+      const payable = await issue({ content: chf("100", { payment: billingPayment({ payRoute: "pay-invoice" }) }) as PhisBillingDocumentIssueInput["content"] });
+      expect(payable.content!.payment!.payRoute).toBe("pay-invoice");
+    });
+
+    it("records who issued it by hand, only ever the acting person", async () => {
+      const staff = addonActor(ISSUER, owner);
+      const byHand = await issuePhisBillingDocument(staff, issueInput({ issuedBy: ownerSubject }), rules);
+      expect(byHand.issuedBy).toBe(ownerSubject);
+      expect((await readPhisBillingDocument(await requirePhiTestDatabase(), site.id, byHand.id))!.record.issuedBy).toBe(ownerSubject);
+      expect(await refusal(issuePhisBillingDocument(addonActor(ISSUER, stranger), issueInput({ issuedBy: ownerSubject }), rules))).toBe("forbidden");
+      expect(await refusal(issue({ issuedBy: ownerSubject }))).toBe("forbidden");
+      expect((await issue()).issuedBy).toBeNull();
+    });
+
+    it("keeps a document for the Site's retention period, fixed when it is issued", async () => {
+      const pool = await requirePhiTestDatabase();
+      await setPhisBillingRetentionYears(pool, site.id, 8);
+      try {
+        expect((await issue({ issuedAt: "2026-03-01T10:00:00Z" })).retainUntil).toBe("2035-01-01T00:00:00.000Z");
+      } finally {
+        await setPhisBillingRetentionYears(pool, site.id, 10);
+      }
+      expect((await issue({ issuedAt: "2026-03-01T10:00:00Z" })).retainUntil).toBe("2037-01-01T00:00:00.000Z");
+    });
+
+    it("tells payments:v1 when a subscription period's invoice becomes available, is credited in full, or is voided", async () => {
+      const pool = await requirePhiTestDatabase();
+      await pool.query(`INSERT INTO phis.payment_profiles (site_id, key, provider_addon_id, draft, merchant_identity)
+        VALUES ($1, 'period', $2, $3::jsonb, 'acct_period') ON CONFLICT DO NOTHING`,
+      [site.id, PROVIDER, JSON.stringify({ key: "period", providerKey: `${PROVIDER}/test`, mode: "test", credentialReferences: {}, grants: [], observers: [] })]);
+      const subscriptionId = randomUUID();
+      await pool.query(`INSERT INTO phis.payment_subscriptions (id, site_id, consumer_addon_id, profile_key, idempotency_key, request, record)
+        VALUES ($1, $2, $3, 'period', $4, '{}'::jsonb, $5::jsonb)`, [subscriptionId, site.id, SELLER, randomUUID(),
+        JSON.stringify({ id: subscriptionId, reference: `SUB-${subscriptionId.slice(0, 8)}`, status: "canceled", collection: { mode: "invoice", leadDays: 14, dueDays: 30 }, graceDays: 7 })]);
+      const sync = vi.mocked(syncPhisPaymentSubscriptionPeriodDocument);
+      const synced = () => sync.mock.calls.map(([, input]) => [input.subscriptionId, input.periodIndex]);
+      const bytes = new TextEncoder().encode("%PDF-1.7 period");
+      const attach = (documentId: string) => attachPhisBillingFile(issuerActor(), { documentId, contentType: "application/pdf", byteSize: bytes.byteLength,
+        sha256: createHash("sha256").update(bytes).digest("hex"), body: new ReadableStream<Uint8Array>({ start(controller) { controller.enqueue(bytes); controller.close(); } }) });
+      sync.mockClear();
+      const invoice = await issue({ subscription: { subscriptionId, periodIndex: 0 } });
+      // Pending: nothing asks for the period yet.
+      expect(synced()).toEqual([]);
+      await attach(invoice.id);
+      expect(synced()).toEqual([[subscriptionId, 0]]);
+      await issue({ kind: "credit-note", correctsId: invoice.id, content: chf("3600") as PhisBillingDocumentIssueInput["content"] });
+      expect(synced()).toEqual([[subscriptionId, 0], [subscriptionId, 0]]);
+      const pending = await issue({ subscription: { subscriptionId, periodIndex: 1 } });
+      await voidPhisBillingDocument(issuerActor(), { documentId: pending.id, reason: "replaced" });
+      expect(synced().at(-1)).toEqual([subscriptionId, 1]);
+      // Neither another kind nor an invoice without a period is a period's invoice.
+      sync.mockClear();
+      await attach((await issue({ subscription: { subscriptionId, periodIndex: null } })).id);
+      await attach((await issue()).id);
+      expect(synced()).toEqual([]);
+      // A subscription of another seller is not one this sale may name.
+      expect(await refusal(issue({ subscription: { subscriptionId, periodIndex: 0 }, consumerAddonId: undefined }))).toBe("invalid_input");
+    });
     it("answers list rows with the due date and the corrected invoice's number, never the content", async () => {
       const dueAt = "2026-07-01T00:00:00.000Z";
-      const invoice = await issue({ content: { ...chf("3600"), payment: { dueAt, reference: null, iban: "CH9300762011623852957", swissQr: null } } as PhisBillingDocumentIssueInput["content"] });
-      const reminder = await issue({ kind: "reminder", correctsId: invoice.id,
-        content: { ...chf("3600"), payment: { dueAt: "2026-07-15T00:00:00.000Z", reference: null, iban: null, swissQr: null } } as PhisBillingDocumentIssueInput["content"] });
+      const invoice = await issue({ content: chf("3600", { payment: billingPayment({ dueAt, payRoute: "pay-invoice" }) }) as PhisBillingDocumentIssueInput["content"] });
+      const reminder = await issue({ kind: "reminder", correctsId: invoice.id, content: reminderContent("3600") });
       const receipt = await issue({ kind: "receipt", series: undefined, file: "none" });
       const rows = await phisBillingListRows(site.id, [invoice, reminder, receipt]);
-      expect(rows.map(row => [row.id, row.dueAt, row.correctsNumber])).toEqual([
-        [invoice.id, dueAt, null], [reminder.id, "2026-07-15T00:00:00.000Z", invoice.number], [receipt.id, null, null]]);
+      expect(rows.map(row => [row.id, row.dueAt, row.correctsNumber, row.payPath])).toEqual([
+        [invoice.id, dueAt, null, null], [reminder.id, "2026-07-15T00:00:00.000Z", invoice.number, null], [receipt.id, null, null, null]]);
       expect(rows.every(row => !("content" in row))).toBe(true);
+      // A pending invoice, or one whose issuer is not installed with the route, is offered no payment link.
+      expect((await phisBillingListRows(site.id, [invoice], { payLinks: true }))[0]!.payPath).toBeNull();
     });
   });
 
@@ -250,19 +359,100 @@ describe("billing:v1 documents and number series", () => {
       expect((await readPhisBillingDocument(pool, site.id, fresh.id))!.record.status).toBe("pending");
     });
 
-    it("records a merchant invoice's payment state, by its issuer only", async () => {
+    const transfer = (minor: string, at = "2026-06-10T00:00:00Z") => ({ at, minor, method: "transfer" as const, paymentId: null, reference: "camt.054 1", recordedBy: null });
+    const settle = (documentId: string, minor: string, key: string = randomUUID(), actor = issuerActor(), at?: string) =>
+      recordPhisBillingSettlement(actor, { documentId, settlement: transfer(minor, at), idempotencyKey: key });
+
+    it("records settlements by the issuer only, derives the payment state, and answers a repeated key", async () => {
       const invoice = await issue();
-      const paid = await setPhisBillingPaymentState(issuerActor(), { documentId: invoice.id, state: "paid", paidMinor: "3600", at: "2026-06-10T00:00:00Z" });
-      expect(paid.paymentState).toEqual({ state: "paid", paidMinor: "3600", at: "2026-06-10T00:00:00.000Z" });
-      expect(await refusal(setPhisBillingPaymentState(addonActor(SELLER), { documentId: invoice.id, state: "open", paidMinor: "0", at: "2026-06-10T00:00:00Z" }))).toBe("not_found");
+      const part = await settle(invoice.id, "1000", "k1");
+      expect(part.paymentState).toEqual({ state: "partially-paid", paidMinor: "1000", at: "2026-06-10T00:00:00.000Z" });
+      expect(part.settlements).toEqual([{ at: "2026-06-10T00:00:00.000Z", minor: "1000", method: "transfer", paymentId: null, reference: "camt.054 1", recordedBy: null,
+        recordedAt: expect.any(String) }]);
+      expect((await settle(invoice.id, "1000", "k1")).version).toBe(part.version);
+      expect(await refusal(settle(invoice.id, "999", "k1"))).toBe("idempotency_conflict");
+      expect(await refusal(settle(invoice.id, "2601"))).toBe("invalid_input");
+      expect(await refusal(settle(invoice.id, "100", randomUUID(), addonActor(SELLER)))).toBe("not_found");
+      expect(await refusal(recordPhisBillingSettlement(issuerActor(), { documentId: invoice.id, idempotencyKey: randomUUID(),
+        settlement: { ...transfer("100"), method: "card" } }))).toBe("invalid_input");
+      expect(await refusal(recordPhisBillingSettlement(issuerActor(), { documentId: invoice.id, idempotencyKey: randomUUID(),
+        settlement: { ...transfer("100"), method: "card", paymentId: randomUUID() } }))).toBe("invalid_input");
+      const paid = await settle(invoice.id, "2600", randomUUID(), issuerActor(), "2026-06-20T00:00:00Z");
+      expect(paid.paymentState).toEqual({ state: "paid", paidMinor: "3600", at: "2026-06-20T00:00:00.000Z" });
+      expect(await refusal(settle(invoice.id, "1"))).toBe("invalid_input");
+      expect((await listPhisBillingDocumentsFor(issuerActor(), { paymentStates: ["paid"] })).documents.some(document => document.id === invoice.id)).toBe(true);
       const receipt = await issue({ kind: "receipt", series: undefined, file: "none" });
-      expect(await refusal(setPhisBillingPaymentState(issuerActor(), { documentId: receipt.id, state: "paid", paidMinor: "1", at: "2026-06-10T00:00:00Z" }))).toBe("invalid_state");
+      expect(await refusal(settle(receipt.id, "1"))).toBe("invalid_state");
+    });
+
+    it("records who settled it by hand only as the acting person, and stops at the settlement limit", async () => {
+      const invoice = await issue({ content: chf("1000") as PhisBillingDocumentIssueInput["content"] });
+      const byHand = await recordPhisBillingSettlement(addonActor(ISSUER, owner), { documentId: invoice.id, idempotencyKey: randomUUID(),
+        settlement: { ...transfer("1"), recordedBy: ownerSubject } });
+      expect(byHand.settlements[0]!.recordedBy).toBe(ownerSubject);
+      expect(await refusal(recordPhisBillingSettlement(addonActor(ISSUER, stranger), { documentId: invoice.id, idempotencyKey: randomUUID(),
+        settlement: { ...transfer("1"), recordedBy: ownerSubject } }))).toBe("forbidden");
+      for (let index = 1; index < 100; index += 1) await settle(invoice.id, "1");
+      expect((await readPhisBillingDocument(await requirePhiTestDatabase(), site.id, invoice.id))!.record.settlements).toHaveLength(100);
+      expect(await refusal(settle(invoice.id, "1"))).toBe("invalid_state");
+    });
+
+    it("writes off what is open, by the issuer, once, and never a paid document", async () => {
+      const invoice = await issue();
+      await settle(invoice.id, "600");
+      expect(await refusal(writeOffPhisBillingDocument(addonActor(SELLER), { documentId: invoice.id, reason: "Insolvent", at: "2026-09-01T00:00:00Z" }))).toBe("not_found");
+      const off = await writeOffPhisBillingDocument(addonActor(ISSUER, owner), { documentId: invoice.id, reason: "Insolvent", at: "2026-09-01T00:00:00Z", recordedBy: ownerSubject });
+      expect(off.paymentState).toEqual({ state: "written-off", paidMinor: "600", at: "2026-09-01T00:00:00.000Z" });
+      expect(off.writtenOff).toEqual({ at: "2026-09-01T00:00:00.000Z", reason: "Insolvent", recordedBy: ownerSubject });
+      expect(await refusal(writeOffPhisBillingDocument(issuerActor(), { documentId: invoice.id, reason: "Again", at: "2026-09-02T00:00:00Z" }))).toBe("invalid_state");
+      expect(await refusal(settle(invoice.id, "100"))).toBe("invalid_state");
+      const paid = await issue({ content: chf("100") as PhisBillingDocumentIssueInput["content"] });
+      await settle(paid.id, "100");
+      expect(await refusal(writeOffPhisBillingDocument(issuerActor(), { documentId: paid.id, reason: "No", at: "2026-09-01T00:00:00Z" }))).toBe("invalid_state");
+    });
+
+    it("lists what is open and overdue, by number, issuer and issue range", async () => {
+      const reference = `S-OPEN-${randomUUID().slice(0, 8)}`;
+      const overdue = await issue({ reference, content: chf("500", { payment: billingPayment({ dueAt: "2026-06-15T00:00:00.000Z" }) }) as PhisBillingDocumentIssueInput["content"] });
+      const later = await issue({ reference, content: chf("500", { payment: billingPayment({ dueAt: "2026-08-15T00:00:00.000Z" }) }) as PhisBillingDocumentIssueInput["content"] });
+      const settled = await issue({ reference, content: chf("500", { payment: billingPayment({ dueAt: "2026-06-15T00:00:00.000Z" }) }) as PhisBillingDocumentIssueInput["content"] });
+      await settle(settled.id, "500");
+      const list = (query: Parameters<typeof listPhisBillingDocumentsFor>[1]) =>
+        listPhisBillingDocumentsFor(addonActor(SELLER), { references: [reference], ...query }).then(page => page.documents.map(document => document.id).sort());
+      expect(await list({ paymentStates: ["open", "partially-paid"], dueBefore: "2026-07-01T00:00:00Z" })).toEqual([overdue.id]);
+      expect(await list({ dueAfter: "2026-07-01T00:00:00Z" })).toEqual([later.id]);
+      expect(await list({ number: later.number! })).toEqual([later.id]);
+      expect(await list({ issuerAddonId: ISSUER })).toHaveLength(3);
+      expect(await list({ issuerAddonId: OTHER })).toEqual([]);
+      expect(await list({ issuedFrom: "2026-06-01T10:00:00Z", issuedTo: "2026-06-01T10:00:01Z" })).toHaveLength(3);
+      expect(await list({ issuedTo: "2026-06-01T10:00:00Z" })).toEqual([]);
+      expect(await refusal(listPhisBillingDocumentsFor(addonActor(SELLER), { paymentStates: ["late" as never] }))).toBe("invalid_input");
+      expect(overdue.dueAt).toBe("2026-06-15T00:00:00.000Z");
+    });
+
+    it("hands the issuer and the seller the stored file, nobody else, and nothing while pending or without a file", async () => {
+      const invoice = await issue();
+      expect(await refusal(readPhisBillingDocumentFile(issuerActor(), invoice.id))).toBe("invalid_state");
+      const bytes = new TextEncoder().encode("%PDF-1.7 pgtest readFile");
+      const sha256 = createHash("sha256").update(bytes).digest("hex");
+      await attachPhisBillingFile(issuerActor(), { documentId: invoice.id, contentType: "application/pdf", byteSize: bytes.byteLength, sha256,
+        body: new ReadableStream<Uint8Array>({ start(controller) { controller.enqueue(bytes); controller.close(); } }) });
+      for (const actor of [issuerActor(), addonActor(SELLER)]) {
+        const file = (await readPhisBillingDocumentFile(actor, invoice.id))!;
+        expect(file).toMatchObject({ contentType: "application/pdf", byteSize: bytes.byteLength, sha256 });
+        expect(Buffer.from(await new Response(file.body).arrayBuffer()).toString()).toBe("%PDF-1.7 pgtest readFile");
+      }
+      expect(await readPhisBillingDocumentFile(addonActor(OTHER), invoice.id)).toBeNull();
+      expect(await readPhisBillingDocumentFile(personActor(owner, true), invoice.id)).toBeNull();
+      const receipt = await issue({ kind: "receipt", series: undefined, file: "none" });
+      expect(await readPhisBillingDocumentFile(issuerActor(), receipt.id)).toBeNull();
     });
   });
 
   describe("reading and opening", () => {
     it("lets a person read and open their own, staff everything, an Add-on what it issued or sold", async () => {
-      const own = await issue({ kind: "confirmation", series: undefined, file: "none", reference: "S-ACCESS" });
+      // The newest of the person's documents, so the first page holds it.
+      const own = await issue({ kind: "confirmation", series: undefined, file: "none", reference: "S-ACCESS", issuedAt: "2029-01-01T10:00:00Z" });
       const listOwn = await listPhisBillingDocumentsFor(personActor(owner), { subject: ownerSubject });
       expect(listOwn.documents.some(document => document.id === own.id)).toBe(true);
       expect(await refusal(listPhisBillingDocumentsFor(personActor(stranger), { subject: ownerSubject }))).toBe("forbidden");

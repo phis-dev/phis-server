@@ -2,13 +2,15 @@ import type { Pool } from "pg";
 import { PHIS_ENTITLEMENT_CORE_SOURCE, type PhisEntitlement } from "@phis/contracts/entitlements";
 import { PhisProductFlag } from "@phis/contracts/products";
 import {
-  allowEntitlementSource, disallowEntitlementSource, ensureEntitlementSubject, findEntitlementSubject, grantEntitlement, listEntitlementSources,
-  listEntitlements, updateEntitlement,
+  allowEntitlementSource, disallowEntitlementSource, ensureEntitlementSubject, findEntitlementSubject, grantEntitlement, isSitePageOf, listEntitlementSources,
+  listEntitlements, reportEntitlementDelivery, updateEntitlement,
 } from "../db/entitlements.mts";
+import { PHIS_ENTITLEMENT_DELIVERY_LABEL_MAX, type PhisEntitlementDeliveryLink } from "@phis/contracts/entitlements";
+import { readPhiPageReference } from "@phis/contracts/references";
 import { readProduct } from "../db/products.mts";
 import { PHIS_ENTITLEMENT_LIST_MAX } from "../lib/constants/products.ts";
 import { isPhiSiteMember } from "../db/server-addon-owner.mts";
-import { listEntitlementListenersOf, type PhisInstalledManifestEntries } from "../lib/addons/commerce-listeners.ts";
+import { listEntitlementListenersOf, listProductListenersOf, type PhisInstalledManifestEntries } from "../lib/addons/commerce-listeners.ts";
 import { isPhisProductId } from "../lib/addons/product-draft.ts";
 import { PHIS_ADDON_ID_PATTERN } from "../lib/addons/schema-name.ts";
 import { readAddonDesiredState } from "./addons.mts";
@@ -17,7 +19,7 @@ type Flags = Map<string, string | boolean>;
 
 const REFERENCE_MAX_LENGTH = 190;
 const QUANTITY_MAX = 2_000_000_000;
-const USAGE = "Use entitlement source list|allow|deny, list, grant or revoke. What can be held is listed by phis product list.";
+const USAGE = "Use entitlement source list|allow|deny, list, grant, revoke or delivery. What can be held is listed by phis product list.";
 
 function flag(flags: Flags, key: string) {
   const value = flags.get(key);
@@ -68,7 +70,10 @@ function reference(flags: Flags) {
 function describeEntry(entry: PhisEntitlement) {
   return `${entry.product}  ${entry.source}  ${entry.reference}  ${entry.startsAt} .. ${entry.endsAt ?? "open"}`
     + (entry.subscriptionId ? `  subscription ${entry.subscriptionId}` : "")
-    + `  quantity ${entry.quantity ?? "-"}  flags ${entry.flags}  ${entry.standing}`;
+    + `  quantity ${entry.quantity ?? "-"}  flags ${entry.flags}  ${entry.standing}`
+    + (entry.replaces ? `  replaces ${entry.replaces.product} ${entry.replaces.reference}` : "")
+    + entry.delivery.map((report) => `  ${report.product === entry.product ? "" : `${report.product} `}${report.state}`).join("")
+    + `  entry ${entry.id}`;
 }
 
 /** What `phis entitlement ...` does, as data plus the lines to print: the caller chooses between them. */
@@ -168,6 +173,41 @@ export async function runPhisEntitlementCommand(root: string, pool: Pool, words:
       source: PHIS_ENTITLEMENT_CORE_SOURCE, reference: ref, startsAt: null, endsAt, quantity, counted: (held.flags & PhisProductFlag.Counted) !== 0, listeners });
     if (!entry) throw new Error(`${product} is ${held.state}; a new entry needs an active product.`);
     return { data: { site: selectedSite.key, userId: id, entitlement: entry }, lines: [`Granted: ${describeEntry(entry)}`] };
+  }
+
+  /*
+   * A delivery reported by staff (D13): a product no Add-on delivers -- a domain registered by hand -- or a
+   * correction. The operator at the shell is the acting person (recorded as nobody's user), and it claims nothing.
+   */
+  if (command === "delivery") {
+    const rawEntry = flag(flags, "entry");
+    const entryId = Number.parseInt(rawEntry, 10);
+    if (!/^\d+$/.test(rawEntry) || !Number.isSafeInteger(entryId) || entryId <= 0) throw new Error("--entry must be an entitlement entry id (phis entitlement list).");
+    const product = productId(flags);
+    const state = flag(flags, "state");
+    if (state !== "pending" && state !== "delivered" && state !== "failed") throw new Error("--state is pending, delivered or failed.");
+    const pageFlag = optionalFlag(flags, "page");
+    const labelFlag = optionalFlag(flags, "label");
+    if ((pageFlag === undefined) !== (labelFlag === undefined)) throw new Error("A link is --page and --label together; neither removes the link reported before.");
+    let link: PhisEntitlementDeliveryLink | null = null;
+    if (pageFlag !== undefined && labelFlag !== undefined) {
+      const page = readPhiPageReference(pageFlag);
+      if (!page) throw new Error("--page must be a Page reference, never a Site path.");
+      if ([...labelFlag].length > PHIS_ENTITLEMENT_DELIVERY_LABEL_MAX || /[\u0000-\u001f\u007f]/u.test(labelFlag)) {
+        throw new Error(`--label is 1 to ${PHIS_ENTITLEMENT_DELIVERY_LABEL_MAX} characters without control characters.`);
+      }
+      if (page.target.kind === "site" && !await isSitePageOf(pool, selectedSite.id, page.target.pageScopeId)) throw new Error(`${selectedSite.key} has no such Page.`);
+      link = { page: page.reference, label: labelFlag };
+    }
+    const entry = await reportEntitlementDelivery(pool, { siteId: selectedSite.id, entryId, product, state, link, reporter: { kind: "staff", userId: null },
+      listeners: listEntitlementListenersOf(entries), productListeners: listProductListenersOf(entries) });
+    if (entry === null) throw new Error(`${selectedSite.key} has no entitlement entry ${entryId}.`);
+    if (entry === "not-part") throw new Error(`${product} is neither the entry's product nor a part of its bundle.`);
+    if (entry === "forbidden") throw new Error("Staff report every product."); // never: the rule refuses Add-ons only
+    return {
+      data: { site: selectedSite.key, entitlement: entry },
+      lines: [`Reported ${product} ${state} for entry ${entryId} at ${selectedSite.key}: ${describeEntry(entry)}`],
+    };
   }
 
   throw new Error(USAGE);

@@ -44,6 +44,7 @@ const ID = "@acme/licences:pro.yearly";
 const stored = (rest: Record<string, unknown> = {}) => ({
   id: ID,
   supplier: "@acme/licences",
+  deliverer: null,
   publisher: "studio-7",
   type: "licence",
   title: "Pro",
@@ -94,6 +95,7 @@ describe("the product directory", () => {
     expect(body.rows).toEqual([{
       id: ID,
       supplier: "@acme/licences",
+      deliverer: null,
       publisher: "studio-7",
       title: "Pro",
       summary: "A year of Pro.",

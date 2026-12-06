@@ -91,15 +91,37 @@ processed.
   naming their recorded tax, `phis tax recordings` -- built 2026-12-06, [TAXES.md](./TAXES.md); the
   Accounting > Taxes routes with "Failed recordings" and Retry, and the notice of a source's proposals to
   Admin and Accountant, built 2026-12-06 as approved, TAXES.md "Admin routes"). Open: registry checks (VIES,
-  UID register) configured in Core's Settings, the Accounting > Taxes pages in phis-ui, and the contract notes of
-  design/TAXES.md section 20 decisions 12 to 16 for the next contracts release (reverse charge under `final` on a
-  payment is refused until then). No Provider charges `stated` yet
+  UID register) configured in Core's Settings and the Accounting > Taxes pages in phis-ui; decisions 12 to 16 of
+  design/TAXES.md section 20 are built against the contracts 0.11 draft (reverse charge under `final` as the
+  reserved discount, tax in the change quote). No Provider charges `stated` yet
   (`@phis/stripe`, design section 19 step 4); a sandbox run follows it.
 - **Stripe Tax adapter** (`@phis/stripe`'s tax service, `@phis/server/service/taxes`; not built). Must decide
   whether one Stripe Tax calculation may become more than one transaction: Core's reuse copies a calculation
   under another reference with the same binding (TAXES.md section 4), so two identical orders within the hour
   each record against the same service calculation. If Stripe allows only one transaction per calculation,
   the adapter (or Core, by not copying a binding already recorded) has to answer for the second.
+- **billing:v1 of phis-contracts 0.11** (built 2026-12-06 against the draft, not released; PAYMENTS.md section
+  16): settlements, write-off, derived payment state, `creditedMinor`, `dueAt`, list filters, reminders as own
+  documents, `readFile`, `issuedBy`, line reference/kind/taxability, `paymentCode` by scheme, `payRoute`, buyer
+  required, the Site's retention period. Open: the hand scripts `/var/tmp/core-0.11-db/50..52` on every
+  installation before the release that carries them (development database done 2026-12-06); `phis-ui`'s
+  Billing page renders settlements, the payment code and `payPath` ("Pay online") and Accounting the write-off;
+  a dashboard `summary` (open/overdue per currency, contracts C27) and the tax in a reporting currency (C28)
+  are not in 0.11 -- additive later. Accounting records settlements and write-offs by hand and settles an
+  `invoice`-mode period with them (built 2026-12-06); `phis-ui` needs the two forms in the document dialog.
+- **Signed downloads (`storage:v1`/`assets:v1` `signedDownloadUrl`, contracts 0.11).** Core asks a Profile
+  whose probe set `PresignedGet` and answers `null` elsewhere; `@phis/storage-s3` declares the bit and
+  implements `createDownloadUrl` (SigV4 query-signed GET with `response-content-disposition`/`-type`) and is
+  re-probed (`phis storage probe`) after its update. Core does not verify package signatures yet
+  (design/DISTRIBUTION.md section 10, K1).
+- **payments/entitlements/products of phis-contracts 0.11, part A** (built 2026-12-06 against the draft, not
+  released): collection mode `invoice` with `settlePeriodByDocument` and the billing hook
+  `syncPhisPaymentSubscriptionPeriodDocument` (PAYMENTS.md 13.5), `dueDays` on changes, the quote's tax, reverse
+  charge under `final`, `InGrace` and its event, `replaces` on `grant`, deliverer claims with
+  `phis product deliverer release` and `phis entitlement delivery`, a tax service's seller id and labels,
+  `PHIS_PRODUCT_ID_MAX`. Open: the hand scripts `/var/tmp/core-0.11-db/10..12` on every installation before the
+  release that carries them (development database done 2026-12-06); the Accounting pages in phis-ui for the two
+  staff routes (release a claim, report or correct a delivery; built 2026-12-06 as approved); the manifest's `entitlements.delivers` is not shown at install yet (no declared right is).
 - **Existing databases for stage B:** `50-taxes-payments.sql` (prepared under `/var/tmp/core-0.10-db/`, applied
   to the development database 2026-12-06) on every other installation before the release that carries it.
 

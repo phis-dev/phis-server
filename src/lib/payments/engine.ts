@@ -15,6 +15,7 @@ import {
 } from "@phis/contracts/payments";
 import {
   PHIS_PAYMENT_PERIOD_MOMENT_FLAG, ensurePhisPaymentSubscriptionPeriod, findPhisPaymentSubscriptionChangeByPayment, findPhisPaymentSubscriptionChangeIdempotency,
+  findPhisPaymentSubscriptionPeriodBySettlementKey,
   findPhisPaymentSubscriptionIdempotency, insertPhisPaymentSubscription, insertPhisPaymentSubscriptionChange, isPhisPaymentStoredMethodInUse,
   listPhisPaymentSubscriptionChanges, listPhisPaymentSubscriptionPeriods, listPhisPaymentSubscriptionsOnMethod, postponePhisPaymentSubscription,
   readPhisPaymentSubscription, readPhisPaymentSubscriptionChange, readPhisPaymentSubscriptionPeriod, writePhisPaymentSubscription,
@@ -22,7 +23,7 @@ import {
 } from "../../db/payment-subscriptions.mts";
 import {
   PHIS_PAYMENT_GRACE_MAX_DAYS, PHIS_PAYMENT_LEAD_MAX_DAYS, PHIS_PAYMENT_REMINDER_DAYS, addPhisPaymentDays, addPhisPaymentIntervals, nextPhisPaymentDunningAttempt,
-  phisPaymentUnusedShare, validatePhisPaymentDays, validatePhisPaymentDunningPolicy, validatePhisPaymentInterval,
+  phisInvoicePeriodDueAt, phisPaymentUnusedShare, validatePhisPaymentDays, validatePhisPaymentDueDays, validatePhisPaymentDunningPolicy, validatePhisPaymentInterval,
 } from "./schedule.ts";
 import {
   claimPhisPayment, claimPhisPaymentProfileRefresh, recordPhisPaymentProfileFeatures, rememberPhisPaymentNotification, settlePhisPaymentNotification, findPhisPaymentIdempotency, insertPhisPayment, insertPhisPaymentOperation,
@@ -32,9 +33,12 @@ import {
   revokeSupersededPhisPaymentStoredMethods, writePhisPaymentStoredMethod, writePhisPaymentStoredMethodSetupCheckout,
 } from "../../db/payments.mts";
 import { enqueuePhisPaymentRecordTasks, listPhisPaymentSettlements } from "../../db/payment-records.mts";
+import { readPhisBillingDocument } from "../../db/billing.mts";
+import { readPhisTaxCalculation } from "../../db/tax-ledger.mts";
 import { withPoolTransaction } from "../db-transaction.ts";
 import {
   PHIS_PAYMENT_CALL_TIMEOUT_MS, PHIS_PAYMENT_ERROR_CODES, PHIS_PAYMENT_KNOCK_REPEATS, PHIS_PAYMENT_REACH_MAX_CURRENCIES, PHIS_PAYMENT_REACH_REFRESH_SECONDS,
+  PHIS_PAYMENT_REVERSE_CHARGE_DISCOUNT, PHIS_PAYMENT_REVERSE_CHARGE_LABEL,
 } from "../constants/payments.ts";
 import { choosePhisPaymentCollection, phisPaymentMethodCollects, probePhisPaymentProfileCurrency, readPhisPaymentProfileFeatures } from "./profile-features.ts";
 import { PhisPaymentError, copyPhisPaymentAdditions, normalizePhisPaymentTotals, phisPaymentMethodSupports, phisPaymentPricingSelector, phisPaymentReachTakes,
@@ -44,8 +48,8 @@ import { PhisPaymentError, copyPhisPaymentAdditions, normalizePhisPaymentTotals,
 import {
   checkPhisStatedCalculation, phisPaymentStatedTaxesOf, requirePhisStatedTaxProfile, validatePhisPaymentRefundTax, type PhisPaymentRefundTax, type PhisStatedPricing,
 } from "./tax.ts";
-import type { PhisTaxErrorCode, PhisTaxProviderV1 } from "@phis/contracts/taxes";
-import { readPhisTaxSite } from "../../db/taxes.mts";
+import { PhisTaxCalculationFlag, type PhisTaxCalculation, type PhisTaxErrorCode, type PhisTaxProviderV1 } from "@phis/contracts/taxes";
+import { readPhisTaxProfile, readPhisTaxSite } from "../../db/taxes.mts";
 import { PhisTaxEngine, type PhisTaxProviderFailure } from "../taxes/engine.ts";
 import { PhisTaxError, phisTaxDateIn } from "../taxes/validation.ts";
 import type { PhisTaxProfile } from "../taxes/types.ts";
@@ -86,8 +90,11 @@ function decodePaymentCursor(value: unknown): { createdAt: string; id: string } 
  * the engine (unreachable, disabled, a grant withdrawn) postpones the attempt as an unreachable Provider does.
  */
 const PERIOD_TAX_REFUSALS: readonly PhisTaxErrorCode[] = ["no_rate", "location_insufficient", "business_tax_ids_unsupported", "invalid_input"];
-/** Where a recurring term's tax is calculated, and with what. */
-type PeriodTax = { pricing: PhisPaymentPricing } | { refused: string };
+/**
+ * Where a recurring term's tax is calculated, and with what: the pricing that states it and the amount charged,
+ * which is lower than asked only by a reverse charge under `final` (`PHIS_PAYMENT_REVERSE_CHARGE_DISCOUNT`).
+ */
+type PeriodTax = { pricing: PhisPaymentPricing; amount: PhisPaymentMoney; calculation: PhisTaxCalculation } | { refused: string };
 type Options = {
   pool: Pool;
   scope: PhisPaymentScope;
@@ -197,17 +204,36 @@ export class PhisPaymentEngine implements PhisPaymentsCapabilityV1 {
    * that a former attempt stated for the same is taken again (`reuse`); otherwise `taxes:v1` calculates, which
    * answers the same input within the hour without asking the engine again. A refusal Core cannot overcome by
    * itself is answered as `refused`; an engine that cannot answer now is `tax_unavailable`.
+   *
+   * Under `final` a reverse-charged line costs its gross less its tax share, so the calculation's base is below
+   * what the terms say: Core states the reduction as the reserved discount (`PHIS_PAYMENT_REVERSE_CHARGE_DISCOUNT`,
+   * design/TAXES.md section 20 decision 12) and charges the base, as a consumer stating it would.
    */
   private async coreTax(pricing: PhisStatedPricing, amount: PhisPaymentMoney, mode: "test" | "live", input: { reference: string; at: Date; reuse: string | null }): Promise<PeriodTax> {
     await requirePhisStatedTaxProfile(this.pool, this.scope, pricing.taxes, pricing.basis, mode);
     const site = await readPhisTaxSite(this.pool, this.scope.siteId);
     if (!site) throw new PhisPaymentError("not_found");
     const taxDate = phisTaxDateIn(input.at, site.timeZone);
-    const stating = (calculationId: string): PhisStatedPricing => ({ ...pricing, taxes: { ...pricing.taxes, calculationId } });
+    const stating = (calculation: PhisTaxCalculation): Extract<PeriodTax, { pricing: unknown }> | null => {
+      const calculationId = calculation.id;
+      const reduction = BigInt(amount.minor) - BigInt(calculation.base.minor);
+      if (reduction === BigInt(0)) return { pricing: { ...pricing, taxes: { ...pricing.taxes, calculationId } }, amount, calculation };
+      if (reduction < BigInt(0) || pricing.basis !== "final" || !has(calculation.flags, PhisTaxCalculationFlag.ReverseCharge)) return null;
+      return {
+        pricing: { ...pricing, taxes: { ...pricing.taxes, calculationId },
+          discounts: [...pricing.discounts, { reference: PHIS_PAYMENT_REVERSE_CHARGE_DISCOUNT, label: PHIS_PAYMENT_REVERSE_CHARGE_LABEL, minor: reduction.toString() }] },
+        amount: { currency: amount.currency, minor: calculation.base.minor }, calculation,
+      };
+    };
     if (input.reuse) {
       try {
-        const reused = await checkPhisStatedCalculation(this.pool, this.scope, { pricing: stating(input.reuse), amount, mode, now: new Date(Date.now() + 3_600_000) });
-        if (reused.taxDate === taxDate) return { pricing: stating(reused.id) };
+        const stored = await readPhisTaxCalculation(this.pool, this.scope.siteId, input.reuse, this.scope.consumerAddonId);
+        const again = stored ? stating(stored.record) : null;
+        if (again) {
+          const reused = await checkPhisStatedCalculation(this.pool, this.scope, { pricing: again.pricing as PhisStatedPricing, amount: again.amount, mode,
+            now: new Date(Date.now() + 3_600_000) });
+          if (reused.taxDate === taxDate) return again;
+        }
       } catch (error) { if (!(error instanceof PhisPaymentError)) throw error; }
     }
     let calculation;
@@ -219,9 +245,7 @@ export class PhisPaymentEngine implements PhisPaymentsCapabilityV1 {
       if (error instanceof PhisTaxError || error instanceof PhisPaymentError) throw new PhisPaymentError("tax_unavailable", error.message);
       throw error;
     }
-    // Under `final` a reverse-charged line costs less than the terms say, which a payment's lines cannot state (TAXES.md, open).
-    if (calculation.base.minor !== amount.minor) return { refused: "tax_calculation_mismatch" };
-    return { pricing: stating(calculation.id) };
+    return stating(calculation) ?? { refused: "tax_calculation_mismatch" };
   }
 
   private async persisted(id: string, operation: PhisPaymentGrantedOperation): Promise<{ payment: PhisStoredPayment; profile: PhisPaymentProfile } | null> {
@@ -587,7 +611,7 @@ export class PhisPaymentEngine implements PhisPaymentsCapabilityV1 {
     const recording = await this.recorded(input?.profileKey, input?.currency);
     const pricing = validatePhisPaymentPricingSelector(input.pricing);
     const interval = validatePhisPaymentInterval(input.interval);
-    if (!Array.isArray(input.modes) || input.modes.length > 3 || input.modes.some(mode => !["automatic", "payment-request", "provider-managed"].includes(mode))) {
+    if (!Array.isArray(input.modes) || input.modes.length > 4 || input.modes.some(mode => !["automatic", "payment-request", "provider-managed", "invoice"].includes(mode))) {
       throw new PhisPaymentError("invalid_input");
     }
     return choosePhisPaymentCollection(recording, pricing, interval, input.modes);
@@ -878,7 +902,10 @@ export class PhisPaymentEngine implements PhisPaymentsCapabilityV1 {
     return listPhisPaymentSubscriptionPeriods(this.pool, subscriptionId);
   }
 
-  /** How the periods after the first are paid, as a consumer states it; `provider-managed` is not built. */
+  /**
+   * How the periods after the first are paid, as a consumer states it; `provider-managed` is not built.
+   * `invoice` asks for every period, the first included, by an invoice of `billing:v1`.
+   */
   private validateCollection(value: unknown, interval: PhisPaymentInterval, graceDays: number): PhisPaymentCollection {
     const collection = value as PhisPaymentCollection | null;
     if (!collection || typeof collection !== "object" || Array.isArray(collection)) throw new PhisPaymentError("invalid_input");
@@ -891,6 +918,11 @@ export class PhisPaymentEngine implements PhisPaymentsCapabilityV1 {
       if (Object.keys(collection).some(key => key !== "mode" && key !== "leadDays")) throw new PhisPaymentError("invalid_input");
       return { mode: "payment-request", leadDays: validatePhisPaymentDays(collection.leadDays, interval, PHIS_PAYMENT_LEAD_MAX_DAYS) };
     }
+    if (collection.mode === "invoice") {
+      if (Object.keys(collection).some(key => key !== "mode" && key !== "leadDays" && key !== "dueDays")) throw new PhisPaymentError("invalid_input");
+      return { mode: "invoice", leadDays: validatePhisPaymentDays(collection.leadDays, interval, PHIS_PAYMENT_LEAD_MAX_DAYS),
+        dueDays: validatePhisPaymentDueDays(collection.dueDays) };
+    }
     throw new PhisPaymentError("invalid_input");
   }
 
@@ -899,9 +931,23 @@ export class PhisPaymentEngine implements PhisPaymentsCapabilityV1 {
     return addPhisPaymentIntervals(new Date(subscription.anchorAt!), subscription.record.interval, index - subscription.termFirstIndex + 1).toISOString();
   }
 
-  /** When Core next acts for a subscription whose latest paid period ends at `endsAt`: the renewal, or the request date. */
+  /**
+   * When Core next acts for a subscription whose latest paid period ends at `endsAt`: the renewal, or the
+   * request date -- under `invoice` the day the next period is opened for its invoice.
+   */
   private nextAfterPaid(record: PhisPaymentSubscription, endsAt: string): string {
-    return record.collection.mode === "payment-request" ? addPhisPaymentDays(new Date(endsAt), -record.collection.leadDays).toISOString() : endsAt;
+    return record.collection.mode === "payment-request" || record.collection.mode === "invoice"
+      ? addPhisPaymentDays(new Date(endsAt), -record.collection.leadDays).toISOString() : endsAt;
+  }
+
+  /**
+   * Under `invoice`, the next moment of an open period: when its linked invoice falls overdue, where that was
+   * not said yet, else the end of its grace. Nothing else is said: the issuer of the invoice reminds.
+   */
+  private nextInvoiceMoment(record: PhisPaymentSubscription, period: PhisStoredPaymentSubscriptionPeriod): string {
+    const due = phisInvoicePeriodDueAt(period.record, record.graceDays, record.period?.endsAt ?? null);
+    return due && !has(period.moments, PHIS_PAYMENT_PERIOD_MOMENT_FLAG.due) && due < new Date(period.record.graceEndsAt)
+      ? due.toISOString() : period.record.graceEndsAt;
   }
 
   /**
@@ -929,11 +975,13 @@ export class PhisPaymentEngine implements PhisPaymentsCapabilityV1 {
     requirePhisPaymentReference(input.profileKey); requirePhisPaymentReference(input.reference); requirePhisPaymentReference(input.idempotencyKey);
     requirePhisPaymentReference(input.payerReference);
     // Period payments are referenced as `<reference>#<index>`, which has to stay a reference itself.
-    if (input.reference.length > 200 || (input.methodKey !== null && (typeof input.methodKey !== "string" || input.methodKey.length > 255))) throw new PhisPaymentError("invalid_input");
-    this.validateFlow("automatic", input.checkoutKind);
+    if (input.reference.length > 200) throw new PhisPaymentError("invalid_input");
     const interval = validatePhisPaymentInterval(input.interval);
     const graceDays = validatePhisPaymentDays(input.graceDays, interval, PHIS_PAYMENT_GRACE_MAX_DAYS);
     const collection = this.validateCollection(input.collection, interval, graceDays);
+    if (collection.mode === "invoice") return this.createInvoicedSubscription(input, interval, graceDays, collection);
+    if (input.methodKey !== null && (typeof input.methodKey !== "string" || input.methodKey.length > 255)) throw new PhisPaymentError("invalid_input");
+    this.validateFlow("automatic", input.checkoutKind);
     const recurring = this.validateTerms(input.recurring, "recurring");
     const first = this.validateTerms(input.first, "first");
     if (recurring.amount.currency !== first.amount.currency) throw new PhisPaymentError("invalid_input");
@@ -993,6 +1041,59 @@ export class PhisPaymentEngine implements PhisPaymentsCapabilityV1 {
     return { subscription: (await readPhisPaymentSubscription(this.pool, this.scope.siteId, id, this.scope.consumerAddonId))!.record, payment };
   }
 
+  /**
+   * Under `invoice`: no payment and no checkout (`methodKey`, `checkoutKind` and `returnPath` are not read), so
+   * staff start it for a customer. It is `active` at once, its term starts now, and its first period -- costing
+   * `first` -- is `open`, waiting for its invoice (`linkPhisPaymentSubscriptionPeriodDocument`) and settled by
+   * `settlePeriodByDocument`. `first` under `stated` may name no calculation: no payment states it, the invoice's
+   * issuer calculates the tax it prints. `CustomerActionRequired` stands while a period is open, as for a
+   * requested one. Idempotent on the key as every create is; the answer's `payment` is always `null`.
+   */
+  private async createInvoicedSubscription(input: PhisPaymentSubscriptionCreateInput, interval: PhisPaymentInterval, graceDays: number,
+    collection: Extract<PhisPaymentCollection, { mode: "invoice" }>): Promise<PhisPaymentSubscriptionResult> {
+    const recurring = this.validateTerms(input.recurring, "recurring");
+    const first = this.validateTerms(input.first, "one-time");
+    if (recurring.amount.currency !== first.amount.currency) throw new PhisPaymentError("invalid_input");
+    const documents = this.validateDocumentOwner(input.documentSubject, input.documentLabel);
+    const profile = await this.profile(input.profileKey, "subscription-create");
+    const request = { profileKey: input.profileKey, reference: input.reference, payerReference: input.payerReference, interval, recurring, first, collection, graceDays,
+      ...(documents.subject !== null ? { documentSubject: documents.subject } : {}), ...(documents.label !== null ? { documentLabel: documents.label } : {}) };
+    const answer = async (id: string): Promise<PhisPaymentSubscriptionResult> =>
+      ({ subscription: (await readPhisPaymentSubscription(this.pool, this.scope.siteId, id, this.scope.consumerAddonId))!.record, payment: null });
+
+    const previous = await withPoolTransaction(this.pool, db => findPhisPaymentSubscriptionIdempotency(db, this.scope, input.idempotencyKey));
+    if (previous) {
+      if (!isDeepStrictEqual(previous.request, request)) throw new PhisPaymentError("idempotency_conflict");
+      return answer(previous.record.id);
+    }
+    if (!profile.enabled || profile.retired || !profile.probedAt || !profile.merchantIdentity) throw new PhisPaymentError("profile_unavailable");
+    if (recurring.pricing.tax === "stated") await requirePhisStatedTaxProfile(this.pool, this.scope, recurring.pricing.taxes, recurring.pricing.basis, profile.mode);
+
+    const now = new Date();
+    const startsAt = now.toISOString();
+    const subscription: PhisStoredPaymentSubscription = {
+      siteId: this.scope.siteId, consumerAddonId: this.scope.consumerAddonId, request, anchorAt: startsAt, termFirstIndex: 0, leaseToken: null,
+      record: { id: randomUUID(), reference: input.reference, profileKey: profile.key, mode: profile.mode, payerReference: input.payerReference, storedMethodId: null,
+        interval, recurring, collection, graceDays, status: "active", flags: PhisPaymentSubscriptionFlag.CustomerActionRequired, period: null,
+        term: { startsAt, firstIndex: 0 }, nextChargeAt: null, pendingChange: null, endedAt: null, version: 1 },
+    };
+    const raced = await withPoolTransaction(this.pool, async db => {
+      const found = await findPhisPaymentSubscriptionIdempotency(db, this.scope, input.idempotencyKey);
+      if (found) { if (!isDeepStrictEqual(found.request, request)) throw new PhisPaymentError("idempotency_conflict"); return found; }
+      if (!await insertPhisPaymentSubscription(db, subscription, input.idempotencyKey)) throw new PhisPaymentError("active_attempt_exists");
+      const period = await ensurePhisPaymentSubscriptionPeriod(db, { subscriptionId: subscription.record.id, index: 0, startsAt,
+        endsAt: addPhisPaymentIntervals(now, interval, 1).toISOString(), amount: { ...first.amount }, status: "open", paymentIds: [], documentId: null,
+        requestedAt: null, graceEndsAt: addPhisPaymentDays(now, graceDays).toISOString(), changeId: null, endedEarlyAt: null });
+      period.moments |= PHIS_PAYMENT_PERIOD_MOMENT_FLAG.requested;
+      await writePhisPaymentSubscriptionPeriod(db, period);
+      subscription.record.nextChargeAt = this.nextInvoiceMoment(subscription.record, period);
+      await writePhisPaymentSubscription(db, subscription, 0, this.entitlementListeners);
+      return null;
+    });
+    await this.options.afterCommit?.().catch(() => {});
+    return answer(raced?.record.id ?? subscription.record.id);
+  }
+
   /** Whose documents a subscription's payments are, as its request stated. */
   private subscriptionDocuments(subscription: PhisStoredPaymentSubscription): { documentSubject: string | null; documentLabel: string | null } {
     const { documentSubject, documentLabel } = subscription.request as { documentSubject?: string; documentLabel?: string };
@@ -1040,6 +1141,9 @@ export class PhisPaymentEngine implements PhisPaymentsCapabilityV1 {
     record.recurring = structuredClone(change.recurring);
     record.graceDays = change.graceDays;
     if (record.collection.mode === "payment-request" && change.leadDays !== null) record.collection = { mode: "payment-request", leadDays: change.leadDays };
+    if (record.collection.mode === "invoice" && change.leadDays !== null && change.dueDays !== null) {
+      record.collection = { mode: "invoice", leadDays: change.leadDays, dueDays: change.dueDays };
+    }
     record.term = { startsAt, firstIndex: index };
     // New terms are what a refused tax waited for.
     record.flags &= ~PhisPaymentSubscriptionFlag.TaxRefused;
@@ -1119,6 +1223,8 @@ export class PhisPaymentEngine implements PhisPaymentsCapabilityV1 {
     const found = await this.subscription(input.subscriptionId, "subscription-cancel");
     if (!found) throw new PhisPaymentError("not_found");
     const { record } = found.subscription;
+    // Under `invoice` a period is paid by its invoice and settled by it (`settlePeriodByDocument`), never on a checkout.
+    if (record.collection.mode === "invoice") throw new PhisPaymentError("invalid_state");
     const index = (record.period?.index ?? -1) + 1;
     const period = await readPhisPaymentSubscriptionPeriod(this.pool, record.id, index);
     const requested = record.collection.mode === "payment-request" && record.status === "active" && period?.record.status === "open";
@@ -1126,6 +1232,7 @@ export class PhisPaymentEngine implements PhisPaymentsCapabilityV1 {
     if (Date.now() >= Date.parse(period.record.graceEndsAt)) throw new PhisPaymentError("invalid_state");
     const automatic = record.collection.mode === "automatic";
     let pricing = record.recurring.pricing;
+    let amount = period.record.amount;
     if (pricing.tax === "stated") {
       // Core calculates the period when the customer comes to pay it, with its start as tax date.
       if (has(record.flags, PhisPaymentSubscriptionFlag.TaxRefused)) throw new PhisPaymentError("tax_unavailable", "The open period's tax was refused; the terms change first.");
@@ -1136,12 +1243,67 @@ export class PhisPaymentEngine implements PhisPaymentsCapabilityV1 {
         await this.options.afterCommit?.().catch(() => {});
         throw new PhisPaymentError("tax_unavailable", `The open period's tax was refused (${tax.refused}); the terms change first.`);
       }
-      pricing = tax.pricing;
+      pricing = tax.pricing; amount = tax.amount;
     }
     return this.createPayment({ profileKey: record.profileKey, reference: `${record.reference}#${index}`, idempotencyKey: `subscription:${record.id}:${index}:settle:${input.idempotencyKey}`,
-      amount: period.record.amount, pricing, description: record.recurring.description, captureMode: "automatic", methodKey: input.methodKey,
+      amount, pricing, description: record.recurring.description, captureMode: "automatic", methodKey: input.methodKey,
       checkoutKind: input.checkoutKind, returnPath: input.returnPath, store: automatic ? { payerReference: record.payerReference } : null,
       ...this.subscriptionDocuments(found.subscription) }, { subscriptionId: record.id, periodIndex: index });
+  }
+
+  /**
+   * Under `invoice`, the open period settled by its paid invoice: `paid` without a payment, its `documentId` the
+   * invoice that paid it, the subscription `active` with that period as its latest paid one, and the next
+   * period's request date its schedule. The invoice must be an `available` invoice of `billing:v1` naming this
+   * subscription and period, in the period's currency, whose payment state is `paid`, and `at` its latest
+   * settlement's moment (`paymentState.at`). Under the grant `subscription-cancel`. Idempotent on the key per
+   * subscription: the same key answers the period it settled, for another period or invoice it is
+   * `idempotency_conflict`; a period already paid by the same invoice is answered as it is, by another one
+   * `invalid_state`, as is a period that is not the open one. `invalid_input` under any other mode.
+   */
+  async settlePeriodByDocument(input: Parameters<PhisPaymentsCapabilityV1["settlePeriodByDocument"]>[0]): Promise<PhisPaymentSubscriptionPeriod> {
+    if (!input || typeof input !== "object") throw new PhisPaymentError("invalid_input");
+    requirePhisPaymentReference(input.idempotencyKey); requirePhisPaymentReference(input.documentId);
+    if (!Number.isInteger(input.periodIndex) || input.periodIndex < 0) throw new PhisPaymentError("invalid_input");
+    if (typeof input.at !== "string" || input.at.length > 40 || !Number.isFinite(Date.parse(input.at)) || Date.parse(input.at) > Date.now()) throw new PhisPaymentError("invalid_input");
+    const at = input.at;
+    const found = await this.subscription(input.subscriptionId, "subscription-cancel");
+    if (!found) throw new PhisPaymentError("not_found");
+    if (found.subscription.record.collection.mode !== "invoice") throw new PhisPaymentError("invalid_input");
+    const period = await withPoolTransaction(this.pool, async db => {
+      const current = (await readPhisPaymentSubscription(db, this.scope.siteId, input.subscriptionId, this.scope.consumerAddonId, true))!;
+      const { record } = current;
+      const keyed = await findPhisPaymentSubscriptionPeriodBySettlementKey(db, record.id, input.idempotencyKey);
+      if (keyed) {
+        if (keyed.record.index !== input.periodIndex || keyed.record.documentId !== input.documentId) throw new PhisPaymentError("idempotency_conflict");
+        return keyed.record;
+      }
+      const open = await readPhisPaymentSubscriptionPeriod(db, record.id, input.periodIndex, true);
+      if (!open) throw new PhisPaymentError("invalid_state");
+      if (open.record.status === "paid") {
+        if (open.record.documentId === input.documentId) return open.record;
+        throw new PhisPaymentError("invalid_state");
+      }
+      if (open.record.status !== "open" || record.status === "canceled" || input.periodIndex !== (record.period?.index ?? -1) + 1) throw new PhisPaymentError("invalid_state");
+      const document = await readPhisBillingDocument(db, this.scope.siteId, input.documentId);
+      const paid = document?.record.paymentState?.state === "paid" ? document.record.paymentState : null;
+      if (!document || document.record.kind !== "invoice" || document.record.status !== "available" || document.record.consumerAddonId !== this.scope.consumerAddonId
+        || document.record.subscription?.subscriptionId !== record.id || document.record.subscription.periodIndex !== input.periodIndex
+        || document.record.total.currency !== open.record.amount.currency || !paid || Date.parse(paid.at) !== Date.parse(at)) {
+        throw new PhisPaymentError("invalid_input", "documentId is not a paid, available invoice of this subscription's period, or at is not its latest settlement.");
+      }
+      Object.assign(open.record, { status: "paid", documentId: document.record.id });
+      open.settlementKey = input.idempotencyKey;
+      await writePhisPaymentSubscriptionPeriod(db, open);
+      Object.assign(record, { status: "active", period: { index: open.record.index, startsAt: open.record.startsAt, endsAt: open.record.endsAt },
+        nextChargeAt: this.nextAfterPaid(record, open.record.endsAt) });
+      record.flags &= ~(PhisPaymentSubscriptionFlag.CustomerActionRequired | PhisPaymentSubscriptionFlag.TaxRefused);
+      record.version += 1;
+      await writePhisPaymentSubscription(db, current, open.record.index, this.entitlementListeners, { changeId: open.record.changeId });
+      return open.record;
+    });
+    await this.options.afterCommit?.().catch(() => {});
+    return period;
   }
 
   async replaceSubscriptionMethod(input: Parameters<PhisPaymentsCapabilityV1["replaceSubscriptionMethod"]>[0]): Promise<PhisPaymentSubscription | null> {
@@ -1194,7 +1356,7 @@ export class PhisPaymentEngine implements PhisPaymentsCapabilityV1 {
         const startsAt = now.toISOString();
         const endsAt = addPhisPaymentIntervals(now, record.interval, 1).toISOString();
         await ensurePhisPaymentSubscriptionPeriod(db, { subscriptionId: record.id, index: 0, startsAt, endsAt, amount: payment.record.amount, status: "paid",
-          paymentIds: [payment.record.id], requestedAt: null, graceEndsAt: addPhisPaymentDays(now, record.graceDays).toISOString(), changeId: null, endedEarlyAt: null });
+          paymentIds: [payment.record.id], documentId: null, requestedAt: null, graceEndsAt: addPhisPaymentDays(now, record.graceDays).toISOString(), changeId: null, endedEarlyAt: null });
         subscription.anchorAt = startsAt; subscription.termFirstIndex = 0;
         Object.assign(record, { status: "active", period: { index: 0, startsAt, endsAt }, term: { startsAt, firstIndex: 0 },
           storedMethodId: record.collection.mode === "automatic" ? payment.record.storedMethodId : null, nextChargeAt: this.nextAfterPaid(record, endsAt) });
@@ -1249,6 +1411,7 @@ export class PhisPaymentEngine implements PhisPaymentsCapabilityV1 {
       const subscription = await readPhisPaymentSubscription(db, this.scope.siteId, subscriptionId, this.scope.consumerAddonId, true);
       const record = subscription?.record;
       if (!subscription || !record?.nextChargeAt || new Date(record.nextChargeAt) > now) return null;
+      if (record.collection.mode === "invoice") { await this.advanceInvoiced(db, subscription, now); return null; }
       if ((record.status !== "active" && record.status !== "past_due") || !record.period) return null;
       const index = record.period.index + 1;
       const boundary = record.period.endsAt;
@@ -1290,7 +1453,7 @@ export class PhisPaymentEngine implements PhisPaymentsCapabilityV1 {
           const voided = await this.voidPendingChange(db, subscription, "awaiting_payment");
           const applied = await this.applyScheduledChange(db, subscription, boundary, index);
           const period = await ensurePhisPaymentSubscriptionPeriod(db, { subscriptionId: record.id, index, startsAt: boundary,
-            endsAt: this.periodEnd(subscription, index), amount: record.recurring.amount, status: "open", paymentIds: [], requestedAt: null,
+            endsAt: this.periodEnd(subscription, index), amount: record.recurring.amount, status: "open", paymentIds: [], documentId: null, requestedAt: null,
             graceEndsAt: addPhisPaymentDays(new Date(boundary), record.graceDays).toISOString(), changeId: applied?.id ?? null, endedEarlyAt: null });
           if (voided || applied) await say(null, { changeId: applied?.id ?? voided });
           return { subscription, period, index };
@@ -1303,7 +1466,7 @@ export class PhisPaymentEngine implements PhisPaymentsCapabilityV1 {
           const voided = await this.voidPendingChange(db, subscription, "awaiting_payment");
           const applied = await this.applyScheduledChange(db, subscription, boundary, index);
           const period = await ensurePhisPaymentSubscriptionPeriod(db, { subscriptionId: record.id, index, startsAt: boundary,
-            endsAt: this.periodEnd(subscription, index), amount: record.recurring.amount, status: "open", paymentIds: [], requestedAt: now.toISOString(),
+            endsAt: this.periodEnd(subscription, index), amount: record.recurring.amount, status: "open", paymentIds: [], documentId: null, requestedAt: now.toISOString(),
             graceEndsAt: addPhisPaymentDays(new Date(boundary), record.graceDays).toISOString(), changeId: applied?.id ?? null, endedEarlyAt: null });
           period.moments |= PHIS_PAYMENT_PERIOD_MOMENT_FLAG.requested;
           record.flags |= PhisPaymentSubscriptionFlag.CustomerActionRequired;
@@ -1371,6 +1534,7 @@ export class PhisPaymentEngine implements PhisPaymentsCapabilityV1 {
     try {
       if (!record.storedMethodId) throw new PhisPaymentError("stored_method_unavailable");
       let pricing = record.recurring.pricing;
+      let amount = period.record.amount;
       if (pricing.tax === "stated") {
         // Before a stored method is charged under `stated`, Core calculates the period, with its start as tax date.
         const tax = await this.coreTax(pricing, period.record.amount, record.mode, { reference: `${record.reference}#${index}`, at: new Date(period.record.startsAt),
@@ -1380,10 +1544,10 @@ export class PhisPaymentEngine implements PhisPaymentsCapabilityV1 {
           await this.options.afterCommit?.().catch(() => {});
           return null;
         }
-        pricing = tax.pricing;
+        pricing = tax.pricing; amount = tax.amount;
       }
       await this.chargeStoredMethod({ storedMethodId: record.storedMethodId, reference: `${record.reference}#${index}`,
-        idempotencyKey: `subscription:${record.id}:${index}:${period.attempts + 1}`, amount: period.record.amount, pricing,
+        idempotencyKey: `subscription:${record.id}:${index}:${period.attempts + 1}`, amount, pricing,
         description: record.recurring.description, initiator: "schedule", subscription: { subscriptionId: record.id, periodIndex: index },
         ...this.subscriptionDocuments(subscription) });
     } catch (error) {
@@ -1401,6 +1565,58 @@ export class PhisPaymentEngine implements PhisPaymentsCapabilityV1 {
     }
     await this.options.afterCommit?.().catch(() => {});
     return null;
+  }
+
+  /**
+   * The schedule's turn at a subscription under `invoice`, under its row lock; nothing is charged. The next
+   * period is opened `leadDays` before the paid one ends (a scheduled change applied first), for the consumer
+   * or the issuer it names to invoice -- the consumer learns of it from `payment.changed` with the period's
+   * index. An open period whose linked invoice is overdue makes the subscription `past_due`; one still unpaid
+   * when its grace ends fails it, and the subscription ends. No moment is said: the invoice's issuer reminds.
+   */
+  private async advanceInvoiced(db: PoolClient, subscription: PhisStoredPaymentSubscription, now: Date) {
+    const { record } = subscription;
+    if (record.status !== "active" && record.status !== "past_due") return;
+    const index = (record.period?.index ?? -1) + 1;
+    const quietly = (until: string) => postponePhisPaymentSubscription(db, record.id, new Date(until));
+    const say = async (period: PhisStoredPaymentSubscriptionPeriod, fact: { changeId?: string | null } = {}) => {
+      await writePhisPaymentSubscriptionPeriod(db, period);
+      record.version += 1;
+      await writePhisPaymentSubscription(db, subscription, index, this.entitlementListeners, fact);
+    };
+    if (record.period && record.status === "active" && has(record.flags, PhisPaymentSubscriptionFlag.CancelAtPeriodEnd)) {
+      if (now >= new Date(record.period.endsAt)) await this.endSubscription(db, subscription, new Date(record.period.endsAt));
+      else await quietly(record.period.endsAt);
+      return;
+    }
+    const open = await readPhisPaymentSubscriptionPeriod(db, record.id, index, true);
+    if (!open) {
+      // The first period is opened with the subscription, so a paid one stands before every other.
+      if (!record.period) return;
+      const boundary = record.period.endsAt;
+      const requestAt = this.nextAfterPaid(record, boundary);
+      if (now < new Date(requestAt)) { await quietly(requestAt); return; }
+      const applied = await this.applyScheduledChange(db, subscription, boundary, index);
+      const period = await ensurePhisPaymentSubscriptionPeriod(db, { subscriptionId: record.id, index, startsAt: boundary,
+        endsAt: this.periodEnd(subscription, index), amount: record.recurring.amount, status: "open", paymentIds: [], documentId: null, requestedAt: null,
+        graceEndsAt: addPhisPaymentDays(new Date(boundary), record.graceDays).toISOString(), changeId: applied?.id ?? null, endedEarlyAt: null });
+      period.moments |= PHIS_PAYMENT_PERIOD_MOMENT_FLAG.requested;
+      record.flags |= PhisPaymentSubscriptionFlag.CustomerActionRequired;
+      record.nextChargeAt = this.nextInvoiceMoment(record, period);
+      await say(period, { changeId: applied?.id ?? null });
+      return;
+    }
+    if (open.record.status !== "open") return;
+    if (now >= new Date(open.record.graceEndsAt)) { await this.failSubscriptionPeriod(db, subscription, index, now); return; }
+    const due = phisInvoicePeriodDueAt(open.record, record.graceDays, record.period?.endsAt ?? null);
+    if (due && now >= due && !has(open.moments, PHIS_PAYMENT_PERIOD_MOMENT_FLAG.due)) {
+      open.moments |= PHIS_PAYMENT_PERIOD_MOMENT_FLAG.due;
+      record.status = "past_due";
+      record.nextChargeAt = this.nextInvoiceMoment(record, open);
+      await say(open);
+      return;
+    }
+    await quietly(this.nextInvoiceMoment(record, open));
   }
 
   /** The calculation the period's latest payment stated, for Core to take again where it still can; `null` where none did. */
@@ -1447,9 +1663,13 @@ export class PhisPaymentEngine implements PhisPaymentsCapabilityV1 {
     if (recurring.amount.currency !== record.recurring.amount.currency) throw new PhisPaymentError("invalid_input");
     const graceDays = validatePhisPaymentDays(input.graceDays === undefined ? record.graceDays : input.graceDays, interval, PHIS_PAYMENT_GRACE_MAX_DAYS);
     let leadDays: number | null = null;
-    if (record.collection.mode === "payment-request") {
+    if (record.collection.mode === "payment-request" || record.collection.mode === "invoice") {
       leadDays = validatePhisPaymentDays(input.leadDays === undefined ? record.collection.leadDays : input.leadDays, interval, PHIS_PAYMENT_LEAD_MAX_DAYS);
     } else if (input.leadDays !== undefined) throw new PhisPaymentError("invalid_input");
+    // The invoice term, from the change on: only under `invoice`, where every period is asked for by an invoice.
+    let dueDays: number | null = null;
+    if (record.collection.mode === "invoice") dueDays = validatePhisPaymentDueDays(input.dueDays === undefined ? record.collection.dueDays : input.dueDays);
+    else if (input.dueDays !== undefined) throw new PhisPaymentError("invalid_input");
     // The retries of `automatic` lie within the grace, the new one as much as the old.
     if (record.collection.mode === "automatic" && record.collection.dunning.retryAfterDays.some(days => days > graceDays)) throw new PhisPaymentError("invalid_input");
     let oneTime: PhisPaymentSubscriptionTerms | null = null;
@@ -1458,7 +1678,7 @@ export class PhisPaymentEngine implements PhisPaymentsCapabilityV1 {
       oneTime = this.validateTerms(input.oneTime, "one-time");
       if (oneTime.amount.currency !== recurring.amount.currency) throw new PhisPaymentError("invalid_input");
     }
-    return { timing: input.timing, interval, recurring, graceDays, leadDays, oneTime };
+    return { timing: input.timing, interval, recurring, graceDays, leadDays, dueDays, oneTime };
   }
 
   /**
@@ -1494,8 +1714,41 @@ export class PhisPaymentEngine implements PhisPaymentsCapabilityV1 {
     if (open?.record.status === "open") throw new PhisPaymentError("invalid_state");
   }
 
-  /** What a change would cost at `at`, by the one rule (`PhisPaymentSubscriptionChangeQuote`). */
-  private async quote(db: Pick<PoolClient, "query">, subscription: PhisStoredPaymentSubscription, profile: PhisPaymentProfile, change: ReturnType<PhisPaymentEngine["validateChangeRequest"]>, at: Date): Promise<PhisPaymentSubscriptionChangeQuote> {
+  /**
+   * What a change would cost at `at`, by the one rule (`PhisPaymentSubscriptionChangeQuote`), with its tax:
+   * under `stated` Core calculates the due as the change would be made -- the new period, the one-time part
+   * and the credit as one sale under the recurring terms' tax profile (`coreTax`, which a change that is made
+   * then charges with, so the customer pays what was quoted) -- and nothing for `period-end` or a due of zero;
+   * under `none` and `merchant-of-record` no tax is stated (`null`). `due` is the calculation's when it is
+   * made: also where a reverse charge under `final` makes the payment lower, `due` stays charge less credit.
+   */
+  private async quote(db: Pick<PoolClient, "query">, subscription: PhisStoredPaymentSubscription, profile: PhisPaymentProfile,
+    change: ReturnType<PhisPaymentEngine["validateChangeRequest"]>, at: Date, taxReference: string, preview = false): Promise<{ quote: PhisPaymentSubscriptionChangeQuote; tax: PeriodTax | null }> {
+    const quote = await this.quoteAmounts(db, subscription, profile, change, at);
+    const stated = change.recurring.pricing.tax === "stated";
+    const zero = { currency: quote.due.currency, minor: "0" };
+    /*
+     * A preview asks no tax service, which may bill every calculation (as a Shop shows tax from its Review step
+     * under a service, design/TAXES.md decision 7): it answers no tax there, and the tax is calculated when the
+     * change is made. Under own rates, which cost nothing, the preview answers it.
+     */
+    if (preview && change.recurring.pricing.tax === "stated") {
+      const taxProfile = await readPhisTaxProfile(db, this.scope.siteId, change.recurring.pricing.taxes.profileKey);
+      if (taxProfile?.providerAddonId != null) return { quote: { ...quote, tax: null, additions: null }, tax: null };
+    }
+    if (!stated || quote.timing !== "now" || quote.due.minor === "0") {
+      return { quote: { ...quote, tax: stated ? zero : null, additions: stated ? [] : null }, tax: null };
+    }
+    const pricing = this.duePricing(change.recurring, change.oneTime, quote.credit.minor) as PhisStatedPricing;
+    const tax = await this.coreTax(pricing, quote.due, subscription.record.mode, { reference: taxReference, at, reuse: null });
+    if ("refused" in tax) {
+      throw new PhisPaymentError(tax.refused === "tax_calculation_mismatch" ? "tax_calculation_mismatch" : "tax_unavailable", `The due's tax was refused (${tax.refused}).`);
+    }
+    return { quote: { ...quote, tax: { ...tax.calculation.tax }, additions: structuredClone([...tax.calculation.additions]) }, tax };
+  }
+
+  private async quoteAmounts(db: Pick<PoolClient, "query">, subscription: PhisStoredPaymentSubscription, profile: PhisPaymentProfile,
+    change: ReturnType<PhisPaymentEngine["validateChangeRequest"]>, at: Date): Promise<Omit<PhisPaymentSubscriptionChangeQuote, "tax" | "additions">> {
     await this.requireChangeable(db, subscription);
     const { record } = subscription;
     const currency = record.recurring.amount.currency;
@@ -1533,7 +1786,8 @@ export class PhisPaymentEngine implements PhisPaymentsCapabilityV1 {
   async previewSubscriptionChange(input: PhisPaymentSubscriptionChangeRequest): Promise<PhisPaymentSubscriptionChangeQuote> {
     const found = await this.subscription(input?.subscriptionId, "subscription-change");
     if (!found) throw new PhisPaymentError("not_found");
-    return this.quote(this.pool, found.subscription, found.profile, this.validateChangeRequest(input, found.subscription.record), new Date());
+    const record = found.subscription.record;
+    return (await this.quote(this.pool, found.subscription, found.profile, this.validateChangeRequest(input, record), new Date(), `${record.reference}~quote`, true)).quote;
   }
 
   /**
@@ -1582,21 +1836,55 @@ export class PhisPaymentEngine implements PhisPaymentsCapabilityV1 {
   private async applyChangeNow(db: PoolClient, subscription: PhisStoredPaymentSubscription, change: PhisStoredPaymentSubscriptionChange, at: Date, payment: PhisStoredPayment | null) {
     const { record } = subscription;
     const index = record.period!.index + 1;
+    await this.endPaidPeriodsAt(db, subscription, at);
+    this.takeTerms(subscription, change.record, at.toISOString(), index);
+    const endsAt = addPhisPaymentIntervals(at, record.interval, 1).toISOString();
+    await ensurePhisPaymentSubscriptionPeriod(db, { subscriptionId: record.id, index, startsAt: at.toISOString(), endsAt, amount: { ...change.record.recurring.amount },
+      status: "paid", paymentIds: payment ? [payment.record.id] : [], documentId: null, requestedAt: null, graceEndsAt: addPhisPaymentDays(at, record.graceDays).toISOString(),
+      changeId: change.record.id, endedEarlyAt: null });
+    Object.assign(record, { status: "active", period: { index, startsAt: at.toISOString(), endsAt }, nextChargeAt: this.nextAfterPaid(record, endsAt), pendingChange: null });
+    record.flags &= ~PhisPaymentSubscriptionFlag.CustomerActionRequired;
+    // The payment of `due` stored the method anew under `automatic`: the subscription is charged to it from now on.
+    if (record.collection.mode === "automatic" && payment?.record.storedMethodId) record.storedMethodId = payment.record.storedMethodId;
+    Object.assign(change.record, { status: "applied", effectiveAt: at.toISOString(), periodIndex: index });
+    change.record.version += 1;
+    await writePhisPaymentSubscriptionChange(db, change);
+    record.version += 1;
+    await writePhisPaymentSubscription(db, subscription, index, this.entitlementListeners, { changeId: change.record.id });
+  }
+
+  /** The paid periods still running at `at` end there (`endedEarlyAt`): a change's new term starts. */
+  private async endPaidPeriodsAt(db: PoolClient, subscription: PhisStoredPaymentSubscription, at: Date) {
+    const { record } = subscription;
     for (let earlier = record.period!.index; earlier >= 0 && earlier >= record.period!.index - 1; earlier -= 1) {
       const period = await readPhisPaymentSubscriptionPeriod(db, record.id, earlier, true);
       if (!period || period.record.status !== "paid" || new Date(period.record.endsAt) <= at || period.record.endedEarlyAt) break;
       period.record.endedEarlyAt = at.toISOString();
       await writePhisPaymentSubscriptionPeriod(db, period);
     }
+  }
+
+  /**
+   * Under `invoice`, a `now` change with something due: it takes effect at once -- the paid period ends there
+   * and a new term starts -- and the new term's first period, costing `due`, is `open`, asked for by an invoice
+   * like any period (its `documentId` linked when that is available, its grace counting from its due date) and
+   * settled by `settlePeriodByDocument`. The subscription's latest paid period stays the one paid before: what
+   * was paid is not taken back, and a bound entitlement counts on through the open period's grace.
+   */
+  private async applyChangeNowInvoiced(db: PoolClient, subscription: PhisStoredPaymentSubscription, change: PhisStoredPaymentSubscriptionChange, at: Date,
+    due: PhisPaymentMoney) {
+    const { record } = subscription;
+    const index = record.period!.index + 1;
+    await this.endPaidPeriodsAt(db, subscription, at);
     this.takeTerms(subscription, change.record, at.toISOString(), index);
-    const endsAt = addPhisPaymentIntervals(at, record.interval, 1).toISOString();
-    await ensurePhisPaymentSubscriptionPeriod(db, { subscriptionId: record.id, index, startsAt: at.toISOString(), endsAt, amount: { ...change.record.recurring.amount },
-      status: "paid", paymentIds: payment ? [payment.record.id] : [], requestedAt: null, graceEndsAt: addPhisPaymentDays(at, record.graceDays).toISOString(),
-      changeId: change.record.id, endedEarlyAt: null });
-    Object.assign(record, { status: "active", period: { index, startsAt: at.toISOString(), endsAt }, nextChargeAt: this.nextAfterPaid(record, endsAt), pendingChange: null });
-    record.flags &= ~PhisPaymentSubscriptionFlag.CustomerActionRequired;
-    // The payment of `due` stored the method anew under `automatic`: the subscription is charged to it from now on.
-    if (record.collection.mode === "automatic" && payment?.record.storedMethodId) record.storedMethodId = payment.record.storedMethodId;
+    const period = await ensurePhisPaymentSubscriptionPeriod(db, { subscriptionId: record.id, index, startsAt: at.toISOString(),
+      endsAt: addPhisPaymentIntervals(at, record.interval, 1).toISOString(), amount: { ...due }, status: "open", paymentIds: [], documentId: null, requestedAt: null,
+      graceEndsAt: addPhisPaymentDays(at, record.graceDays).toISOString(), changeId: change.record.id, endedEarlyAt: null });
+    period.moments |= PHIS_PAYMENT_PERIOD_MOMENT_FLAG.requested;
+    await writePhisPaymentSubscriptionPeriod(db, period);
+    record.pendingChange = null;
+    record.flags |= PhisPaymentSubscriptionFlag.CustomerActionRequired;
+    record.nextChargeAt = this.nextInvoiceMoment(record, period);
     Object.assign(change.record, { status: "applied", effectiveAt: at.toISOString(), periodIndex: index });
     change.record.version += 1;
     await writePhisPaymentSubscriptionChange(db, change);
@@ -1640,8 +1928,10 @@ export class PhisPaymentEngine implements PhisPaymentsCapabilityV1 {
     const found = await this.subscription(input.subscriptionId, "subscription-change");
     if (!found) throw new PhisPaymentError("not_found");
     const change = this.validateChangeRequest(input, found.subscription.record);
+    // Under `invoice` a change's due is invoiced, never paid on a checkout: `checkout` is not read.
+    const invoiced = found.subscription.record.collection.mode === "invoice";
     let checkout: { methodKey: string | null; checkoutKind: "redirect"; returnPath: string; expiresAt: string | null } | null = null;
-    if (change.timing === "now") {
+    if (change.timing === "now" && !invoiced) {
       if (!input.checkout) throw new PhisPaymentError("invalid_input");
       this.validateFlow("automatic", input.checkout.checkoutKind);
       if (input.checkout.methodKey !== null && (typeof input.checkout.methodKey !== "string" || input.checkout.methodKey.length > 255)) throw new PhisPaymentError("invalid_input");
@@ -1654,15 +1944,17 @@ export class PhisPaymentEngine implements PhisPaymentsCapabilityV1 {
       return this.changeResult(previous);
     }
     const at = new Date();
-    const quoted = await this.quote(this.pool, found.subscription, found.profile, change, at);
+    const { record } = found.subscription;
+    const { quote: quoted, tax: dueTax } = await this.quote(this.pool, found.subscription, found.profile, change, at, `${record.reference}~${input.reference}`);
     if (quoted.due.currency !== input.expectedDue.currency) throw new PhisPaymentError("invalid_input");
     if (BigInt(quoted.due.minor) > BigInt(input.expectedDue.minor)) throw new PhisPaymentError("quote_outdated");
-    const paying = change.timing === "now" && quoted.due.minor !== "0";
+    const owing = change.timing === "now" && quoted.due.minor !== "0";
+    const paying = owing && !invoiced;
     const stored: PhisStoredPaymentSubscriptionChange = {
       siteId: this.scope.siteId, consumerAddonId: this.scope.consumerAddonId, request,
       record: { id: randomUUID(), subscriptionId: found.subscription.record.id, reference: input.reference, timing: change.timing,
         status: change.timing === "period-end" ? "scheduled" : paying ? "awaiting_payment" : "applied",
-        interval: change.interval, recurring: change.recurring, graceDays: change.graceDays, leadDays: change.leadDays,
+        interval: change.interval, recurring: change.recurring, graceDays: change.graceDays, leadDays: change.leadDays, dueDays: change.dueDays,
         credit: quoted.credit, charge: quoted.charge, due: quoted.due, effectiveAt: null, paymentId: null, periodIndex: null,
         createdAt: at.toISOString(), version: 1 },
     };
@@ -1676,6 +1968,7 @@ export class PhisPaymentEngine implements PhisPaymentsCapabilityV1 {
       const applied = stored.record.status === "applied";
       if (applied) stored.record.status = "awaiting_payment";
       if (!await insertPhisPaymentSubscriptionChange(db, stored, input.idempotencyKey)) throw new PhisPaymentError("idempotency_conflict");
+      if (applied && owing) { await this.applyChangeNowInvoiced(db, current, stored, at, quoted.due); return null; }
       if (applied) { await this.applyChangeNow(db, current, stored, at, null); return null; }
       current.record.pendingChange = stored.record;
       current.record.version += 1;
@@ -1684,18 +1977,12 @@ export class PhisPaymentEngine implements PhisPaymentsCapabilityV1 {
     });
     if (raced) return this.changeResult(raced);
     if (!paying) { await this.options.afterCommit?.().catch(() => {}); return this.changeResult(stored); }
-    const { record } = found.subscription;
     try {
-      let pricing = this.duePricing(change.recurring, change.oneTime, quoted.credit.minor);
-      if (pricing.tax === "stated") {
-        const tax = await this.coreTax(pricing, quoted.due, record.mode, { reference: `${record.reference}~${input.reference}`, at: at, reuse: null });
-        if ("refused" in tax) {
-          throw new PhisPaymentError(tax.refused === "tax_calculation_mismatch" ? "tax_calculation_mismatch" : "tax_unavailable", `The due's tax was refused (${tax.refused}).`);
-        }
-        pricing = tax.pricing;
-      }
+      // Under `stated` the payment carries the calculation the quote made: what the customer was quoted is what is charged.
+      const pricing = dueTax && "pricing" in dueTax ? dueTax.pricing : this.duePricing(change.recurring, change.oneTime, quoted.credit.minor);
+      const amount = dueTax && "amount" in dueTax ? dueTax.amount : quoted.due;
       await this.createPayment({ profileKey: record.profileKey, reference: `${record.reference}~${input.reference}`, idempotencyKey: `subscription-change:${stored.record.id}`,
-        amount: quoted.due, pricing, description: change.recurring.description, captureMode: "automatic",
+        amount, pricing, description: change.recurring.description, captureMode: "automatic",
         methodKey: checkout!.methodKey, checkoutKind: checkout!.checkoutKind, returnPath: checkout!.returnPath, expiresAt: checkout!.expiresAt,
         store: record.collection.mode === "automatic" ? { payerReference: record.payerReference } : null, ...this.subscriptionDocuments(found.subscription) },
       { subscriptionId: record.id, periodIndex: record.period!.index + 1, changeId: stored.record.id });

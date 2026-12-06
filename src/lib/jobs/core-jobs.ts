@@ -86,9 +86,9 @@ export const PHI_CORE_JOBS: readonly PhiCoreJob[] = Object.freeze([
   {
     id: "entitlements.expire",
     schedule: { every: "5m" },
-    summary: "Announces the entitlements that ended since the last run, once each, to the Add-ons that listen.",
+    summary: "Announces the entitlements that ended, and those whose grace began, since the last run, once each, to the Add-ons that listen.",
     async run() {
-      // An ending is the one change nobody writes; the outbox rows it owes are delivered like any other.
+      // An ending and a grace's beginning are the changes nobody writes; the outbox rows they owe are delivered like any other.
       for (const siteId of await announceEndedEntitlements(getPool(), listPhisEntitlementListeners())) {
         schedulePhisAddonEventDelivery(siteId);
       }

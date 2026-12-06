@@ -676,10 +676,16 @@ handling), checks the calculation against the lines, records the tax transaction
   refund's `taxTransactionId`; what the Provider reports as a refund's additions is not taken under `stated`.
   A list names lines of the payment (or `shipping`) once each and adds up to `minor`; `all` is only for a refund
   of everything still captured (`invalid_input` otherwise).
-- **Not representable yet:** under `final` a reverse-charged line costs less than its gross price (TAXES.md,
-  rates engine), so the calculation's `base` is below the lines' sum; a payment's `amount` is that sum by its
-  shape, so such a calculation is refused (`tax_calculation_mismatch`, and `TaxRefused` for a period). See
-  design/TAXES.md section 20, question 12.
+- **Reverse charge under `final`** (design/TAXES.md section 20, decision 12). A reverse-charged line costs its
+  gross price less its tax share (TAXES.md, rates engine), so the calculation's `base` is below the lines' sum.
+  The consumer states that reduction as one more stated discount with the reserved reference `reverse-charge`
+  ("Reverse charge" in its language) and `amount` the base; Core checks that the calculation reverse-charged
+  under `final` and that the discount is exactly the lines, shipping and other discounts less the base, and
+  leaves it out when it compares the discounts with the calculation's (`tax_calculation_mismatch` otherwise).
+  The reference is refused under every other basis and handling, in recurring terms (Core states it itself)
+  and in a `taxes:v1` calculation (`invalid_input`). For a period or a change's due Core calculates itself,
+  Core adds the discount and charges the base; the period keeps the amount its terms say. A reverse charge
+  without the discount is refused as before (`tax_calculation_mismatch`, `TaxRefused` for a period).
 
 **Line items** name the product of the Site's directory they sell (`product`, a product id, or `null` for
 a fee or a custom line) and whose money they are (`payee`, the consumer's own opaque reference, or `null`
@@ -815,12 +821,14 @@ recorded on the subscription and never changes by itself. The consumer derives i
 declares (`chooseCollection`, section 14); `createSubscription` confirms it with a live `listMethods`
 (`usage: "recurring"`): the method must collect in that mode for the interval, and carry the recurring
 pricing -- `stored.pricing` under `automatic`, the method's checkout `pricing` under `payment-request`.
+`invoice` needs no Provider and asks it nothing (section 13.5).
 
 | Mode | Who runs the schedule | How a period is paid | Built |
 | --- | --- | --- | --- |
 | `automatic` | Core | Core charges the stored method; a decline is retried by `dunning.retryAfterDays` | yes |
 | `payment-request` | Core | `leadDays` before the paid period ends Core opens the next one and asks the customer to pay it on a checkout (`settleSubscription`), as a one-time payment; nothing is stored | yes |
 | `provider-managed` | the Provider | the Provider charges and retries; Core would mirror it | prepared only: refused with `unsupported_operation`, recorded as not usable, never answered by `chooseCollection`; a notification with `subject: "subscription"` is ignored |
+| `invoice` | Core | every period, the first included, is asked for by an invoice of `billing:v1` and settled by it (`settlePeriodByDocument`); no payment, no checkout (section 13.5) | yes |
 
 The first payment stores the method only under `automatic`. `replaceSubscriptionMethod` is only for
 `automatic` (`unsupported_operation` otherwise).
@@ -833,8 +841,10 @@ The first payment stores the method only under `automatic`. `replaceSubscription
   it is cancelled at its period end (`CancelAtPeriodEnd`): no renewal is coming for the grace to wait on.
   Each period records `graceEndsAt` (its start plus the grace). **A period still unpaid when its grace ends
   has failed, and the subscription ends (`canceled`)**, in every mode. There is no `unpaid` state.
-- **`leadDays`** (`payment-request` only, 0 to 30, below the shortest period): the next period is opened
-  that many days before the paid period ends. Paying early moves no boundary.
+- **`leadDays`** (`payment-request` and `invoice`, 0 to 30, below the shortest period): the next period is
+  opened that many days before the paid period ends. Paying early moves no boundary.
+- **`dueDays`** (`invoice` only, 0 to 90, whatever the interval): the days from an invoice's issue to its due
+  date. Under `invoice` a period's grace counts from its invoice's due date (section 13.5).
 - **Dunning** (`automatic`): `retryAfterDays`, at most 8, strictly later each time, counted from the day
   the period fell due, and none past `graceDays` (refused otherwise). With a grace of 0 a declined renewal
   ends the subscription at once. Without a further attempt the customer may still settle the open period
@@ -844,8 +854,8 @@ The first payment stores the method only under `automatic`. `replaceSubscription
 | Status | Means |
 | --- | --- |
 | `pending` | the first payment is open |
-| `active` | the latest period is paid; under `payment-request` a requested period may be open (`CustomerActionRequired`) |
-| `past_due` | the paid period ended and the next is unpaid: retried under `automatic`, waited for under `payment-request`, until the grace ends |
+| `active` | the latest period is paid; under `payment-request` a requested period may be open (`CustomerActionRequired`); under `invoice` a period whose invoice is not overdue may be open, the first one from the start |
+| `past_due` | the paid period ended and the next is unpaid: retried under `automatic`, waited for under `payment-request`, until the grace ends; under `invoice` the open period's invoice is overdue |
 | `canceled` | final: cancelled, ended at once, the first payment never captured, or a period unpaid at the grace's end |
 
 **A `payment-request` period.** With E the paid period's end, L the lead and G the grace, each moment is
@@ -881,14 +891,21 @@ its lead with `changeSubscription`, under the grant `subscription-change` (and `
 changes, in its currency, at its profile and in its collection mode; the new recurring pricing must be one
 the stored method can carry under `automatic`.
 
-- **Quote (`previewSubscriptionChange`), one rule:** `credit = floor(R × (periodEnd − at) / (periodEnd −
+- **Quote (`previewSubscriptionChange`), one rule, with its tax:** `credit = floor(R × (periodEnd − at) / (periodEnd −
   periodStart))` by the second, rounded down in the customer's favour, summed over the paid periods that
   have not ended by `at` (the running one and, under `payment-request`, a requested one paid early). `R` is
   the recurring amount the period was charged under less what was refunded of its payment; period 0 counts
   the subscription's `recurring` at the start, never the one-time part of `first`. `charge` is the first
   period under the new terms plus `oneTime`; `due = charge − credit`. A credit beyond the charge is
   refused (`invalid_input`): that is a downgrade, which goes at the period end. No credit balance is kept.
-  `period-end` quotes credit and due 0 and the boundary as `effectiveAt`.
+  `period-end` quotes credit and due 0 and the boundary as `effectiveAt`. `tax` and `additions`: under `stated`
+  the tax Core calculates on `due` as the change would be made (section 13.4) -- one `tax` addition per
+  jurisdiction and rate, `Inclusive` and contained in `due` under `final`, added to it under `net` -- and zero
+  with no additions for `period-end` or a due of zero; `null` under `none` and `merchant-of-record`, and in a
+  preview under `stated` where the recurring terms' tax profile is a tax service's: `previewSubscriptionChange`
+  asks no (possibly billed) service, as a Shop shows tax from its Review step under one (design/TAXES.md
+  decision 7), and the tax is calculated when the change is made. A change made under `stated` charges the
+  calculation its own quote made, so the customer pays what was quoted.
 - **`period-end`** stores the change `scheduled`. The schedule applies it before it charges or requests
   the next period: a new term starts at the boundary and the period costs the new terms.
 - **`now` with nothing due** is applied at once. **With something due** the change is `awaiting_payment`
@@ -899,6 +916,13 @@ the stored method can carry under `automatic`.
   under the new terms (`changeId` on it), the stored method becomes the one the payment stored under
   `automatic`, and the renewal or request date moves to the new period's end. An entitlement bound to the
   subscription follows by itself.
+- **Under `invoice`** `checkout` is not read and no payment is made. A change also changes the lead and the
+  invoice term (`leadDays`, `dueDays` 0 to 90, refused under the other modes); the change record carries
+  `dueDays` (`null` outside `invoice`). `now` with something due is applied at once: the paid period ends there
+  (`endedEarlyAt`), a new term starts, and its first period, costing `due`, is `open` and asked for by an
+  invoice like any period (section 13.5) -- the subscription's latest paid period stays the one paid before, so
+  a bound entitlement counts on through that period's grace; settled, the new term runs from the change.
+  `now` with nothing due is applied as under the other modes.
 - **`expectedDue`**: the due the customer was shown; a quote that now costs more, or a subscription that
   moved between quote and change, answers `quote_outdated`. Idempotent on `idempotencyKey`.
 - **Void:** the payment of `due` ends unpaid, `cancelSubscriptionChange` takes it back (and Core ends its
@@ -933,10 +957,14 @@ as `create` does.
   missing row -- and the schedule looks at the open period at its next run (a period whose first attempt
   was never made is charged then); an applied change and a paid period lift it too. `settleSubscription`
   answers `tax_unavailable` while it is set.
-- **A change's due** is calculated by Core today, over the new period's lines and the one-time part (a
-  one-time part names the recurring terms' tax profile and handling; a calculation it names is not used),
-  less the credit as a stated discount; `expectedDue` and the quote stay base amounts. A refused calculation
-  voids the change (`tax_calculation_mismatch` or `tax_unavailable`).
+- **A change's due** is calculated by Core when it is quoted and when it is made, over the new period's lines
+  and the one-time part (a one-time part names the recurring terms' tax profile and handling, and
+  `calculationId: null`; a calculation it names is not used), less the credit as a stated discount, with the
+  change's moment as tax date; `expectedDue` stays a base amount and the quote carries the tax (13.3). A
+  refused calculation refuses the quote and the change before anything is stored (`tax_calculation_mismatch`
+  or `tax_unavailable`).
+- **Reverse charge under `final`:** a period or a due Core calculates is charged at the calculation's base,
+  with the reserved discount `reverse-charge` Core states itself (section 12).
 - `chooseCollection` answers `automatic` under `stated` only where a method's `stored.pricing` carries it
   (section 14).
 
@@ -958,11 +986,56 @@ produces both, and a handler narrows on `subject.kind`.
 
 **Grants.** `method-store`, `method-read`, `method-remove`, `subscription-read`, `subscription-create`
 (also needs `create`, and `method-store` under `automatic`; it is also what a price change asks for),
-`subscription-cancel` (cancel at the period end, resume, settle, change the method) and
-`subscription-change`.
+`subscription-cancel` (cancel at the period end, resume, settle -- on a checkout or, under `invoice`, by
+document --, change the method) and `subscription-change`.
 
 **Not built:** trials, pauses, a cancellation at a chosen date, `provider-managed`, and a notice when
 several periods are overdue after an outage (they are charged one per run).
+
+### 13.5 Collected by invoice
+
+A service sold by hand, billed on account (owner decision D14): staff start the subscription for a customer
+through the consumer, and each period is asked for by an invoice of `billing:v1` that the consumer, or the
+Add-on issuing for it, issues naming the period (`subscription.periodIndex`).
+
+- **Start.** `createSubscription` with `collection: { mode: "invoice", leadDays, dueDays }` opens no payment
+  and no checkout: `methodKey`, `checkoutKind` and `returnPath` are not read, the answer's `payment` is `null`,
+  and the idempotent request leaves them out. The profile is still required (an enabled, probed one: the
+  invoice may be paid online at it) and the grant `subscription-create`; no Provider is asked. The subscription
+  is `active` at once with `CustomerActionRequired`, its term starting now, and its first period, costing
+  `first` (whose calculation, under `stated`, may be `null`: no payment states it, the invoice's issuer
+  calculates what it prints), is `open` with no `documentId` and `graceEndsAt` its start plus the grace.
+- **The link.** When an invoice naming an open period becomes `available` -- or is voided, or credit notes
+  reach or leave its total -- billing calls `syncPhisPaymentSubscriptionPeriodDocument` in that transaction
+  (section 16): the period's `documentId` is the newest `available` merchant invoice naming it that is not
+  fully credited, in the period's currency, and `graceEndsAt` that invoice's `dueAt` (its start where the
+  invoice names none) plus the grace; without one, no document and the grace from the start. A move owes
+  `payment.changed` with the period's index, and `entitlement.changed` for the bound entries.
+- **The schedule.** `leadDays` before the paid period ends the next period is opened (a scheduled change
+  applied first), `CustomerActionRequired` is set, and `payment.changed` with its index tells the consumer to
+  invoice it. A period whose linked invoice is past its due date (never before the period starts or the paid
+  period ends) makes the subscription `past_due`; a period without an invoice is overdue for nobody. A period still open when its
+  grace ends fails, and the subscription ends. No `moment` is said (the contract names them for
+  `payment-request`): the invoice's issuer reminds (`billing:v1` reminders).
+- **Settled.** `settlePeriodByDocument({ subscriptionId, periodIndex, documentId, at, idempotencyKey })`, by the
+  consumer under the grant `subscription-cancel`: the period must be the open one and the document an
+  `available` invoice of `billing:v1` naming this subscription and period, of the consumer's sale, in the
+  period's currency, whose `paymentState` is `paid` and whose `paymentState.at` is `at` (`invalid_input`
+  otherwise; `at` in the future too). The period becomes `paid` with that `documentId` and no payment, the
+  subscription `active` with it as its latest paid period, `CustomerActionRequired` cleared, and the next request
+  date its `nextChargeAt`; `payment.changed`, and a bound entitlement's paid end moves. Idempotent per
+  subscription on the key (`phis.payment_subscription_periods.settlement_key`): the same key answers the period
+  it settled, another period or document under it is `idempotency_conflict`; a period paid by the same document
+  is answered as it is, by another one -- or one that is not the open one -- `invalid_state`. `invalid_input`
+  under every other mode.
+- **Refused.** `settleSubscription` (`invalid_state`: a period is settled only by its invoice),
+  `replaceSubscriptionMethod` (`unsupported_operation`), as for `payment-request`.
+- **Entitlements.** A bound entry counts through the open period's grace: from the start for the first
+  period, nothing paid yet (`paidUntil` `null`), and for a later one until its invoice's due date plus the grace
+  where that is later than the paid end plus the grace (SERVER_ADDONS.md, entitlements:v1). Overdue -- `InGrace`,
+  its `entitlement.changed`, and `past_due` -- means past the due date of the period's linked invoice, never
+  before the paid end (phis-contracts 0.11, `PhisEntitlementStateFlag.InGrace`): a renewal invoice not yet issued
+  or not yet due is not overdue, whatever `dueDays`.
 
 ## 14. Profile features and the collection mode
 
@@ -993,7 +1066,9 @@ Provider Add-on (docs/CLI.md). A currency not asked keeps its recording; `profil
 asked in that currency. **`chooseCollection`** answers, from the recording of the currency and the policy of
 `pricing`, the first mode in Core's order -- `automatic`, then `provider-managed` (never answered until
 built), then `payment-request` -- that the consumer allows and that runs the interval (its unit, and its
-longest possible period, months as 31 days and years as 366, within `maxDays`); `null` where none. Both need
+longest possible period, months as 31 days and years as 366, within `maxDays`), and then `invoice` where the
+consumer lists it, which needs no recording and runs every interval (`{ units: day, week, month, year;
+maxDays: null }`); `null` where none. `modes` lists at most four modes. Both need
 the grant `read` and an enabled profile that is not retired (`profile_unavailable` otherwise), and are the
 operations a hook may call (section 3). A single payment may still be refused, which `create` and
 `createSubscription` decide when it is made.
@@ -1073,8 +1148,8 @@ merchant's own, issued by Add-ons -- and shows a person all of theirs and Admin 
 - **Recorded tax.** A merchant's document that prints a non-zero tax names its recorded tax transaction
   (`taxTransactionId`, required; `invalid_input` otherwise); one without tax may name one (a reverse-charged
   invoice). Core checks it in the issuing transaction: a transaction of the sale's Add-on or of the issuer, in
-  the document's currency; a sale for an invoice, receipt or confirmation, for a reminder its invoice's sale,
-  for a credit note a reversal of the sale its invoice names; of the document's payment and refund where both
+  the document's currency; a sale for an invoice, receipt or confirmation, for a reminder the sale of its own
+  taxed lines (a fee) and never its invoice's, for a credit note a reversal of the sale its invoice names; of the document's payment and refund where both
   name one; and `content.totals.taxes` equal to its tax per jurisdiction, and per jurisdiction and rate wherever
   the transaction states a rate (rates compare without trailing zeros). An invoice on account is recorded by its
   issuer through `taxes:v1` `record` before it is issued (owner, decision 6) and reversed by `reverse` on a
@@ -1089,11 +1164,78 @@ merchant's own, issued by Add-ons -- and shows a person all of theirs and Admin 
   With `file: "follows"` the document is `pending` until `attachFile` streams its PDF (size and sha256
   checked while it is stored, once); a receipt or confirmation may be issued with `file: "none"` and is
   `available` at once, served as Core's page of its content. From `issue` on nothing of it changes but the
-  file, the status, `paymentState`, `Credited` and `Detached`. A credit note names its invoice and is refused
-  where the credited total would pass the invoice's; one that reaches it sets `Credited`. `void` withdraws a
-  document still `pending`; the job `payments.records.collect` voids an issued one still `pending` after 24
-  hours (reason "not completed"). `setPaymentState` is its issuer's, for an invoice or reminder. Idempotent on
-  the source's `idempotencyKey`: the same request answers the same document, another `idempotency_conflict`.
+  file, the status, the settlements, a write-off, `creditedMinor`, `Credited` and `Detached`, and
+  `paymentState`, which follows from them. A credit note names its invoice and is refused where the credited
+  total would pass the invoice's; the invoice's `creditedMinor` is what its credit notes that are not voided
+  take off, and `Credited` is set while they reach its total -- voiding a pending credit note takes both back.
+  `void` withdraws a document still `pending`; the job `payments.records.collect` voids an issued one still
+  `pending` after 24 hours (reason "not completed"). Idempotent on the source's `idempotencyKey`: the same
+  request answers the same document, another `idempotency_conflict`. `issuedBy` names the person who issued it
+  by hand and is refused where it is not the acting user's own subject.
+- **Content.** Every sale is documented by a full invoice (owner, 2026-12-06): an invoice, credit note and
+  reminder name their buyer with name and at least one address line; only a receipt or confirmation may have
+  none. A seller without a tax number states `taxId: null` and its file prints nothing in its place. Every line
+  has a `reference` unique in the document (the tax calculation's line reference, `shipping` for shipping), a
+  `kind` (`item`, `shipping`, `discount` -- subtracted, amounts stay magnitudes --, `fee`, `interest`) and a
+  `taxability`; interest is always `outside-scope`. `totals.taxes` hold one entry per jurisdiction, rate and
+  taxability, and only a `taxable` entry carries tax. Payment terms (`content.payment`, an invoice or a
+  reminder only) state the due date, the creditor reference by its type (`qr-reference` 27 digits with its
+  check digit, to a QR-IBAN only; `iso11649` `RF…` by modulo 97; `none`), the IBAN by its check digits, the
+  BIC, a payment code and `payRoute`. A payment code is kept as printed so it can be drawn again without the
+  file, checked by its `scheme`: `swiss-qr-bill` (`SPC`/`0200`, at most 997 bytes, the printed IBAN, currency
+  CHF or EUR, reference type and reference, trailer `EPD`) or `epc-qr` (`BCD`, at most 331 bytes, EUR, the
+  printed IBAN, the ISO 11649 reference as structured remittance); a scheme Core does not know is refused.
+  `payRoute` is the id of one of the issuer's own `GET` routes for a signed-in person (`auth: "site-user"`).
+- **Reminders.** A reminder is its own numbered document that refers to one invoice (`correctsId`) -- never
+  of a written-off one -- and states its level, the invoice's open amount on its date (`content.reminder`, at
+  most what the invoice and its credit notes leave) and a new due date (`content.payment`, required). Its own
+  lines are only what it charges itself, a `fee` or `interest`, each with its taxability (a Swiss reminder fee
+  is taxable, a German or Austrian one `outside-scope`); a reminder that charges nothing has no lines. It has a
+  payment state only for those lines, `null` where it has none: the debt stays the invoice's.
+- **Settlements and write-off.** `paymentState` is derived, never set: from the total, `creditedMinor`, the
+  settlements and a write-off -- `paid` once the settlements reach what credit notes leave (a fully credited
+  invoice at once), `partially-paid`, `open`, or `written-off`; `at` the latest settlement's or the
+  write-off's moment, the issue while nothing happened. `recordSettlement` (issuer only) appends one receipt
+  of money (`card` exactly with the `payments:v1` payment of the sale it came through; `transfer`, `cash`,
+  `offset`, `other`), at most 100, never past what is open, never on a written-off document; idempotent per
+  document on its key. `writeOff` (issuer only) gives up what is open of a document that is not paid; Core
+  reverses no tax -- an issuer whose settings reduce the tax for a bad debt calls `taxes.reverse` itself.
+  `recordedBy` on either is refused where it is not the acting user's own subject. Both emit
+  `billing-document.changed`.
+- **Recorded by hand.** Admin and Accountant record a receipt of money and write a document off in
+  Accounting (`POST /api/site/accounting/billing-documents/:id/settlements` and `.../write-off`, the guard of
+  the other Accounting billing routes; owner, 2026-12-06), for any merchant document of the Site, as the issuer
+  would through `billing:v1`, with the acting person as `recordedBy`. A settlement takes `at` as a day
+  (`YYYY-MM-DD`, its start in the Site's time zone) or an instant, never in the future, `minor`, `method`
+  (`transfer`, `cash`, `offset`, `other`; `card` is refused -- a card settlement comes with its payment),
+  `reference` (at most 255) and `idempotencyKey`; a write-off `reason` (1 to 500) and `idempotencyKey`, written
+  off now (the key is kept, `written_off_key`, so a repeat answers the document as it stands). Core reverses no
+  tax on a write-off: the issuer, told by `billing-document.changed`, reverses it where its settings reduce the
+  tax for a bad debt. Where a settlement pays an `available` invoice of a subscription period under the
+  collection mode `invoice`, the same request settles the period through `payments:v1` `settlePeriodByDocument`,
+  under the subscription's consumer and its grant (`subscription-cancel`), keyed by the invoice; the answer
+  `{ document, period, periodRefusal }` names the settled period, or why settling it was refused while the
+  settlement stands -- the same request repeated settles it then.
+- **Open and overdue.** `list` filters by `paymentStates`, `dueBefore`/`dueAfter` (`dueAt`, the copy of
+  `content.payment.dueAt`), `issuedFrom`/`issuedTo`, `number` (exact), `correctsId` (the credit notes and
+  reminders of one invoice) and `issuerAddonId`; what is overdue is `paymentStates: ["open", "partially-paid"]`
+  with `dueBefore` now. Accounting's list keeps its `paymentState` query parameter.
+- **A subscription period's invoice.** Under the collection mode `invoice` (`payments:v1`) the period's
+  `documentId` is the newest `available` merchant invoice naming that subscription period that is not fully
+  credited, and its grace counts from that invoice's due date. Billing tells payments in the transaction that
+  changes such an invoice -- it became available (`attachFile`), was voided, or its credit notes reached its
+  total or no longer do -- by `syncPhisPaymentSubscriptionPeriodDocument` (src/db/payment-subscriptions.mts),
+  which re-links the open period and does nothing under another mode. Settling the period stays the
+  consumer's call: `settlePeriodByDocument`, once the invoice is `paid`, checked against the stored document
+  (an `available` invoice of that subscription period, of the consumer's sale, in the period's currency,
+  `paymentState.at` the `at` given).
+- **Pay online.** The person's own list (`/api/site/account/billing-documents`) answers `payPath` for an
+  `available`, `open` or `partially-paid` document whose `payRoute` is still one of its installed issuer's
+  `GET` `site-user` routes without a path parameter: `/api/v1/addons/<scope>/<name>/<path>?documentId=<id>`.
+  The route answers with the checkout it starts. Everywhere else `payPath` is `null`.
+- **Reading the file back.** `readFile` streams the stored file of an `available` document, as stored, to the
+  Add-on that issued it or whose sale it documents, without an acting user (a job resends it or attaches it to
+  a mail); `null` for anybody else and for a document without a file.
 - **Number series.** Defined by Admin and Accountant in Accounting (`/api/site/accounting/billing-series`) or
   by `phis billing series`. The template is literal text (`A-Z a-z 0-9 - _ / .`), exactly one serial `{x…}`
   whose number of `x` is a minimum width that keeps counting past it, and at most once each `{YYYY}`, `{YY}`
@@ -1114,12 +1256,14 @@ merchant's own, issued by Add-ons -- and shows a person all of theirs and Admin 
 - **Storage.** Core's own private store on the Site's Storage Provider under
   `core/billing-documents/<site>/<year>/<id>`, never a Media Space's and never an Add-on's, with a quota of its
   own (`phis site set --billing-quota-bytes/--billing-quota-objects`; none by default).
-- **Retention.** `retainUntil` is the end of the calendar year of the issue (in the Site's time zone) plus ten
-  years, for every issuer (OR art. 958f, MWSTG art. 70); the daily job `billing.documents.retain` removes the
-  file and then the record. Deleting a person's account detaches their documents (`Detached`, subject gone)
+- **Retention.** `retainUntil` is the end of the calendar year of the issue (in the Site's time zone) plus the
+  Site's retention period, for every issuer: ten years unless the operator sets another for the Site's law
+  (`phis site set --billing-retention-years`, 1 to 30; OR art. 958f and MWSTG art. 70: ten, Germany: eight).
+  A document keeps the end it was issued with. The daily job `billing.documents.retain` removes the file and
+  then the record. Deleting a person's account detaches their documents (`Detached`, subject gone)
   in the same transaction; staff reach them through the sale's reference. A Site purge removes them with it.
-- **Events.** `billing-document.changed` (issued, available, voided, credited, payment state changed, given
-  up) reaches the document's source Add-on and, where different, its consumer Add-on, where they declare the
+- **Events.** `billing-document.changed` (issued, available, voided, credited, a settlement recorded, written
+  off, given up) reaches the document's source Add-on and, where different, its consumer Add-on, where they declare the
   handler; it carries no state.
 
 ## References

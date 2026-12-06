@@ -7,7 +7,7 @@ import type {
   PhisNotificationInput,
   PhisNotificationsCapabilityV1,
 } from "./contract.ts";
-import { enqueuePhiNotification } from "@/db/notifications";
+import { enqueuePhiNotification, findPhiNotificationSubjectUser } from "@/db/notifications";
 import { getUserSiteMembership } from "@/db/user-site-memberships";
 import { attemptPhiNotificationNow } from "@/lib/notifications/deliver";
 import { PHIS_ADDON_DEDUPE_KEY_MAX_LENGTH } from "@/lib/constants/server-addons";
@@ -26,6 +26,11 @@ import { PHIS_ADDON_DEDUPE_KEY_MAX_LENGTH } from "@/lib/constants/server-addons"
  * occasion is one their own action asked for, and the locale is stated because there is no profile.
  * The address is kept on the outbox row for as long as the message is owed and is cleared with the
  * other parameters once it is settled.
+ *
+ * A `subject` recipient is the person an event handler knows by their entitlement subject: Core turns it
+ * into the member it stands for and writes to them as to a `user`, so the Add-on never learns who that is.
+ * One that stands for nobody on this Site any more -- gone, no longer a member -- is not written to, and
+ * the call answers `null`, as for a repeat: a handler cannot know beforehand.
  */
 
 const ADDRESS_PATTERN = /^[^\s@<>"]+@[^\s@<>"]+\.[^\s@<>"]+$/;
@@ -134,6 +139,17 @@ export function buildPhisAddonNotificationsCapability(input: {
           refuse("The user is not a member of this Site.");
         }
         row = { userId: recipient.userId, locale: validateLocale(recipient.locale, false) };
+      } else if (recipient.kind === "subject") {
+        if (typeof recipient.subject !== "string" || !/^sub_[a-z0-9]{24}$/u.test(recipient.subject)) {
+          refuse("A subject recipient names an entitlement subject.");
+        }
+        const locale = validateLocale(recipient.locale, false);
+        const userId = await findPhiNotificationSubjectUser(siteId, recipient.subject);
+        const membership = userId === null ? null : await getUserSiteMembership(userId, siteId);
+        if (userId === null || !membership || !membership.enabled) {
+          return { notificationId: null };
+        }
+        row = { userId, locale };
       } else if (recipient.kind === "contact") {
         if (
           typeof recipient.address !== "string" ||
@@ -149,7 +165,7 @@ export function buildPhisAddonNotificationsCapability(input: {
         }
         row = { address: recipient.address, locale: validateLocale(recipient.locale, true)! };
       } else {
-        refuse("A recipient is a user or a contact.");
+        refuse("A recipient is a user, a subject or a contact.");
       }
 
       let dedupeKey: string | null = null;

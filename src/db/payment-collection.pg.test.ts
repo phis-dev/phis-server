@@ -86,9 +86,9 @@ describe("subscriptions collected by request, changed, and what payments settled
   async function running(overrides: Partial<ReturnType<typeof agreement>> = {}) {
     const api = await service();
     const created = await api.createSubscription(agreement(overrides));
-    remote.customerPays(created.payment.payment.id);
-    await api.refresh(created.payment.payment.id);
-    return { api, id: created.subscription.id, subscription: (await api.getSubscription(created.subscription.id))!, firstPayment: created.payment.payment };
+    remote.customerPays(created.payment!.payment.id);
+    await api.refresh(created.payment!.payment.id);
+    return { api, id: created.subscription.id, subscription: (await api.getSubscription(created.subscription.id))!, firstPayment: created.payment!.payment };
   }
   const read = async (api: PhisPaymentEngine, id: string) => (await api.getSubscription(id)) as PhisPaymentSubscription;
   const shift = (iso: string, ms: number) => new Date(Date.parse(iso) + ms);

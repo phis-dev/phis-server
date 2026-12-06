@@ -2,7 +2,7 @@ import type { PoolClient } from "pg";
 import { PhisSupportTicketStatus } from "@phis/contracts/support";
 import type {
   PhisBillingDocument, PhisBillingDocumentContent, PhisBillingDocumentKind, PhisBillingNumberedDocumentKind, PhisBillingNumberSeriesReset,
-  PhisBillingPaymentState,
+  PhisBillingPaymentState, PhisBillingSettlement, PhisBillingSettlementMethod,
 } from "@phis/contracts/billing";
 
 type Db = Pick<PoolClient, "query">;
@@ -151,7 +151,16 @@ export type PhisStoredBillingDocument = {
   idempotencyKey: string | null;
   request: Record<string, unknown> | null;
   voidReason: string | null;
+  /** The person who issued it by hand (`issuedBy`), as their subject's row. */
+  issuedBySubjectId: number | null;
+  /** The person who wrote it off (`writtenOff.recordedBy`), as their subject's row. */
+  writtenOffBySubjectId: number | null;
+  /** The key staff wrote it off under (Accounting's write-off route), so a repeat answers the document as it stands. */
+  writtenOffKey: string | null;
 };
+
+type SettlementJson = { at: string; minor: string; method: PhisBillingSettlementMethod; paymentId: string | null; reference: string | null;
+  recordedBy: string | null; recordedAt: string };
 
 type DocumentRow = {
   id: string; site_id: number; kind: PhisBillingDocumentKind; number: string | null; label: string; issuer_kind: "merchant" | "provider"; issuer_name: string;
@@ -162,19 +171,29 @@ type DocumentRow = {
   content: PhisBillingDocumentContent | null; payment_state: PhisBillingDocument["paymentState"]; content_type: "application/pdf" | "text/html" | null;
   byte_size: string | null; sha256: string | null; storage_key: string | null; idempotency_key: string | null; request: Record<string, unknown> | null;
   void_reason: string | null; retain_until: Date; flags: number; created_at: Date; version: number;
+  due_at: Date | null; credited_minor: string; issued_by_subject_id: number | null; issued_by: string | null; written_off_at: Date | null;
+  written_off_reason: string | null; written_off_by_subject_id: number | null; written_off_by: string | null; written_off_key: string | null; settlements: SettlementJson[];
 };
 
 const DOCUMENT_COLUMNS = `d.id::text, d.site_id, d.kind, d.number, d.label, d.issuer_kind, d.issuer_name, d.issuer_tax_id, d.source_kind, d.source_addon_id,
   d.consumer_addon_id, d.reference, d.subject_id, es.reference AS subject, d.payment_id::text, d.refund_id::text, d.subscription_id::text, d.period_index,
   d.corrects_id::text, d.tax_transaction_id::text, d.provider_reference, d.series_id::text, d.series_year, d.issued_at, d.currency, d.total_minor::text, d.presentment_currency,
   d.presentment_minor::text, d.status, d.content, d.payment_state, d.content_type, d.byte_size::text, d.sha256, d.storage_key, d.idempotency_key, d.request,
-  d.void_reason, d.retain_until, d.flags, d.created_at, d.version`;
-const DOCUMENT_FROM = "phis.billing_documents d LEFT JOIN phis.entitlement_subjects es ON es.id = d.subject_id";
+  d.void_reason, d.retain_until, d.flags, d.created_at, d.version, d.due_at, d.credited_minor::text, d.issued_by_subject_id, ib.reference AS issued_by,
+  d.written_off_at, d.written_off_reason, d.written_off_by_subject_id, wb.reference AS written_off_by, d.written_off_key,
+  COALESCE((SELECT jsonb_agg(jsonb_build_object('at', s.at, 'minor', s.minor::text, 'method', s.method, 'paymentId', s.payment_id::text,
+      'reference', s.reference, 'recordedBy', rb.reference, 'recordedAt', s.recorded_at) ORDER BY s.position)
+    FROM phis.billing_settlements s LEFT JOIN phis.entitlement_subjects rb ON rb.id = s.recorded_by_subject_id WHERE s.document_id = d.id), '[]'::jsonb) AS settlements`;
+const DOCUMENT_FROM = `phis.billing_documents d LEFT JOIN phis.entitlement_subjects es ON es.id = d.subject_id
+  LEFT JOIN phis.entitlement_subjects ib ON ib.id = d.issued_by_subject_id LEFT JOIN phis.entitlement_subjects wb ON wb.id = d.written_off_by_subject_id`;
+
+const iso = (value: string) => new Date(value).toISOString();
 
 function documentFromRow(row: DocumentRow): PhisStoredBillingDocument {
   return {
     siteId: row.site_id, subjectId: row.subject_id, providerReference: row.provider_reference, seriesId: row.series_id, seriesYear: row.series_year,
     storageKey: row.storage_key, idempotencyKey: row.idempotency_key, request: row.request, voidReason: row.void_reason,
+    issuedBySubjectId: row.issued_by_subject_id, writtenOffBySubjectId: row.written_off_by_subject_id, writtenOffKey: row.written_off_key,
     record: {
       id: row.id, kind: row.kind, number: row.number, label: row.label,
       issuer: { kind: row.issuer_kind, name: row.issuer_name, taxId: row.issuer_tax_id },
@@ -189,6 +208,12 @@ function documentFromRow(row: DocumentRow): PhisStoredBillingDocument {
       payment: row.payment_id ? { paymentId: row.payment_id, refundId: row.refund_id } : null,
       subscription: row.subscription_id ? { subscriptionId: row.subscription_id, periodIndex: row.period_index } : null,
       taxTransactionId: row.tax_transaction_id, correctsId: row.corrects_id, retainUntil: row.retain_until.toISOString(), flags: row.flags, createdAt: row.created_at.toISOString(), version: row.version,
+      settlements: row.settlements.map((entry): PhisBillingSettlement => ({ at: iso(entry.at), minor: entry.minor, method: entry.method, paymentId: entry.paymentId,
+        reference: entry.reference, recordedBy: entry.recordedBy, recordedAt: iso(entry.recordedAt) })),
+      writtenOff: row.written_off_at ? { at: row.written_off_at.toISOString(), reason: row.written_off_reason!, recordedBy: row.written_off_by } : null,
+      dueAt: row.due_at?.toISOString() ?? null,
+      creditedMinor: row.credited_minor,
+      issuedBy: row.issued_by,
     },
   };
 }
@@ -198,24 +223,50 @@ export async function insertPhisBillingDocument(db: Db, document: PhisStoredBill
   await db.query(`INSERT INTO phis.billing_documents (id, site_id, kind, number, label, issuer_kind, issuer_name, issuer_tax_id, source_kind, source_addon_id,
       consumer_addon_id, reference, subject_id, payment_id, refund_id, subscription_id, period_index, corrects_id, provider_reference, series_id, series_year,
       issued_at, currency, total_minor, presentment_currency, presentment_minor, status, content, payment_state, idempotency_key, request, retain_until, flags,
-      tax_transaction_id)
+      tax_transaction_id, due_at, issued_by_subject_id)
     VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17, $18, $19, $20, $21, $22, $23, $24::bigint, $25, $26::bigint, $27,
-      $28::jsonb, $29::jsonb, $30, $31::jsonb, $32, $33, $34::uuid)`,
+      $28::jsonb, $29::jsonb, $30, $31::jsonb, $32, $33, $34::uuid, $35, $36)`,
   [r.id, document.siteId, r.kind, r.number, r.label, r.issuer.kind, r.issuer.name, r.issuer.taxId, r.source.kind, r.source.addonId,
     r.consumerAddonId, r.reference, document.subjectId, r.payment?.paymentId ?? null, r.payment?.refundId ?? null, r.subscription?.subscriptionId ?? null,
     r.subscription?.periodIndex ?? null, r.correctsId, document.providerReference, document.seriesId, document.seriesYear, r.issuedAt, r.total.currency, r.total.minor,
     r.presentment?.currency ?? null, r.presentment?.minor ?? null, r.status, r.content === null ? null : JSON.stringify(r.content),
     r.paymentState === null ? null : JSON.stringify(r.paymentState), document.idempotencyKey, document.request === null ? null : JSON.stringify(document.request),
-    r.retainUntil, r.flags, r.taxTransactionId]);
+    r.retainUntil, r.flags, r.taxTransactionId, r.dueAt, document.issuedBySubjectId]);
 }
 
-/** Writes what may move of a document: its file, status, payment state, flags, subject (on detach) and version. */
+/**
+ * Writes what may move of a document: its file, status, payment state, flags, subject (on detach), what credit
+ * notes took off it, a write-off and version. Settlements are rows of their own (`insertPhisBillingSettlement`).
+ */
 export async function writePhisBillingDocument(db: Db, document: PhisStoredBillingDocument) {
   const r = document.record;
   await db.query(`UPDATE phis.billing_documents SET status = $2, payment_state = $3::jsonb, flags = $4, subject_id = $5, content_type = $6, byte_size = $7,
-      sha256 = $8, storage_key = $9, void_reason = $10, version = $11, updated_at = NOW() WHERE id = $1`,
+      sha256 = $8, storage_key = $9, void_reason = $10, version = $11, credited_minor = $12::bigint, written_off_at = $13, written_off_reason = $14,
+      written_off_by_subject_id = $15, written_off_key = $16, updated_at = NOW() WHERE id = $1`,
   [r.id, r.status, r.paymentState === null ? null : JSON.stringify(r.paymentState), r.flags, document.subjectId, r.file?.contentType ?? null,
-    r.file?.byteSize ?? null, r.file?.sha256 ?? null, document.storageKey, document.voidReason, r.version]);
+    r.file?.byteSize ?? null, r.file?.sha256 ?? null, document.storageKey, document.voidReason, r.version, r.creditedMinor, r.writtenOff?.at ?? null,
+    r.writtenOff?.reason ?? null, document.writtenOffBySubjectId, document.writtenOffKey]);
+}
+
+// ---- settlements: append-only, one row each ----
+
+export type PhisStoredBillingSettlement = Omit<PhisBillingSettlement, "recordedBy" | "recordedAt"> & { recordedBySubjectId: number | null; idempotencyKey: string };
+
+/** The settlement a key recorded on a document, to answer a repeat or refuse other content under it. */
+export async function findPhisBillingSettlementByKey(db: Db, documentId: string, idempotencyKey: string): Promise<PhisStoredBillingSettlement | null> {
+  const { rows } = await db.query<{ at: Date; minor: string; method: PhisBillingSettlementMethod; payment_id: string | null; reference: string | null;
+    recorded_by_subject_id: number | null; idempotency_key: string }>(`SELECT at, minor::text, method, payment_id::text, reference, recorded_by_subject_id, idempotency_key
+    FROM phis.billing_settlements WHERE document_id = $1 AND idempotency_key = $2`, [documentId, idempotencyKey]);
+  const row = rows[0];
+  return row ? { at: row.at.toISOString(), minor: row.minor, method: row.method, paymentId: row.payment_id, reference: row.reference,
+    recordedBySubjectId: row.recorded_by_subject_id, idempotencyKey: row.idempotency_key } : null;
+}
+
+/** Appends a settlement as the document's next one, under the document's row lock the caller holds. */
+export async function insertPhisBillingSettlement(db: Db, documentId: string, settlement: PhisStoredBillingSettlement) {
+  await db.query(`INSERT INTO phis.billing_settlements (document_id, position, idempotency_key, at, minor, method, payment_id, reference, recorded_by_subject_id)
+    SELECT $1, COALESCE(MAX(position), 0) + 1, $2, $3, $4::bigint, $5, $6::uuid, $7, $8 FROM phis.billing_settlements WHERE document_id = $1`,
+  [documentId, settlement.idempotencyKey, settlement.at, settlement.minor, settlement.method, settlement.paymentId, settlement.reference, settlement.recordedBySubjectId]);
 }
 
 export async function readPhisBillingDocument(db: Db, siteId: number, id: string, lock = false): Promise<PhisStoredBillingDocument | null> {
@@ -261,9 +312,17 @@ export type PhisBillingDocumentFilter = {
   periodIndex?: number | null;
   kinds?: readonly PhisBillingDocumentKind[] | null;
   statuses?: readonly PhisBillingDocument["status"][] | null;
-  paymentState?: PhisBillingPaymentState | null;
+  /** `paymentState.state` one of these; a document without a payment state never matches. */
+  paymentStates?: readonly PhisBillingPaymentState[] | null;
   issuedFrom?: string | null;
   issuedTo?: string | null;
+  /** `due_at` before (exclusive) and at or after; a document without a due date never matches either. */
+  dueBefore?: string | null;
+  dueAfter?: string | null;
+  /** The number exactly as printed. */
+  number?: string | null;
+  /** The credit notes and reminders of one invoice. */
+  correctsId?: string | null;
   /** Number, reference or label, case-insensitively. */
   search?: string | null;
 };
@@ -284,17 +343,22 @@ export async function listPhisBillingDocuments(db: Db, filter: PhisBillingDocume
       AND ($11::int IS NULL OR d.period_index = $11)
       AND ($12::text[] IS NULL OR d.kind = ANY($12::text[]))
       AND ($13::text[] IS NULL OR d.status = ANY($13::text[]))
-      AND ($14::text IS NULL OR d.payment_state->>'state' = $14)
+      AND ($14::text[] IS NULL OR d.payment_state->>'state' = ANY($14::text[]))
       AND ($15::timestamptz IS NULL OR d.issued_at >= $15)
       AND ($16::timestamptz IS NULL OR d.issued_at < $16)
       AND ($17::text IS NULL OR d.number ILIKE '%' || $17 || '%' OR d.reference ILIKE '%' || $17 || '%' OR d.label ILIKE '%' || $17 || '%')
       AND ($18::timestamptz IS NULL OR (d.issued_at, d.id) < ($18::timestamptz, $19::uuid))
+      AND ($21::timestamptz IS NULL OR d.due_at < $21)
+      AND ($22::timestamptz IS NULL OR d.due_at >= $22)
+      AND ($23::text IS NULL OR d.number = $23)
+      AND ($24::uuid IS NULL OR d.corrects_id = $24)
     ORDER BY d.issued_at DESC, d.id DESC
     LIMIT $20`,
   [filter.siteId, filter.subjectId ?? null, filter.addonId ?? null, filter.references ?? null, filter.consumerAddonId ?? null, filter.sourceAddonId ?? null,
     filter.issuerKind ?? null, filter.issuerName ?? null, filter.paymentId ?? null, filter.subscriptionId ?? null, filter.periodIndex ?? null,
-    filter.kinds ?? null, filter.statuses ?? null, filter.paymentState ?? null, filter.issuedFrom ?? null, filter.issuedTo ?? null, filter.search ?? null,
-    page.cursor?.issuedAt ?? null, page.cursor?.id ?? null, page.limit + 1]);
+    filter.kinds ?? null, filter.statuses ?? null, filter.paymentStates ?? null, filter.issuedFrom ?? null, filter.issuedTo ?? null, filter.search ?? null,
+    page.cursor?.issuedAt ?? null, page.cursor?.id ?? null, page.limit + 1, filter.dueBefore ?? null, filter.dueAfter ?? null, filter.number ?? null,
+    filter.correctsId ?? null]);
   const documents = rows.slice(0, page.limit).map(documentFromRow);
   const last = documents.at(-1);
   return { documents, next: rows.length > page.limit && last ? { issuedAt: last.record.issuedAt, id: last.record.id } : null };
@@ -366,7 +430,19 @@ export async function enqueuePhisBillingDocumentChanged(db: Db, document: PhisSt
   [document.siteId, recipients, JSON.stringify({ documentId: document.record.id, reference: document.record.reference, version: document.record.version })]);
 }
 
-// ---- Core's private billing store ----
+// ---- Core's private billing store, and how long it keeps a document ----
+
+/** The Site's retention period of billing documents in years; the default where the operator set none. */
+export async function readPhisBillingRetentionYears(db: Db, siteId: number, fallback: number): Promise<number> {
+  const { rows } = await db.query<{ retention_years: number }>("SELECT retention_years FROM phis.billing_storage WHERE site_id = $1", [siteId]);
+  return rows[0]?.retention_years ?? fallback;
+}
+
+/** Sets the Site's retention period; documents issued before keep the `retain_until` they were given. */
+export async function setPhisBillingRetentionYears(db: Db, siteId: number, years: number) {
+  await db.query(`INSERT INTO phis.billing_storage (site_id, retention_years) VALUES ($1, $2)
+    ON CONFLICT (site_id) DO UPDATE SET retention_years = EXCLUDED.retention_years`, [siteId, years]);
+}
 
 export type PhisBillingStorageUsage = { bytes: number; objects: number; quotaBytes: number | null; quotaObjects: number | null };
 

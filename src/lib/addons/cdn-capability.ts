@@ -1,7 +1,7 @@
 import "server-only";
 
-import type { PhisCdnCapabilityV1, PhisCdnFileV1 } from "./contract.ts";
-import { listSiteCdnFiles, readSiteCdn, readSiteCdnFile } from "@/db/site-cdn.mts";
+import { PHIS_CDN_FILES_PAGE_MAX, type PhisCdnCapabilityV1, type PhisCdnFileV1 } from "./contract.ts";
+import { listSiteCdnFiles, listSiteCdnFilesPage, readSiteCdn, readSiteCdnFile, type SiteCdnFilesPagePosition } from "@/db/site-cdn.mts";
 import { getPool } from "@/lib/db";
 import { PHIS_CDN_LIST_LIMIT, presentPhisCdnFile } from "@/lib/cdn-core";
 
@@ -12,7 +12,32 @@ import { PHIS_CDN_LIST_LIMIT, presentPhisCdnFile } from "@/lib/cdn-core";
  * can offer CDN files wherever the operator set one up. Copies and links are read alike, `storage` tells
  * them apart, and a link's `url` is its source's address. Writing is `cdn-publish:v1`, a capability of its
  * own (`cdn-publish-capability.ts`), so reading the catalogue is not publishing under the Site's name.
+ *
+ * Everything it lists is public: Core sets `PhisCdnFileFlag.Private` on no file (the bit is reserved for a
+ * later, opt-in tier of gated files), so every file answers `flags: 0`.
  */
+
+/** `filesPage`'s default page; `PHIS_CDN_FILES_PAGE_MAX` is its ceiling and `files`'. */
+const PAGE_DEFAULT = 100;
+
+export class PhisCdnCursorError extends Error {}
+
+function encodeCursor(position: SiteCdnFilesPagePosition | null) {
+  return position ? Buffer.from(JSON.stringify([position.name, position.publishedMicros, position.key]), "utf8").toString("base64url") : null;
+}
+
+/** The position a cursor this capability answered names; anything else is refused rather than read as the start. */
+function decodeCursor(value: unknown): SiteCdnFilesPagePosition | null {
+  if (value === undefined || value === null) return null;
+  if (typeof value !== "string" || value.length > 2048) throw new PhisCdnCursorError("cursor is the one a page answered.");
+  try {
+    const [name, publishedMicros, key] = JSON.parse(Buffer.from(value, "base64url").toString("utf8")) as unknown[];
+    if (typeof name === "string" && typeof publishedMicros === "string" && /^-?[0-9]{1,19}$/u.test(publishedMicros) && typeof key === "string") {
+      return { name, publishedMicros, key };
+    }
+  } catch { /* refused below */ }
+  throw new PhisCdnCursorError("cursor is the one a page answered.");
+}
 export function buildPhisAddonCdnCapability(input: { siteId: number }): PhisCdnCapabilityV1 {
   const { siteId } = input;
 
@@ -38,6 +63,18 @@ export function buildPhisAddonCdnCapability(input: { siteId: number }): PhisCdnC
       const limit = typeof query?.limit === "number" && Number.isFinite(query.limit) ? query.limit : PHIS_CDN_LIST_LIMIT;
       const rows = await listSiteCdnFiles(pool, siteId, { name, limit });
       return rows.map((row) => presentPhisCdnFile(row, cdn.publicBaseUrl));
+    },
+
+    async filesPage(query?: { name?: string; limit?: number; cursor?: string | null }) {
+      const after = decodeCursor(query?.cursor);
+      const pool = getPool();
+      const cdn = await readSiteCdn(pool, siteId);
+      if (!cdn) return { files: [], cursor: null };
+      const name = typeof query?.name === "string" && query.name.length > 0 ? query.name : null;
+      const asked = typeof query?.limit === "number" && Number.isFinite(query.limit) ? Math.trunc(query.limit) : PAGE_DEFAULT;
+      const limit = Math.min(Math.max(1, asked), PHIS_CDN_FILES_PAGE_MAX);
+      const page = await listSiteCdnFilesPage(pool, siteId, { name, limit, after });
+      return { files: page.rows.map((row) => presentPhisCdnFile(row, cdn.publicBaseUrl)), cursor: encodeCursor(page.next) };
     },
   } satisfies PhisCdnCapabilityV1);
 }

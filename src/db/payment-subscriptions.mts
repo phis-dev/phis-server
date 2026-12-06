@@ -1,5 +1,6 @@
 import { randomUUID } from "node:crypto";
 import type { PoolClient } from "pg";
+import { PhisBillingDocumentFlag } from "@phis/contracts/billing";
 import type { PhisPaymentChangedEventFacts, PhisPaymentSubscriptionChange, PhisPaymentSubscriptionPeriod } from "@phis/contracts/payments";
 import { PhisPaymentSubscriptionFlag } from "@phis/contracts/payments";
 import { PHIS_PAYMENT_LEASE_SECONDS } from "../lib/constants/payments.ts";
@@ -31,8 +32,10 @@ export type PhisStoredPaymentSubscriptionPeriod = {
   record: PhisPaymentSubscriptionPeriod;
   /** How many charges the schedule has made for this period; a customer's own payment is not one. */
   attempts: number;
-  /** `PHIS_PAYMENT_PERIOD_MOMENT_FLAG`: the moments already said. */
+  /** `PHIS_PAYMENT_PERIOD_MOMENT_FLAG`: the moments already said (under `invoice`: passed, unsaid). */
   moments: number;
+  /** Under `invoice`, the consumer's idempotency key of the `settlePeriodByDocument` that settled it; `null` otherwise. */
+  settlementKey: string | null;
 };
 
 /** Also serializes a first create, before there is a row to lock. */
@@ -122,10 +125,21 @@ export async function ensurePhisPaymentSubscriptionPeriod(db: Db, period: PhisPa
   return (await readPhisPaymentSubscriptionPeriod(db, period.subscriptionId, period.index, true))!;
 }
 
+type PeriodRow = { record: PhisPaymentSubscriptionPeriod; attempts: number; moments: number; settlement_key: string | null };
+const periodFromRow = (row: PeriodRow): PhisStoredPaymentSubscriptionPeriod =>
+  ({ record: row.record, attempts: row.attempts, moments: row.moments, settlementKey: row.settlement_key });
+
 export async function readPhisPaymentSubscriptionPeriod(db: Db, subscriptionId: string, index: number, lock = false): Promise<PhisStoredPaymentSubscriptionPeriod | null> {
-  const { rows } = await db.query<{ record: PhisPaymentSubscriptionPeriod; attempts: number; moments: number }>(`SELECT record, attempts, moments FROM phis.payment_subscription_periods
+  const { rows } = await db.query<PeriodRow>(`SELECT record, attempts, moments, settlement_key FROM phis.payment_subscription_periods
     WHERE subscription_id::text = $1 AND period_index = $2 ${lock ? "FOR UPDATE" : ""}`, [subscriptionId, index]);
-  return rows[0] ? { record: rows[0].record, attempts: rows[0].attempts, moments: rows[0].moments } : null;
+  return rows[0] ? periodFromRow(rows[0]) : null;
+}
+
+/** The period a `settlePeriodByDocument` with this key settled, for its idempotency; `null` where none did. */
+export async function findPhisPaymentSubscriptionPeriodBySettlementKey(db: Db, subscriptionId: string, key: string): Promise<PhisStoredPaymentSubscriptionPeriod | null> {
+  const { rows } = await db.query<PeriodRow>(`SELECT record, attempts, moments, settlement_key FROM phis.payment_subscription_periods
+    WHERE subscription_id::text = $1 AND settlement_key = $2`, [subscriptionId, key]);
+  return rows[0] ? periodFromRow(rows[0]) : null;
 }
 
 export async function listPhisPaymentSubscriptionPeriods(db: Db, subscriptionId: string): Promise<PhisPaymentSubscriptionPeriod[]> {
@@ -134,8 +148,56 @@ export async function listPhisPaymentSubscriptionPeriods(db: Db, subscriptionId:
 }
 
 export async function writePhisPaymentSubscriptionPeriod(db: Db, period: PhisStoredPaymentSubscriptionPeriod) {
-  await db.query("UPDATE phis.payment_subscription_periods SET record = $3::jsonb, attempts = $4, moments = $5 WHERE subscription_id = $1 AND period_index = $2",
-    [period.record.subscriptionId, period.record.index, JSON.stringify(period.record), period.attempts, period.moments]);
+  await db.query(`UPDATE phis.payment_subscription_periods SET record = $3::jsonb, attempts = $4, moments = $5, settlement_key = $6
+    WHERE subscription_id = $1 AND period_index = $2`,
+    [period.record.subscriptionId, period.record.index, JSON.stringify(period.record), period.attempts, period.moments, period.settlementKey]);
+}
+
+const DAY_MS = 86_400_000;
+/** An invoice credit notes took off in full (`PhisBillingDocumentFlag.Credited`): it asks for nothing any more. */
+const PHIS_BILLING_DOCUMENT_CREDITED = PhisBillingDocumentFlag.Credited;
+
+/**
+ * Under `invoice`: links a subscription period to the invoice of `billing:v1` that asks for it -- the newest
+ * `available` merchant invoice naming that subscription and period (`PhisBillingDocument.subscription`) that
+ * is not fully credited -- as its `documentId`, and counts the period's grace from that invoice's due date
+ * (`due_at`; the period's start where it states none). Without such an invoice the period has no document and
+ * its grace counts from its start, as before one was issued.
+ *
+ * The hook of `billing:v1`: called in the transaction that changes such an invoice -- it became available
+ * (`attachFile`, or `issue` where it is available at once), was voided, or a credit note credited it in full --
+ * for the subscription and period it names. Only an `open` period of a subscription under `invoice` that has
+ * not ended is linked; a paid one keeps the invoice that paid it. Answers whether anything moved. A move owes
+ * `payment.changed` (the subscription's facts, the period's index) to the consumer, sends the schedule to look
+ * at the period at its next run, and owes `entitlement.changed` for the bound entries, whose grace moved.
+ */
+export async function syncPhisPaymentSubscriptionPeriodDocument(db: Db, input: {
+  siteId: number;
+  subscriptionId: string;
+  periodIndex: number;
+  entitlementListeners: () => readonly string[];
+}): Promise<boolean> {
+  const subscription = await readPhisPaymentSubscription(db, input.siteId, input.subscriptionId, null, true);
+  if (!subscription || subscription.record.collection.mode !== "invoice" || subscription.record.status === "canceled") return false;
+  const period = await readPhisPaymentSubscriptionPeriod(db, subscription.record.id, input.periodIndex, true);
+  if (!period || period.record.status !== "open") return false;
+  const { rows } = await db.query<{ id: string; due_at: Date | null }>(`SELECT d.id::text AS id, d.due_at FROM phis.billing_documents d
+    WHERE d.site_id = $1 AND d.subscription_id = $2::uuid AND d.period_index = $3 AND d.kind = 'invoice' AND d.source_kind = 'addon'
+      AND d.status = 'available' AND (d.flags & ${PHIS_BILLING_DOCUMENT_CREDITED}) = 0 AND d.currency = $4
+    ORDER BY d.issued_at DESC, d.id DESC LIMIT 1`, [input.siteId, subscription.record.id, period.record.index, period.record.amount.currency]);
+  const invoice = rows[0] ?? null;
+  const dueAt = invoice?.due_at ?? new Date(period.record.startsAt);
+  const documentId = invoice?.id ?? null;
+  const graceEndsAt = new Date(dueAt.getTime() + subscription.record.graceDays * DAY_MS).toISOString();
+  if (period.record.documentId === documentId && period.record.graceEndsAt === graceEndsAt) return false;
+  Object.assign(period.record, { documentId, graceEndsAt });
+  await writePhisPaymentSubscriptionPeriod(db, period);
+  // The schedule judges the period anew -- overdue, grace ended -- at its next run, and puts itself off from there.
+  subscription.record.nextChargeAt = new Date().toISOString();
+  subscription.record.version += 1;
+  await writePhisPaymentSubscription(db, subscription, period.record.index, input.entitlementListeners);
+  await announceSubscriptionEntitlements(db, { siteId: input.siteId, subscriptionId: subscription.record.id, listeners: input.entitlementListeners });
+  return true;
 }
 
 /**

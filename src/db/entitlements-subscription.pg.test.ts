@@ -140,6 +140,7 @@ describe.skipIf(!configured)("entitlements bound to a subscription", () => {
     // Fixture-only teardown: payments' tables restrict the Site's removal.
     await pool.query(`DELETE FROM phis.addon_event_outbox WHERE site_id = $1`, [site.id]);
     await pool.query(`DELETE FROM phis.entitlements WHERE site_id = $1`, [site.id]);
+    await pool.query(`DELETE FROM phis.payment_subscription_periods WHERE subscription_id IN (SELECT id FROM phis.payment_subscriptions WHERE site_id = $1)`, [site.id]);
     await pool.query(`DELETE FROM phis.payment_subscriptions WHERE site_id = $1`, [site.id]);
     await pool.query(`DELETE FROM phis.payment_profiles WHERE site_id = $1`, [site.id]);
     await dropPhiTestSites();
@@ -181,7 +182,8 @@ describe.skipIf(!configured)("entitlements bound to a subscription", () => {
     // 14 days (the default): a period 13 days over still counts, one 15 days over does not.
     const recent = await lateBy(13 * DAY);
     expect(recent.entry.standing).toBe("valid");
-    expect(recent.state.flags).toBe(3);
+    // Entitled, renewing and counting by the grace alone.
+    expect(recent.state.flags).toBe(7);
     // The grace is the stretch between what was paid and when the answer stops counting.
     expect(recent.state.paidUntil).toBe(recent.entry.endsAt);
     // The end shown is the period's, without the grace; the answer's until is when it stops counting.
@@ -376,13 +378,13 @@ describe.skipIf(!configured)("entitlements bound to a subscription", () => {
     // Inside the grace: entitled, until the period's end plus the grace, which lies ahead.
     const late = await (await lone({ periodEnd: at(-2 * DAY) })).read();
     expect(late.entry).toMatchObject({ standing: "valid" });
-    expect(late.state.flags).toBe(3);
+    expect(late.state.flags).toBe(PhisEntitlementStateFlag.Entitled | PhisEntitlementStateFlag.Renews | PhisEntitlementStateFlag.InGrace);
     expect(late.state.until).toBe(plus(late.entry.endsAt!, 14 * DAY));
     expect(Date.parse(late.state.until!)).toBeGreaterThan(Date.now());
     // With another grace, that one.
     await setGrace(3);
     const short = await (await lone({ periodEnd: at(-2 * DAY) })).read();
-    expect(short.state).toMatchObject({ flags: 3, until: plus(short.entry.endsAt!, 3 * DAY) });
+    expect(short.state).toMatchObject({ flags: 7, until: plus(short.entry.endsAt!, 3 * DAY) });
     // After the grace: nobody is entitled, and there is no until.
     expect((await (await lone({ periodEnd: at(-4 * DAY) })).read()).state).toMatchObject({ flags: 0, until: null, paidUntil: null, via: [] });
     await setGrace(14);
@@ -425,7 +427,7 @@ describe.skipIf(!configured)("entitlements bound to a subscription", () => {
       siteId: site.id, subjectId, product: bundle, source: SHOP, reference: `gbundle-${seq}`, startsAt: null, endsAt: null, quantity: null, counted: false, subscriptionId: id, listeners: [],
     });
     expect(await readEntitlementState(pool, { siteId: site.id, subjectId, product: part }))
-      .toEqual({ product: part, flags: 3, quantity: null, until: plus(period, 14 * DAY), paidUntil: period, via: [bundle] });
+      .toEqual({ product: part, flags: 7, quantity: null, until: plus(period, 14 * DAY), paidUntil: period, via: [bundle] });
     // Past the grace, the part goes with the bundle.
     await setGrace(0);
     expect(await readEntitlementState(pool, { siteId: site.id, subjectId, product: part }))
@@ -455,13 +457,109 @@ describe.skipIf(!configured)("entitlements bound to a subscription", () => {
     expect(await mine()).toHaveLength(1);
     expect(await announceEndedEntitlements(pool, [LISTENER])).not.toContain(site.id);
 
-    // Within the grace time it is not expired; a subscription that has not got a period never is.
+    // Within the grace time it is not expired -- its grace began, which is owed once instead; a subscription that
+    // has not got a period never is either.
     await setGrace(14);
-    await lone({ periodEnd: at(-DAY) });
-    await lone({ status: "pending", periodEnd: null });
+    const graced = await lone({ periodEnd: at(-DAY) });
+    const pending = await lone({ status: "pending", periodEnd: null });
+    await clearOutbox();
+    expect(await announceEndedEntitlements(pool, [LISTENER])).toContain(site.id);
+    const owed = (await outbox()).map((row) => row.payload.product);
+    expect(owed.filter((owedProduct) => owedProduct === graced.product)).toHaveLength(1);
+    expect(owed).not.toContain(pending.product);
     await clearOutbox();
     expect(await announceEndedEntitlements(pool, [LISTENER])).not.toContain(site.id);
     expect(await outbox()).toHaveLength(0);
+  });
+
+  it("sets InGrace exactly while the paid end has passed and the grace has not, and owes its beginning once per paid period", async () => {
+    const { InGrace, Entitled, Renews } = PhisEntitlementStateFlag;
+    // Paid ahead: no grace.
+    const paid = await lone({ periodEnd: at(2 * HOUR) });
+    expect((await paid.read()).state.flags).toBe(Entitled | Renews);
+    // An entry without a subscription never counts by a grace, whatever its end.
+    seq += 1;
+    await grantEntitlement(pool, { siteId: site.id, subjectId, product: paid.product, source: SHOP, reference: `plain-${seq}`, startsAt: null, endsAt: at(DAY),
+      quantity: null, counted: false, listeners: [] });
+    expect((await paid.read()).state.flags).toBe(Entitled | Renews);
+    // Nor a cancelled one: it ends with what was paid.
+    const ending = await lone({ periodEnd: at(-HOUR), flags: PhisPaymentSubscriptionFlag.CancelAtPeriodEnd });
+    expect((await ending.read()).state.flags).toBe(0);
+
+    const late = await lone({ periodEnd: at(-HOUR) });
+    expect((await late.read()).state.flags).toBe(Entitled | Renews | InGrace);
+    await clearOutbox();
+    await announceEndedEntitlements(pool, [LISTENER]);
+    expect((await outbox()).filter((row) => row.payload.product === late.product)).toHaveLength(1);
+    await clearOutbox();
+    await announceEndedEntitlements(pool, [LISTENER]);
+    expect((await outbox()).filter((row) => row.payload.product === late.product)).toHaveLength(0);
+
+    // The period paid during the grace clears the bit, and payments' write owes the event itself.
+    await change(late.id, { periodEnd: at(30 * DAY) });
+    expect((await outbox()).filter((row) => row.payload.product === late.product)).toHaveLength(1);
+    expect((await late.read()).state.flags).toBe(Entitled | Renews);
+    // That paid end passing unpaid begins a new grace, owed again.
+    await pool.query(`UPDATE phis.entitlements SET grace_event_at = NOW() - INTERVAL '3 hours' WHERE subscription_id = $1`, [late.id]);
+    await pool.query(`UPDATE phis.payment_subscriptions SET record = jsonb_set(record, '{period,endsAt}', to_jsonb($2::text)) WHERE id = $1`, [late.id, at(-HOUR)]);
+    await clearOutbox();
+    await announceEndedEntitlements(pool, [LISTENER]);
+    expect((await outbox()).filter((row) => row.payload.product === late.product)).toHaveLength(1);
+  });
+
+  it("counts under invoice through the open period's grace from its invoice's due date, the first period from its start", async () => {
+    const { InGrace, Entitled, Renews } = PhisEntitlementStateFlag;
+    const openPeriod = async (subscriptionId: string, index: number, graceEndsAt: string, documentId: string | null = null) => pool.query(
+      `INSERT INTO phis.payment_subscription_periods (subscription_id, period_index, record) VALUES ($1, $2, $3::jsonb)`,
+      [subscriptionId, index, JSON.stringify({ subscriptionId, index, startsAt: at(-DAY), endsAt: at(30 * DAY), amount: { currency: "CHF", minor: "100" }, status: "open",
+        paymentIds: [], documentId, requestedAt: null, graceEndsAt, changeId: null, endedEarlyAt: null })]);
+    const invoiced = (id: string) => pool.query(`UPDATE phis.payment_subscriptions SET record = jsonb_set(record, '{collection}', '{"mode":"invoice","leadDays":10,"dueDays":30}'::jsonb)
+      WHERE id = $1`, [id]);
+    // The first period, nothing paid yet: it counts from the start until that period's grace ends, and shows no end.
+    const first = await lone({ periodEnd: null });
+    await invoiced(first.id);
+    await openPeriod(first.id, 0, at(20 * DAY));
+    const read = await first.read();
+    expect(read.entry).toMatchObject({ standing: "valid", endsAt: null });
+    expect(read.state).toMatchObject({ flags: Entitled | Renews, paidUntil: null });
+    expect(Math.abs(Date.parse(read.state.until!) - (Date.now() + 20 * DAY))).toBeLessThan(2000);
+    // A renewal invoiced with a due date past the paid end and the subscription's grace: until that invoice's grace ends,
+    // and not in a grace while that invoice is not due, though the paid end has passed (contracts 0.11, InGrace).
+    const renewal = await lone({ periodEnd: at(-HOUR) });
+    await invoiced(renewal.id);
+    const graceEnd = at(40 * DAY);
+    await openPeriod(renewal.id, 1, graceEnd, "doc-renewal");
+    expect((await renewal.read()).state).toMatchObject({ flags: Entitled | Renews, until: graceEnd, paidUntil: (await renewal.read()).entry.endsAt });
+    await clearOutbox();
+    await announceEndedEntitlements(pool, [LISTENER]);
+    expect((await outbox()).filter((row) => row.payload.product === renewal.product)).toHaveLength(0);
+    // Its due date passed (the grace counts 14 days from it): overdue, in the grace, and its beginning owed once.
+    await pool.query(`UPDATE phis.payment_subscription_periods SET record = jsonb_set(record, '{graceEndsAt}', to_jsonb($2::text)) WHERE subscription_id = $1`,
+      [renewal.id, at(14 * DAY - HOUR)]);
+    expect((await renewal.read()).state.flags).toBe(Entitled | Renews | InGrace);
+    await announceEndedEntitlements(pool, [LISTENER]);
+    await announceEndedEntitlements(pool, [LISTENER]);
+    expect((await outbox()).filter((row) => row.payload.product === renewal.product)).toHaveLength(1);
+    // A period without an invoice is overdue for nobody, an invoice not due neither, whatever the paid end; under the
+    // other modes the paid end is what counts.
+    const unasked = await lone({ periodEnd: at(-HOUR) });
+    await invoiced(unasked.id);
+    await openPeriod(unasked.id, 1, at(13 * DAY));
+    expect((await unasked.read()).state.flags).toBe(Entitled | Renews);
+    // An invoice already overdue while the paid period still runs: not in a grace before the paid end.
+    const running = await lone({ periodEnd: at(2 * DAY) });
+    await invoiced(running.id);
+    await openPeriod(running.id, 1, at(DAY), "doc-early");
+    expect((await running.read()).state.flags).toBe(Entitled | Renews);
+    // One due earlier than the subscription's grace after the paid end leaves that grace standing.
+    const early = await lone({ periodEnd: at(-HOUR) });
+    await invoiced(early.id);
+    await openPeriod(early.id, 1, at(DAY));
+    expect((await early.read()).state.until).toBe(plus((await early.read()).entry.endsAt!, 14 * DAY));
+    // Ended: the paid end only, whatever was open.
+    await pool.query(`UPDATE phis.payment_subscriptions SET record = jsonb_set(record, '{status}', '"canceled"') WHERE id = $1`, [renewal.id]);
+    expect((await renewal.read()).state).toMatchObject({ flags: 0, until: null });
+    await pool.query(`DELETE FROM phis.payment_subscription_periods WHERE subscription_id = ANY($1::uuid[])`, [[first.id, renewal.id, early.id, unasked.id, running.id]]);
   });
 
   it("takes an entry off its subscription: it counts without an end, or to an end stated in the same call, and only once", async () => {

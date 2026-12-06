@@ -10,6 +10,7 @@ import {
   PhisProductRuleError,
   readProduct,
   releaseProduct,
+  releaseProductDeliverer,
   type PhisStoredProduct,
 } from "@/db/products.mts";
 import { schedulePhisAddonEventDelivery } from "@/lib/addons/event-trigger";
@@ -46,7 +47,7 @@ const SEARCH_MAX_LENGTH = 200;
  */
 export type SiteProductDirectoryRow = Pick<
   PhisProduct,
-  | "id" | "supplier" | "publisher" | "title" | "summary" | "type" | "state" | "sale" | "referralUrl" | "flags"
+  | "id" | "supplier" | "deliverer" | "publisher" | "title" | "summary" | "type" | "state" | "sale" | "referralUrl" | "flags"
   | "parts" | "pendingTerms" | "imagePath" | "iconPath"
   | "imageListPath" | "iconListPath" | "version"
 >;
@@ -57,6 +58,7 @@ function toRow(stored: PhisStoredProduct, siteKey: string): SiteProductDirectory
   return {
     id: product.id,
     supplier: product.supplier,
+    deliverer: product.deliverer,
     publisher: product.publisher,
     title: product.title,
     summary: product.summary,
@@ -207,4 +209,35 @@ export async function answerSiteProductCommand(
   const product = await readProduct(pool, siteId, id);
   if (!product) return refuse(404, "product_not_found");
   return NextResponse.json({ outcome, product: toRow(product, context.site.key) });
+}
+
+/**
+ * `POST /api/site/accounting/products/{id}/deliverer/release` (D13, phis-contracts 0.11): staff release the claim
+ * an Add-on made on the product's delivery by reporting it first, as `phis product deliverer release` does; the
+ * supplier reports again until the next declaring Add-on that reports claims it. The body is empty. Answers
+ * `{ released, product }`: the Add-on whose claim was released, or `null` where nobody had claimed it (nothing
+ * changed), and the product as a directory row. The release owes `product.changed`; who released it is logged
+ * with the acting person.
+ */
+export async function answerSiteProductDelivererRelease(request: NextRequest, context: SiteAdminApiGuardedContext, rawId: string) {
+  if (!isPhisProductId(rawId)) return refuse(400, "The product id looks like @scope/name:key.");
+  if ((await request.text()).trim() !== "") return refuse(400, "The body is empty.");
+  const pool = getPool();
+  const released = await releaseProductDeliverer(pool, { siteId: context.site.id, productId: rawId, listeners: listPhisProductListeners() });
+  if (released === undefined) return refuse(404, "product_not_found");
+  if (released !== null) {
+    schedulePhisAddonEventDelivery(context.site.id);
+    logRuntimeEvent("info", "site.products.deliverer.release", {
+      siteKey: context.site.key,
+      userId: context.session.userId,
+      method: request.method,
+      path: request.nextUrl.pathname,
+      targetType: "product",
+      targetId: rawId,
+      meta: { released },
+    });
+  }
+  const product = await readProduct(pool, context.site.id, rawId);
+  if (!product) return refuse(404, "product_not_found");
+  return NextResponse.json({ released, product: toRow(product, context.site.key) });
 }

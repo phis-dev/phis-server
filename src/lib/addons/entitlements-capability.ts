@@ -15,7 +15,7 @@ import { readPhiPageReference } from "@phis/contracts/references";
 import type { PhisProduct, PhisProductId } from "@phis/contracts/addon";
 
 import { schedulePhisAddonEventDelivery } from "./event-trigger.ts";
-import { listEntitlementListenersOf } from "./commerce-listeners.ts";
+import { listEntitlementListenersOf, listProductListenersOf } from "./commerce-listeners.ts";
 import { getPhisAddonInstalledManifest } from "./installed.ts";
 import { isPhisProductId, splitPhisProductId } from "./product-draft.ts";
 import { PHIS_SITE_ACCESS } from "./contract.ts";
@@ -23,6 +23,7 @@ import type { PhisSiteAccessHolder } from "./role-inclusion.ts";
 import { getPool } from "@/lib/db";
 import { PHIS_ENTITLEMENT_LIST_MAX } from "@/lib/constants/products";
 import {
+  EntitlementReplacesMissingError,
   ensureEntitlementSubject,
   ensureMemberEntitlementSubject,
   findEntitlementSubject,
@@ -67,6 +68,8 @@ const QUANTITY_MAX = 2_000_000_000;
 
 /** The enabled Add-ons that declare a handler for `entitlement.changed`. */
 export const listPhisEntitlementListeners = (): string[] => listEntitlementListenersOf(getPhisAddonInstalledManifest());
+/** The same for `product.changed`, owed when a deliverer claims a product (products-capability reads them alike). */
+const listPhisProductListeners = (): string[] => listProductListenersOf(getPhisAddonInstalledManifest());
 
 function readInstant(value: string | null | undefined, name: string): string | null {
   if (value === undefined || value === null) return null;
@@ -293,9 +296,20 @@ export function buildPhisAddonEntitlementsCapability(input: {
       return listNamedEntitlements(getPool(), { siteId, entries: names, fallbackSubject: acting });
     },
 
-    async grant({ subject, product, reference, startsAt, endsAt, subscriptionId, quantity }) {
+    async grant({ subject, product, reference, startsAt, endsAt, subscriptionId, quantity, replaces }) {
       requireBelievableCaller("grant");
       const id = readProductId("grant", product);
+      const ownReference = readReference(reference);
+      let replaced: { product: PhisProductId; reference: string } | null = null;
+      if (replaces !== undefined) {
+        if (!replaces || typeof replaces !== "object" || Object.keys(replaces).some((key) => key !== "product" && key !== "reference")) {
+          throw new PhisAddonEntitlementsError(`${addonId} called entitlements.grant with replaces that is not { product, reference }.`);
+        }
+        replaced = { product: readProductId("grant", replaces.product), reference: readReference(replaces.reference) };
+        if (replaced.product === id && replaced.reference === ownReference) {
+          throw new PhisAddonEntitlementsError(`${addonId} called entitlements.grant with replaces naming the entry being granted; an entry replaces another one.`);
+        }
+      }
       const found = await readProduct(getPool(), siteId, id);
       if (!found) throw new PhisAddonEntitlementsError(`${addonId} called entitlements.grant for product "${id}", which this Site does not have.`);
       await requireWritable("grant", id, found);
@@ -318,9 +332,12 @@ export function buildPhisAddonEntitlementsCapability(input: {
         throw new PhisAddonEntitlementsError("endsAt must be after the start.");
       }
       const entry = await grantEntitlement(getPool(), {
-        siteId, subjectId: row.id, product: id, source: addonId, reference: readReference(reference),
+        siteId, subjectId: row.id, product: id, source: addonId, reference: ownReference,
         startsAt: starts, endsAt: ends, quantity: readQuantity(quantity, found), counted: (found.flags & PhisProductFlag.Counted) !== 0, subscriptionId: subscriptionId ?? null,
-        listeners: listPhisEntitlementListeners(),
+        replaces: replaced, listeners: listPhisEntitlementListeners(),
+      }).catch((error: unknown) => {
+        if (!(error instanceof EntitlementReplacesMissingError)) throw error;
+        throw new PhisAddonEntitlementsError(`${addonId} called entitlements.grant with replaces naming an entry it does not have; an entry replaces one of the same source.`);
       });
       if (!entry) throw new PhisAddonEntitlementsError(`${addonId} called entitlements.grant for product "${id}", which is not active; a new entry needs an active product.`);
       return written(entry);
@@ -362,20 +379,29 @@ export function buildPhisAddonEntitlementsCapability(input: {
         throw new PhisAddonEntitlementsError(`${addonId} called entitlements.reportDelivery with an entryId that is not a positive whole number.`);
       }
       const id = readProductId("reportDelivery", product);
-      // Only the supplier of the product reports on it, the seller included in "nobody else".
-      if (splitPhisProductId(id).supplier !== addonId) {
-        throw new PhisAddonEntitlementsError(`${addonId} called entitlements.reportDelivery for product "${id}", which it does not supply (forbidden).`);
-      }
+      /*
+       * The product's deliverer reports on it, else its supplier: an Add-on that neither supplies the product
+       * nor declares that it delivers is refused before anything is read, the seller included. Whether a
+       * declaring Add-on may -- the first to report claims, another's claim refuses it -- is decided under the
+       * product's row lock, with the report.
+       */
+      const declaresDelivery = getPhisAddonInstalledManifest()[addonId]?.manifest.entitlements?.delivers !== undefined;
+      const forbidden = () => new PhisAddonEntitlementsError(
+        `${addonId} called entitlements.reportDelivery for product "${id}", which another Add-on delivers or which it neither supplies nor may deliver (forbidden).`,
+      );
+      if (splitPhisProductId(id).supplier !== addonId && !declaresDelivery) throw forbidden();
       if (state !== "pending" && state !== "delivered" && state !== "failed") {
         throw new PhisAddonEntitlementsError(`${addonId} called entitlements.reportDelivery with a state that is not pending, delivered or failed.`);
       }
       const read = await readDeliveryLink(link);
       const entry = await reportEntitlementDelivery(getPool(), {
-        siteId, entryId, product: id, state, link: read, listeners: listPhisEntitlementListeners(),
+        siteId, entryId, product: id, state, link: read, reporter: { kind: "addon", addonId, declaresDelivery },
+        listeners: listPhisEntitlementListeners(), productListeners: listPhisProductListeners(),
       });
       if (entry === "not-part") {
         throw new PhisAddonEntitlementsError(`${addonId} called entitlements.reportDelivery for product "${id}", which is neither the entry's product nor a part of its bundle.`);
       }
+      if (entry === "forbidden") throw forbidden();
       return entry === null ? null : written(entry);
     },
 

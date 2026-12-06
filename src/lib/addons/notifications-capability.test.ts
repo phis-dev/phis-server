@@ -4,9 +4,10 @@ const mocks = vi.hoisted(() => ({
   enqueue: vi.fn(),
   membership: vi.fn(),
   attempt: vi.fn(),
+  subjectUser: vi.fn(),
 }));
 
-vi.mock("@/db/notifications", () => ({ enqueuePhiNotification: mocks.enqueue }));
+vi.mock("@/db/notifications", () => ({ enqueuePhiNotification: mocks.enqueue, findPhiNotificationSubjectUser: mocks.subjectUser }));
 vi.mock("@/db/user-site-memberships", () => ({ getUserSiteMembership: mocks.membership }));
 vi.mock("@/lib/notifications/deliver", () => ({ attemptPhiNotificationNow: mocks.attempt }));
 
@@ -47,6 +48,7 @@ describe("notifications capability", () => {
     mocks.enqueue.mockReset().mockResolvedValue("42");
     mocks.membership.mockReset().mockResolvedValue({ enabled: true });
     mocks.attempt.mockReset().mockResolvedValue(undefined);
+    mocks.subjectUser.mockReset().mockResolvedValue(null);
   });
 
   it("writes a contact's message under the Add-on's id, keeps the name beside the parameters, and attempts it", async () => {
@@ -78,6 +80,28 @@ describe("notifications capability", () => {
     await expect(capability().notify({ occasion: "order-paid", recipient: { kind: "user", userId: 6 }, params }))
       .rejects.toThrow(/not a member/);
     expect(mocks.enqueue).toHaveBeenCalledTimes(1);
+  });
+
+  it("writes to the member a subject stands for, and to nobody where it stands for nobody here", async () => {
+    const subject = "sub_abcdefghijklmnopqrstuvwx";
+    mocks.subjectUser.mockResolvedValue(5);
+    expect(await capability().notify({ occasion: "order-paid", recipient: { kind: "subject", subject, locale: "fr" }, params }))
+      .toEqual({ notificationId: "42" });
+    expect(mocks.subjectUser).toHaveBeenCalledWith(7, subject);
+    expect(mocks.enqueue).toHaveBeenCalledWith(expect.objectContaining({ recipient: { userId: 5, locale: "fr" } }));
+
+    // Gone, or no longer a member: not written to, answered as a repeat would be.
+    mocks.subjectUser.mockResolvedValue(null);
+    expect(await capability().notify({ occasion: "order-paid", recipient: { kind: "subject", subject }, params })).toEqual({ notificationId: null });
+    mocks.subjectUser.mockResolvedValue(6);
+    mocks.membership.mockResolvedValue({ enabled: false });
+    expect(await capability().notify({ occasion: "order-paid", recipient: { kind: "subject", subject }, params })).toEqual({ notificationId: null });
+    expect(mocks.enqueue).toHaveBeenCalledTimes(1);
+
+    await expect(capability().notify({ occasion: "order-paid", recipient: { kind: "subject", subject: "user:5" }, params }))
+      .rejects.toThrow(/entitlement subject/);
+    await expect(capability().notify({ occasion: "order-paid", recipient: { kind: "subject", subject, locale: "not a tag" }, params }))
+      .rejects.toThrow(/locale/);
   });
 
   it("refuses an occasion the Add-on did not declare", async () => {

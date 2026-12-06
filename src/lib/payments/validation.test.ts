@@ -153,6 +153,22 @@ describe("Payment authority inputs", () => {
     // `taxes` belongs to `stated` alone.
     expect(() => validatePhisPaymentPricing({ ...policy, taxes }, { currency: "CHF", minor: "3250" })).toThrow();
   });
+
+  it("keeps the discount reverse-charge for a reverse charge stated under final with a calculation", () => {
+    const line = { reference: "app", description: "App", quantity: 1, unitMinor: "12000", taxCategory: "digital-service", providerTaxCodes: null, product: null, payee: null };
+    const customer = { country: "AT", postalCode: "1010", region: null, addressSource: "billing", taxIds: [{ type: "eu_vat", value: "ATU13585627" }], name: "Ada GmbH",
+      line1: null, line2: null, city: null };
+    const reverse = { reference: "reverse-charge", label: "Reverse charge", minor: "2000" };
+    const stated = { basis: "final", tax: "stated", lineItems: [line], shipping: null, discounts: [reverse], promotionCodes: "none", customer,
+      taxes: { profileKey: "rates", calculationId: "calc-1", businessTaxIds: "reverse-charge" } };
+    const amount = { currency: "CHF", minor: "10000" };
+    expect(validatePhisPaymentPricing(stated, amount)).toMatchObject({ discounts: [reverse] });
+    // Not under net, not without a calculation to check it against (recurring terms: Core states it itself), not outside stated.
+    expect(() => validatePhisPaymentPricing({ ...stated, basis: "net" }, amount)).toThrow();
+    expect(() => validatePhisPaymentPricing({ ...stated, taxes: { ...stated.taxes, calculationId: null } }, amount, { recurring: true })).toThrow();
+    expect(() => validatePhisPaymentPricing({ ...stated, tax: "none", taxes: undefined, customer: null }, amount)).toThrow();
+    expect(() => validatePhisPaymentPricing({ ...stated, tax: "merchant-of-record", taxes: undefined }, amount)).toThrow();
+  });
   it("requires every key of the customer details, the name and address lines as text or null", () => {
     const customer = { country: "DE", postalCode: "10115", region: "BE", addressSource: "shipping" as const, taxIds: [{ type: "eu_vat", value: "DE123456789" }],
       name: "Ada Muster", line1: "Invalidenstrasse 1", line2: "Hinterhaus", city: "Berlin" };

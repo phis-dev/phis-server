@@ -4,6 +4,7 @@ import { NextResponse } from "next/server";
 import type { PhisBillingDocument, PhisBillingDocumentKind } from "@phis/contracts/billing";
 
 import { readPhisBillingDocumentNumbers } from "@/db/billing.mts";
+import { getPhisAddonInstalledManifest } from "@/lib/addons/installed";
 import { getPool } from "@/lib/db";
 
 import { PhisBillingError } from "./validation.ts";
@@ -20,21 +21,41 @@ export function phisBillingErrorResponse(error: unknown) {
 }
 
 /**
- * A list row: a document without its structured content (all a Supporter sees), with what a row shows of
- * the content -- `dueAt`, the due date of a merchant's invoice or reminder (`content.payment.dueAt`, else
- * null) -- and `correctsNumber`, the number of the invoice a credit note or reminder refers to (else null).
+ * A list row: a document without its structured content (all a Supporter sees; `dueAt` is the document's
+ * own), with `correctsNumber`, the number of the invoice a credit note or reminder refers to (else null), and
+ * `payPath`, where the person pays it online (else null; only in the person's own list).
  */
-export type PhisBillingListRow = Omit<PhisBillingDocument, "content"> & { dueAt: string | null; correctsNumber: string | null };
+export type PhisBillingListRow = Omit<PhisBillingDocument, "content"> & { correctsNumber: string | null; payPath: string | null };
 
-export function phisBillingListFields(document: PhisBillingDocument, correctsNumber: string | null = null): PhisBillingListRow {
-  const { content, ...fields } = document;
-  return { ...fields, dueAt: content?.payment?.dueAt ?? null, correctsNumber };
+export function phisBillingListFields(document: PhisBillingDocument, correctsNumber: string | null = null, payPath: string | null = null): PhisBillingListRow {
+  const { content: _content, ...fields } = document;
+  return { ...fields, correctsNumber, payPath };
 }
 
-/** List rows for a page of documents, the corrected invoices' numbers read in one statement. */
-export async function phisBillingListRows(siteId: number, documents: readonly PhisBillingDocument[]): Promise<PhisBillingListRow[]> {
+/**
+ * Where the person pays a document online (`content.payment.payRoute`, `billing:v1`): the issuing Add-on's
+ * route, with the document's id as `documentId`, while the document is available, still open, and its issuer
+ * installed with that route a `GET` for a signed-in person. `null` otherwise -- the page then offers no "Pay
+ * online" rather than a link that fails.
+ */
+export function phisBillingPayPath(document: PhisBillingDocument): string | null {
+  const routeId = document.content?.payment?.payRoute;
+  const state = document.paymentState?.state;
+  if (!routeId || document.status !== "available" || document.source.kind !== "addon" || (state !== "open" && state !== "partially-paid")) return null;
+  const route = getPhisAddonInstalledManifest()[document.source.addonId]?.manifest.apiRoutes?.find(entry => entry.id === routeId);
+  const [scope, name] = document.source.addonId.replace(/^@/u, "").split("/");
+  if (!route || route.method !== "GET" || route.auth !== "site-user" || !scope || !name) return null;
+  const path = route.path.split("/").filter(Boolean);
+  // A route that takes a parameter in its path cannot be linked by the document's id alone.
+  if (path.some(segment => segment.startsWith(":"))) return null;
+  return `/api/v1/addons/${encodeURIComponent(scope)}/${encodeURIComponent(name)}${path.length ? `/${path.join("/")}` : ""}?documentId=${encodeURIComponent(document.id)}`;
+}
+
+/** List rows for a page of documents, the corrected invoices' numbers read in one statement; `payLinks` for the person's own list. */
+export async function phisBillingListRows(siteId: number, documents: readonly PhisBillingDocument[], options: { payLinks?: boolean } = {}): Promise<PhisBillingListRow[]> {
   const numbers = await readPhisBillingDocumentNumbers(getPool(), siteId, documents.flatMap(document => document.correctsId ? [document.correctsId] : []));
-  return documents.map(document => phisBillingListFields(document, document.correctsId ? numbers.get(document.correctsId) ?? null : null));
+  return documents.map(document => phisBillingListFields(document, document.correctsId ? numbers.get(document.correctsId) ?? null : null,
+    options.payLinks ? phisBillingPayPath(document) : null));
 }
 
 /** `kinds=invoice,receipt` as a list; `null` for none given. */

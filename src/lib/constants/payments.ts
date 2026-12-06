@@ -30,3 +30,10 @@ export const PHIS_PAYMENT_MAX_ADDITIONS = 64;
 /** The latest end a method may declare for its checkout (`checkoutExpiry.maxSeconds`): 31 days. */
 export const PHIS_PAYMENT_MAX_CHECKOUT_EXPIRY_SECONDS = 31 * 86_400;
 export const PHIS_PAYMENT_TEXT_LENGTH = 200;
+/**
+ * The reserved stated discount by which a reverse charge under `stated` with the basis `final` reduces a
+ * payment to its calculation's base (`PhisPaymentDiscount`, design/TAXES.md section 20 decision 12): stated by
+ * the consumer and checked by Core, or stated by Core for what it calculates itself. Refused anywhere else.
+ */
+export const PHIS_PAYMENT_REVERSE_CHARGE_DISCOUNT = "reverse-charge";
+export const PHIS_PAYMENT_REVERSE_CHARGE_LABEL = "Reverse charge";

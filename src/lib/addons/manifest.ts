@@ -1218,6 +1218,32 @@ export function validatePhisAddonManifest(
     }
   }
 
+  /*
+   * What the Add-on does with entitlements beyond reading and writing them (`entitlements`): that it
+   * delivers products it does not supply, with the line the operator reads at install. Declared, as
+   * `payments.observe` is, so what an installed Add-on may claim is covered by the digest; it reports
+   * through `entitlements:v1`, so only with it.
+   */
+  if (value.entitlements !== undefined) {
+    if (!isPhiRecord(value.entitlements)) {
+      issues.push("entitlements must be an object when it is stated at all.");
+    } else {
+      for (const key of Object.keys(value.entitlements)) {
+        if (key !== "delivers") issues.push(`entitlements.${key} is not part of entitlements; entitlements states delivers.`);
+      }
+      if (value.entitlements.delivers !== undefined) {
+        const delivers = value.entitlements.delivers;
+        if (!isPhiRecord(delivers) || Object.keys(delivers).some((key) => key !== "reason") || typeof delivers.reason !== "string"
+          || !delivers.reason.trim() || delivers.reason.length > 300 || /[\u0000-\u001f\u007f]/u.test(delivers.reason)) {
+          issues.push("entitlements.delivers must be { reason } with one line of 1 to 300 characters.");
+        }
+        if (!requiredIds.includes(PHIS_CORE_CAPABILITIES.entitlements)) {
+          issues.push(`entitlements.delivers is stated without requiring ${PHIS_CORE_CAPABILITIES.entitlements}, through which deliveries are reported.`);
+        }
+      }
+    }
+  }
+
   const migrationVersion = value.migrationVersion;
   if (!Number.isSafeInteger(migrationVersion) || Number(migrationVersion) < 0) {
     issues.push("migrationVersion must be a non-negative integer.");

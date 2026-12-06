@@ -1,4 +1,4 @@
-import type { PhisPaymentDunningPolicy, PhisPaymentInterval } from "@phis/contracts/payments";
+import type { PhisPaymentDunningPolicy, PhisPaymentInterval, PhisPaymentSubscriptionPeriod } from "@phis/contracts/payments";
 import { PhisPaymentError } from "./validation.ts";
 
 /**
@@ -20,6 +20,8 @@ export const PHIS_PAYMENT_GRACE_MAX_DAYS = 30;
 export const PHIS_PAYMENT_LEAD_MAX_DAYS = 30;
 /** How many days before a requested period's end the customer is reminded (`moment: "reminder"`). */
 export const PHIS_PAYMENT_REMINDER_DAYS = 3;
+/** The longest invoice term under `invoice`, in whole days from an invoice's issue to its due date. */
+export const PHIS_PAYMENT_DUE_MAX_DAYS = 90;
 
 /** The shortest a period of this interval can be, in whole days: what a lead or a grace has to stay below. */
 export function shortestPhisPaymentPeriodDays(interval: PhisPaymentInterval): number {
@@ -44,6 +46,29 @@ export function validatePhisPaymentDays(value: unknown, interval: PhisPaymentInt
     throw new PhisPaymentError("invalid_input");
   }
   return value as number;
+}
+
+/**
+ * An invoice term under `invoice` (`dueDays`): whole days from 0 to 90. Not bound by the interval, since
+ * the grace counts from the due date and the next period is asked for whatever the term.
+ */
+export function validatePhisPaymentDueDays(value: unknown): number {
+  if (!Number.isInteger(value) || (value as number) < 0 || (value as number) > PHIS_PAYMENT_DUE_MAX_DAYS) throw new PhisPaymentError("invalid_input");
+  return value as number;
+}
+
+/**
+ * When an open period under `invoice` is overdue: the due date of its linked invoice (its `graceEndsAt` less
+ * the grace, which counts from that date), never before the period starts and never before the paid period
+ * ends (`paidEnd`: a period still paid is not overdue). `null` while no invoice is linked: a period nobody was
+ * asked for yet is not overdue, and fails only when its grace from its start ends. The same instant makes a
+ * bound entitlement `InGrace` (`entitlements.mts`, `OVERDUE_SINCE_SQL`).
+ */
+export function phisInvoicePeriodDueAt(period: Pick<PhisPaymentSubscriptionPeriod, "startsAt" | "graceEndsAt" | "documentId">, graceDays: number,
+  paidEnd: string | null = null): Date | null {
+  if (period.documentId === null) return null;
+  const candidates = [addPhisPaymentDays(new Date(period.graceEndsAt), -graceDays), new Date(period.startsAt), ...(paidEnd ? [new Date(paidEnd)] : [])];
+  return new Date(Math.max(...candidates.map(date => date.getTime())));
 }
 
 /**

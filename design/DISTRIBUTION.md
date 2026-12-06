@@ -374,10 +374,13 @@ The listing is generic. What makes an entry a phis package is a field, not the s
 
   "asset": {
     "url": "https://dl.acme.example/crm-2.1.0.tgz",
-    "digest": "sha256-9f2c…",
+    "sha256": "9f2c…",
     "bytes": 184320,
     "mediaType": "application/gzip",
-    "signature": { "keyId": "…", "alg": "…", "value": "…" }
+    "signature": {
+      "kind": "package", "name": "@acme/crm", "version": "2.1.0", "sha256": "9f2c…",
+      "keyId": "phisys-2026-1", "alg": "ed25519", "signedAt": "2026-08-20T10:00:00Z", "value": "…"
+    }
   },
 
   "restricted": ["asset"],
@@ -386,6 +389,7 @@ The listing is generic. What makes an entry a phis package is a field, not the s
     "phisVersion": ">=1.2 <2",
     "contributes": ["addon", "module"],
     "acquisition": "transported",
+    "packageName": "@acme/crm",
     "addonId": "@acme/crm",
     "moduleIds": ["@acme/crm/modules/contacts"],
     "eligibleAreas": ["app", "admin"]
@@ -436,10 +440,29 @@ that is the attacker the signature was supposed to be about.
 So the publisher signs once, offline, at release, and the signature travels in the row. The listing may
 then pass through any mirror, cache and foreign marketplace without any of it touching integrity.
 
-**What is signed is `packageName` + `version` + `digest` together, not the digest alone.** A signature
-over the bytes by themselves can be reused on a different row: an attacker offers `@acme/crm` and ships
-the genuine, correctly signed archive of `@acme/backup-tool`. Binding the identity into the signed
-payload closes that.
+**What is signed is the subject -- kind, `packageName`, `version` and `sha256` together -- not the digest
+alone.** A signature over the bytes by themselves can be reused on a different row: an attacker offers
+`@acme/crm` and ships the genuine, correctly signed archive of `@acme/backup-tool`. Binding the identity
+into the signed payload closes that.
+
+The format is the contracts' (`@phis/contracts/packages`, `PhisSignatureV1`), fixed before the first
+signature because the first signed package freezes the bytes it covers:
+
+- `asset.sha256` is the lowercase hex SHA-256 of the whole archive, the same spelling `PhisCdnFileV1.sha256`
+  uses; installation compares the fetched bytes with it.
+- `asset.signature` is a self-describing document: the subject (`kind` `package`, `name` the package's npm
+  name as `attributes.packageName` states it, `version` the row's, `sha256` the asset's), `keyId`, `alg`
+  (`ed25519`), `signedAt` and `value`, the standard base64 of the 64-byte Ed25519 signature. The same
+  document stands detached beside a file as `<file>.sig.json`; kinds `manifest` and `file` sign other
+  published files the same way.
+- What the signature covers is the UTF-8 text `encodePhisSignedPayload` builds: the tag `phis-signed:v1`,
+  then kind, name, version, sha256, keyId, alg and signedAt, one per line, every line ending in `\n`. No
+  field may hold a line break, so the text is unambiguous; the signature value is not part of it.
+- A verifier checks, in order: an algorithm it knows; a `keyId` it trusts for it, with `signedAt` inside the
+  key's validity (`PhisTrustedSigningKeyV1`); the subject it expected; then the signature. Any failure
+  refuses the package. A row without a signature installs only where the operator allows unsigned packages.
+
+Core does not verify signatures yet; the installer's check (K1) follows without a contract change.
 
 The signature is verified by the installer, not by the listing. Which publisher key an installation
 trusts is the open question below.
@@ -461,7 +484,7 @@ visible as such.
    from.
 7. **The listing decides what is fetched; the package decides what it is.** Capabilities, migrations
    and routes live in the manifest inside the package and are checked there. The one claim of the
-   listing that installation enforces is `asset.digest` and its signature.
+   listing that installation enforces is `asset.sha256` and its signature.
 
 Rules 4 and 5 are the ones the Add-on manifest already follows, recorded in
 `src/lib/addons/manifest-tolerance.test.ts`. They are why one format can carry the narrow Core list and

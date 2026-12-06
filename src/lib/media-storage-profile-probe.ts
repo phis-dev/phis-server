@@ -12,6 +12,7 @@ import {
   PHI_LOCAL_MEDIA_STORAGE_PROVIDER_ID,
 } from "@/lib/media-storage";
 import { logRuntimeEvent, normalizeLogThrowable } from "@/lib/log";
+import { phisMediaStorageFailedProbe } from "@/lib/media-storage-probe-check";
 
 /**
  * What Core's own storage can do, without asking it.
@@ -78,15 +79,9 @@ export async function ensurePhiMediaStorageProfileProbe(
     );
     probe = await service.probeCapabilities();
   } catch (error) {
-    // A Provider that cannot be built or refuses outright is an answer too, and it is the answer that
-    // keeps the upload on the path that does not depend on the endpoint checking anything.
-    probe = {
-      flags: 0,
-      verifiedAlgorithms: [],
-      findings: [`The Provider could not be reached: ${
-        error instanceof Error ? error.message.trim() : "no reason given"
-      }`],
-    };
+    // A Provider that cannot be built, refuses outright, or claims what it does not implement is an answer
+    // too, and it is the answer that keeps the upload on the path that does not depend on the endpoint.
+    probe = phisMediaStorageFailedProbe(error);
     logRuntimeEvent("warn", "media.storage.probe.failed", {
       message: "A Storage Profile could not be probed on first use.",
       siteKey: siteKey ?? null,

@@ -21,7 +21,7 @@ const STATUSES: readonly PhisBillingDocument["status"][] = ["pending", "availabl
  * `issuerKind` (`merchant` | `provider`), `issuer` (name, contains), `kinds`, `source` and `consumer` (Add-on
  * ids), `from` and `to` (issued, ISO instants), `status` (comma-separated), `paymentState`, `q` (number,
  * reference or label, contains), `cursor`, `limit`. Answers `{ documents, cursor }` as list rows:
- * without contents, with `dueAt` and `correctsNumber` as the person's own list has them.
+ * without contents, with `correctsNumber` as the person's own list has it (`payPath` always null).
  */
 export async function GET(request: NextRequest) {
   const { context, error } = await requireSiteBillingApiContext(request);
@@ -53,7 +53,7 @@ export async function GET(request: NextRequest) {
       issuedFrom: query.get("from") ? readPhisBillingInstant(query.get("from"), "from") : null,
       issuedTo: query.get("to") ? readPhisBillingInstant(query.get("to"), "to") : null,
       statuses: statuses as PhisBillingDocument["status"][] | null,
-      paymentState: paymentState as PhisBillingPaymentState | null,
+      paymentStates: paymentState ? [paymentState as PhisBillingPaymentState] : null,
       search: query.get("q")?.slice(0, 100) || null,
     }, { cursor: decodePhisBillingCursor(query.get("cursor")), limit: readPhisBillingLimitParam(query.get("limit")) });
     return NextResponse.json({ documents: await phisBillingListRows(context.site.id, page.documents.map(document => document.record)), cursor: encodePhisBillingCursor(page.next) });

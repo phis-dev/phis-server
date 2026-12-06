@@ -48,6 +48,7 @@ import { PHI_MEDIA_UPLOAD_SESSION_TTL_MS } from "@/lib/media-storage-policies-co
 import { phiMediaStorageProfileChecksumAlgorithm } from "@/lib/media-storage-profile-probe";
 import { sniffPhiMediaContentType } from "@/lib/media-content-sniffer";
 import { derivePhisAddonSchemaName } from "./schema-name.ts";
+import { createPhisSignedDownload, readPhisSignedDownloadOptions } from "./signed-download.ts";
 import {
   linkPhisAddonAsset,
   lockAndFindPhisAddonSpaceAssetByDigest,
@@ -127,6 +128,8 @@ export function buildPhisAddonAssetsCapability(input: {
   proxyUploadUrl: (input: { token: string }) => string;
   /** Whether the Add-on declares a handler for `asset.changed`: only then is it told of a change to its slots. */
   announcesChanges: boolean;
+  /** An unverified hook: it gets no signed address, since one hands a file to whoever holds it. */
+  unauthenticated?: boolean;
 }): PhisAssetsCapabilityV1 {
   const { addonId, siteId, siteKey, schema } = input;
   const schemaName = derivePhisAddonSchemaName(addonId);
@@ -793,6 +796,45 @@ export function buildPhisAddonAssetsCapability(input: {
       await requireSlotAuthority(table, slots, ownerId, "read");
       const rows = await readPhisAddonAssets(getPool(), location, { siteId, ownerId, slot });
       return rows.map(view);
+    },
+
+    /*
+     * A signed address for one file of the Add-on's slots, for a slot whose delivery keeps it from the
+     * public. Reading the file is reading the row: the slot's roles and the row's read authority apply as
+     * for `list`, and a job's system authority passes them as the Add-on's own. `null` for a file that is not
+     * there and where its storage cannot presign.
+     */
+    async signedDownloadUrl(options) {
+      if (input.unauthenticated) {
+        throw new PhisAddonAssetError("An unverified hook gets no signed download address.");
+      }
+      const request = readPhisSignedDownloadOptions(options);
+      if (typeof request === "string") {
+        throw new PhisAddonAssetError(request);
+      }
+      const location = requireTable(options.table);
+      // A file is addressed by a generated key; anything else names nothing.
+      if (!/^\d+$/u.test(String(options.id))) {
+        return null;
+      }
+      const row = await readPhisAddonAsset(getPool(), location, { siteId, id: options.id });
+      if (!row) {
+        return null;
+      }
+      await requireSlotAuthority(options.table, [requireSlot(options.table, row.slot)], row.ownerId, "read");
+      const asset = await getMediaAssetBySiteAndId(siteId, row.mediaAssetId);
+      const space = await ensureAddonMediaSpace(siteId, addonId);
+      // The link table is the Add-on's own; a file outside its Space would be a fault in Core, and names nothing.
+      if (!asset || asset.spaceId !== space.id) {
+        return null;
+      }
+      const profile = await getMediaStorageProfile(siteId, asset.storageProfileId);
+      if (!profile) {
+        return null;
+      }
+      return createPhisSignedDownload({
+        profile, siteKey, storageKey: asset.storageKey, contentType: row.contentType, fileName: row.originalName, request,
+      });
     },
 
     async remove({ table, id }) {

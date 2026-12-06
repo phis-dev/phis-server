@@ -1778,10 +1778,13 @@ Contract:
 - `flags INT NOT NULL DEFAULT 0`
 - `parts TEXT[] NOT NULL DEFAULT '{}'`
 - `pending_terms JSONB NULL`
+- `deliverer_addon_id VARCHAR(255) NULL`
 - `version INT NOT NULL DEFAULT 1`
 - `created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()`
 - `updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()`
 - `UNIQUE (site_id, supplier_addon_id, key)` (`products_identity_unique`), `UNIQUE (id, site_id)`
+- `CHECK (deliverer_addon_id IS NULL OR (deliverer_addon_id ~ '<add-on id>' AND deliverer_addon_id <> supplier_addon_id))` (`products_deliverer_check`)
+- `CHECK (char_length(supplier_addon_id) + 1 + char_length(key) <= 255)` (`products_id_length_check`): the whole id within `PHIS_PRODUCT_ID_MAX`
 - `FOREIGN KEY (image_asset_id, site_id) REFERENCES phis.media_assets (id, site_id) ON DELETE SET NULL (image_asset_id)`
 - `FOREIGN KEY (icon_asset_id, site_id) REFERENCES phis.media_assets (id, site_id) ON DELETE SET NULL (icon_asset_id)` (`products_icon_asset_site_fk`)
 - `CHECK (supplier_addon_id ~ '^@[a-z0-9][a-z0-9._-]*/[a-z0-9][a-z0-9._-]*$')`, `CHECK (key ~ '^[a-z][a-z0-9.-]*$')`
@@ -1793,7 +1796,8 @@ Contract:
 - partial index `products_publisher_idx` on `(site_id, publisher) WHERE publisher IS NOT NULL`
 
 Contract:
-- What a Site has that somebody can hold (`products:v1`, SERVER_ADDONS.md; `design/COMMERCE_COORDINATION.md` section 4). An identity and nothing about how it is sold or delivered. The id an Add-on sees is `supplier_addon_id || ':' || key`; the supplier is the Add-on that registered it and delivers it, and no foreign key points at `server_addons`, because a product stays when its supplier is removed.
+- What a Site has that somebody can hold (`products:v1`, SERVER_ADDONS.md; `design/COMMERCE_COORDINATION.md` section 4). An identity and nothing about how it is sold or delivered. The id an Add-on sees is `supplier_addon_id || ':' || key`, at most 255 characters as a whole (`PHIS_PRODUCT_ID_MAX`, the length `entitlements.product` holds); the supplier is the Add-on that registered it and delivers it unless a deliverer claimed it, and no foreign key points at `server_addons`, because a product stays when its supplier is removed.
+- `deliverer_addon_id` (`PhisProduct.deliverer`, phis-contracts 0.11, D13) is the Add-on that claimed the product's delivery by reporting it first (`entitlements:v1` `reportDelivery`) with a manifest that declares it delivers; NULL: nobody did, and the supplier reports. Set under the product's row lock in the report's transaction, only where it is NULL; cleared by staff alone (`releaseProductDeliverer`: `phis product deliverer release`, `POST /api/site/accounting/products/{id}/deliverer/release`). Both bump `version` and owe `product.changed`. Never the supplier itself. An existing database adds the column and both checks by hand, as the serving role (`/var/tmp/core-0.11-db/12_products_deliverer.sql`; the development database received it on 2026-12-06).
 - `publisher` is the supplier's own reference for whose product it is, NULL for the Site's own, and does not change after the row was written. A product with a publisher is released by the operator (flag `released`); the Site's own is derived as released whatever the bit says (it is set at creation).
 - `sale`, `referral_url`, the `free` and `account required` flags and `parts` are the terms in force. What a publisher asked to change of them on a released product waits in `pending_terms` until the operator releases it, which moves them into the columns and clears it. `pending_terms` is `PhisProductReleasedTerms` as `products:v1` answers it, `{ sale, referralUrl, flags, parts }`, its `flags` in `PhisProductFlag` bits and only those of `PHIS_PRODUCT_TERMS_FLAG_MASK` (`AccountRequired` 2, `Free` 4) -- the contract's bits, not the column's below. `parts` are product ids of the same Site; no cycle, counting `pending_terms.parts`; a bundle is not `counted`.
 - `flags` are `PHIS_PRODUCT_FLAG`: `1 = counted` (fixed once an entitlement names the product), `2 = free`, `4 = released`, `8 = withdrawn because the supplier was switched off` (cleared by any explicit move; Core restores exactly the products that carry it when the supplier is on again), `16 = declared by the supplier's manifest` (what lets Core withdraw it when a later manifest stops declaring it), `32 = account required` (Core does not enforce it: an entitlement entry always has a subject with an account). These are the column's own bits, kept as they were; `products:v1` answers `PhisProductFlag` (`Counted` 1, `AccountRequired` 2, `Free` 4, `Supplied` 8, `Released` 16), translated in `src/db/products.mts` alone: `Supplied` is never stored but read from the supplier's installation with the row, `Released` is the column's `released` bit or `publisher` NULL, and the two Core-only bits (supplier off, declared) are never answered.
@@ -1960,9 +1964,12 @@ Contract:
 - `flags INT NOT NULL DEFAULT 0`
 - `subscription_id UUID NULL REFERENCES phis.payment_subscriptions(id) ON DELETE RESTRICT`
 - `ended_event_at TIMESTAMPTZ NULL`
+- `grace_event_at TIMESTAMPTZ NULL`
+- `replaces_product VARCHAR(255) NULL`, `replaces_reference VARCHAR(190) NULL`
 - `created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()`
 - `updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()`
 - `UNIQUE (site_id, source, product, reference)`
+- `CHECK ((replaces_product IS NULL) = (replaces_reference IS NULL))` (`entitlements_replaces_check`)
 - `CHECK (product ~ '^@[a-z0-9][a-z0-9._-]*/[a-z0-9][a-z0-9._-]*:[a-z][a-z0-9.-]*$')`
 - `CHECK (source ~ '^@[a-z0-9][a-z0-9._-]*/[a-z0-9][a-z0-9._-]*$')`
 - `CHECK (reference <> '')`, `CHECK (ends_at IS NULL OR ends_at > starts_at)`, `CHECK (quantity IS NULL OR quantity > 0)`
@@ -1982,6 +1989,9 @@ Contract:
 - A bundle is written as its one entry and resolved on every read (`readEntitlementState`, `readEntitlementStates` for several products in one statement, `checkMany`): the entries that count for a product are those on the product and on every bundle whose `products.parts` contain it, directly or through nested bundles, walked in the same query (a recursive CTE over the Site's `products`, stopping at a `locked` product; the product itself must exist and not be `locked`; each row of the walk keeps the product it started from, so one walk answers for every product asked). The answer's `via` names the products whose valid entries these are; `until` is taken over all of them; a bundle is never counted. `listEntitlements` with `resolveBundles` walks the same containment without the lock stop and lists those entries as they are; with `subjectReferences` it lists several subjects' entries in the same one statement. It reads one entry past `PHIS_ENTITLEMENT_LIST_MAX` (500), and its callers refuse a listing that long instead of cutting it. No row is derived for a part.
 - A new row is written only for a product that exists and is `active`, under a share lock on the product row (so `products.remove` and a state move cannot slip in between).
 - A revoked entry is over: an update does not change it.
+- Under the collection mode `invoice` a bound entry also counts through the open period's grace: the instant it counts until is the later of the paid end plus `graceDays` and `payment_subscription_periods.record->>'graceEndsAt'` of the open period (`record->'period'->>'index'` + 1, or 0 before anything was paid) -- so the first period counts from the start, nothing paid yet (phis-contracts 0.11). `InGrace` (`PhisEntitlementStateFlag`) is derived in the same read: every counting entry is overdue (`OVERDUE_SINCE_SQL`: the paid end, or under `invoice` the due date of the open period's linked invoice, never before the paid end) and the instant they count until has not passed.
+- `replaces_product`, `replaces_reference` (phis-contracts 0.11, `grant`'s `replaces`): the entry of the same source this one took the place of, written once with the entry and answered as `PhisEntitlement.replaces`; the old entry is not touched. Checked when written: the source has an entry by that product and reference on the Site.
+- `grace_event_at` records that the beginning of a bound entry's grace was announced (`InGrace`): the job `entitlements.expire` sets it, with one event per subject and product, for an unblocked bound entry that is overdue while it still counts, where it is NULL or older than the instant it is overdue from -- so each paid period's grace is announced once, and again after a renewal that later runs out. An existing database adds the three columns and the check by hand, as the serving role (`/var/tmp/core-0.11-db/11_entitlements_grace_replaces_delivery.sql`; the development database received it on 2026-12-06).
 - `ended_event_at` records that the entry's ending was announced as `entitlement.changed`. Core's job `entitlements.expire` sets it for each ended, unrevoked entry once and enqueues one event per subject and product -- the parts of a bundle among them -- in the same transaction. Moving `ends_at` clears it, so the new ending is announced again. For a bound entry the job announces when the instant it counts until has passed and `ended_event_at` is NULL or older than that instant, so a renewal that later runs out is announced again.
 
 ### `phis.entitlement_deliveries`
@@ -1990,14 +2000,21 @@ Contract:
 - `product VARCHAR(255) NOT NULL` (the product id's spelling, as `entitlements.product`)
 - `state VARCHAR(10) NOT NULL CHECK (state IN ('pending', 'delivered', 'failed'))`
 - `link JSONB NULL`: `{ page, label }` (`PhisEntitlementDeliveryLink`), the page a Page reference
+- `reporter VARCHAR(255) NOT NULL` (`entitlement_deliveries_reporter_check`: an Add-on id's spelling)
+- `reported_by_user_id INT NULL REFERENCES phis.user_accounts(id) ON DELETE SET NULL`
 - `reported_at TIMESTAMPTZ NOT NULL DEFAULT NOW()`
 - `PRIMARY KEY (entitlement_id, product)`
 
 Contract:
-- A supplier's report on how far it delivered one entry (`entitlements:v1` `reportDelivery`, phis-contracts
-  0.10): one row per entry and product delivered -- the entry's own, or a part of the bundle the entry is on,
-  reported by that part's supplier. A report replaces the row; one that changes neither `state` nor `link`
-  writes nothing. Read with every entry (`PhisEntitlement.delivery`, in product id order) and never part of
+- The report on how far one entry is delivered (`entitlements:v1` `reportDelivery`, phis-contracts
+  0.10; deliverers 0.11): one row per entry and product delivered -- the entry's own, or a part of the bundle
+  the entry is on -- by the product's deliverer (`products.deliverer_addon_id`), else its supplier, or by staff
+  through Core. `reporter` is the Add-on that reported or `@phis/server` for staff, `reported_by_user_id` the
+  person acting for staff (the signed-in Admin or Accountant of `POST /api/site/accounting/entitlements/{entryId}/delivery`;
+  NULL: the operator at the shell, or an Add-on). A report replaces the row with who
+  made it; one that changes neither `state` nor `link` writes nothing. An existing database adds the two columns
+  by hand and sweeps `reporter` to the product id's supplier half, the only reporter before 0.11
+  (`/var/tmp/core-0.11-db/11_entitlements_grace_replaces_delivery.sql`). Read with every entry (`PhisEntitlement.delivery`, in product id order) and never part of
   whether the entry counts. Added 2026-12-06; an existing database creates the table by hand, as the serving
   role.
 
@@ -2824,25 +2841,30 @@ COMMIT;
 
 An agreement whose schedule Core keeps. Every period is settled by an ordinary payment -- under
 `automatic` against the payer's stored method, under `payment-request` on a checkout the customer is asked
-to; the schedule, the retries, the requests and the end belong to Core.
+to -- or, under `invoice`, by its paid invoice of `billing:v1`; the schedule, the retries, the requests and the
+end belong to Core.
 
 - `id UUID PRIMARY KEY`; `site_id`, `consumer_addon_id`, `profile_key` as on `payments`.
 - `idempotency_key VARCHAR(255)`, unique per Site and consumer, and `request JSONB`: the canonical
   arguments it was created from. The same key with other arguments conflicts.
 - `record JSONB`: `PhisPaymentSubscription`; checked status `pending`, `active`, `past_due` or `canceled`
-  (`payment_subscriptions_record_check`; `unpaid` is gone), `collection.mode` `automatic` or
-  `payment-request` (`payment_subscriptions_collection_check`; `provider-managed` is refused until built)
-  and `graceDays` 0 to 30 (`payment_subscriptions_grace_check`). Yes/no states are `flags`
+  (`payment_subscriptions_record_check`; `unpaid` is gone), `collection.mode` `automatic`,
+  `payment-request` or `invoice` (`payment_subscriptions_collection_check`; `provider-managed` is refused until
+  built), `collection.dueDays` 0 to 90 under `invoice` (`payment_subscriptions_due_days_check`) and `graceDays`
+  0 to 30 (`payment_subscriptions_grace_check`). Yes/no states are `flags`
   (`CustomerActionRequired` 1, `CancelAtPeriodEnd` 2). A consumer's reference is unique among its
   subscriptions that are not `canceled`.
 - `anchor_at TIMESTAMPTZ NULL`, `term_first_index INT NOT NULL DEFAULT 0`: the start of the current term
-  and the index of its first period (the record's `term`), set when the first payment is captured and by
-  an applied change. Every later boundary is computed from them and the period index, never from the
+  and the index of its first period (the record's `term`), set when the first payment is captured (under
+  `invoice` when the subscription is created) and by an applied change. Every later boundary is computed from them and the period index, never from the
   previous boundary or from the day a charge succeeded, so a late charge and a short month do not move the
   schedule.
 - `next_charge_at TIMESTAMPTZ NULL`: mirrors `record.nextChargeAt` for the scheduler's partial index. It
   is when Core next acts by itself: a renewal, a retry or the grace's end under `automatic`; a request, a
-  reminder, the due moment or the grace's end under `payment-request`.
+  reminder, the due moment or the grace's end under `payment-request`; the day the next period is opened, the
+  linked invoice's due date or the grace's end under `invoice`.
+- An existing database widens the collection check and adds the dueDays check by hand, as the serving role
+  (`/var/tmp/core-0.11-db/10_payment_subscriptions_invoice.sql`; the development database received it on 2026-12-06).
 - `lease_token`, `lease_until`: the scheduler's claim, so that two runs do not work on one subscription.
   A payment's outcome arriving during a run writes the record and leaves the lease alone.
 
@@ -2853,11 +2875,23 @@ to; the schedule, the retries, the requests and the end belong to Core.
 - `attempts SMALLINT`: how many charges the schedule made for the period. The dunning policy counts
   these; a payment the customer makes on a checkout to settle the period is listed and not counted.
 - `moments SMALLINT NOT NULL DEFAULT 0` (0 to 15): under `payment-request`, the moments of the requested
-  period already said, each once (1 `requested`, 2 `reminder`, 4 `due`, 8 `grace-ending`).
+  period already said, each once (1 `requested`, 2 `reminder`, 4 `due`, 8 `grace-ending`); under `invoice` 1
+  and 4 mark the period opened and its invoice overdue, and nothing is said for them.
+- `settlement_key VARCHAR(255) NULL`: under `invoice`, the consumer's idempotency key of the
+  `settlePeriodByDocument` that settled the period; unique per subscription where set
+  (`payment_subscription_periods_settlement_key_idx`).
 - The record carries `requestedAt` (under `payment-request`), `graceEndsAt` (its start plus the
-  subscription's grace: when it fails unpaid), `changeId` (the change that opened it, the first of its term)
-  and `endedEarlyAt` (where a change cut it short; `endsAt` stays as planned).
-- The first period has no row until its payment is captured. A later one is created when the paid
+  subscription's grace: when it fails unpaid; under `invoice` its linked invoice's due date plus the grace),
+  `documentId` (under `invoice` the invoice that asks for the period -- the newest `available` one naming it
+  that is not fully credited, re-linked by `syncPhisPaymentSubscriptionPeriodDocument` in the transaction of
+  billing that changes such an invoice -- and once settled the one that paid it; `null` otherwise; checked a
+  string or null, `payment_subscription_periods_document_check`), `changeId` (the change that opened it, the
+  first of its term) and `endedEarlyAt` (where a change cut it short; `endsAt` stays as planned).
+- An existing database adds `settlement_key`, its index and the document check, and sweeps `documentId: null`
+  into every period record and `dueDays: null` into every change record (and a pending change mirrored on its
+  subscription) by hand, as the serving role (`/var/tmp/core-0.11-db/10_payment_subscriptions_invoice.sql`).
+- The first period has no row until its payment is captured -- under `invoice` it is opened `open` with the
+  subscription. A later one is created when the paid
   period is over, and its payment is referenced `<subscription reference>#<index>`; the rule that one
   reference has one active payment is what keeps a second charge from being made beside an unresolved
   one.
@@ -2888,7 +2922,8 @@ A change of a subscription's terms ([PAYMENTS.md](./PAYMENTS.md#133-changes-of-t
 - `reference VARCHAR(40)`, unique per subscription; `idempotency_key VARCHAR(255)`, unique per Site and
   consumer, with `request JSONB` (the canonical arguments; the same key with others conflicts).
 - `payment_id UUID NULL UNIQUE`: the payment of `due`, linked in that payment's reservation transaction.
-- `record JSONB`: `PhisPaymentSubscriptionChange`; checked status `scheduled`, `awaiting_payment`, `applied`,
+- `record JSONB`: `PhisPaymentSubscriptionChange` (with `dueDays`, the invoice term from the change on under
+  `invoice`, `null` otherwise); checked status `scheduled`, `awaiting_payment`, `applied`,
   `void` and timing `now` or `period-end`. A partial unique index on `subscription_id` where the status is
   `scheduled` or `awaiting_payment`: at most one pending change. The subscription's record mirrors it as
   `pendingChange` while it is pending.
@@ -3336,17 +3371,37 @@ routes and `phis billing`. Kinds are stored as bits wherever a set of them is: 1
   unique per Site, source and kind.
 - `issued_at`; `currency`, `total_minor BIGINT`; `presentment_currency`/`presentment_minor` (both or neither).
 - `status` `pending`, `available`, `voided` (only with the `Voided` bit), `failed`; `content JSONB NULL` (an
-  issued document's `PhisBillingDocumentContent`); `payment_state JSONB NULL` (an invoice's or reminder's).
+  issued document's `PhisBillingDocumentContent`); `payment_state JSONB NULL` (`paymentState`, derived from
+  `total_minor`, `credited_minor`, the settlements and the write-off and stored so lists filter by it; an
+  invoice's, and a reminder's that charges something of its own; NULL otherwise).
+- `due_at TIMESTAMPTZ NULL`: `content.payment.dueAt`, so lists and the overdue filter need no content.
+- `credited_minor BIGINT NOT NULL DEFAULT 0`: what the invoice's credit notes that are not voided take off it,
+  rewritten with `Credited` when one is issued or voided; 0 for every other document.
+- `issued_by_subject_id INT NULL` (`issuedBy`, the person who issued it by hand) and `written_off_at`,
+  `written_off_reason VARCHAR(500)`, `written_off_by_subject_id`, `written_off_key` (the write-off; the first two
+  together, the others only with them -- the key is Accounting's, so its repeat answers the document); the subjects `REFERENCES phis.entitlement_subjects ON DELETE SET NULL`.
 - The file: `content_type` (`application/pdf` or `text/html`), `byte_size`, `sha256 CHAR(64)`, `storage_key`,
   all four or none; the key is `core/billing-documents/<site>/<year>/<id>` in Core's private store.
 - `idempotency_key` with `request JSONB` (an issued document's; unique per Site and source), `void_reason`,
-  `retain_until` (the end of the issue year plus ten years), `flags` (1 `Voided`, 2 `Credited`, 4
-  `Detached`), `created_at`, `updated_at`, `version`.
-- Immutable once issued: only the file (once), `status`, `payment_state`, `flags`, `subject_id` (on detach)
-  and `version` are written after the insert.
+  `retain_until` (the end of the issue year plus the Site's retention period, `billing_storage.retention_years`,
+  fixed at issue), `flags` (1 `Voided`, 2 `Credited`, 4 `Detached`), `created_at`, `updated_at`, `version`.
+- Immutable once issued: only the file (once), `status`, `payment_state`, `credited_minor`, the write-off,
+  `flags`, `subject_id` (on detach) and `version` are written after the insert.
 - Indexes: the person's list (`site_id, subject_id, issued_at DESC, id DESC` where a subject), the Site's
   list, the sale's references, the payment, the corrections, `pending` documents by age (the 24-hour void),
-  and `retain_until` (the daily `billing.documents.retain`).
+  `retain_until` (the daily `billing.documents.retain`), `(site_id, due_at)` where a due date (open and
+  overdue), `(site_id, number)` (the exact number filter), and `(subscription_id, period_index, issued_at DESC)`
+  for invoices (a subscription period's invoice, read by `syncPhisPaymentSubscriptionPeriodDocument`: the
+  newest `available` one naming the period that is not `Credited`).
+
+### `phis.billing_settlements`
+
+- `(document_id, position)` primary key (`position` 1 to 100, the next one under the document's row lock),
+  `document_id REFERENCES phis.billing_documents ON DELETE CASCADE`; `idempotency_key` unique per document;
+  `at`, `minor BIGINT > 0`, `method` (`card`, `transfer`, `cash`, `offset`, `other`; `card` exactly with
+  `payment_id REFERENCES phis.payments`), `reference`, `recorded_by_subject_id` (`ON DELETE SET NULL`),
+  `recorded_at`. Every receipt of money for a merchant document (`recordSettlement`), appended, never
+  changed or removed; read back with the document as `settlements`, oldest first.
 
 ### `phis.billing_number_series`, `phis.billing_series_sources`, `phis.billing_number_counters`
 
@@ -3368,7 +3423,19 @@ routes and `phis billing`. Kinds are stored as bits wherever a set of them is: 1
 
 - `site_id` primary key, `bytes`, `objects` (what Core's billing store holds on the Site, booked before a
   file is written and given back when it is not), `quota_bytes NULL`, `quota_objects NULL` (its own ceiling,
-  `phis site set --billing-quota-bytes/--billing-quota-objects`, `none` lifts it).
+  `phis site set --billing-quota-bytes/--billing-quota-objects`, `none` lifts it), `retention_years SMALLINT
+  NOT NULL DEFAULT 10` (1 to 30; the Site's retention period of billing documents, `phis site set
+  --billing-retention-years`; a Site without a row keeps ten years).
+
+### Existing databases (phis-contracts 0.11)
+
+No `ALTER` ships before v1. A database of 0.10 receives the billing shape of 0.11 by hand, as the serving role,
+from `/var/tmp/core-0.11-db/`: `50_billing_documents_columns.sql` (the columns, checks and indexes of
+`billing_documents` above), `51_billing_settlements.sql` (the table, `OWNER TO CURRENT_USER`) and
+`52_billing_retention_years.sql`, `53_billing_written_off_key.sql`. Existing content needs no sweep where no billing document exists (the
+development database had none on 2026-12-06); a database that holds issued documents must complete their
+stored content to the 0.11 shape first (each line's `reference`, `kind`, `taxability`, each tax entry's
+`taxability`, `payment.swissQr` as `paymentCode`, `reminder: null`) and set `due_at` and `credited_minor`.
 
 ### Existing databases (phis-contracts 0.9, owner 2026-11-27)
 

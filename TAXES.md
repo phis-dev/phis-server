@@ -138,7 +138,12 @@ the sources without a notice: the operator sees its answer.
   the taxable lines (`collectedBy: "merchant"`, `Inclusive` under `final`), labelled with the row's label. A tax
   service's answer must name the same lines in the same order and amounts (lower only for a reverse-charged
   line under `final`) and an expiry within its declared validity; anything else is `provider_unavailable`.
-  Its additions are labelled `Tax`, and its seller tax id is `null` (see design section 20).
+  A line's tax is named as the service names it (`PhisTaxCalculationLine.label`, phis-contracts 0.11: a text of
+  at most 40 characters, else `provider_unavailable`), else `Tax`, and the additions carry that label. The
+  seller's tax id is the one the service declared for its registration (`registrations[].taxId`, at most 64
+  characters, recorded with the profile's features): of the single jurisdiction taxed, else of the home country,
+  the rule of the rates engine; `null` where it declared none. A calculation's discounts never hold the reserved
+  `reverse-charge` (`invalid_input`; section 8).
 - **`record`.** Under `record`, from an enabled profile: the same key answers the same transaction, another
   request under it is `idempotency_conflict`, another key for a recorded calculation `already_recorded`, an
   expired calculation `calculation_expired`, a `postedAt` before the tax date's day `invalid_input`, and a
@@ -214,13 +219,24 @@ this engine (`src/lib/payments/tax.ts`):
   left of the lines (`phisTaxProportionalReversal`, largest remainder; everything left is `all`). The refund
   gets the reversal's id and its tax as `additions`. A consumer's own `reverse` of the same sale (a credit note
   without money back) counts against what is left as any reversal does.
-- **Calculated by Core** for a subscription's period (tax date its start) and a change's due (today), through
-  `calculate` under the consumer's grant; a refusal it cannot overcome sets `TaxRefused`.
+- **Calculated by Core** for a subscription's period (tax date its start) and a change's due (today, also for
+  the change's quote, which carries its `tax` and `additions` -- a preview under a tax service's profile asks the
+  service nothing and answers `null`, decision 7), through `calculate` under the consumer's grant;
+  a refusal it cannot overcome sets `TaxRefused` (a period) or refuses the quote and the change. A change's
+  `oneTime` part names `calculationId: null`: Core calculates the due as one sale.
+- **Reverse charge under `final`** (design section 20, decision 12): a reverse-charged line costs its gross less
+  its tax share, so the calculation's `base` is below the lines' sum. The consumer states the reduction as the
+  reserved discount `reverse-charge` and the payment's amount as the base; Core checks it equals the lines,
+  shipping and other discounts less the base of a calculation that reverse-charged under `final`, and leaves it
+  out when it compares the discounts. For a period or a due it calculates itself, Core states it the same way.
+  Refused under any other basis and handling (PAYMENTS.md section 12).
 - **Printed.** A merchant's billing document that prints tax names the transaction; Core compares its taxes
   per jurisdiction and rate (PAYMENTS.md section 16). The column references the ledger.
 - **Kept.** `taxes.prune` keeps every calculation a payment that may still be captured, or was, states.
 
-**Open (owner):** see design/TAXES.md section 20, questions 12 to 16 (stage B).
+Decided (owner, 2026-12-06), design section 20 decisions 12 to 16: 12 and 14 above, 13 the quote's tax
+(PAYMENTS.md 13.3), 15 a document without tax may name its sale and is checked where it does, 16 a write-off
+reverses no tax by itself (the issuer calls `reverse`).
 
 ## Admin routes
 

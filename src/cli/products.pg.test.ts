@@ -3,6 +3,7 @@ import { afterAll, beforeAll, describe, expect, it, vi } from "vitest";
 import type { Pool } from "pg";
 
 import { PhisProductFlag, type PhisProductId } from "@phis/contracts/products";
+import { createPhiPageReference } from "@phis/contracts/references";
 
 const installed = vi.hoisted(() => ({
   addons: [] as { addonId: string; flags: number; manifest: Record<string, unknown> }[],
@@ -230,6 +231,37 @@ describe.skipIf(!configured)("phis product and phis entitlement", () => {
     await pool.query(`DELETE FROM phis.entitlements WHERE site_id = $1`, [site.id]);
     await pool.query(`DELETE FROM phis.payment_subscriptions WHERE site_id = $1`, [site.id]);
     await pool.query(`DELETE FROM phis.payment_profiles WHERE site_id = $1`, [site.id]);
+  });
+
+  it("reports a delivery by hand for staff, claiming nothing, and releases an Add-on's claim on a product's delivery", async () => {
+    await make("domain", { active: true });
+    const granted = await entitlement(["grant"], { user: String(userId), product: id("domain"), reference: "domain-1" });
+    const entryId = String((granted.data as unknown as { entitlement: { id: number } }).entitlement.id);
+    const reported = await entitlement(["delivery"], { entry: entryId, product: id("domain"), state: "delivered" });
+    expect(reported.lines[0]).toContain(`Reported ${id("domain")} delivered for entry ${entryId}`);
+    expect((reported.data as unknown as { entitlement: { delivery: unknown[] } }).entitlement.delivery).toMatchObject([{ product: id("domain"), state: "delivered", link: null }]);
+    const page = createPhiPageReference({ kind: "module", ownerModuleId: SHOP, presetKey: "domains" });
+    await expect(entitlement(["delivery"], { entry: entryId, product: id("domain"), state: "delivered", page: "/account/domains", label: "Domains" })).rejects.toThrow(/Page reference/);
+    await expect(entitlement(["delivery"], { entry: entryId, product: id("domain"), state: "delivered", label: "Domains" })).rejects.toThrow(/--page and --label together/);
+    await expect(entitlement(["delivery"], { entry: entryId, product: id("domain"), state: "shipped" })).rejects.toThrow(/pending, delivered or failed/);
+    await expect(entitlement(["delivery"], { entry: "999999999", product: id("domain"), state: "failed" })).rejects.toThrow(/no entitlement entry/);
+    await expect(entitlement(["delivery"], { entry: entryId, product: id("pass"), state: "failed" })).rejects.toThrow(/neither the entry's product/);
+    const linked = await entitlement(["delivery"], { entry: entryId, product: id("domain"), state: "pending", page, label: "Domains" });
+    expect((linked.data as unknown as { entitlement: { delivery: { link: unknown }[] } }).entitlement.delivery[0]!.link).toEqual({ page, label: "Domains" });
+    const { rows } = await pool.query(`SELECT reporter, reported_by_user_id FROM phis.entitlement_deliveries WHERE entitlement_id = $1`, [Number(entryId)]);
+    expect(rows).toEqual([{ reporter: "@phis/server", reported_by_user_id: null }]);
+    expect((await product(["show"], { product: id("domain") })).lines).toContain("  deliverer  - (the supplier reports delivery)");
+
+    // An Add-on's claim, as reportDelivery records it, is released by staff.
+    await pool.query(`UPDATE phis.products SET deliverer_addon_id = $3 WHERE site_id = $1 AND supplier_addon_id || ':' || key = $2`, [site.id, id("domain"), SHOP]);
+    expect((await product(["list"], { supplier: SUPPLIER })).lines.find((line) => line.startsWith(`${id("domain")} `))).toContain(`delivered by ${SHOP}`);
+    await pool.query(`DELETE FROM phis.addon_event_outbox WHERE site_id = $1`, [site.id]);
+    expect((await product(["deliverer", "release"], { product: id("domain") })).lines[0]).toBe(
+      `Released ${SHOP}'s claim on the delivery of ${id("domain")}; its supplier reports until the next declaring Add-on that reports claims it.`);
+    expect((await outbox("product.changed")).map((row) => row.payload.productId)).toEqual([id("domain")]);
+    expect((await product(["deliverer", "release"], { product: id("domain") })).lines[0]).toMatch(/^No change/);
+    await expect(product(["deliverer", "release"], { product: id("nothing") })).rejects.toThrow(/has no product/);
+    await expect(product(["deliverer", "claim"], { product: id("domain") })).rejects.toThrow(/deliverer release/);
   });
 
   it("registers the declared products where an Add-on is switched on, and follows its supplier", async () => {

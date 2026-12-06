@@ -9,9 +9,9 @@ import {
   type PhisTaxRateTaxability, type PhisTaxability,
 } from "@phis/contracts/taxes";
 import { PHIS_PAYMENT_CURRENCY_EXPONENTS } from "@phis/contracts/payments";
-import { PHIS_PAYMENT_TAX_CATEGORIES } from "../constants/payments.ts";
+import { PHIS_PAYMENT_REVERSE_CHARGE_DISCOUNT, PHIS_PAYMENT_TAX_CATEGORIES } from "../constants/payments.ts";
 import {
-  PHIS_TAX_LABEL_LENGTH, PHIS_TAX_MAX_CALCULATION_SECONDS, PHIS_TAX_PRESET_MAX_ROWS, PHIS_TAX_PROVIDER_REJECTIONS, PHIS_TAX_REGISTRATION_KINDS,
+  PHIS_TAX_LABEL_LENGTH, PHIS_TAX_MAX_CALCULATION_SECONDS, PHIS_TAX_PRINTED_ID_LENGTH, PHIS_TAX_PRESET_MAX_ROWS, PHIS_TAX_PROVIDER_REJECTIONS, PHIS_TAX_REGISTRATION_KINDS,
 } from "../constants/taxes.ts";
 import { PhisPaymentError, validatePhisPaymentCustomerDetails, validatePhisPaymentLines } from "../payments/validation.ts";
 import { parsePhiSecretReference } from "../secrets/reference.ts";
@@ -136,6 +136,8 @@ export function validatePhisTaxCalculateInput(value: unknown): PhisTaxNormalized
   if (customer.taxIds.some(id => !(PHIS_TAX_ID_TYPES as readonly string[]).includes(id.type))) invalid("A tax id's type is eu_vat or ch_vat.");
   const lines = asTax(() => validatePhisPaymentLines({ lineItems: input.lineItems, shipping: input.shipping, discounts: input.discounts }));
   if (lines.lineItems.some(line => line.reference === "shipping")) invalid("No line item may be named shipping.");
+  // The reverse-charge discount states a calculation's own reduction on a payment; it is never asked for.
+  if (lines.discounts.some(discount => discount.reference === PHIS_PAYMENT_REVERSE_CHARGE_DISCOUNT)) invalid("The discount reverse-charge is reserved for a payment's stated reverse charge.");
   let evidence: { ipCountry: string | null } = { ipCountry: null };
   if (input.evidence != null) {
     if (typeof input.evidence !== "object" || Object.keys(input.evidence).some(key => key !== "ipCountry")) invalid();
@@ -180,8 +182,11 @@ export function validatePhisTaxProviderFeatures(value: unknown): PhisTaxProvider
     const registrations = features.registrations.map((entry: Record<string, unknown>) => {
       if (!entry || !isPhisTaxJurisdiction(entry.jurisdiction) || !(PHIS_TAX_REGISTRATION_KINDS as readonly unknown[]).includes(entry.kind)
         || !isPhisTaxDate(entry.activeFrom) || (entry.expiresAt !== null && !isPhisTaxDate(entry.expiresAt))) throw new Error();
+      // The seller's tax id under the registration, as printed; the bound of a registration Core keeps itself.
+      const taxId = entry.taxId ?? null;
+      if (taxId !== null && (typeof taxId !== "string" || taxId.trim() === "" || taxId.length > PHIS_TAX_PRINTED_ID_LENGTH || /[\x00-\x1f\x7f]/.test(taxId))) throw new Error();
       return { jurisdiction: entry.jurisdiction, kind: entry.kind as PhisTaxProviderFeatures["registrations"][number]["kind"],
-        activeFrom: entry.activeFrom, expiresAt: entry.expiresAt as string | null };
+        activeFrom: entry.activeFrom, expiresAt: entry.expiresAt as string | null, ...(taxId !== null ? { taxId: taxId as string } : {}) };
     });
     if (!Array.isArray(features.location) || features.location.length > 300) throw new Error();
     const location = features.location.map((entry: Record<string, unknown>) => {
@@ -234,8 +239,12 @@ export function validatePhisTaxProviderLines(
       const reduced = BigInt(entry.amountMinor) < BigInt(asked.amountMinor);
       if (entry.amountMinor !== asked.amountMinor && !(reduced && basis === "final" && entry.taxability === "reverse-charge")) throw new Error();
       if (entry.taxability !== "taxable" && entry.taxMinor !== "0") throw new Error();
+      // The tax's name in the engine's words, where it gives one, with the bound of a rate row's label.
+      const label = entry.label ?? null;
+      if (label !== null && (typeof label !== "string" || label.trim() === "" || label.length > PHIS_TAX_LABEL_LENGTH || /[\x00-\x1f\x7f]/.test(label))) throw new Error();
       return { reference: asked.reference, taxCategory: asked.taxCategory, amountMinor: entry.amountMinor, taxMinor: entry.taxMinor,
-        rate: entry.rate as string | null, jurisdiction: entry.jurisdiction as string | null, taxability: entry.taxability as PhisTaxability };
+        rate: entry.rate as string | null, jurisdiction: entry.jurisdiction as string | null, taxability: entry.taxability as PhisTaxability,
+        ...(label !== null ? { label: label as string } : {}) };
     });
   } catch {
     throw new PhisTaxError("provider_unavailable", "The tax service answered lines Core did not ask about.");

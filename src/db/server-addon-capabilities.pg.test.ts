@@ -181,12 +181,13 @@ describe("where an Add-on's bytes go", () => {
     );
   });
 
-  function storage() {
+  function storage(unauthenticated = false) {
     return buildPhisAddonStorageCapability({
       addonId: ADDON_ID,
       siteId: site.id,
       siteKey: site.key,
       readMaxObjectBytes: async () => 64,
+      unauthenticated,
     });
   }
 
@@ -230,6 +231,18 @@ describe("where an Add-on's bytes go", () => {
     expect(await store.get("nothing/here")).toBeNull();
     expect(await store.head("nothing/here")).toBeNull();
     expect(await store.remove("nothing/here")).toBe(false);
+  });
+
+  it("hands out no signed download address where the storage cannot presign, after checking the ask and the key", async () => {
+    const store = storage();
+    await store.put({ key: "release/app.dmg", ...sending(new Uint8Array([1, 2, 3])), contentType: "application/octet-stream" });
+    // The Local storage presigns nothing; the Add-on streams from `get` through its own route.
+    expect(await store.signedDownloadUrl({ key: "release/app.dmg", expiresInSeconds: 600, disposition: "attachment", filename: "App.dmg" })).toBeNull();
+    expect(await store.signedDownloadUrl({ key: "release/missing.dmg", expiresInSeconds: 600 })).toBeNull();
+    await expect(store.signedDownloadUrl({ key: "release/app.dmg", expiresInSeconds: 30 })).rejects.toThrow(/expiresInSeconds/u);
+    await expect(store.signedDownloadUrl({ key: "release/app.dmg", expiresInSeconds: 600, disposition: "download" as never })).rejects.toThrow(/disposition/u);
+    await expect(store.signedDownloadUrl({ key: "../escape", expiresInSeconds: 600 })).rejects.toThrow(/not a usable object key/u);
+    await expect(storage(true).signedDownloadUrl({ key: "release/app.dmg", expiresInSeconds: 600 })).rejects.toThrow(/unverified hook/u);
   });
 
   it("removes what it put", async () => {

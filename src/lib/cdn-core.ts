@@ -414,7 +414,7 @@ export function isPhisCdnFileLinked(row: Pick<PhisCdnFileRow, "flags">) {
 }
 
 export function presentPhisCdnFile(row: PhisCdnFileRow, publicBaseUrl: string): PhisCdnFileV1 & {
-  storage: PhisCdnFileStorage; os: number; arch: number;
+  storage: PhisCdnFileStorage; os: number; arch: number; flags: number;
 } {
   const linked = isPhisCdnFileLinked(row);
   if (linked && !row.source_url) {
@@ -433,6 +433,8 @@ export function presentPhisCdnFile(row: PhisCdnFileRow, publicBaseUrl: string): 
     storage: linked ? "link" : "cdn",
     os: readPhisCdnFileOs(row.flags),
     arch: readPhisCdnFileArch(row.flags),
+    // `PhisCdnFileFlag`: Core sets none -- `Private` is reserved for a later, opt-in tier, and every file is public.
+    flags: 0,
   };
 }
 

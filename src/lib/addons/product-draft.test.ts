@@ -22,6 +22,19 @@ describe("a product's id and key", () => {
     expect(isPhisProductKey("Pro")).toBe(false);
     expect(isPhisProductKey("")).toBe(false);
   });
+
+  it("holds a whole id within PHIS_PRODUCT_ID_MAX, whatever its halves allow", () => {
+    const key = "a".repeat(96);
+    const supplier = (length: number) => `@acme/${"s".repeat(length - "@acme/".length)}`;
+    expect(isPhisProductId(`${supplier(255 - 1 - 96)}:${key}`)).toBe(true);
+    // Each half within its own bound, together one character too long.
+    expect(isPhisProductId(`${supplier(255 - 96)}:${key}`)).toBe(false);
+    expect(isPhisProductId(`${supplier(255)}:${key}`)).toBe(false);
+    // Such a product is refused when it is registered.
+    expect(() => normalizePhisProductDraft({ ...base, key }, `${supplier(255 - 96)}:${key}` as `@${string}/${string}:${string}`))
+      .toThrow(/at most 255 characters/);
+    expect(normalizePhisProductDraft({ ...base, key }, `${supplier(255 - 1 - 96)}:${key}` as `@${string}/${string}:${string}`).key).toBe(key);
+  });
 });
 
 describe("a product draft", () => {

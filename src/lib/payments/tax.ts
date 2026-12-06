@@ -3,7 +3,8 @@ import type { Pool, PoolClient } from "pg";
 import type {
   PhisPaymentAddition, PhisPaymentMoney, PhisPaymentPricing, PhisPaymentPricingBasis, PhisPaymentStatedTaxes,
 } from "@phis/contracts/payments";
-import type { PhisTaxCalculation, PhisTaxProviderV1, PhisTaxTransaction } from "@phis/contracts/taxes";
+import { PhisTaxCalculationFlag, type PhisTaxCalculation, type PhisTaxProviderV1, type PhisTaxTransaction } from "@phis/contracts/taxes";
+import { PHIS_PAYMENT_REVERSE_CHARGE_DISCOUNT } from "../constants/payments.ts";
 import { readPhisTaxGrant, readPhisTaxProfile } from "../../db/taxes.mts";
 import { findPhisTaxRecordOperation, readPhisTaxCalculation } from "../../db/tax-ledger.mts";
 import { listPhisPaymentOperations, listPhisPaymentRefunds, readPhisPayment, writePhisPayment, writePhisPaymentRefund } from "../../db/payments.mts";
@@ -62,12 +63,28 @@ export async function checkPhisStatedCalculation(db: Db, scope: PhisPaymentScope
   if (Date.parse(stored.record.expiresAt) <= input.now.getTime()) throw expired("The stated calculation has expired.");
   if (await findPhisTaxRecordOperation(db, stored.record.id)) throw expired("The stated calculation is recorded already.");
   const asked = stored.request;
+  // The reserved reverse-charge discount is no discount the calculation was asked for: it states the calculation's own reduction.
+  const reverseCharge = pricing.discounts.find(discount => discount.reference === PHIS_PAYMENT_REVERSE_CHARGE_DISCOUNT) ?? null;
+  const discounts = pricing.discounts.filter(discount => discount !== reverseCharge);
   if (asked.currency !== amount.currency || asked.basis !== pricing.basis || asked.businessTaxIds !== pricing.taxes.businessTaxIds
     || !isDeepStrictEqual(asked.lineItems, pricing.lineItems) || !isDeepStrictEqual(asked.shipping, pricing.shipping)
-    || !isDeepStrictEqual(asked.discounts, pricing.discounts) || !isDeepStrictEqual(asked.customer, pricing.customer)) {
+    || !isDeepStrictEqual(asked.discounts, discounts) || !isDeepStrictEqual(asked.customer, pricing.customer)) {
     throw mismatch("The stated calculation was made for other lines, shipping, discounts, basis, currency, customer or tax id handling.");
   }
   if (stored.record.base.minor !== amount.minor) throw mismatch("amount is not the stated calculation's base.");
+  /*
+   * Under `final` a reverse-charged line costs its gross less its tax share (design/TAXES.md section 20, decision 12):
+   * the discount states exactly what the calculation took off -- the lines, shipping and other discounts less the
+   * base -- and only where the calculation reverse-charged under `final`. Without it the base is the lines' sum.
+   */
+  if (reverseCharge) {
+    const gross = pricing.lineItems.reduce((sum, line) => sum + BigInt(line.quantity) * BigInt(line.unitMinor), BigInt(pricing.shipping?.minor ?? "0"))
+      - discounts.reduce((sum, discount) => sum + BigInt(discount.minor), BigInt(0));
+    if (pricing.basis !== "final" || (stored.record.flags & PhisTaxCalculationFlag.ReverseCharge) === 0 || reverseCharge.minor === "0"
+      || (gross - BigInt(stored.record.base.minor)).toString() !== reverseCharge.minor) {
+      throw mismatch("The reverse-charge discount is not what the stated calculation reverse-charged.");
+    }
+  }
   return stored.record;
 }
 
