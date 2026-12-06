@@ -4,10 +4,13 @@
     wix build windows\phis.wxs -arch x64 -d Version=<package.json version> -d LayoutDir=<out>\layout -o phis-<version>-x64.msi
 
   It installs the layout the script assembles into %ProgramFiles%\phis, per machine, and puts that directory
-  on the system PATH, where phis.cmd sits. Nothing else: `phis install` from an elevated prompt sets up the
-  stage under %ProgramData%\phis and its service. Uninstalling removes the program files and the PATH entry
-  only; %ProgramData%\phis, which holds the stages, their secrets, logs and media, is never authored here
-  and stays.
+  on the system PATH, where phis.cmd sits. `phis install` from an elevated prompt sets up the stage under
+  %ProgramData%\phis and its service. Uninstalling removes the program files and the PATH entry only;
+  %ProgramData%\phis, which holds the stages, their secrets, logs and media, is never authored here and stays.
+
+  The one thing the MSI does to the stages: their services (`phis-<stage>`), which hold node\node.exe and the
+  server's files open while they run, are stopped before files are replaced or removed and the ones that ran
+  are started again after an install or upgrade (windows\phis-services.ps1, see the sequence below).
 
   No UI: there is nothing to choose. Started by double-click, Windows Installer shows its basic progress
   dialog and asks for elevation.
@@ -31,8 +34,65 @@
       A newer version replaces an older one; an older one is refused while a newer one is installed. A rebuild
       of the installed version replaces it too, rather than landing beside it with a product code of its own.
     -->
-    <MajorUpgrade AllowSameVersionUpgrades="yes" DowngradeErrorMessage="A newer version of phis is already installed. Uninstall it first to install this older version." />
+    <!--
+      The old version is removed inside this installation's transaction (afterInstallInitialize), after the
+      stage services are stopped and before the new files go in; a failed upgrade restores it.
+    -->
+    <MajorUpgrade
+      Schedule="afterInstallInitialize"
+      AllowSameVersionUpgrades="yes"
+      DowngradeErrorMessage="A newer version of phis is already installed. Uninstall it first to install this older version." />
     <MediaTemplate EmbedCab="yes" />
+
+    <!--
+      Windows Installer's Restart Manager would look for the files in use before the services are stopped,
+      find the stages' node.exe and offer to close it or to restart Windows. The custom actions below stop
+      what holds the files, so it is turned off.
+    -->
+    <Property Id="MSIRESTARTMANAGERCONTROL" Value="Disable" />
+
+    <!--
+      The stage services around the files, by windows\phis-services.ps1, carried in this MSI as one
+      powershell -EncodedCommand per mode (PhisServices*Command, the fragment the packaging script generates)
+      and run hidden by WixQuietExec, deferred, as LocalSystem. Its output goes into the installer's log.
+
+        RollbackStartPhisServices  rollback of the stop: a failed install, upgrade or uninstall starts again
+                                   what was stopped, on the files the rollback restored
+        StopPhisServices           before RemoveExistingProducts and before any file changes: stops every
+                                   running stage service and records it (HKLM\SOFTWARE\Phisys\phis\Installer).
+                                   A service that does not stop within 60 s fails the install, which then
+                                   rolls back, with the service named in the log: files it holds cannot be
+                                   replaced without a restart of Windows.
+        StartPhisServices          install, upgrade, repair: starts the recorded services on the new files.
+                                   One that does not start is a warning in the log, not a failure.
+        DisablePhisServices        plain uninstall: every stage service set to Disabled; they stay
+                                   registered with their stages, whose node.exe is gone; `phis install` after
+                                   a new install enables and starts the stage's service again.
+
+      NOT UPGRADINGPRODUCTCODE: an old version removed by an upgrade runs none of them; the upgrading
+      installation has stopped the services already and starts them when its files are in place.
+    -->
+    <PropertyRef Id="PhisServicesStopCommand" />
+    <SetProperty Id="RollbackStartPhisServices" Sequence="execute" Before="RollbackStartPhisServices" Condition="NOT UPGRADINGPRODUCTCODE"
+      Value="&quot;[System64Folder]WindowsPowerShell\v1.0\powershell.exe&quot; -NoLogo -NoProfile -NonInteractive -ExecutionPolicy Bypass -EncodedCommand [PhisServicesStartCommand]" />
+    <SetProperty Id="StopPhisServices" Sequence="execute" Before="StopPhisServices" Condition="NOT UPGRADINGPRODUCTCODE"
+      Value="&quot;[System64Folder]WindowsPowerShell\v1.0\powershell.exe&quot; -NoLogo -NoProfile -NonInteractive -ExecutionPolicy Bypass -EncodedCommand [PhisServicesStopCommand]" />
+    <SetProperty Id="StartPhisServices" Sequence="execute" Before="StartPhisServices" Condition="NOT UPGRADINGPRODUCTCODE AND NOT (REMOVE~=&quot;ALL&quot;)"
+      Value="&quot;[System64Folder]WindowsPowerShell\v1.0\powershell.exe&quot; -NoLogo -NoProfile -NonInteractive -ExecutionPolicy Bypass -EncodedCommand [PhisServicesStartCommand]" />
+    <SetProperty Id="DisablePhisServices" Sequence="execute" Before="DisablePhisServices" Condition="NOT UPGRADINGPRODUCTCODE AND REMOVE~=&quot;ALL&quot;"
+      Value="&quot;[System64Folder]WindowsPowerShell\v1.0\powershell.exe&quot; -NoLogo -NoProfile -NonInteractive -ExecutionPolicy Bypass -EncodedCommand [PhisServicesUninstallCommand]" />
+
+    <CustomAction Id="RollbackStartPhisServices" BinaryRef="Wix4UtilCA_X64" DllEntry="WixQuietExec" Execute="rollback" Impersonate="no" Return="ignore" HideTarget="yes" />
+    <CustomAction Id="StopPhisServices" BinaryRef="Wix4UtilCA_X64" DllEntry="WixQuietExec" Execute="deferred" Impersonate="no" Return="check" HideTarget="yes" />
+    <CustomAction Id="StartPhisServices" BinaryRef="Wix4UtilCA_X64" DllEntry="WixQuietExec" Execute="deferred" Impersonate="no" Return="ignore" HideTarget="yes" />
+    <CustomAction Id="DisablePhisServices" BinaryRef="Wix4UtilCA_X64" DllEntry="WixQuietExec" Execute="deferred" Impersonate="no" Return="ignore" HideTarget="yes" />
+
+    <InstallExecuteSequence>
+      <Custom Action="RollbackStartPhisServices" Before="StopPhisServices" Condition="NOT UPGRADINGPRODUCTCODE" />
+      <Custom Action="StopPhisServices" Before="RemoveExistingProducts" Condition="NOT UPGRADINGPRODUCTCODE" />
+      <Custom Action="StartPhisServices" Before="InstallFinalize" Condition="NOT UPGRADINGPRODUCTCODE AND NOT (REMOVE~=&quot;ALL&quot;)" />
+      <Custom Action="DisablePhisServices" Before="InstallFinalize" Condition="NOT UPGRADINGPRODUCTCODE AND REMOVE~=&quot;ALL&quot;" />
+    </InstallExecuteSequence>
 
     <!-- Programs and Features. -->
     <Property Id="ARPURLINFOABOUT" Value="https://github.com/phis-dev/phis-server" />

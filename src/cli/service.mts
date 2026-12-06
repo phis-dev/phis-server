@@ -309,8 +309,9 @@ export function readPhiStageSharedDirectories(
  * an elevated prompt; WinSW's refusal says so.
  *
  * WinSW 2 has no `refresh`: an installed service reads its XML again at every start, which covers all of it
- * but what the service manager keeps -- of that, phis changes only the account, which `sc.exe config` sets
- * on a service installed before it ran as one. The stage root is closed to SYSTEM and the Administrators
+ * but what the service manager keeps -- of that, phis sets two with `sc.exe config` on a service already
+ * installed: the account, for one installed before it ran as one, and the start type `auto`, for one an
+ * uninstall of the MSI disabled (`windows/phis-services.ps1`). The stage root is closed to SYSTEM and the Administrators
  * before its `.env` is written; the account's access rules (`windows-acl.mts`) are applied after `install`,
  * once the account exists, and before the service starts.
  */
@@ -388,7 +389,7 @@ export function createPhiWinswServiceManager(options: {
       }
       const account = resolvePhiWindowsServiceAccount(name);
       const steps = [closing, before.installed
-        ? runPhiCheckedCommand(runner, "sc.exe", ["config", name, "obj=", `${account.domain}\\${account.user}`])
+        ? runPhiCheckedCommand(runner, "sc.exe", ["config", name, "obj=", `${account.domain}\\${account.user}`, "start=", "auto"])
         : runPhiCheckedCommand(runner, paths.executable, ["install"])];
       for (const args of planPhiWindowsStageAcls({
         serviceName: name,

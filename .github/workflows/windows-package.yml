@@ -1,0 +1,203 @@
+name: Windows package
+
+# The Windows Installer package: built once with `scripts/build-windows-package.mjs --msi`, then installed,
+# set up, upgraded and uninstalled on a fresh runner. `release.yml` calls it for a release and attaches the
+# MSI; it can also be run by hand on any branch.
+on:
+  workflow_call:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    runs-on: windows-latest
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v5
+
+      - uses: actions/setup-node@v5
+        with:
+          # As release.yml: the latest 24, which `engines` requires (24.21 or later).
+          node-version: 24
+
+      - uses: pnpm/action-setup@v4
+        with:
+          version: 11
+
+      # WiX v5 is a .NET tool. The SDK is set up explicitly rather than taken from whatever the image has.
+      - uses: actions/setup-dotnet@v4
+        with:
+          dotnet-version: 8.0.x
+
+      - name: Install WiX
+        run: dotnet tool install --global wix --version 5.0.2
+
+      # One call: the checkout copied, installed hoisted, built, laid out, started once, and the MSI built.
+      # The script writes its own workspace settings into the copy, so the checkout needs no install.
+      - name: Build the package
+        run: |
+          node scripts/build-windows-package.mjs --out "$env:RUNNER_TEMP\phis-windows" --msi
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          New-Item -ItemType Directory -Force "$env:RUNNER_TEMP\msi" | Out-Null
+          Move-Item "$env:RUNNER_TEMP\phis-windows\phis-*-x64.msi" "$env:RUNNER_TEMP\msi\"
+
+      # The same layout built into an MSI once more. Every build has a product code of its own, so this one
+      # installs over the first as a major upgrade, which is what the test needs; it is never released.
+      - name: Build a second MSI for the upgrade test
+        run: |
+          node scripts/build-windows-package.mjs --out "$env:RUNNER_TEMP\phis-windows" --msi-only
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          New-Item -ItemType Directory -Force "$env:RUNNER_TEMP\msi-upgrade" | Out-Null
+          Move-Item "$env:RUNNER_TEMP\phis-windows\phis-*-x64.msi" "$env:RUNNER_TEMP\msi-upgrade\"
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: windows-msi
+          path: ${{ runner.temp }}/msi/*.msi
+          if-no-files-found: error
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: windows-msi-upgrade-test
+          path: ${{ runner.temp }}/msi-upgrade/*.msi
+          if-no-files-found: error
+          retention-days: 7
+
+  # Install, `phis install`, upgrade and uninstall on a runner the build never touched. The runner runs
+  # elevated, as an operator's prompt for msiexec and `phis install` must be.
+  test:
+    needs: build
+    runs-on: windows-latest
+    timeout-minutes: 30
+    env:
+      STAGE: C:\ProgramData\phis\stages\prod
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: windows-msi
+          path: ${{ runner.temp }}/msi
+
+      - uses: actions/download-artifact@v4
+        with:
+          name: windows-msi-upgrade-test
+          path: ${{ runner.temp }}/msi-upgrade
+
+      - name: Install the MSI
+        run: |
+          # The installer's logs, for this step and the next ones; uploaded when the job fails.
+          $env:LOGS = "$env:RUNNER_TEMP\msi-logs"
+          "LOGS=$env:LOGS" >> $env:GITHUB_ENV
+          New-Item -ItemType Directory -Force $env:LOGS | Out-Null
+          $msi = (Get-Item "$env:RUNNER_TEMP\msi\phis-*-x64.msi").FullName
+          $run = Start-Process msiexec.exe -Wait -PassThru -ArgumentList @('/i', "`"$msi`"", '/qn', '/norestart', '/l*v', "`"$env:LOGS\install.log`"")
+          if ($run.ExitCode -ne 0) { throw "msiexec /i exited with $($run.ExitCode)" }
+          if (-not (Test-Path "$env:ProgramFiles\phis\node\node.exe")) { throw "nothing in $env:ProgramFiles\phis" }
+
+      # A step's PATH is the one the runner started with; a new shell reads the system PATH the MSI changed.
+      - name: phis --version from a new shell
+        run: |
+          $env:Path = [Environment]::GetEnvironmentVariable('Path', 'Machine') + ';' + [Environment]::GetEnvironmentVariable('Path', 'User')
+          (Get-Command phis).Source
+          phis --version
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+
+      # The image has PostgreSQL installed, its service stopped and disabled; PGBIN names its bin directory,
+      # and the superuser is postgres with the password root (actions/runner-images, Install-PostgreSQL.ps1).
+      - name: Start PostgreSQL
+        run: |
+          if (-not $env:PGBIN) { throw 'PGBIN is not set; the runner image has no PostgreSQL where expected' }
+          $service = Get-Service -Name 'postgresql*' | Select-Object -First 1
+          Set-Service -Name $service.Name -StartupType Manual
+          Start-Service -Name $service.Name
+          for ($i = 0; $i -lt 30; $i++) {
+            & "$env:PGBIN\pg_isready.exe" -h 127.0.0.1 -p 5432
+            if ($LASTEXITCODE -eq 0) { exit 0 }
+            Start-Sleep -Seconds 2
+          }
+          throw "PostgreSQL ($($service.Name)) does not answer on 127.0.0.1:5432"
+
+      # Every answer as a flag: the full mode asks nothing without a terminal, and checks itself that the
+      # server answers /operator/login once the service runs.
+      - name: phis install
+        run: |
+          $env:Path = [Environment]::GetEnvironmentVariable('Path', 'Machine') + ';' + [Environment]::GetEnvironmentVariable('Path', 'User')
+          $password = [Convert]::ToBase64String([Security.Cryptography.RandomNumberGenerator]::GetBytes(18))
+          phis install --mode full --admin-uri "postgres://postgres:root@127.0.0.1:5432/postgres" `
+            --operator-email operator@example.com --operator-password $password
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+
+      - name: Check the service, the server and the stage's access rules
+        run: |
+          $service = Get-CimInstance Win32_Service -Filter "Name='phis-prod'"
+          if (-not $service) { throw 'no service phis-prod' }
+          $service | Format-List Name, State, StartMode, StartName, PathName, ProcessId
+          if ($service.State -ne 'Running') { throw "phis-prod is $($service.State)" }
+          if ($service.StartName -ne 'NT SERVICE\phis-prod') { throw "phis-prod runs as $($service.StartName)" }
+          $port = (Select-String -LiteralPath "$env:STAGE\.env" -Pattern '^PORT=(\d+)').Matches[0].Groups[1].Value
+          $response = Invoke-WebRequest "http://127.0.0.1:$port/operator/login" -MaximumRedirection 0 -SkipHttpErrorCheck
+          "HTTP $($response.StatusCode) on port $port"
+          if ($response.StatusCode -ge 500) { throw "the server answered $($response.StatusCode)" }
+          $acl = icacls "$env:STAGE\.env"
+          $acl
+          if ($acl -match 'BUILTIN\\Users|Everyone|Authenticated Users') { throw '.env is readable beyond the service and the administrators' }
+          if (-not ($acl -match 'NT SERVICE\\phis-prod')) { throw '.env does not name the service account' }
+          "PHIS_PROD_PID=$($service.ProcessId)" >> $env:GITHUB_ENV
+          "PHIS_PROD_PORT=$port" >> $env:GITHUB_ENV
+
+      # The MSI's custom actions (windows/phis-services.ps1) stop the running service before the old
+      # version's files go and start it again on the new ones; no restart of Windows is asked for.
+      - name: Upgrade with the second MSI
+        run: |
+          $msi = (Get-Item "$env:RUNNER_TEMP\msi-upgrade\phis-*-x64.msi").FullName
+          $run = Start-Process msiexec.exe -Wait -PassThru -ArgumentList @('/i', "`"$msi`"", '/qn', '/norestart', '/l*v', "`"$env:LOGS\upgrade.log`"")
+          if ($run.ExitCode -ne 0) { throw "msiexec /i (upgrade) exited with $($run.ExitCode)" }
+          # The script's own lines, as WixQuietExec puts its output into the log; the service's new process
+          # below is the proof, these say which action did it.
+          Select-String -LiteralPath "$env:LOGS\upgrade.log" -Pattern 'phis services:|StopPhisServices|StartPhisServices|RemoveExistingProducts' |
+            ForEach-Object { $_.Line }
+          $service = Get-CimInstance Win32_Service -Filter "Name='phis-prod'"
+          $service | Format-List Name, State, StartMode, ProcessId
+          if ($service.State -ne 'Running') { throw "phis-prod is $($service.State) after the upgrade" }
+          if ($service.ProcessId -eq [int]$env:PHIS_PROD_PID) { throw 'phis-prod was not restarted' }
+          if (Test-Path 'HKLM:\SOFTWARE\Phisys\phis\Installer') { throw 'the restart record was left behind' }
+          $deadline = (Get-Date).AddSeconds(60)
+          do {
+            try {
+              $response = Invoke-WebRequest "http://127.0.0.1:$env:PHIS_PROD_PORT/operator/login" -MaximumRedirection 0 -SkipHttpErrorCheck
+              if ($response.StatusCode -lt 500) { "HTTP $($response.StatusCode) after the upgrade"; exit 0 }
+            } catch { Start-Sleep -Seconds 2 }
+          } while ((Get-Date) -lt $deadline)
+          throw 'the server does not answer after the upgrade'
+
+      # A plain uninstall stops the service and leaves it registered, disabled; the stages stay.
+      - name: Uninstall
+        run: |
+          $msi = (Get-Item "$env:RUNNER_TEMP\msi-upgrade\phis-*-x64.msi").FullName
+          $run = Start-Process msiexec.exe -Wait -PassThru -ArgumentList @('/x', "`"$msi`"", '/qn', '/norestart', '/l*v', "`"$env:LOGS\uninstall.log`"")
+          if ($run.ExitCode -ne 0) { throw "msiexec /x exited with $($run.ExitCode)" }
+          if (Test-Path "$env:ProgramFiles\phis\node\node.exe") { throw "$env:ProgramFiles\phis is still there" }
+          if (-not (Test-Path "$env:STAGE\.env")) { throw "$env:STAGE is gone" }
+          if ([Environment]::GetEnvironmentVariable('Path', 'Machine') -match [regex]::Escape("$env:ProgramFiles\phis")) { throw 'the PATH entry is still there' }
+          $service = Get-CimInstance Win32_Service -Filter "Name='phis-prod'"
+          $service | Format-List Name, State, StartMode
+          if (-not $service) { throw 'the uninstall removed the service; it should stay with its stage' }
+          if ($service.State -ne 'Stopped' -or $service.StartMode -ne 'Disabled') { throw "phis-prod is $($service.State), $($service.StartMode)" }
+
+      - name: Collect the logs
+        if: failure()
+        run: |
+          New-Item -ItemType Directory -Force "$env:LOGS\phis" | Out-Null
+          Copy-Item -Recurse -Force -ErrorAction Continue C:\ProgramData\phis\logs\* "$env:LOGS\phis\"
+          Copy-Item -Force -ErrorAction Continue "$env:STAGE\service\*.log" "$env:LOGS\phis\"
+          Get-WinEvent -FilterHashtable @{ LogName = 'System'; ProviderName = 'Service Control Manager' } -MaxEvents 200 -ErrorAction Continue |
+            Format-List TimeCreated, Id, LevelDisplayName, Message | Out-File "$env:LOGS\service-control-manager.txt"
+          exit 0
+
+      - uses: actions/upload-artifact@v4
+        if: failure()
+        with:
+          name: windows-test-logs
+          path: ${{ runner.temp }}/msi-logs
+          if-no-files-found: ignore

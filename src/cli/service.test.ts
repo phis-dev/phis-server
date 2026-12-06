@@ -205,7 +205,7 @@ describe("WinSW", () => {
       closing,
       envWrite,
       `${serviceExe} status`,
-      "sc.exe config phis-prod obj= NT SERVICE\\phis-prod",
+      "sc.exe config phis-prod obj= NT SERVICE\\phis-prod start= auto",
       ...icacls,
       `${serviceExe} restart`,
     ]);

@@ -322,6 +322,8 @@ node scripts/build-windows-package.mjs --out C:\phis-win --msi
 `wix` is taken from `PHIS_WIX`, the PATH, or `%USERPROFILE%\.dotnet\tools`; a user-local SDK in
 `%LOCALAPPDATA%\dotnet` is passed to it as `DOTNET_ROOT`. Without `--msi` the MSI is built when WiX is found
 and left out with a note when it is not; `--msi` makes a missing WiX an error, `--no-msi` skips it.
+`--msi-only` builds just the MSI again from `<out>\layout`. The WiX Util extension the custom actions come
+from is fetched once into `<out>\.wix\extensions` (`wix extension add`).
 
 The MSI is per machine and x64 and has no dialogs (there is nothing to choose): it installs the layout into
 `%ProgramFiles%\phis` and adds that directory to the system PATH, nothing else. A newer MSI replaces an
@@ -329,6 +331,21 @@ installed older one (`MajorUpgrade`, by the fixed `UpgradeCode` in `phis.wxs`, w
 older one is refused while a newer one is installed. Uninstalling removes the program files and the PATH entry
 and never touches `%ProgramData%\phis` -- the stages, their keys, logs and media stay; to remove a stage and
 its service, run `phis stage remove` before uninstalling.
+
+The stages' services (`phis-<stage>`) hold `node\node.exe` and the server's files open while they run, so
+the MSI handles them around its files ([`windows/phis-services.ps1`](./windows/phis-services.ps1), carried in
+the MSI and run as hidden custom actions; Windows Installer's Restart Manager is turned off for it):
+
+- Install, upgrade or repair: every running stage service is stopped before a file is replaced, and exactly
+  those are started again once the new files are in place. A service that does not stop within 60 s fails
+  the installation, which rolls back and starts what it stopped; the installer's log (`msiexec /l*v`) names
+  the service. A service that does not start again is a warning in that log, not a failure.
+- Uninstall: the services are stopped and set to Disabled, since their `node.exe` is gone; they stay
+  registered with their stages. `phis stage remove` removes a stage with its service; after a new install,
+  `phis install` enables and starts the stage's service again.
+
+A service counts as a stage's when its name is `phis-<stage>` and its program is the WinSW copy in
+`%ProgramData%\phis\stages\<stage>\service`; no other service is touched.
 
 Installing, from an elevated prompt (or by double-click, which asks for elevation):
 
@@ -345,10 +362,15 @@ phis install                  # or: phis install --mode browser
 
 which writes `%ProgramData%\phis\stages\prod` (`.env`, keys, `config\phis-config.json` linked to the
 package's), installs and starts the service `phis-prod` and sets the access rules described under
-[Running](#running). An upgrade is the next MSI over the installed one, then `phis install` again, which
-restarts the service on the new files. The MSI does not know the stages' services, which hold `node\node.exe`
-and the server's files open while they run: stop them first (`Stop-Service phis-*`), or Windows Installer
-asks to close them or to restart Windows.
+[Running](#running). An upgrade is the next MSI over the installed one: it stops the running stage services
+and starts them again on the new files, as above. `phis install` again afterwards applies what the release
+changes in the stage (its service definition, the schema) and restarts the service once more.
+
+`.github/workflows/windows-package.yml` builds the MSI on `windows-latest` and tests it on a fresh runner:
+install, `phis --version` from the new PATH, `phis install --mode full` against the runner's PostgreSQL, the
+service account and the `.env` access rules, an upgrade with a second build of the same layout
+(`--msi-only`), and an uninstall that leaves `%ProgramData%\phis`. A release runs it and attaches the MSI to
+the GitHub release.
 
 ## Stability
 

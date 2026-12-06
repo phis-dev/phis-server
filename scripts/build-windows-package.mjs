@@ -4,6 +4,7 @@
  * MSI installs into `%ProgramFiles%\phis`.
  *
  *   node scripts/build-windows-package.mjs [--out <dir>] [--skip-build] [--no-verify] [--msi | --no-msi]
+ *   node scripts/build-windows-package.mjs --out <dir> --msi-only
  *
  * The layout (`<out>\layout`):
  *
@@ -26,7 +27,10 @@
  * port with a scratch stage, until it answers HTTP.
  *
  * Last, the MSI: `windows\phis.wxs` built with WiX v5 into `<out>\phis-<version>-x64.msi`, the version
- * from package.json. It is built when `wix` is found (`PHIS_WIX`, the PATH, or `%USERPROFILE%\.dotnet\tools`,
+ * from package.json, together with the fragment that carries `windows\phis-services.ps1` into it
+ * (`scripts/windows-msi-services.mjs`) and the WiX Util extension, which `wix extension add` fetches into
+ * `<out>\.wix\extensions` once. `--msi-only` builds just the MSI again from `<out>\layout`; each build has a
+ * product code of its own, so a second one installs over the first as an upgrade. The MSI is built when `wix` is found (`PHIS_WIX`, the PATH, or `%USERPROFILE%\.dotnet\tools`,
  * where `dotnet tool install --global wix --version 5.0.2` puts it); `--msi` requires it and fails naming
  * what is missing, `--no-msi` leaves it out. WiX runs on .NET: a user-local SDK in `%LOCALAPPDATA%\dotnet`
  * (dotnet-install.ps1) is passed to it as `DOTNET_ROOT` when no `dotnet` is on the PATH.
@@ -54,6 +58,8 @@ import path from "node:path";
 import process from "node:process";
 import { fileURLToPath } from "node:url";
 
+import { renderPhisServicesFragment } from "./windows-msi-services.mjs";
+
 const NODE = {
   version: "24.23.0",
   sha256: "7f8cb5585b380e593928948c25f94dedea987f5f5a8d51fbbf3b2a1511cc8772",
@@ -65,6 +71,8 @@ const WINSW = {
 };
 const NODE_ZIP = `node-v${NODE.version}-win-x64`;
 const NODE_URL = `https://nodejs.org/dist/v${NODE.version}/${NODE_ZIP}.zip`;
+/** The WiX extension the MSI's custom actions come from (`WixQuietExec`), at the version of WiX itself. */
+const WIX_UTIL_EXTENSION = { id: "WixToolset.Util.wixext", version: "5.0.2" };
 const WINSW_URL = `https://github.com/winsw/winsw/releases/download/v${WINSW.version}/WinSW-x64.exe`;
 /** Where the MSI puts the layout, for the path length check. */
 const INSTALL_PREFIX = "C:\\Program Files\\phis\\";
@@ -75,7 +83,7 @@ const repoRoot = path.resolve(path.dirname(fileURLToPath(import.meta.url)), ".."
 
 function parseArgs(argv) {
   // msi: "auto" builds it when WiX is found, "require" fails without it, "skip" leaves it out.
-  const options = { out: path.join(tmpdir(), "phis-windows"), build: true, verify: true, msi: "auto" };
+  const options = { out: path.join(tmpdir(), "phis-windows"), build: true, verify: true, msi: "auto", msiOnly: false };
   for (let index = 0; index < argv.length; index += 1) {
     const arg = argv[index];
     if (arg === "--out") options.out = path.resolve(argv[++index] ?? "");
@@ -83,7 +91,12 @@ function parseArgs(argv) {
     else if (arg === "--no-verify") options.verify = false;
     else if (arg === "--msi") options.msi = "require";
     else if (arg === "--no-msi") options.msi = "skip";
+    else if (arg === "--msi-only") options.msiOnly = true;
     else throw new Error(`unknown argument ${arg}`);
+  }
+  if (options.msiOnly) {
+    if (options.msi === "skip") throw new Error("--msi-only and --no-msi contradict each other");
+    options.msi = "require";
   }
   return options;
 }
@@ -460,21 +473,38 @@ function resolveWix(options, version) {
   return { executable, env, version: wixVersion };
 }
 
-/** `windows\phis.wxs` built into `<out>\phis-<version>-x64.msi`, the layout harvested as it is. */
+/**
+ * The WiX Util extension in `<out>\.wix\extensions`, where `wix` looks first when run in `<out>`: fetched from
+ * NuGet by `wix extension add` when it is not there yet, and kept for the next build.
+ */
+function ensureWixExtension(wix, out) {
+  if (existsSync(path.join(out, ".wix", "extensions", WIX_UTIL_EXTENSION.id, WIX_UTIL_EXTENSION.version))) return;
+  run(wix.executable, ["extension", "add", `${WIX_UTIL_EXTENSION.id}/${WIX_UTIL_EXTENSION.version}`], { env: wix.env, cwd: out });
+}
+
+/**
+ * `windows\phis.wxs` built into `<out>\phis-<version>-x64.msi`, the layout harvested as it is, with the
+ * fragment that carries `windows\phis-services.ps1`.
+ */
 function buildMsi(wix, out, layout, version) {
   const msi = path.join(out, `phis-${version}-x64.msi`);
   const intermediate = path.join(out, "wix-obj");
   rmSync(msi, { force: true });
   rmSync(intermediate, { recursive: true, force: true });
+  mkdirSync(intermediate, { recursive: true });
+  ensureWixExtension(wix, out);
+  const services = path.join(intermediate, "phis-services.wxs");
+  writeFileSync(services, renderPhisServicesFragment(readFileSync(path.join(repoRoot, "windows", "phis-services.ps1"), "utf8")));
   run(wix.executable, [
-    "build", path.join(repoRoot, "windows", "phis.wxs"),
+    "build", path.join(repoRoot, "windows", "phis.wxs"), services,
+    "-ext", WIX_UTIL_EXTENSION.id,
     "-arch", "x64",
     "-d", `Version=${version}`,
     "-d", `LayoutDir=${layout}`,
     "-intermediatefolder", intermediate,
     "-pdbtype", "none",
     "-o", msi,
-  ], { env: wix.env });
+  ], { env: wix.env, cwd: out });
   rmSync(intermediate, { recursive: true, force: true });
   log(`MSI ${msi}: ${(lstatSync(msi).size / 1024 / 1024).toFixed(1)} MiB`);
   return msi;
@@ -488,6 +518,11 @@ async function main() {
   const { version } = JSON.parse(readFileSync(path.join(repoRoot, "package.json"), "utf8"));
   log(`phis ${version} into ${options.out}`);
   const wix = resolveWix(options, version);
+  if (options.msiOnly) {
+    if (!existsSync(path.join(layout, "phis.cmd"))) throw new Error(`--msi-only needs the layout ${layout} of an earlier run`);
+    buildMsi(wix, options.out, layout, version);
+    return;
+  }
 
   if (options.build) build(source);
   assemble(source, layout);

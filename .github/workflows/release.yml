@@ -23,7 +23,8 @@ permissions:
 # `@phis/server` is no runtime that starts once installed -- a stage is set up by `phis` (or phis-host)
 # around it, with its unit, its configuration and its proxy -- and a registry publish is the one step
 # nothing undoes. `package:dist` still assembles the npm tarball, so publishing it later is a step added
-# here, not a build to write.
+# here, not a build to write. The Windows Installer package (windows-package.yml) is built and tested beside
+# them and attached to the same release; it goes to no repository.
 env:
   # The distributions the package is published for. One binary per architecture serves both: it is built
   # on Ubuntu 24.04, whose glibc is the older of the two, and its shared-library dependencies are
@@ -171,8 +172,11 @@ jobs:
   # Signs each `.changes` with the build signer and uploads it through the repository server's own
   # path: copied into `/srv/aptly/incoming/<pipeline id>/`, then taken in by `phi-aptly-publish`, which
   # refuses an unsigned upload. One pipeline id per distribution, carrying both architectures.
+  # On a tag it also waits for the Windows package's test, so a failed MSI publishes nothing; a stable
+  # publish (workflow_dispatch) skips that job, and a skipped job does not hold it back.
   publish:
-    needs: build
+    needs: [build, windows]
+    if: ${{ !cancelled() && needs.build.result == 'success' && (needs.windows.result == 'success' || needs.windows.result == 'skipped') }}
     runs-on: ubuntu-24.04
     # Holds the signing key and the upload key; nothing else in this repository can read them.
     environment: apt-publish
@@ -223,8 +227,15 @@ jobs:
             ssh $ssh_opts "$remote" sudo /usr/local/sbin/phi-aptly-publish "$CHANNEL" "$dist" "$pipeline" --cleanup
           done
 
+  # The Windows Installer package, built and then installed, set up, upgraded and uninstalled on a fresh
+  # runner (windows-package.yml). Only for the tag's release: a stable publish attaches nothing.
+  windows:
+    needs: check
+    if: github.event_name == 'push'
+    uses: ./.github/workflows/windows-package.yml
+
   release:
-    needs: publish
+    needs: [publish, windows]
     # A stable publish runs on a tag that was released before; the GitHub release already exists.
     if: github.event_name == 'push'
     runs-on: ubuntu-24.04
@@ -235,7 +246,12 @@ jobs:
           path: ${{ runner.temp }}/out
           merge-multiple: true
 
-      - name: Attach the Debian packages to the release
+      - uses: actions/download-artifact@v4
+        with:
+          name: windows-msi
+          path: ${{ runner.temp }}/out
+
+      - name: Attach the Debian packages and the MSI to the release
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
@@ -243,4 +259,4 @@ jobs:
             --repo "$GITHUB_REPOSITORY" \
             --title "$GITHUB_REF_NAME" \
             --generate-notes \
-            "$RUNNER_TEMP"/out/*.deb
+            "$RUNNER_TEMP"/out/*.deb "$RUNNER_TEMP"/out/*.msi
