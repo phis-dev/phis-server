@@ -248,8 +248,19 @@ export function createPhiNpmViewRegistry(options: { cwd: string; timeoutMs?: num
       return value.filter((entry): entry is string => typeof entry === "string");
     },
     async readField(name, version, field) {
-      const output = await view([`${name}@${version}`, field]);
-      return output ? JSON.parse(output) as unknown : undefined;
+      // The whole manifest, then the field: npm 12 answers `--json` as a list of one manifest per matching
+      // version, npm 11 and before as the manifest itself. A manifest is never a list, so that tells them
+      // apart -- asking for the field alone would not, since a field may be a list itself.
+      const output = await view([`${name}@${version}`]);
+      if (!output) return undefined;
+      const parsed = JSON.parse(output) as unknown;
+      const manifest = Array.isArray(parsed) ? parsed.at(-1) : parsed;
+      let value: unknown = manifest;
+      for (const key of field.split(".")) {
+        if (!value || typeof value !== "object" || Array.isArray(value)) return undefined;
+        value = (value as Record<string, unknown>)[key];
+      }
+      return value;
     },
   };
 }
