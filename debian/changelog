@@ -1,3 +1,25 @@
+phis (0.11.0-1) unstable; urgency=medium
+
+  * Built on @phis/contracts 0.11, the stable base: invoices through
+    billing:v1 with a renderer service, settlements, reminders and credit
+    notes; collection on invoice with grace; replaced grants; the deliverer
+    of a product; the Site identity key; signed packages; CDN files page,
+    private files and put; presigned downloads.
+  * Taxes: Liechtenstein beside Switzerland, reuse of a calculation, the
+    admin routes; reminder fees as lines with their own taxability.
+  * Billing files under sites/<site>/billing/<year>/, SVG logos rasterised
+    for the renderer; the Site key uploads-temp is reserved.
+  * Static files precompressed with Brotli and gzip in the release step;
+    nginx, Apache and Caddy snippets serve the precompressed copies.
+  * Caddy as a third web server for phis proxy, phis install and the Site
+    snippets, on Linux and Windows.
+  * phis module writes each Area's Client file as doors: a package's Client
+    code loads only where a rendered page uses it. Run phis module sync on
+    every Site after the upgrade.
+  * Node 26 build line (minimum stays 24.21), Next 16.5, nodemailer 10.
+
+ -- Marius Schumacher <marius.schumacher@phisys.com>  Mon, 07 Dec 2026 08:06:03 +0000
+
 phis (0.10.1-1) unstable; urgency=medium
 
   * phis install on Windows: the stage's config directory is created and
