@@ -26,7 +26,10 @@ import { translateWithCache } from "@/lib/translations";
 
 import { listPhisBillingListeners } from "./capability.ts";
 import { phisBillingDeliveryChannel } from "./delivery-rules.ts";
-import { PHIS_BILLING_REMINDER_FEE_LINE, recordPhisBillingFeeTax, type PhisBillingFeeTax, type PhisBillingFeeTaxer } from "./dunning-tax.ts";
+import {
+  PHIS_BILLING_REMINDER_FEE_LINE, recordPhisBillingFeeTax, reverseOrphanPhisBillingFeeTaxes, reversePhisBillingFeeTax, type PhisBillingFeeTax,
+  type PhisBillingFeeTaxer,
+} from "./dunning-tax.ts";
 import {
   PHIS_BILLING_DUNNING_SUGGESTIONS, PhisBillingDunningFlag, PhisBillingDunningLevelFlag, phisBillingDefaultSettings, phisBillingInterestMinor,
   phisBillingNextDunningStep, phisBillingPaymentCodeForAmount, readPhisBillingSettingsInput, type PhisBillingDunningStep, type PhisBillingSettingsValue,
@@ -200,8 +203,10 @@ function feeOf(settings: PhisStoredBillingSettings, level: number, currency: str
 /**
  * One invoice: judged, and either left, reminded of at the next level, or marked `DunningEnded` -- the write
  * under the invoice's row lock, judged again there. Where the level charges a fee and the Site's fee carries
- * VAT (`FeeTaxable`), the fee's tax is recorded first (`recordPhisBillingFeeTax`, idempotent per invoice and
- * level), since a tax service cannot be asked inside the transaction. Safe to run twice: a level is issued
+ * VAT (`FeeTaxable`), the fee's tax is recorded first (`recordPhisBillingFeeTax`), since a tax service cannot
+ * be asked inside the transaction; where the reminder is then not written -- judged otherwise under the lock,
+ * not issuable, or the write failing -- that tax is reversed in full in the same run, and what cannot be is
+ * reversed by the next run (`reverseOrphanPhisBillingFeeTaxes`): no recorded tax stays without its document. Safe to run twice: a level is issued
  * once (its idempotency key), and the step after it waits for that reminder's own period.
  */
 export async function dunPhisBillingInvoice(siteId: number, invoiceId: string, now: Date, deps: { feeTax?: PhisBillingFeeTaxer; signal?: AbortSignal } = {})
@@ -232,30 +237,53 @@ export async function dunPhisBillingInvoice(siteId: number, invoiceId: string, n
       }
     }
   }
-  return withPoolTransaction(getPool(), async db => {
-    const judged = await judge(db, siteId, invoiceId, now, true);
-    if (!judged) return { outcome: "skipped" as const };
-    const { invoice, reminders, settings, step } = judged;
-    const record = invoice.record;
-    if (step.action === "wait") return { outcome: "waiting" as const };
-    if (step.action === "end") {
-      record.flags |= PhisBillingDocumentFlag.DunningEnded;
-      record.version += 1;
-      await writePhisBillingDocument(db, invoice);
-      await enqueuePhisBillingDocumentChanged(db, invoice, listeners);
-      return { outcome: "ended" as const, documentId: record.id };
-    }
-    // Judged otherwise under the lock than before it (paid, another level, other settings): the next run decides, with the tax recorded.
-    const fee = feeOf(settings, step.level, record.content!.currency);
-    const taxable = fee > BigInt(0) && (settings.dunningFlags & PhisBillingDunningFlag.FeeTaxable) !== 0;
-    if (planned.step.action !== "remind" || planned.step.level !== step.level) return { outcome: "waiting" as const };
-    // A taxable fee of an invoice that recorded tax is charged only with its own recorded tax, for this very amount.
-    if (taxable && record.taxTransactionId !== null && feeTax?.line.amountMinor !== fee.toString()) return { outcome: "waiting" as const };
-    const reminder = await issueReminder(db, { invoice, reminders, level: step.level, settings, now, timeZone: site.timeZone, feeTax: taxable ? feeTax : null });
-    if (!reminder) return { outcome: "skipped" as const };
-    await enqueuePhisBillingDocumentChanged(db, reminder, listeners);
-    return { outcome: "reminded" as const, documentId: reminder.record.id };
-  });
+  let result: { outcome: PhisBillingDunningOutcome; documentId?: string; taxUsed?: boolean };
+  try {
+    result = await withPoolTransaction(getPool(), async db => {
+      const judged = await judge(db, siteId, invoiceId, now, true);
+      if (!judged) return { outcome: "skipped" as const };
+      const { invoice, reminders, settings, step } = judged;
+      const record = invoice.record;
+      if (step.action === "wait") return { outcome: "waiting" as const };
+      if (step.action === "end") {
+        record.flags |= PhisBillingDocumentFlag.DunningEnded;
+        record.version += 1;
+        await writePhisBillingDocument(db, invoice);
+        await enqueuePhisBillingDocumentChanged(db, invoice, listeners);
+        return { outcome: "ended" as const, documentId: record.id };
+      }
+      // Judged otherwise under the lock than before it (paid, another level, other settings): nothing is issued, and a fee tax recorded for it is taken back below.
+      const fee = feeOf(settings, step.level, record.content!.currency);
+      const taxable = fee > BigInt(0) && (settings.dunningFlags & PhisBillingDunningFlag.FeeTaxable) !== 0;
+      if (planned.step.action !== "remind" || planned.step.level !== step.level) return { outcome: "waiting" as const };
+      // A taxable fee of an invoice that recorded tax is charged only with its own recorded tax, for this very amount.
+      if (taxable && record.taxTransactionId !== null && feeTax?.line.amountMinor !== fee.toString()) return { outcome: "waiting" as const };
+      const reminder = await issueReminder(db, { invoice, reminders, level: step.level, settings, now, timeZone: site.timeZone, feeTax: taxable ? feeTax : null });
+      if (!reminder) return { outcome: "skipped" as const };
+      await enqueuePhisBillingDocumentChanged(db, reminder, listeners);
+      return { outcome: "reminded" as const, documentId: reminder.record.id, taxUsed: reminder.record.taxTransactionId !== null };
+    });
+  } catch (error) {
+    await withdrawFeeTax(feeTax, siteId, site.key, deps.signal);
+    throw error;
+  }
+  // Recorded for a reminder that was not written after all: taken back in this run, never left in the ledger.
+  if (!result.taxUsed) await withdrawFeeTax(feeTax, siteId, site.key, deps.signal);
+  return result.documentId === undefined ? { outcome: result.outcome } : { outcome: result.outcome, documentId: result.documentId };
+}
+
+/** Reverses a fee tax this run recorded and did not use; where that fails, the next run's sweep does (logged). */
+async function withdrawFeeTax(feeTax: PhisBillingFeeTax | null, siteId: number, siteKey: string, signal: AbortSignal | undefined) {
+  if (!feeTax) return;
+  try {
+    await reversePhisBillingFeeTax({ siteId, siteKey, consumerAddonId: feeTax.consumerAddonId, transactionId: feeTax.transactionId,
+      signal: signal ?? AbortSignal.timeout(60_000) });
+  } catch (error) {
+    logRuntimeEvent("error", "billing.dunning.fee_tax_reversal_failed", {
+      message: "A reminder fee's tax recorded for a reminder that was not written could not be reversed now; the next run reverses it.",
+      siteKey, error: normalizeLogThrowable(error), meta: { transactionId: feeTax.transactionId },
+    });
+  }
 }
 
 /** The reminder of one level, issued on the merchant's behalf; `null` where the Site cannot issue it now (logged). */
@@ -384,6 +412,9 @@ export async function runPhisBillingDunning(input: { signal: AbortSignal; now?: 
   const limit = input.limit ?? 5_000;
   const counts: Record<PhisBillingDunningOutcome, number> = { reminded: 0, ended: 0, waiting: 0, skipped: 0 };
   const siteIds = new Set<number>();
+  // First what an earlier run recorded for a reminder it then did not write and could not take back.
+  // By the clock, not the run's business date: an hour is what keeps it clear of a run still writing its reminder.
+  await reverseOrphanPhisBillingFeeTaxes(input.signal);
   let after: { siteId: number; dueAt: string; id: string } | null = null;
   let seen = 0;
   while (seen < limit && !input.signal.aborted) {

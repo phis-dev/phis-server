@@ -853,3 +853,34 @@ export async function listPhisBillingDunningInvoices(db: Db, siteId: number, fil
   const last = documents.at(-1);
   return { documents, next: rows.length > page.limit && last ? { dueAt: last.record.dueAt!, id: last.record.id } : null };
 }
+
+// ---- the tax Core records for a reminder fee (`lib/billing/dunning-tax.ts`) ----
+
+/**
+ * The records of a reminder fee's tax for one invoice and level, oldest first: `key` and every attempt after it
+ * (`<key>:<n>`), each with whether a reversal that did not fail takes it back.
+ */
+export async function listPhisBillingFeeTaxRecords(db: Db, siteId: number, consumerAddonId: string, key: string)
+: Promise<{ idempotencyKey: string; transactionId: string; state: string; reversed: boolean }[]> {
+  const { rows } = await db.query<{ idempotency_key: string; transaction_id: string; state: string; reversed: boolean }>(`SELECT o.idempotency_key, o.transaction_id::text,
+      o.state, EXISTS (SELECT 1 FROM phis.tax_operations r WHERE r.action = 'reverse' AND r.reverses_id = o.transaction_id AND r.state <> 'failed') AS reversed
+    FROM phis.tax_operations o
+    WHERE o.site_id = $1 AND o.consumer_addon_id = $2 AND o.action = 'record' AND (o.idempotency_key = $3 OR o.idempotency_key LIKE $3 || ':%')
+    ORDER BY o.created_at, o.id`, [siteId, consumerAddonId, key]);
+  return rows.map(row => ({ idempotencyKey: row.idempotency_key, transactionId: row.transaction_id, state: row.state, reversed: row.reversed }));
+}
+
+/**
+ * Recorded reminder-fee taxes no document carries and nothing reverses, recorded before `before`: what a run
+ * recorded and then did not issue the reminder for, and could not take back in that run. Derived from the
+ * ledger and the documents; no mark of its own.
+ */
+export async function listPhisBillingOrphanFeeTaxes(db: Db, before: Date, limit: number): Promise<{ siteId: number; consumerAddonId: string; transactionId: string }[]> {
+  const { rows } = await db.query<{ site_id: number; consumer_addon_id: string; transaction_id: string }>(`SELECT o.site_id, o.consumer_addon_id, o.transaction_id::text
+    FROM phis.tax_operations o
+    WHERE o.action = 'record' AND o.state = 'succeeded' AND o.idempotency_key LIKE 'phis-dunning:%:fee-tax%' AND o.created_at < $1
+      AND NOT EXISTS (SELECT 1 FROM phis.billing_documents d WHERE d.site_id = o.site_id AND d.tax_transaction_id = o.transaction_id)
+      AND NOT EXISTS (SELECT 1 FROM phis.tax_operations r WHERE r.action = 'reverse' AND r.reverses_id = o.transaction_id AND r.state <> 'failed')
+    ORDER BY o.created_at LIMIT $2`, [before, limit]);
+  return rows.map(row => ({ siteId: row.site_id, consumerAddonId: row.consumer_addon_id, transactionId: row.transaction_id }));
+}

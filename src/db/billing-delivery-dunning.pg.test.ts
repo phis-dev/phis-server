@@ -7,10 +7,11 @@ import { PhisBillingRenderInputFlag, PhisBillingRendererFlag, type PhisBillingRe
 import { PhisSiteAddressFlags } from "@phis/contracts/users";
 
 import { changePhisBillingDeliveryByStaff, markPhisBillingDocumentMailed } from "@/lib/billing/delivery";
-import { createPhisBillingSeries, issuePhisBillingDocument, type PhisBillingActor } from "@/lib/billing/documents";
+import { createPhisBillingSeries, issuePhisBillingDocument, recordPhisBillingSettlement, type PhisBillingActor } from "@/lib/billing/documents";
 import { dunPhisBillingInvoice, listPhisBillingDunning, readPhisBillingSettings, runPhisBillingDunning, savePhisBillingSettings } from "@/lib/billing/dunning";
 import { PhisBillingDunningFlag, PhisBillingDunningLevelFlag } from "@/lib/billing/dunning-rules";
 import { writeOffPhisBillingDocumentByStaff } from "@/lib/billing/staff";
+import { recordPhisBillingFeeTax } from "@/lib/billing/dunning-tax";
 import { PhisTaxEngine } from "@/lib/taxes/engine";
 import { addPhisTaxRegistrations, confirmPhisTaxRateChange, proposePhisTaxRateChange, recordPhisTaxRatesFeatures } from "@/lib/taxes/rate-table";
 import { PHIS_TAX_RATES_PROVIDER_KEY } from "@phis/contracts/taxes";
@@ -20,7 +21,7 @@ import { previewPhisBillingDocument, renderDuePhisBillingDocuments, type PhisBil
 import { PhisBillingError } from "@/lib/billing/validation";
 import { getPhisConfigSync } from "@/lib/config";
 import type { PhisTranslationUnitRequest, PhisTranslationUnitResult } from "@/lib/translation-unit";
-import { allowPhisBillingSource, listPhisBillingDocumentsToPrint, readPhisBillingDocument, writePhisBillingRenderer } from "./billing.mts";
+import { allowPhisBillingSource, listPhisBillingDocumentsToPrint, listPhisBillingOrphanFeeTaxes, readPhisBillingDocument, writePhisBillingRenderer } from "./billing.mts";
 import { ensureEntitlementSubject, findEnabledMemberOfEntitlementSubject } from "./entitlements.mts";
 import { createPhisSiteAddress } from "./site-users";
 import { getPool } from "@/lib/db";
@@ -390,6 +391,44 @@ describe("billing documents Core delivers, reminds of, and previews", () => {
         expect(reminder.content!.totals.taxes).toEqual([{ rate: "0", jurisdiction: "DE", taxability: "outside-scope", base: { currency: "CHF", minor: "2000" },
           tax: { currency: "CHF", minor: "0" } }]);
         expect(reminder.total.minor).toBe("2000");
+      });
+
+      it("reverses the fee's tax in the same run where the invoice was paid in between, and an orphan with the next run", async () => {
+        await settings({ firstOff: true, feeTaxable: true });
+        const { invoice } = await taxedInvoice("CH");
+        const pool = await requirePhiTestDatabase();
+        let recorded: string | null = null;
+        // Recorded, then the invoice is paid before the reminder is written.
+        const outcome = await dunPhisBillingInvoice(site.id, invoice.id, day("2026-07-02"), { feeTax: async (input) => {
+          const tax = await recordPhisBillingFeeTax(input);
+          recorded = tax!.transactionId;
+          await recordPhisBillingSettlement(actor(), { documentId: invoice.id, idempotencyKey: randomUUID(),
+            settlement: { at: "2026-07-01T12:00:00Z", minor: "3600", method: "transfer", paymentId: null, reference: null, recordedBy: null } });
+          return tax;
+        } });
+        expect(outcome).toEqual({ outcome: "skipped" });
+        expect(recorded).not.toBeNull();
+        expect((await reminded(invoice.id)).rows).toHaveLength(0);
+        const reversal = async (transactionId: string) => (await pool.query("SELECT record FROM phis.tax_transactions WHERE site_id = $1 AND kind = 'reversal' AND record->>'reversesId' = $2",
+          [site.id, transactionId])).rows;
+        expect((await reversal(recorded!)).map(row => row.record.tax.minor)).toEqual(["150"]);
+        // Nothing left in the ledger without its document.
+        expect(await listPhisBillingOrphanFeeTaxes(pool, new Date(Date.now() + 3_600_000), 100)).toEqual([]);
+
+        // A tax a run recorded and could not take back is reversed by the next run, an hour on.
+        const other = await taxedInvoice("CH");
+        const orphan = await recordPhisBillingFeeTax({ siteId: site.id, siteKey: site.key, invoice: other.invoice, level: 2, feeMinor: BigInt(2000),
+          description: "Reminder fee", now: day("2026-07-02"), signal: AbortSignal.timeout(15_000) });
+        await pool.query("UPDATE phis.tax_operations SET created_at = NOW() - INTERVAL '2 hours' WHERE transaction_id = $1", [orphan!.transactionId]);
+        expect((await listPhisBillingOrphanFeeTaxes(pool, new Date(), 100)).map(entry => entry.transactionId)).toEqual([orphan!.transactionId]);
+        await runPhisBillingDunning({ signal: AbortSignal.timeout(30_000), now: day("2026-06-15") });
+        expect(await reversal(orphan!.transactionId)).toHaveLength(1);
+        expect(await listPhisBillingOrphanFeeTaxes(pool, new Date(Date.now() + 3_600_000), 100)).toEqual([]);
+        // The next attempt records anew rather than taking the reversed one again.
+        const { documentId } = await dunPhisBillingInvoice(site.id, other.invoice.id, day("2026-07-02"));
+        const reminder = (await read(documentId!)).record;
+        expect(reminder.taxTransactionId).not.toBe(orphan!.transactionId);
+        expect(await listPhisBillingOrphanFeeTaxes(pool, new Date(Date.now() + 3_600_000), 100)).toEqual([]);
       });
 
       it("leaves the fee outside-scope and records nothing without the bit", async () => {

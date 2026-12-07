@@ -1278,8 +1278,12 @@ merchant's own, issued by Add-ons -- and shows a person all of theirs and Admin 
   and Austria): then Core calculates and records the fee's tax itself (`src/lib/billing/dunning-tax.ts`, the
   engine behind `taxes:v1`) with the profile, customer, tax id handling, basis and currency of the tax the
   invoice recorded, under the grant of the consumer that recorded it, as one line of the invoice's largest
-  line's tax category -- idempotent per invoice and level, and before the reminder is written, since a tax
-  service cannot be asked inside Core's transaction. The reminder names that transaction (`taxTransactionId`,
+  line's tax category -- before the reminder is written, since a tax service cannot be asked inside Core's
+  transaction. Where the reminder is then not written (the invoice paid, written off, voided or credited in
+  between, the level no longer due, the write failing), Core reverses that transaction in full in the same
+  run; what it cannot reverse then, the next run does (every recorded fee tax no document carries and nothing
+  reverses, an hour old: derived from the ledger, no mark of its own). No recorded tax stays without its
+  document; a later attempt records anew. The reminder names that transaction (`taxTransactionId`,
   never the invoice's) and prints what the calculation answered (rate and taxability of the fee line,
   `totals.taxes`): taxable, or zero-rated, reverse charge, not registered, outside-scope. An invoice that
   recorded no tax leaves the fee `outside-scope`. Written off by staff, the fee's tax is reversed by Core for
