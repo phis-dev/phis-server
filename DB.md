@@ -3470,7 +3470,8 @@ routes and `phis billing`. Kinds are stored as bits wherever a set of them is: 1
 - `site_id` primary key; `delivery_channel` (`email` or `paper`, default `email`): how a document reaches its
   buyer where neither the buyer nor the issuer says otherwise; `dunning_series_key` (an open series of the key
   that numbers reminders; `NULL`: Core reminds of nothing yet), `dunning_interest_rate NUMERIC(7,4) NULL` (percent a
-  year, more than 0 and at most 100), `dunning_levels JSONB` (exactly three `{ graceDays, fees, delivery, flags }`,
+  year, more than 0 and at most 100), `dunning_flags SMALLINT` (1 `FeeTaxable`: a reminder fee carries VAT,
+  calculated and recorded by Core through the invoice's recorded tax; 0 to 1), `dunning_levels JSONB` (exactly three `{ graceDays, fees, delivery, flags }`,
   flags 1 `Disabled` -- the first level only -- and 2 `Interest`; `fees` minor units per currency), `version`
   (optimistic, the PUT names it), `updated_by_user_id`, `updated_at`. Core's own, written by Admin and
   Accountant in Accounting; no row means the defaults (e-mail, no series, no interest, 14 days, nothing charged).

@@ -770,6 +770,8 @@ export type PhisStoredBillingSettings = {
   dunningSeriesKey: string | null;
   /** Percent a year, as a decimal string ("5", "9.12"); `null`: no interest. */
   dunningInterestRate: string | null;
+  /** `PhisBillingDunningFlag`: 1 = FeeTaxable. */
+  dunningFlags: number;
   dunningLevels: PhisStoredBillingDunningLevel[];
   /** 0 while the Site never saved any. */
   version: number;
@@ -777,14 +779,14 @@ export type PhisStoredBillingSettings = {
   updatedByUserId: number | null;
 };
 
-type SettingsRow = { site_id: number; delivery_channel: "email" | "paper"; dunning_series_key: string | null; dunning_interest_rate: string | null;
+type SettingsRow = { site_id: number; delivery_channel: "email" | "paper"; dunning_series_key: string | null; dunning_interest_rate: string | null; dunning_flags: number;
   dunning_levels: PhisStoredBillingDunningLevel[]; version: number; updated_at: Date; updated_by_user_id: number | null };
-const SETTINGS_COLUMNS = "site_id, delivery_channel, dunning_series_key, dunning_interest_rate::text, dunning_levels, version, updated_at, updated_by_user_id";
+const SETTINGS_COLUMNS = "site_id, delivery_channel, dunning_series_key, dunning_interest_rate::text, dunning_flags, dunning_levels, version, updated_at, updated_by_user_id";
 const settingsFromRow = (row: SettingsRow): PhisStoredBillingSettings => ({ siteId: row.site_id, deliveryChannel: row.delivery_channel,
   dunningSeriesKey: row.dunning_series_key,
   // NUMERIC(7,4) answers "5.0000": as entered, without trailing zeros.
   dunningInterestRate: row.dunning_interest_rate === null ? null : row.dunning_interest_rate.replace(/\.?0+$/u, ""),
-  dunningLevels: row.dunning_levels, version: row.version, updatedAt: row.updated_at.toISOString(), updatedByUserId: row.updated_by_user_id });
+  dunningFlags: row.dunning_flags, dunningLevels: row.dunning_levels, version: row.version, updatedAt: row.updated_at.toISOString(), updatedByUserId: row.updated_by_user_id });
 
 /** The Site's billing settings as saved; `null` where it never saved any (the defaults hold). */
 export async function readPhisBillingSettingsRow(db: Db, siteId: number): Promise<PhisStoredBillingSettings | null> {
@@ -799,13 +801,14 @@ export async function readPhisBillingSettingsRow(db: Db, siteId: number): Promis
 export async function writePhisBillingSettingsRow(db: Db, settings: Omit<PhisStoredBillingSettings, "version" | "updatedAt">, expectedVersion: number)
 : Promise<PhisStoredBillingSettings | null> {
   const values = [settings.siteId, settings.deliveryChannel, settings.dunningSeriesKey, settings.dunningInterestRate, JSON.stringify(settings.dunningLevels),
-    settings.updatedByUserId];
+    settings.updatedByUserId, settings.dunningFlags];
   const { rows } = expectedVersion === 0
-    ? await db.query<SettingsRow>(`INSERT INTO phis.billing_settings (site_id, delivery_channel, dunning_series_key, dunning_interest_rate, dunning_levels, updated_by_user_id)
-        VALUES ($1, $2, $3, $4::numeric, $5::jsonb, $6) ON CONFLICT (site_id) DO NOTHING RETURNING ${SETTINGS_COLUMNS}`, values)
+    ? await db.query<SettingsRow>(`INSERT INTO phis.billing_settings (site_id, delivery_channel, dunning_series_key, dunning_interest_rate, dunning_levels, updated_by_user_id,
+          dunning_flags)
+        VALUES ($1, $2, $3, $4::numeric, $5::jsonb, $6, $7) ON CONFLICT (site_id) DO NOTHING RETURNING ${SETTINGS_COLUMNS}`, values)
     : await db.query<SettingsRow>(`UPDATE phis.billing_settings SET delivery_channel = $2, dunning_series_key = $3, dunning_interest_rate = $4::numeric,
-        dunning_levels = $5::jsonb, updated_by_user_id = $6, version = version + 1, updated_at = NOW()
-        WHERE site_id = $1 AND version = $7 RETURNING ${SETTINGS_COLUMNS}`, [...values, expectedVersion]);
+        dunning_levels = $5::jsonb, updated_by_user_id = $6, dunning_flags = $7, version = version + 1, updated_at = NOW()
+        WHERE site_id = $1 AND version = $8 RETURNING ${SETTINGS_COLUMNS}`, [...values, expectedVersion]);
   return rows[0] ? settingsFromRow(rows[0]) : null;
 }
 

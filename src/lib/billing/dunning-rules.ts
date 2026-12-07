@@ -28,6 +28,19 @@ export const PhisBillingDunningLevelFlag = {
 } as const;
 const LEVEL_FLAGS = PhisBillingDunningLevelFlag.Disabled | PhisBillingDunningLevelFlag.Interest;
 
+/** Bits of the Site's `dunning.flags`. */
+export const PhisBillingDunningFlag = {
+  /**
+   * A reminder fee carries VAT (owner, 2026-12-07): in Switzerland and Liechtenstein it is part of the
+   * consideration and taxable, in Germany and Austria it is damages and `outside-scope`. Set, Core calculates
+   * and records the fee's tax itself, through the tax profile, buyer and destination of the invoice's recorded
+   * tax; the calculation's answer (taxable, zero-rated, reverse charge, not registered, ...) is what is printed.
+   * Unset, the fee is `outside-scope`. Interest is always `outside-scope`.
+   */
+  FeeTaxable: 1 << 0,
+} as const;
+const DUNNING_FLAGS = PhisBillingDunningFlag.FeeTaxable;
+
 export type PhisBillingDunningLevel = {
   graceDays: number;
   fees: Record<string, string>;
@@ -37,7 +50,7 @@ export type PhisBillingDunningLevel = {
 
 export type PhisBillingSettingsValue = {
   delivery: PhisBillingDeliveryChannel;
-  dunning: { series: string | null; interestRate: string | null; levels: PhisBillingDunningLevel[] };
+  dunning: { series: string | null; interestRate: string | null; flags: number; levels: PhisBillingDunningLevel[] };
 };
 
 /** What holds while a Site saved nothing: e-mail, no series (no reminder yet), no interest, 14 days a level, nothing charged. */
@@ -45,7 +58,7 @@ export function phisBillingDefaultSettings(): PhisBillingSettingsValue {
   return {
     delivery: "email",
     dunning: {
-      series: null, interestRate: null,
+      series: null, interestRate: null, flags: 0,
       levels: Array.from({ length: PHIS_BILLING_DUNNING_LEVELS }, () => ({ graceDays: PHIS_BILLING_DUNNING_GRACE_DAYS_DEFAULT, fees: {}, delivery: null, flags: 0 })),
     },
   };
@@ -95,7 +108,9 @@ export function readPhisBillingSettingsInput(value: unknown): PhisBillingSetting
   if (!isRecord(value)) return invalid("The body is { version, delivery, dunning }.");
   const delivery = readChannel(value.delivery, "delivery", false)!;
   const dunning = value.dunning;
-  if (!isRecord(dunning)) return invalid("dunning is { series, interestRate, levels }.");
+  if (!isRecord(dunning)) return invalid("dunning is { series, interestRate, flags, levels }.");
+  const flags = dunning.flags;
+  if (!Number.isInteger(flags) || (flags as number) < 0 || ((flags as number) & ~DUNNING_FLAGS) !== 0) invalid("dunning.flags are bits of FeeTaxable (1).");
   const series = dunning.series;
   if (series !== null && (typeof series !== "string" || !SERIES_KEY.test(series))) invalid("dunning.series is the key of a number series, or null.");
   const rate = dunning.interestRate;
@@ -107,7 +122,7 @@ export function readPhisBillingSettingsInput(value: unknown): PhisBillingSetting
   }
   return {
     delivery,
-    dunning: { series: series as string | null, interestRate: rate as string | null, levels: (dunning.levels as unknown[]).map(readLevel) },
+    dunning: { series: series as string | null, interestRate: rate as string | null, flags: flags as number, levels: (dunning.levels as unknown[]).map(readLevel) },
   };
 }
 
@@ -209,16 +224,18 @@ export type PhisBillingDunningSuggestion = {
   currency: string;
   fees: [string, string, string];
   interestRate: string | null;
+  /** `PhisBillingDunningFlag` as the country's law suggests them: `FeeTaxable` where a reminder fee carries VAT. */
+  dunningFlags: number;
   note: string;
 };
 
 export const PHIS_BILLING_DUNNING_SUGGESTIONS: readonly PhisBillingDunningSuggestion[] = Object.freeze([
-  { country: "CH", currency: "CHF", fees: ["0", "2000", "3000"], interestRate: "5",
-    note: "Default interest 5 % a year (Art. 104 CO). Reminder fees only where the terms agreed them." },
-  { country: "LI", currency: "CHF", fees: ["0", "2000", "3000"], interestRate: "5",
-    note: "Default interest 5 % a year (Liechtenstein ABGB). Reminder fees only where the terms agreed them." },
-  { country: "DE", currency: "EUR", fees: ["0", "250", "500"], interestRate: null,
+  { country: "CH", currency: "CHF", fees: ["0", "2000", "3000"], interestRate: "5", dunningFlags: PhisBillingDunningFlag.FeeTaxable,
+    note: "Default interest 5 % a year (Art. 104 CO). Reminder fees only where the terms agreed them; they carry VAT." },
+  { country: "LI", currency: "CHF", fees: ["0", "2000", "3000"], interestRate: "5", dunningFlags: PhisBillingDunningFlag.FeeTaxable,
+    note: "Default interest 5 % a year (Liechtenstein ABGB). Reminder fees only where the terms agreed them; they carry VAT." },
+  { country: "DE", currency: "EUR", fees: ["0", "250", "500"], interestRate: null, dunningFlags: 0,
     note: "Default interest 5 points above the base rate for consumers, 9 points for businesses (§ 288 BGB); towards businesses a lump sum of EUR 40 (§ 288 (5) BGB). Fees: actual costs only." },
-  { country: "AT", currency: "EUR", fees: ["0", "500", "1000"], interestRate: "4",
+  { country: "AT", currency: "EUR", fees: ["0", "500", "1000"], interestRate: "4", dunningFlags: 0,
     note: "Default interest 4 % a year for consumers (§ 1000 ABGB); between businesses 9.2 points above the base rate (§ 456 UGB) and EUR 40 (§ 458 UGB)." },
 ]);

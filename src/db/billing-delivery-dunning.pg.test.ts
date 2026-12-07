@@ -9,7 +9,13 @@ import { PhisSiteAddressFlags } from "@phis/contracts/users";
 import { changePhisBillingDeliveryByStaff, markPhisBillingDocumentMailed } from "@/lib/billing/delivery";
 import { createPhisBillingSeries, issuePhisBillingDocument, type PhisBillingActor } from "@/lib/billing/documents";
 import { dunPhisBillingInvoice, listPhisBillingDunning, readPhisBillingSettings, runPhisBillingDunning, savePhisBillingSettings } from "@/lib/billing/dunning";
-import { PhisBillingDunningLevelFlag } from "@/lib/billing/dunning-rules";
+import { PhisBillingDunningFlag, PhisBillingDunningLevelFlag } from "@/lib/billing/dunning-rules";
+import { writeOffPhisBillingDocumentByStaff } from "@/lib/billing/staff";
+import { PhisTaxEngine } from "@/lib/taxes/engine";
+import { addPhisTaxRegistrations, confirmPhisTaxRateChange, proposePhisTaxRateChange, recordPhisTaxRatesFeatures } from "@/lib/taxes/rate-table";
+import { PHIS_TAX_RATES_PROVIDER_KEY } from "@phis/contracts/taxes";
+import { readPhisTaxProfile, setPhisTaxProfileState, writePhisTaxGrant, writePhisTaxProfile } from "./taxes.mts";
+import { readPhisTaxTransaction } from "./tax-ledger.mts";
 import { previewPhisBillingDocument, renderDuePhisBillingDocuments, type PhisBillingRendererResolver } from "@/lib/billing/render";
 import { PhisBillingError } from "@/lib/billing/validation";
 import { getPhisConfigSync } from "@/lib/config";
@@ -17,6 +23,7 @@ import type { PhisTranslationUnitRequest, PhisTranslationUnitResult } from "@/li
 import { allowPhisBillingSource, listPhisBillingDocumentsToPrint, readPhisBillingDocument, writePhisBillingRenderer } from "./billing.mts";
 import { ensureEntitlementSubject, findEnabledMemberOfEntitlementSubject } from "./entitlements.mts";
 import { createPhisSiteAddress } from "./site-users";
+import { getPool } from "@/lib/db";
 import { closePhiTestPool, createPhiTestSite, createPhiTestUser, dropPhiTestSites, requirePhiTestDatabase, type PhiTestSite } from "../../test/pg/harness";
 import { billingContent, billingPayment, swissQrPayload } from "../../test/billing-fixtures";
 
@@ -114,6 +121,14 @@ describe("billing documents Core delivers, reminds of, and previews", () => {
     await pool.query("DELETE FROM phis.billing_documents WHERE site_id = $1", [site.id]);
     await pool.query("DELETE FROM phis.billing_renderers WHERE site_id = $1", [site.id]);
     await pool.query("DELETE FROM phis.addon_event_outbox WHERE site_id = $1", [site.id]);
+    // Fixture-only teardown of the tax ledger; a product keeps its ledger.
+    await pool.query("DELETE FROM phis.tax_transaction_lines WHERE transaction_id IN (SELECT id FROM phis.tax_transactions WHERE site_id = $1)", [site.id]);
+    await pool.query("DELETE FROM phis.tax_operations WHERE site_id = $1", [site.id]);
+    await pool.query("DELETE FROM phis.tax_transactions WHERE site_id = $1 AND kind = 'reversal'", [site.id]);
+    await pool.query("DELETE FROM phis.tax_transactions WHERE site_id = $1", [site.id]);
+    for (const table of ["tax_calculations", "tax_id_checks", "tax_rate_changes", "tax_rates", "tax_registrations", "tax_profile_grants", "tax_profiles"]) {
+      await pool.query(`DELETE FROM phis.${table} WHERE site_id = $1`, [site.id]);
+    }
     const root = getPhisConfigSync().media?.local?.rootDir?.trim();
     if (root && path.isAbsolute(root)) await rm(path.join(root, "sites", site.key, "billing"), { recursive: true, force: true });
     await dropPhiTestSites();
@@ -190,11 +205,11 @@ describe("billing documents Core delivers, reminds of, and previews", () => {
   });
 
   describe("Core's dunning", () => {
-    const settings = async (overrides: { firstOff?: boolean; interest?: string | null; fee?: string } = {}) => {
+    const settings = async (overrides: { firstOff?: boolean; interest?: string | null; fee?: string; feeTaxable?: boolean } = {}) => {
       const current = await readPhisBillingSettings(site.id);
       return savePhisBillingSettings({ siteId: site.id, actorUserId: userId }, {
         version: current.version, delivery: "email",
-        dunning: { series: "reminders", interestRate: overrides.interest ?? null, levels: [
+        dunning: { series: "reminders", interestRate: overrides.interest ?? null, flags: overrides.feeTaxable ? PhisBillingDunningFlag.FeeTaxable : 0, levels: [
           { graceDays: 10, fees: {}, delivery: null, flags: overrides.firstOff ? PhisBillingDunningLevelFlag.Disabled : 0 },
           { graceDays: 10, fees: { CHF: overrides.fee ?? "2000" }, delivery: null, flags: PhisBillingDunningLevelFlag.Interest },
           { graceDays: 10, fees: { CHF: "3000" }, delivery: "paper", flags: PhisBillingDunningLevelFlag.Interest },
@@ -288,6 +303,106 @@ describe("billing documents Core delivers, reminds of, and previews", () => {
       const invoice = await openInvoice();
       const first = await dunPhisBillingInvoice(site.id, invoice.id, day("2026-07-02"));
       expect((await read(first.documentId!)).record).toMatchObject({ label: "Reminder", content: { reminder: { level: 2 } } });
+    });
+
+    describe("a reminder fee carrying VAT (FeeTaxable)", () => {
+      const operator = { kind: "operator" as const };
+      const engine = () => new PhisTaxEngine({ pool: getPool(), scope: { siteId: site.id, siteKey: site.key, consumerAddonId: ISSUER }, signal: AbortSignal.timeout(15_000),
+        resolveProvider: async () => { throw new Error("no tax service"); }, merchantAuthorized: async () => false });
+      const customer = (country: string) => ({ country, postalCode: null, region: null, addressSource: "billing" as const, taxIds: [], name: null, line1: null, line2: null, city: null });
+
+      beforeAll(async () => {
+        const pool = await requirePhiTestDatabase();
+        const rates = await writePhisTaxProfile(pool, site.id, null, { key: "rates", providerKey: PHIS_TAX_RATES_PROVIDER_KEY, mode: "live", homeCountry: "CH", credentialReferences: {} }, false);
+        await recordPhisTaxRatesFeatures(pool, rates);
+        await addPhisTaxRegistrations(pool, site.id, "rates", { jurisdictions: ["CH"], kind: "domestic", taxId: "CHE-123.456.788 MWST", activeFrom: "2024-01-01", expiresAt: null });
+        for (const row of [
+          { country: "CH", region: null, category: "*", taxability: "taxable", rate: "8.1", jurisdiction: "CH", label: "MWST", flags: 0 },
+          { country: "DE", region: null, category: "*", taxability: "outside-scope", rate: "0", jurisdiction: "DE", label: "-", flags: 0 },
+        ] as const) {
+          const change = await proposePhisTaxRateChange(pool, site.id, "rates", { kind: "open", row: { ...row }, validFrom: "2024-01-01" }, operator);
+          await confirmPhisTaxRateChange(pool, site.id, change.id, operator);
+        }
+        await setPhisTaxProfileState(pool, (await readPhisTaxProfile(pool, site.id, "rates"))!, "enabled");
+        await writePhisTaxGrant(pool, site.id, "rates", { consumerAddonId: ISSUER, operations: ["calculate", "record", "reverse", "read"], merchantActions: {} });
+      });
+
+      /** An invoice of 36.00 (tax included) whose tax was recorded through the rates profile for a buyer in `country`, gone out, due 2026-07-01. */
+      const taxedInvoice = async (country: string) => {
+        const calculation = await engine().calculate({ profileKey: "rates", reference: `R-${randomUUID()}`, currency: "CHF", basis: "final", taxDate: "2026-06-01",
+          customer: customer(country), businessTaxIds: "charge", lineItems: [{ reference: "line-1", description: "Line", quantity: 1, unitMinor: "3600",
+            taxCategory: "general", providerTaxCodes: null, product: null, payee: null }], shipping: null, discounts: [] });
+        const sale = await engine().record({ calculationId: calculation.id, idempotencyKey: randomUUID() });
+        const [line] = sale.lines;
+        const invoice = await issue({
+          taxTransactionId: sale.id,
+          content: billingContent({ locale: "en", payment: billingPayment(), buyer: { ...billingContent().buyer as object, country },
+            lines: [{ description: "Line", quantity: "1", unit: null, unitMinor: "3600", lineMinor: "3600", taxRate: line!.rate, taxCategory: "general",
+              taxability: line!.taxability, servicePeriod: null }],
+            totals: { net: { currency: "CHF", minor: String(3600 - Number(line!.taxMinor)) }, taxes: [{ rate: line!.rate, jurisdiction: line!.jurisdiction,
+              taxability: line!.taxability, base: { currency: "CHF", minor: String(3600 - Number(line!.taxMinor)) }, tax: { currency: "CHF", minor: line!.taxMinor } }],
+            total: { currency: "CHF", minor: "3600" } } }) as PhisBillingDocumentIssueInput["content"],
+        });
+        await render(invoice.id);
+        await markPhisBillingDocumentMailed(site.id, invoice.id);
+        return { invoice: (await read(invoice.id)).record, sale };
+      };
+      const operations = async () => Number((await (await requirePhiTestDatabase()).query(
+        "SELECT COUNT(*) FROM phis.tax_operations WHERE site_id = $1 AND idempotency_key LIKE 'phis-dunning:%'", [site.id])).rows[0].count);
+
+      it("records the fee's own tax through the invoice's profile and buyer, and prints it (CH, 8.1 %)", async () => {
+        await settings({ firstOff: true, feeTaxable: true });
+        const { invoice, sale } = await taxedInvoice("CH");
+        const before = await operations();
+        const { documentId } = await dunPhisBillingInvoice(site.id, invoice.id, day("2026-07-02"));
+        const reminder = (await read(documentId!)).record;
+        expect(reminder.taxTransactionId).not.toBeNull();
+        expect(reminder.taxTransactionId).not.toBe(sale.id);
+        const fee = reminder.content!.lines.find(line => line.kind === "fee")!;
+        // 20.00 including 8.1 %: 1.50 of it tax.
+        expect(fee).toMatchObject({ lineMinor: "2000", taxRate: "8.1", taxability: "taxable" });
+        expect(reminder.content!.totals).toEqual({ net: { currency: "CHF", minor: "1850" }, total: { currency: "CHF", minor: "2000" },
+          taxes: [{ rate: "8.1", jurisdiction: "CH", taxability: "taxable", base: { currency: "CHF", minor: "1850" }, tax: { currency: "CHF", minor: "150" } }] });
+        const recorded = (await readPhisTaxTransaction(await requirePhiTestDatabase(), site.id, reminder.taxTransactionId!, ISSUER))!.record;
+        expect(recorded).toMatchObject({ kind: "sale", profileKey: "rates", customer: { country: "CH" }, tax: { currency: "CHF", minor: "150" } });
+        expect(await operations()).toBe(before + 1);
+        // Once a day, once a level: nothing recorded twice.
+        expect(await dunPhisBillingInvoice(site.id, invoice.id, day("2026-07-02"))).toEqual({ outcome: "waiting" });
+        expect(await operations()).toBe(before + 1);
+
+        // Staff write it off: Core reverses the fee's tax, as nobody else would.
+        const written = await writeOffPhisBillingDocumentByStaff({ siteId: site.id, siteKey: site.key, timeZone: "UTC", actorUserId: userId }, reminder.id,
+          { reason: "uncollectable", idempotencyKey: randomUUID() });
+        expect(written.taxReversal).toBeNull();
+        const reversals = await (await requirePhiTestDatabase()).query("SELECT record FROM phis.tax_transactions WHERE site_id = $1 AND kind = 'reversal' AND record->>'reversesId' = $2",
+          [site.id, reminder.taxTransactionId]);
+        expect(reversals.rows).toHaveLength(1);
+        expect(reversals.rows[0].record.tax.minor).toBe("150");
+      });
+
+      it("prints what the calculation answers for a buyer abroad: outside-scope, still recorded", async () => {
+        await settings({ firstOff: true, feeTaxable: true });
+        const { invoice } = await taxedInvoice("DE");
+        const { documentId } = await dunPhisBillingInvoice(site.id, invoice.id, day("2026-07-02"));
+        const reminder = (await read(documentId!)).record;
+        expect(reminder.taxTransactionId).not.toBeNull();
+        expect(reminder.content!.lines.find(line => line.kind === "fee")).toMatchObject({ lineMinor: "2000", taxability: "outside-scope" });
+        expect(reminder.content!.totals.taxes).toEqual([{ rate: "0", jurisdiction: "DE", taxability: "outside-scope", base: { currency: "CHF", minor: "2000" },
+          tax: { currency: "CHF", minor: "0" } }]);
+        expect(reminder.total.minor).toBe("2000");
+      });
+
+      it("leaves the fee outside-scope and records nothing without the bit", async () => {
+        await settings({ firstOff: true, feeTaxable: false });
+        const { invoice } = await taxedInvoice("CH");
+        const before = await operations();
+        const { documentId } = await dunPhisBillingInvoice(site.id, invoice.id, day("2026-07-02"));
+        const reminder = (await read(documentId!)).record;
+        expect(reminder.taxTransactionId).toBeNull();
+        expect(reminder.content!.lines.find(line => line.kind === "fee")).toMatchObject({ lineMinor: "2000", taxability: "outside-scope", taxRate: null });
+        expect(reminder.content!.totals.taxes).toEqual([]);
+        expect(await operations()).toBe(before);
+      });
     });
 
     it("refuses an issuer's writes to a reminder Core issued", async () => {

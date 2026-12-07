@@ -1,7 +1,7 @@
 import { describe, expect, it } from "vitest";
 
 import {
-  PhisBillingDunningLevelFlag, phisBillingDefaultSettings, phisBillingInterestMinor, phisBillingNextDunningStep, phisBillingPaymentCodeForAmount,
+  PHIS_BILLING_DUNNING_SUGGESTIONS, PhisBillingDunningFlag, PhisBillingDunningLevelFlag, phisBillingDefaultSettings, phisBillingInterestMinor, phisBillingNextDunningStep, phisBillingPaymentCodeForAmount,
   readPhisBillingSettingsInput, type PhisBillingDunningReminderFacts,
 } from "./dunning-rules.ts";
 import { phisBillingPaymentCodeIssue } from "./payment-code.ts";
@@ -84,10 +84,17 @@ describe("the payment code a reminder carries", () => {
   });
 });
 
+describe("the countries' suggestions", () => {
+  it("make the fee taxable in Switzerland and Liechtenstein, not in Germany and Austria", () => {
+    const taxable = Object.fromEntries(PHIS_BILLING_DUNNING_SUGGESTIONS.map(entry => [entry.country, (entry.dunningFlags & PhisBillingDunningFlag.FeeTaxable) !== 0]));
+    expect(taxable).toEqual({ CH: true, LI: true, DE: false, AT: false });
+  });
+});
+
 describe("the billing settings as staff write them", () => {
   const valid = () => ({
     version: 0, delivery: "email",
-    dunning: { series: "reminders", interestRate: "5", levels: [
+    dunning: { series: "reminders", interestRate: "5", flags: PhisBillingDunningFlag.FeeTaxable, levels: [
       { graceDays: 10, fees: {}, delivery: null, flags: PhisBillingDunningLevelFlag.Disabled },
       { graceDays: 14, fees: { CHF: "2000", EUR: "0" }, delivery: null, flags: PhisBillingDunningLevelFlag.Interest },
       { graceDays: 14, fees: { CHF: "3000" }, delivery: "paper", flags: PhisBillingDunningLevelFlag.Interest },
@@ -99,6 +106,7 @@ describe("the billing settings as staff write them", () => {
     const read = readPhisBillingSettingsInput(valid());
     expect(read.dunning.levels[1]!.fees).toEqual({ CHF: "2000" });
     expect(read.dunning.levels[2]!.delivery).toBe("paper");
+    expect(read.dunning.flags).toBe(PhisBillingDunningFlag.FeeTaxable);
   });
 
   it("are refused where a rule breaks", () => {
@@ -111,10 +119,12 @@ describe("the billing settings as staff write them", () => {
     expect(broken(value => { value.dunning.interestRate = "5,5"; })).toBe("invalid_input");
     expect(broken(value => { value.delivery = "fax"; })).toBe("invalid_input");
     expect(broken(value => { value.dunning.series = "Not a key"; })).toBe("invalid_input");
+    expect(broken(value => { value.dunning.flags = 2; })).toBe("invalid_input");
+    expect(broken(value => { delete (value.dunning as { flags?: number }).flags; })).toBe("invalid_input");
   });
 
   it("default to e-mail, no series, no interest, 14 days a level and nothing charged", () => {
-    expect(phisBillingDefaultSettings()).toEqual({ delivery: "email", dunning: { series: null, interestRate: null, levels: [
+    expect(phisBillingDefaultSettings()).toEqual({ delivery: "email", dunning: { series: null, interestRate: null, flags: 0, levels: [
       { graceDays: 14, fees: {}, delivery: null, flags: 0 }, { graceDays: 14, fees: {}, delivery: null, flags: 0 }, { graceDays: 14, fees: {}, delivery: null, flags: 0 },
     ] } });
   });

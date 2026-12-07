@@ -1,6 +1,6 @@
 import "server-only";
 
-import type { PhisBillingDocument } from "@phis/contracts/billing";
+import { PhisBillingDocumentFlag, type PhisBillingDocument } from "@phis/contracts/billing";
 import type { PhisPaymentSubscriptionPeriod } from "@phis/contracts/payments";
 
 import { readPhisPaymentSubscription } from "@/db/payment-subscriptions.mts";
@@ -11,11 +11,13 @@ import { getPhisAddonInstalledManifest } from "@/lib/addons/installed";
 import { getPool } from "@/lib/db";
 import { PhisPaymentEngine } from "@/lib/payments/engine";
 import { PhisPaymentError } from "@/lib/payments/validation";
+import { PhisTaxError } from "@/lib/taxes/validation";
 
 import { listPhisBillingListeners } from "./capability.ts";
 import {
   phisBillingStaffDocument, recordPhisBillingSettlement, writeOffPhisBillingDocument, type PhisBillingActor, type PhisBillingDocumentLocator,
 } from "./documents.ts";
+import { reversePhisBillingReminderTax } from "./dunning-tax.ts";
 import { phisBillingWithRecorderNames } from "./routes.ts";
 import {
   PHIS_BILLING_SETTLEMENT_METHODS, PhisBillingError, readPhisBillingDayOrInstant, readPhisBillingMoney, readPhisBillingText,
@@ -130,6 +132,24 @@ export async function writeOffPhisBillingDocumentByStaff(staff: Staff, documentI
     documentId, reason: given.reason as string, at: new Date().toISOString(), recordedBy: await actingSubject(staff),
   }, { locate: phisBillingStaffDocument, idempotencyKey: given.idempotencyKey as string });
   schedulePhisAddonEventDelivery(staff.siteId);
+  const taxReversal = await reverseCoreReminderTax(staff, document);
   const [named] = await phisBillingWithRecorderNames(staff.siteId, [document]);
-  return { document: named! };
+  return { document: named!, taxReversal };
+}
+
+/**
+ * The tax of a written-off reminder Core issued, reversed by Core for the unpaid part of its fee
+ * (`reversePhisBillingReminderTax`): no issuer reverses what Core recorded. Idempotent per reminder, so the
+ * same write-off asked again retries a reversal that failed. `null` where it went through or there was none;
+ * the refusal otherwise (the write-off stands).
+ */
+async function reverseCoreReminderTax(staff: Staff, document: PhisBillingDocument): Promise<{ code: string; error: string } | null> {
+  if ((document.flags & PhisBillingDocumentFlag.IssuedByCore) === 0 || !document.taxTransactionId || !document.writtenOff) return null;
+  try {
+    await reversePhisBillingReminderTax({ siteId: staff.siteId, siteKey: staff.siteKey, reminder: document, signal: AbortSignal.timeout(60_000) });
+    return null;
+  } catch (error) {
+    if (error instanceof PhisTaxError) return { code: error.code, error: error.message || error.code };
+    throw error;
+  }
 }

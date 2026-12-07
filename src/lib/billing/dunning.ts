@@ -26,8 +26,9 @@ import { translateWithCache } from "@/lib/translations";
 
 import { listPhisBillingListeners } from "./capability.ts";
 import { phisBillingDeliveryChannel } from "./delivery-rules.ts";
+import { PHIS_BILLING_REMINDER_FEE_LINE, recordPhisBillingFeeTax, type PhisBillingFeeTax, type PhisBillingFeeTaxer } from "./dunning-tax.ts";
 import {
-  PHIS_BILLING_DUNNING_SUGGESTIONS, PhisBillingDunningLevelFlag, phisBillingDefaultSettings, phisBillingInterestMinor,
+  PHIS_BILLING_DUNNING_SUGGESTIONS, PhisBillingDunningFlag, PhisBillingDunningLevelFlag, phisBillingDefaultSettings, phisBillingInterestMinor,
   phisBillingNextDunningStep, phisBillingPaymentCodeForAmount, readPhisBillingSettingsInput, type PhisBillingDunningStep, type PhisBillingSettingsValue,
 } from "./dunning-rules.ts";
 import { parsePhisBillingTemplate, phisBillingCalendarOf, phisBillingCounterYear, renderPhisBillingNumber } from "./number-template.ts";
@@ -56,6 +57,8 @@ export type PhisBillingSettingsView = {
   dunning: {
     series: string | null;
     interestRate: string | null;
+    /** `PhisBillingDunningFlag`: 1 = FeeTaxable. */
+    flags: number;
     levels: (PhisBillingSettingsValue["dunning"]["levels"][number] & { level: number })[];
   };
   /** What Core's dunning still needs before it runs: `series` (an open series of the key that numbers reminders), `renderer`. */
@@ -70,7 +73,7 @@ function valueOf(stored: PhisStoredBillingSettings | null): PhisBillingSettingsV
   if (!stored) return phisBillingDefaultSettings();
   return {
     delivery: stored.deliveryChannel,
-    dunning: { series: stored.dunningSeriesKey, interestRate: stored.dunningInterestRate, levels: stored.dunningLevels },
+    dunning: { series: stored.dunningSeriesKey, interestRate: stored.dunningInterestRate, flags: stored.dunningFlags, levels: stored.dunningLevels },
   };
 }
 
@@ -113,7 +116,7 @@ export async function savePhisBillingSettings(staff: { siteId: number; actorUser
     }
     const saved = await writePhisBillingSettingsRow(db, {
       siteId: staff.siteId, deliveryChannel: value.delivery, dunningSeriesKey: value.dunning.series, dunningInterestRate: value.dunning.interestRate,
-      dunningLevels: value.dunning.levels, updatedByUserId: staff.actorUserId,
+      dunningFlags: value.dunning.flags, dunningLevels: value.dunning.levels, updatedByUserId: staff.actorUserId,
     }, version as number);
     if (!saved) throw new PhisBillingError("invalid_state", "The billing settings were saved by somebody else in the meantime; read them again.");
     return viewOf(db, staff.siteId, saved);
@@ -168,33 +171,72 @@ function interestFrom(invoice: PhisBillingDocument, reminders: readonly PhisStor
 
 export type PhisBillingDunningOutcome = "reminded" | "ended" | "waiting" | "skipped";
 
+/** The invoice as the dunning reads it, and the step it is at; `null` where it is none to remind of. */
+async function judge(db: Db, siteId: number, invoiceId: string, now: Date, lock: boolean) {
+  const settings = await readPhisBillingSettingsRow(db, siteId);
+  if (!settings?.dunningSeriesKey) return null;
+  const invoice = await readPhisBillingDocument(db, siteId, invoiceId, lock);
+  const record = invoice?.record;
+  if (!invoice || !record || record.kind !== "invoice" || record.source.kind !== "addon" || record.status !== "available" || record.dueAt === null
+    || (record.flags & (PhisBillingDocumentFlag.Voided | PhisBillingDocumentFlag.DunningEnded)) !== 0 || record.writtenOff
+    || (record.paymentState?.state !== "open" && record.paymentState?.state !== "partially-paid")) {
+    return null;
+  }
+  const reminders = await listPhisBillingRemindersOf(db, siteId, [record.id]);
+  const step = phisBillingNextDunningStep({
+    now: now.getTime(), invoice: { dueAt: record.dueAt, delivery: record.delivery },
+    reminders: reminders.map(reminder => ({ level: reminder.record.content?.reminder?.level ?? 0, status: reminder.record.status, dueAt: reminder.record.dueAt,
+      delivery: reminder.record.delivery })),
+    firstLevelDisabled: ((settings.dunningLevels[0]?.flags ?? 0) & PhisBillingDunningLevelFlag.Disabled) !== 0,
+  });
+  return { settings, invoice, reminders, step };
+}
+
+/** The fee a level charges in the invoice's currency; 0 for none. */
+function feeOf(settings: PhisStoredBillingSettings, level: number, currency: string) {
+  return BigInt(settings.dunningLevels[level - 1]?.fees[currency] ?? "0");
+}
+
 /**
- * One invoice under its row lock: re-read, judged (`phisBillingNextDunningStep`) and either left, reminded of
- * at the next level, or marked `DunningEnded`. Safe to run twice: a level is issued once (its idempotency
- * key), and the step after it waits for that reminder's own period.
+ * One invoice: judged, and either left, reminded of at the next level, or marked `DunningEnded` -- the write
+ * under the invoice's row lock, judged again there. Where the level charges a fee and the Site's fee carries
+ * VAT (`FeeTaxable`), the fee's tax is recorded first (`recordPhisBillingFeeTax`, idempotent per invoice and
+ * level), since a tax service cannot be asked inside the transaction. Safe to run twice: a level is issued
+ * once (its idempotency key), and the step after it waits for that reminder's own period.
  */
-export async function dunPhisBillingInvoice(siteId: number, invoiceId: string, now: Date): Promise<{ outcome: PhisBillingDunningOutcome; documentId?: string }> {
+export async function dunPhisBillingInvoice(siteId: number, invoiceId: string, now: Date, deps: { feeTax?: PhisBillingFeeTaxer; signal?: AbortSignal } = {})
+: Promise<{ outcome: PhisBillingDunningOutcome; documentId?: string }> {
   const site = await getSiteIdentityById(siteId);
   if (!site) return { outcome: "skipped" };
   const listeners = listPhisBillingListeners();
-  return withPoolTransaction(getPool(), async db => {
-    const settings = await readPhisBillingSettingsRow(db, siteId);
-    if (!settings?.dunningSeriesKey) return { outcome: "skipped" as const };
-    const invoice = await readPhisBillingDocument(db, siteId, invoiceId, true);
-    const record = invoice?.record;
-    if (!invoice || !record || record.kind !== "invoice" || record.source.kind !== "addon" || record.status !== "available" || record.dueAt === null
-      || (record.flags & (PhisBillingDocumentFlag.Voided | PhisBillingDocumentFlag.DunningEnded)) !== 0 || record.writtenOff
-      || (record.paymentState?.state !== "open" && record.paymentState?.state !== "partially-paid")) {
-      return { outcome: "skipped" as const };
+  const planned = await judge(getPool(), siteId, invoiceId, now, false);
+  if (!planned) return { outcome: "skipped" };
+  if (planned.step.action === "wait") return { outcome: "waiting" };
+  let feeTax: PhisBillingFeeTax | null = null;
+  if (planned.step.action === "remind") {
+    const level = planned.step.level;
+    const content = planned.invoice.record.content!;
+    const fee = feeOf(planned.settings, level, content.currency);
+    if (fee > BigInt(0) && (planned.settings.dunningFlags & PhisBillingDunningFlag.FeeTaxable) !== 0) {
+      try {
+        feeTax = await (deps.feeTax ?? recordPhisBillingFeeTax)({
+          siteId, siteKey: site.key, invoice: planned.invoice.record, level, feeMinor: fee, description: await translator(content.locale)(WORDS.fee, "billing reminder line"),
+          now, signal: deps.signal ?? AbortSignal.timeout(60_000),
+        });
+      } catch (error) {
+        logRuntimeEvent("warn", "billing.dunning.fee_tax_failed", {
+          message: "Core's dunning could not record the tax of a reminder fee; the invoice is reminded of with the next run.", siteKey: site.key,
+          error: normalizeLogThrowable(error), meta: { documentId: invoiceId, level },
+        });
+        return { outcome: "skipped" };
+      }
     }
-    const reminders = await listPhisBillingRemindersOf(db, siteId, [record.id]);
-    const levels = settings.dunningLevels;
-    const step = phisBillingNextDunningStep({
-      now: now.getTime(), invoice: { dueAt: record.dueAt, delivery: record.delivery },
-      reminders: reminders.map(reminder => ({ level: reminder.record.content?.reminder?.level ?? 0, status: reminder.record.status, dueAt: reminder.record.dueAt,
-        delivery: reminder.record.delivery })),
-      firstLevelDisabled: ((levels[0]?.flags ?? 0) & PhisBillingDunningLevelFlag.Disabled) !== 0,
-    });
+  }
+  return withPoolTransaction(getPool(), async db => {
+    const judged = await judge(db, siteId, invoiceId, now, true);
+    if (!judged) return { outcome: "skipped" as const };
+    const { invoice, reminders, settings, step } = judged;
+    const record = invoice.record;
     if (step.action === "wait") return { outcome: "waiting" as const };
     if (step.action === "end") {
       record.flags |= PhisBillingDocumentFlag.DunningEnded;
@@ -203,7 +245,13 @@ export async function dunPhisBillingInvoice(siteId: number, invoiceId: string, n
       await enqueuePhisBillingDocumentChanged(db, invoice, listeners);
       return { outcome: "ended" as const, documentId: record.id };
     }
-    const reminder = await issueReminder(db, { invoice, reminders, level: step.level, settings, now, timeZone: site.timeZone });
+    // Judged otherwise under the lock than before it (paid, another level, other settings): the next run decides, with the tax recorded.
+    const fee = feeOf(settings, step.level, record.content!.currency);
+    const taxable = fee > BigInt(0) && (settings.dunningFlags & PhisBillingDunningFlag.FeeTaxable) !== 0;
+    if (planned.step.action !== "remind" || planned.step.level !== step.level) return { outcome: "waiting" as const };
+    // A taxable fee of an invoice that recorded tax is charged only with its own recorded tax, for this very amount.
+    if (taxable && record.taxTransactionId !== null && feeTax?.line.amountMinor !== fee.toString()) return { outcome: "waiting" as const };
+    const reminder = await issueReminder(db, { invoice, reminders, level: step.level, settings, now, timeZone: site.timeZone, feeTax: taxable ? feeTax : null });
     if (!reminder) return { outcome: "skipped" as const };
     await enqueuePhisBillingDocumentChanged(db, reminder, listeners);
     return { outcome: "reminded" as const, documentId: reminder.record.id };
@@ -213,8 +261,10 @@ export async function dunPhisBillingInvoice(siteId: number, invoiceId: string, n
 /** The reminder of one level, issued on the merchant's behalf; `null` where the Site cannot issue it now (logged). */
 async function issueReminder(db: Db, input: {
   invoice: PhisStoredBillingDocument; reminders: readonly PhisStoredBillingDocument[]; level: number; settings: PhisStoredBillingSettings; now: Date; timeZone: string;
+  /** The fee's recorded tax where the Site's fee carries VAT and the invoice recorded tax; `null`: the fee is outside-scope. */
+  feeTax: PhisBillingFeeTax | null;
 }): Promise<PhisStoredBillingDocument | null> {
-  const { invoice, settings, level, now } = input;
+  const { invoice, settings, level, now, feeTax } = input;
   const record = invoice.record;
   const source = record.source.addonId;
   const idempotencyKey = `phis-dunning:${record.id}:${level}`;
@@ -234,12 +284,26 @@ async function issueReminder(db: Db, input: {
   const locale = content.locale;
   const translate = translator(locale);
   const lines: PhisBillingDocumentLine[] = [];
-  const fee = BigInt(levelSettings.fees[content.currency] ?? "0");
+  const taxes: PhisBillingDocumentContent["totals"]["taxes"][number][] = [];
+  let tax = BigInt(0);
+  const fee = feeOf(settings, level, content.currency);
   if (fee > BigInt(0)) {
-    lines.push({ reference: "reminder-fee", kind: "fee", description: await translate(WORDS.fee, "billing reminder line"), quantity: "1", unit: null,
-      unitMinor: fee.toString(), lineMinor: fee.toString(), taxRate: null, taxCategory: "general",
-      // A reminder fee is damages for the delay, not a supply: charged without tax (owner's decision to confirm per law).
-      taxability: "outside-scope", servicePeriod: null });
+    const description = await translate(WORDS.fee, "billing reminder line");
+    if (feeTax) {
+      // As the fee's own recorded tax calculated it: taxable at its rate, or whatever else the calculation answered.
+      const line = feeTax.line;
+      const lineTax = BigInt(line.taxMinor);
+      lines.push({ reference: PHIS_BILLING_REMINDER_FEE_LINE, kind: "fee", description, quantity: "1", unit: null, unitMinor: line.amountMinor, lineMinor: line.amountMinor,
+        taxRate: line.rate, taxCategory: line.taxCategory, taxability: line.taxability, servicePeriod: null });
+      tax += lineTax;
+      const base = feeTax.basis === "final" ? BigInt(line.amountMinor) - lineTax : BigInt(line.amountMinor);
+      taxes.push({ rate: line.rate, jurisdiction: line.jurisdiction, taxability: line.taxability,
+        base: { currency: content.currency, minor: base.toString() }, tax: { currency: content.currency, minor: lineTax.toString() } });
+    } else {
+      // Unless the Site's fee carries VAT, it is damages for the delay (Germany, Austria): no tax.
+      lines.push({ reference: PHIS_BILLING_REMINDER_FEE_LINE, kind: "fee", description, quantity: "1", unit: null,
+        unitMinor: fee.toString(), lineMinor: fee.toString(), taxRate: null, taxCategory: "general", taxability: "outside-scope", servicePeriod: null });
+    }
   }
   const rate = settings.dunningInterestRate;
   if (rate !== null && (levelSettings.flags & PhisBillingDunningLevelFlag.Interest) !== 0) {
@@ -249,23 +313,26 @@ async function issueReminder(db: Db, input: {
     if (interest > BigInt(0)) {
       const description = (await translate(WORDS.interest, "billing reminder line")).replace(/%(\d)/gu, (token, digit: string) => (
         { 1: rate, 2: money(open, content.currency, locale), 3: day(from, locale, input.timeZone), 4: day(to, locale, input.timeZone) } as Record<string, string>)[digit] ?? token);
+      // Interest is damages everywhere: never any tax.
       lines.push({ reference: "default-interest", kind: "interest", description: description.slice(0, 500), quantity: "1", unit: null,
         unitMinor: interest.toString(), lineMinor: interest.toString(), taxRate: null, taxCategory: "general", taxability: "outside-scope",
         servicePeriod: { from: new Date(from).toISOString(), to: new Date(to).toISOString() } });
     }
   }
-  const charged = lines.reduce((sum, line) => sum + BigInt(line.lineMinor), BigInt(0));
+  const linesMinor = lines.reduce((sum, line) => sum + BigInt(line.lineMinor), BigInt(0));
+  // A tax-inclusive basis prints the lines with their tax; a net one adds it.
+  const total = content.basis === "final" ? linesMinor : linesMinor + tax;
   const address = invoice.buyerAddressId === null ? null : await readCurrentPhisBillingAddress(db, invoice.siteId, invoice.buyerAddressId);
   const dueAt = new Date(now.getTime() + levelSettings.graceDays * 86_400_000).toISOString();
   const payment = content.payment;
   const draft: PhisBillingDocumentContent = {
     locale, currency: content.currency, basis: content.basis, seller: content.seller, buyer: buyerOf(address, content.buyer),
-    lines, totals: { net: { currency: content.currency, minor: charged.toString() }, taxes: [], total: { currency: content.currency, minor: charged.toString() } },
+    lines, totals: { net: { currency: content.currency, minor: (total - tax).toString() }, taxes, total: { currency: content.currency, minor: total.toString() } },
     servicePeriod: null, notes: null,
     payment: {
       dueAt, reference: payment?.reference ?? null, referenceType: payment?.referenceType ?? "none", iban: payment?.iban ?? null, bic: payment?.bic ?? null,
       // The invoice's code for what is asked now: what is open and what this reminder charges.
-      paymentCode: phisBillingPaymentCodeForAmount(payment?.paymentCode ?? null, open + charged, content.currency),
+      paymentCode: phisBillingPaymentCodeForAmount(payment?.paymentCode ?? null, open + total, content.currency),
       // The issuer's route pays its own invoice, not Core's reminder.
       payRoute: null,
     },
@@ -290,11 +357,12 @@ async function issueReminder(db: Db, input: {
     buyerAddressId: address?.id ?? invoice.buyerAddressId,
     record: {
       id: randomUUID(), kind: "reminder", number, label: await translate(WORDS.label[level - 1] ?? WORDS.label[2], "billing reminder title"),
-      issuer: record.issuer, source: record.source, issuedAt, total: { currency: content.currency, minor: charged.toString() }, presentment: null,
+      issuer: record.issuer, source: record.source, issuedAt, total: { currency: content.currency, minor: total.toString() }, presentment: null,
       status: "pending", file: null, content: checked,
       rendering: { state: "pending", renderer: null, attempts: 0, error: null, nextAttemptAt: issuedAt },
       paymentState: null, settlements: [], writtenOff: null, dueAt, creditedMinor: "0", subject: record.subject, consumerAddonId: record.consumerAddonId,
-      reference: record.reference, payment: null, subscription: null, taxTransactionId: null, correctsId: record.id, issuedBy: null,
+      // The reminder's own recorded tax, never the invoice's.
+      reference: record.reference, payment: null, subscription: null, taxTransactionId: feeTax?.transactionId ?? null, correctsId: record.id, issuedBy: null,
       retainUntil: phisBillingRetainUntil(calendar.year, await readPhisBillingRetentionYears(db, invoice.siteId, PHIS_BILLING_RETENTION_YEARS_DEFAULT)),
       flags: PhisBillingDocumentFlag.IssuedByCore, createdAt: issuedAt, version: 1,
       delivery: channel === null ? null : { channel, at: null },

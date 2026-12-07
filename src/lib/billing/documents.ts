@@ -999,6 +999,7 @@ export async function failPhisProviderDocuments(siteId: number, paymentId: strin
 export async function voidIncompletePhisBillingDocuments(listeners: () => readonly string[], limit = 100): Promise<number> {
   const stale = await listStalePendingPhisBillingDocuments(getPool(), new Date(Date.now() - 24 * 3_600_000), limit);
   let voided = 0;
+  const withdrawn: { siteId: number; reminder: PhisBillingDocument }[] = [];
   for (const entry of stale) {
     await withPoolTransaction(getPool(), async db => {
       const document = await readPhisBillingDocument(db, entry.siteId, entry.id, true);
@@ -1010,7 +1011,19 @@ export async function voidIncompletePhisBillingDocuments(listeners: () => readon
       await syncPeriodInvoice(db, document);
       if (document.record.kind === "credit-note" && document.record.correctsId) await recredit(db, actor, document.record.correctsId);
       voided += 1;
+      if ((document.record.flags & PhisBillingDocumentFlag.IssuedByCore) !== 0 && document.record.taxTransactionId) withdrawn.push({ siteId: entry.siteId, reminder: document.record });
     });
+  }
+  // A reminder Core issued and withdrew again: the tax it recorded for its fee is reversed, as nobody else would.
+  for (const { siteId, reminder } of withdrawn) {
+    const site = await getSiteIdentityById(siteId);
+    if (!site) continue;
+    try {
+      const { reversePhisBillingReminderTax } = await import("./dunning-tax.ts");
+      await reversePhisBillingReminderTax({ siteId: site.id, siteKey: site.key, reminder, signal: AbortSignal.timeout(60_000) });
+    } catch {
+      // Idempotent per reminder; staff see the open tax in Accounting > Taxes. Nothing else of the void depends on it.
+    }
   }
   return voided;
 }

@@ -4111,6 +4111,9 @@ CREATE TABLE IF NOT EXISTS phis.billing_settings (
   delivery_channel VARCHAR(8) NOT NULL DEFAULT 'email' CHECK (delivery_channel IN ('email','paper')),
   dunning_series_key VARCHAR(64) NULL CHECK (dunning_series_key ~ '^[a-z0-9][a-z0-9-]{0,63}$'),
   dunning_interest_rate NUMERIC(7,4) NULL CHECK (dunning_interest_rate > 0 AND dunning_interest_rate <= 100),
+  -- 1 = FeeTaxable: a reminder fee carries VAT (CH, LI), calculated and recorded by Core through the invoice's
+  -- tax profile and buyer; unset, it is outside-scope (DE, AT: damages). Interest never carries any.
+  dunning_flags SMALLINT NOT NULL DEFAULT 0 CHECK (dunning_flags BETWEEN 0 AND 1),
   dunning_levels JSONB NOT NULL CHECK (jsonb_typeof(dunning_levels) = 'array' AND jsonb_array_length(dunning_levels) = 3),
   version INT NOT NULL DEFAULT 1 CHECK (version > 0),
   updated_by_user_id INT NULL REFERENCES phis.user_accounts(id) ON DELETE SET NULL,

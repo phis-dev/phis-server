@@ -1271,8 +1271,20 @@ merchant's own, issued by Add-ons -- and shows a person all of theirs and Admin 
   reference, is numbered from the settings' series whatever its `sources` say, prints the current version of
   the buyer's address entry, asks for the open amount, a fee and interest only as staff entered them (the
   level's fee in the invoice's currency; simple interest at the Site's yearly rate for the whole days since
-  the invoice's due date or the last interest line, on levels flagged `Interest`), both `outside-scope`, and
-  carries the invoice's payment code with the amount asked now; its due date is the level's grace days on.
+  the invoice's due date or the last interest line, on levels flagged `Interest`), and carries the invoice's
+  payment code with the amount asked now; its due date is the level's grace days on. Interest is always
+  `outside-scope`. The fee is too, unless the Site's settings set `dunning.flags` `FeeTaxable` (owner,
+  2026-12-07: a reminder fee is part of the consideration in Switzerland and Liechtenstein, damages in Germany
+  and Austria): then Core calculates and records the fee's tax itself (`src/lib/billing/dunning-tax.ts`, the
+  engine behind `taxes:v1`) with the profile, customer, tax id handling, basis and currency of the tax the
+  invoice recorded, under the grant of the consumer that recorded it, as one line of the invoice's largest
+  line's tax category -- idempotent per invoice and level, and before the reminder is written, since a tax
+  service cannot be asked inside Core's transaction. The reminder names that transaction (`taxTransactionId`,
+  never the invoice's) and prints what the calculation answered (rate and taxability of the fee line,
+  `totals.taxes`): taxable, or zero-rated, reverse charge, not registered, outside-scope. An invoice that
+  recorded no tax leaves the fee `outside-scope`. Written off by staff, the fee's tax is reversed by Core for
+  its unpaid part (the write-off's answer says where that was refused; asking again retries it); a Core reminder
+  withdrawn as incomplete has it reversed in full.
   It is rendered by the Site's renderer and delivered like every document (the level's channel where set).
   Its own lines are settled, written off or withdrawn by staff only: `billing:v1` refuses the issuer.
   Settings and the dunning list: `GET`/`PUT /api/site/accounting/billing-settings` (Admin and Accountant;
