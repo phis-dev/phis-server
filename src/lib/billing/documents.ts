@@ -4,9 +4,11 @@ import { createHmac, randomUUID, timingSafeEqual } from "node:crypto";
 import { isDeepStrictEqual } from "node:util";
 
 import {
-  PHIS_BILLING_SETTLEMENTS_MAX, PhisBillingDocumentFlag, type PhisBillingCapabilityV1, type PhisBillingDocument, type PhisBillingDocumentIssueInput,
-  type PhisBillingDocumentKind, type PhisBillingNumberSeries, type PhisBillingNumberedDocumentKind, type PhisBillingSettlementMethod,
+  PHIS_BILLING_SETTLEMENTS_MAX, PhisBillingDocumentFlag, type PhisBillingCapabilityV1, type PhisBillingDeliveryChannel, type PhisBillingDocument,
+  type PhisBillingDocumentIssueInput, type PhisBillingDocumentKind, type PhisBillingDocumentPreviewInput, type PhisBillingNumberSeries,
+  type PhisBillingNumberedDocumentKind, type PhisBillingSettlementMethod,
 } from "@phis/contracts/billing";
+import { PhisSiteAddressFlags } from "@phis/contracts/users";
 import { PhisPaymentDocumentFeatureFlag, type PhisPaymentProviderDocument } from "@phis/contracts/payments";
 import type { PoolClient } from "pg";
 
@@ -18,6 +20,8 @@ import {
   readPhisBillingSourceKinds, sumPhisBillingCredits, takePhisBillingSerial, writePhisBillingDocument, type PhisBillingDocumentFilter, type PhisStoredBillingDocument,
   type PhisStoredBillingSeries, type PhisStoredBillingSettlement,
   enqueuePhisBillingRenderTask, finishPhisBillingRenderTask, readPhisBillingRenderer, skipPhisBillingRenderTask, type PhisBillingRenderTask,
+  enqueuePhisBillingDocumentMail, readCurrentPhisBillingAddress, readPhisBillingAddress, readPhisBillingSettingsRow, readPhisBillingSubjectUserId,
+  type PhisBillingAddressEntry,
 } from "@/db/billing.mts";
 import { listPhisPaymentRefunds } from "@/db/payments.mts";
 import { retryPhisPaymentRecordTasks } from "@/db/payment-records.mts";
@@ -34,6 +38,7 @@ import { PhisPaymentError } from "@/lib/payments/validation";
 import {
   parsePhisBillingTemplate, phisBillingCalendarOf, phisBillingCounterYear, renderPhisBillingNumber,
 } from "./number-template.ts";
+import { PHIS_BILLING_DELIVERED_KINDS, PHIS_BILLING_DELIVERY_CHANNELS, phisBillingDeliveryChannel } from "./delivery-rules.ts";
 import { phisBillingDerivePaymentState, phisBillingHasPaymentState } from "./payment-state.ts";
 import { deletePhisBillingFile, phisBillingFileStorageKey, putPhisBillingFile, readPhisBillingFile } from "./store.ts";
 import { phisBillingRendererGap } from "./renderer-rules.ts";
@@ -298,29 +303,46 @@ async function recredit(db: Db, actor: PhisBillingActor, invoiceId: string) {
   await syncPeriodInvoice(db, invoice);
 }
 
-/**
- * `billing:v1` `issue`. `issuedFor` is the Add-on whose sale it documents, which the caller has checked
- * names the issuer in its manifest's `billing.issuedBy`; `declaredKinds` what the issuer's manifest states
- * it issues; `payRoutes` the ids of its `GET` `site-user` routes, the only ones `content.payment.payRoute`
- * may name.
- */
-export async function issuePhisBillingDocument(actor: PhisBillingActor, input: PhisBillingDocumentIssueInput, rules: {
+/** What an issuer's manifest and the Site allow it, as `issue` and `preview` are handed them. */
+export type PhisBillingIssueRules = {
   declaredKinds: readonly PhisBillingDocumentKind[];
   mayIssueFor: (consumerAddonId: string) => boolean;
   payRoutes: readonly string[];
-}): Promise<PhisBillingDocument> {
+};
+
+/** An issue's input read and checked as far as it can be without the Site's records. */
+type PreparedIssue = {
+  issuer: string; numbered: boolean; ownNumber: string | null; label: string; reference: string; consumerAddonId: string; issuedAt: string;
+  merchant: PhisBillingDocument["issuer"]; content: NonNullable<PhisBillingDocument["content"]>; corrects: boolean;
+  payment: PhisBillingDocument["payment"]; subscription: PhisBillingDocument["subscription"]; taxTransactionId: string | null; hasState: boolean;
+  settled: ReturnType<typeof readSettlementInput> | null;
+  /** `delivery` as given; `null` for none. */
+  delivery: PhisBillingDeliveryChannel | null;
+  buyerAddressId: number | null;
+};
+
+/**
+ * What `issue` and `preview` check before they read the Site's records: the kind against the manifest and the
+ * operator's allow-list, the input's shape, the content, the payment route, the delivery. A preview has no
+ * idempotency key, file or own number, and needs no recorded tax yet (it comes before the tax is recorded).
+ */
+async function prepareIssue(actor: PhisBillingActor, input: PhisBillingDocumentIssueInput, rules: PhisBillingIssueRules, mode: "issue" | "preview"): Promise<PreparedIssue> {
   const issuer = requireIssuer(actor);
-  if (!input || typeof input !== "object") throw new PhisBillingError("invalid_input", "issue takes a document.");
+  const preview = mode === "preview";
+  if (!input || typeof input !== "object") throw new PhisBillingError("invalid_input", `${mode} takes a document.`);
   if (!PHIS_BILLING_KINDS.includes(input.kind)) throw new PhisBillingError("invalid_input", `kind is one of ${PHIS_BILLING_KINDS.join(", ")}.`);
   const numbered = PHIS_BILLING_NUMBERED_KINDS.includes(input.kind);
   if (!rules.declaredKinds.includes(input.kind)) throw new PhisBillingError("forbidden", `The manifest of ${issuer} does not declare that it issues ${input.kind} (billing.issues).`);
   const allowed = await readPhisBillingSourceKinds(getPool(), actor.siteId, issuer);
   if (!allowed.includes(input.kind)) throw new PhisBillingError("forbidden", `${issuer} is not allowed to issue ${input.kind} on this Site (phis billing source allow).`);
+  if (preview && (input.number !== undefined || input.idempotencyKey !== undefined || input.file !== undefined)) {
+    throw new PhisBillingError("invalid_input", "A preview takes no number, idempotency key or file: nothing is issued.");
+  }
   if (numbered ? typeof input.series !== "string" || input.number !== undefined : input.series !== undefined) {
     throw new PhisBillingError("invalid_input", numbered ? "An invoice, credit note or reminder names its series and no number of its own." : "A receipt or confirmation names no series.");
   }
   const ownNumber = input.number === undefined ? null : readPhisBillingText(input.number, "number", 40);
-  const idempotencyKey = readPhisBillingText(input.idempotencyKey, "idempotencyKey", 255);
+  if (!preview) readPhisBillingText(input.idempotencyKey, "idempotencyKey", 255);
   const label = readPhisBillingText(input.label, "label");
   const reference = readPhisBillingText(input.reference, "reference", 255);
   const consumerAddonId = input.consumerAddonId ?? issuer;
@@ -333,8 +355,10 @@ export async function issuePhisBillingDocument(actor: PhisBillingActor, input: P
   if (content.payment?.payRoute && !rules.payRoutes.includes(content.payment.payRoute)) {
     throw new PhisBillingError("invalid_input", `content.payment.payRoute names no GET route of ${issuer} for a signed-in person (auth site-user).`);
   }
-  if (input.file !== "follows" && input.file !== "render" && input.file !== "none") throw new PhisBillingError("invalid_input", "file is follows, render or none.");
-  if (input.file === "none" && numbered) throw new PhisBillingError("invalid_input", "An invoice, credit note or reminder is issued with its file (file: follows).");
+  if (!preview) {
+    if (input.file !== "follows" && input.file !== "render" && input.file !== "none") throw new PhisBillingError("invalid_input", "file is follows, render or none.");
+    if (input.file === "none" && numbered) throw new PhisBillingError("invalid_input", "An invoice, credit note or reminder is issued with its file (file: follows).");
+  }
   const corrects = input.kind === "credit-note" || input.kind === "reminder";
   if (corrects !== (typeof input.correctsId === "string")) throw new PhisBillingError("invalid_input", corrects ? `A ${input.kind} names the invoice it refers to (correctsId).` : "Only a credit note or a reminder names a document it refers to.");
   const payment = input.payment == null ? null : { paymentId: readPhisBillingText(input.payment.paymentId, "payment.paymentId", 64), refundId: input.payment.refundId == null ? null : readPhisBillingText(input.payment.refundId, "payment.refundId", 64) };
@@ -346,10 +370,11 @@ export async function issuePhisBillingDocument(actor: PhisBillingActor, input: P
   /*
    * A document never prints a tax the ledger does not hold (design/TAXES.md section 13): where any tax line is
    * not zero it names the recorded tax transaction, whose taxes Core compares per jurisdiction and rate below.
-   * One without tax may name one too (a reverse-charged invoice), and is compared the same way.
+   * One without tax may name one too (a reverse-charged invoice), and is compared the same way. A preview
+   * comes before the tax is recorded: it prints the issuer's statement, and a transaction given is compared.
    */
   const taxTransactionId = input.taxTransactionId == null ? null : readPhisBillingText(input.taxTransactionId, "taxTransactionId", 64);
-  if (taxTransactionId === null && content.totals.taxes.some(entry => entry.tax.minor !== "0")) {
+  if (!preview && taxTransactionId === null && content.totals.taxes.some(entry => entry.tax.minor !== "0")) {
     throw new PhisBillingError("invalid_input", "A document that prints tax names the recorded tax transaction (taxTransactionId).");
   }
   const hasState = phisBillingHasPaymentState(input.kind, content);
@@ -359,11 +384,128 @@ export async function issuePhisBillingDocument(actor: PhisBillingActor, input: P
     if (BigInt(read.minor) > BigInt(content.totals.total.minor)) throw new PhisBillingError("invalid_input", "The settlement is more than the document's total.");
     return read;
   })();
+  const delivery = input.delivery == null ? null : input.delivery;
+  if (delivery !== null) {
+    if (!PHIS_BILLING_DELIVERY_CHANNELS.includes(delivery)) throw new PhisBillingError("invalid_input", `delivery is ${PHIS_BILLING_DELIVERY_CHANNELS.join(" or ")}, or null.`);
+    if (!PHIS_BILLING_DELIVERED_KINDS.includes(input.kind)) throw new PhisBillingError("invalid_input", "Only an invoice, a credit note or a reminder states how it is delivered.");
+    if (delivery === "email" && input.subject == null) throw new PhisBillingError("invalid_input", "A document without a subject is not delivered by e-mail: Core holds no address for a guest.");
+  }
+  const buyerAddressId = input.buyerAddressId == null ? null : input.buyerAddressId;
+  if (buyerAddressId !== null && (!Number.isSafeInteger(buyerAddressId) || buyerAddressId < 1)) throw new PhisBillingError("invalid_input", "buyerAddressId is an entry of the Site's address book, or null.");
+  return { issuer, numbered, ownNumber, label, reference, consumerAddonId, issuedAt, merchant, content, corrects, payment, subscription, taxTransactionId,
+    hasState, settled, delivery, buyerAddressId };
+}
+
+/** What the Site's records say of an issue, checked: whose it is, who issues it, its links, its invoice, its series, its delivery. */
+type CheckedIssue = {
+  subjectId: number | null; issuedBySubjectId: number | null; corrected: PhisStoredBillingDocument | null; series: PhisStoredBillingSeries | null;
+  buyerAddressId: number | null; delivery: PhisBillingDocument["delivery"];
+};
+
+/**
+ * The checks of `issue` and `preview` against the Site's records, in the caller's transaction: the subject,
+ * `issuedBy`, the payment and subscription links, the invoice a credit note or reminder refers to, the printed
+ * tax, the series (locked for `issue`, which numbers from it next), and the delivery -- the buyer's address
+ * entry (theirs, or a guest's for a document without a subject) and the channel it leads to.
+ */
+async function checkIssue(db: Db, actor: PhisBillingActor, input: PhisBillingDocumentIssueInput, prepared: PreparedIssue, lock: boolean): Promise<CheckedIssue> {
+  const { issuer, consumerAddonId, content, payment, subscription, taxTransactionId } = prepared;
+  const subjectId = input.subject == null ? null : await findPhisBillingSubjectId(db, actor.siteId, input.subject);
+  if (input.subject != null && subjectId === null) throw new PhisBillingError("invalid_input", "subject is nobody on this Site.");
+  const issuedBySubjectId = await actingPersonSubjectId(db, actor, input.issuedBy, "issuedBy");
+  if (payment && !await isPhisBillingSaleLinkOf(db, actor.siteId, consumerAddonId, { paymentId: payment.paymentId })) {
+    throw new PhisBillingError("invalid_input", "payment is not a payment of this sale's Add-on.");
+  }
+  if (subscription && !await isPhisBillingSaleLinkOf(db, actor.siteId, consumerAddonId, { subscriptionId: subscription.subscriptionId })) {
+    throw new PhisBillingError("invalid_input", "subscription is not a subscription of this sale's Add-on.");
+  }
+  let corrected: PhisStoredBillingDocument | null = null;
+  if (prepared.corrects) {
+    corrected = await readPhisBillingDocument(db, actor.siteId, input.correctsId!, lock);
+    if (!corrected || corrected.record.kind !== "invoice" || corrected.record.status === "voided" || corrected.record.consumerAddonId !== consumerAddonId) {
+      throw new PhisBillingError("invalid_input", "correctsId is not an invoice of this sale's Add-on that was issued.");
+    }
+    if (corrected.record.total.currency !== content.currency) throw new PhisBillingError("invalid_input", "A credit note or reminder is in its invoice's currency.");
+    if (input.kind === "reminder") {
+      // A reminder asks for what is still owed: never of a written-off invoice, never more than it and its credits leave.
+      if (corrected.record.writtenOff) throw new PhisBillingError("invalid_state", "A written-off invoice is not reminded of.");
+      const owed = BigInt(corrected.record.total.minor) - BigInt(corrected.record.creditedMinor);
+      if (BigInt(content.reminder!.openMinor) > owed) throw new PhisBillingError("invalid_input", "content.reminder.openMinor is more than the invoice and its credit notes leave.");
+    }
+    if (input.kind === "credit-note") {
+      const credited = await sumPhisBillingCredits(db, corrected.record.id);
+      if (credited + BigInt(content.totals.total.minor) > BigInt(corrected.record.total.minor)) {
+        throw new PhisBillingError("invalid_input", "The credit notes of an invoice never pass its total.");
+      }
+    }
+  }
+  if (taxTransactionId !== null) await checkPrintedTax(db, actor.siteId, { kind: input.kind, issuer, consumerAddonId, content, payment, corrected, taxTransactionId });
+  let series: PhisStoredBillingSeries | null = null;
+  if (prepared.numbered) {
+    series = await readOpenPhisBillingSeriesByKey(db, actor.siteId, input.series!, lock);
+    if (!series || !series.sources.includes(issuer) || !series.kinds.includes(input.kind as PhisBillingNumberedDocumentKind)) {
+      throw new PhisBillingError("forbidden", `There is no open series "${input.series}" that ${issuer} may number ${input.kind} from.`);
+    }
+  }
+  const address = await buyerAddressOf(db, actor.siteId, { kind: input.kind, given: prepared.buyerAddressId, subjectId, corrected });
+  const channel = phisBillingDeliveryChannel({
+    kind: input.kind, given: prepared.delivery, byHand: issuedBySubjectId !== null,
+    addressWantsPaper: address !== null && (address.flags & PhisSiteAddressFlags.PaperDocuments) !== 0,
+    levelChannel: null, invoiceChannel: corrected?.record.delivery?.channel ?? null,
+    siteChannel: (await readPhisBillingSettingsRow(db, actor.siteId))?.deliveryChannel ?? "email", hasSubject: subjectId !== null,
+  });
+  return { subjectId, issuedBySubjectId, corrected, series, buyerAddressId: address?.id ?? null, delivery: channel === null ? null : { channel, at: null } };
+}
+
+/**
+ * The address entry a document is addressed at: the one given -- the subject's own, or a guest's for a
+ * document without a subject -- and for a credit note or a reminder the current version of it, or of the
+ * invoice's where none is given. `null` where there is none.
+ */
+async function buyerAddressOf(db: Db, siteId: number, input: { kind: PhisBillingDocumentKind; given: number | null; subjectId: number | null;
+  corrected: PhisStoredBillingDocument | null }): Promise<PhisBillingAddressEntry | null> {
+  const follows = input.kind === "credit-note" || input.kind === "reminder";
+  const id = input.given ?? (follows ? input.corrected?.buyerAddressId ?? null : null);
+  if (id === null) return null;
+  const entry = follows ? await readCurrentPhisBillingAddress(db, siteId, id) : await readPhisBillingAddress(db, siteId, id);
+  if (input.given === null) return entry;
+  const ownerUserId = input.subjectId === null ? null : await readPhisBillingSubjectUserId(db, siteId, input.subjectId);
+  if (!entry || entry.userId !== ownerUserId) {
+    throw new PhisBillingError("invalid_input", input.subjectId === null
+      ? "buyerAddressId is a guest's entry of the Site's address book for a document without a subject."
+      : "buyerAddressId is an entry of the subject's own in the Site's address book.");
+  }
+  return entry;
+}
+
+/**
+ * Owes what a document that just became available still needs to reach its buyer: Core's mail for one
+ * delivered by e-mail to a person who is not detached. In the caller's transaction; the mail goes out with
+ * the next run of `notifications.deliver`, which records the delivery once the mail was handed over.
+ */
+async function oweDelivery(db: Db, document: PhisStoredBillingDocument) {
+  const { record } = document;
+  if (record.status !== "available" || record.delivery?.channel !== "email" || record.delivery.at !== null) return;
+  if (document.subjectId === null || (record.flags & PhisBillingDocumentFlag.Detached) !== 0) return;
+  await enqueuePhisBillingDocumentMail(db, { siteId: document.siteId, subjectId: document.subjectId, documentId: record.id, version: record.version, locale: record.content?.locale ?? "en" });
+}
+
+/**
+ * `billing:v1` `issue`. `mayIssueFor` says whether the Add-on whose sale it documents names the issuer in
+ * its manifest's `billing.issuedBy`; `declaredKinds` what the issuer's manifest states it issues; `payRoutes`
+ * the ids of its `GET` `site-user` routes, the only ones `content.payment.payRoute` may name.
+ */
+export async function issuePhisBillingDocument(actor: PhisBillingActor, input: PhisBillingDocumentIssueInput, rules: PhisBillingIssueRules): Promise<PhisBillingDocument> {
+  const prepared = await prepareIssue(actor, input, rules, "issue");
+  const { issuer, ownNumber, label, reference, consumerAddonId, issuedAt, merchant, content, payment, subscription, taxTransactionId, hasState, settled } = prepared;
+  const idempotencyKey = input.idempotencyKey;
   const request = { kind: input.kind, series: input.series ?? null, number: ownNumber, label, subject: input.subject ?? null, consumerAddonId, reference,
     issuedAt: input.issuedAt === undefined ? null : issuedAt, issuer: merchant, content, correctsId: input.correctsId ?? null, payment, subscription,
     taxTransactionId, issuedBy: input.issuedBy ?? null, file: input.file,
     // Only where given: a document issued without one keeps the request it always had.
-    ...(settled ? { settlement: { at: settled.at, minor: settled.minor, method: settled.given.method, paymentId: settled.paymentId, reference: settled.reference, recordedBy: settled.given.recordedBy ?? null } } : {}) };
+    ...(settled ? { settlement: { at: settled.at, minor: settled.minor, method: settled.given.method, paymentId: settled.paymentId, reference: settled.reference, recordedBy: settled.given.recordedBy ?? null } } : {}),
+    ...(prepared.delivery !== null ? { delivery: prepared.delivery } : {}),
+    ...(prepared.buyerAddressId !== null ? { buyerAddressId: prepared.buyerAddressId } : {}) };
   const timeZone = await siteTimeZone(actor.siteId);
   if (input.file === "render") {
     // Refused before a number is taken: the issuer learns at once that it must attach its own file.
@@ -379,51 +521,18 @@ export async function issuePhisBillingDocument(actor: PhisBillingActor, input: P
       if (!isDeepStrictEqual(previous.request, request)) throw new PhisBillingError("idempotency_conflict", "This idempotency key issued another document.");
       return previous;
     }
-    const subjectId = input.subject == null ? null : await findPhisBillingSubjectId(db, actor.siteId, input.subject);
-    if (input.subject != null && subjectId === null) throw new PhisBillingError("invalid_input", "subject is nobody on this Site.");
-    const issuedBySubjectId = await actingPersonSubjectId(db, actor, input.issuedBy, "issuedBy");
-    if (payment && !await isPhisBillingSaleLinkOf(db, actor.siteId, consumerAddonId, { paymentId: payment.paymentId })) {
-      throw new PhisBillingError("invalid_input", "payment is not a payment of this sale's Add-on.");
-    }
-    if (subscription && !await isPhisBillingSaleLinkOf(db, actor.siteId, consumerAddonId, { subscriptionId: subscription.subscriptionId })) {
-      throw new PhisBillingError("invalid_input", "subscription is not a subscription of this sale's Add-on.");
-    }
-    let corrected: PhisStoredBillingDocument | null = null;
-    if (corrects) {
-      corrected = await readPhisBillingDocument(db, actor.siteId, input.correctsId!, true);
-      if (!corrected || corrected.record.kind !== "invoice" || corrected.record.status === "voided" || corrected.record.consumerAddonId !== consumerAddonId) {
-        throw new PhisBillingError("invalid_input", "correctsId is not an invoice of this sale's Add-on that was issued.");
-      }
-      if (corrected.record.total.currency !== content.currency) throw new PhisBillingError("invalid_input", "A credit note or reminder is in its invoice's currency.");
-      if (input.kind === "reminder") {
-        // A reminder asks for what is still owed: never of a written-off invoice, never more than it and its credits leave.
-        if (corrected.record.writtenOff) throw new PhisBillingError("invalid_state", "A written-off invoice is not reminded of.");
-        const owed = BigInt(corrected.record.total.minor) - BigInt(corrected.record.creditedMinor);
-        if (BigInt(content.reminder!.openMinor) > owed) throw new PhisBillingError("invalid_input", "content.reminder.openMinor is more than the invoice and its credit notes leave.");
-      }
-      if (input.kind === "credit-note") {
-        const credited = await sumPhisBillingCredits(db, corrected.record.id);
-        if (credited + BigInt(content.totals.total.minor) > BigInt(corrected.record.total.minor)) {
-          throw new PhisBillingError("invalid_input", "The credit notes of an invoice never pass its total.");
-        }
-      }
-    }
-    if (taxTransactionId !== null) await checkPrintedTax(db, actor.siteId, { kind: input.kind, issuer, consumerAddonId, content, payment, corrected, taxTransactionId });
+    const checked = await checkIssue(db, actor, input, prepared, true);
+    const { subjectId, issuedBySubjectId, corrected, series } = checked;
     const calendar = phisBillingCalendarOf(new Date(issuedAt), timeZone);
     let number = ownNumber;
-    let series: PhisStoredBillingSeries | null = null;
     let seriesYear: number | null = null;
-    if (numbered) {
-      series = await readOpenPhisBillingSeriesByKey(db, actor.siteId, input.series!, true);
-      if (!series || !series.sources.includes(issuer) || !series.kinds.includes(input.kind as PhisBillingNumberedDocumentKind)) {
-        throw new PhisBillingError("forbidden", `There is no open series "${input.series}" that ${issuer} may number ${input.kind} from.`);
-      }
+    if (series) {
       seriesYear = phisBillingCounterYear(series.reset, calendar);
       number = renderPhisBillingNumber(parsePhisBillingTemplate(series.template, series.reset), await takePhisBillingSerial(db, series.id, seriesYear), calendar);
     }
     const stored: PhisStoredBillingDocument = {
       siteId: actor.siteId, subjectId, providerReference: null, seriesId: series?.id ?? null, seriesYear, storageKey: null, idempotencyKey, request, voidReason: null,
-      issuedBySubjectId, writtenOffBySubjectId: null, writtenOffKey: null,
+      issuedBySubjectId, writtenOffBySubjectId: null, writtenOffKey: null, buyerAddressId: checked.buyerAddressId,
       record: {
         id: randomUUID(), kind: input.kind, number, label, issuer: merchant, source: { kind: "addon", addonId: issuer }, issuedAt,
         total: { ...content.totals.total }, presentment: null, status: input.file === "none" ? "available" : "pending", file: null, content,
@@ -432,6 +541,7 @@ export async function issuePhisBillingDocument(actor: PhisBillingActor, input: P
         subject: input.subject ?? null, consumerAddonId, reference, payment, subscription, taxTransactionId, correctsId: corrected?.record.id ?? null,
         issuedBy: issuedBySubjectId === null ? null : input.issuedBy!,
         retainUntil: phisBillingRetainUntil(calendar.year, await siteRetentionYears(db, actor.siteId)), flags: 0, createdAt: new Date().toISOString(), version: 1,
+        delivery: checked.delivery,
       },
     };
     if (hasState) stored.record.paymentState = phisBillingDerivePaymentState(stored.record);
@@ -457,11 +567,50 @@ export async function issuePhisBillingDocument(actor: PhisBillingActor, input: P
     }
     if (input.file === "render") await enqueuePhisBillingRenderTask(db, actor.siteId, stored.record.id);
     await owe(db, actor, stored);
+    await oweDelivery(db, stored);
     if (corrected && input.kind === "credit-note") await recredit(db, actor, corrected.record.id);
     return stored;
   });
   return document.record;
 }
+
+/**
+ * The document `preview` renders: what `issue` would store now, checked as `issue` checks it, without a
+ * number -- nothing is taken from or reserved in its series -- and with the payment state it would have at
+ * issue. Nothing is written: the checks run in a transaction that is rolled back.
+ */
+export async function preparePhisBillingPreview(actor: PhisBillingActor, input: PhisBillingDocumentPreviewInput, rules: PhisBillingIssueRules)
+: Promise<{ record: PhisBillingDocument; corrected: PhisBillingDocument | null }> {
+  const prepared = await prepareIssue(actor, input as PhisBillingDocumentIssueInput, rules, "preview");
+  let result: { record: PhisBillingDocument; corrected: PhisBillingDocument | null } | null = null;
+  try {
+    await withPoolTransaction(getPool(), async db => {
+      const checked = await checkIssue(db, actor, input as PhisBillingDocumentIssueInput, prepared, false);
+      if (prepared.settled?.given.recordedBy != null) await actingPersonSubjectId(db, actor, prepared.settled.given.recordedBy, "settlement.recordedBy");
+      const { content } = prepared;
+      const record: PhisBillingDocument = {
+        id: randomUUID(), kind: input.kind, number: null, label: prepared.label, issuer: prepared.merchant, source: { kind: "addon", addonId: prepared.issuer },
+        issuedAt: prepared.issuedAt, total: { ...content.totals.total }, presentment: null, status: "pending", file: null, content, rendering: null,
+        paymentState: null, writtenOff: null, dueAt: content.payment?.dueAt ?? null, creditedMinor: "0",
+        settlements: prepared.settled ? [{ at: prepared.settled.at, minor: prepared.settled.minor, method: prepared.settled.given.method as PhisBillingSettlementMethod,
+          paymentId: prepared.settled.paymentId, reference: prepared.settled.reference, recordedBy: prepared.settled.given.recordedBy ?? null, recordedAt: new Date().toISOString() }] : [],
+        subject: input.subject ?? null, consumerAddonId: prepared.consumerAddonId, reference: prepared.reference, payment: prepared.payment,
+        subscription: prepared.subscription, taxTransactionId: prepared.taxTransactionId, correctsId: checked.corrected?.record.id ?? null,
+        issuedBy: checked.issuedBySubjectId === null ? null : input.issuedBy!, retainUntil: phisBillingRetainUntil(new Date(prepared.issuedAt).getUTCFullYear()),
+        flags: 0, createdAt: new Date().toISOString(), version: 1, delivery: checked.delivery,
+      };
+      if (prepared.hasState) record.paymentState = phisBillingDerivePaymentState(record);
+      result = { record, corrected: checked.corrected?.record ?? null };
+      // Nothing of a preview is kept, not even what a check read under a lock.
+      throw ROLLBACK;
+    });
+  } catch (error) {
+    if (error !== ROLLBACK) throw error;
+  }
+  return result!;
+}
+
+const ROLLBACK = Symbol("preview");
 
 /** A tax rate as printed, compared without trailing zeros ("8.10" is "8.1"). */
 const plainRate = (rate: string) => rate.includes(".") ? rate.replace(/0+$/u, "").replace(/\.$/u, "") : rate;
@@ -530,6 +679,10 @@ async function issuedBy(db: Db, actor: PhisBillingActor, documentId: unknown) {
   const issuer = requireIssuer(actor);
   const document = typeof documentId === "string" ? await readPhisBillingDocument(db, actor.siteId, documentId, true) : null;
   if (!document || document.record.source.kind !== "addon" || document.record.source.addonId !== issuer) throw new PhisBillingError("not_found", "No such document of this issuer.");
+  // A reminder Core issued on the merchant's behalf names the issuer's source, and is still staff's alone.
+  if ((document.record.flags & PhisBillingDocumentFlag.IssuedByCore) !== 0) {
+    throw new PhisBillingError("forbidden", "A reminder Core issued is settled, written off or withdrawn by staff in Accounting only.");
+  }
   return document;
 }
 
@@ -565,6 +718,7 @@ export async function attachPhisBillingFile(actor: PhisBillingActor, input: Para
       await skipPhisBillingRenderTask(db, current.record.id);
       if (current.record.rendering?.state === "pending") current.record.rendering = { ...current.record.rendering, state: "skipped", nextAttemptAt: null };
       await owe(db, actor, current);
+      await oweDelivery(db, current);
       await syncPeriodInvoice(db, current);
       return current;
     });
@@ -779,7 +933,7 @@ export function phisProviderDocumentCollector(listeners: () => readonly string[]
         const document: PhisStoredBillingDocument = {
           siteId: payment.siteId, subjectId: payment.documentSubject ? await findPhisBillingSubjectId(db, payment.siteId, payment.documentSubject) : null,
           providerReference: listedDocument.reference, seriesId: null, seriesYear: null, storageKey: null, idempotencyKey: null, request: null, voidReason: null,
-          issuedBySubjectId: null, writtenOffBySubjectId: null, writtenOffKey: null,
+          issuedBySubjectId: null, writtenOffBySubjectId: null, writtenOffKey: null, buyerAddressId: null,
           record: {
             id: randomUUID(), kind: listedDocument.kind, number: listedDocument.number, label: payment.documentLabel ?? (subscription?.record.recurring.description ?? "Payment"),
             issuer: { kind: listedDocument.issuer.kind, name: listedDocument.issuer.name, taxId: listedDocument.issuer.taxId },
@@ -796,6 +950,8 @@ export function phisProviderDocumentCollector(listeners: () => readonly string[]
               : refunds.find(refund => refund.record.id === task.refundId)?.record.taxTransactionId ?? null,
             correctsId: null, retainUntil: phisBillingRetainUntil(calendar.year, await siteRetentionYears(db, payment.siteId)), flags: 0,
             createdAt: new Date().toISOString(), version: 1,
+            // A Provider's document is delivered by the Provider's own way, never by Core.
+            delivery: null,
           },
         };
         await insertPhisBillingDocument(db, document);
@@ -938,6 +1094,7 @@ export async function storeRenderedPhisBillingFile(task: Pick<PhisBillingRenderT
     await writePhisBillingDocument(db, current);
     await finishPhisBillingRenderTask(db, task, { state: "rendered", renderer: rendered.renderer });
     await owe(db, actor, current);
+    await oweDelivery(db, current);
     await syncPeriodInvoice(db, current);
     return "rendered" as const;
   });

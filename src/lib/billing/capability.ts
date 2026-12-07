@@ -8,7 +8,7 @@ import { listBillingListenersOf } from "@/lib/addons/commerce-listeners";
 import {
   attachPhisBillingFile, getPhisBillingDocumentFor, issuePhisBillingDocument, listPhisBillingDocumentsFor, listPhisBillingSeriesRecords,
   openPhisBillingDocument, readPhisBillingDocumentFile, recordPhisBillingSettlement, voidPhisBillingDocument, writeOffPhisBillingDocument,
-  type PhisBillingActor,
+  type PhisBillingActor, type PhisBillingIssueRules,
 } from "./documents.ts";
 import { PhisBillingError } from "./validation.ts";
 
@@ -64,19 +64,22 @@ export function buildPhisAddonBillingCapability(input: {
     return run(...args);
   };
   const declaredKinds = (input.manifest.billing?.issues ?? []) as readonly PhisBillingDocumentKind[];
+  const rules: PhisBillingIssueRules = {
+    declaredKinds,
+    mayIssueFor: (consumerAddonId) => getPhisAddonInstalledManifest()[consumerAddonId]?.manifest.billing?.issuedBy?.includes(addonId) === true,
+    payRoutes: phisBillingPayRoutesOf(input.manifest),
+  };
   return Object.freeze({
     list: guard("list", (query) => listPhisBillingDocumentsFor(actor, query)),
     get: guard("get", (documentId) => getPhisBillingDocumentFor(actor, documentId)),
     open: guard("open", (query) => openPhisBillingDocument(actor, query)),
     issue: guard("issue", async (document) => {
-      const issued = await issuePhisBillingDocument(actor, document, {
-        declaredKinds,
-        mayIssueFor: (consumerAddonId) => getPhisAddonInstalledManifest()[consumerAddonId]?.manifest.billing?.issuedBy?.includes(addonId) === true,
-        payRoutes: phisBillingPayRoutesOf(input.manifest),
-      });
+      const issued = await issuePhisBillingDocument(actor, document, rules);
       if (issued.rendering?.state === "pending") schedulePhisBillingRender(issued.id);
       return issued;
     }),
+    // Imported when it runs, as the render module reaches back into this one for the listeners.
+    preview: guard("preview", async (document) => (await import("./render.ts")).previewPhisBillingDocument(actor, document, rules)),
     readFile: guard("readFile", (documentId) => readPhisBillingDocumentFile(actor, documentId)),
     attachFile: guard("attachFile", (file) => attachPhisBillingFile(actor, file)),
     void: guard("void", (query) => voidPhisBillingDocument(actor, query)),

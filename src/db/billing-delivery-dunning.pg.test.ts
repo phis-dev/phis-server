@@ -1,0 +1,368 @@
+import { randomUUID } from "node:crypto";
+import { rm } from "node:fs/promises";
+import path from "node:path";
+import { afterAll, beforeAll, describe, expect, it, vi } from "vitest";
+import { PhisBillingDocumentFlag, type PhisBillingDocumentIssueInput, type PhisBillingDocumentKind } from "@phis/contracts/billing";
+import { PhisBillingRenderInputFlag, PhisBillingRendererFlag, type PhisBillingRenderInput, type PhisBillingRendererV1 } from "@phis/contracts/billing-renderer";
+import { PhisSiteAddressFlags } from "@phis/contracts/users";
+
+import { changePhisBillingDeliveryByStaff, markPhisBillingDocumentMailed } from "@/lib/billing/delivery";
+import { createPhisBillingSeries, issuePhisBillingDocument, type PhisBillingActor } from "@/lib/billing/documents";
+import { dunPhisBillingInvoice, listPhisBillingDunning, readPhisBillingSettings, runPhisBillingDunning, savePhisBillingSettings } from "@/lib/billing/dunning";
+import { PhisBillingDunningLevelFlag } from "@/lib/billing/dunning-rules";
+import { previewPhisBillingDocument, renderDuePhisBillingDocuments, type PhisBillingRendererResolver } from "@/lib/billing/render";
+import { PhisBillingError } from "@/lib/billing/validation";
+import { getPhisConfigSync } from "@/lib/config";
+import type { PhisTranslationUnitRequest, PhisTranslationUnitResult } from "@/lib/translation-unit";
+import { allowPhisBillingSource, listPhisBillingDocumentsToPrint, readPhisBillingDocument, writePhisBillingRenderer } from "./billing.mts";
+import { ensureEntitlementSubject, findEnabledMemberOfEntitlementSubject } from "./entitlements.mts";
+import { createPhisSiteAddress } from "./site-users";
+import { closePhiTestPool, createPhiTestSite, createPhiTestUser, dropPhiTestSites, requirePhiTestDatabase, type PhiTestSite } from "../../test/pg/harness";
+import { billingContent, billingPayment, swissQrPayload } from "../../test/billing-fixtures";
+
+vi.mock("@/lib/addons/event-trigger.ts", () => ({ schedulePhisAddonEventDelivery: vi.fn() }));
+vi.mock("@/lib/addons/user-events", async (importOriginal) => ({
+  ...await importOriginal<typeof import("@/lib/addons/user-events")>(),
+  schedulePhisUserEventDelivery: vi.fn(),
+}));
+const ISSUER = "@pgtest/dunning-issuer";
+const RENDERER = "@pgtest/dunning-renderer";
+const PROVIDER_KEY = "@pgtest/dunning-renderer/pdf";
+// The listeners of `billing-document.changed`: the issuer, as if its manifest declared the handler.
+vi.mock("@/lib/billing/capability.ts", async (importOriginal) => ({
+  ...await importOriginal<typeof import("@/lib/billing/capability")>(),
+  listPhisBillingListeners: () => ["@pgtest/dunning-issuer"],
+}));
+// The Site's translation provider is never asked for real; the words stay as declared.
+vi.mock("@/lib/translation-unit", async (importOriginal) => ({
+  ...await importOriginal<typeof import("@/lib/translation-unit")>(),
+  requestPhisTranslationUnit: async (input: PhisTranslationUnitRequest): Promise<PhisTranslationUnitResult> =>
+    ({ translations: input.msgs, succeeded: false, outcome: "unconfigured", detectedSourceLocales: [] }),
+}));
+
+const ALL_KINDS: PhisBillingDocumentKind[] = ["invoice", "credit-note", "reminder", "receipt", "confirmation"];
+const rules = { declaredKinds: ALL_KINDS, mayIssueFor: () => false, payRoutes: [] };
+const TEXTS = { "title.invoice": "Invoice", previewMark: "Preview", previewNote: "Not issued; for checking only." };
+const DAY = 86_400_000;
+
+function fakeRenderer(flags: number) {
+  const calls: PhisBillingRenderInput[] = [];
+  const renderer: PhisBillingRendererV1 = {
+    probe: async () => ({ formats: ["application/pdf"], flags, texts: TEXTS }),
+    render: async (input) => {
+      calls.push(input);
+      return { contentType: "application/pdf", body: new Uint8Array(Buffer.from(`%PDF-1.7 ${input.document.number ?? "preview"}`)), pages: 2 };
+    },
+  };
+  const resolveRenderer: PhisBillingRendererResolver = async () => ({ addonId: RENDERER, renderer, sourceLocale: "en" });
+  return { calls, resolveRenderer };
+}
+const readBranding = async () => ({ logo: null, accentColor: null });
+
+describe("billing documents Core delivers, reminds of, and previews", () => {
+  let site: PhiTestSite;
+  let userId: number;
+  let subject: string;
+  const actor = (actorUserId: number | null = null): PhisBillingActor =>
+    ({ siteId: site.id, addonId: ISSUER, actorUserId, billingStaff: async () => false, listeners: () => [ISSUER] });
+  const issueInput = (overrides: Partial<PhisBillingDocumentIssueInput> = {}): PhisBillingDocumentIssueInput => ({
+    kind: "invoice", series: "invoice", idempotencyKey: randomUUID(), label: "Order 100", subject, reference: "R100",
+    issuedAt: "2026-06-01T10:00:00Z", issuer: { kind: "merchant", name: "Phisys AG", taxId: null },
+    content: billingContent({
+      locale: "en",
+      lines: [{ description: "Line", quantity: "1", unit: null, unitMinor: "3600", lineMinor: "3600", taxRate: null, taxCategory: "general", servicePeriod: null }],
+      totals: { net: { currency: "CHF", minor: "3600" }, taxes: [], total: { currency: "CHF", minor: "3600" } }, payment: billingPayment(),
+    }) as PhisBillingDocumentIssueInput["content"],
+    file: "render", ...overrides,
+  });
+  const issue = (overrides: Partial<PhisBillingDocumentIssueInput> = {}, actorUserId: number | null = null) =>
+    issuePhisBillingDocument(actor(actorUserId), issueInput(overrides), rules);
+  const render = (documentId: string) => renderDuePhisBillingDocuments({ signal: AbortSignal.timeout(15_000), resolveRenderer: fakeRenderer(PhisBillingRendererFlag.SwissQrBill).resolveRenderer,
+    readBranding, listeners: () => [ISSUER], documentId });
+  const read = async (id: string) => (await readPhisBillingDocument(await requirePhiTestDatabase(), site.id, id))!;
+  const refusal = async (work: Promise<unknown>) => { try { await work; } catch (error) { return error instanceof PhisBillingError ? error.code : String(error); } return "accepted"; };
+  const address = async (flags: number, owner: number | null = userId) => createPhisSiteAddress({ siteId: site.id, userId: owner,
+    address: { companyName: null, name: "Ada Muster", line1: "Seestrasse 5", line2: null, postalCode: "8002", city: "Zürich", region: null, country: "CH" },
+    flags, replaces: null, handedOut: true });
+  const mails = async (documentId: string) => (await (await requirePhiTestDatabase()).query<{ occasion: string; recipient_user_id: number; locale: string }>(
+    "SELECT occasion, recipient_user_id, locale FROM phis.notification_outbox WHERE site_id = $1 AND params->>'documentId' = $2", [site.id, documentId])).rows;
+  const selectRenderer = async (flags: number) => writePhisBillingRenderer(await requirePhiTestDatabase(), {
+    siteId: site.id, providerAddonId: RENDERER, providerKey: PROVIDER_KEY, logoAssetId: null, accentColor: null, probe: { formats: ["application/pdf"], flags, texts: TEXTS },
+  });
+
+  beforeAll(async () => {
+    const pool = await requirePhiTestDatabase();
+    site = await createPhiTestSite("dunning");
+    for (const addon of [ISSUER, RENDERER]) {
+      await pool.query(`INSERT INTO phis.server_addons (addon_id, package_name, package_version, server_abi, manifest_digest, release_build_id)
+        VALUES ($1, $1, '0.1.0', '^1', repeat('0', 64), 'pgtest') ON CONFLICT (addon_id) DO NOTHING`, [addon]);
+      await pool.query(`INSERT INTO phis.site_server_addons (site_id, addon_id, configuration_status) VALUES ($1, $2, 'ready')`, [site.id, addon]);
+    }
+    await allowPhisBillingSource(pool, site.id, ISSUER, ALL_KINDS);
+    userId = await createPhiTestUser(site);
+    subject = await ensureEntitlementSubject(pool, site.id, userId);
+    await createPhisBillingSeries(site.id, { key: "invoice", label: "Invoices", template: "DUN-{YYYY}-{xxxx}", reset: "yearly",
+      kinds: ["invoice", "credit-note", "reminder"], sources: [ISSUER] }, [ISSUER]);
+    await createPhisBillingSeries(site.id, { key: "reminders", label: "Reminders", template: "MAH-{YYYY}-{xxxx}", reset: "yearly",
+      kinds: ["reminder"], sources: [] }, [ISSUER]);
+    await selectRenderer(PhisBillingRendererFlag.SwissQrBill);
+  });
+
+  afterAll(async () => {
+    const pool = await requirePhiTestDatabase();
+    await pool.query("DELETE FROM phis.billing_documents WHERE site_id = $1 AND corrects_id IS NOT NULL", [site.id]);
+    await pool.query("DELETE FROM phis.billing_documents WHERE site_id = $1", [site.id]);
+    await pool.query("DELETE FROM phis.billing_renderers WHERE site_id = $1", [site.id]);
+    await pool.query("DELETE FROM phis.addon_event_outbox WHERE site_id = $1", [site.id]);
+    const root = getPhisConfigSync().media?.local?.rootDir?.trim();
+    if (root && path.isAbsolute(root)) await rm(path.join(root, "sites", site.key, "billing"), { recursive: true, force: true });
+    await dropPhiTestSites();
+    for (const addon of [ISSUER, RENDERER]) await pool.query("DELETE FROM phis.server_addons WHERE addon_id = $1", [addon]);
+    await closePhiTestPool();
+  });
+
+  describe("the address bit PaperDocuments", () => {
+    it("is stored and answered, and an entry differing only in it is another one", async () => {
+      const plain = await address(PhisSiteAddressFlags.Billing);
+      const paper = await address(PhisSiteAddressFlags.Billing | PhisSiteAddressFlags.PaperDocuments);
+      expect(paper.id).not.toBe(plain.id);
+      expect(paper.flags & PhisSiteAddressFlags.PaperDocuments).toBe(PhisSiteAddressFlags.PaperDocuments);
+      expect(plain.flags & PhisSiteAddressFlags.PaperDocuments).toBe(0);
+      // The same text and the same wish: the same entry.
+      expect((await address(PhisSiteAddressFlags.Billing | PhisSiteAddressFlags.PaperDocuments)).id).toBe(paper.id);
+    });
+  });
+
+  describe("delivery", () => {
+    it("follows the Site's setting, and Core mails a document on e-mail once it is available, recording when", async () => {
+      const invoice = await issue();
+      expect(invoice.delivery).toEqual({ channel: "email", at: null });
+      expect(await mails(invoice.id)).toEqual([]);
+      await render(invoice.id);
+      expect(await mails(invoice.id)).toEqual([{ occasion: "billing_document", recipient_user_id: userId, locale: "en" }]);
+      await markPhisBillingDocumentMailed(site.id, invoice.id);
+      const sent = await read(invoice.id);
+      expect(sent.record.delivery).toMatchObject({ channel: "email" });
+      expect(sent.record.delivery!.at).not.toBeNull();
+      const events = await (await requirePhiTestDatabase()).query("SELECT payload FROM phis.addon_event_outbox WHERE site_id = $1 AND payload->>'documentId' = $2 ORDER BY id",
+        [site.id, invoice.id]);
+      expect(events.rows.map(row => row.payload.version)).toEqual([1, 2, 3]);
+    });
+
+    it("is paper where the buyer's address asks for it, whatever the issuer gives, unless a person issues by hand", async () => {
+      const paper = await address(PhisSiteAddressFlags.Billing | PhisSiteAddressFlags.PaperDocuments);
+      expect((await issue({ buyerAddressId: paper.id, delivery: "email" })).delivery).toEqual({ channel: "paper", at: null });
+      expect((await issue({ buyerAddressId: paper.id, delivery: "email", issuedBy: subject }, userId)).delivery).toEqual({ channel: "email", at: null });
+      const plain = await address(PhisSiteAddressFlags.Billing);
+      expect((await issue({ buyerAddressId: plain.id, delivery: "paper" })).delivery).toEqual({ channel: "paper", at: null });
+    });
+
+    it("refuses another person's address, e-mail for a guest, and a delivery on a receipt; a guest's is the issuer's to deliver", async () => {
+      const stranger = await createPhiTestUser(site);
+      const theirs = await address(PhisSiteAddressFlags.Billing, stranger);
+      expect(await refusal(issue({ buyerAddressId: theirs.id }))).toBe("invalid_input");
+      expect(await refusal(issue({ subject: null, delivery: "email" }))).toBe("invalid_input");
+      expect(await refusal(issue({ kind: "receipt", series: undefined, number: "Q-1", delivery: "paper", content: billingContent({ locale: "en", payment: null }) as PhisBillingDocumentIssueInput["content"] })))
+        .toBe("invalid_input");
+      expect((await issue({ subject: null })).delivery).toBeNull();
+      const guest = await address(PhisSiteAddressFlags.Billing | PhisSiteAddressFlags.PaperDocuments, null);
+      expect((await issue({ subject: null, buyerAddressId: guest.id })).delivery).toEqual({ channel: "paper", at: null });
+    });
+
+    it("lists documents on paper to print until staff mark them sent, and lets staff move one to e-mail", async () => {
+      const paper = await issue({ delivery: "paper" });
+      await render(paper.id);
+      const listed = async () => (await listPhisBillingDocumentsToPrint(await requirePhiTestDatabase(), site.id, { cursor: null, limit: 100 })).documents.map(entry => entry.record.id);
+      expect(await listed()).toContain(paper.id);
+      const { document } = await changePhisBillingDeliveryByStaff({ siteId: site.id }, paper.id, { action: "sent" });
+      expect(document.delivery!.at).not.toBeNull();
+      expect(await listed()).not.toContain(paper.id);
+      expect(await refusal(changePhisBillingDeliveryByStaff({ siteId: site.id }, paper.id, { action: "email" }))).toBe("invalid_state");
+      // A repeat answers it as it stands.
+      expect((await changePhisBillingDeliveryByStaff({ siteId: site.id }, paper.id, { action: "sent" })).document.delivery).toEqual(document.delivery);
+
+      const other = await issue({ delivery: "paper" });
+      await render(other.id);
+      const moved = await changePhisBillingDeliveryByStaff({ siteId: site.id }, other.id, { action: "email" });
+      expect(moved.document.delivery).toEqual({ channel: "email", at: null });
+      expect(await mails(other.id)).toHaveLength(1);
+    });
+  });
+
+  describe("Core's dunning", () => {
+    const settings = async (overrides: { firstOff?: boolean; interest?: string | null; fee?: string } = {}) => {
+      const current = await readPhisBillingSettings(site.id);
+      return savePhisBillingSettings({ siteId: site.id, actorUserId: userId }, {
+        version: current.version, delivery: "email",
+        dunning: { series: "reminders", interestRate: overrides.interest ?? null, levels: [
+          { graceDays: 10, fees: {}, delivery: null, flags: overrides.firstOff ? PhisBillingDunningLevelFlag.Disabled : 0 },
+          { graceDays: 10, fees: { CHF: overrides.fee ?? "2000" }, delivery: null, flags: PhisBillingDunningLevelFlag.Interest },
+          { graceDays: 10, fees: { CHF: "3000" }, delivery: "paper", flags: PhisBillingDunningLevelFlag.Interest },
+        ] },
+      });
+    };
+    /** An open invoice that went out, due 2026-07-01. */
+    const openInvoice = async () => {
+      const invoice = await issue({ content: { ...issueInput().content, payment: { ...billingPayment({ iban: "CH4431999123000889012", referenceType: "qr-reference",
+        reference: "21 00000 00003 13947 14300 09017" }), paymentCode: { scheme: "swiss-qr-bill", payload: swissQrPayload() } } } as PhisBillingDocumentIssueInput["content"] });
+      await render(invoice.id);
+      await markPhisBillingDocumentMailed(site.id, invoice.id);
+      return invoice;
+    };
+    const day = (date: string) => new Date(`${date}T06:00:00Z`);
+    const reminded = async (invoiceId: string) => (await requirePhiTestDatabase()).query<{ id: string }>(
+      "SELECT id::text FROM phis.billing_documents WHERE corrects_id = $1 AND kind = 'reminder' ORDER BY issued_at", [invoiceId]);
+    /** Renders a reminder and records that it went out, so the next level may follow. */
+    const deliver = async (reminderId: string) => { await render(reminderId); await markPhisBillingDocumentMailed(site.id, reminderId);
+      await changePhisBillingDeliveryByStaff({ siteId: site.id }, reminderId, { action: "sent" }); };
+
+    it("refuses a series that numbers no reminders, and says what it still needs", async () => {
+      const before = await readPhisBillingSettings(site.id);
+      expect(before.missing).toEqual(before.version === 0 ? ["series"] : []);
+      expect(await refusal(savePhisBillingSettings({ siteId: site.id, actorUserId: userId }, { ...before, version: before.version,
+        dunning: { ...before.dunning, series: "nothing-here" } }))).toBe("invalid_input");
+      const saved = await settings();
+      expect(saved).toMatchObject({ missing: [], dunning: { series: "reminders" } });
+      // Somebody saving over an older version is refused.
+      expect(await refusal(savePhisBillingSettings({ siteId: site.id, actorUserId: userId }, { ...saved, version: saved.version - 1 }))).toBe("invalid_state");
+    });
+
+    it("reminds level by level, waits for each to go out and its period to pass, then ends; once per day", async () => {
+      await settings({ interest: "5" });
+      const invoice = await openInvoice();
+      expect(await dunPhisBillingInvoice(site.id, invoice.id, day("2026-06-30"))).toEqual({ outcome: "waiting" });
+
+      const first = await dunPhisBillingInvoice(site.id, invoice.id, day("2026-07-02"));
+      expect(first.outcome).toBe("reminded");
+      // The same day again: nothing new.
+      expect(await dunPhisBillingInvoice(site.id, invoice.id, day("2026-07-02"))).toEqual({ outcome: "waiting" });
+      const level1 = (await read(first.documentId!)).record;
+      expect(level1).toMatchObject({
+        kind: "reminder", number: "MAH-2026-0001", label: "Payment reminder", flags: PhisBillingDocumentFlag.IssuedByCore, issuedBy: null, correctsId: invoice.id,
+        source: { kind: "addon", addonId: ISSUER }, consumerAddonId: ISSUER, subject, reference: "R100", status: "pending",
+        delivery: { channel: "email", at: null }, total: { currency: "CHF", minor: "0" }, paymentState: null,
+        content: { reminder: { level: 1, openMinor: "3600" }, lines: [], payment: { dueAt: new Date(day("2026-07-02").getTime() + 10 * DAY).toISOString() } },
+      });
+      // The invoice's code for what is asked now.
+      expect(level1.content!.payment!.paymentCode!.payload.split("\n")[18]).toBe("36.00");
+      // Not gone out yet: the next level waits even past its period.
+      expect(await dunPhisBillingInvoice(site.id, invoice.id, day("2026-07-20"))).toEqual({ outcome: "waiting" });
+      await deliver(level1.id);
+      expect(await dunPhisBillingInvoice(site.id, invoice.id, day("2026-07-11"))).toEqual({ outcome: "waiting" });
+
+      const second = await dunPhisBillingInvoice(site.id, invoice.id, day("2026-07-13"));
+      const level2 = (await read(second.documentId!)).record;
+      expect(level2).toMatchObject({ label: "Reminder", content: { reminder: { level: 2, openMinor: "3600" } }, paymentState: { state: "open" } });
+      const [fee, interest] = level2.content!.lines;
+      expect(fee).toMatchObject({ kind: "fee", lineMinor: "2000", taxability: "outside-scope" });
+      // 36.00 at 5 % from the invoice's due date (07-01) to 07-13 06:00: 12 whole days, 0.0591... -> 0.06.
+      expect(interest).toMatchObject({ kind: "interest", lineMinor: "6", taxability: "outside-scope", servicePeriod: { from: "2026-07-01T00:00:00.000Z" } });
+      expect(level2.total.minor).toBe("2006");
+      expect(level2.content!.payment!.paymentCode!.payload.split("\n")[18]).toBe("56.06");
+      await deliver(level2.id);
+
+      const third = await dunPhisBillingInvoice(site.id, invoice.id, day("2026-07-24"));
+      const level3 = (await read(third.documentId!)).record;
+      // The level's own channel, and interest only from where the last one stopped.
+      expect(level3).toMatchObject({ label: "Final reminder", delivery: { channel: "paper", at: null }, content: { reminder: { level: 3 } } });
+      expect(level3.content!.lines[1]!.servicePeriod!.from).toBe(level2.content!.lines[1]!.servicePeriod!.to);
+      await render(level3.id);
+      await changePhisBillingDeliveryByStaff({ siteId: site.id }, level3.id, { action: "sent" });
+
+      expect(await dunPhisBillingInvoice(site.id, invoice.id, day("2026-08-02"))).toEqual({ outcome: "waiting" });
+      expect(await dunPhisBillingInvoice(site.id, invoice.id, day("2026-08-04"))).toMatchObject({ outcome: "ended" });
+      const ended = (await read(invoice.id)).record;
+      expect(ended.flags & PhisBillingDocumentFlag.DunningEnded).toBe(PhisBillingDocumentFlag.DunningEnded);
+      expect(ended.paymentState!.state).toBe("open");
+      expect(await dunPhisBillingInvoice(site.id, invoice.id, day("2026-09-01"))).toEqual({ outcome: "skipped" });
+      expect((await reminded(invoice.id)).rows).toHaveLength(3);
+
+      const list = await listPhisBillingDunning(site.id, { state: "ended", cursor: null, limit: 100, now: day("2026-09-01") });
+      const row = list.rows.find(entry => entry.invoice.id === invoice.id)!;
+      expect(row).toMatchObject({ level: 3, next: null });
+      expect(row.reminders.map(entry => "content" in entry)).toEqual([false, false, false]);
+    });
+
+    it("skips the payment reminder where it is switched off", async () => {
+      await settings({ firstOff: true });
+      const invoice = await openInvoice();
+      const first = await dunPhisBillingInvoice(site.id, invoice.id, day("2026-07-02"));
+      expect((await read(first.documentId!)).record).toMatchObject({ label: "Reminder", content: { reminder: { level: 2 } } });
+    });
+
+    it("refuses an issuer's writes to a reminder Core issued", async () => {
+      await settings();
+      const invoice = await openInvoice();
+      const { documentId } = await dunPhisBillingInvoice(site.id, invoice.id, day("2026-07-02"));
+      const { voidPhisBillingDocument } = await import("@/lib/billing/documents");
+      expect(await refusal(voidPhisBillingDocument(actor(), { documentId, reason: "no" }))).toBe("forbidden");
+    });
+
+    it("runs over every candidate once a day, a second run the same day issuing nothing", async () => {
+      await settings();
+      const invoice = await openInvoice();
+      const now = day("2026-07-03");
+      const first = await runPhisBillingDunning({ signal: AbortSignal.timeout(30_000), now });
+      expect(first.reminded).toBeGreaterThanOrEqual(1);
+      const count = (await reminded(invoice.id)).rows.length;
+      expect(count).toBe(1);
+      const second = await runPhisBillingDunning({ signal: AbortSignal.timeout(30_000), now });
+      expect(second.reminded).toBe(0);
+      expect((await reminded(invoice.id)).rows).toHaveLength(1);
+    });
+  });
+
+  describe("preview", () => {
+    it("is refused without a renderer that declares Preview", async () => {
+      await selectRenderer(PhisBillingRendererFlag.SwissQrBill);
+      const { idempotencyKey: _key, file: _file, ...input } = issueInput();
+      expect(await refusal(previewPhisBillingDocument(actor(), input, rules, { ...fakeRenderer(PhisBillingRendererFlag.SwissQrBill), readBranding }))).toBe("invalid_state");
+    });
+
+    it("renders what issue would, marked as a preview, without a number and without recording anything", async () => {
+      const flags = PhisBillingRendererFlag.SwissQrBill | PhisBillingRendererFlag.Preview;
+      await selectRenderer(flags);
+      const pool = await requirePhiTestDatabase();
+      const counters = async () => (await pool.query("SELECT c.series_id, c.period_year, c.next_value FROM phis.billing_number_counters c JOIN phis.billing_number_series s ON s.id = c.series_id WHERE s.site_id = $1 ORDER BY 1, 2", [site.id])).rows;
+      const count = async (table: string) => Number((await pool.query(`SELECT COUNT(*) FROM phis.${table} WHERE site_id = $1`, [site.id])).rows[0].count);
+      const before = { counters: await counters(), documents: await count("billing_documents"), events: await count("addon_event_outbox"), mails: await count("notification_outbox") };
+      const renderer = fakeRenderer(flags);
+      const payment = { ...billingPayment({ iban: "CH4431999123000889012", referenceType: "qr-reference", reference: "21 00000 00003 13947 14300 09017" }),
+        paymentCode: { scheme: "swiss-qr-bill" as const, payload: swissQrPayload() } };
+      const { idempotencyKey: _key, file: _file, ...input } = issueInput({ content: billingContent({ locale: "en", payment }) as PhisBillingDocumentIssueInput["content"] });
+      // The content prints tax and names no recorded transaction: a preview comes before the tax is recorded.
+      const preview = await previewPhisBillingDocument(actor(), input, rules, { resolveRenderer: renderer.resolveRenderer, readBranding });
+      expect(preview).toMatchObject({ contentType: "application/pdf", pages: 2, byteSize: "%PDF-1.7 preview".length });
+      expect(Buffer.from(preview.body).toString("latin1")).toBe("%PDF-1.7 preview");
+      expect(renderer.calls).toHaveLength(1);
+      const call = renderer.calls[0]!;
+      expect(call.flags).toBe(PhisBillingRenderInputFlag.Preview);
+      expect(call.document).toMatchObject({ number: null, kind: "invoice", paymentState: { state: "open", openMinor: "3600" } });
+      // The payment part exactly as the issuer gave it: nothing from a number series added to it.
+      expect(call.document.content.payment).toEqual(payment);
+      expect(JSON.stringify(call.document)).not.toMatch(/DUN-/u);
+      expect(Object.keys(call.texts)).toEqual(Object.keys(TEXTS));
+      expect({ counters: await counters(), documents: await count("billing_documents"), events: await count("addon_event_outbox"), mails: await count("notification_outbox") })
+        .toEqual(before);
+    });
+
+    it("is checked as issue is: a series the issuer may not number from is refused", async () => {
+      const { idempotencyKey: _key, file: _file, ...input } = issueInput({ series: "reminders" });
+      expect(await refusal(previewPhisBillingDocument(actor(), input, rules, { ...fakeRenderer(PhisBillingRendererFlag.Preview), readBranding }))).toBe("forbidden");
+      expect(await refusal(previewPhisBillingDocument(actor(), { ...input, series: "invoice", idempotencyKey: "x" } as typeof input, rules,
+        { ...fakeRenderer(PhisBillingRendererFlag.Preview), readBranding }))).toBe("invalid_input");
+    });
+  });
+
+  describe("an owner named by subject", () => {
+    it("is an enabled member of this Site only", async () => {
+      const pool = await requirePhiTestDatabase();
+      expect(await findEnabledMemberOfEntitlementSubject(pool, site.id, subject)).toBe(userId);
+      expect(await findEnabledMemberOfEntitlementSubject(pool, site.id, "sub_000000000000000000000000")).toBeNull();
+      expect(await findEnabledMemberOfEntitlementSubject(pool, 32_767, subject)).toBeNull();
+      await pool.query("UPDATE phis.user_site_memberships SET user_site_flags = user_site_flags | 1 WHERE user_id = $1 AND site_id = $2", [userId, site.id]);
+      expect(await findEnabledMemberOfEntitlementSubject(pool, site.id, subject)).toBeNull();
+      await pool.query("UPDATE phis.user_site_memberships SET user_site_flags = user_site_flags & ~1 WHERE user_id = $1 AND site_id = $2", [userId, site.id]);
+    });
+  });
+});

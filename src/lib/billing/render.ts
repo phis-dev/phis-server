@@ -2,16 +2,17 @@ import "server-only";
 
 import { createHash } from "node:crypto";
 
-import type { PhisBillingRenderBranding, PhisBillingRendererServiceContext, PhisBillingRendererV1 } from "@phis/contracts/billing-renderer";
-import { PHIS_BILLING_RENDER_LOGO_MAX_BYTES } from "@phis/contracts/billing-renderer";
+import type { PhisBillingRenderBranding, PhisBillingRenderDocument, PhisBillingRendererServiceContext, PhisBillingRendererV1 } from "@phis/contracts/billing-renderer";
+import { PHIS_BILLING_RENDER_LOGO_MAX_BYTES, PhisBillingRenderInputFlag, PhisBillingRendererFlag } from "@phis/contracts/billing-renderer";
 import { PHIS_SERVICE_KINDS } from "@phis/contracts/addon";
-import { phisBillingOpenMinor } from "@phis/contracts/billing";
+import { phisBillingOpenMinor, type PhisBillingDocument, type PhisBillingDocumentPreview, type PhisBillingDocumentPreviewInput } from "@phis/contracts/billing";
 
 import {
   claimDuePhisBillingRenderTasks, finishPhisBillingRenderTask, readPhisBillingDocument, readPhisBillingRenderer, readPhisBillingSiteTheme,
   type PhisBillingRenderTask, type PhisBillingRendererSelection,
 } from "@/db/billing.mts";
 import { getMediaAssetBySiteAndId } from "@/db/media";
+import { getSiteIdentityById } from "@/db/sites";
 import { getMediaStorageProfile } from "@/db/media-spaces";
 import { schedulePhisAddonEventDelivery } from "@/lib/addons/event-trigger";
 import { getPhisAddonInstalledManifest } from "@/lib/addons/installed";
@@ -22,8 +23,9 @@ import { createPhisMediaStorageServiceForProfile } from "@/lib/media-storage";
 import { nextPhisPaymentRecordAttempt } from "@/lib/payments/records";
 import { listPhisBillingListeners } from "./capability.ts";
 import { rasterisePhisBillingSvgLogo } from "./logo-raster.ts";
-import { storeRenderedPhisBillingFile } from "./documents.ts";
+import { preparePhisBillingPreview, storeRenderedPhisBillingFile, type PhisBillingActor, type PhisBillingIssueRules } from "./documents.ts";
 import { resolvePhisBillingRenderTexts } from "./render-texts.ts";
+import { PhisBillingError } from "./validation.ts";
 import {
   PHIS_BILLING_RENDER_TIMEOUT_MS, PHIS_BILLING_RENDERER_PROBE_TIMEOUT_MS, phisBillingRenderLogoGap, phisBillingRendererGap, readPhisBillingRenderResult,
   readPhisBillingThemeBranding, validatePhisBillingRendererProbe, type PhisBillingRenderLogoType,
@@ -129,19 +131,78 @@ async function renderOne(task: PhisBillingRenderTask, input: Parameters<typeof r
   }
   const branding = await input.readBranding(selection, task.siteKey);
   const answer = await renderer.render({
-    document: {
-      id: record.id, kind: record.kind, number: record.number, label: record.label, issuer: record.issuer, issuedAt: record.issuedAt, dueAt: record.dueAt,
-      total: record.total, reference: record.reference, content,
-      corrects: corrected ? { kind: corrected.record.kind, number: corrected.record.number, issuedAt: corrected.record.issuedAt } : null,
-      // Read with the document just above, when the renderer is asked: a document paid at issue is paid here already.
-      paymentState: record.paymentState ? { state: record.paymentState.state, at: record.paymentState.at, openMinor: phisBillingOpenMinor(record) } : null,
-    },
+    // Read with the document just above, when the renderer is asked: a document paid at issue is paid here already.
+    document: phisBillingRenderDocument(record, corrected?.record ?? null),
     locale: content.locale, texts: words.texts, timeZone: task.timeZone, branding,
     signal: AbortSignal.any([input.signal, AbortSignal.timeout(PHIS_BILLING_RENDER_TIMEOUT_MS)]),
   });
   const body = readPhisBillingRenderResult(answer);
   const sha256 = createHash("sha256").update(body).digest("hex");
   return storeRenderedPhisBillingFile(task, { renderer: addonId, body, sha256 }, input.listeners);
+}
+
+/** A document as a renderer is handed it (`PhisBillingRenderDocument`): what it says, and the invoice it refers to. */
+function phisBillingRenderDocument(record: PhisBillingDocument, corrected: PhisBillingDocument | null): PhisBillingRenderDocument {
+  return {
+    id: record.id, kind: record.kind, number: record.number, label: record.label, issuer: record.issuer, issuedAt: record.issuedAt, dueAt: record.dueAt,
+    total: record.total, reference: record.reference, content: record.content!,
+    corrects: corrected ? { kind: corrected.kind, number: corrected.number, issuedAt: corrected.issuedAt } : null,
+    paymentState: record.paymentState ? { state: record.paymentState.state, at: record.paymentState.at, openMinor: phisBillingOpenMinor(record) } : null,
+  };
+}
+
+/**
+ * `billing:v1` `preview`: the PDF a document would have if it were issued now (`preparePhisBillingPreview`
+ * checks it as `issue` does and builds it without a number), rendered once by the Site's renderer with
+ * `PhisBillingRenderInputFlag.Preview` and answered as it came -- nothing stored, nothing recorded, nothing
+ * retried. The renderer is handed the document's content exactly as given: its payment part is the issuer's,
+ * and Core adds nothing that comes from a number series. Refused (`invalid_state`) without a selected renderer
+ * or where its recorded probe -- or the probe it answers now -- does not declare `PhisBillingRendererFlag.Preview`;
+ * a renderer that fails or runs out of time refuses the call (`unavailable`).
+ */
+export async function previewPhisBillingDocument(actor: PhisBillingActor, input: PhisBillingDocumentPreviewInput, rules: PhisBillingIssueRules, deps: {
+  resolveRenderer: PhisBillingRendererResolver;
+  readBranding: PhisBillingBrandingReader;
+  signal?: AbortSignal;
+} = { resolveRenderer: resolvePhisBillingRenderer, readBranding: readPhisBillingBranding }): Promise<PhisBillingDocumentPreview> {
+  const selection = await readPhisBillingRenderer(getPool(), actor.siteId);
+  if (!selection) throw new PhisBillingError("invalid_state", "This Site has no billing renderer selected (phis billing renderer set); nothing renders a preview.");
+  if ((selection.probe.flags & PhisBillingRendererFlag.Preview) === 0) {
+    throw new PhisBillingError("invalid_state", "The Site's billing renderer does not declare that it renders previews (PhisBillingRendererFlag.Preview).");
+  }
+  const { record, corrected } = await preparePhisBillingPreview(actor, input, rules);
+  const content = record.content!;
+  const recordedGap = phisBillingRendererGap(selection.probe, content);
+  if (recordedGap) throw new PhisBillingError("invalid_state", recordedGap);
+  const signal = deps.signal ?? AbortSignal.timeout(PHIS_BILLING_RENDER_TIMEOUT_MS + PHIS_BILLING_RENDERER_PROBE_TIMEOUT_MS);
+  const site = await getSiteIdentityById(actor.siteId);
+  if (!site) throw new PhisBillingError("not_found", "No such Site.");
+  let answer: unknown;
+  try {
+    const { addonId, renderer, sourceLocale } = await deps.resolveRenderer(selection, site.key);
+    const probe = validatePhisBillingRendererProbe(await renderer.probe({ signal: AbortSignal.any([signal, AbortSignal.timeout(PHIS_BILLING_RENDERER_PROBE_TIMEOUT_MS)]) }));
+    if ((probe.flags & PhisBillingRendererFlag.Preview) === 0) {
+      throw new PhisBillingError("invalid_state", "The Site's billing renderer no longer declares that it renders previews; probe it again (phis billing renderer probe).");
+    }
+    const gap = phisBillingRendererGap(probe, content);
+    if (gap) throw new PhisBillingError("invalid_state", gap);
+    const words = await resolvePhisBillingRenderTexts({
+      addonId, sourceLocale, siteId: actor.siteId, siteKey: site.key, locale: content.locale, texts: probe.texts, contexts: probe.contexts,
+    });
+    answer = await renderer.render({
+      document: phisBillingRenderDocument(record, corrected), locale: content.locale, texts: words.texts, timeZone: site.timeZone,
+      branding: await deps.readBranding(selection, site.key), flags: PhisBillingRenderInputFlag.Preview,
+      signal: AbortSignal.any([signal, AbortSignal.timeout(PHIS_BILLING_RENDER_TIMEOUT_MS)]),
+    });
+  } catch (error) {
+    if (error instanceof PhisBillingError) throw error;
+    throw new PhisBillingError("unavailable", `The Site's billing renderer did not render the preview: ${message(error)}`);
+  }
+  let body: Uint8Array;
+  try { body = readPhisBillingRenderResult(answer); }
+  catch (error) { throw new PhisBillingError("unavailable", message(error)); }
+  const pages = (answer as { pages?: unknown }).pages;
+  return { contentType: "application/pdf", byteSize: body.byteLength, pages: Number.isInteger(pages) ? pages as number : null, body };
 }
 
 /**

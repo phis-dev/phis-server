@@ -34,6 +34,7 @@ import {
 } from "../lib/addons/core-capabilities.ts";
 import {
   phisAddonAuthorityBypasses,
+  phisAddonOwnerHandovers,
   phisAddonUnindexedSearches,
 } from "../lib/addons/query-descriptor.ts";
 import { ensurePhisAddonSiteGroups } from "../db/server-addon-groups.mts";
@@ -368,8 +369,11 @@ function loadDesiredAddons(root: string) {
  */
 function describeAddonAuthority(addonId: string, manifest: Pick<PhisAddonManifestV1, "queries">) {
   const queries = manifest.queries ? phisAddonAuthorityBypasses(manifest.queries) : [];
+  // The inserts that hand their row to a member the caller names, with the role that may: agreed to alike.
+  const handovers = manifest.queries ? phisAddonOwnerHandovers(manifest.queries) : [];
   return {
     addonAuthorityQueries: queries.map((entry) => ({ addonId, ...entry })),
+    ownerHandoverQueries: handovers.map((entry) => ({ addonId, ...entry })),
     warnings: queries
       .filter((entry) => entry.kind === "delete")
       .map((entry) => ({
@@ -410,6 +414,7 @@ export async function checkAddons(root: string) {
     action: "addon.check",
     unindexedSearches,
     addonAuthorityQueries: authority.flatMap((entry) => entry.addonAuthorityQueries),
+    ownerHandoverQueries: authority.flatMap((entry) => entry.ownerHandoverQueries),
     warnings: authority.flatMap((entry) => entry.warnings),
     addons: loaded.map(({ desired, manifest }) => ({
       ...desired,

@@ -660,6 +660,46 @@ function validateQuery(
     );
   }
   /*
+   * The owner named by the caller (`ownerParameter`, `ownerRole`): a hand-over of the row to somebody else,
+   * so both halves or neither, only on an insert into an owner-scoped table, only on the caller's own
+   * authority -- a query running as the Add-on asks no role, and the role is the point -- and the parameter
+   * a declared single text that cannot be null: the person's subject, which Core resolves on the Site.
+   */
+  if (raw.ownerParameter !== undefined || raw.ownerRole !== undefined) {
+    if (raw.ownerParameter === undefined || raw.ownerRole === undefined) {
+      issues.push(
+        `${field} states ${raw.ownerParameter === undefined ? "ownerRole" : "ownerParameter"} alone. A row is handed to ` +
+        "another person only by a query that names both the parameter carrying their subject and the role the caller must hold.",
+      );
+    }
+    if (raw.kind !== "insert") {
+      issues.push(`${field}.ownerParameter belongs to an insert: only an insert writes a row's owner.`);
+    } else if (table.ownerScoped !== true) {
+      issues.push(`${field}.ownerParameter is set, but ${table.name} is not owner-scoped: it has no owner to name.`);
+    }
+    if (addonAuthority) {
+      issues.push(
+        `${field} states both authority "addon" and ownerParameter. Naming another person as the owner needs a ` +
+        "role the caller holds, and a query on the Add-on's own authority asks none.",
+      );
+    }
+    if (raw.ownerRole !== undefined && (typeof raw.ownerRole !== "string" || !declaredRoles.has(raw.ownerRole))) {
+      issues.push(`${field}.ownerRole does not name a role this Add-on declares.`);
+    }
+    if (raw.ownerParameter !== undefined) {
+      if (typeof raw.ownerParameter !== "string" || !parameters.has(raw.ownerParameter)) {
+        issues.push(`${field}.ownerParameter must name a declared parameter.`);
+      } else if (
+        declared.types.get(raw.ownerParameter) !== "text" || declared.nullable.has(raw.ownerParameter) || declared.lists.has(raw.ownerParameter)
+      ) {
+        issues.push(
+          `${field}.ownerParameter "${raw.ownerParameter}" must be a text parameter that is neither nullable nor a list: ` +
+          "it carries the subject of the one person the row is for.",
+        );
+      }
+    }
+  }
+  /*
    * Only a select is read in an order a call chooses. Anywhere else the declaration would be read past,
    * and an Add-on that wrote one would believe it held.
    */
@@ -1021,6 +1061,30 @@ export function phisAddonUnindexedSearches(
     }
   }
   return found;
+}
+
+export type PhisAddonOwnerHandover = {
+  query: string;
+  table: string;
+  ownerParameter: string;
+  ownerRole: string;
+};
+
+/**
+ * The inserts that hand the row they write to a person the caller names (`ownerParameter`, `ownerRole`).
+ *
+ * Like `authority: "addon"`, not an error and still something the operator agrees to: whoever holds the role
+ * writes rows that belong to another member of the Site. Listed where the bypasses are -- install, upgrade
+ * and `phis addon check` -- in declaration order.
+ */
+export function phisAddonOwnerHandovers(
+  catalog: PhisAddonQueryCatalog,
+): PhisAddonOwnerHandover[] {
+  return catalog.queries.flatMap((query) =>
+    query.kind === "insert" && query.ownerParameter !== undefined && query.ownerRole !== undefined
+      ? [{ query: query.name, table: query.table, ownerParameter: query.ownerParameter, ownerRole: query.ownerRole }]
+      : []
+  );
 }
 
 export type PhisAddonAuthorityBypass = {

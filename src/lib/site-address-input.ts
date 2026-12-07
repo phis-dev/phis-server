@@ -63,10 +63,10 @@ export function readPhisSiteAddressInput(value: unknown): PhisSiteAddressInput {
   };
 }
 
-/** The purposes and defaults a caller states: at least one purpose, a default only with its purpose. */
+/** The purposes, defaults and paper wish a caller states: at least one purpose, a default only with its purpose. */
 export function readPhisSiteAddressFlags(value: unknown): number {
   if (!Number.isSafeInteger(value) || (value as number) < 0 || ((value as number) & ~PHIS_SITE_ADDRESS_WRITABLE_FLAGS) !== 0) {
-    throw new PhisSiteAddressInputError("flags other than Billing, Shipping, DefaultBilling and DefaultShipping were given; Core keeps the rest.");
+    throw new PhisSiteAddressInputError("flags other than Billing, Shipping, DefaultBilling, DefaultShipping and PaperDocuments were given; Core keeps the rest.");
   }
   const flags = value as number;
   if ((flags & (PhisSiteAddressFlags.Billing | PhisSiteAddressFlags.Shipping)) === 0) {

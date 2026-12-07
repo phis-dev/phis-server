@@ -31,6 +31,7 @@ import { drainPhiNotifications } from "@/lib/notifications/deliver";
 import { collectDuePhisPaymentRecords, reconcileUnresolvedPhisPayments, runDuePhisPaymentSubscriptions } from "@/lib/payments/runtime";
 import { failPhisProviderDocuments, phisProviderDocumentCollector, removeExpiredPhisBillingDocuments, voidIncompletePhisBillingDocuments } from "@/lib/billing/documents";
 import { listPhisBillingListeners } from "@/lib/billing/capability";
+import { runPhisBillingDunning } from "@/lib/billing/dunning";
 import { runDuePhisBillingRenders } from "@/lib/billing/render";
 import { prunePhisTaxes, recoverUnresolvedPhisTaxOperations, runDuePhisTaxRateSyncs } from "@/lib/taxes/runtime";
 
@@ -138,6 +139,17 @@ export const PHI_CORE_JOBS: readonly PhiCoreJob[] = Object.freeze([
     async run() {
       // Bounded per run; a Site with more is worked off over the following days.
       await removeExpiredPhisBillingDocuments(500);
+    },
+  },
+  {
+    id: "billing.dunning",
+    schedule: { every: "daily", at: "05:20" },
+    summary: "Reminds of every open invoice past its due date, level by level as each Site's billing settings say, and marks the ones whose last level passed.",
+    async run(signal: AbortSignal) {
+      // Bounded per run; each invoice in its own transaction, a level issued once (its idempotency key).
+      const result = await runPhisBillingDunning({ signal });
+      // The reminders just issued are rendered now rather than with the next render run; what fails is asked again by it.
+      if (result.reminded > 0 && !signal.aborted) await runDuePhisBillingRenders(signal);
     },
   },
   {

@@ -87,6 +87,8 @@ export type PhisAddonQueryBinding =
   | { from: "parameter"; name: string; json?: true }
   | { from: "literal"; value: string | number | boolean }
   | { from: "actor" }
+  /** The person an insert names as the row's owner (`ownerParameter`), resolved by Core from their subject. */
+  | { from: "owner" }
   | { from: "site" }
   | { from: "id" }
   | { from: "group" }
@@ -527,8 +529,9 @@ function compileInsert(
   }
   if (table.ownerScoped) {
     columns.push(PHIS_ADDON_OWNER_COLUMN);
-    values.push(compiler.place({ from: "actor" }));
-    // The same value, in a column no later statement touches. They part company at the first handover.
+    // The caller, unless the query names the person the row is for; who created it stays the caller.
+    values.push(compiler.place(descriptor.ownerParameter !== undefined ? { from: "owner" } : { from: "actor" }));
+    // The caller, in a column no later statement touches. Owner and creator part company at the first handover.
     columns.push(PHIS_ADDON_CREATED_BY_COLUMN);
     values.push(compiler.place({ from: "actor" }));
   }

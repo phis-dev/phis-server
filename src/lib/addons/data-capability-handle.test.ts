@@ -53,6 +53,8 @@ function capability() {
     mayActOnRow: async () => false,
     mayUseGroup: async () => false,
     hasRole: async () => false,
+    caller: false,
+    resolveOwner: async () => null,
     unauthenticated: true,
   });
 }

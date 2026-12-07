@@ -3508,7 +3508,8 @@ CREATE TABLE IF NOT EXISTS phis.entitlement_sources (
 -- row without a person. Deleting the account keeps the rows, as a guest's, for the records that point
 -- at them.
 -- flags, the contract's `PhisSiteAddressFlags` in the low bits: 1 = billing, 2 = shipping, 4 = default
--- billing, 8 = default shipping, 16 = superseded, 32 = removed. Core's own above them, never answered:
+-- billing, 8 = default shipping, 16 = superseded, 32 = removed, 64 = paper documents (the person's wish for
+-- invoices, reminders and credit notes on paper; an entry differing only in it is another version). Core's own above them, never answered:
 -- 65536 = handed out, set once the address was answered to an Add-on (createAddress, addresses,
 -- describe). Core cannot see an Add-on's records, so a handed-out address is what may be pointed at:
 -- removing it keeps it as Removed, removing one never handed out deletes it.
@@ -3900,7 +3901,8 @@ CREATE TABLE IF NOT EXISTS phis.notification_opt_outs (
 -- those an Add-on issues. Immutable once issued: kind, number, issuer, content, subject, reference and the
 -- links never change; only the file (once), `status`, the settlements (`billing_settlements`, appended), a
 -- write-off (`written_off_*`), `credited_minor`, `payment_state` (derived from those), `flags` (1 = Voided,
--- 2 = Credited, 4 = Detached) and `version` move. `subject_id` goes to NULL with `Detached` when the person asks
+-- 2 = Credited, 4 = Detached, 8 = IssuedByCore, 16 = DunningEnded), the delivery (`delivery_channel` until
+-- `delivered_at` is set, then `delivered_at`) and `version` move. `subject_id` goes to NULL with `Detached` when the person asks
 -- to be deleted; the row and its file stay until `retain_until` (end of the issue year plus the Site's retention
 -- period, `billing_storage.retention_years`, fixed at issue). The file
 -- lives in Core's private store on the Site's Storage Provider under `storage_key`, never in the Media
@@ -3998,6 +4000,15 @@ CREATE TABLE IF NOT EXISTS phis.billing_documents (
   written_off_by_subject_id INT NULL REFERENCES phis.entitlement_subjects(id) ON DELETE SET NULL,
   -- The key staff wrote it off under (Accounting's write-off route): a repeat answers the document as it stands.
   written_off_key VARCHAR(255) NULL,
+  -- How it reaches its buyer (`PhisBillingDocument.delivery`): `email` (Core sends it once available) or
+  -- `paper` (Accounting's list "to print"); NULL for a receipt, a confirmation, a Provider's document and a
+  -- guest's its issuer delivers. `delivered_at`: when the mail was handed over or staff marked it printed;
+  -- NULL while it is still to go out. The channel changes only while `delivered_at` is NULL.
+  delivery_channel VARCHAR(8) NULL CHECK (delivery_channel IN ('email','paper')),
+  delivered_at TIMESTAMPTZ NULL,
+  -- The address book entry the buyer is addressed at (`PhisBillingDocumentIssueInput.buyerAddressId`): its
+  -- `PaperDocuments` wish decided the delivery, and Core's reminders follow its current version.
+  buyer_address_id INT NULL REFERENCES phis.site_addresses(id) ON DELETE SET NULL,
   content_type VARCHAR(32) NULL CHECK (content_type IN ('application/pdf','text/html')),
   byte_size BIGINT NULL CHECK (byte_size > 0),
   sha256 CHAR(64) NULL,
@@ -4007,10 +4018,11 @@ CREATE TABLE IF NOT EXISTS phis.billing_documents (
   request JSONB NULL,
   void_reason VARCHAR(500) NULL,
   retain_until TIMESTAMPTZ NOT NULL,
-  flags SMALLINT NOT NULL DEFAULT 0 CHECK (flags BETWEEN 0 AND 7),
+  flags SMALLINT NOT NULL DEFAULT 0 CHECK (flags BETWEEN 0 AND 31),
   created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
   updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
   version INT NOT NULL DEFAULT 1 CHECK (version > 0),
+  CONSTRAINT billing_documents_delivery_check CHECK (delivered_at IS NULL OR delivery_channel IS NOT NULL),
   CHECK ((presentment_currency IS NULL) = (presentment_minor IS NULL)),
   CHECK ((storage_key IS NULL) = (sha256 IS NULL) AND (sha256 IS NULL) = (byte_size IS NULL) AND (byte_size IS NULL) = (content_type IS NULL)),
   CHECK (status <> 'voided' OR (flags & 1) <> 0),
@@ -4042,6 +4054,13 @@ CREATE INDEX IF NOT EXISTS billing_documents_number_idx ON phis.billing_document
 -- The invoice of a subscription's period (`payments:v1` `period.documentId`, `findPhisBillingPeriodInvoice`).
 CREATE INDEX IF NOT EXISTS billing_documents_period_idx
   ON phis.billing_documents (subscription_id, period_index, issued_at DESC) WHERE subscription_id IS NOT NULL AND kind = 'invoice';
+-- Accounting's list "to print": the documents on paper that have not gone out yet, oldest first.
+CREATE INDEX IF NOT EXISTS billing_documents_to_print_idx
+  ON phis.billing_documents (site_id, issued_at, id) WHERE delivery_channel = 'paper' AND delivered_at IS NULL;
+-- Core's dunning (`billing.dunning`): the open invoices past their due date that it has not given up on.
+CREATE INDEX IF NOT EXISTS billing_documents_dunning_idx
+  ON phis.billing_documents (site_id, due_at, id)
+  WHERE kind = 'invoice' AND source_kind = 'addon' AND status = 'available' AND (flags & 17) = 0 AND due_at IS NOT NULL;
 
 -- Every receipt of money for a merchant document (`billing:v1` `recordSettlement`), appended by its issuer,
 -- never changed or removed; at most 100 per document (`position` 1..100). `idempotency_key` answers a repeat.
@@ -4076,6 +4095,26 @@ CREATE TABLE IF NOT EXISTS phis.billing_storage (
   quota_bytes BIGINT NULL CHECK (quota_bytes >= 0),
   quota_objects INT NULL CHECK (quota_objects >= 0),
   retention_years SMALLINT NOT NULL DEFAULT 10 CHECK (retention_years BETWEEN 1 AND 30)
+);
+
+-- The Site's billing settings (Accounting > Billing settings, Admin and Accountant; Core's own, never an
+-- Add-on's): how invoices, credit notes and reminders reach their buyer unless the buyer or the issuer says
+-- otherwise (`delivery_channel`), and Core's dunning -- the series its reminders are numbered from
+-- (`dunning_series_key`, an open series of the key that numbers reminders; NULL: Core issues no reminder
+-- yet), the yearly interest rate on what is overdue in percent (NULL: none), and its three levels
+-- (`dunning_levels`, a JSON array of exactly three `{ graceDays, fees: { <currency>: "<minor>" }, delivery:
+-- "email" | "paper" | null, flags }`, flags 1 = Disabled (only the first, the payment reminder), 2 =
+-- Interest). Nothing is charged that staff did not enter: no fee for a currency without one, no interest
+-- without a rate. No row: e-mail, no series, no interest, 14 days a level and nothing charged.
+CREATE TABLE IF NOT EXISTS phis.billing_settings (
+  site_id SMALLINT PRIMARY KEY REFERENCES phis.sites(id) ON DELETE CASCADE,
+  delivery_channel VARCHAR(8) NOT NULL DEFAULT 'email' CHECK (delivery_channel IN ('email','paper')),
+  dunning_series_key VARCHAR(64) NULL CHECK (dunning_series_key ~ '^[a-z0-9][a-z0-9-]{0,63}$'),
+  dunning_interest_rate NUMERIC(7,4) NULL CHECK (dunning_interest_rate > 0 AND dunning_interest_rate <= 100),
+  dunning_levels JSONB NOT NULL CHECK (jsonb_typeof(dunning_levels) = 'array' AND jsonb_array_length(dunning_levels) = 3),
+  version INT NOT NULL DEFAULT 1 CHECK (version > 0),
+  updated_by_user_id INT NULL REFERENCES phis.user_accounts(id) ON DELETE SET NULL,
+  updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
 );
 
 -- The Site's billing renderer (`@phis/server/service/billing-renderer`, `phis billing renderer set`): the

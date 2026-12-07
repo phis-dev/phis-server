@@ -2405,8 +2405,8 @@ Page's words are, by the same people, the same files and the same provider. `rec
 `@phis/server/billing:v1` (`@phis/contracts/billing`, `PhisBillingCapabilityV1`; owner, 2026-11-27): every
 billing document of the Site in one place -- the Provider's, archived by Core after a payment, and those
 Add-ons issue -- read by the access rules of PAYMENTS.md section 16. The capability: `list`, `get`, `open`,
-`issue`, `readFile`, `attachFile`, `void`, `recordSettlement`, `writeOff`, `listSeries`. An unverified hook
-reaches none of it.
+`issue`, `preview`, `readFile`, `attachFile`, `void`, `recordSettlement`, `writeOff`, `listSeries`. An
+unverified hook reaches none of it.
 
 - **Reading.** Without `subject`, `list` answers what the Add-on issued and what documents its own sales
   (`consumerAddonId`); `references` (at most 100) narrows to its own sales' references; with `subject` it
@@ -2433,9 +2433,21 @@ reaches none of it.
   its invoice (`content.reminder`; its own lines only a fee or interest). `recordSettlement` and `writeOff` are
   the issuer's; `paymentState` follows from them and is never set. An invoice paid at issue passes `settlement` with `issue`, recorded in the same transaction, so the renderer (which is told `document.paymentState` when it is asked) prints it as paid -- `recordSettlement` after `issue` races with the first rendering, and a rendered PDF is never printed again. `issuedBy` and `recordedBy` are only ever
   the acting user's own subject. Every refusal throws a `PhisBillingError` with its code.
+- **Delivery** (contracts 0.11.1). Core delivers every invoice, credit note and reminder (`delivery`): by
+  e-mail itself, or on paper from Accounting's list "to print". `issue` takes `buyerAddressId` (the subject's
+  own address entry, a guest's for a document without a subject) and an optional `delivery`, the issuer's
+  default -- `paper` for physical goods, `email` for digital ones; the buyer's `PaperDocuments` wish at the
+  address wins over it unless a person issues by hand (`issuedBy`). The issuer sends no mail of its own about a
+  document Core delivers. PAYMENTS.md section 16, Delivery.
+- **Dunning.** Core reminds of every open invoice itself (`IssuedByCore` reminders, `DunningEnded` on the
+  invoice). Such a reminder carries the invoice's source, consumer and reference, so it reaches the same lists
+  and events, but `void`, `recordSettlement` and `writeOff` refuse it (`forbidden`): its lines are staff's.
+- **Preview.** `preview` answers the PDF `issue` would make now, marked as a preview and without a number,
+  through a renderer declaring `PhisBillingRendererFlag.Preview`; it takes the issue input without
+  `idempotencyKey`, `file` and `number` (refused where given), needs no recorded tax yet, and records nothing.
 - **The event.** `billing-document.changed` (`{ kind: "billing-document", documentId, reference, version }`,
   no state) reaches the document's source Add-on and, where different, its consumer Add-on, where they
-  declare a handler.
+  declare a handler; also when a document went out (`delivery.at`) or its dunning ended.
 
 ### `taxes:v1`
 
@@ -3337,6 +3349,15 @@ The declaration form carries what a real query needs and refuses what does not s
   `phis addon install`, `phis addon upgrade` and `phis addon check` list every such query by name, kind
   and table (`addonAuthorityQueries` in `--json`), and a `delete` among them a second time under
   `warnings`.
+- `ownerParameter` with `ownerRole` (contracts 0.11.1; owner, 2026-12-07) lets an insert hand its row to the
+  person staff act for: an accountant taking an order by telephone writes a row that is the customer's. Both
+  or neither; only on an insert into an `ownerScoped` table; never with `authority: "addon"`; the parameter a
+  declared `text` that is neither nullable nor a list, carrying the person's subject (`subjectForUser`), never
+  a user id; the role one the manifest declares. Core asks the role as `requiresRole` is asked, refuses a call
+  without a person acting (a job, an event handler, a hook -- which hold no role of their own) and a subject
+  that is no enabled member of the Site, and then writes that member as `owner_user_id`; `created_by_user_id`
+  and `actor` stay the caller. The manifest check refuses every other form; install, upgrade and check list
+  such queries (`ownerHandoverQueries` in `--json`).
 - `in` comes in two forms. One takes values fixed in the descriptor -- a state, a kind, a handful of
   names the Add-on knows. The other names a `list` parameter and takes what the caller brings, which is
   what makes a second question about a page possible: read a listing, then ask something about exactly

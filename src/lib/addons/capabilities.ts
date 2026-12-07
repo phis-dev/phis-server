@@ -21,6 +21,7 @@ import {
 import { derivePhisAddonSchemaName } from "./schema-name.ts";
 import { quotePhiIdentifier } from "./schema-ddl.ts";
 import { readEffectiveGroupMembershipFlags } from "@/db/site-groups";
+import { findEnabledMemberOfEntitlementSubject } from "@/db/entitlements.mts";
 import { PhiGroupMembershipFlags, phiGroupLevelOf } from "@/lib/constants/site-groups";
 import { holdsPhisBillingRole, readPhisSiteAccessHolder } from "./site-access.ts";
 import type { PhisSiteAccessHolder } from "./role-inclusion.ts";
@@ -360,6 +361,8 @@ export function buildPhisAddonCapabilities(input: {
       hasRole: input.systemAuthority
         ? () => Promise.resolve(true)
         : (role) => roles.has(role),
+      caller: input.systemAuthority !== true && input.unauthenticated !== true && input.actorUserId != null,
+      resolveOwner: (subject) => findEnabledMemberOfEntitlementSubject(getPool(), siteId, subject),
       unauthenticated: input.unauthenticated === true && input.systemAuthority !== true,
       rowAssets,
     });

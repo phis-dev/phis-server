@@ -30,10 +30,13 @@ export function phisUserFieldsOf(bits: number): PhisUserField[] {
 /** The bits of `PhisSiteAddressFlags`: everything an Add-on is ever shown of an address's flags. */
 export const PHIS_SITE_ADDRESS_CONTRACT_FLAGS = Object.values(PhisSiteAddressFlags).reduce((mask, bit) => mask | bit, 0);
 
-/** What a caller states of an address: its purposes and its defaults. Core keeps Superseded and Removed. */
+/**
+ * What a caller states of an address: its purposes, its defaults and the person's wish for billing documents
+ * on paper (`PaperDocuments`). Core keeps Superseded and Removed.
+ */
 export const PHIS_SITE_ADDRESS_WRITABLE_FLAGS =
   PhisSiteAddressFlags.Billing | PhisSiteAddressFlags.Shipping
-  | PhisSiteAddressFlags.DefaultBilling | PhisSiteAddressFlags.DefaultShipping;
+  | PhisSiteAddressFlags.DefaultBilling | PhisSiteAddressFlags.DefaultShipping | PhisSiteAddressFlags.PaperDocuments;
 
 export const PHIS_SITE_ADDRESS_DEFAULT_FLAGS = PhisSiteAddressFlags.DefaultBilling | PhisSiteAddressFlags.DefaultShipping;
 

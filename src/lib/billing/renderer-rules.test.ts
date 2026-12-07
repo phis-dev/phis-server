@@ -25,7 +25,7 @@ describe("a billing renderer's probe", () => {
   it("is refused without PDF or with a bit Core does not know", () => {
     expect(() => validatePhisBillingRendererProbe({ formats: [], flags: 0, texts })).toThrow(/application\/pdf/u);
     expect(() => validatePhisBillingRendererProbe({ formats: ["application/pdf", "text/html"], flags: 0, texts })).toThrow(/application\/pdf/u);
-    expect(() => validatePhisBillingRendererProbe({ formats: ["application/pdf"], flags: 8, texts })).toThrow(/flags/u);
+    expect(() => validatePhisBillingRendererProbe({ formats: ["application/pdf"], flags: 16, texts })).toThrow(/flags/u);
     expect(() => validatePhisBillingRendererProbe(null)).toThrow();
   });
 

@@ -220,10 +220,15 @@ export async function readPhisSiteAddressesByIds(input: {
   });
 }
 
-/** Text compared as Core stores it: trimmed, and empty as null where the field may be empty. */
+/**
+ * Text compared as Core stores it: trimmed, and empty as null where the field may be empty. The person's wish
+ * for billing documents on paper is part of what an entry says (`$11`, the flags asked for): an entry that
+ * differs only in it is another version, never the same one.
+ */
 const ADDRESS_EQUAL_SQL = `a.name = $3 AND a.line1 = $4 AND a.city = $5 AND a.country = $6
   AND a.company_name IS NOT DISTINCT FROM $7 AND a.line2 IS NOT DISTINCT FROM $8
-  AND a.postal_code IS NOT DISTINCT FROM $9 AND a.region IS NOT DISTINCT FROM $10`;
+  AND a.postal_code IS NOT DISTINCT FROM $9 AND a.region IS NOT DISTINCT FROM $10
+  AND (a.flags & ${PhisSiteAddressFlags.PaperDocuments}) = ($11::int & ${PhisSiteAddressFlags.PaperDocuments})`;
 
 /**
  * Writes an address into the Site's book (`users:v1` `createAddress`); the caller has checked who may
@@ -300,7 +305,7 @@ export async function createPhisSiteAddress(input: {
          AND ${ADDRESS_EQUAL_SQL}
        ORDER BY a.id
        LIMIT 1`,
-      params,
+      [...params, input.flags],
     );
     const keep = equal[0]?.id ?? null;
     // A default moves: from every other address of the person, the one replaced among them.

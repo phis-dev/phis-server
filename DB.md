@@ -2051,9 +2051,9 @@ Contract:
 
 Contract:
 - The Site's address book of `users:v1` (SERVER_ADDONS.md): per Site, so a person who gives two Sites two addresses has each Site see its own. A guest's address (a checkout without an account) is a row with `user_id IS NULL`; deleting an account keeps its rows as a guest's would be, for the records pointing at them.
-- `flags`: the low bits are the contract's `PhisSiteAddressFlags` -- `1 = Billing`, `2 = Shipping`, `4 = DefaultBilling`, `8 = DefaultShipping`, `16 = Superseded`, `32 = Removed` -- and the only ones ever answered. `65536 = handed out` is Core's own (`PHIS_SITE_ADDRESS_FLAG_HANDED_OUT`): set, in the statement that reads it, on every address answered to an Add-on (`createAddress`, `addresses`, `describe`).
+- `flags`: the low bits are the contract's `PhisSiteAddressFlags` -- `1 = Billing`, `2 = Shipping`, `4 = DefaultBilling`, `8 = DefaultShipping`, `16 = Superseded`, `32 = Removed`, `64 = PaperDocuments` (the person's wish for billing documents on paper; contracts 0.11.1) -- and the only ones ever answered. `65536 = handed out` is Core's own (`PHIS_SITE_ADDRESS_FLAG_HANDED_OUT`): set, in the statement that reads it, on every address answered to an Add-on (`createAddress`, `addresses`, `describe`).
 - An entry's text never changes. A change is a new row with `replaces_id` naming the version it follows, which gets `Superseded` and gives up its defaults; a person's current addresses are those with neither `Superseded` nor `Removed`. The partial unique indexes make one default of each kind per person and Site; a default asked for moves from the row that held it.
-- `createPhisSiteAddress` takes an advisory lock per person and Site: an address equal in every part (trimmed text, empty optional parts as `NULL`) to one of the person's current ones is that one, given the purposes and defaults asked for besides, rather than a second row. A guest's address is always a new row and replaces nothing.
+- `createPhisSiteAddress` takes an advisory lock per person and Site: an address equal in every part (trimmed text, empty optional parts as `NULL`, and the `PaperDocuments` bit: an entry differing only in it is another version) to one of the person's current ones is that one, given the purposes and defaults asked for besides, rather than a second row. A guest's address is always a new row and replaces nothing.
 - The person reads and writes their own through `/api/site/account/addresses`, which marks nothing handed out. Removing (`removePhisSiteAddress`, `DELETE /api/site/account/addresses/{id}`, answering `deleted` or `removed` for the address named) takes the address and the versions it followed: a row never handed out is deleted, a handed-out one is kept with `Removed` and without its defaults, because Core cannot see whether an Add-on's record points at it and the handed-out bit is the rule that stands in for that. Purging `Removed` rows once their records' retention ended is open (TODOS.md).
 - A replace or a removal of a person's current address owes their `user.changed` with `address` on the Site.
 
@@ -3428,15 +3428,23 @@ routes and `phis billing`. Kinds are stored as bits wherever a set of them is: 1
   number, or the number with `_<id>`, or the id; PAYMENTS.md, billing documents).
 - `idempotency_key` with `request JSONB` (an issued document's; unique per Site and source), `void_reason`,
   `retain_until` (the end of the issue year plus the Site's retention period, `billing_storage.retention_years`,
-  fixed at issue), `flags` (1 `Voided`, 2 `Credited`, 4 `Detached`), `created_at`, `updated_at`, `version`.
+  fixed at issue), `flags` (1 `Voided`, 2 `Credited`, 4 `Detached`, 8 `IssuedByCore`, 16 `DunningEnded`),
+  `created_at`, `updated_at`, `version`.
+- `delivery_channel VARCHAR(8) NULL` (`email`, `paper`) and `delivered_at TIMESTAMPTZ NULL`
+  (`PhisBillingDocument.delivery`; `delivered_at` only with a channel, `billing_documents_delivery_check`);
+  `buyer_address_id INT NULL REFERENCES phis.site_addresses ON DELETE SET NULL` (the entry whose
+  `PaperDocuments` wish decided the delivery; never answered). Added 2026-12-07 (contracts 0.11.1); an existing
+  database adds them by hand (`01-billing-delivery-dunning-0.11.1.sql`), documents issued before keep `NULL`.
 - Immutable once issued: only the file (once), `status`, `payment_state`, `credited_minor`, the write-off,
-  `flags`, `subject_id` (on detach) and `version` are written after the insert.
+  `flags`, `subject_id` (on detach), the delivery (until `delivered_at`) and `version` are written after the insert.
 - Indexes: the person's list (`site_id, subject_id, issued_at DESC, id DESC` where a subject), the Site's
   list, the sale's references, the payment, the corrections, `pending` documents by age (the 24-hour void),
   `retain_until` (the daily `billing.documents.retain`), `(site_id, due_at)` where a due date (open and
   overdue), `(site_id, number)` (the exact number filter), and `(subscription_id, period_index, issued_at DESC)`
   for invoices (a subscription period's invoice, read by `syncPhisPaymentSubscriptionPeriodDocument`: the
-  newest `available` one naming the period that is not `Credited`).
+  newest `available` one naming the period that is not `Credited`), `billing_documents_to_print_idx` (Accounting's
+  list "to print": `delivery_channel = 'paper' AND delivered_at IS NULL`) and `billing_documents_dunning_idx`
+  (the open merchant invoices `billing.dunning` looks at).
 
 ### `phis.billing_settlements`
 
@@ -3456,6 +3464,17 @@ routes and `phis billing`. Kinds are stored as bits wherever a set of them is: 1
 - `billing_number_counters (series_id, period_year, next_value)`: one row per series and counter period (the
   issue year for a yearly reset, 0 for none), created at 1 and advanced by `UPDATE ... SET next_value =
   next_value + 1 RETURNING` in the issuing transaction -- gap-free, serialized on the row, never a sequence.
+
+### `phis.billing_settings`
+
+- `site_id` primary key; `delivery_channel` (`email` or `paper`, default `email`): how a document reaches its
+  buyer where neither the buyer nor the issuer says otherwise; `dunning_series_key` (an open series of the key
+  that numbers reminders; `NULL`: Core reminds of nothing yet), `dunning_interest_rate NUMERIC(7,4) NULL` (percent a
+  year, more than 0 and at most 100), `dunning_levels JSONB` (exactly three `{ graceDays, fees, delivery, flags }`,
+  flags 1 `Disabled` -- the first level only -- and 2 `Interest`; `fees` minor units per currency), `version`
+  (optimistic, the PUT names it), `updated_by_user_id`, `updated_at`. Core's own, written by Admin and
+  Accountant in Accounting; no row means the defaults (e-mail, no series, no interest, 14 days, nothing charged).
+  Added 2026-12-07 by hand on an existing database (`01-billing-delivery-dunning-0.11.1.sql`).
 
 ### `phis.billing_document_sources`
 

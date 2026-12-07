@@ -1242,7 +1242,47 @@ merchant's own, issued by Add-ons -- and shows a person all of theirs and Admin 
   most what the invoice and its credit notes leave) and a new due date (`content.payment`, required). Its own
   lines are only what it charges itself, a `fee` or `interest`, each with its taxability (a Swiss reminder fee
   is taxable, a German or Austrian one `outside-scope`); a reminder that charges nothing has no lines. It has a
-  payment state only for those lines, `null` where it has none: the debt stays the invoice's.
+  payment state only for those lines, `null` where it has none: the debt stays the invoice's. Core reminds of
+  every open invoice by itself (**Dunning**, below); an issuer allowed to issue `reminder` still may, and Core
+  counts its reminders' levels too.
+- **Delivery** (contracts 0.11.1; owner, 2026-12-07). Every invoice, credit note and reminder of a merchant states
+  how it reaches its buyer (`delivery: { channel, at }`): `email` -- Core mails the PDF to the subject's
+  primary address once the document is available (occasion `billing_document`, written in the transaction
+  that made it available, sent by `notifications.deliver`, `at` set once the mail was accepted) -- or `paper`
+  -- listed in Accounting "to print" (`GET /api/site/accounting/billing-documents/to-print`) until staff mark
+  it sent (`POST .../billing-documents/:id/delivery`, `{ action: "sent" }`); staff also move a document that
+  has not gone out between the two (`email`, `paper`). `null` for a receipt, a confirmation, a Provider's
+  document, a guest's that is not on paper (its issuer delivers it) and documents issued before 0.11.1. The
+  channel is decided at issue (`phisBillingDeliveryChannel`, `src/lib/billing/delivery-rules.ts`): a person
+  issuing by hand (`issuedBy`) who gives one gets it; otherwise the buyer's address entry
+  (`buyerAddressId`, the subject's own or a guest's; for a credit note or reminder the current version of the
+  invoice's) carrying `PhisSiteAddressFlags.PaperDocuments` means `paper`; then the issuer's given default, a
+  Core reminder level's setting, the invoice's channel (credit note, reminder), the Site's setting (Accounting >
+  Billing settings, `email` unless changed). `email` without a subject is refused. The issuer sends no mail of
+  its own about a document Core delivers.
+- **Dunning** (owner, 2026-12-07). The daily Core job `billing.dunning` (`src/lib/billing/dunning.ts`) looks at
+  every merchant invoice that is available, open or partly paid and past its due date, on every Site whose
+  billing settings name a reminder series and that has a renderer, and under the invoice's row lock takes the
+  step `phisBillingNextDunningStep` gives: three levels -- 1 the payment reminder (switchable off), 2 the
+  first, 3 the final reminder -- each once the invoice's due date, or the previous reminder's, has passed with
+  the invoice still open and the previous one gone out (`delivery.at`); after the final level's period
+  `DunningEnded` on the invoice and nothing more. Every reminder of the invoice counts, whoever issued it. A
+  Core reminder (`IssuedByCore`, `issuedBy` null) carries the invoice's issuer, source, consumer, subject and
+  reference, is numbered from the settings' series whatever its `sources` say, prints the current version of
+  the buyer's address entry, asks for the open amount, a fee and interest only as staff entered them (the
+  level's fee in the invoice's currency; simple interest at the Site's yearly rate for the whole days since
+  the invoice's due date or the last interest line, on levels flagged `Interest`), both `outside-scope`, and
+  carries the invoice's payment code with the amount asked now; its due date is the level's grace days on.
+  It is rendered by the Site's renderer and delivered like every document (the level's channel where set).
+  Its own lines are settled, written off or withdrawn by staff only: `billing:v1` refuses the issuer.
+  Settings and the dunning list: `GET`/`PUT /api/site/accounting/billing-settings` (Admin and Accountant;
+  `phis.billing_settings`), `GET /api/site/accounting/dunning`. Per-country values are only proposed.
+- **Preview.** `preview` renders what `issue` would store now, checked as `issue` checks it (without the
+  idempotency key, file and own number, which it refuses, and without requiring the recorded tax), through a
+  renderer whose recorded and current probe declare `PhisBillingRendererFlag.Preview`, with
+  `PhisBillingRenderInputFlag.Preview` and `number: null`; the content -- its payment part included -- is
+  handed as the issuer gave it. Nothing is written: the checks run in a transaction that is rolled back, no
+  number is taken, no event, no file. A renderer that fails refuses the call (`unavailable`).
 - **Settlements and write-off.** `paymentState` is derived, never set: from the total, `creditedMinor`, the
   settlements and a write-off -- `paid` once the settlements reach what credit notes leave (a fully credited
   invoice at once), `partially-paid`, `open`, or `written-off`; `at` the latest settlement's or the
@@ -1333,7 +1373,7 @@ merchant's own, issued by Add-ons -- and shows a person all of theirs and Admin 
   then the record. Deleting a person's account detaches their documents (`Detached`, subject gone)
   in the same transaction; staff reach them through the sale's reference. A Site purge removes them with it.
 - **Events.** `billing-document.changed` (issued, available, voided, credited, a settlement recorded, written
-  off, given up) reaches the document's source Add-on and, where different, its consumer Add-on, where they declare the
+  off, gone out, dunning ended, given up) reaches the document's source Add-on and, where different, its consumer Add-on, where they declare the
   handler; it carries no state.
 
 ## References

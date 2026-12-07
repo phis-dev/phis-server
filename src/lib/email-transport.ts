@@ -35,6 +35,11 @@ export type EmailMessage = {
    * those.
    */
   headers?: Record<string, string>;
+  /**
+   * Files the message carries: a billing document Core delivers by e-mail (its PDF) and nothing else today.
+   * The bytes travel as they are; the name is what the reader's mail program offers to save.
+   */
+  attachments?: { filename: string; contentType: string; content: Uint8Array }[];
 };
 
 export type PhiSmtpTarget = {
@@ -127,6 +132,9 @@ async function sendPhiMailOnce(message: EmailMessage, target: PhiSmtpTarget, ema
     text: message.text,
     html: message.html,
     headers: message.headers,
+    attachments: message.attachments?.map((attachment) => ({
+      filename: attachment.filename, contentType: attachment.contentType, content: Buffer.from(attachment.content),
+    })),
   });
   return {
     messageId: typeof info === "string" ? info : (info.messageId ?? null),

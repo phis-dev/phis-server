@@ -159,6 +159,11 @@ export type PhisStoredBillingDocument = {
   writtenOffBySubjectId: number | null;
   /** The key staff wrote it off under (Accounting's write-off route), so a repeat answers the document as it stands. */
   writtenOffKey: string | null;
+  /**
+   * The address book entry the buyer is addressed at (`PhisBillingDocumentIssueInput.buyerAddressId`), kept by
+   * Core and never answered: its `PaperDocuments` wish decided the delivery, and Core's reminders follow it.
+   */
+  buyerAddressId: number | null;
 };
 
 type SettlementJson = { at: string; minor: string; method: PhisBillingSettlementMethod; paymentId: string | null; reference: string | null;
@@ -177,6 +182,7 @@ type DocumentRow = {
   written_off_reason: string | null; written_off_by_subject_id: number | null; written_off_by: string | null; written_off_key: string | null; settlements: SettlementJson[];
   render_state: PhisBillingDocumentRendering["state"] | null; render_renderer: string | null; render_attempts: number | null; render_error: string | null;
   render_next_attempt_at: Date | null;
+  delivery_channel: "email" | "paper" | null; delivered_at: Date | null; buyer_address_id: number | null;
 };
 
 const DOCUMENT_COLUMNS = `d.id::text, d.site_id, d.kind, d.number, d.label, d.issuer_kind, d.issuer_name, d.issuer_tax_id, d.source_kind, d.source_addon_id,
@@ -186,7 +192,7 @@ const DOCUMENT_COLUMNS = `d.id::text, d.site_id, d.kind, d.number, d.label, d.is
   d.void_reason, d.retain_until, d.flags, d.created_at, d.version, d.due_at, d.credited_minor::text, d.issued_by_subject_id, ib.reference AS issued_by,
   d.written_off_at, d.written_off_reason, d.written_off_by_subject_id, wb.reference AS written_off_by, d.written_off_key,
   rt.state AS render_state, rt.renderer_addon_id AS render_renderer, rt.attempts AS render_attempts, rt.last_error AS render_error,
-  rt.next_attempt_at AS render_next_attempt_at,
+  rt.next_attempt_at AS render_next_attempt_at, d.delivery_channel, d.delivered_at, d.buyer_address_id,
   COALESCE((SELECT jsonb_agg(jsonb_build_object('at', s.at, 'minor', s.minor::text, 'method', s.method, 'paymentId', s.payment_id::text,
       'reference', s.reference, 'recordedBy', rb.reference, 'recordedAt', s.recorded_at) ORDER BY s.position)
     FROM phis.billing_settlements s LEFT JOIN phis.entitlement_subjects rb ON rb.id = s.recorded_by_subject_id WHERE s.document_id = d.id), '[]'::jsonb) AS settlements`;
@@ -201,6 +207,7 @@ function documentFromRow(row: DocumentRow): PhisStoredBillingDocument {
     siteId: row.site_id, subjectId: row.subject_id, providerReference: row.provider_reference, seriesId: row.series_id, seriesYear: row.series_year,
     storageKey: row.storage_key, idempotencyKey: row.idempotency_key, request: row.request, voidReason: row.void_reason,
     issuedBySubjectId: row.issued_by_subject_id, writtenOffBySubjectId: row.written_off_by_subject_id, writtenOffKey: row.written_off_key,
+    buyerAddressId: row.buyer_address_id,
     record: {
       id: row.id, kind: row.kind, number: row.number, label: row.label,
       issuer: { kind: row.issuer_kind, name: row.issuer_name, taxId: row.issuer_tax_id },
@@ -225,6 +232,7 @@ function documentFromRow(row: DocumentRow): PhisStoredBillingDocument {
       dueAt: row.due_at?.toISOString() ?? null,
       creditedMinor: row.credited_minor,
       issuedBy: row.issued_by,
+      delivery: row.delivery_channel ? { channel: row.delivery_channel, at: row.delivered_at?.toISOString() ?? null } : null,
     },
   };
 }
@@ -234,29 +242,30 @@ export async function insertPhisBillingDocument(db: Db, document: PhisStoredBill
   await db.query(`INSERT INTO phis.billing_documents (id, site_id, kind, number, label, issuer_kind, issuer_name, issuer_tax_id, source_kind, source_addon_id,
       consumer_addon_id, reference, subject_id, payment_id, refund_id, subscription_id, period_index, corrects_id, provider_reference, series_id, series_year,
       issued_at, currency, total_minor, presentment_currency, presentment_minor, status, content, payment_state, idempotency_key, request, retain_until, flags,
-      tax_transaction_id, due_at, issued_by_subject_id)
+      tax_transaction_id, due_at, issued_by_subject_id, delivery_channel, delivered_at, buyer_address_id)
     VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17, $18, $19, $20, $21, $22, $23, $24::bigint, $25, $26::bigint, $27,
-      $28::jsonb, $29::jsonb, $30, $31::jsonb, $32, $33, $34::uuid, $35, $36)`,
+      $28::jsonb, $29::jsonb, $30, $31::jsonb, $32, $33, $34::uuid, $35, $36, $37, $38, $39)`,
   [r.id, document.siteId, r.kind, r.number, r.label, r.issuer.kind, r.issuer.name, r.issuer.taxId, r.source.kind, r.source.addonId,
     r.consumerAddonId, r.reference, document.subjectId, r.payment?.paymentId ?? null, r.payment?.refundId ?? null, r.subscription?.subscriptionId ?? null,
     r.subscription?.periodIndex ?? null, r.correctsId, document.providerReference, document.seriesId, document.seriesYear, r.issuedAt, r.total.currency, r.total.minor,
     r.presentment?.currency ?? null, r.presentment?.minor ?? null, r.status, r.content === null ? null : JSON.stringify(r.content),
     r.paymentState === null ? null : JSON.stringify(r.paymentState), document.idempotencyKey, document.request === null ? null : JSON.stringify(document.request),
-    r.retainUntil, r.flags, r.taxTransactionId, r.dueAt, document.issuedBySubjectId]);
+    r.retainUntil, r.flags, r.taxTransactionId, r.dueAt, document.issuedBySubjectId, r.delivery?.channel ?? null, r.delivery?.at ?? null,
+    document.buyerAddressId]);
 }
 
 /**
  * Writes what may move of a document: its file, status, payment state, flags, subject (on detach), what credit
- * notes took off it, a write-off and version. Settlements are rows of their own (`insertPhisBillingSettlement`).
+ * notes took off it, a write-off, its delivery and version. Settlements are rows of their own (`insertPhisBillingSettlement`).
  */
 export async function writePhisBillingDocument(db: Db, document: PhisStoredBillingDocument) {
   const r = document.record;
   await db.query(`UPDATE phis.billing_documents SET status = $2, payment_state = $3::jsonb, flags = $4, subject_id = $5, content_type = $6, byte_size = $7,
       sha256 = $8, storage_key = $9, void_reason = $10, version = $11, credited_minor = $12::bigint, written_off_at = $13, written_off_reason = $14,
-      written_off_by_subject_id = $15, written_off_key = $16, updated_at = NOW() WHERE id = $1`,
+      written_off_by_subject_id = $15, written_off_key = $16, delivery_channel = $17, delivered_at = $18, updated_at = NOW() WHERE id = $1`,
   [r.id, r.status, r.paymentState === null ? null : JSON.stringify(r.paymentState), r.flags, document.subjectId, r.file?.contentType ?? null,
     r.file?.byteSize ?? null, r.file?.sha256 ?? null, document.storageKey, document.voidReason, r.version, r.creditedMinor, r.writtenOff?.at ?? null,
-    r.writtenOff?.reason ?? null, document.writtenOffBySubjectId, document.writtenOffKey]);
+    r.writtenOff?.reason ?? null, document.writtenOffBySubjectId, document.writtenOffKey, r.delivery?.channel ?? null, r.delivery?.at ?? null]);
 }
 
 // ---- settlements: append-only, one row each ----
@@ -666,4 +675,178 @@ export async function retryPhisBillingRenderTask(db: Db, siteId: number, documen
   const { rowCount } = await db.query(`UPDATE phis.billing_render_tasks SET next_attempt_at = NOW(), updated_at = NOW()
     WHERE site_id = $1 AND document_id::text = $2 AND state = 'pending'`, [siteId, documentId]);
   return (rowCount ?? 0) > 0;
+}
+
+// ---- delivery: the buyer's address entry, Core's mail, Accounting's list "to print" ----
+
+/** An entry of the Site's address book as a billing document reads it: whose it is, its flags and its text. */
+export type PhisBillingAddressEntry = {
+  id: number; userId: number | null; flags: number; companyName: string | null; name: string; line1: string; line2: string | null;
+  postalCode: string | null; city: string; region: string | null; country: string;
+};
+
+type AddressEntryRow = { id: number; user_id: number | null; flags: number; company_name: string | null; name: string; line1: string; line2: string | null;
+  postal_code: string | null; city: string; region: string | null; country: string };
+const addressEntryFromRow = (row: AddressEntryRow): PhisBillingAddressEntry => ({ id: row.id, userId: row.user_id, flags: row.flags,
+  companyName: row.company_name, name: row.name, line1: row.line1, line2: row.line2, postalCode: row.postal_code, city: row.city, region: row.region,
+  country: row.country });
+
+/** One entry of the Site's address book by id, whatever its flags; `null` for none on this Site. */
+export async function readPhisBillingAddress(db: Db, siteId: number, id: number): Promise<PhisBillingAddressEntry | null> {
+  const { rows } = await db.query<AddressEntryRow>(`SELECT id, user_id, flags, company_name, name, line1, line2, postal_code, city, region, country
+    FROM phis.site_addresses WHERE site_id = $1 AND id = $2`, [siteId, id]);
+  return rows[0] ? addressEntryFromRow(rows[0]) : null;
+}
+
+/**
+ * The current version of an entry: the newest of the versions that follow it (`replaces_id`) that is not
+ * `Superseded` -- what a reminder is addressed at and whose wish it follows. The entry itself where nothing
+ * follows it; `null` for none on this Site.
+ */
+export async function readCurrentPhisBillingAddress(db: Db, siteId: number, id: number): Promise<PhisBillingAddressEntry | null> {
+  const { rows } = await db.query<AddressEntryRow>(`WITH RECURSIVE chain(id, depth) AS (
+      SELECT id, 0 FROM phis.site_addresses WHERE site_id = $1 AND id = $2
+      UNION ALL
+      SELECT a.id, chain.depth + 1 FROM phis.site_addresses a JOIN chain ON a.replaces_id = chain.id WHERE chain.depth < 100
+    )
+    SELECT a.id, a.user_id, a.flags, a.company_name, a.name, a.line1, a.line2, a.postal_code, a.city, a.region, a.country
+    FROM chain JOIN phis.site_addresses a ON a.id = chain.id
+    ORDER BY (a.flags & 16) = 0 DESC, chain.depth DESC LIMIT 1`, [siteId, id]);
+  return rows[0] ? addressEntryFromRow(rows[0]) : null;
+}
+
+/** The person behind a subject row of a Site; `null` for none. */
+export async function readPhisBillingSubjectUserId(db: Db, siteId: number, subjectId: number): Promise<number | null> {
+  const { rows } = await db.query<{ user_id: number }>("SELECT user_id FROM phis.entitlement_subjects WHERE site_id = $1 AND id = $2", [siteId, subjectId]);
+  return rows[0]?.user_id ?? null;
+}
+
+/**
+ * Owes the mail that hands a document to its person (Core's occasion `billing_document`), in the transaction
+ * that made it available (or in which staff chose e-mail for it): to the user behind the subject, while they
+ * are a member of the Site, once per document and version (the dedupe key). The address is resolved when the mail is sent. Answers the row's id, `null`
+ * where nobody is to be written to or the mail is owed already.
+ */
+export async function enqueuePhisBillingDocumentMail(db: Db, input: { siteId: number; subjectId: number; documentId: string; version: number; locale: string }): Promise<string | null> {
+  const { rows } = await db.query<{ id: string }>(`INSERT INTO phis.notification_outbox (site_id, provider_id, occasion, flags, recipient_user_id, locale, params, dedupe_key)
+    SELECT $1::smallint, '@phis/server/core', 'billing_document', 0, s.user_id, $3, $4::jsonb, $5
+    FROM phis.entitlement_subjects s JOIN phis.user_site_memberships m ON m.user_id = s.user_id AND m.site_id = s.site_id
+    WHERE s.site_id = $1 AND s.id = $2
+    ON CONFLICT (site_id, dedupe_key) WHERE dedupe_key IS NOT NULL DO NOTHING
+    RETURNING id::text`,
+  [input.siteId, input.subjectId, input.locale, JSON.stringify({ documentId: input.documentId }), `billing-document:${input.documentId}:${input.version}`]);
+  return rows[0]?.id ?? null;
+}
+
+/**
+ * Accounting's list "to print": the Site's available documents on paper that have not gone out, oldest
+ * first, `limit` at a time from `cursor` (the last row's `issued_at` and id).
+ */
+export async function listPhisBillingDocumentsToPrint(db: Db, siteId: number, page: { cursor: { issuedAt: string; id: string } | null; limit: number }) {
+  const { rows } = await db.query<DocumentRow>(`SELECT ${DOCUMENT_COLUMNS} FROM ${DOCUMENT_FROM}
+    WHERE d.site_id = $1 AND d.delivery_channel = 'paper' AND d.delivered_at IS NULL AND d.status = 'available'
+      AND ($2::timestamptz IS NULL OR (d.issued_at, d.id) > ($2::timestamptz, $3::uuid))
+    ORDER BY d.issued_at, d.id LIMIT $4`, [siteId, page.cursor?.issuedAt ?? null, page.cursor?.id ?? null, page.limit + 1]);
+  const documents = rows.slice(0, page.limit).map(documentFromRow);
+  const last = documents.at(-1);
+  return { documents, next: rows.length > page.limit && last ? { issuedAt: last.record.issuedAt, id: last.record.id } : null };
+}
+
+// ---- the Site's billing settings and Core's dunning ----
+
+/** One dunning level as stored (`billing_settings.dunning_levels`). */
+export type PhisStoredBillingDunningLevel = {
+  graceDays: number;
+  /** The fee per currency, in minor units; a currency without one is charged nothing. */
+  fees: Record<string, string>;
+  delivery: "email" | "paper" | null;
+  /** 1 = Disabled (the first level only), 2 = Interest. */
+  flags: number;
+};
+
+export type PhisStoredBillingSettings = {
+  siteId: number;
+  deliveryChannel: "email" | "paper";
+  dunningSeriesKey: string | null;
+  /** Percent a year, as a decimal string ("5", "9.12"); `null`: no interest. */
+  dunningInterestRate: string | null;
+  dunningLevels: PhisStoredBillingDunningLevel[];
+  /** 0 while the Site never saved any. */
+  version: number;
+  updatedAt: string | null;
+  updatedByUserId: number | null;
+};
+
+type SettingsRow = { site_id: number; delivery_channel: "email" | "paper"; dunning_series_key: string | null; dunning_interest_rate: string | null;
+  dunning_levels: PhisStoredBillingDunningLevel[]; version: number; updated_at: Date; updated_by_user_id: number | null };
+const SETTINGS_COLUMNS = "site_id, delivery_channel, dunning_series_key, dunning_interest_rate::text, dunning_levels, version, updated_at, updated_by_user_id";
+const settingsFromRow = (row: SettingsRow): PhisStoredBillingSettings => ({ siteId: row.site_id, deliveryChannel: row.delivery_channel,
+  dunningSeriesKey: row.dunning_series_key,
+  // NUMERIC(7,4) answers "5.0000": as entered, without trailing zeros.
+  dunningInterestRate: row.dunning_interest_rate === null ? null : row.dunning_interest_rate.replace(/\.?0+$/u, ""),
+  dunningLevels: row.dunning_levels, version: row.version, updatedAt: row.updated_at.toISOString(), updatedByUserId: row.updated_by_user_id });
+
+/** The Site's billing settings as saved; `null` where it never saved any (the defaults hold). */
+export async function readPhisBillingSettingsRow(db: Db, siteId: number): Promise<PhisStoredBillingSettings | null> {
+  const { rows } = await db.query<SettingsRow>(`SELECT ${SETTINGS_COLUMNS} FROM phis.billing_settings WHERE site_id = $1`, [siteId]);
+  return rows[0] ? settingsFromRow(rows[0]) : null;
+}
+
+/**
+ * Saves the Site's billing settings over the version the writer read (0: none saved yet); `null` where another
+ * write came first.
+ */
+export async function writePhisBillingSettingsRow(db: Db, settings: Omit<PhisStoredBillingSettings, "version" | "updatedAt">, expectedVersion: number)
+: Promise<PhisStoredBillingSettings | null> {
+  const values = [settings.siteId, settings.deliveryChannel, settings.dunningSeriesKey, settings.dunningInterestRate, JSON.stringify(settings.dunningLevels),
+    settings.updatedByUserId];
+  const { rows } = expectedVersion === 0
+    ? await db.query<SettingsRow>(`INSERT INTO phis.billing_settings (site_id, delivery_channel, dunning_series_key, dunning_interest_rate, dunning_levels, updated_by_user_id)
+        VALUES ($1, $2, $3, $4::numeric, $5::jsonb, $6) ON CONFLICT (site_id) DO NOTHING RETURNING ${SETTINGS_COLUMNS}`, values)
+    : await db.query<SettingsRow>(`UPDATE phis.billing_settings SET delivery_channel = $2, dunning_series_key = $3, dunning_interest_rate = $4::numeric,
+        dunning_levels = $5::jsonb, updated_by_user_id = $6, version = version + 1, updated_at = NOW()
+        WHERE site_id = $1 AND version = $7 RETURNING ${SETTINGS_COLUMNS}`, [...values, expectedVersion]);
+  return rows[0] ? settingsFromRow(rows[0]) : null;
+}
+
+/**
+ * The invoices Core's dunning looks at, `limit` at a time after `after`: of Sites whose dunning names a series,
+ * every merchant invoice that is available, open or partly paid, neither voided nor ended, and due before
+ * `now`. Whether one is reminded of now is decided under its lock (`lib/billing/dunning.ts`).
+ */
+export async function listPhisBillingDunningCandidates(db: Db, now: Date, limit: number, after: { siteId: number; dueAt: string; id: string } | null)
+: Promise<{ siteId: number; dueAt: string; id: string }[]> {
+  const { rows } = await db.query<{ site_id: number; due_at: Date; id: string }>(`SELECT d.site_id, d.due_at, d.id::text FROM phis.billing_documents d
+    JOIN phis.billing_settings s ON s.site_id = d.site_id AND s.dunning_series_key IS NOT NULL
+    WHERE d.kind = 'invoice' AND d.source_kind = 'addon' AND d.status = 'available' AND (d.flags & 17) = 0 AND d.due_at IS NOT NULL AND d.due_at < $1
+      AND d.payment_state->>'state' IN ('open', 'partially-paid')
+      AND ($2::smallint IS NULL OR (d.site_id, d.due_at, d.id) > ($2::smallint, $3::timestamptz, $4::uuid))
+    ORDER BY d.site_id, d.due_at, d.id LIMIT $5`, [now, after?.siteId ?? null, after?.dueAt ?? null, after?.id ?? null, limit]);
+  return rows.map(row => ({ siteId: row.site_id, dueAt: row.due_at.toISOString(), id: row.id }));
+}
+
+/** The reminders of invoices, oldest first, voided ones included: Core counts the levels of those that are not. */
+export async function listPhisBillingRemindersOf(db: Db, siteId: number, invoiceIds: readonly string[]): Promise<PhisStoredBillingDocument[]> {
+  if (invoiceIds.length === 0) return [];
+  const { rows } = await db.query<DocumentRow>(`SELECT ${DOCUMENT_COLUMNS} FROM ${DOCUMENT_FROM}
+    WHERE d.site_id = $1 AND d.corrects_id = ANY($2::uuid[]) AND d.kind = 'reminder' ORDER BY d.issued_at, d.id LIMIT 1000`, [siteId, [...new Set(invoiceIds)]]);
+  return rows.map(documentFromRow);
+}
+
+/**
+ * Accounting's dunning list: the Site's merchant invoices still open past their due date -- `running` those
+ * Core still reminds of, `ended` those whose dunning ended (`DunningEnded`) -- longest overdue first, `limit` at
+ * a time from `cursor` (the last row's due date and id).
+ */
+export async function listPhisBillingDunningInvoices(db: Db, siteId: number, filter: { state: "running" | "ended"; now: Date },
+  page: { cursor: { dueAt: string; id: string } | null; limit: number }) {
+  const { rows } = await db.query<DocumentRow>(`SELECT ${DOCUMENT_COLUMNS} FROM ${DOCUMENT_FROM}
+    WHERE d.site_id = $1 AND d.kind = 'invoice' AND d.source_kind = 'addon' AND d.status = 'available' AND d.due_at IS NOT NULL
+      AND d.payment_state->>'state' IN ('open', 'partially-paid')
+      AND CASE WHEN $2::text = 'ended' THEN (d.flags & 16) <> 0 ELSE (d.flags & 17) = 0 AND d.due_at < $3 END
+      AND ($4::timestamptz IS NULL OR (d.due_at, d.id) > ($4::timestamptz, $5::uuid))
+    ORDER BY d.due_at, d.id LIMIT $6`, [siteId, filter.state, filter.now, page.cursor?.dueAt ?? null, page.cursor?.id ?? null, page.limit + 1]);
+  const documents = rows.slice(0, page.limit).map(documentFromRow);
+  const last = documents.at(-1);
+  return { documents, next: rows.length > page.limit && last ? { dueAt: last.record.dueAt!, id: last.record.id } : null };
 }

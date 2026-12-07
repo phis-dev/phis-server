@@ -29,6 +29,7 @@ import {
   createPhiNotificationLinkSalt,
 } from "./links";
 import { renderPhiAddonOccasion } from "./occasion";
+import { composePhisBillingDocumentMail, markPhisBillingDocumentMailed, PHIS_BILLING_DOCUMENT_OCCASION } from "@/lib/billing/delivery";
 
 /**
  * Which words render each occasion Core declares itself.
@@ -242,6 +243,50 @@ export async function deliverPhiNotification(row: PhiNotificationRow): Promise<D
           messageId: addonMessageId,
           attempts: row.attempts,
         },
+      });
+      return "sent";
+    }
+
+    if (row.occasion === PHIS_BILLING_DOCUMENT_OCCASION) {
+      /*
+       * A billing document Core delivers (PAYMENTS.md, billing documents, delivery): its words are Core's,
+       * the PDF travels along, and once the mail was accepted the document records that it went out. A
+       * document that no longer goes by e-mail, went out already or was withdrawn settles the row unsent.
+       */
+      const recipient = await resolveRecipient(row, site);
+      const mail = await composePhisBillingDocumentMail({
+        siteId: row.siteId, siteKey: site.key, timeZone: identity?.timeZone ?? "UTC", params: row.params, locale: recipient.locale,
+        recipientName: recipient.name,
+      });
+      if ("drop" in mail) {
+        throw new DropError(mail.drop);
+      }
+      const billingMessageId = await sendEmail({
+        to: recipient.address,
+        from: `${siteConfig.mailFromName} <${siteConfig.mailFrom}>`,
+        replyTo: siteConfig.supportEmail || undefined,
+        subject: mail.subject,
+        text: mail.text,
+        html: mail.html,
+        attachments: mail.attachments,
+      });
+      try {
+        await markPhisBillingDocumentMailed(row.siteId, mail.documentId);
+      } catch (error) {
+        // The mail is out: it is not sent twice for a record that failed. Staff mark it sent in Accounting.
+        logRuntimeEvent("error", "billing.delivery.record_failed", {
+          message: "A billing document was mailed, and recording that it went out failed.",
+          siteKey: site.key,
+          meta: { notificationId: row.id, documentId: mail.documentId },
+          error: error instanceof Error ? error : new Error(String(error)),
+        });
+      }
+      await markPhiNotificationSent(row.id, billingMessageId);
+      logRuntimeEvent("info", "mail.sent", {
+        message: "Billing document sent.",
+        siteKey: site.key,
+        userId: recipient.userId ?? undefined,
+        meta: { occasion: row.occasion, notificationId: row.id, messageId: billingMessageId, documentId: mail.documentId },
       });
       return "sent";
     }

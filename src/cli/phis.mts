@@ -1282,12 +1282,19 @@ function reportPaymentReprobe(reprobe: PhisPaymentReprobe) {
  */
 function reportAddonAuthority(result: {
   addonAuthorityQueries: readonly { addonId: string; query: string; kind: string; table: string }[];
+  ownerHandoverQueries: readonly { addonId: string; query: string; table: string; ownerParameter: string; ownerRole: string }[];
   warnings: readonly { message: string; addonId: string }[];
 }) {
   for (const entry of result.addonAuthorityQueries) {
     console.log(
       `  ${entry.addonId}: query "${entry.query}" (${entry.kind} on ${entry.table}) bypasses the ` +
       "caller's authority and runs with the Add-on's own, whoever calls it.",
+    );
+  }
+  for (const entry of result.ownerHandoverQueries) {
+    console.log(
+      `  ${entry.addonId}: query "${entry.query}" (insert on ${entry.table}) writes rows that belong to the member ` +
+      `"${entry.ownerParameter}" names, for whoever holds the role "${entry.ownerRole}".`,
     );
   }
   for (const warning of result.warnings) {

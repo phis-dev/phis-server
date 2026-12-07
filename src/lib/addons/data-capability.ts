@@ -86,6 +86,16 @@ type Bound = {
   mayUseGroup: (groupId: unknown) => Promise<boolean>;
   /** Whether the actor holds one of this Add-on's declared roles. Injected, like the two above. */
   hasRole: (role: string) => Promise<boolean>;
+  /**
+   * A person acting, as opposed to a job, an event handler or a hook: the only caller who may name another
+   * person as a row's owner (`ownerParameter`), because only a caller holds a role of their own.
+   */
+  caller: boolean;
+  /**
+   * The member an insert names as the row's owner: the user behind an entitlement subject of this Site, while
+   * they are an enabled member of it; `null` for anybody else. Injected, like the questions above.
+   */
+  resolveOwner: (subject: unknown) => Promise<number | null>;
   /** True when nobody authenticated at all, which is the case for a hook and for nothing else. */
   unauthenticated: boolean;
   /**
@@ -131,7 +141,7 @@ function resolveBindings(
   bindings: PhisAddonCompiledQuery["bindings"],
   bound: Bound,
   args: PhisAddonQueryArguments,
-  descriptorParameters: { id?: string; group?: string },
+  descriptorParameters: { id?: string; group?: string; ownerUserId?: number },
   page: { size: number; keys: string[] },
 ) {
   return bindings.map((binding) => {
@@ -155,6 +165,12 @@ function resolveBindings(
         return binding.value;
       case "actor":
         return bound.actorUserId;
+      case "owner":
+        // Resolved and checked in `run` before the statement; a binding without it is a compiler mistake.
+        if (descriptorParameters.ownerUserId === undefined) {
+          throw new PhisAddonQueryError(`Query "${query.name}" names an owner that was not resolved.`);
+        }
+        return descriptorParameters.ownerUserId;
       case "site":
         return bound.siteId;
       case "id":
@@ -180,6 +196,8 @@ function descriptorParametersFor(manifest: PhisAddonManifestV1, name: string) {
       ? descriptor.idParameter
       : undefined,
     group: descriptor.kind === "insert" ? descriptor.groupParameter : undefined,
+    ownerParameter: descriptor.kind === "insert" ? descriptor.ownerParameter : undefined,
+    ownerRole: descriptor.kind === "insert" ? descriptor.ownerRole : undefined,
     requiresRole: descriptor.requiresRole,
     alsoAllowedByRole: descriptor.alsoAllowedByRole,
     addonAuthority: descriptor.authority === "addon",
@@ -398,11 +416,37 @@ async function run(
     }
   }
 
+  let ownerUserId: number | undefined;
+  if (kind === "insert" && parameters.ownerParameter && parameters.ownerRole) {
+    /*
+     * The row is handed to the person the caller names (`ownerParameter`). Only a person acting may do it, and
+     * only with the role the query names: a job, an event handler and a verified hook act for nobody and hold
+     * no role of their own, so the role answer they would get -- the Add-on's yes -- is not asked at all.
+     * Then the subject must be an enabled member of this Site, as a group must be one the caller stands in.
+     * Refused loudly, like a group: a swallowed insert would look like one that happened.
+     */
+    if (!bound.caller) {
+      throw new PhisAddonQueryError(
+        `Query "${name}" names the row's owner, and this call has no person acting: a job, an event handler or a hook cannot hand a row to somebody.`,
+      );
+    }
+    if (!await bound.hasRole(parameters.ownerRole)) {
+      throw new PhisAddonQueryError(
+        `Query "${name}" names the row's owner, which needs the role "${parameters.ownerRole}" this actor does not hold.`,
+      );
+    }
+    const owner = await bound.resolveOwner(readArgument(args, parameters.ownerParameter, name));
+    if (owner === null) {
+      throw new PhisAddonQueryError(`Query "${name}" names an owner who is no enabled member of this Site.`);
+    }
+    ownerUserId = owner;
+  }
+
   if (!query.paging || !ordered) {
     // db-boundary-exempt: the Add-on brought this SQL and owns the tables it names.
     const result = await db.query(
       query.sql,
-      resolveBindings(query, query.bindings, bound, args, parameters, { size: 0, keys: [] }),
+      resolveBindings(query, query.bindings, bound, args, { ...parameters, ownerUserId }, { size: 0, keys: [] }),
     );
     return {
       rows: result.rows as PhisAddonQueryRow[],
@@ -563,6 +607,9 @@ export function buildPhisAddonDataCapability(input: {
   mayActOnRow: Bound["mayActOnRow"];
   mayUseGroup: Bound["mayUseGroup"];
   hasRole: Bound["hasRole"];
+  /** A person acting rather than a job, an event handler or a hook (`Bound.caller`). */
+  caller: boolean;
+  resolveOwner: Bound["resolveOwner"];
   unauthenticated: boolean;
   /** Absent where the Add-on declares no asset slots, and then a delete is only ever a statement. */
   rowAssets?: PhisAddonRowAssets | null;
@@ -575,6 +622,8 @@ export function buildPhisAddonDataCapability(input: {
     mayActOnRow: input.mayActOnRow,
     mayUseGroup: input.mayUseGroup,
     hasRole: input.hasRole,
+    caller: input.caller,
+    resolveOwner: input.resolveOwner,
     unauthenticated: input.unauthenticated,
     rowAssets: input.rowAssets ?? null,
   };

@@ -26,6 +26,7 @@ import { splitPhisProductId } from "../lib/addons/product-draft.ts";
 import { PhisEntitlementError } from "../lib/addons/entitlement-error.ts";
 import { ENTRY_PRODUCT_JOIN_SQL, claimProductDeliverer, readProductDeliverer } from "./products.mts";
 import { newEntitlementSubjectReference } from "./entitlement-subject-reference.mts";
+import { PhiUserAccountFlag } from "../lib/constants/user-account-flags.ts";
 
 /** Pool or client alike: every read here is equally correct inside a caller's transaction and outside. */
 type DbQueryable = Pick<PoolClient, "query">;
@@ -241,6 +242,23 @@ export async function findEntitlementSubject(
     [siteId, reference],
   );
   return rows[0] ? { id: rows[0].id, userId: rows[0].user_id } : null;
+}
+
+/**
+ * The user behind a subject of this Site while they are an enabled member of it and their account is enabled:
+ * the person an insert may name as a row's owner (`ownerParameter`). `null` for anybody else, a reference of
+ * another Site included.
+ */
+export async function findEnabledMemberOfEntitlementSubject(db: DbQueryable, siteId: number, reference: unknown): Promise<number | null> {
+  if (typeof reference !== "string" || reference.length === 0 || reference.length > 40) return null;
+  const { rows } = await db.query<{ user_id: number }>(
+    `SELECT s.user_id FROM phis.entitlement_subjects s
+     JOIN phis.user_site_memberships m ON m.user_id = s.user_id AND m.site_id = s.site_id AND (m.user_site_flags & 1) = 0
+     JOIN phis.user_accounts u ON u.id = s.user_id AND (u.flags & $3::int) = 0
+     WHERE s.site_id = $1 AND s.reference = $2`,
+    [siteId, reference, PhiUserAccountFlag.Disabled],
+  );
+  return rows[0]?.user_id ?? null;
 }
 
 /** A user's subject row on a Site, read without issuing one; null for a user who never had one. */
