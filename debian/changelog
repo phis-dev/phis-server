@@ -1,3 +1,11 @@
+phis (0.11.1-1) unstable; urgency=medium
+
+  * phis update reads @phis/ui's phis.testedWith from the whole manifest:
+    npm 12 answers npm view --json as a list, which made every UI release
+    look as if it stated no tested versions.
+
+ -- Marius Schumacher <marius.schumacher@phisys.com>  Mon, 07 Dec 2026 09:07:47 +0000
+
 phis (0.11.0-1) unstable; urgency=medium
 
   * Built on @phis/contracts 0.11, the stable base: invoices through
