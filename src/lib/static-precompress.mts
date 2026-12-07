@@ -63,10 +63,18 @@ export type PhiPrecompressResult = {
  * Links are not followed: a release copies the build as files, and a link would lead out of it.
  */
 export async function precompressStaticDirectory(directory: string): Promise<PhiPrecompressResult> {
+  // Walked by hand: Node 26's `readdir(…, { recursive: true })` descends into linked directories.
   const files: string[] = [];
-  for (const entry of await readdir(directory, { withFileTypes: true, recursive: true })) {
-    if (entry.isFile()) files.push(path.join(entry.parentPath, entry.name));
+  const pending = [directory];
+  while (pending.length > 0) {
+    const current = pending.pop()!;
+    for (const entry of await readdir(current, { withFileTypes: true })) {
+      const full = path.join(current, entry.name);
+      if (entry.isDirectory()) pending.push(full);
+      else if (entry.isFile()) files.push(full);
+    }
   }
+  files.sort();
   const result: PhiPrecompressResult = { compressed: 0, skipped: 0, originalBytes: 0, brotliBytes: 0 };
   // Brotli at quality 11 is CPU-bound; zlib runs it on libuv's pool, so more at once than cores only queues.
   let next = 0;
