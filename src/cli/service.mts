@@ -453,7 +453,7 @@ export function resolvePhiStageService(root: string, platform: NodeJS.Platform =
  * this refuses rather than guesses at a service.
  */
 export function reloadPhiWebServer(
-  service: "apache2" | "nginx",
+  service: "apache2" | "nginx" | "caddy",
   mode: "reload" | "reload-or-restart",
   options: { platform?: NodeJS.Platform; runner?: PhiProcessRunner } = {},
 ): PhiCommandStep {

@@ -181,7 +181,8 @@ question has a flag; without a terminal, a missing required answer stops the com
   8. Closes the setup window.
   9. Enables and restarts `phis@<stage>.service`, so the server reads what was written (it caches the
      configuration for hours). Only for a stage under `/srv/phis/stages/`.
-  10. Web server, with `--domain`: when Apache or nginx is installed (`--proxy` picks one where both are),
+  10. Web server, with `--domain`: when Apache, nginx or Caddy is installed -- on Windows Caddy alone --
+     (`--proxy` picks one where several are),
      as `phis proxy config --write`; otherwise the file is printed. HTTPS is not a step: `phis proxy tls`.
      A proxy that `phis proxy tls` put on HTTPS for this domain and web server (the stage's
      `config/phis-proxy.json` says `tls: true`) is written as HTTPS again, and the check below asks it on
@@ -344,9 +345,10 @@ the Sites and their uploads rather than anything of the stage's. With no stage l
 
 ## proxy
 
-The web server in front of the server itself. A Site's own proxy file is `phis site config nginx|apache|caddy`.
+The web server in front of the server itself: Apache, nginx or Caddy on Linux, Caddy on Windows. A Site's
+own proxy file is `phis site config nginx|apache|caddy`.
 
-### `phis proxy config apache|nginx --domain <host> [--tls] [--write]`
+### `phis proxy config apache|nginx|caddy --domain <host> [--tls] [--write]`
 
 The file for `sites-available/phis.conf`: the instance pool from the stage's `.env` (`PORT`, else 5301),
 `ServerName`/`server_name` the domain, `X-Forwarded-Proto` the scheme it is really served on, and on port 80
@@ -358,18 +360,35 @@ needs (`proxy proxy_http proxy_balancer lbmethod_byrequests headers`, and `ssl` 
 `nginx -t`) and reloads; a configuration the check refuses is not reloaded. The file is written whole each
 time: change the flags, not the file.
 
-### `phis proxy tls --domain <host> [--email <email>] [--proxy apache|nginx]`
+For `caddy` the file is a Caddyfile site block, `Caddyfile.d/phis.caddyfile` beside the main
+`Caddyfile` (`/etc/caddy` on Debian, `%ProgramData%\phis\caddy` on Windows), which `--write` takes in
+with one `import` line added to the main file once. Its address is `http://<domain>`, or with `--tls` the
+domain alone: Caddy then obtains and renews the certificate itself and redirects port 80, so there is no
+certbot and no challenge directory. It balances over the instances in turn, keeps idle connections below
+Node's keep-alive timeout (`keepalive 4s`), passes the original `Host` and sets `X-Forwarded-Proto`.
+`--write` checks with `caddy validate`, then on Linux reloads the `caddy` unit. On Windows, where Caddy
+has no service of its own, phis runs it as the service `phis.caddy` (WinSW, virtual account
+`NT SERVICE\phis.caddy`, data and certificates under `%ProgramData%\phis\caddy\data`, closed to all but
+SYSTEM, the Administrators and that account), opens TCP 80 and 443 in the firewall for caddy.exe, and
+starts it, or has a running one read the files again with `caddy reload`. caddy.exe is the operator's
+(`winget install CaddyServer.Caddy`, or `PHIS_CADDY_EXE`).
+
+### `phis proxy tls --domain <host> [--email <email>] [--proxy apache|nginx|caddy]`
 
 Writes the plain file, obtains a certificate with `certbot certonly --webroot` (no web server plugin),
 then writes the HTTPS file and reloads. certbot renews on its own timer with a deploy hook that reloads the
-web server. Never run by `phis install`: it needs DNS to point here and is the operator's decision.
+web server. With Caddy there is no certbot: it writes the file with the domain as its address (`--email`
+as the site's `tls` directive, kept in the record for later writes) and Caddy obtains the certificate. Never
+run by `phis install`: it needs DNS to point here and is the operator's decision.
 
 Both record what they wrote in the stage's `config/phis-proxy.json`, which `phis stage remove` reads to take
 exactly that away again.
 The operator's Sites panel reads the same record: a Site's deployment snippets put the web server it names
 first and the other collapsed, and with `tls: true` that server's snippet serves the Site on 443 and
 redirects port 80, answering certbot's challenge from the same webroot. Without a record the panel takes
-whichever of `/etc/apache2` and `/etc/nginx` exists.
+the one of `/etc/apache2`, `/etc/nginx` and `/etc/caddy` that exists, none when several do. A Caddy
+proxy is removed by taking its file out and reloading; the import line, Caddy's own certificates and, on
+Windows, the `phis.caddy` service stay.
 
 ## schema
 
@@ -553,7 +572,8 @@ phis site config caddy   --key <site key> [--tls]
 phis site config systemd --key <site key> [--instance <n>]
 ```
 
-Prints a configuration snippet to stdout. Nothing is written or installed. `--tls` (nginx and Apache)
+Prints a configuration snippet to stdout. Nothing is written or installed. `--tls` for Caddy makes the
+Site's host name the address, and Caddy obtains the certificate itself. `--tls` (nginx and Apache)
 serves the Site on 443 with the certificate under `/etc/letsencrypt/live/<site host>/` and keeps port 80
 for certbot's challenge and the redirect, the way `phis proxy tls` serves the server; the operator's
 Sites panel shows that form when the stage's proxy record says `tls: true`. With `--json` the
@@ -588,9 +608,11 @@ snippet is in `config` next to the Site record; `runtime --json` prints the stru
   (or `DEFLATE` without `mod_brotli`) for the proxied answers, whose request loses `Accept-Encoding`.
   Needs `proxy proxy_http headers rewrite deflate` (and `brotli`).
 - `caddy`: a Caddyfile site block for `http://<hostname>` (`--tls`: the bare host name, served by
-  Caddy over HTTPS): `handle_path /_next/static/*` with `file_server { precompressed br gzip }` from the
-  primary instance's `.next/static`, and `encode zstd gzip` with `reverse_proxy` to every instance,
-  `header_up -Accept-Encoding`, `transport http { compression off; keepalive 4s }`.
+  Caddy over HTTPS), for a file of its own in `Caddyfile.d` beside the one `phis proxy` writes, with
+  `request_body { max_size 2GB }`; `handle_path /_next/static/*` with `file_server { precompressed br gzip }`
+  and `Cache-Control: public, max-age=31536000, immutable` from the primary instance's `.next/static` when
+  that instance is on this host; and `encode zstd gzip` with `reverse_proxy` to every instance
+  (`lb_policy round_robin`, `header_up -Accept-Encoding`, `transport http { compression off; keepalive 4s }`).
 
 The copies the web servers send are written by `phis update` ([INSTALL.md](./INSTALL.md), steps 7 and 8).
 - `systemd`: a unit for one instance, running `/usr/bin/node server.js` as user `phis` in the

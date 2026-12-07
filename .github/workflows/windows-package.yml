@@ -1,8 +1,8 @@
 name: Windows package
 
 # The Windows Installer package: built once with `scripts/build-windows-package.mjs --msi`, then installed,
-# set up, upgraded and uninstalled on a fresh runner. `release.yml` calls it for a release and attaches the
-# MSI; it can also be run by hand on any branch.
+# set up, put behind Caddy, upgraded and uninstalled on a fresh runner. `release.yml` calls it for a
+# release and attaches the MSI; it can also be run by hand on any branch.
 on:
   workflow_call:
   workflow_dispatch:
@@ -145,6 +145,75 @@ jobs:
           if (-not ($acl -match 'NT SERVICE\\phis-prod')) { throw '.env does not name the service account' }
           "PHIS_PROD_PID=$($service.ProcessId)" >> $env:GITHUB_ENV
           "PHIS_PROD_PORT=$port" >> $env:GITHUB_ENV
+
+      # Caddy in front of the stage, as an operator sets it up: caddy.exe is theirs (here the release zip,
+      # pinned), `phis proxy` runs it as the service phis.caddy. First plain HTTP, then `phis proxy tls`,
+      # which a running Caddy reads with `caddy reload`. A `.localhost` name gets its certificate from
+      # Caddy's own local authority: a public one needs DNS pointing here, which a runner has not.
+      - name: Caddy in front of the stage
+        env:
+          CADDY_VERSION: 2.11.9
+          # caddy_2.11.9_windows_amd64.zip; its SHA-512 matches the release's caddy_2.11.9_checksums.txt.
+          CADDY_SHA256: ad93112d335ee687100c4c9f11bced16ca590377976b7fe7883882b9e797e472
+        run: |
+          $env:Path = [Environment]::GetEnvironmentVariable('Path', 'Machine') + ';' + [Environment]::GetEnvironmentVariable('Path', 'User')
+          $zip = "$env:RUNNER_TEMP\caddy.zip"
+          Invoke-WebRequest "https://github.com/caddyserver/caddy/releases/download/v$env:CADDY_VERSION/caddy_$($env:CADDY_VERSION)_windows_amd64.zip" -OutFile $zip
+          $hash = (Get-FileHash -LiteralPath $zip -Algorithm SHA256).Hash.ToLowerInvariant()
+          if ($hash -ne $env:CADDY_SHA256) { throw "caddy zip is $hash, expected $env:CADDY_SHA256" }
+          Expand-Archive -LiteralPath $zip -DestinationPath "$env:ProgramFiles\Caddy" -Force
+          $env:PHIS_CADDY_EXE = "$env:ProgramFiles\Caddy\caddy.exe"
+
+          # Only an answer that came through Caddy counts: its reverse proxy adds `Via: 1.1 Caddy`. Another
+          # program on port 80 (HTTP.sys answers 404) must not pass for it.
+          function Wait-PhisAnswer([string[]]$CurlArgs, [string]$What) {
+            $deadline = (Get-Date).AddSeconds(90)
+            do {
+              $answer = & curl.exe -s -o NUL -w '%{http_code} %header{via}' --max-time 5 @CurlArgs
+              $status, $via = "$answer" -split ' ', 2
+              if ($status -match '^\d+$' -and [int]$status -gt 0 -and [int]$status -lt 500 -and $via -match 'Caddy') { "HTTP $status, Via $via, $What"; return }
+              Start-Sleep -Seconds 2
+            } while ((Get-Date) -lt $deadline)
+            throw "no answer below 500 through Caddy $What (last: $answer)"
+          }
+
+          # Who holds 80 and 443 on the runner before Caddy needs them. HTTP.sys (process 4) listens for IIS
+          # or a URL reservation; IIS is stopped if the image runs it, and phis proxy refuses, naming the
+          # holder, if anything else is left.
+          Get-NetTCPConnection -State Listen -LocalPort 80, 443 -ErrorAction SilentlyContinue |
+            Format-Table LocalAddress, LocalPort, OwningProcess, @{ n = 'Process'; e = { (Get-Process -Id $_.OwningProcess).ProcessName } }
+          netsh http show servicestate view=requestq | Select-String -Pattern 'Request queue name|Registered URLs|HTTP://|HTTPS://' | ForEach-Object { $_.Line }
+          foreach ($name in 'W3SVC', 'WAS') {
+            if (Get-Service -Name $name -ErrorAction SilentlyContinue) { Stop-Service -Name $name -Force; "stopped $name" }
+          }
+
+          phis proxy config caddy --domain phis.localhost --write
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          # Start Pending for a moment after WinSW's `start` returns.
+          $deadline = (Get-Date).AddSeconds(60)
+          do {
+            $service = Get-CimInstance Win32_Service -Filter "Name='phis.caddy'"
+            if (-not $service) { throw 'no service phis.caddy' }
+            if ($service.State -eq 'Running') { break }
+            Start-Sleep -Seconds 1
+          } while ((Get-Date) -lt $deadline)
+          $service | Format-List Name, State, StartMode, StartName, PathName, ProcessId
+          if ($service.State -ne 'Running') { throw "phis.caddy is $($service.State)" }
+          if ($service.StartName -ne 'NT SERVICE\phis.caddy') { throw "phis.caddy runs as $($service.StartName)" }
+          Get-Content -LiteralPath C:\ProgramData\phis\caddy\Caddyfile.d\phis.caddyfile
+          Wait-PhisAnswer @('--resolve', 'phis.localhost:80:127.0.0.1', 'http://phis.localhost/operator/login') 'through Caddy over HTTP'
+          $acl = icacls C:\ProgramData\phis\caddy
+          $acl
+          if ($acl -match 'BUILTIN\\Users|Everyone|Authenticated Users') { throw "Caddy's directory is readable beyond its account and the administrators" }
+          if (-not ($acl -match 'NT SERVICE\\phis\.caddy')) { throw "Caddy's directory does not name its account" }
+          if (-not (Get-NetFirewallRule -DisplayName 'phis Caddy (HTTP, HTTPS)' -ErrorAction SilentlyContinue)) { throw 'no firewall rule for Caddy' }
+
+          phis proxy tls --domain phis.localhost --email operator@example.com
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          $after = Get-CimInstance Win32_Service -Filter "Name='phis.caddy'"
+          if ($after.ProcessId -ne $service.ProcessId) { throw 'phis.caddy was restarted rather than reloaded' }
+          Wait-PhisAnswer @('-k', '--resolve', 'phis.localhost:443:127.0.0.1', 'https://phis.localhost/operator/login') 'through Caddy over HTTPS'
+          Get-Content -LiteralPath "$env:STAGE\config\phis-proxy.json"
 
       # The MSI's custom actions (windows/phis-services.ps1) stop the running service before the old
       # version's files go and start it again on the new ones; no restart of Windows is asked for.

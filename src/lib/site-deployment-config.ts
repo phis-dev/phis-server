@@ -8,10 +8,13 @@ import {
   renderNginxHttpsRedirect,
   renderNginxSslLines,
 } from "./proxy-tls-blocks.ts";
+import { renderCaddySiteBlock } from "./caddy-blocks.ts";
 
 const DEFAULT_LOCAL_HOST = "localhost";
 const DEFAULT_INSTANCE_PORT_BASE = 52000;
 const DEFAULT_NGINX_CLIENT_MAX_BODY_SIZE = "2g";
+/** The same limit in Caddy's units. */
+const DEFAULT_CADDY_MAX_BODY_SIZE = "2GB";
 
 export type SiteDeploymentRecord = {
   id: number;
@@ -587,57 +590,38 @@ ${body}
 }
 
 /**
- * A Caddyfile site block for a Site: every instance behind `reverse_proxy`, `/_next/static/` from the
- * release on disk.
+ * The Caddyfile site block for a Site: every instance, balanced in turn, as the nginx pool does, and
+ * `/_next/static/` from the release on disk when the primary instance is on this host.
  *
  * - `file_server { precompressed br gzip }` sends the `.br` or `.gz` copy `phis update` wrote beside each
  *   file, and sets `Vary` itself.
- * - `encode zstd gzip` compresses the rest live. Caddy has no Brotli encoder; zstd is what it offers the
- *   browsers that read it. The browser's `Accept-Encoding` is not passed on, and the transport asks for no
- *   encoding of its own, so the Site answers uncompressed and `encode` is what compresses.
- * - The pool's `keepalive` sits below Node's keep-alive timeout of 5 s, as nginx's does: Caddy keeps idle
- *   connections for 2 minutes otherwise, and a POST down one Node has closed fails with 502.
+ * - `encode zstd gzip` compresses the rest live, on answers the Site sends uncompressed because the
+ *   browser's `Accept-Encoding` is not passed on (renderCaddySiteBlock).
  *
- * Caddy passes the Host with its port and sets the `X-Forwarded-*` headers itself.
+ * With `tls` the address is the host name alone, and Caddy obtains the certificate, renews it and
+ * redirects port 80 itself; without it, `http://<host>` serves plain HTTP.
  */
 export function buildCaddyConfig(
   site: SiteDeploymentRecord,
   settings?: SiteDeploymentSettings,
   options?: SiteRenderOptions,
 ) {
-  const upstreams = resolveSiteInstances(site, settings).map((instance) => {
-    const port = requireInstancePort(instance, "caddy");
-    return `${isLocalHost(instance.host) ? "127.0.0.1" : instance.host}:${port}`;
+  const upstreams = resolveSiteInstances(site, settings).map((target) => {
+    const port = requireInstancePort(target, "caddy");
+    return `${isLocalHost(target.host) ? "127.0.0.1" : target.host}:${port}`;
   });
-  const staticRoot = resolveStaticRoot(site, settings);
-  const address = options?.tls ? site.hostname : `http://${site.hostname}`;
-  const staticBlock = staticRoot
-    ? `	# Next's build files, from the release on disk with the compressed copies \`phis update\` wrote beside
-	# them. All instances below must run the same release.
-	handle_path /_next/static/* {
-		root * ${staticRoot}
-		header Cache-Control "${STATIC_CACHE_CONTROL}"
-		file_server {
-			precompressed br gzip
-		}
-	}
-
-`
-    : "";
-  return `# A site block for the Caddyfile (/etc/caddy/Caddyfile, or a file it imports); reload Caddy after adding it.
-${address} {
-${staticBlock}	handle {
-		encode zstd gzip
-		reverse_proxy ${upstreams.join(" ")} {
-			header_up X-Real-IP {remote_host}
-			header_up -Accept-Encoding
-			transport http {
-				compression off
-				keepalive 4s
-			}
-		}
-	}
-}`;
+  const block = renderCaddySiteBlock({
+    host: site.hostname,
+    tls: options?.tls === true,
+    upstreams,
+    maxBodySize: DEFAULT_CADDY_MAX_BODY_SIZE,
+    compress: true,
+    staticRoot: resolveStaticRoot(site, settings),
+    staticCacheControl: STATIC_CACHE_CONTROL,
+  });
+  return `# A Caddyfile site block: a file of its own in Caddyfile.d beside the one phis proxy writes, which the
+# main Caddyfile imports (/etc/caddy on Debian, %ProgramData%/phis/caddy on Windows).
+${block}`;
 }
 
 export function buildCustomRuntimeNote(

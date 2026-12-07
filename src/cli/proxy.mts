@@ -12,6 +12,7 @@ import {
   renderNginxHttpsRedirect,
   renderNginxSslLines,
 } from "../lib/proxy-tls-blocks.ts";
+import { renderCaddySiteBlock } from "../lib/caddy-blocks.ts";
 import {
   type PhiServerProxyRecord,
   readPhiServerProxyRecord,
@@ -26,6 +27,13 @@ import {
   runPhiSystemCommand,
   type PhiCommandStep,
 } from "./service.mts";
+import {
+  applyPhiCaddyConfig,
+  isPhiCaddyInstalled,
+  reloadPhiCaddy,
+  resolvePhiCaddyLayout,
+  validatePhiCaddy,
+} from "./caddy.mts";
 
 export { commandExists, runPhiSystemCommand, type PhiCommandStep } from "./service.mts";
 export { certificatePaths, PHI_ACME_WEBROOT, type PhiProxyKind } from "../lib/proxy-tls-blocks.ts";
@@ -44,7 +52,10 @@ export {
  * `X-Forwarded-Proto "http"` in the copy, which tells the server every request came in unencrypted. This
  * writes the file for the domain and the scheme it is actually served on, so none of that is left.
  *
- * A Site's own proxy configuration is `phis site config nginx|apache`; this is only the server's.
+ * Caddy (caddy.mts) is the third, and the one that also runs on Windows: it obtains its certificate itself,
+ * so for Caddy `proxy tls` only writes the file with the host name as its address.
+ *
+ * A Site's own proxy configuration is `phis site config nginx|apache|caddy`; this is only the server's.
  */
 
 export type PhiServerProxyInput = {
@@ -53,6 +64,8 @@ export type PhiServerProxyInput = {
   tls: boolean;
   /** The loopback ports of the instances of this stage. */
   ports: readonly number[];
+  /** Caddy only: the ACME account's email, as the site's `tls` directive. */
+  email?: string | null;
 };
 
 const APACHE_SITE = "/etc/apache2/sites-available/phis.conf";
@@ -62,7 +75,8 @@ const NGINX_ENABLED = "/etc/nginx/sites-enabled/phis.conf";
 export function readPhiProxyKind(value: string | null | undefined): PhiProxyKind {
   if (value === "apache" || value === "apache2") return "apache";
   if (value === "nginx") return "nginx";
-  throw new Error(`"${value ?? ""}" is not a proxy this command writes: apache or nginx.`);
+  if (value === "caddy") return "caddy";
+  throw new Error(`"${value ?? ""}" is not a proxy this command writes: apache, nginx or caddy.`);
 }
 
 export function assertPhiProxyDomain(domain: string) {
@@ -79,7 +93,7 @@ export function requiredApacheModules(tls: boolean) {
 }
 
 export function renderPhiServerProxyConfig(input: PhiServerProxyInput) {
-  return input.kind === "apache" ? renderApache(input) : renderNginx(input);
+  return input.kind === "apache" ? renderApache(input) : input.kind === "caddy" ? renderCaddy(input) : renderNginx(input);
 }
 
 const HEADER = (input: PhiServerProxyInput, tool: string) => `# Written by \`phis proxy ${tool}\` for ${input.domain}${input.tls ? " over HTTPS" : ""}.
@@ -135,6 +149,13 @@ ${renderApacheSslLines(input.domain)}
 ${proxy("https")}
 </VirtualHost>
 `;
+}
+
+function renderCaddy(input: PhiServerProxyInput) {
+  const layout = resolvePhiCaddyLayout();
+  return `${HEADER(input, input.tls ? "tls" : "config")}# A Caddyfile site block, taken in by ${layout.main} (${layout.directory}/*.caddyfile).${input.tls ? "\n# Caddy obtains and renews the certificate itself and redirects port 80 to HTTPS." : ""}
+
+${renderCaddySiteBlock({ host: input.domain, tls: input.tls, email: input.email, upstreams: input.ports.map((port) => `127.0.0.1:${port}`) })}`;
 }
 
 function renderNginx(input: PhiServerProxyInput) {
@@ -215,23 +236,26 @@ export function resolvePhiStageUnit(root: string, platform: NodeJS.Platform = pr
   return stage ? resolvePhiStageServiceName(stage, platform) : null;
 }
 
-/** Whether phis can write this web server here: Apache or nginx as Debian lays them out, so never on Windows. */
+/**
+ * Whether phis can write this web server here: Apache, nginx or Caddy as Debian lays them out; on Windows
+ * Caddy alone (caddy.mts).
+ */
 export function isPhiProxyInstalled(kind: PhiProxyKind, platform: NodeJS.Platform = process.platform) {
+  if (kind === "caddy") return isPhiCaddyInstalled(platform);
   if (platform === "win32") return false;
   return kind === "apache"
     ? existsSync("/etc/apache2/sites-available") && commandExists("apache2ctl")
     : existsSync("/etc/nginx/sites-available") && commandExists("nginx");
 }
 
-/** Apache or nginx, whichever is installed here; null for neither, an error for both unless one is named. */
+/** Apache, nginx or Caddy, whichever one is installed here; null for none, an error for several unless one is named. */
 export function detectPhiProxyKind(named: string | null): PhiProxyKind | null {
   if (named) return readPhiProxyKind(named);
-  const apache = isPhiProxyInstalled("apache");
-  const nginx = isPhiProxyInstalled("nginx");
-  if (apache && nginx) {
-    throw new Error("Both Apache and nginx are installed: name the one in front of phis with --proxy apache|nginx.");
+  const installed = (["apache", "nginx", "caddy"] as const).filter((kind) => isPhiProxyInstalled(kind));
+  if (installed.length > 1) {
+    throw new Error(`${installed.join(" and ")} are installed: name the one in front of phis with --proxy apache|nginx|caddy.`);
   }
-  return apache ? "apache" : nginx ? "nginx" : null;
+  return installed[0] ?? null;
 }
 
 /**
@@ -255,6 +279,10 @@ function isApacheModuleEnabled(module: string) {
 export function applyPhiServerProxyConfig(input: PhiServerProxyInput): PhiServerProxyApplyResult {
   const steps: PhiCommandStep[] = [];
   const content = renderPhiServerProxyConfig(input);
+  if (input.kind === "caddy") {
+    const result = applyPhiCaddyConfig(content);
+    return { path: result.path, steps: result.steps, content, enabledModules: [] };
+  }
   mkdirSync(path.join(PHI_ACME_WEBROOT, ".well-known", "acme-challenge"), { recursive: true, mode: 0o755 });
   if (input.kind === "apache") {
     const modules = requiredApacheModules(input.tls);
@@ -289,10 +317,33 @@ function sha256(content: string | Buffer) {
  */
 export function mergePhiServerProxyRecord(
   previous: PhiServerProxyRecord | null,
-  input: { kind: PhiProxyKind; domain: string; tls: boolean; result: PhiServerProxyApplyResult; certificate?: string | null },
+  input: {
+    kind: PhiProxyKind;
+    domain: string;
+    tls: boolean;
+    result: PhiServerProxyApplyResult;
+    certificate?: string | null;
+    email?: string | null;
+  },
   now = new Date(),
 ): PhiServerProxyRecord {
   const sameHost = previous && previous.kind === input.kind;
+  if (input.kind === "caddy") {
+    return {
+      version: 1,
+      kind: "caddy",
+      domain: input.domain,
+      tls: input.tls,
+      path: input.result.path,
+      enabledPath: resolvePhiCaddyLayout().main,
+      sha256: sha256(input.result.content),
+      enabledModules: [],
+      acmeWebroot: null,
+      certificate: null,
+      acmeEmail: input.email ?? null,
+      writtenAt: now.toISOString(),
+    };
+  }
   return {
     version: 1,
     kind: input.kind,
@@ -338,8 +389,8 @@ export function planPhiServerProxyRemoval(record: PhiServerProxyRecord) {
     fileState,
     enabled,
     modules: record.kind === "apache" ? record.enabledModules.filter(isApacheModuleEnabled) : [],
-    acmeWebroot: existsSync(record.acmeWebroot) ? record.acmeWebroot : null,
-    certificate: record.certificate && existsSync(`/etc/letsencrypt/renewal/${record.certificate}.conf`)
+    acmeWebroot: record.acmeWebroot && existsSync(record.acmeWebroot) ? record.acmeWebroot : null,
+    certificate: record.kind !== "caddy" && record.certificate && existsSync(`/etc/letsencrypt/renewal/${record.certificate}.conf`)
       ? record.certificate
       : null,
   };
@@ -357,6 +408,7 @@ export type PhiServerProxyRemovalPlan = ReturnType<typeof planPhiServerProxyRemo
 export function removePhiServerProxyConfig(plan: PhiServerProxyRemovalPlan, options: { keepCertificate: boolean }) {
   const steps: PhiProxyRemovalStep[] = [];
   const { record } = plan;
+  if (record.kind === "caddy") return removePhiCaddyServerProxy(plan);
   const service = record.kind === "apache" ? "apache2" : "nginx";
   const check = () => record.kind === "apache"
     ? runPhiSystemCommand("apache2ctl", ["configtest"])
@@ -412,6 +464,26 @@ export function removePhiServerProxyConfig(plan: PhiServerProxyRemovalPlan, opti
 }
 
 /**
+ * Caddy's part of a removal: the file if it is still phis's, then Caddy checked and told to read its files
+ * again. The import line stays in the main Caddyfile (a glob that matches nothing is no error), and so do
+ * Caddy's certificates, which it manages itself, and on Windows its service.
+ */
+function removePhiCaddyServerProxy(plan: PhiServerProxyRemovalPlan) {
+  const steps: PhiProxyRemovalStep[] = [];
+  const { record } = plan;
+  if (plan.fileState === "unchanged") {
+    rmSync(record.path, { force: true });
+    steps.push({ action: `removed ${record.path}`, done: true });
+    validatePhiCaddy(resolvePhiCaddyLayout());
+    const reloaded = reloadPhiCaddy();
+    steps.push(reloaded ? { action: "reloaded caddy", done: true } : { action: "caddy not reloaded", done: false, note: "it does not run" });
+  } else if (plan.fileState === "changed") {
+    steps.push({ action: `kept ${record.path}`, done: false, note: "changed since phis wrote it" });
+  }
+  return steps;
+}
+
+/**
  * A certificate for the server's domain, by certbot's webroot challenge.
  *
  * The proxy file already answers `/.well-known/acme-challenge/` from `PHI_ACME_WEBROOT` on port 80, so
@@ -449,13 +521,19 @@ export function applyAndRecordPhiServerProxyConfig(
   input: PhiServerProxyInput,
   options: { certificate?: string | null } = {},
 ) {
+  const previous = readPhiServerProxyRecord(root);
+  // Caddy's account email is kept by the record, so a later write without `--email` keeps it in the file.
+  if (input.kind === "caddy" && input.email === undefined && previous?.kind === "caddy") {
+    input = { ...input, email: previous.acmeEmail ?? null };
+  }
   const result = applyPhiServerProxyConfig(input);
-  const record = mergePhiServerProxyRecord(readPhiServerProxyRecord(root), {
+  const record = mergePhiServerProxyRecord(previous, {
     kind: input.kind,
     domain: input.domain,
     tls: input.tls,
     result,
     certificate: options.certificate,
+    email: input.email,
   });
   return { ...result, record, recordPath: writePhiServerProxyRecord(root, record) };
 }

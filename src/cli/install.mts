@@ -333,15 +333,19 @@ async function proxyStep(configRoot: string, flags: FlagMap, prompter: Prompter)
   const kind: PhiProxyKind | null = detectPhiProxyKind(flag(flags, "proxy"));
   const ports = readPhiStagePorts(configRoot);
   if (!kind || !isPhiProxyInstalled(kind)) {
-    skip("neither Apache nor nginx is installed; the file it would need:");
-    console.log(renderPhiServerProxyConfig({ domain, tls: false, ports, kind: kind ?? "nginx" }));
+    skip(process.platform === "win32"
+      ? "Caddy is not installed (winget install CaddyServer.Caddy); the file it would need:"
+      : "none of Apache, nginx and Caddy is installed; the file it would need:");
+    console.log(renderPhiServerProxyConfig({ domain, tls: false, ports, kind: kind ?? (process.platform === "win32" ? "caddy" : "nginx") }));
     return null;
   }
   const tls = shouldPhiInstallKeepTls(readPhiServerProxyRecord(configRoot), { kind, domain });
   const result = applyAndRecordPhiServerProxyConfig(configRoot, { kind, domain, tls, ports });
   for (const done of result.steps) console.log(`   ${done.command}`);
   console.log(`   wrote ${result.path}${tls ? " over HTTPS, as phis proxy tls left it" : ""}${kind === "apache" ? ` (modules: ${requiredApacheModules(tls).join(" ")})` : ""}`);
-  if (!tls) console.log(`   HTTPS: once DNS points here, run  phis proxy tls --domain ${domain} --email <you>`);
+  if (!tls) {
+    console.log(`   HTTPS: once DNS points here, run  phis proxy tls --domain ${domain} --email <you>${kind === "caddy" ? "  (Caddy obtains the certificate itself)" : ""}`);
+  }
   return `${tls ? "https" : "http"}://${domain}`;
 }
 

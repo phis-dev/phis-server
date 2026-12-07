@@ -17,7 +17,7 @@ const summary = (blocks: ReturnType<typeof buildDeploymentBlocks>) =>
   blocks.map((block) => `${block.title}${block.collapsed ? " (collapsed)" : ""}`);
 
 describe("the deployment snippets of a Site", () => {
-  it("offers both web servers in every mode, the stage's first and the other collapsed", () => {
+  it("offers every web server in every mode, the stage's first and the others collapsed", () => {
     const apache = { kind: "apache" as const, tls: false };
     expect(summary(buildDeploymentBlocks(site, "systemd", labels, settings, apache))).toEqual([
       "unit",
@@ -32,15 +32,22 @@ describe("the deployment snippets of a Site", () => {
       "apache (collapsed)",
       "caddy (collapsed)",
     ]);
+    const caddy = { kind: "caddy" as const, tls: false };
+    expect(summary(buildDeploymentBlocks(site, "systemd", labels, settings, caddy))).toEqual([
+      "unit",
+      "caddy",
+      "nginx (collapsed)",
+      "apache (collapsed)",
+    ]);
   });
 
-  it("keeps both open, nginx first, when the web server is unknown", () => {
+  it("keeps all open, nginx first, when the web server is unknown", () => {
     const unknown = { kind: null, tls: false };
     expect(summary(buildDeploymentBlocks(site, "custom", labels, settings, unknown))).toEqual([
       "runtime",
       "nginx",
       "apache",
-      "caddy (collapsed)",
+      "caddy",
     ]);
   });
 
@@ -48,5 +55,13 @@ describe("the deployment snippets of a Site", () => {
     const blocks = buildDeploymentBlocks(site, "systemd", labels, settings, { kind: "apache", tls: true });
     expect(blocks[1].code).toContain("<VirtualHost *:443>");
     expect(blocks[2].code).not.toContain("443");
+    expect(blocks[3].code).toContain("http://www.acme.test {");
+  });
+
+  it("gives Caddy the host name alone as its address over TLS, so Caddy obtains the certificate", () => {
+    const blocks = buildDeploymentBlocks(site, "systemd", labels, settings, { kind: "caddy", tls: true });
+    expect(blocks[1].code).toContain("www.acme.test {");
+    expect(blocks[1].code).not.toContain("http://www.acme.test");
+    expect(blocks[1].code).toContain("keepalive 4s");
   });
 });

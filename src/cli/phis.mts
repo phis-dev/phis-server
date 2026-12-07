@@ -112,7 +112,6 @@ import {
   resolvePhiStageName,
   stopPhiStageUnit,
 } from "./stage.mts";
-import { describePhiLinuxOnly } from "./service.mts";
 import {
   closePhiSetupWindow,
   ensurePhiStageDirectories,
@@ -420,8 +419,8 @@ Usage:
   phis config validate
   phis config init-keys
 
-  phis proxy config apache|nginx --domain <host> [--tls] [--write]
-  phis proxy tls --domain <host> [--email <email>] [--proxy apache|nginx]
+  phis proxy config apache|nginx|caddy --domain <host> [--tls] [--write]
+  phis proxy tls --domain <host> [--email <email>] [--proxy apache|nginx|caddy]
 
   phis db bootstrap --local | --admin-uri <postgres uri> [--name <installation>] [--database <name>]
                     [--role <name>] [--migration-role <name>]
@@ -2648,7 +2647,6 @@ async function printSiteConfig(targetInput: string, flags: FlagMap, json: boolea
   }
 
   // `--tls`: the 443 host and the redirect, for a host whose certificate `phis proxy tls` (or certbot) holds.
-  // Caddy: the bare host name as the site address, which Caddy serves over HTTPS with its own certificate.
   const tls = (target === "nginx" || target === "apache" || target === "caddy") && flags.get("tls") === true;
   const config = renderSiteConfig(target, site, siteSettings, {
     useSource,
@@ -3331,8 +3329,8 @@ async function main() {
       console.log(renderPhiServerProxyConfig(input));
       return;
     }
-    if (process.platform === "win32") {
-      throw new Error(describePhiLinuxOnly("phis proxy config --write") + " Without --write the file is printed instead.");
+    if (process.platform === "win32" && kind !== "caddy") {
+      throw new Error(`On Windows phis writes Caddy alone (phis proxy config caddy). Without --write the file is printed instead.`);
     }
     if (!isPhiProxyInstalled(kind)) {
       throw new Error(`${kind} is not installed on this host; without --write the file is printed instead.`);
@@ -3349,18 +3347,33 @@ async function main() {
     } else {
       for (const entry of result.steps) console.log(entry.command);
       console.log(`Wrote ${result.path}${kind === "apache" ? ` (modules: ${requiredApacheModules(input.tls).join(" ")})` : ""}.`);
+      if (kind === "caddy" && input.tls) console.log(`Caddy obtains the certificate for ${input.domain} itself once DNS points here.`);
     }
     return;
   }
 
   if (group === "proxy" && command === "tls") {
-    if (process.platform === "win32") throw new Error(describePhiLinuxOnly("phis proxy tls"));
     const kind = detectPhiProxyKind(getOptionalFlag(flags, "proxy") ?? null);
     if (!kind || !isPhiProxyInstalled(kind)) {
-      throw new Error("Neither Apache nor nginx is installed here; phis proxy tls needs the one in front of phis.");
+      throw new Error(process.platform === "win32"
+        ? "Caddy is not installed here (winget install CaddyServer.Caddy); phis proxy tls needs it in front of phis."
+        : "None of Apache, nginx and Caddy is installed here; phis proxy tls needs the one in front of phis.");
     }
     const domain = assertPhiProxyDomain(getRequiredFlag(flags, "domain"));
     const ports = readPhiStagePorts(configRoot);
+    if (kind === "caddy") {
+      // No certbot: with the host name as its address, Caddy obtains the certificate and renews it itself.
+      const result = applyAndRecordPhiServerProxyConfig(configRoot, {
+        kind, domain, tls: true, ports, email: getOptionalFlag(flags, "email"),
+      });
+      if (json) {
+        printJson({ ok: true, action: "proxy.tls", domain, path: result.path, steps: result.steps.map((entry) => entry.command) });
+      } else {
+        for (const entry of result.steps) console.log(entry.command);
+        console.log(`https://${domain} is served by Caddy, which obtains the certificate and renews it itself.`);
+      }
+      return;
+    }
     // The plain-HTTP file first: it answers the challenge certbot is about to ask for.
     const steps = [...applyAndRecordPhiServerProxyConfig(configRoot, { kind, domain, tls: false, ports }).steps];
     steps.push(obtainPhiCertificate({ kind, domain, email: getOptionalFlag(flags, "email") ?? null }));
