@@ -35,7 +35,7 @@ usually not looked in every one of these places:
 | `PHIS_CORE_CAPABILITIES` in `@phis/contracts/addon`, and the table in [SERVER_ADDONS.md §13](./SERVER_ADDONS.md#13-core-capability-registry) | every capability an Add-on may require, what it is for, and its section |
 | `PHIS_ADDON_CORE_REFERENCES` and [the schema descriptor](./SERVER_ADDONS.md#the-schema-descriptor) | the Core rows a column may point at (`core.site`, `core.user`, `core.group`, `core.mediaAsset`), scopes, asset slots, mirror columns |
 | [docs/API.md](./docs/API.md) | every Core route, generated from the source |
-| [docs/CLI.md](./docs/CLI.md) | what an operator can do for an Add-on: settings, secrets, roles, storage, products, entitlements, the CDN |
+| [docs/CLI.md](./docs/CLI.md) | what an operator can do for an Add-on: settings, secrets, levels and duties, storage, products, entitlements, the CDN |
 | `@phis/ui`'s [THIRD_PARTY_MODULES.md](https://github.com/phis-dev/phis-ui/blob/main/THIRD_PARTY_MODULES.md#before-you-start-what-the-foundation-already-has) and its `exports` map | the Widgets, Controls, Layouts and conditions a Module half composes from, including [what the Asset Module already does](https://github.com/phis-dev/phis-ui/blob/main/THIRD_PARTY_MODULES.md#media-what-the-asset-module-already-does) |
 
 Search by what the thing does, not by your word for it: a cover, an icon, a logo and a screenshot are all
@@ -382,8 +382,9 @@ What each step is for:
 
 When the package also has a Module half, add it to the Site and rebuild the Site before step 6
 (`phis module add --site <site key> --package <package>`); `site --enable` refuses otherwise.
-`--without-module` enables the server half on its own. Settings, storage quotas, and role grants for the
-Site follow with `phis addon config`, `phis addon storage`, and `phis addon role`.
+`--without-module` enables the server half on its own. Settings and storage quotas for the
+Site follow with `phis addon config` and `phis addon storage`; levels and duties are granted with `phis grant`
+(or by the Add-on's Manager in the Site's admin).
 
 Installation never enables an Add-on, and an Add-on cannot enable itself.
 
@@ -511,7 +512,7 @@ and enable last.
 ## 9. A minimal Add-on, end to end
 
 Everything above, applied once to a small Add-on, `@acme/notes`: one Site-scoped table of notes, a
-public hook that lists the visible ones, a Site Admin route that adds one, and a job that imports notes
+public hook that lists the visible ones, an `intra` route that adds one, and a job that imports notes
 from a feed with a secret token. The files below are complete; they type-check against
 `@phis/contracts/addon`, and the manifest passes the validator `phis addon install` runs.
 
@@ -607,7 +608,6 @@ import {
 } from "@phis/contracts/addon";
 
 export const NOTES_ADDON_ID = "@acme/notes";
-export const NOTES_ROLE_EDITOR = "editor";
 export const NOTES_SETTING_FEED_URL = "feed-url";
 export const NOTES_SECRET_FEED_TOKEN = "feed-token";
 
@@ -682,8 +682,9 @@ const NOTES_QUERIES: PhisAddonQueryCatalog = {
       kind: "insert",
       name: "notes_insert",
       table: "notes",
-      // The table has no owner and no group, so its writes must name a role.
-      requiresRole: NOTES_ROLE_EDITOR,
+      // The table has no owner and no group, so its writes must state a requirement: the ladder is the
+      // Add-on's own id, and Editor is the level that may add notes.
+      requires: [{ ladder: NOTES_ADDON_ID, minLevel: "editor" }],
       values: [
         { column: "title", value: { kind: "parameter", name: "title" } },
         { column: "body", value: { kind: "parameter", name: "body" } },
@@ -714,7 +715,9 @@ export const phisAddonManifest = {
     method: "POST",
     path: "notes", // relative to /api/v1/addons/acme/notes/
     handler: "createNote",
-    auth: "site-admin",
+    auth: "site-user",
+    area: "intra", // the Area Core roles enter ...
+    requires: [{ ladder: NOTES_ADDON_ID, minLevel: "editor" }], // ... and the level of the Add-on's ladder
     siteScoped: true,
     bodyLimitBytes: 16_384,
     timeoutMs: 10_000,
@@ -744,11 +747,8 @@ export const phisAddonManifest = {
     description: "Bearer token of the notes feed, from the feed's account settings.",
     flags: PhisAddonSecretFlag.Required,
   }],
-  roles: [{
-    name: NOTES_ROLE_EDITOR,
-    description: "May add notes.",
-    grantableBy: { siteAccess: "site-admin" },
-  }],
+  // No `duties` here: Member, Author, Editor and Manager are all this Add-on needs. An Add-on that declares
+  // duties (up to five, bits 0 to 4) also states its `sourceLocale`.
   schema: NOTES_SCHEMA,
   queries: NOTES_QUERIES,
   migrationVersion: NOTES_SCHEMA.version,
@@ -761,15 +761,16 @@ What each part is for:
   `undefined` there, which is why every handler checks for the ones it uses.
 - `schema.version` and `migrationVersion` must be equal; raising both is a new schema version, and
   `phis addon migrate` applies the difference.
-- `notes_insert` names a role because the table has no owner and no group: without one Core would have
-  nothing to judge the write by, and the validator refuses it. The role must be one the manifest
-  declares.
-- A role can also hang on a Site access: `impliedBy: { siteAccess: "content-editing" }` beside
-  `grantableBy` would make every Author, Publisher and Maintainer of the Site an `editor` without a grant,
-  for as long as they hold that access. Nothing is stored and the role can still be granted on its own.
-  Use it where the role means a standing Core already knows ("whoever keeps the books" is `accounting`),
-  so a Site does not have to grant the same people twice. `site-admin` is refused there: a Site Admin
-  holds every role already.
+- `notes_insert` states `requires` because the table has no owner and no group: without one Core would have
+  nothing to judge the write by, and the validator refuses it. The condition names a ladder of this Add-on
+  (its own id) and a level, `member`, `author`, `editor` or `manager`, or a `duty` bit the manifest declares.
+- `create-note` is judged twice before the handler runs: the person's Core roles must enter the Area `intra`
+  (every Core role does, Staff included), and they must hold Editor on `@acme/notes`. A level never opens an
+  Area and an Area never stands in for a level; reading needs at least Member. The Admin holds every level of
+  every ladder, a Maintainer does not. A route in `public` or `app` states no `requires`.
+- A duty is for what does not fit the ladder: `duties: [{ bit: 0, label, description }]`, at most five, in the
+  Add-on's `sourceLocale`, which the Site translates. A condition names it as `{ ladder, duty: 0 }`; a
+  Manager holds every duty. The bit is the duty's identity: never reuse one.
 - The hook has no actor. It may read, and every write through `data:v1` is refused before it runs.
   `bodyLimitBytes`, `rateLimitClass` and `timeoutMs` are required on a hook; on a route they are
   optional.
@@ -812,7 +813,7 @@ export async function listNotes(context: PhisAddonRequestContext): Promise<Respo
   return json({ notes: page.rows, cursor: page.cursor });
 }
 
-/** The Site Admin route. The acting user must also hold the `editor` role of this Add-on. */
+/** The `intra` route. The acting user must also hold Editor on this Add-on's ladder. */
 export async function createNote(context: PhisAddonRequestContext): Promise<Response> {
   const { data } = context.capabilities;
   if (!data) throw new Error("createNote needs the data capability.");
@@ -865,12 +866,13 @@ export async function importFeed(
 ```
 
 The job inserts through `notes_insert` without anybody holding `editor`: a job runs with the Add-on's
-own system authority, so role guards and the row ladder pass. A person reaching `create-note` needs the
-Site Admin claim for the route *and* the `editor` role for the query.
+own system authority, so level guards and the row ladder pass. A person reaching `create-note` needs a Core
+role that enters `intra` *and* Editor on `@acme/notes`, for the route and the query alike. A finer rule in a
+handler asks `context.capabilities.levels` (`level()`, `hasDuty()`, `duties()`; `PHIS_CORE_CAPABILITIES.levels`, which the manifest lists in `requiredCoreCapabilities` first).
 
-A guest who takes a seat, redeems a code or counts a download holds no role and owns no row, and is still
+A guest who takes a seat, redeems a code or counts a download holds no level and owns no row, and is still
 the one the write is for. Such a query declares `authority: "addon"` and runs as the job does, whoever
-calls the route; it cannot also state a role. It is a bypass, and the operator is shown it at install
+calls the route; it cannot also state `requires`. It is a bypass, and the operator is shown it at install
 and at `phis addon check`, a delete twice. Keep it to the one statement that needs it -- for a capacity
 an update with `add` and a `where` that says there is enough -- and leave every other query on the
 caller's authority ([SERVER_ADDONS.md](./SERVER_ADDONS.md#declared-queries)).
@@ -978,8 +980,8 @@ phis addon config --addon @acme/notes --site acme          # lists settings and 
 # The secret, from stdin -- never a terminal, and --value would put it in the process list.
 phis secret set --name feed-token --addon @acme/notes --site acme < ./feed-token.txt
 
-# Whoever adds notes through the admin route needs the role.
-phis addon role --site acme --addon @acme/notes --user <user id> --grant editor
+# Whoever adds notes through the route needs Editor on the Add-on's ladder.
+phis grant set --site acme --user <user id> --ladder @acme/notes --level editor
 
 # Run the job once, now. Core runs it hourly by itself from here on, as its schedule says;
 # `phis addon jobs --addon @acme/notes` shows each run.
@@ -990,7 +992,7 @@ phis addon job --addon @acme/notes --job import --site acme --api-base-url http:
 on `http://127.0.0.1:5301`); it has no default, and the command needs `api.internalToken` and a running
 server. The hook then answers at `GET <server>/api/v1/hooks/acme/notes/notes` with the header
 `x-phis-site-key: acme`; the admin route at `POST <server>/api/v1/addons/acme/notes/notes`, called by
-the Site for a signed-in Site Admin. Every command is described in [docs/CLI.md](./docs/CLI.md#addon-server-add-ons).
+the Site for a signed-in member who holds Editor on `@acme/notes`. Every command is described in [docs/CLI.md](./docs/CLI.md#addon-server-add-ons).
 
 ### Upgrading it
 

@@ -76,8 +76,8 @@ Flag parsing rules. Every command has a fixed list of flags (`PHIS_COMMAND_FLAGS
 - A switch (`--force`, `--json`, `--install`, ...) takes no value; `--force=yes` is refused.
 - A flag the command does not read is refused: `phis <command> does not take --<flag>.` This includes
   flags that belong to another command, e.g. `--api-base-url` on `reconcile`.
-- The same name can differ between commands: `site admin --revoke` is a switch, `addon role --revoke
-  <role>` takes a value.
+- The same name can differ between commands: `site admin --revoke` is a switch, `--remove-ladder
+  <ladder>` of `grant team` takes a value.
 - Short aliases: `-e --email`, `-u --public-base-url`, `-h --hostname`, `-k --key`, `-l --locale`,
   `-p --password`, `-n --name`, `-d --disabled`, `-j --json`, `-r --root`. Any other single-dash flag
   is refused with `Unknown flag`.
@@ -919,7 +919,7 @@ proposal the package dropped is no longer kept; a package that proposes none any
 is handed over empty). Without `--as` that is all: each proposal not taken answers `waiting` for the Builder's
 activation. With `--as` it also reads the taken proposals and posts every other one, to be taken now. `--as`
 names the member the product is made as, as for `phis addon command`: a member of the Site, not disabled, who may keep the Site's products
-(`@phis/products`' `editor` role, which whoever edits the Site's content and a Site Admin hold). Core answers
+(Editor on the `@phis/products` ladder, which the Admin holds and which is granted with `phis grant`). Core answers
 per proposal:
 
 - `created`: `@phis/products` made it now;
@@ -937,7 +937,7 @@ Every proposal and every recorded row: state (`created`, `found`, `waiting`, or 
 row whose proposal the package dropped, which changes nothing), package, key and the product's id, and for a
 waiting one why: not handed to Core yet, waiting for a Site Admin to activate the package in the Builder, or
 what the last activation answered (`supplier_unavailable`, `media_missing`, `supplier_refused` -- the admin
-lacks `@phis/products`' `editor` role). `phis module check` lists the same. Exits `1` when a declaration is
+lacks Editor on the `@phis/products` ladder). `phis module check` lists the same. Exits `1` when a declaration is
 invalid.
 
 ## addon (server Add-ons)
@@ -1042,21 +1042,30 @@ phis addon site --addon <@scope/name> --site <site key> --disable
 
 Refuses when the Add-on is not activated for the Site (`addon site --enable` first).
 
-### `phis addon role`
+### `phis grant`
+
+Levels, duties and Team grants (AUTHORIZATION.md, "Granting"). The operator stands above the Admin: none of
+the route rules of who may grant what apply, but the model's own do -- a level is one of Member, Author,
+Editor and Manager, a duty is a bit the Add-on declares (0 to 4), and a Team carries no Admin, Maintainer or
+Manager. A ladder is the id of an installed, enabled Add-on whose manifest is current; an older one is offline
+and has none.
 
 ```text
-phis addon role --site <site key> [--addon <@scope/name>]
-phis addon role --site <site key> --user <user id>
-phis addon role --site <site key> --addon <@scope/name> --user <user id> --grant <role>
-phis addon role --site <site key> --addon <@scope/name> --user <user id> --revoke <role>
+phis grant show   --site <site key> --user <id|email>
+phis grant set    --site <site key> --user <id|email> --ladder <@scope/name> --level member|author|editor|manager [--duties <bit,...>]
+phis grant remove --site <site key> --user <id|email> --ladder <@scope/name>
+phis grant team   --site <site key> --group <id> [--core-roles <role,...>|none]
+                  [--ladder <@scope/name> --max-level member|author|editor [--duty <bit>:<team level> ...]]
+                  [--remove-ladder <@scope/name>]
 ```
 
-- No `--user`: lists the roles each installed Add-on (or the one named) declares, who may grant them, and
-  the Site access a role is implied by (`impliedBy siteAccess=<access>`), whose holders hold it ungranted.
-- `--user` only: lists the Add-on roles stored for that user on the Site (not those implied by `includes`,
-  a Site access, or Site Admin).
-- `--grant`/`--revoke`: grants or revokes a declared role. The operator is not subject to the
-  role's `grantableBy` rule.
+- `show`: a member's standing on the Site: the Core roles a Team gives them and each ladder's level and duties,
+  each with where it comes from (their own grant or a Team).
+- `set`/`remove`: a member's own level and duties on a ladder; `set` replaces the earlier grant.
+- `team`: a Team's grants. Without a change flag it prints them. `--core-roles` takes Core role keys
+  (`none` clears them; never `admin` or `maintainer`), `--ladder` with `--max-level` (up to Editor) sets the
+  Team's ceiling on a ladder, each `--duty <bit>:<team level>` gives a duty from that Team level on, and
+  `--remove-ladder` takes a ladder away. The group must be a Team.
 
 ### `phis addon owner --addon <@scope/name> --site <site key> [--from <user id>|none] --to <user id>`
 
@@ -1121,7 +1130,7 @@ run. `--json` answers `{ addons: [{ addonId, commands: [{ id, description, input
 ### `phis addon command --addon <@scope/name> --command <command id> --site <site key> --as <email|user id> [--input <json|@file|->] --api-base-url <url>`
 
 Runs one of an Add-on's commands on the serving instance, as the member of the Site that `--as` names
-(SERVER_ADDONS.md, Commands): their roles answer and what they change carries them as its author, so
+(SERVER_ADDONS.md, Commands): their levels answer and what they change carries them as its author, so
 the command can do what they could do in the browser and nothing more. `--input` is inline JSON, a file
 after `@` (resolved against the working directory) or `-` for standard input; without it the input is
 `null`. Needs `api.internalToken`. The answer is printed as JSON; `--json` prints the whole outcome with
@@ -1717,10 +1726,10 @@ Add/set file (references only; its policy names must exist in the installed cons
     "consumerAddonId": "@example/shop",
     "operations": ["read", "create", "complete", "refresh", "capture", "cancel", "refund"],
     "merchantActions": {
-      "capture": { "roles": [], "jobs": [], "events": [] },
-      "cancel": { "roles": [], "jobs": [], "events": [] },
-      "refund": { "roles": [], "jobs": [], "events": [] },
-      "profileRefresh": { "roles": [], "jobs": [], "events": [] }
+      "capture": { "requires": [], "jobs": [], "events": [] },
+      "cancel": { "requires": [], "jobs": [], "events": [] },
+      "refund": { "requires": [], "jobs": [], "events": [] },
+      "profileRefresh": { "requires": [], "jobs": [], "events": [] }
     }
   }],
   "observers": [{ "observerAddonId": "@example/payouts" }]
@@ -1733,7 +1742,7 @@ and reads every payment of the profile and does nothing else ([PAYMENTS.md](../P
 `subscriptionPrice` and `profileRefresh` are optional; absent, nobody may take that action.
 `profileRefresh` is who may make Core ask the Provider again for the profile's reach
 (`refreshProfileReach`, [PAYMENTS.md](../PAYMENTS.md#14-profile-reach)), such as a Shop's manager. Empty merchant policies permit
-only an authenticated operator or Site Admin, within that consumer/profile grant. Add starts disabled;
+only an authenticated operator or the Admin, within that consumer/profile grant. Add starts disabled;
 set preserves the pinned merchant/provider/mode, increments the revision and disables new creation
 until reprobed/enabled. Changing provider, account or mode requires a new key. Retired keys are not
 reused, but existing payment evidence and reconciliation remain available. No profile delete or
@@ -1863,7 +1872,7 @@ phis entitlement delivery --site demo --entry 1234 --product @acme/domains:ch --
 
 Core keeps the Site's billing documents and number series (`billing:v1`, [PAYMENTS.md](../PAYMENTS.md) section
 16). `phis billing` allows the Add-ons that issue documents, defines number series (the Accounting page
-"Number series" does the same for Admin and Accountant), lists and retries documents, and selects the Site's
+"Number series" does the same for the Admin, whom the Accountant only reads), lists and retries documents, and selects the Site's
 billing renderer. `--site <site key>` is required on every subcommand.
 
 ```bash
@@ -1961,8 +1970,8 @@ phis tax recordings retry --site demo --payment <payment id> [--refund <refund i
   revision and disables the profile. `probe` records what the engine declares (a rates profile: what its table
   says), `enable` probes and checks every ready instance serves `taxes:v1`, `disable` stops new calculations,
   `retire` is for good -- both still reverse their transactions.
-- `profile grant` names the operations (`calculate` includes `validateTaxId`) and, with `--refresh-roles`,
-  `--refresh-jobs` and `--refresh-events`, who may refresh the profile's features; the Add-on must require
+- `profile grant` names the operations (`calculate` includes `validateTaxId`) and, with `--refresh-requires`
+  (levels and duties of the consumer's ladder, any one admits), `--refresh-jobs` and `--refresh-events`, who may refresh the profile's features; the Add-on must require
   `taxes:v1`. `revoke` takes the grant back.
 - A taxable row needs a registration of its jurisdiction on all its dates; one registration per jurisdiction (an
   OSS registration: one per member state, `--jurisdictions` takes a list). `registrations end` is refused while a

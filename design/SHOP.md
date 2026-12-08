@@ -52,7 +52,7 @@ Package:             @phis/shop
 Site Module:         @phis/shop/modules/shop
 Server binding:      @phis/shop
 Add-on entrypoints:  @phis/shop/addon/manifest, @phis/shop/addon/runtime
-Core requirements:   @phis/server/payments:v1, data:v1, assets:v1, settings:v1, roles:v1, authorization:v1
+Core requirements:   @phis/server/payments:v1, data:v1, assets:v1, settings:v1, levels:v1, authorization:v1
 Provided capability: none
 ```
 
@@ -62,7 +62,7 @@ for something calls the Payment service itself with its own line items.
 ## 3. Four callers, four doors
 
 Every decision about routes, tables and queries follows from who is asking. The Add-on dispatcher knows
-four authentication policies (`internal`, `site-user`, `site-admin`, `operator`) and one unauthenticated
+three authentication policies (`internal`, `site-user`, `operator`; `site-admin` is gone since 0.12, a Manager-only route states `area` and `requires`) and one unauthenticated
 door (a hook); it does not know a customer without an account. The Shop therefore does not get a
 "guest" actor from Core. It gets a transport and builds the rest itself, which PAYMENTS.md section 3
 already assumes: "a guest's opaque order-access token is checked by the Shop".
@@ -130,37 +130,36 @@ Constraints go into the first version of the descriptor: `status`, `fulfilment`,
 
 ### Queries, and who may run which
 
-- Public reads (`products.published`, `products.bySlug`, `destinations.forCountry`) have no role and run
+- Public reads (`products.published`, `products.bySlug`, `destinations.forCountry`) state no requirement and run
   on the hook. `products.bySlug` is also what the Module's record Provider calls on the server, so a
   product page can answer its title and its 404 before anything is drawn.
-- Guest and customer inserts (`orders.place`, `order_lines.place`, `payment_attempts.record`) have no role.
+- Guest and customer inserts (`orders.place`, `order_lines.place`, `payment_attempts.record`) state no requirement.
   Guest reads (`orders.byToken`) compare the hash; customer reads (`orders.mine`, and the lines of a page of
-  them) are bounded to the actor. One order's lines are read by its id once the token, the owner or a role
-  opened the order; every order's lines, and the count of what was sold, are a clerk's.
-- Every `update` on `orders`, `products`, `destinations` and `promotions` declares `requiresRole`. These
-  tables carry no owner or group authority except `orders`, so the role is the whole of the authority,
-  which the manifest validation already demands of such tables. On `orders` the role sits in
-  `alsoAllowedByRole`, so the ladder answers the owner first and the role stands in for everybody else --
-  though no customer-facing route offers an update, so in practice the role is what is used.
-- The `payment.changed` handler runs the same role-guarded updates with system authority, which answers
-  `hasRole` with yes. That is the mechanism by which a payment can change an order and a guest cannot.
+  them) are bounded to the actor. One order's lines are read by its id once the token, the owner or a level
+  opened the order; every order's lines, and the count of what was sold, are an Editor's.
+- Every `update` on `orders`, `products`, `destinations` and `promotions` declares `requires`. These
+  tables carry no owner or group authority except `orders`, so the level is the whole of the authority,
+  which the manifest validation already demands of such tables. On `orders` the level sits in
+  `alsoAllowedBy`, so the ladder answers the owner first and the level stands in for everybody else --
+  though no customer-facing route offers an update, so in practice the level is what is used.
+- The `payment.changed` handler runs the same level-guarded updates with system authority, which the requirement does not ask. That is the mechanism by which a payment can change an order and a guest cannot.
 - What a guest or a customer sets off and only the Add-on may write -- the units and the code's use an order
   holds, and their release -- are guarded updates under the Add-on's own authority (`authority: "addon"`), each
   doing its one thing once; `phis addon check` lists them.
 
-Two roles, declared in the manifest:
+Since 0.12 the Shop's people stand on a ladder, the Add-on's own id `@phis/shop`, with the levels Member,
+Author, Editor and Manager and one duty (issuing invoices, bit 0). The first design named two roles:
 
-```ts
-roles: [
-  { name: "manager", description: "Runs the shop: catalogue, destinations, promotions, refunds.", grantableBy: { siteAccess: "site-admin" } },
-  { name: "clerk",   description: "Sees and fulfils orders.",                                       grantableBy: { role: "manager" } },
-]
-```
+| Design name | Now |
+| --- | --- |
+| `manager` | Manager on `@phis/shop` |
+| `clerk` | Editor on `@phis/shop` |
+| `invoicing` | the duty, held by every Manager |
 
-A `clerk` updates `fulfilment`; a `manager` does everything a clerk does and also changes the catalogue,
-the destinations and the promotions, cancels an order and asks for a refund. The Payment service's own
-merchant-action policy names `manager` for `cancel` and `refund`, so Core enforces the same line
-independently of the Shop's routes.
+An Editor updates `fulfilment`; a Manager does everything an Editor does and also changes the catalogue, the
+destinations and the promotions, cancels an order and asks for a refund. The Payment service's own
+merchant-action policy names a `requires` condition on the ladder for `cancel` and `refund`, so Core enforces
+the same line independently of the Shop's routes.
 
 ## 5. Pricing: the destination decides
 
@@ -382,7 +381,7 @@ phis addon config --addon @phis/shop --site <key> --name currency --value CHF
 phis addon config --addon @phis/shop --site <key> --name abandon-after-days --value 7
 phis addon config --addon @phis/shop --site <key> --name stock-hold-minutes --value 60
 phis payment profile set --site <key> --file <profile.json>
-phis addon role --site <key> --addon @phis/shop --user <user id> --grant manager
+phis grant set --site <key> --user <user id> --ladder @phis/shop --level manager
 ```
 
 The profile file carries the Shop's grant and the merchant-action policy, in the shape the profile

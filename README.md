@@ -31,7 +31,7 @@ API; the only pages it renders are the operator pages described under [Operator 
 - The Site's route graph (`src/app/(site)/{area}`, the Public `(site)/[root]` tree, and the static
   rendering tree) is specified in
   [phis-ui NEXT_INTEGRATION.md](https://github.com/phis-dev/phis-ui/blob/main/NEXT_INTEGRATION.md).
-- CMS Areas are `public`, `app`, `admin`, `builder`, `editor`, and `accounting`
+- CMS Areas are `public`, `app`, `admin`, `builder`, `editor`, `accounting`, and `intra`
   (`src/lib/constants/cms-areas.ts`). Which roles reach which Area is defined in
   [AUTHORIZATION.md](./AUTHORIZATION.md).
 
@@ -239,7 +239,7 @@ itself. How to build one is in [ADDON_HOWTO.md](./ADDON_HOWTO.md), the server co
 | [AGENTS.md](./AGENTS.md) | Rules for working in this repository. |
 | [DB.md](./DB.md) | Schema `phis`: tables, flags, and data contracts. |
 | [AUTHENTICATION.md](./AUTHENTICATION.md) | Global users, Site authentication methods, identity linking, sessions. |
-| [AUTHORIZATION.md](./AUTHORIZATION.md) | Site roles, Area access, access policies, Add-on roles. |
+| [AUTHORIZATION.md](./AUTHORIZATION.md) | Site roles, Area access, access policies, Add-on levels and duties, Teams. |
 | [GROUPS_AND_STORAGE.md](./GROUPS_AND_STORAGE.md) | Site groups, Media Spaces, quotas, Storage Profiles and Providers, Asset delivery. |
 | [PAYMENTS.md](./PAYMENTS.md) | Implemented Payment capability and Provider contract, currencies, ownership, grants and durable recovery. |
 | [PAYMENTS_STRIPE.md](./PAYMENTS_STRIPE.md) | The first Provider, Stripe hosted checkout: merchant administration, notification and event contract. Implemented and run against the Stripe sandbox; the remaining sandbox scenarios are in TODOS.md. |

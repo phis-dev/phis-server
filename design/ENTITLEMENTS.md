@@ -17,7 +17,7 @@ before any code.
 Today nothing says that somebody may use what they bought. The Shop keeps a `service` state per
 subscription that "a clerk's button" moves, and emits `@phis/shop:subscription.changed` without the buyer;
 a paid one-time order emits nothing (`phis-shop/design/SUBSCRIPTIONS.md` 92-99). Event facts of an Add-on
-are untyped, `roles:v1` is read-only on purpose, and PAYMENTS.md says Core does no fulfilment
+are untyped, `levels:v1` is read-only on purpose, and PAYMENTS.md says Core does no fulfilment
 (PAYMENTS.md 42-43). So whoever provides what was sold has nothing to read and nobody to ask.
 
 An entitlement is the missing neutral fact between the one who sells and the one who provides. It belongs

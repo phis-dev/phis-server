@@ -434,7 +434,7 @@ What `init` writes (scaffold version 3):
 | `config/site-runtime.json` | `site.key`, `site.publicUrl`, `phis.apiBaseUrl`, `phis.internalToken` (from `api.internalToken`), `network.internalApiTimeoutMs` (`8000`). Mode `0600`; run as root, `init` gives it the owner of the nearest directory that existed before (the Sites root `phis install` made for `phis`). |
 | `config/site-runtime.example.json` | The same keys with `site.publicUrl`, `phis.apiBaseUrl` and `phis.internalToken` empty. |
 | `src/proxy.ts` | Request routing (`@phis/ui/next/site-proxy`). |
-| `src/app/(site)/` | Route group for everything that reads the request: root layout, index page, `not-found`, `forbidden`, `unauthorized`; the Public Area under `[root]/` and the Areas `accounting`, `admin`, `app`, `builder`, `editor`, each with a `(root)` and a `(pages)` branch and their region slots; `builder/api/[[...path]]`. |
+| `src/app/(site)/` | Route group for everything that reads the request: root layout, index page, `not-found`, `forbidden`, `unauthorized`; the Public Area under `[root]/` and the Areas `accounting`, `admin`, `app`, `builder`, `editor`, `intra`, each with a `(root)` and a `(pages)` branch and their region slots; `builder/api/[[...path]]`. |
 | `src/app/(static)/static-render/[marker]/[mode]/[root]/` | Route group for the anonymous Public Area render that is cached per page, locale and colour scheme. |
 | `src/app/api/{auth,site,addons,hooks}/[[...path]]/route.ts` | Thin proxies to `@phis/server`. |
 | `src/app/global-error.tsx` | The page of last resort for an error the root layouts throw; it renders its own document from `@phis/ui/next/global-error` and asks the CMS for nothing. |
@@ -718,8 +718,8 @@ phis addon config --addon @acme/status --site acme --name <setting> --value <val
 ```
 
 Secrets the Add-on declares are stored with `phis secret set --addon @acme/status --site acme --name
-<name>` (value on stdin). Roles are granted with `phis addon role`
-([CLI.md](./CLI.md#addon-server-add-ons)).
+<name>` (value on stdin). Levels and duties of the Add-on's ladder are granted with `phis grant`
+([CLI.md](./CLI.md#phis-grant)).
 
 Core keeps its own clock. An Add-on's job runs at the moments its `schedule` names, the notification
 outbox and the Add-on event outbox are retried every five minutes, and one instance runs each moment

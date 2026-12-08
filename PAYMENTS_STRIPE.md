@@ -68,7 +68,7 @@ export type PhisPaymentGrantedOperation =
   | "refund";
 
 export type PhisPaymentMerchantActionPolicy = {
-  roles: readonly string[];
+  requires: PhisLevelRequirement;
   jobs: readonly string[];
   events: readonly string[];
 };
@@ -116,8 +116,8 @@ For capture, cancel and refund, an operation grant is necessary but not sufficie
 | Bound context | Additional merchant authority |
 | --- | --- |
 | Authenticated operator | Allowed on the explicitly selected Site |
-| Authenticated Site Admin | Allowed within the granted consumer/profile |
-| Ordinary Site user | One listed role of this consumer is required |
+| Authenticated Admin | Allowed within the granted consumer/profile |
+| Ordinary Site user | One listed `requires` condition (a level or duty on the consumer's ladder) is required |
 | Declared consumer job | Its job id must be explicitly listed for this action |
 | Core-delivered consumer event | Its event id must be explicitly listed for this action |
 | Internal transport actor or external hook | Refused |
@@ -125,9 +125,9 @@ For capture, cancel and refund, an operation grant is necessary but not sufficie
 The same table decides `profileRefresh`, asking the Provider again for a profile's reach
 ([PAYMENTS.md](./PAYMENTS.md#14-profile-reach)); absent from the grant, nobody may.
 
-Empty policy lists mean operator/Site Admin only. Role names are validated against the consumer's
+Empty policy lists mean operator/Admin only. Conditions are validated against the consumer's
 manifest and evaluated through existing authorization, never against a supplied boolean or another
-Add-on's role. Job/event entries must also exist in that consumer's manifest. A Core binding supplies
+Add-on's ladder. Job/event entries must also exist in that consumer's manifest. A Core binding supplies
 the actual context identity; request arguments cannot choose a job or event identity. Profiles cannot
 grant consumers installation-wide administration. A customer's return route may call `complete`
 after the consumer checks order access; it never inherits merchant authority.

@@ -197,7 +197,7 @@ or support (`PHI_ACCESS_ACCOUNTING_OR_SUPPORT`): the staff `entitlements:v1` `su
 member to, so whoever may grant on a member's behalf can find them, without the Site's user list, which
 stays the Site Admin's -- and anybody holding at least Editor or a duty on a ladder that counts on the Site,
 who names members inside that Add-on's own staff routes (`subjectForUser` admits Editor on the calling
-Add-on's own ladder too; a Marketplace curator holding the duty "Admit vendors" names a vendor's contact). It
+Add-on's own ladder too; a Marketplace Editor holding the duty "Admit vendors" names a vendor's contact). It
 is not a Site access an Add-on names.
 What an Add-on reads of a person through `users:v1` follows the same two accesses, field by field
 (SERVER_ADDONS.md, `users:v1`): `support` reads name, e-mail and telephone, `accounting` (and a Site
@@ -226,12 +226,13 @@ The routes over the same data:
   account itself sees only its live sessions (`GET /api/v1/auth/account/security`).
 - Billing documents and settlements (`billing:v1`, `payments:v1` `listSettlements`; PAYMENTS.md, sections 15
   and 16) follow the Site roles Admin and Accountant (`PHI_ACCESS_BILLING`, `requireSiteBillingApiContext`)
-  and deliberately not the Site access `accounting`, which also admits a Maintainer (owner, 2026-11-27):
+  and kept under their own guard rather than the Site access `accounting` (owner, 2026-11-27; since 0.12 that access no longer admits a Maintainer either):
   - one's own documents, `GET /api/site/account/billing-documents` and `POST .../{id}/open`, need a signed-in,
     enabled membership and no role, and reach only the person's own documents, never a detached one;
   - every document of the Site, `GET /api/site/accounting/billing-documents`, `.../{id}`, `POST .../{id}/open`
     and `.../{id}/retry`, and the number series, `/api/site/accounting/billing-series` (`GET`, `POST`), `/{id}`
-    (`PATCH`), `/{id}/close` and `/preview` (`POST`), are Admin and Accountant only;
+    (`PATCH`), `/{id}/close` and `/preview` (`POST`), are Admin and Accountant only to read and preview; adding, changing
+    and closing a series and saving the billing settings (`PUT`) are the Admin's alone;
   - a Supporter (and the Admin) who may work on a support ticket reads the list of its requester's documents
     while the ticket is open, `GET /api/site/support/tickets/{ticketId}/billing-documents`, without content
     and without opening a file; a Maintainer is refused there, though the Site access `support` admits one;

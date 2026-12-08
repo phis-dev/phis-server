@@ -49,7 +49,7 @@ namespace, a revision, flags `Enabled` and `Retired`, and the recorded `PhisTaxP
   manifest). No grant, no access: a profile without one is not named and answers `not_found`. A consumer must
   require `taxes:v1` to be granted.
 - **Authority.** Core binds Site, consumer and actor; an unverified hook reaches nothing (`forbidden`).
-  `refreshTaxProfileFeatures` is a merchant action (operator, Site Admin, a listed role, job or event), at most
+  `refreshTaxProfileFeatures` is a merchant action (operator, the Admin, a listed `requires` condition, job or event), at most
   once a minute per profile (`rate_limited`), claimed by moving `probed_at`.
 
 ## 3. The rate table

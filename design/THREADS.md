@@ -72,9 +72,9 @@ the groups Module; "team" does not appear in schema, contracts or routes. An int
 `PhiBaseRole.Staff = 1 << 7` is added. It grants nothing beyond being Staff.
 
 **Staff is whoever holds any Core role** -- `role_flags` of `@phis/server/core` non-zero. The bit exists
-for people who work for the Site and need none of the other roles. Roles an Add-on defines never make
-anybody Staff: they are provider-local and describe what someone may do *in that Add-on*, which is how a
-customer can hold an Add-on role and remain a customer.
+for people who work for the Site and need none of the other roles. Levels and duties on an Add-on's ladder never
+make anybody Staff: they are ladder-local and describe what someone may do *in that Add-on*, which is how a
+customer can hold a level and remain a customer.
 
 ### Visibility runs through groups
 

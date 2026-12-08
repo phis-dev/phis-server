@@ -85,7 +85,7 @@ its management route. The Site proxy's internal token authenticates a transport,
 merchant. A browser knowing a payment id is not entitled to operate it.
 
 Core additionally enforces the configured merchant-action policy for capture, cancel and refund:
-Site Admin, a declared role of the consuming Add-on, or an explicitly authorized system context. A
+the Admin, a level or duty on the consuming Add-on's ladder (`requires`), or an explicitly authorized system context. A
 job or verified event may be such a context; an ordinary request labelled `internal` by a Site proxy
 is not sufficient. Unverified external hooks cannot use these consumer methods, with two exceptions:
 `profileFeatures` and `chooseCollection` read what Core recorded of a profile's declarations and name
@@ -1075,7 +1075,7 @@ operations a hook may call (section 3). A single payment may still be refused, w
 
 **`refreshProfileFeatures`** asks the Provider again, per currency (1 to 16, each once) and per policy, and
 records and answers each recording. It is a merchant action under `merchantActions.profileRefresh`
-(operator, Site Admin, a listed role, job or event); absent means nobody, and a hook is always refused. At
+(operator, the Admin, a listed `requires` condition, job or event); absent means nobody, and a hook is always refused. At
 most once a minute per profile, counted from `probed_at` and claimed in the same statement that moves it;
 sooner answers `rate_limited`. A Provider that fails answers `provider_unavailable`; a currency recorded
 before it stays recorded.
@@ -1291,7 +1291,7 @@ merchant's own, issued by Add-ons -- and shows a person all of theirs and Admin 
   withdrawn as incomplete has it reversed in full.
   It is rendered by the Site's renderer and delivered like every document (the level's channel where set).
   Its own lines are settled, written off or withdrawn by staff only: `billing:v1` refuses the issuer.
-  Settings and the dunning list: `GET`/`PUT /api/site/accounting/billing-settings` (Admin and Accountant;
+  Settings and the dunning list: `GET`/`PUT /api/site/accounting/billing-settings` (read by Admin and Accountant, changed by the Admin only;
   `phis.billing_settings`), `GET /api/site/accounting/dunning`. Per-country values are only proposed.
 - **Preview.** `preview` renders what `issue` would store now, checked as `issue` checks it (without the
   idempotency key, file and own number, which it refuses, and without requiring the recorded tax), through a
@@ -1352,7 +1352,7 @@ merchant's own, issued by Add-ons -- and shows a person all of theirs and Admin 
 - **Reading the file back.** `readFile` streams the stored file of an `available` document, as stored, to the
   Add-on that issued it or whose sale it documents, without an acting user (a job resends it or attaches it to
   a mail); `null` for anybody else and for a document without a file.
-- **Number series.** Defined by Admin and Accountant in Accounting (`/api/site/accounting/billing-series`) or
+- **Number series.** Defined by the Admin (read by the Accountant) in Accounting (`/api/site/accounting/billing-series`) or
   by `phis billing series`. The template is literal text (`A-Z a-z 0-9 - _ / .`), exactly one serial `{x…}`
   whose number of `x` is a minimum width that keeps counting past it, and at most once each `{YYYY}`, `{YY}`
   and `{MM}` (the issue date in the Site's time zone; a month never resets). `reset: "yearly"` needs a year in
@@ -1360,7 +1360,7 @@ merchant's own, issued by Add-ons -- and shows a person all of theirs and Admin 
   document (`Used`) its key, template and reset never change and its kinds only grow; a new template is a new
   series of the same key that closes the old one in the same step (`replaces`). At most one open series per key.
 - **Access.** The person reads and opens their own documents, never a detached one; Admin and Accountant
-  (the Site roles, never the Site access `accounting`, which also admits a Maintainer) every document of the
+  (the Site roles, kept apart from the Site access `accounting`) every document of the
   Site; a Supporter the list of an open ticket's requester (`/api/site/support/tickets/:id/billing-documents`),
   without content and without opening; a Maintainer nothing. An Add-on reads what it issued and what documents
   its own sales; across issuers by `subject` only for an acting person who is that subject, or Admin or
