@@ -118,7 +118,8 @@ async function seed(site: PhiTestSite, type: { flags: number; closePolicy: numbe
   );
   const requester = await createPhiTestUser(site);
   const supporter = await createPhiTestUser(site);
-  await addPhiTestGroupMember({ site, groupId, userId: supporter });
+  // Editor in the queue: who works and answers its tickets (a Member only reads them).
+  await addPhiTestGroupMember({ site, groupId, userId: supporter, membershipFlags: 7 });
   return { typeId: rows[0]!.id, requester, supporter };
 }
 

@@ -122,9 +122,11 @@ under another kind is refused. There is no CHECK on the value list: Core checks 
 this build does not know carries no rights. Groups that existed before 0.12 were classified by the hand
 script (Support's seed group Team, the Marketplace's Company, Core's own groups Project).
 
-The group level reaches an Add-on's rows of that group for every kind. Who administers a Team beyond
-creating, naming and retiring it -- admitting Staff accounts, Team levels up to Editor, invitations -- is
-the Team rules' (BUILD-ORDER 0.12, built on top of this schema: `site_team_invitations`).
+The group level reaches an Add-on's rows of that group for every kind. Who administers which kind is
+[section 6, "Who administers a group"](#who-administers-a-group): a Team carries rights, so its members are
+the Admin's and its Manager's; a Company or Project carries none and is administered as every group was
+before 0.12. A Team's Manager also invites people by address ([AUTHORIZATION.md](./AUTHORIZATION.md),
+"Team invitations").
 
 ### Groups are flat, deliberately
 
@@ -184,11 +186,20 @@ telling in a group where people from several companies work together. That is a 
 group's Manager can make, so it is theirs: `site_groups.flags` carries `ShowMemberCompany`, off by
 default, and when it is off the field is absent from the answer rather than hidden in the interface.
 
-A Manager finds people to add through `GET /api/site/groups/candidates`, not through the Site's user
-list, which stays Maintainer-only. It is the narrow middle: open to anyone who manages some group,
-matched on name or address, capped, and answering with the name and company rather than the address
-that may have been searched by. It is deliberately not per group -- the candidates are the Site's
-members either way, and a group id would only have dressed an unchanged list as a per-group one.
+A Manager finds people to add through `GET /api/site/groups/candidates?groupId=`, not through the Site's
+user list, which stays Maintainer-only. It is the narrow middle: matched on name or address, capped, and
+answering with the name and company rather than the address that may have been searched by. Whom it
+answers is the group's kind's question (`siteGroupCandidateScope`), so the group is named:
+
+- **Team**: its Manager finds Staff accounts only (enabled, holding a Core role, their own or a Team's) --
+  the only people they may admit -- never themselves; the Admin finds every member; a Maintainer, who
+  administers no Team's members, is refused.
+- **Company and Project**: Maintainer and Admin find every member. The group's own Manager does not walk
+  the Site's members -- a vendor's contact has no business browsing the Site's customers -- and finds only
+  the people who already share a group in service with them, plus the one member whose e-mail address is
+  the query exactly (somebody they already know). Anybody else joins through Site administration.
+
+Without a group only Maintainer and Admin search, every member.
 
 `ShowMemberCompany` is a display bit and never a right. Authority lives in the membership level; a right
 stored here would mean two places decide the same question, and the second one would be the one nobody
@@ -484,29 +495,64 @@ Pages, Navigation, and Assets refer to, and group membership must never confer t
 more of them. Administering the members of an existing group is the group's own business and does not
 belong to Site administration either, or every membership change would queue behind an Admin.
 
+The kind decides. A Team carries rights (Core roles, ladder levels and duties for its members), so who
+is in it is the Admin's and the Team Manager's, and a Maintainer -- who looks after the Site, not its
+staff's standing -- creates, renames and retires a Team and nothing else. A Company or a Project carries
+none and keeps the rules every group had before 0.12.
+
 ```text
-create a group (states its kind)              = Maintainer | Admin (an Add-on: Company or Project)
-give a Team Core roles                        = Admin
-give a Team a ladder's level or duties        = Admin, or that ladder's Manager (up to Editor)
-retire a group                                = that group's Manager, or Maintainer | Admin
-reactivate a retired group                    = Maintainer | Admin
-grant or revoke the Manager level             = Maintainer | Admin
-set the Site quota ceiling per Space kind     = Maintainer | Admin
-set Author, Editor and Member levels        = that group's Manager, or Maintainer | Admin
+                                          Team                          Company / Project
+create                                    Maintainer | Admin            Maintainer | Admin; an Add-on
+                                                                        (groups:v1); a Project also the
+                                                                        Manager of a Team or Project, who
+                                                                        becomes its Manager
+rename (PATCH { name }, Core's own)       Maintainer | Admin            that group's Manager, Maintainer | Admin
+retire                                    Maintainer | Admin            that group's Manager, Maintainer | Admin
+reactivate                                Admin; Maintainer only while  Maintainer | Admin
+                                          it carries no grants
+display and conversation flags            Admin, the Team's Manager     that group's Manager, Maintainer | Admin
+grant or revoke the Manager level         Admin                         Maintainer | Admin
+set Member, Author and Editor levels      Admin, the Team's Manager     that group's Manager, Maintainer | Admin
+admit somebody new                        Admin (anybody); the Team's   that group's Manager, Maintainer | Admin
+                                          Manager (Staff accounts only,
+                                          Maintainers included);
+                                          an accepted invitation
+add or change oneself                     nobody                        as above
+leave (remove oneself)                    every member, Manager too     as above
+invite by e-mail address                  Admin, the Team's Manager     --
+give a Team Core roles                    Admin                         --
+give a Team a ladder's level or duties    Admin, or that ladder's       --
+                                          Manager (up to Editor)
+set the Site quota ceiling per Space kind = Maintainer | Admin
 set that group's Space quota, up to the Site ceiling
-                                              = that group's Manager, or Maintainer | Admin
-write in the group's Media Space              = Author
-read and discover the group's Media Space     = Member
+                                          = that group's Manager, or Maintainer | Admin
+write in the group's Media Space          = Author
+read and discover the group's Media Space = Member
 ```
+
+`GET /api/site/groups?groupId=` reports what the actor may do as `can` (`siteGroupAbilities`), and the
+routes enforce the same functions (`decideSiteGroupMembershipWrite`, `decideSiteGroupCreation`), on
+`/api/site/groups` and `/api/v1/groups/{id}/members/{userId}` alike.
 
 A Manager's write authority ends below their own level: a membership row carrying the Manager bit is
 untouchable for them, since the levels are cumulative and both demoting and removing such a row would
 be a demotion. A group therefore cannot lose its last Manager from the inside, and only Maintainer or
-Admin can leave one without.
+Admin (for a Team: the Admin) can leave one without. A Team's Manager may still leave it.
 
-A Manager admits existing Site users only. Every member needs a matching `user_site_memberships` row.
-For Teams this turns around in 0.12 (invitations by address, `site_team_invitations`; a Team's Manager
-admits Staff accounts only, never themselves), built on top of the Team tables. And a Manager administers the local assertion only:
+Reactivating a Team that carries Core roles or ladder grants gives those rights back to every member at
+once, so it is the Admin's alone (`403 reactivate_admin_only` to a Maintainer); a Team that carries nothing
+a Maintainer may put back as any other group.
+
+A Manager admits existing Site users only. Every member needs a matching `user_site_memberships` row. A
+Team's Manager admits Staff accounts only; somebody who is not Staff yet reaches a Team by invitation, whose
+acceptance becomes a request the Site's Maintainer or Admin decides ([AUTHORIZATION.md](./AUTHORIZATION.md),
+"Team invitations").
+
+An Add-on's own Company group (a vendor firm the Marketplace made) is administered through `groups:v1`
+under the manifest's `groupWriter.requires`, and additionally by that group's Manager: a vendor's contact
+adds and removes colleagues (`addMember`/`removeMember`) without meeting the writer's policy -- below
+Manager, never a Manager's row, never themselves. Creating, retiring and appointing a Manager stay with the
+writer. And a Manager administers the local assertion only:
 a membership contributed by a Directory source is not locally editable, which means the effective
 membership can be raised locally but never cut below what a source asserts.
 

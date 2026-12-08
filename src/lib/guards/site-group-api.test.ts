@@ -1,6 +1,15 @@
 import { describe, expect, it } from "vitest";
 
-import { canWriteSiteGroupMembership } from "@/lib/guards/site-group-api";
+import { PhiSiteGroupKind } from "@phis/contracts/site-groups";
+
+import {
+  canWriteSiteGroupMembership,
+  decideSiteGroupCreation,
+  decideSiteGroupMembershipWrite,
+  siteGroupAbilities,
+  siteGroupCandidateScope,
+  type SiteGroupApiAuthority,
+} from "@/lib/guards/site-group-api";
 import { projectSiteGroupMemberForMember } from "@/db/site-groups";
 import {
   PhiGroupMembershipFlags,
@@ -99,3 +108,141 @@ describe("group display flags", () => {
   });
 });
 
+
+const { Member, Author, Editor, Manager } = PhiGroupMembershipFlags;
+
+function authority(kind: number, roles: { admin?: boolean; maintainer?: boolean; own?: number }): SiteGroupApiAuthority {
+  const siteWide = roles.admin === true || roles.maintainer === true;
+  return {
+    siteWide,
+    admin: roles.admin === true,
+    membershipFlags: siteWide ? Manager : roles.own ?? 0,
+    ownFlags: roles.own ?? 0,
+    kind,
+  };
+}
+
+const ACTOR = 10;
+const OTHER = 20;
+const write = (who: SiteGroupApiAuthority, input: { target?: number; current?: number; next?: number; staff?: boolean }) =>
+  decideSiteGroupMembershipWrite(who, {
+    actorUserId: ACTOR,
+    targetUserId: input.target ?? OTHER,
+    current: input.current ?? 0,
+    next: input.next,
+    targetIsStaff: input.staff,
+  });
+const refusal = (decision: ReturnType<typeof write>) => (decision.allowed ? null : decision.error);
+
+describe("a Team's members (decideSiteGroupMembershipWrite)", () => {
+  const team = PhiSiteGroupKind.Team;
+
+  it("leaves a Team's members to the Admin and its Manager, never to a Maintainer by that role", () => {
+    expect(refusal(write(authority(team, { maintainer: true }), { next: Member, staff: true }))).toBe("team_members_admin_only");
+    expect(refusal(write(authority(team, { maintainer: true }), { current: Member }))).toBe("team_members_admin_only");
+    expect(refusal(write(authority(team, { admin: true }), { next: Manager }))).toBeNull();
+  });
+
+  it("lets a Team Manager admit Staff accounts up to Editor, Maintainers included, but no customer", () => {
+    const manager = authority(team, { own: Manager });
+    for (const next of [Member, Author, Editor]) {
+      expect(refusal(write(manager, { next, staff: true }))).toBeNull();
+    }
+    expect(refusal(write(manager, { next: Member, staff: false }))).toBe("not_staff");
+    // A level change of somebody already in the Team asks nothing about Staff.
+    expect(refusal(write(manager, { current: Member, next: Editor }))).toBeNull();
+  });
+
+  it("keeps the Manager level the Admin's", () => {
+    const manager = authority(team, { own: Manager });
+    expect(refusal(write(manager, { next: Manager, staff: true }))).toBe("manager_level_forbidden");
+    expect(refusal(write(manager, { current: Manager, next: Editor }))).toBe("manager_level_forbidden");
+    expect(refusal(write(manager, { current: Manager }))).toBe("manager_level_forbidden");
+    expect(refusal(write(manager, { current: Editor }))).toBeNull();
+  });
+
+  it("lets nobody add or change themselves, the Admin included, but everybody leave", () => {
+    for (const who of [authority(team, { admin: true }), authority(team, { own: Manager }), authority(team, { own: Member })]) {
+      expect(refusal(write(who, { target: ACTOR, next: Editor, current: who.ownFlags, staff: true }))).toBe("self");
+    }
+    expect(refusal(write(authority(team, { admin: true }), { target: ACTOR, next: Member }))).toBe("self");
+    expect(refusal(write(authority(team, { own: Manager }), { target: ACTOR, current: Manager }))).toBeNull();
+    expect(refusal(write(authority(team, { own: Member }), { target: ACTOR, current: Member }))).toBeNull();
+  });
+
+  it("refuses a member below Manager anything about others", () => {
+    expect(refusal(write(authority(team, { own: Editor }), { next: Member, staff: true }))).toBe("team_members_admin_only");
+  });
+});
+
+describe("a Company's or Project's members (decideSiteGroupMembershipWrite)", () => {
+  for (const kind of [PhiSiteGroupKind.Company, PhiSiteGroupKind.Project]) {
+    it(`keeps kind ${kind} as before: Maintainer writes any level, the Manager below Manager`, () => {
+      expect(refusal(write(authority(kind, { maintainer: true }), { next: Manager }))).toBeNull();
+      expect(refusal(write(authority(kind, { own: Manager }), { next: Editor, staff: false }))).toBeNull();
+      expect(refusal(write(authority(kind, { own: Manager }), { next: Manager }))).toBe("manager_level_forbidden");
+    });
+  }
+});
+
+describe("what an actor may do with a group (siteGroupAbilities)", () => {
+  const live = { local: true, retired: false, carriesGrants: false };
+
+  it("lets a Maintainer create, rename and retire a Team, and nothing else", () => {
+    expect(siteGroupAbilities(authority(PhiSiteGroupKind.Team, { maintainer: true }), live)).toEqual({
+      members: false, invite: false, rename: true, retire: true, reactivate: false, flags: false,
+    });
+  });
+
+  it("lets the Team Manager run members, invitations and settings, not the name or retirement", () => {
+    expect(siteGroupAbilities(authority(PhiSiteGroupKind.Team, { own: Manager }), live)).toEqual({
+      members: true, invite: true, rename: false, retire: false, reactivate: false, flags: true,
+    });
+  });
+
+  it("puts a Team that carries grants back in service only through the Admin", () => {
+    const retired = { local: true, retired: true, carriesGrants: true };
+    expect(siteGroupAbilities(authority(PhiSiteGroupKind.Team, { maintainer: true }), retired).reactivate).toBe(false);
+    expect(siteGroupAbilities(authority(PhiSiteGroupKind.Team, { admin: true }), retired).reactivate).toBe(true);
+    expect(siteGroupAbilities(authority(PhiSiteGroupKind.Team, { maintainer: true }), { ...retired, carriesGrants: false }).reactivate)
+      .toBe(true);
+  });
+
+  it("keeps a Company's or Project's Manager able to rename and retire it, and invites for Teams only", () => {
+    const manager = siteGroupAbilities(authority(PhiSiteGroupKind.Project, { own: Manager }), live);
+    expect(manager).toMatchObject({ members: true, invite: false, rename: true, retire: true, reactivate: false });
+    expect(siteGroupAbilities(authority(PhiSiteGroupKind.Company, { own: Manager }), { ...live, local: false }).rename).toBe(false);
+  });
+});
+
+describe("whom a candidate search answers (siteGroupCandidateScope)", () => {
+  it("answers a Team Manager Staff only, the Admin everybody, a Maintainer nobody", () => {
+    expect(siteGroupCandidateScope(authority(PhiSiteGroupKind.Team, { own: Manager }))).toBe("staff");
+    expect(siteGroupCandidateScope(authority(PhiSiteGroupKind.Team, { admin: true }))).toBe("all");
+    expect(siteGroupCandidateScope(authority(PhiSiteGroupKind.Team, { maintainer: true }))).toBeNull();
+  });
+
+  it("keeps a Company's or Project's Manager to their contacts, Maintainer and Admin to everybody", () => {
+    expect(siteGroupCandidateScope(authority(PhiSiteGroupKind.Company, { own: Manager }))).toBe("contacts");
+    expect(siteGroupCandidateScope(authority(PhiSiteGroupKind.Project, { own: Manager }))).toBe("contacts");
+    expect(siteGroupCandidateScope(authority(PhiSiteGroupKind.Company, { maintainer: true }))).toBe("all");
+  });
+});
+
+describe("who creates which kind (decideSiteGroupCreation)", () => {
+  it("lets Maintainer and Admin create every kind", () => {
+    for (const kind of [PhiSiteGroupKind.Team, PhiSiteGroupKind.Company, PhiSiteGroupKind.Project]) {
+      expect(decideSiteGroupCreation({ siteWide: true, managesTeamOrProject: false }, kind)).toEqual({
+        allowed: true, creatorBecomesManager: false,
+      });
+    }
+  });
+
+  it("lets a Team's or Project's Manager create a Project, which they then manage, and nothing else", () => {
+    const manager = { siteWide: false, managesTeamOrProject: true };
+    expect(decideSiteGroupCreation(manager, PhiSiteGroupKind.Project)).toEqual({ allowed: true, creatorBecomesManager: true });
+    expect(decideSiteGroupCreation(manager, PhiSiteGroupKind.Team).allowed).toBe(false);
+    expect(decideSiteGroupCreation(manager, PhiSiteGroupKind.Company).allowed).toBe(false);
+    expect(decideSiteGroupCreation({ siteWide: false, managesTeamOrProject: false }, PhiSiteGroupKind.Project).allowed).toBe(false);
+  });
+});

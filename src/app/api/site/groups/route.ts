@@ -1,21 +1,21 @@
 import { NextRequest, NextResponse } from "next/server";
-import { readPhiSiteGroupKind } from "@phis/contracts/site-groups";
+import { PhiSiteGroupKind } from "@phis/contracts/site-groups";
 
 import {
   countSiteGroupMembers,
   countSiteGroups,
-  createLocalSiteGroup,
   getSiteGroupById,
   listSiteGroupMembers,
   listSiteGroups,
   projectSiteGroupMemberForMember,
-  readEffectiveGroupMembershipFlags,
   removeLocalSiteGroupMembership,
+  renameLocalSiteGroup,
   setLocalSiteGroupMembership,
   setSiteGroupFlags,
   setSiteGroupRetirement,
   SiteGroupMembershipRefusedError,
 } from "@/db/site-groups";
+import { phiTeamCarriesGrants } from "@/db/ladder-grants.mts";
 import { listGroupMediaSpaces } from "@/db/media-spaces";
 import {
   PhiGroupMembershipFlags,
@@ -23,17 +23,20 @@ import {
   readPhiGroupMembershipFlags,
 } from "@/lib/constants/site-groups";
 import {
-  canWriteSiteGroupMembership,
+  authorizeSiteGroupMembershipWrite,
+  createSiteGroupForRequest,
+  readSiteGroupSiteRoles,
   requireSiteGroupManagerApiContext,
   requireSiteGroupMemberApiContext,
+  requireSiteGroupRemovalApiContext,
+  siteGroupAbilities,
+  type SiteGroupApiContext,
 } from "@/lib/guards/site-group-api";
-import {
-  requireSiteAuthenticatedApiContext,
-  requireSiteMaintainerApiContext,
-} from "@/lib/guards/site-admin-api";
+import { requireSiteAuthenticatedApiContext } from "@/lib/guards/site-admin-api";
+import { PHI_CORE_GROUP_PROVIDER_ID } from "@/lib/constants/site-groups";
+import { getPool } from "@/lib/db";
 import { parsePhiPagination, parseStrictPositiveInt } from "@/lib/helpers/request";
 import { logRuntimeEvent } from "@/lib/log";
-import { canPhiViewerAccess, PHI_ACCESS_SITE_MAINTENANCE } from "@/lib/authorization";
 
 export const dynamic = "force-dynamic";
 
@@ -60,9 +63,17 @@ function readPage(searchParams: URLSearchParams) {
   return searchParams.has("page") || searchParams.has("pageSize") ? parsePhiPagination(searchParams) : undefined;
 }
 
-function administers(authority: { siteWide: boolean; membershipFlags: number }) {
-  return authority.siteWide ||
-    (authority.membershipFlags & PhiGroupMembershipFlags.Manager) === PhiGroupMembershipFlags.Manager;
+/** What the actor may do with this group (`siteGroupAbilities`), read with the facts it depends on. */
+async function readAbilities(context: SiteGroupApiContext, group: { id: number; providerId: string; retiredAt: string | null }) {
+  const retired = group.retiredAt != null;
+  const carriesGrants = retired && context.authority.kind === PhiSiteGroupKind.Team
+    ? await phiTeamCarriesGrants(getPool(), context.site!.id, group.id)
+    : false;
+  return siteGroupAbilities(context.authority, {
+    local: group.providerId === PHI_CORE_GROUP_PROVIDER_ID,
+    retired,
+    carriesGrants,
+  });
 }
 
 export async function GET(request: NextRequest) {
@@ -78,19 +89,21 @@ export async function GET(request: NextRequest) {
       listSiteGroupMembers(siteId, groupId, { page }),
       page ? countSiteGroupMembers(siteId, groupId) : null,
     ]);
-    const manages = administers(guarded.context!.authority);
+    const can = await readAbilities(guarded.context!, group);
+    // Maintainer and Admin read every group as its administration does, a Team's too.
+    const seesAll = guarded.context!.authority.siteWide || can.members;
     return NextResponse.json({
       /*
-       * `manages` says what this actor may do here, so the interface does not have to work it out from
-       * a level it would have to fetch separately -- and cannot get it wrong in the direction of
-       * offering a control the route would then refuse.
+       * `can` says what this actor may do here, by the group's kind, so the interface does not have to
+       * work it out from levels it would have to fetch separately -- and cannot get it wrong in the
+       * direction of offering a control the route would then refuse. `manages` is `can.members`.
        */
       group: {
-        id: group.id, key: group.key, name: group.name, flags: group.flags, manages,
-        retired: group.retiredAt != null,
+        id: group.id, key: group.key, name: group.name, kind: group.kind, flags: group.flags, manages: can.members,
+        retired: group.retiredAt != null, can,
       },
       // A Manager administers their group here, so they see the row as administration does.
-      members: manages
+      members: seesAll
         ? members
         : members.map((member) => projectSiteGroupMemberForMember(member, group.flags)),
       total: total ?? members.length,
@@ -104,11 +117,7 @@ export async function GET(request: NextRequest) {
    * Maintainer and Admin administer every group, so the rows say so too -- otherwise a page would offer
    * them nothing while the routes accept everything, and the two would disagree about the same actor.
    */
-  const siteWide = canPhiViewerAccess({
-    authenticated: true,
-    roleClaims: guarded.context!.siteRole?.roleClaims ?? [],
-    groupClaims: guarded.context!.siteRole?.groupClaims ?? [],
-  }, PHI_ACCESS_SITE_MAINTENANCE);
+  const { siteWide, admin } = readSiteGroupSiteRoles(guarded.context!.siteRole);
 
   /*
    * Which groups, not whose authority: "the ones I am in" and "all of them" are different questions
@@ -162,7 +171,8 @@ export async function GET(request: NextRequest) {
       membershipFlags: membershipFlags === 0 ? null : membershipFlags,
       canContribute:
         (membershipFlags & PhiGroupMembershipFlags.Author) === PhiGroupMembershipFlags.Author,
-      manages: siteWide ||
+      // Whether the actor administers the members, by kind: a Team's are the Admin's and its Manager's.
+      manages: (group.kind === PhiSiteGroupKind.Team ? admin : siteWide) ||
         (membershipFlags & PhiGroupMembershipFlags.Manager) === PhiGroupMembershipFlags.Manager,
       memberCount: group.memberCount,
       showMemberCompany: (group.flags & PhiSiteGroupFlags.ShowMemberCompany) !== 0,
@@ -181,40 +191,12 @@ export async function GET(request: NextRequest) {
 }
 
 /**
- * Creating a group is Site administration: a group is an authorization unit Pages, Navigation, and
- * Assets refer to, so group membership must never confer the authority to create more of them.
+ * Creates a group, `{ key, name, kind }`. A Team or a Company is Site administration (Maintainer and
+ * Admin); a Project is also created by the Manager of a Team or Project, who becomes its Manager
+ * (`decideSiteGroupCreation`).
  */
 export async function POST(request: NextRequest) {
-  const guarded = await requireSiteMaintainerApiContext(request);
-  if (guarded.error) return guarded.error;
-  const body = await request.json().catch(() => null) as { key?: unknown; name?: unknown; kind?: unknown } | null;
-  // Every group states its kind (Team 1, Company 2, Project 3), fixed from now on; a Maintainer or the Admin
-  // creates any of them here.
-  const kind = readPhiSiteGroupKind(body?.kind);
-  if (typeof body?.key !== "string" || typeof body?.name !== "string" || kind === null) {
-    return NextResponse.json({ error: "invalid_group" }, { status: 400 });
-  }
-  try {
-    const group = await createLocalSiteGroup({
-      siteId: guarded.context!.site!.id,
-      key: body.key,
-      name: body.name,
-      kind,
-    });
-    logRuntimeEvent("info", "site.groups.created", {
-      siteKey: guarded.context!.site!.key,
-      userId: guarded.context!.session?.userId ?? null,
-      method: request.method,
-      path: request.nextUrl.pathname,
-      meta: { groupId: group.id, key: group.key },
-    });
-    return NextResponse.json({ group }, { status: 201 });
-  } catch (error) {
-    return NextResponse.json({
-      error: "group_create_failed",
-      message: error instanceof Error ? error.message : "Group creation failed.",
-    }, { status: 400 });
-  }
+  return createSiteGroupForRequest(request);
 }
 
 /**
@@ -257,30 +239,68 @@ function applyGroupFlag(flags: number, name: keyof typeof PATCHABLE_GROUP_FLAGS,
   return next;
 }
 
+/** The longest name a group takes (`site_groups.name`). */
+const GROUP_NAME_MAX = 255;
+
 export async function PATCH(request: NextRequest) {
   const groupId = parseStrictPositiveInt(request.nextUrl.searchParams.get("groupId"));
   const body = await request.json().catch(() => null) as Record<string, unknown> | null;
   const flagNames = (Object.keys(PATCHABLE_GROUP_FLAGS) as (keyof typeof PATCHABLE_GROUP_FLAGS)[])
     .filter((name) => typeof body?.[name] === "boolean");
   const setsRetired = typeof body?.retired === "boolean";
-  // Exactly one change per call. Two would need an order between retirement and a flag, and the log
-  // line below says what was done -- which it could not if it were two things.
-  if (!groupId || flagNames.length + (setsRetired ? 1 : 0) !== 1) {
+  const setsName = body != null && "name" in body;
+  const name = typeof body?.name === "string" ? body.name.trim() : "";
+  // Exactly one change per call. Two would need an order between them, and the log line below says what
+  // was done -- which it could not if it were two things.
+  if (!groupId || flagNames.length + (setsRetired ? 1 : 0) + (setsName ? 1 : 0) !== 1
+    || (setsName && (!name || name.length > GROUP_NAME_MAX))) {
     return NextResponse.json({ error: "invalid_group_patch" }, { status: 400 });
   }
   const guarded = await requireSiteGroupManagerApiContext(request, groupId);
   if (guarded.error) return guarded.error;
-  const siteId = guarded.context!.site!.id;
+  const context = guarded.context!;
+  const siteId = context.site!.id;
   const group = await getSiteGroupById(siteId, groupId);
   if (!group) return NextResponse.json({ error: "group_not_found" }, { status: 404 });
+  const can = await readAbilities(context, group);
+  const local = group.providerId === PHI_CORE_GROUP_PROVIDER_ID;
+  const notPermitted = (message: string) => NextResponse.json({ error: "not_permitted", message }, { status: 403 });
+
+  if (setsName) {
+    if (!local) {
+      return NextResponse.json({
+        error: "group_not_local",
+        message: "This group is owned by a provider or an Add-on and is renamed there.",
+      }, { status: 409 });
+    }
+    if (!can.rename) return notPermitted("A Team is renamed by a maintainer or admin.");
+    const renamed = await renameLocalSiteGroup(siteId, groupId, name);
+    logRuntimeEvent("info", "site.groups.renamed", {
+      siteKey: context.site!.key,
+      userId: context.session?.userId ?? null,
+      method: request.method,
+      path: request.nextUrl.pathname,
+      meta: { groupId, key: group.key },
+    });
+    return NextResponse.json({ group: renamed });
+  }
 
   if (setsRetired) {
     const retired = body!.retired as boolean;
-    if (!retired && !guarded.context!.authority.siteWide) {
-      return NextResponse.json({
-        error: "reactivate_forbidden",
-        message: "Only a maintainer or admin may put a retired group back in service.",
-      }, { status: 403 });
+    if (retired && !can.retire && local && group.retiredAt == null) {
+      return notPermitted("A Team is retired by a maintainer or admin.");
+    }
+    if (!retired && !can.reactivate && local && group.retiredAt != null) {
+      // A Team that carries rights gets them back with it, which is the Admin's to decide.
+      return context.authority.siteWide
+        ? NextResponse.json({
+          error: "reactivate_admin_only",
+          message: "This Team carries Core roles or grants; only the admin may put it back in service.",
+        }, { status: 403 })
+        : NextResponse.json({
+          error: "reactivate_forbidden",
+          message: "Only a maintainer or admin may put a retired group back in service.",
+        }, { status: 403 });
     }
     const updated = await setSiteGroupRetirement({ siteId, groupId, retired });
     if (!updated) {
@@ -291,8 +311,8 @@ export async function PATCH(request: NextRequest) {
       }, { status: 409 });
     }
     logRuntimeEvent("info", retired ? "site.groups.retired" : "site.groups.reactivated", {
-      siteKey: guarded.context!.site!.key,
-      userId: guarded.context!.session?.userId ?? null,
+      siteKey: context.site!.key,
+      userId: context.session?.userId ?? null,
       method: request.method,
       path: request.nextUrl.pathname,
       meta: { groupId: updated.id, key: updated.key },
@@ -300,16 +320,22 @@ export async function PATCH(request: NextRequest) {
     return NextResponse.json({ group: updated });
   }
 
-  const name = flagNames[0]!;
+  if (!can.flags) return notPermitted("A Team's settings are the admin's and the Team Manager's.");
+  const flagName = flagNames[0]!;
   return NextResponse.json({
     group: await setSiteGroupFlags(
       siteId,
       groupId,
-      applyGroupFlag(group.flags, name, body![name] as boolean),
+      applyGroupFlag(group.flags, flagName, body![flagName] as boolean),
     ),
   });
 }
 
+/**
+ * Sets one person's level in a group. Who may write which level is the group's kind's question
+ * (`decideSiteGroupMembershipWrite`): a Team's members are the Admin's and its Manager's, who admits Staff
+ * accounts only, and nobody adds or changes themselves in a Team.
+ */
 export async function PUT(request: NextRequest) {
   const body = await request.json().catch(() => null) as {
     groupId?: unknown; userId?: unknown; membershipFlags?: unknown;
@@ -335,13 +361,8 @@ export async function PUT(request: NextRequest) {
       message: "This group has been retired. Put it back in service before changing its members.",
     }, { status: 409 });
   }
-  const current = await readEffectiveGroupMembershipFlags(siteId, groupId, userId);
-  if (!canWriteSiteGroupMembership(guarded.context!.authority, { next, current })) {
-    return NextResponse.json({
-      error: "manager_level_forbidden",
-      message: "Only a maintainer or admin may grant or revoke the Manager level.",
-    }, { status: 403 });
-  }
+  const { refusal } = await authorizeSiteGroupMembershipWrite(guarded.context!, { groupId, targetUserId: userId, next });
+  if (refusal) return refusal;
   try {
     return NextResponse.json({
       membership: await setLocalSiteGroupMembership({ siteId, groupId, userId, membershipFlags: next }),
@@ -354,22 +375,18 @@ export async function PUT(request: NextRequest) {
   }
 }
 
+/** Removes one person from a group; a Team's member may also leave it themselves (its Manager too). */
 export async function DELETE(request: NextRequest) {
   const groupId = parseStrictPositiveInt(request.nextUrl.searchParams.get("groupId"));
   const userId = parseStrictPositiveInt(request.nextUrl.searchParams.get("userId"));
   if (!groupId || !userId) {
     return NextResponse.json({ error: "invalid_membership" }, { status: 400 });
   }
-  const guarded = await requireSiteGroupManagerApiContext(request, groupId);
+  const guarded = await requireSiteGroupRemovalApiContext(request, groupId, userId);
   if (guarded.error) return guarded.error;
   const siteId = guarded.context!.site!.id;
-  const current = await readEffectiveGroupMembershipFlags(siteId, groupId, userId);
-  if (!canWriteSiteGroupMembership(guarded.context!.authority, { current })) {
-    return NextResponse.json({
-      error: "manager_level_forbidden",
-      message: "Only a maintainer or admin may grant or revoke the Manager level.",
-    }, { status: 403 });
-  }
+  const { refusal } = await authorizeSiteGroupMembershipWrite(guarded.context!, { groupId, targetUserId: userId });
+  if (refusal) return refusal;
   return NextResponse.json({
     membership: await removeLocalSiteGroupMembership({ siteId, groupId, userId }),
   });

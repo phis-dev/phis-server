@@ -9,13 +9,17 @@ export type SupportedEmailTemplate =
   | "registration_welcome"
   | "registration_account_exists"
   | "password_reset"
-  | "tax_rates_proposed";
+  | "tax_rates_proposed"
+  | "team_invitation"
+  | "team_join_requested";
 
 type TemplateContext = {
   recipientName: string;
   siteName: string;
   verifyUrl: string;
   supportEmail: string;
+  /** The Team an invitation or a join request is about; empty for every other template. */
+  teamName: string;
 };
 
 type TemplateParamKey = keyof TemplateContext;
@@ -76,6 +80,28 @@ const TEMPLATE_DEFAULTS: Record<
       { text: "If you did not request this, you can ignore this email." },
     ],
     ctaLabel: "Reset password",
+  },
+  // To an address a Team's Manager invited (AUTHORIZATION.md, "Team invitations"); the same words whether or
+  // not the address has an account, so the mail tells nobody but its reader which it is.
+  team_invitation: {
+    subject: { text: "You are invited to join %1 at %2", params: ["teamName", "siteName"] },
+    lines: [
+      { text: "Hello," },
+      { text: "You have been invited to join the team %1 at %2. Use the link below to accept the invitation:",
+        params: ["teamName", "siteName"] },
+      { text: "The link is valid for seven days. If you did not expect this invitation, you can ignore this email." },
+    ],
+    ctaLabel: "Accept invitation",
+  },
+  // To the Site's Admins and Maintainers, when somebody who is not Staff accepted an invitation into a Team.
+  team_join_requested: {
+    subject: { text: "A request to join %1 waits at %2", params: ["teamName", "siteName"] },
+    lines: [
+      { text: "Hello %1,", params: ["recipientName"] },
+      { text: "Somebody accepted an invitation into the team %1 whose account is not Staff at %2 yet.",
+        params: ["teamName", "siteName"] },
+      { text: "The request waits in user administration. The person joins the team only once a maintainer or admin approves it." },
+    ],
   },
   // To the Site's Admins and Accountants, once per run of its tax rate sources that proposed changes (TAXES.md 6.1).
   tax_rates_proposed: {
@@ -152,6 +178,7 @@ export async function resolveEmailTemplate(
     siteName: escapeHtml(context.siteName),
     verifyUrl: escapeHtml(context.verifyUrl),
     supportEmail: escapeHtml(context.supportEmail),
+    teamName: escapeHtml(context.teamName),
   };
   const subjectRaw = await translateTemplateText(
     defaults.subject,
@@ -187,7 +214,7 @@ export async function resolveEmailTemplate(
 
   let bodyHtml = "";
 
-  if (template === "registration_verify" || template === "password_reset") {
+  if (template === "registration_verify" || template === "password_reset" || template === "team_invitation") {
     bodyHtml = [
       `<p>${renderedLines[0] ?? ""}</p>`,
       `<p>${renderedLines[1] ?? ""}</p>`,
@@ -246,6 +273,7 @@ export async function sendTemplatedEmail({
   template,
   recipientName,
   verificationUrl = "",
+  teamName = "",
   replyTo,
   unsubscribeUrl,
 }: {
@@ -256,6 +284,8 @@ export async function sendTemplatedEmail({
   template: SupportedEmailTemplate;
   recipientName: string;
   verificationUrl?: string;
+  /** The Team a `team_invitation` or `team_join_requested` names. */
+  teamName?: string;
   /** Where an answer should go. A circular answers to Support; a system mail answers nowhere. */
   replyTo?: string;
   /**
@@ -277,6 +307,7 @@ export async function sendTemplatedEmail({
     siteName: site.name,
     verifyUrl: verificationUrl,
     supportEmail: siteConfig.supportEmail,
+    teamName,
   });
 
   const footer = unsubscribeUrl

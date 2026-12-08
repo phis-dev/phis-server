@@ -11,6 +11,7 @@ import {
   listSiteGroupsForUser,
   getSiteGroupById,
   projectSiteGroupMemberForMember,
+  readEffectiveGroupMembershipFlags,
   removeLocalSiteGroupMembership,
   setLocalSiteGroupMembership,
 } from "@/db/site-groups";
@@ -31,6 +32,9 @@ import { PhiSiteGroupKind } from "@phis/contracts/site-groups";
 import { getPool } from "@/lib/db";
 
 export class PhisAddonGroupWriteError extends Error {}
+
+const isManager = (flags: number) =>
+  (flags & PhiGroupMembershipFlags.Manager) === PhiGroupMembershipFlags.Manager;
 
 /**
  * Group facts, bounded by the acting user.
@@ -126,6 +130,30 @@ export function buildPhisAddonGroupsCapability(input: {
     );
   }
 
+  /**
+   * Whether the actor may administer the members of this group without the writer's policy: the Manager of
+   * the Add-on's own Company group (a vendor's contact naming colleagues). Never the Manager level, never a
+   * Manager's row and never their own -- that stays with the writer, as a group Manager's authority stops
+   * below their own level everywhere else.
+   */
+  async function companyManagerMayWrite(groupId: number, input: { userId: number; nextFlags?: number }) {
+    if (actorUserId == null || input.userId === actorUserId) return false;
+    const group = (await actorGroups()).find((candidate) => candidate.id === groupId);
+    if (!group || group.kind !== PhiSiteGroupKind.Company || !isManager(group.membershipFlags)) return false;
+    if (isManager(input.nextFlags ?? 0)) return false;
+    const current = await readEffectiveGroupMembershipFlags(siteId, groupId, input.userId);
+    return !isManager(current);
+  }
+
+  /** The writer's policy, or failing it the Company Manager's narrower authority over their own group. */
+  async function requireMemberWriter(groupId: number, input: { userId: number; nextFlags?: number }) {
+    try {
+      await requireWriter();
+    } catch (refusal) {
+      if (!(refusal instanceof PhisAddonGroupWriteError) || !await companyManagerMayWrite(groupId, input)) throw refusal;
+    }
+  }
+
   return Object.freeze({
     async declared() {
       // Read by provider id, so an Add-on gets its own and nobody else's -- including no Core group,
@@ -194,16 +222,16 @@ export function buildPhisAddonGroupsCapability(input: {
     },
 
     async addMember({ groupId, userId, level }) {
-      await requireWriter();
+      const membershipFlags = phiGroupLevelFlags(level);
+      if (membershipFlags === null) {
+        throw new PhisAddonGroupWriteError(`"${String(level)}" is not a membership level.`);
+      }
+      await requireMemberWriter(groupId, { userId, nextFlags: membershipFlags });
       await requireOwnGroup(groupId);
       if (!await isPhiSiteMember(getPool(), siteId, userId)) {
         // Refused rather than written: a membership for somebody who cannot sign in to this Site grants
         // nothing and would sit there looking like standing.
         throw new PhisAddonGroupWriteError(`User ${userId} is not an active member of this Site.`);
-      }
-      const membershipFlags = phiGroupLevelFlags(level);
-      if (membershipFlags === null) {
-        throw new PhisAddonGroupWriteError(`"${String(level)}" is not a membership level.`);
       }
       await setLocalSiteGroupMembership({
         siteId, groupId, userId, membershipFlags, providerId: addonId,
@@ -212,7 +240,7 @@ export function buildPhisAddonGroupsCapability(input: {
     },
 
     async removeMember({ groupId, userId }) {
-      await requireWriter();
+      await requireMemberWriter(groupId, { userId });
       await requireOwnGroup(groupId);
       await removeLocalSiteGroupMembership({ siteId, groupId, userId, providerId: addonId });
       return true;

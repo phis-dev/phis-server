@@ -15,7 +15,6 @@ import {
 } from "@/db/ladder-grants.mts";
 import { saveSiteUser } from "@/db/user-admin-save";
 import { listAdminUsersForSite, setAdminUserEnabled } from "@/db/user-admin";
-import { createUserPasswordResetToken } from "@/db/user-password-reset-tokens";
 import { getUserProfileByUserId, upsertUserProfile } from "@/db/user-profiles";
 import { getUserSiteMembership, upsertUserSiteMembership } from "@/db/user-site-memberships";
 import { readAvailablePhisProviderIds } from "@/lib/addons/capability-snapshot";
@@ -24,9 +23,7 @@ import { getPool } from "@/lib/db";
 import { requireSiteAdminOnlyApiContext, requireSiteMaintainerApiContext } from "@/lib/guards/site-admin-api";
 import { PHI_BASE_ROLE_OPTIONS } from "@/lib/constants/phi-base-role-metadata";
 import { PhiUserAccountFlag } from "@/lib/constants/user-account-flags";
-import { buildPasswordResetUrlForLocale } from "@/lib/email";
-import { getSiteMailConfig } from "@/lib/form-config";
-import { notifyPhiPerson } from "@/lib/notifications/enqueue";
+import { sendPhiPasswordSetupMail } from "@/lib/notifications/password-setup";
 import { logRuntimeEvent, normalizeLogThrowable } from "@/lib/log";
 import { hashPassword } from "@/lib/password";
 import { hasPhiFlag } from "@/lib/helpers/flags";
@@ -49,8 +46,6 @@ import { readPhiGroupMembershipLevel } from "@phis/contracts/site-groups";
 export const dynamic = "force-dynamic";
 
 type QueryValue = string | null;
-
-type AdminSite = NonNullable<NonNullable<Awaited<ReturnType<typeof requireSiteAdminOnlyApiContext>>["context"]>["site"]>;
 
 /**
  * An account is global: one address, one password, one profile, whichever Sites it belongs to. A Site
@@ -166,32 +161,6 @@ async function readUserStanding(siteId: number, userId: number, personalCoreRole
     teamCoreRoleRows,
     ladderRows,
     ladders: listPhiCountingLadders(availableProviderIds),
-  });
-}
-
-async function sendPasswordResetMail(input: {
-  site: AdminSite;
-  userId: number;
-  email: string;
-  locale: string;
-}) {
-  const siteConfig = await getSiteMailConfig(input.site.id);
-  const resetToken = await createUserPasswordResetToken({
-    userId: input.userId,
-    siteId: input.site.id,
-  });
-  const resetUrl = buildPasswordResetUrlForLocale(
-    siteConfig.publicBaseUrl,
-    resetToken.token,
-    input.locale,
-  );
-  // Neither the address nor the name goes in: the outbox resolves both when it sends, which is also what
-  // keeps an administrator from mailing an address the account no longer has.
-  return notifyPhiPerson({
-    siteId: input.site.id,
-    occasion: "password_reset",
-    recipient: { userId: input.userId, locale: input.locale },
-    params: { verificationUrl: resetUrl },
   });
 }
 
@@ -430,10 +399,9 @@ export async function POST(request: NextRequest) {
   });
 
   try {
-    const messageId = await sendPasswordResetMail({
+    const messageId = await sendPhiPasswordSetupMail({
       site,
       userId: account.id,
-      email,
       locale: site.defaultLocale,
     });
 
@@ -590,10 +558,9 @@ export async function PUT(request: NextRequest) {
   }
   if (changePassword) {
     try {
-      const messageId = await sendPasswordResetMail({
+      const messageId = await sendPhiPasswordSetupMail({
         site,
         userId: target.id,
-        email: requestedEmail,
         locale: target.preferredLocale ?? site.defaultLocale,
       });
 

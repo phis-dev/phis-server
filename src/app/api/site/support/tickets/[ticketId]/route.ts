@@ -1,6 +1,11 @@
 import { NextRequest, NextResponse } from "next/server";
 
-import { getSupportTicketDetail, SupportAdministrationError, updateSupportTicket } from "@/db/support";
+import {
+  getSupportTicketDetail,
+  readSupportTicketQueueLevel,
+  SupportAdministrationError,
+  updateSupportTicket,
+} from "@/db/support";
 import { requireSiteSupportApiContext } from "@/lib/guards/site-admin-api";
 import { logRuntimeEvent } from "@/lib/log";
 import {
@@ -12,7 +17,7 @@ import {
 } from "@/lib/helpers/request";
 import { toPhiRecord } from "@/lib/helpers/record";
 import { readSupportTicketReach } from "@/lib/support-reach";
-import { supportTicketWithinReach } from "@/db/support";
+import { refuseSupportTicketWork } from "@/lib/support-ticket-access";
 
 export const dynamic = "force-dynamic";
 
@@ -29,14 +34,17 @@ export async function GET(request: NextRequest, { params }: { params: Promise<{ 
     return NextResponse.json({ error: "Invalid ticket id." }, { status: 400 });
   }
   // A ticket outside the reader's queues answers as one that is not there (`lib/support-reach.ts`).
-  if (!(await supportTicketWithinReach(site.id, ticketId, readSupportTicketReach(context)))) {
+  const queueLevel = await readSupportTicketQueueLevel(site.id, ticketId, readSupportTicketReach(context));
+  if (queueLevel === null) {
     return NextResponse.json({ error: "Ticket not found." }, { status: 404 });
   }
 
-  const detail = await getSupportTicketDetail(site.id, ticketId);
-  if (!detail) {
+  const found = await getSupportTicketDetail(site.id, ticketId);
+  if (!found) {
     return NextResponse.json({ error: "Ticket not found." }, { status: 404 });
   }
+  // What the reader may do with it, as each row of the listing says: Member reads, Editor works.
+  const detail = { ...found, ticket: { ...found.ticket, queueLevel } };
 
   return NextResponse.json({ ticket: detail });
 }
@@ -53,9 +61,10 @@ export async function PATCH(request: NextRequest, { params }: { params: Promise<
   if (!ticketId) {
     return NextResponse.json({ error: "Invalid ticket id." }, { status: 400 });
   }
-  // A ticket outside the reader's queues answers as one that is not there (`lib/support-reach.ts`).
-  if (!(await supportTicketWithinReach(site.id, ticketId, readSupportTicketReach(context)))) {
-    return NextResponse.json({ error: "Ticket not found." }, { status: 404 });
+  // Out of reach answers 404; working a ticket needs Editor in its queue (`lib/support-reach.ts`).
+  const refused = await refuseSupportTicketWork(site.id, ticketId, context);
+  if (refused) {
+    return refused;
   }
 
   const body = await readRequestBody(request);

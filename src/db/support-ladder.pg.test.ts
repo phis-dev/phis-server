@@ -68,7 +68,8 @@ async function openTicket(site: PhiTestSite, windowDays?: { site?: number; type?
   const { groupId, typeId } = await seedSupport(site, windowDays);
   const requester = await createPhiTestUser(site);
   const supporter = await createPhiTestUser(site);
-  await addPhiTestGroupMember({ site, groupId, userId: supporter });
+  // Editor in the queue: who works and answers its tickets (a Member only reads them).
+  await addPhiTestGroupMember({ site, groupId, userId: supporter, membershipFlags: 7 });
   const created = await createSupportTicket({
     siteId: site.id,
     typeId,

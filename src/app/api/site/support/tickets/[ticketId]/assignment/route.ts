@@ -1,10 +1,10 @@
 import { NextRequest, NextResponse } from "next/server";
 
-import { applySupportTicketAssignmentAction, supportTicketWithinReach } from "@/db/support";
+import { applySupportTicketAssignmentAction } from "@/db/support";
 import { requireSiteSupportApiContext } from "@/lib/guards/site-admin-api";
 import { logRuntimeEvent } from "@/lib/log";
 import { normalizeString, parseStrictPositiveInt, readRequestBody } from "@/lib/helpers/request";
-import { readSupportTicketReach } from "@/lib/support-reach";
+import { refuseSupportTicketWork } from "@/lib/support-ticket-access";
 
 export const dynamic = "force-dynamic";
 
@@ -39,9 +39,10 @@ export async function POST(request: NextRequest, { params }: { params: Promise<{
   if (!ticketId) {
     return NextResponse.json({ error: "Invalid ticket id." }, { status: 400 });
   }
-  // A ticket outside the reader's queues answers as one that is not there (`lib/support-reach.ts`).
-  if (!(await supportTicketWithinReach(site.id, ticketId, readSupportTicketReach(context)))) {
-    return NextResponse.json({ error: "Ticket not found." }, { status: 404 });
+  // Out of reach answers 404; working a ticket needs Editor in its queue (`lib/support-reach.ts`).
+  const refused = await refuseSupportTicketWork(site.id, ticketId, context);
+  if (refused) {
+    return refused;
   }
 
   const body = await readRequestBody(request);

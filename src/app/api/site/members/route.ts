@@ -19,8 +19,9 @@ const SITE_MEMBERS_DEFAULT_PER_PAGE = 20;
  * `{ items }`, each `{ userId, displayName }`, ordered by name -- the name the person is shown under, or
  * `#<id>` without one, never the address or number that may have been searched by. For the staff who act on a
  * member's behalf: the holders of the Site access `accounting` or `support`, and whoever holds at least Editor
- * on a ladder that counts here (an Add-on's staff naming a member in its own staff routes, which
- * `subjectForUser` admits on that Add-on's ladder). The Site's user list is the Site Admin's and the group
+ * or a duty on a ladder that counts here (an Add-on's staff naming a member in its own staff routes, which
+ * `subjectForUser` admits on that Add-on's ladder; a Marketplace curator with the duty "Admit vendors" naming
+ * a vendor's contact). The Site's user list is the Site Admin's and the group
  * candidates are a group Manager's.
  */
 export async function GET(request: NextRequest) {
@@ -29,9 +30,10 @@ export async function GET(request: NextRequest) {
   const role = guarded.context.siteRole;
   const subject = { authenticated: true, roleClaims: role.roleClaims, groupClaims: role.groupClaims, levelClaims: role.levelClaims };
   const actsForMembers = canPhiViewerAccess(subject, PHI_ACCESS_ACCOUNTING_OR_SUPPORT)
-    || role.levelClaims.some((claim) => getPhiViewerLevel(subject, claim.ladder) >= PhiGroupMembershipFlags.Editor);
+    || role.levelClaims.some((claim) =>
+      getPhiViewerLevel(subject, claim.ladder) >= PhiGroupMembershipFlags.Editor || claim.duties !== 0);
   if (!actsForMembers) {
-    return NextResponse.json({ error: "Site accountant, supporter, maintainer, admin or Add-on editor role required." }, { status: 403 });
+    return NextResponse.json({ error: "Site accountant, supporter, maintainer, admin, or an Add-on Editor or duty required." }, { status: 403 });
   }
 
   const params = request.nextUrl.searchParams;

@@ -3,8 +3,11 @@ import { NextRequest, NextResponse } from "next/server";
 import {
   createSupportQueue,
   listSupportQueues,
+  readSupportQueueLevels,
   SupportAdministrationError,
 } from "@/db/support";
+import { PhiGroupMembershipFlags } from "@/lib/constants/site-groups";
+import { readSupportTicketReach } from "@/lib/support-reach";
 import {
   requireSiteMaintainerApiContext,
   requireSiteSupportApiContext,
@@ -23,7 +26,9 @@ export const dynamic = "force-dynamic";
  * The Site's Support queues.
  *
  * Where work is routed, and the group each one routes to. Who is in that group is a group question and
- * is answered by the group surfaces -- a queue owns routing, never membership.
+ * is answered by the group surfaces -- a queue owns routing, never membership. A Supporter is answered the
+ * queues whose group they stand in, each with `level`, their level there (Member reads, Editor works, Manager
+ * also renames it); an Admin or a Maintainer every queue at Manager.
  */
 export async function GET(request: NextRequest) {
   const { context, error } = await requireSiteSupportApiContext(request);
@@ -32,8 +37,19 @@ export async function GET(request: NextRequest) {
   }
 
   const site = context.site;
-
-  return NextResponse.json({ rows: await listSupportQueues(site.id) });
+  const queues = await listSupportQueues(site.id);
+  // A Supporter sees the queues they stand in, each with their level there; Admin and Maintainer see all.
+  const reach = readSupportTicketReach(context);
+  if (reach.all) {
+    return NextResponse.json({ rows: queues.map((queue) => ({ ...queue, level: PhiGroupMembershipFlags.Manager })) });
+  }
+  const levels = await readSupportQueueLevels(site.id, reach.userId);
+  return NextResponse.json({
+    rows: queues.flatMap((queue) => {
+      const level = levels.get(queue.id);
+      return level ? [{ ...queue, level }] : [];
+    }),
+  });
 }
 
 /**

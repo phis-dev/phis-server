@@ -3,7 +3,6 @@ import { NextRequest, NextResponse } from "next/server";
 import {
   deleteSupportTicketTask,
   SupportAdministrationError,
-  supportTicketWithinReach,
   updateSupportTicketTask,
 } from "@/db/support";
 import { requireSiteSupportApiContext } from "@/lib/guards/site-admin-api";
@@ -16,7 +15,7 @@ import {
   readRequestBody,
 } from "@/lib/helpers/request";
 import { toPhiRecord } from "@/lib/helpers/record";
-import { readSupportTicketReach } from "@/lib/support-reach";
+import { refuseSupportTicketWork } from "@/lib/support-ticket-access";
 
 export const dynamic = "force-dynamic";
 
@@ -37,9 +36,10 @@ export async function PATCH(
   if (!ticketId || !taskId) {
     return NextResponse.json({ error: "Invalid task id." }, { status: 400 });
   }
-  // A ticket outside the reader's queues answers as one that is not there (`lib/support-reach.ts`).
-  if (!(await supportTicketWithinReach(site.id, ticketId, readSupportTicketReach(context)))) {
-    return NextResponse.json({ error: "Ticket not found." }, { status: 404 });
+  // Out of reach answers 404; working a ticket needs Editor in its queue (`lib/support-reach.ts`).
+  const refused = await refuseSupportTicketWork(site.id, ticketId, context);
+  if (refused) {
+    return refused;
   }
 
   const body = await readRequestBody(request);
@@ -108,9 +108,10 @@ export async function DELETE(
   if (!ticketId || !taskId) {
     return NextResponse.json({ error: "Invalid task id." }, { status: 400 });
   }
-  // A ticket outside the reader's queues answers as one that is not there (`lib/support-reach.ts`).
-  if (!(await supportTicketWithinReach(site.id, ticketId, readSupportTicketReach(context)))) {
-    return NextResponse.json({ error: "Ticket not found." }, { status: 404 });
+  // Out of reach answers 404; working a ticket needs Editor in its queue (`lib/support-reach.ts`).
+  const refused = await refuseSupportTicketWork(site.id, ticketId, context);
+  if (refused) {
+    return refused;
   }
 
   const ticket = await deleteSupportTicketTask(site.id, ticketId, taskId, context.session?.userId ?? null);

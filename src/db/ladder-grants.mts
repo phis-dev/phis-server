@@ -14,6 +14,8 @@ import type {
 } from "@phis/contracts/levels";
 import { PhiSiteGroupKind, type PhiGroupMembershipFlagValue } from "@phis/contracts/site-groups";
 
+import { USER_SITE_FLAG_DISABLED } from "../lib/user-site-flags.ts";
+
 /**
  * Levels, duties and Team grants: what Core stores of the 0.12 role model, and the SQL every reader of it
  * shares (AUTHORIZATION.md, "Levels and duties" and "Teams").
@@ -151,6 +153,32 @@ export async function readPhiEffectiveCoreRoleFlags(db: Queryable, siteId: numbe
     [siteId, userId],
   );
   return rows[0]?.flags ?? 0;
+}
+
+/**
+ * Whether one person is Staff on a Site: an enabled member holding at least one Core role, their own or a
+ * Team's (`Staff` itself included). Who a Team's Manager may admit, and whether an accepted invitation joins
+ * the Team or becomes a request to the Site's Maintainer and Admin.
+ */
+export async function isPhiSiteStaff(db: Queryable, siteId: number, userId: number) {
+  const { rows } = await db.query<{ staff: boolean }>(
+    `SELECT (${phiEffectiveCoreRoleFlagsSql("membership.site_id", "membership.user_id")}) <> 0 AS staff
+     FROM phis.user_site_memberships membership
+     WHERE membership.site_id = $1 AND membership.user_id = $2
+       AND (membership.user_site_flags & ${USER_SITE_FLAG_DISABLED}) = 0`,
+    [siteId, userId],
+  );
+  return rows[0]?.staff === true;
+}
+
+/** Whether a Team carries anything: Core roles or a ladder grant. Putting such a Team back is the Admin's. */
+export async function phiTeamCarriesGrants(db: Queryable, siteId: number, groupId: number) {
+  const { rows } = await db.query<{ carries: boolean }>(
+    `SELECT EXISTS (SELECT 1 FROM phis.site_team_core_roles WHERE site_id = $1 AND group_id = $2)
+         OR EXISTS (SELECT 1 FROM phis.site_team_ladder_grants WHERE site_id = $1 AND group_id = $2) AS carries`,
+    [siteId, groupId],
+  );
+  return rows[0]?.carries === true;
 }
 
 /* ------------------------------------------------------------------------------------------------ */

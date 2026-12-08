@@ -195,9 +195,10 @@ policy: the operator's catalogue, which no shop owns. Finding a member to act fo
 however they were found -- is Accounting
 or support (`PHI_ACCESS_ACCOUNTING_OR_SUPPORT`): the staff `entitlements:v1` `subjectForUser` names a
 member to, so whoever may grant on a member's behalf can find them, without the Site's user list, which
-stays the Site Admin's -- and anybody holding at least Editor on a ladder that counts on the Site, who names
-members inside that Add-on's own staff routes (`subjectForUser` admits Editor on the calling Add-on's own
-ladder too). It is not a Site access an Add-on names.
+stays the Site Admin's -- and anybody holding at least Editor or a duty on a ladder that counts on the Site,
+who names members inside that Add-on's own staff routes (`subjectForUser` admits Editor on the calling
+Add-on's own ladder too; a Marketplace curator holding the duty "Admit vendors" names a vendor's contact). It
+is not a Site access an Add-on names.
 What an Add-on reads of a person through `users:v1` follows the same two accesses, field by field
 (SERVER_ADDONS.md, `users:v1`): `support` reads name, e-mail and telephone, `accounting` (and a Site
 Admin, through `site-admin` and the evaluator) those and the Site's addresses, the person reads all of their
@@ -300,6 +301,57 @@ toward a Team's rights while it is valid and was written by the group's own prov
 provider_id`): a Directory source's assertion puts nobody into a Team's rights. Granting to a Team, retiring
 or reactivating it, and every membership change move every affected member's `authorization_revision`, and a
 change of Core roles also makes their sessions look at the factor policy again.
+
+Who administers a Team's members, name and service by kind is GROUPS_AND_STORAGE.md, "Who administers a
+group": the Admin and the Team's Manager run its members (the Manager admits Staff accounts only, up to
+Editor, never a Manager's row), a Maintainer creates, renames and retires it and nothing else, nobody adds or
+changes themselves and everybody may leave, and putting a Team that carries grants back in service is the
+Admin's.
+
+### Team invitations
+
+A Team's Manager or the Admin invites somebody by e-mail address into the Team at a level up to Editor
+(`POST /api/site/groups/invitations`, `PhiTeamInvitationInput`). The answer is always `{ status: "sent" }`:
+nothing about the address is looked up when inviting, so the inviter learns nothing about accounts, which are
+the installation's and not the Site's. Core writes the invitation (`site_team_invitations`, the token kept
+only as its SHA-256, valid seven days, used once; inviting the same address into the same Team again
+withdraws the open one) and sends the mail `team_invitation` to the address, whose link leads to the site
+UI's page `/{locale}/team-invitation?token=` (its catch-all).
+
+Accepting (`POST /api/v1/auth/team-invitation/accept`, `{ token }`, CSRF-checked like the password reset; no
+session needed or made) settles by the address:
+
+- **no account**: an account is made for it (the address verified by the link, `MustChangePassword`), Staff on
+  the Site and in the Team at the invited level -> `{ outcome: "joined", groupId }`. It sets its password
+  through the existing reset flow: Core sends the `password_reset` mail at once where the Site's password
+  method is on (otherwise the person signs in with a linked provider of the same address);
+- **an account that is Staff on the Site** (enabled, holding a Core role of its own or a Team's) joins at the
+  invited level; somebody already in the Team keeps their level -> `joined`;
+- **any other account** (a customer, or not a member of the Site yet) -> `{ outcome: "requested" }`: the
+  acceptance becomes a request (`PhiTeamJoinRequest`), the Site's Admins and Maintainers get the mail
+  `team_join_requested`, and they decide it (`GET /api/site/groups/requests`,
+  `POST /api/site/groups/requests?id=` with `{ decision: "approve" | "decline" }`). Approving makes the
+  account Staff on the Site (a membership is made where it has none) and puts it into the Team at the invited
+  level, in one transaction; nobody decides their own request.
+
+States: 1 sent, 2 joined, 3 requested, 4 approved, 5 declined, 6 revoked; an invitation past `expires_at` is
+refused (`410 invitation_expired`) and listed as `expired`. The Team's Manager and the Admin list a Team's
+invitations (`GET /api/site/groups/invitations?groupId=`) and withdraw an open one
+(`DELETE ...?groupId=&id=`). The holder of a link reads what it is about without an account
+(`GET /api/v1/auth/team-invitation?token=`: Team name, level, `open | expired | closed`).
+
+### Support queues
+
+A Support queue routes to a group of kind Team, and the reader's level in that group says what they do with
+its tickets (`lib/support-reach.ts`): **Member** reads (the listing, the ticket, its events, tasks, billing
+documents and forward targets), **Editor** works it (changing it, assigning or moving it, tasks, forwarding,
+linking, opening a ticket in that queue, and answering in its conversation -- a queue member below Editor
+reads the conversation and does not write in it), and the queue's **Manager** also renames the queue
+(`PATCH /api/site/support/queues/{id}` with `{ name }` alone). A ticket in triage (no queue) is worked with
+the Supporter role, as before; Admin and Maintainer hold every queue at Manager. The listing answers the level
+per row (`queueLevel`), and a Supporter lists only the queues they stand in, each with `level`. Where a queue
+routes, its order, its Entry flag and retiring it, and creating queues, stay Maintainer and Admin. Working
+below Editor answers `403 queue_level_too_low`; a ticket out of reach still answers `404`.
 
 ### Granting
 

@@ -3,13 +3,14 @@ import { NextRequest, NextResponse } from "next/server";
 import {
   createSupportTicket,
   listSupportTicketsForSite,
+  readSupportQueueLevels,
   SUPPORT_TICKET_CHANNEL_INTERNAL,
   SUPPORT_TICKET_PRIORITY_NORMAL,
   SupportAdministrationError,
 } from "@/db/support";
 import { normalizeMessageSourceLang, PhisThreadError } from "@/db/threads";
 import { requireSiteSupportApiContext } from "@/lib/guards/site-admin-api";
-import { readSupportTicketReach } from "@/lib/support-reach";
+import { readSupportTicketReach, SUPPORT_WORKING_QUEUE_LEVEL } from "@/lib/support-reach";
 import { logRuntimeEvent } from "@/lib/log";
 import {
   normalizeNullableInteger,
@@ -99,6 +100,18 @@ export async function POST(request: NextRequest) {
     throw cause;
   }
 
+  // Opening a ticket into a named queue is working that queue: Editor there, as for every other piece of work.
+  // Without one it lands in the Entry queue, as any request does.
+  const queueId = normalizeNullableInteger(body.queueId);
+  const reach = readSupportTicketReach(context);
+  if (queueId != null && !reach.all
+    && ((await readSupportQueueLevels(site.id, reach.userId)).get(queueId) ?? 0) < SUPPORT_WORKING_QUEUE_LEVEL) {
+    return NextResponse.json({
+      error: "queue_level_too_low",
+      message: "Opening a ticket in a queue needs Editor in that queue.",
+    }, { status: 403 });
+  }
+
   let ticket: Awaited<ReturnType<typeof createSupportTicket>>;
   try {
     ticket = await createSupportTicket({
@@ -114,7 +127,7 @@ export async function POST(request: NextRequest) {
       requesterUserId: normalizeNullableInteger(body.requesterUserId),
       requesterEmail: normalizeNullableString(body.requesterEmail),
       assigneeUserId: normalizeNullableInteger(body.assigneeUserId),
-      queueId: normalizeNullableInteger(body.queueId),
+      queueId,
       subject,
       summary: normalizeNullableString(body.summary),
       meta: toPhiRecord(body.meta),

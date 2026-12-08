@@ -21,7 +21,12 @@ import { PhisResourceLinkFlag } from "@phis/contracts/addon";
 import { getPool, withTransaction } from "@/lib/db";
 import { PhiBaseRole } from "@phis/contracts/access";
 import { createThreadWithDb, readCoreRoleFlags } from "@/db/threads";
-import { supportTicketReachSql, type SupportTicketReach } from "@/lib/support-reach";
+import {
+  supportQueueLevelSql,
+  supportTicketQueueLevelSql,
+  supportTicketReachSql,
+  type SupportTicketReach,
+} from "@/lib/support-reach";
 import { PHIS_THREAD_PARTICIPANT_KIND_GROUP } from "@/lib/constants/threads";
 import { consumeSupportAllowanceWithDb, readSupportAllowance } from "@/db/support-allowance";
 import { toPhiRecord } from "@/lib/helpers/record";
@@ -110,6 +115,8 @@ export {
 type DbQueryable = Pick<PoolClient, "query">;
 
 type SupportTicketListRow = {
+  /** The reader's level on the ticket, where a listing asked for it (`supportTicketQueueLevelSql`). */
+  queue_level?: number | null;
   id: number;
   type_id: number;
   thread_id: number;
@@ -593,9 +600,11 @@ export async function listSupportTicketsForSite(siteId: number, options: ListSup
   const params: unknown[] = [siteId];
   const conditions: string[] = [`t.site_id = $1`];
   const reach = options.reach ?? { all: true };
+  let readerParam = "NULL";
   if (!reach.all) {
     params.push(reach.userId);
-    conditions.push(supportTicketReachSql("t", `$${params.length}`, reach)!);
+    readerParam = `$${params.length}`;
+    conditions.push(supportTicketReachSql("t", readerParam, reach)!);
   }
 
   const search = normalizeSearch(options.search);
@@ -652,7 +661,8 @@ export async function listSupportTicketsForSite(siteId: number, options: ListSup
      SELECT
        base.*,
        assignee.email_normalized AS assignee_email,
-       queue.name AS queue_name
+       queue.name AS queue_name,
+       ${supportTicketQueueLevelSql("base", readerParam, reach)} AS queue_level
      FROM base
      LEFT JOIN phis.user_account_directory assignee
        ON assignee.id = base.assignee_user_id
@@ -665,7 +675,11 @@ export async function listSupportTicketsForSite(siteId: number, options: ListSup
   );
 
   return {
-    rows: rows.map((row) => mapSupportTicket(settledSupportTicketRow(row))),
+    // `queueLevel`: what the reader may do with the row (`lib/support-reach.ts`), Member reads, Editor works.
+    rows: rows.map((row) => ({
+      ...mapSupportTicket(settledSupportTicketRow(row)),
+      queueLevel: row.queue_level ?? null,
+    })),
     total: rows[0]?.total_count ?? 0,
     page,
     pageSize,
@@ -2357,11 +2371,29 @@ export async function markSupportTicketDelivered(siteId: number, ticketId: numbe
 
 /** Whether one ticket of the Site is within the reach. An absent ticket is not. */
 export async function supportTicketWithinReach(siteId: number, ticketId: number, reach: SupportTicketReach) {
+  return (await readSupportTicketQueueLevel(siteId, ticketId, reach)) !== null;
+}
+
+/**
+ * The reader's level on one ticket of the Site (`supportTicketQueueLevelSql`), or null where the ticket is
+ * absent or out of reach. A reader in reach always has a level: the reach is that level being at least Member.
+ */
+export async function readSupportTicketQueueLevel(siteId: number, ticketId: number, reach: SupportTicketReach) {
   const condition = supportTicketReachSql("t", "$3", reach);
-  const { rowCount } = await getPool().query(
-    `SELECT 1 FROM phis.support_tickets t
+  const { rows } = await getPool().query<{ queue_level: number | null }>(
+    `SELECT ${supportTicketQueueLevelSql("t", "$3", reach)} AS queue_level FROM phis.support_tickets t
      WHERE t.site_id = $1 AND t.id = $2${condition ? ` AND ${condition}` : ""}`,
     reach.all ? [siteId, ticketId] : [siteId, ticketId, reach.userId],
   );
-  return (rowCount ?? 0) > 0;
+  return rows.length === 0 ? null : rows[0]!.queue_level ?? 0;
+}
+
+/** The reader's level in each queue of the Site they stand in (queue id to level), for the queue routes. */
+export async function readSupportQueueLevels(siteId: number, userId: number) {
+  const { rows } = await getPool().query<{ id: number; level: number | null }>(
+    `SELECT queue.id, ${supportQueueLevelSql("queue.id", "$2")} AS level
+     FROM phis.support_queues queue WHERE queue.site_id = $1`,
+    [siteId, userId],
+  );
+  return new Map(rows.flatMap((row) => (row.level ? [[row.id, row.level] as const] : [])));
 }

@@ -8,9 +8,10 @@ import { readAvailablePhisProviderIds } from "@/lib/addons/capability-snapshot";
 import type { PhiGroupProviderId, PhiViewerGroupClaim } from "@/lib/authorization";
 import { userDisplayNameSql } from "@/db/user-profiles";
 import { bumpPhiAuthorizationRevision, listPhiTeamMemberUserIds } from "@/db/ladder-grants.mts";
-import { getPool, withTransaction } from "@/lib/db";
+import { getPool, withTransaction, withTransactionOn } from "@/lib/db";
 import {
   PHI_CORE_GROUP_PROVIDER_ID,
+  PhiGroupMembershipFlags,
   PhiSiteGroupFlags,
   normalizePhiGroupMembershipFlags,
   normalizePhiSiteGroupFlags,
@@ -143,6 +144,13 @@ export async function listSiteGroupsForUser(siteId: number, userId: number) {
     const membershipFlags = byIdentity.get(`${group.providerId}\u0000${group.key}`);
     return membershipFlags == null ? [] : [{ ...group, membershipFlags }];
   });
+}
+
+/** Whether this person manages a group in service of one of these kinds (a Project's creator, say). */
+export async function managesSiteGroupOfKinds(siteId: number, userId: number, kinds: readonly number[]) {
+  return (await listSiteGroupsForUser(siteId, userId)).some((group) =>
+    kinds.includes(group.kind) &&
+    (group.membershipFlags & PhiGroupMembershipFlags.Manager) === PhiGroupMembershipFlags.Manager);
 }
 
 export type SiteGroupMemberRecord = {
@@ -308,11 +316,14 @@ export async function countSiteGroupMembers(siteId: number, groupId: number) {
  * Creates one of Core's own groups. `kind` is the caller's to have checked (`readPhiSiteGroupKind`) and who
  * may create which kind is the route's question; it is never changed afterwards.
  */
-export async function createLocalSiteGroup(input: { siteId: number; key: string; name: string; kind: PhiSiteGroupKindValue }) {
+export async function createLocalSiteGroup(
+  input: { siteId: number; key: string; name: string; kind: PhiSiteGroupKindValue },
+  db?: DbQueryable,
+) {
   const key = normalizeGroupKey(input.key);
   const name = input.name.trim();
   if (!name) throw new Error("Site group name is required.");
-  const { rows } = await getPool().query<SiteGroupRow>(
+  const { rows } = await (db ?? getPool()).query<SiteGroupRow>(
     `INSERT INTO phis.site_groups (site_id, provider_id, key, name, kind)
      VALUES ($1, $2, $3, $4, $5)
      RETURNING id, site_id, provider_id, key, name, kind, flags, retired_at`,
@@ -435,6 +446,20 @@ export async function setSiteGroupFlags(siteId: number, groupId: number, flags: 
   return rows[0] ? mapGroup(rows[0]) : null;
 }
 
+/**
+ * Renames one of Core's own groups. Its key stays: policies, Spaces and seeds find the group by it, and the
+ * name is only what people read. A group of a provider or an Add-on is renamed at its source (null).
+ */
+export async function renameLocalSiteGroup(siteId: number, groupId: number, name: string) {
+  const { rows } = await getPool().query<SiteGroupRow>(
+    `UPDATE phis.site_groups SET name = $3, updated_at = NOW()
+     WHERE site_id = $1 AND id = $2 AND provider_id = $4
+     RETURNING id, site_id, provider_id, key, name, kind, flags, retired_at`,
+    [siteId, groupId, name, PHI_CORE_GROUP_PROVIDER_ID],
+  );
+  return rows[0] ? mapGroup(rows[0]) : null;
+}
+
 /** A membership write the rows refuse, as opposed to one that failed: the routes answer it with a 409. */
 export class SiteGroupMembershipRefusedError extends Error {}
 
@@ -481,9 +506,10 @@ export async function setLocalSiteGroupMembership(input: {
   membershipFlags: number;
   /** Defaults to Core's own groups, which is every caller but the Add-on capability. */
   providerId?: string;
-}): Promise<SiteGroupMembershipWriteResult> {
+}, db?: PoolClient): Promise<SiteGroupMembershipWriteResult> {
   const flags = normalizePhiGroupMembershipFlags(input.membershipFlags);
-  return withTransaction(async (client) => {
+  // Inside the caller's transaction where one is given (an accepted invitation joins with its claim).
+  return withTransactionOn(db, async (client) => {
     const before = await readEffectiveGroupFlagsWithDb(client, input.siteId, input.userId);
     const bindingKey = `local:${input.groupId}:${input.userId}`;
     const result = await client.query(

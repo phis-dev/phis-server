@@ -2,14 +2,14 @@ import type { NextRequest } from "next/server";
 import { NextResponse } from "next/server";
 
 import {
-  readEffectiveGroupMembershipFlags,
   removeLocalSiteGroupMembership,
   setLocalSiteGroupMembership,
 } from "@/db/site-groups";
 import { readPhiGroupMembershipFlags } from "@/lib/constants/site-groups";
 import {
-  canWriteSiteGroupMembership,
+  authorizeSiteGroupMembershipWrite,
   requireSiteGroupManagerApiContext,
+  requireSiteGroupRemovalApiContext,
 } from "@/lib/guards/site-group-api";
 
 function parseId(value: string) {
@@ -17,15 +17,10 @@ function parseId(value: string) {
   return Number.isSafeInteger(id) && id > 0 ? id : null;
 }
 
-const FORBIDDEN_MANAGER_WRITE = {
-  error: "manager_level_forbidden",
-  message: "Only a maintainer or admin may grant or revoke the Manager level.",
-} as const;
-
 /*
- * Two authorities share these routes. Maintainer and Admin administer any group at any level; a group's
- * own Manager administers Author, Editor and Member in that group only. The group id is parsed before the
- * guard runs because the guard's decision depends on it.
+ * The same rules as `/api/site/groups` (`decideSiteGroupMembershipWrite`): by the group's kind, a Team's
+ * members are the Admin's and its Manager's, a Company's or Project's also the Maintainer's. The group id is
+ * parsed before the guard runs because the guard's decision depends on it.
  */
 export async function PUT(
   request: NextRequest,
@@ -42,10 +37,8 @@ export async function PUT(
   const guarded = await requireSiteGroupManagerApiContext(request, groupId);
   if (guarded.error) return guarded.error;
   const siteId = guarded.context!.site!.id;
-  const current = await readEffectiveGroupMembershipFlags(siteId, groupId, userId);
-  if (!canWriteSiteGroupMembership(guarded.context!.authority, { next, current })) {
-    return NextResponse.json(FORBIDDEN_MANAGER_WRITE, { status: 403 });
-  }
+  const { refusal } = await authorizeSiteGroupMembershipWrite(guarded.context!, { groupId, targetUserId: userId, next });
+  if (refusal) return refusal;
   try {
     const membership = await setLocalSiteGroupMembership({
       siteId,
@@ -72,14 +65,12 @@ export async function DELETE(
   if (!groupId || !userId) {
     return NextResponse.json({ error: "invalid_membership" }, { status: 400 });
   }
-  const guarded = await requireSiteGroupManagerApiContext(request, groupId);
+  const guarded = await requireSiteGroupRemovalApiContext(request, groupId, userId);
   if (guarded.error) return guarded.error;
   const siteId = guarded.context!.site!.id;
   // Removing a Manager is a demotion, so it is closed to a Manager for the same reason granting is.
-  const current = await readEffectiveGroupMembershipFlags(siteId, groupId, userId);
-  if (!canWriteSiteGroupMembership(guarded.context!.authority, { current })) {
-    return NextResponse.json(FORBIDDEN_MANAGER_WRITE, { status: 403 });
-  }
+  const { refusal } = await authorizeSiteGroupMembershipWrite(guarded.context!, { groupId, targetUserId: userId });
+  if (refusal) return refusal;
   const membership = await removeLocalSiteGroupMembership({ siteId, groupId, userId });
   return NextResponse.json({ membership });
 }

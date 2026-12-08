@@ -7,8 +7,7 @@ import {
   listSupportForwardTargets,
   SupportForwardError,
 } from "@/lib/support-forwarding";
-import { readSupportTicketReach } from "@/lib/support-reach";
-import { supportTicketWithinReach } from "@/db/support";
+import { refuseSupportTicketWork } from "@/lib/support-ticket-access";
 
 export const dynamic = "force-dynamic";
 
@@ -53,9 +52,10 @@ export async function POST(request: NextRequest) {
   if (ticketId == null || !target) {
     return NextResponse.json({ error: "A forward needs a ticket and a target." }, { status: 400 });
   }
-  // A ticket outside the reader's queues answers as one that is not there (`lib/support-reach.ts`).
-  if (!(await supportTicketWithinReach(site.id, ticketId, readSupportTicketReach(context)))) {
-    return NextResponse.json({ error: "Ticket not found." }, { status: 404 });
+  // Out of reach answers 404; working a ticket needs Editor in its queue (`lib/support-reach.ts`).
+  const refused = await refuseSupportTicketWork(site.id, ticketId, context);
+  if (refused) {
+    return refused;
   }
   const title = normalizeString(body.title);
   if (title.length > 200) {

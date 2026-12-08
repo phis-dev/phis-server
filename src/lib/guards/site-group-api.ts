@@ -2,26 +2,74 @@ import "server-only";
 
 import { NextRequest, NextResponse } from "next/server";
 
-import { readEffectiveGroupMembershipFlags } from "@/db/site-groups";
+import { PhiSiteGroupKind, readPhiSiteGroupKind } from "@phis/contracts/site-groups";
+
+import { isPhiSiteStaff } from "@/db/ladder-grants.mts";
+import {
+  createLocalSiteGroup,
+  getSiteGroupById,
+  managesSiteGroupOfKinds,
+  readEffectiveGroupMembershipFlags,
+  setLocalSiteGroupMembership,
+} from "@/db/site-groups";
+import { getPool, withTransaction } from "@/lib/db";
+import { logRuntimeEvent } from "@/lib/log";
 import { PhiGroupMembershipFlags } from "@/lib/constants/site-groups";
-import { canPhiViewerAccess, PHI_ACCESS_SITE_MAINTENANCE } from "@/lib/authorization";
+import {
+  canPhiViewerAccess,
+  PHI_ACCESS_SITE_ADMIN,
+  PHI_ACCESS_SITE_MAINTENANCE,
+} from "@/lib/authorization";
 import { requireSiteAuthenticatedApiContext, type SiteAdminApiContext } from "@/lib/guards/site-admin-api";
 
+/**
+ * What one actor is to one group (GROUPS_AND_STORAGE.md, "Who administers a group").
+ *
+ * The group's kind decides what each authority means. A Team carries rights, so its members are the Admin's
+ * and the Team Manager's to administer, and a Maintainer only creates, renames and retires it. A Company or a
+ * Project carries none, and a Maintainer administers it as before. The decisions below read this once per
+ * request; the guards only establish it.
+ */
 export type SiteGroupApiAuthority = {
-  /** Maintainer or Admin: authority over every group, including the Manager level itself. */
+  /** Maintainer or Admin. */
   siteWide: boolean;
-  /** The actor's own effective level in this group. */
+  /** The Site Admin. */
+  admin: boolean;
+  /**
+   * The actor's level in this group for reading: Manager for Maintainer and Admin, who read every group as
+   * its administration does, else their own.
+   */
   membershipFlags: number;
+  /** The actor's own effective level in this group, never raised by a Site role. */
+  ownFlags: number;
+  /** The group's kind (`PhiSiteGroupKind`); null where no such group exists on the Site. */
+  kind: number | null;
 };
 
 export type SiteGroupApiContext = SiteAdminApiContext & { authority: SiteGroupApiAuthority };
 
+type Subject = Pick<NonNullable<SiteAdminApiContext["siteRole"]>, "roleClaims" | "groupClaims">;
+
+function subjectOf(siteRole: Subject | null | undefined) {
+  return { authenticated: true, roleClaims: siteRole?.roleClaims ?? [], groupClaims: siteRole?.groupClaims ?? [] };
+}
+
+/** Whether the actor is Maintainer or Admin, and whether Admin. */
+export function readSiteGroupSiteRoles(siteRole: Subject | null | undefined) {
+  const subject = subjectOf(siteRole);
+  return {
+    siteWide: canPhiViewerAccess(subject, PHI_ACCESS_SITE_MAINTENANCE),
+    admin: canPhiViewerAccess(subject, PHI_ACCESS_SITE_ADMIN),
+  };
+}
+
+const isManager = (flags: number) =>
+  (flags & PhiGroupMembershipFlags.Manager) === PhiGroupMembershipFlags.Manager;
+
 /**
- * Authorizes finding people to put in a group.
- *
- * Not tied to one group, because the candidates never were: they are the Site's members either way, and
- * a `groupId` would only have dressed an unchanged list as a per-group one. What it does require is
- * that the actor manages some group at all -- someone with no group to run has no one to look for.
+ * Authorizes finding people to put in a group, before the group is known: someone who manages no group has
+ * no one to look for. Which people a search then answers is the group's kind's question
+ * (`siteGroupCandidateScope`).
  */
 export async function requireSiteGroupManagerAnywhereApiContext(
   request: NextRequest,
@@ -30,15 +78,8 @@ export async function requireSiteGroupManagerAnywhereApiContext(
   if (guarded.error || !guarded.context) return { context: null, error: guarded.error };
 
   const context = guarded.context;
-  const groupClaims = context.siteRole?.groupClaims ?? [];
-  const siteWide = canPhiViewerAccess({
-    authenticated: true,
-    roleClaims: context.siteRole?.roleClaims ?? [],
-    groupClaims,
-  }, PHI_ACCESS_SITE_MAINTENANCE);
-  const managesSomething = siteWide || groupClaims.some((claim) =>
-    (claim.flags & PhiGroupMembershipFlags.Manager) === PhiGroupMembershipFlags.Manager);
-
+  const { siteWide, admin } = readSiteGroupSiteRoles(context.siteRole);
+  const managesSomething = siteWide || (context.siteRole?.groupClaims ?? []).some((claim) => isManager(claim.flags));
   if (!managesSomething) {
     return {
       context: null,
@@ -50,7 +91,10 @@ export async function requireSiteGroupManagerAnywhereApiContext(
   }
 
   return {
-    context: { ...context, authority: { siteWide, membershipFlags: PhiGroupMembershipFlags.Manager } },
+    context: {
+      ...context,
+      authority: { siteWide, admin, membershipFlags: PhiGroupMembershipFlags.Manager, ownFlags: 0, kind: null },
+    },
     error: null,
   };
 }
@@ -71,12 +115,9 @@ export async function requireSiteGroupMemberApiContext(
 }
 
 /**
- * Authorizes a group administration request.
- *
- * Two authorities reach the same routes and they are not the same authority. Maintainer and Admin
- * administer any group, including who is a Manager. A group's own Manager administers that group and
- * nothing above their own level -- what they may write is decided per operation by the caller, because
- * only the caller knows which level a request is trying to set.
+ * Authorizes a group administration request: Maintainer and Admin, or the group's own Manager. What each of
+ * them may then write is decided per operation (`decideSiteGroupMembershipWrite`, `siteGroupAbilities`),
+ * because it depends on the group's kind and on the level a request is trying to set.
  */
 export async function requireSiteGroupManagerApiContext(
   request: NextRequest,
@@ -94,21 +135,18 @@ async function authorizeSiteGroupRequest(
   if (guarded.error || !guarded.context) return { context: null, error: guarded.error };
 
   const context = guarded.context;
-  const siteWide = canPhiViewerAccess({
-    authenticated: true,
-    roleClaims: context.siteRole?.roleClaims ?? [],
-    groupClaims: context.siteRole?.groupClaims ?? [],
-  }, PHI_ACCESS_SITE_MAINTENANCE);
-
-  const membershipFlags = siteWide
-    ? PhiGroupMembershipFlags.Manager
-    : await readEffectiveGroupMembershipFlags(
+  const { siteWide, admin } = readSiteGroupSiteRoles(context.siteRole);
+  const group = await getSiteGroupById(context.site!.id, groupId);
+  const ownFlags = group
+    ? await readEffectiveGroupMembershipFlags(
       context.site!.id,
       groupId,
       context.session!.userId,
       // The actor's own claims, which the guard above has just read.
       context.siteRole?.groupClaims,
-    );
+    )
+    : 0;
+  const membershipFlags = siteWide ? PhiGroupMembershipFlags.Manager : ownFlags;
 
   if (!siteWide && (membershipFlags & requiredLevel) !== requiredLevel) {
     return {
@@ -124,22 +162,248 @@ async function authorizeSiteGroupRequest(
     };
   }
 
-  return { context: { ...context, authority: { siteWide, membershipFlags } }, error: null };
+  return {
+    context: { ...context, authority: { siteWide, admin, membershipFlags, ownFlags, kind: group?.kind ?? null } },
+    error: null,
+  };
 }
 
 /**
- * Whether this actor may write this membership level.
+ * Whether this actor may write this membership level, by the cumulative-level rule alone.
  *
- * The levels are cumulative, so a Manager who could set or clear the Manager bit would be granting or
- * revoking their own authority. Both the level being written and the level already on the row are
- * checked: demoting or removing a Manager is a demotion just as much as never appointing one.
+ * A Manager who could set or clear the Manager bit would be granting or revoking their own authority, so
+ * both the level being written and the level already on the row are checked: demoting or removing a
+ * Manager is a demotion just as much as never appointing one. The kind's rules come on top of it
+ * (`decideSiteGroupMembershipWrite`).
  */
 export function canWriteSiteGroupMembership(
-  authority: SiteGroupApiAuthority,
+  authority: Pick<SiteGroupApiAuthority, "siteWide" | "membershipFlags">,
   levels: { next?: number; current: number },
 ) {
   if (authority.siteWide) return true;
-  const touchesManager = (levels.current & PhiGroupMembershipFlags.Manager) === PhiGroupMembershipFlags.Manager ||
-    ((levels.next ?? 0) & PhiGroupMembershipFlags.Manager) === PhiGroupMembershipFlags.Manager;
-  return !touchesManager;
+  return !isManager(levels.current) && !isManager(levels.next ?? 0);
+}
+
+export type SiteGroupDecision =
+  | { allowed: true }
+  | { allowed: false; error: string; message: string };
+
+const refuse = (error: string, message: string): SiteGroupDecision => ({ allowed: false, error, message });
+
+/**
+ * Whether this actor may write (`next`) or remove (`next` absent) one person's membership in one group.
+ *
+ * A Team: nobody adds or changes themselves, though everybody may leave (a Team Manager too). The Admin
+ * writes anything else. The Team's Manager writes levels up to Editor, never a Manager's row, and admits only
+ * Staff accounts (`targetIsStaff`, asked where a person is not yet in the Team) -- a customer's account
+ * enters a Team through the Admin or an approved invitation. A Maintainer administers no Team's members.
+ *
+ * A Company or a Project: Maintainer and Admin write any level, the group's Manager anything below Manager.
+ */
+export function decideSiteGroupMembershipWrite(
+  authority: SiteGroupApiAuthority,
+  input: { actorUserId: number; targetUserId: number; current: number; next?: number; targetIsStaff?: boolean },
+): SiteGroupDecision {
+  const removal = input.next === undefined;
+  if (authority.kind === PhiSiteGroupKind.Team) {
+    if (input.actorUserId === input.targetUserId) {
+      return removal && input.current !== 0
+        ? { allowed: true }
+        : refuse("self", "Nobody adds themselves to a Team or changes their own level in it.");
+    }
+    if (authority.admin) return { allowed: true };
+    if (!isManager(authority.ownFlags)) {
+      return refuse("team_members_admin_only", "A Team's members are administered by the Admin and the Team's Manager.");
+    }
+    if (isManager(input.current) || isManager(input.next ?? 0)) {
+      return refuse("manager_level_forbidden", "Only the Admin appoints or removes a Team's Manager.");
+    }
+    if (!removal && input.current === 0 && input.targetIsStaff !== true) {
+      return refuse("not_staff", "A Team's Manager admits Staff accounts only; invite the person instead.");
+    }
+    return { allowed: true };
+  }
+  if (!canWriteSiteGroupMembership(authority, input)) {
+    return refuse("manager_level_forbidden", "Only a maintainer or admin may grant or revoke the Manager level.");
+  }
+  return { allowed: true };
+}
+
+export type SiteGroupAbilities = {
+  /** Add, change and remove members (`PUT`/`DELETE`). */
+  members: boolean;
+  /** Invite by e-mail address (Teams only). */
+  invite: boolean;
+  rename: boolean;
+  retire: boolean;
+  reactivate: boolean;
+  /** The display and conversation flags. */
+  flags: boolean;
+};
+
+/**
+ * What this actor may do with one group, by its kind; what `GET /api/site/groups?groupId=` reports as `can`
+ * and what the routes enforce. `local` is whether Core owns the group (only those are renamed and retired
+ * here), `carriesGrants` whether a Team carries Core roles or ladder grants: putting such a Team back in
+ * service is the Admin's alone, because it gives those rights back.
+ */
+export function siteGroupAbilities(
+  authority: SiteGroupApiAuthority,
+  group: { local: boolean; retired: boolean; carriesGrants: boolean },
+): SiteGroupAbilities {
+  const manager = isManager(authority.ownFlags);
+  if (authority.kind === PhiSiteGroupKind.Team) {
+    const runs = authority.admin || manager;
+    return {
+      members: runs,
+      invite: runs && !group.retired,
+      rename: authority.siteWide && group.local,
+      retire: authority.siteWide && group.local && !group.retired,
+      reactivate: group.local && group.retired && (authority.admin || (authority.siteWide && !group.carriesGrants)),
+      flags: runs,
+    };
+  }
+  const runs = authority.siteWide || manager;
+  return {
+    members: runs,
+    invite: false,
+    rename: runs && group.local,
+    retire: runs && group.local && !group.retired,
+    reactivate: authority.siteWide && group.local && group.retired,
+    flags: runs,
+  };
+}
+
+/**
+ * Whom a search for people to put into a group answers (`GET /api/site/groups/candidates`):
+ *
+ * - `all`: every member of the Site -- Maintainer and Admin for a Company or Project, the Admin for a Team.
+ * - `staff`: Staff accounts only -- a Team's Manager, who admits nobody else.
+ * - `contacts`: a Company's or Project's Manager, who does not walk the Site's members: people who already
+ *   share a group with them, and the member whose e-mail address is the query exactly.
+ * - null: nobody -- a Maintainer has no members to add to a Team.
+ */
+export function siteGroupCandidateScope(authority: SiteGroupApiAuthority): "all" | "staff" | "contacts" | null {
+  const manager = isManager(authority.ownFlags);
+  if (authority.kind === PhiSiteGroupKind.Team) {
+    if (authority.admin) return "all";
+    return manager ? "staff" : null;
+  }
+  if (authority.siteWide) return "all";
+  return manager ? "contacts" : null;
+}
+
+/**
+ * Who creates a group of which kind: a Team or a Company is Site administration (Maintainer and Admin; an
+ * Add-on makes Companies through `groups:v1`), a Project is also made by whoever manages a Team or a Project
+ * -- `managesTeamOrProject`, which the caller reads -- and that creator becomes the new Project's Manager.
+ */
+export function decideSiteGroupCreation(
+  actor: { siteWide: boolean; managesTeamOrProject: boolean },
+  kind: number,
+): { allowed: boolean; creatorBecomesManager: boolean } {
+  if (actor.siteWide) return { allowed: true, creatorBecomesManager: false };
+  if (kind === PhiSiteGroupKind.Project && actor.managesTeamOrProject) {
+    return { allowed: true, creatorBecomesManager: true };
+  }
+  return { allowed: false, creatorBecomesManager: false };
+}
+
+export function siteGroupRefusal(decision: Extract<SiteGroupDecision, { allowed: false }>) {
+  return NextResponse.json({ error: decision.error, message: decision.message }, { status: 403 });
+}
+
+/**
+ * The membership write a guarded request asks for, decided: null where it may go ahead, else the refusal to
+ * answer with. Reads the target's current level, and for a Team Manager admitting somebody new whether that
+ * person is Staff. Shared by `/api/site/groups` and `/api/v1/groups/{id}/members/{userId}`.
+ */
+export async function authorizeSiteGroupMembershipWrite(
+  context: SiteGroupApiContext,
+  input: { groupId: number; targetUserId: number; next?: number },
+): Promise<{ refusal: NextResponse | null; current: number }> {
+  const siteId = context.site!.id;
+  const current = await readEffectiveGroupMembershipFlags(siteId, input.groupId, input.targetUserId);
+  const asksStaff = context.authority.kind === PhiSiteGroupKind.Team && input.next !== undefined && current === 0
+    && !context.authority.admin && input.targetUserId !== context.session!.userId;
+  const decision = decideSiteGroupMembershipWrite(context.authority, {
+    actorUserId: context.session!.userId,
+    targetUserId: input.targetUserId,
+    current,
+    next: input.next,
+    targetIsStaff: asksStaff ? await isPhiSiteStaff(getPool(), siteId, input.targetUserId) : undefined,
+  });
+  return { refusal: decision.allowed ? null : siteGroupRefusal(decision), current };
+}
+
+/**
+ * The guard a membership removal needs: the group's Manager authority, or -- for somebody leaving a Team --
+ * only standing in it.
+ */
+export async function requireSiteGroupRemovalApiContext(request: NextRequest, groupId: number, targetUserId: number) {
+  const member = await requireSiteGroupMemberApiContext(request, groupId);
+  if (member.error || !member.context) return member;
+  const leaving = member.context.authority.kind === PhiSiteGroupKind.Team
+    && member.context.session!.userId === targetUserId
+    && member.context.authority.ownFlags !== 0;
+  if (leaving || member.context.authority.siteWide || isManager(member.context.authority.ownFlags)) return member;
+  return {
+    context: null,
+    error: NextResponse.json({ error: "Group manager, maintainer, or admin authority required." }, { status: 403 }),
+  };
+}
+
+/**
+ * Creates a group from a session request: `{ key, name, kind }`, kind fixed from now on. Who creates which
+ * kind is `decideSiteGroupCreation`'s; a Project made by a Team's or Project's Manager names its creator its
+ * Manager in the same transaction, since nobody else would run it. Shared by `POST /api/site/groups` and
+ * `POST /api/v1/groups`; answers 201 `{ group }`.
+ */
+export async function createSiteGroupForRequest(request: NextRequest): Promise<NextResponse> {
+  const guarded = await requireSiteAuthenticatedApiContext(request);
+  if (guarded.error) return guarded.error;
+  const { site, session, siteRole } = guarded.context;
+  const body = await request.json().catch(() => null) as { key?: unknown; name?: unknown; kind?: unknown } | null;
+  const kind = readPhiSiteGroupKind(body?.kind);
+  if (typeof body?.key !== "string" || typeof body?.name !== "string" || kind === null) {
+    return NextResponse.json({ error: "invalid_group" }, { status: 400 });
+  }
+  const { siteWide } = readSiteGroupSiteRoles(siteRole);
+  const decision = decideSiteGroupCreation({
+    siteWide,
+    managesTeamOrProject: !siteWide && kind === PhiSiteGroupKind.Project
+      && await managesSiteGroupOfKinds(site.id, session.userId, [PhiSiteGroupKind.Team, PhiSiteGroupKind.Project]),
+  }, kind);
+  if (!decision.allowed) {
+    return NextResponse.json({
+      error: "group_create_forbidden",
+      message: kind === PhiSiteGroupKind.Project
+        ? "A Project is created by a maintainer, an admin, or the Manager of a Team or Project."
+        : "Teams and Companies are created by a maintainer or admin.",
+    }, { status: 403 });
+  }
+  try {
+    const group = await withTransaction(async (client) => {
+      const created = await createLocalSiteGroup({ siteId: site.id, key: body.key as string, name: body.name as string, kind }, client);
+      if (decision.creatorBecomesManager) {
+        await setLocalSiteGroupMembership({
+          siteId: site.id, groupId: created.id, userId: session.userId, membershipFlags: PhiGroupMembershipFlags.Manager,
+        }, client);
+      }
+      return created;
+    });
+    logRuntimeEvent("info", "site.groups.created", {
+      siteKey: site.key,
+      userId: session.userId,
+      method: request.method,
+      path: request.nextUrl.pathname,
+      meta: { groupId: group.id, key: group.key, kind, creatorIsManager: decision.creatorBecomesManager },
+    });
+    return NextResponse.json({ group }, { status: 201 });
+  } catch (error) {
+    return NextResponse.json({
+      error: "group_create_failed",
+      message: error instanceof Error ? error.message : "Group creation failed.",
+    }, { status: 400 });
+  }
 }

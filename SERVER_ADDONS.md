@@ -1685,6 +1685,10 @@ group's kind never changes. `addMember` also refuses a user who
 is not an active member of the Site: a membership disabled on the Site, or an account disabled
 everywhere, counts as none.
 
+`addMember` and `removeMember` also admit, without `requires`, the **Manager of the Add-on's own Company
+group** being written (a vendor's contact naming colleagues): below Manager, never a row at Manager and
+never their own. Creating, retiring and appointing a Manager stay with `requires`.
+
 **Ownership bounds the rest.** A group made here carries the Add-on's id as its provider, and every
 write checks that before it writes: group ids are integers out of one table, so without that check an
 Add-on could administer Core's groups and another Add-on's by guessing a number. Membership rows carry

@@ -55,6 +55,7 @@ import {
 } from "@/lib/constants/threads";
 import { PHIS_RESOURCE_LINK_THREAD_JOINS_SQL } from "@/db/resource-link-sql";
 import { recordSupportTicketMessageWithDb } from "@/db/support-ticket-ladder";
+import { supportQueueLevelSql, SUPPORT_WORKING_QUEUE_LEVEL } from "@/lib/support-reach";
 
 type DbQueryable = Pick<PoolClient, "query">;
 
@@ -1420,6 +1421,27 @@ export async function createThread(input: CreateThreadInput): Promise<PhisThread
  * thread as it stands rather than writing a second message, which is what a webhook delivered twice
  * needs.
  */
+/**
+ * A ticket's queue members answer it from Editor on (`lib/support-reach.ts`): somebody who stands in the
+ * queue's group below Editor reads the conversation and does not write in it. The requester, an Admin or a
+ * Maintainer, and whoever reaches the conversation otherwise (a direct participant) are not asked; a ticket in
+ * triage has no queue and is answered with the Supporter role as before.
+ */
+async function assertSupportAnswerLevel(db: DbQueryable, siteId: number, threadId: number, userId: number) {
+  const { rows } = await db.query<{ requester_user_id: number | null; level: number | null }>(
+    `SELECT ticket.requester_user_id,
+            CASE WHEN ticket.queue_id IS NULL THEN NULL ELSE ${supportQueueLevelSql("ticket.queue_id", "$3")} END AS level
+     FROM phis.support_tickets ticket
+     WHERE ticket.site_id = $1 AND ticket.thread_id = $2`,
+    [siteId, threadId, userId],
+  );
+  const ticket = rows[0];
+  const level = ticket?.level ?? 0;
+  if (!ticket || ticket.requester_user_id === userId || level === 0 || level >= SUPPORT_WORKING_QUEUE_LEVEL) return;
+  if ((await readCoreRoleFlags(db, siteId, userId) & (PhiBaseRole.Admin | PhiBaseRole.Maintainer)) !== 0) return;
+  throw new PhisThreadError("Answering this ticket needs Editor in its queue.");
+}
+
 export async function addThreadMessage(input: AddThreadMessageInput): Promise<PhisThreadDetail | null> {
   const pool = getPool();
   const providerId = input.reader.kind === "provider" ? input.reader.providerId : null;
@@ -1452,6 +1474,9 @@ export async function addThreadMessage(input: AddThreadMessageInput): Promise<Ph
     }
 
     const authorUserId = input.reader.kind === "user" ? input.reader.userId : null;
+    if (thread.kind === PhisThreadKind.Support && authorUserId != null) {
+      await assertSupportAnswerLevel(client, input.siteId, input.threadId, authorUserId);
+    }
 
     const asked = normalizeMessageFlags(input.messageFlags, {
       isStaff,

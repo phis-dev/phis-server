@@ -1,35 +1,78 @@
 import { NextRequest, NextResponse } from "next/server";
 
+import { PhiSiteGroupKind } from "@phis/contracts/site-groups";
+
 import { searchSiteGroupMemberCandidates } from "@/db/user-admin";
-import { requireSiteGroupManagerAnywhereApiContext } from "@/lib/guards/site-group-api";
+import {
+  requireSiteGroupManagerAnywhereApiContext,
+  requireSiteGroupManagerApiContext,
+  siteGroupCandidateScope,
+} from "@/lib/guards/site-group-api";
+import { parseStrictPositiveInt } from "@/lib/helpers/request";
 
 export const dynamic = "force-dynamic";
 
 /*
- * People a Manager may name as a member of their group.
+ * People a group's administration may name as a member of that group.
  *
  * The Site's user list is Maintainer-only, and rightly so -- but a Manager who cannot find a colleague
- * cannot run their group, and the level would be half a level. This is the narrow middle: open to
- * anyone who manages some group, matched on name or address, capped, and answering with the name and
- * company rather than the address that may have been searched by.
- *
- * `groupId` is optional and names the group the answer is about: each row then says whether that person
- * is already in it, which is what decides whether naming them adds a member or changes a level. It is
- * not an authority parameter -- what a Manager may see of the Site's people does not change with it.
+ * cannot run their group. Which people the search answers depends on the group (`groupId`), by its kind
+ * (`siteGroupCandidateScope`): for a Team its Manager finds Staff accounts and the Admin anybody; for a
+ * Company or Project Maintainer and Admin find every member, while the group's Manager finds only people who
+ * already share a group with them, and the member whose e-mail address the query is exactly -- a vendor's
+ * contact names colleagues, they do not walk the Site's customers. Matched on name or address, capped, and
+ * answering with the name and company rather than the address that may have been searched by. Each row says
+ * whether that person is already in the group, which decides whether naming them adds a member or changes a
+ * level. Without `groupId` only Maintainer and Admin search, every member.
+ */
+/**
+ * People to add to a group, `?groupId=&q=&limit=`: `{ rows: [{ userId, displayName, companyName, member }] }`,
+ * scoped by the group's kind (`siteGroupCandidateScope`): a Team's Manager finds Staff accounts, a Company's or
+ * Project's Manager their contacts and an exact address, Maintainer and Admin everybody (a Maintainer nobody
+ * for a Team). Without `groupId` only Maintainer and Admin.
  */
 export async function GET(request: NextRequest) {
-  const guarded = await requireSiteGroupManagerAnywhereApiContext(request);
-  if (guarded.error) return guarded.error;
-
-  const query = (request.nextUrl.searchParams.get("q") ?? "").trim();
+  const groupId = parseStrictPositiveInt(request.nextUrl.searchParams.get("groupId"));
+  const query = (request.nextUrl.searchParams.get("q") ?? "").trim().slice(0, 200);
   const limit = Number.parseInt(request.nextUrl.searchParams.get("limit") ?? "", 10);
-  const groupId = Number.parseInt(request.nextUrl.searchParams.get("groupId") ?? "", 10);
+
+  if (groupId == null) {
+    const guarded = await requireSiteGroupManagerAnywhereApiContext(request);
+    if (guarded.error) return guarded.error;
+    if (!guarded.context!.authority.siteWide) {
+      return NextResponse.json({ error: "groupId is required." }, { status: 400 });
+    }
+    return NextResponse.json({
+      rows: await searchSiteGroupMemberCandidates({
+        siteId: guarded.context!.site!.id,
+        query,
+        limit: Number.isSafeInteger(limit) ? limit : undefined,
+      }),
+    });
+  }
+
+  const guarded = await requireSiteGroupManagerApiContext(request, groupId);
+  if (guarded.error) return guarded.error;
+  const authority = guarded.context!.authority;
+  if (authority.kind === null) return NextResponse.json({ error: "group_not_found" }, { status: 404 });
+  const scope = siteGroupCandidateScope(authority);
+  if (scope === null) {
+    return NextResponse.json({
+      error: "team_members_admin_only",
+      message: "A Team's members are administered by the Admin and the Team's Manager.",
+    }, { status: 403 });
+  }
+  const actorUserId = guarded.context!.session!.userId;
   return NextResponse.json({
     rows: await searchSiteGroupMemberCandidates({
       siteId: guarded.context!.site!.id,
       query,
       limit: Number.isSafeInteger(limit) ? limit : undefined,
-      groupId: Number.isSafeInteger(groupId) && groupId > 0 ? groupId : null,
+      groupId,
+      scope,
+      actorUserId,
+      // Nobody adds themselves to a Team.
+      excludeUserId: authority.kind === PhiSiteGroupKind.Team ? actorUserId : null,
     }),
   });
 }

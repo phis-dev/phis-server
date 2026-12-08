@@ -67,11 +67,16 @@ describe("A retired group grants nothing", () => {
 });
 
 describe("The way back", () => {
-  it("is Maintainer or Admin, because the level that would allow it is gone", async () => {
+  it("is Maintainer or Admin, because the level that would allow it is gone -- for a Team with grants the Admin", async () => {
     const route = await read("src/app/api/site/groups/route.ts");
     const patch = /export async function PATCH[\s\S]*?\n\}\n/u.exec(route)![0];
-    expect(patch).toMatch(/if \(!retired && !guarded\.context!\.authority\.siteWide\)/u);
+    expect(patch).toMatch(/if \(!retired && !can\.reactivate/u);
     expect(patch).toMatch(/error: "reactivate_forbidden"/u);
+    expect(patch).toMatch(/error: "reactivate_admin_only"/u);
+    // The rule itself (`siteGroupAbilities`) is asserted in site-group-api.test.ts.
+    const guard = await read("src/lib/guards/site-group-api.ts");
+    expect(guard).toMatch(/reactivate: group\.local && group\.retired && \(authority\.admin \|\| \(authority\.siteWide && !group\.carriesGrants\)\)/u);
+    expect(guard).toMatch(/reactivate: authority\.siteWide && group\.local && group\.retired/u);
   });
 
   it("lists retired groups only where they can be acted on", async () => {

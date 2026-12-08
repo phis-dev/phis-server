@@ -71,10 +71,15 @@ describe("GET /api/site/members", () => {
     expect((await ask("?q=ada")).status).toBe(200);
   });
 
-  it("refuses a Staff account that is only Author or Member on a ladder", async () => {
-    mocks.actor.mockResolvedValue(actor(PhiBaseRole.Staff, [{ ladder: "@acme/licences", level: 3, duties: 1 }]));
+  it("refuses a Staff account that is only Author or Member on a ladder, without a duty", async () => {
+    mocks.actor.mockResolvedValue(actor(PhiBaseRole.Staff, [{ ladder: "@acme/licences", level: 3, duties: 0 }]));
     expect((await ask("?q=ada")).status).toBe(403);
     expect(mocks.search).not.toHaveBeenCalled();
+  });
+
+  it("answers a Member who holds a duty on a ladder (a curator admitting a vendor names its contact)", async () => {
+    mocks.actor.mockResolvedValue(actor(PhiBaseRole.Staff, [{ ladder: "@acme/marketplace", level: 1, duties: 1 }]));
+    expect((await ask("?q=ada")).status).toBe(200);
   });
 
   it("refuses nobody signed in", async () => {

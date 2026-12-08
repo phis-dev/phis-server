@@ -10,11 +10,11 @@ vi.mock("@/lib/guards/site-admin-api", () => ({
     error: null,
   }),
 }));
-// Within reach: what is under test here is how the route reads its input, not whose ticket it is.
-vi.mock("@/lib/support-reach", () => ({ readSupportTicketReach: () => ({}) }));
+// Within reach and worked at Editor: what is under test here is how the route reads its input, not whose
+// ticket it is.
+vi.mock("@/lib/support-ticket-access", () => ({ refuseSupportTicketWork: async () => null }));
 vi.mock("@/db/support", () => ({
   applySupportTicketAssignmentAction: mocks.apply,
-  supportTicketWithinReach: async () => true,
 }));
 vi.mock("@/lib/log", () => ({ logRuntimeEvent: vi.fn() }));
 
