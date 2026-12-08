@@ -3,12 +3,12 @@ import { NextRequest, NextResponse } from "next/server";
 import { readPhisBillingSettings, savePhisBillingSettings } from "@/lib/billing/dunning";
 import { phisBillingErrorResponse } from "@/lib/billing/routes";
 import { PhisBillingError } from "@/lib/billing/validation";
-import { requireSiteBillingApiContext } from "@/lib/guards/site-admin-api";
+import { requireSiteAdminOnlyApiContext, requireSiteBillingApiContext } from "@/lib/guards/site-admin-api";
 
 export const dynamic = "force-dynamic";
 
 /**
- * "Billing settings" in Accounting, Admin and Accountant only (Core's own; no Add-on reads them): how
+ * "Billing settings" in Accounting, Admin and Accountant read, only Admin saves (Core's own; no Add-on reads them): how
  * invoices, credit notes and reminders reach their buyer unless the buyer or the issuer says otherwise, and
  * Core's dunning. Answers `{ delivery, dunning: { series, interestRate, flags, levels: [{ level, graceDays, fees,
  * delivery, flags }] }, missing, suggestions, version, updatedAt }`: `missing` what keeps the dunning from
@@ -31,7 +31,7 @@ export async function GET(request: NextRequest) {
  * breaks (a series that is no open one numbering reminders among them), `409` where somebody saved in between.
  */
 export async function PUT(request: NextRequest) {
-  const { context, error } = await requireSiteBillingApiContext(request);
+  const { context, error } = await requireSiteAdminOnlyApiContext(request);
   if (error) return error;
   try {
     const input = await request.json().catch(() => { throw new PhisBillingError("invalid_input", "The body is a JSON object."); });

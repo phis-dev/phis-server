@@ -3,7 +3,7 @@ import { NextRequest, NextResponse } from "next/server";
 import { listPhisBillingIssuers } from "@/lib/billing/capability";
 import { createPhisBillingSeries, listPhisBillingSeriesRecords } from "@/lib/billing/documents";
 import { phisBillingErrorResponse } from "@/lib/billing/routes";
-import { requireSiteBillingApiContext } from "@/lib/guards/site-admin-api";
+import { requireSiteAdminOnlyApiContext, requireSiteBillingApiContext } from "@/lib/guards/site-admin-api";
 import { readRequestBody } from "@/lib/helpers/request";
 
 export const dynamic = "force-dynamic";
@@ -25,7 +25,7 @@ export async function GET(request: NextRequest) {
  * with `{ series }`; `400` with the rule a field breaks, `409` where the key already has an open series.
  */
 export async function POST(request: NextRequest) {
-  const { context, error } = await requireSiteBillingApiContext(request);
+  const { context, error } = await requireSiteAdminOnlyApiContext(request);
   if (error) return error;
   const body = await readRequestBody(request);
   try {
