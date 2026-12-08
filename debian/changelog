@@ -1,3 +1,20 @@
+phis (0.12.0-1) unstable; urgency=medium
+
+  * Built on @phis/contracts 0.12: one role model. Areas come from the
+    contract registry, with the new staff area intra; accounting admits
+    Admin and Accountant only. Add-ons bring their own ladders (Member,
+    Author, Editor, Manager) and up to five duties; the Core checks area and
+    level before a handler runs. Add-on roles, impliedBy and roles:v1 are
+    gone; levels:v1 and phis grant replace them.
+  * Teams: site groups have a kind (Team, Company, Project); teams carry core
+    roles and ladder grants for their members, with invitations by email,
+    requests for Maintainer/Admin and no self-grants.
+  * Billing: dunning and delivery (email or paper, print list), preview,
+    owner from a parameter; billing settings and number series are the
+    Admin's.
+
+ -- Marius Schumacher <marius.schumacher@phisys.com>  Tue, 08 Dec 2026 14:50:00 +0000
+
 phis (0.11.1-1) unstable; urgency=medium
 
   * phis update reads @phis/ui's phis.testedWith from the whole manifest:
