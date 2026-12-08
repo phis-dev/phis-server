@@ -428,7 +428,7 @@ export async function testAuthInstallation(
 
   try {
     const discoveryUrl = new URL(
-      "/.well-known/openid-configuration",
+      ".well-known/openid-configuration",
       `${installation.issuer.replace(/\/+$/, "")}/`,
     );
     const discoveryResponse = await fetch(discoveryUrl, {

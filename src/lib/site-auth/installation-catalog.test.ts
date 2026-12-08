@@ -15,7 +15,9 @@ const {
   findAuthProviderCatalogEntry,
   normalizeAuthInstallationSecret,
   resolveAuthInstallationClientSecret,
+  testAuthInstallation,
 } = await import("./installation-catalog");
+const { readSiteAuthSecret } = await import("@/lib/site-auth/secret-store");
 
 const apple = findAuthProviderCatalogEntry("apple")!;
 const github = findAuthProviderCatalogEntry("github")!;
@@ -166,5 +168,31 @@ describe("an Apple installation", () => {
     );
     expect(secret.split(".")).toHaveLength(3);
     expect(resolveAuthInstallationClientSecret({ ...installation, providerKey: "google" }, "kept")).toBe("kept");
+  });
+});
+
+describe("testing an installation", () => {
+  it("asks for discovery below the issuer's path, as a Microsoft issuer has one", async () => {
+    // A leading slash would resolve against the host and ask login.microsoftonline.com/.well-known/..., a 404.
+    vi.mocked(readSiteAuthSecret).mockResolvedValue("secret");
+    const fetchMock = vi.fn().mockResolvedValue(new Response(JSON.stringify({
+      issuer: "https://login.microsoftonline.com/{tenantid}/v2.0",
+    }), { status: 200 }));
+    vi.stubGlobal("fetch", fetchMock);
+    try {
+      const result = await testAuthInstallation({
+        providerKey: "microsoft",
+        issuer: "https://login.microsoftonline.com/common/v2.0",
+        clientId: "client",
+        secretReference: "ref",
+        config: { tenant: "common" },
+      } as unknown as Parameters<typeof testAuthInstallation>[0]);
+      expect(String(fetchMock.mock.calls[0]![0])).toBe(
+        "https://login.microsoftonline.com/common/v2.0/.well-known/openid-configuration",
+      );
+      expect(result.status).toBe("ok");
+    } finally {
+      vi.unstubAllGlobals();
+    }
   });
 });
