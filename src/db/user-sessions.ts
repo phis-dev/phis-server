@@ -24,6 +24,7 @@ import {
 } from "@/lib/auth";
 import { toPhiIsoString } from "@/lib/helpers/timestamp";
 import { phiPrepared } from "@/lib/db-prepared";
+import { phiEffectiveCoreRoleFlagsSql } from "@/db/ladder-grants.mts";
 
 export type UserSessionRecord = {
   id: string;
@@ -175,7 +176,7 @@ export const PHI_SESSION_ROW_COLUMNS = `session.id,
             session.user_agent,
             account.flags AS account_flags,
             membership.user_site_flags,
-            COALESCE(core_claim.role_flags, 0) AS core_role_flags,
+            ${phiEffectiveCoreRoleFlagsSql("session.site_id", "session.user_id")} AS core_role_flags,
             auth_config.policy_revision AS current_policy_revision`;
 
 export const PHI_SESSION_ROW_FROM = `phis.user_sessions AS session
@@ -184,10 +185,6 @@ export const PHI_SESSION_ROW_FROM = `phis.user_sessions AS session
      JOIN phis.user_site_memberships AS membership
        ON membership.user_id = session.user_id
       AND membership.site_id = session.site_id
-     LEFT JOIN phis.user_site_role_claims AS core_claim
-       ON core_claim.user_id = session.user_id
-      AND core_claim.site_id = session.site_id
-      AND core_claim.provider_id = '@phis/server/core'
      JOIN phis.site_auth_config AS auth_config
        ON auth_config.site_id = session.site_id`;
 

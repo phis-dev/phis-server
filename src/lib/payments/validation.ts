@@ -1,3 +1,4 @@
+import { readPhisLevelRequirement } from "@phis/contracts/levels";
 import { isDeepStrictEqual } from "node:util";
 import type {
   PhisPayment, PhisPaymentAddition, PhisPaymentCustomerDetails, PhisPaymentErrorCode, PhisPaymentMoney, PhisPaymentObservedTotals,
@@ -138,8 +139,12 @@ export function validatePhisPaymentProfileDraft(
     // The three a payment has are required; the optional ones are checked where they are stated.
     for (const action of ["capture", "cancel", "refund", ...OPTIONAL_MERCHANT_ACTIONS.filter(optional => grant.merchantActions[optional] !== undefined)] as const) {
       const policy = grant.merchantActions[action];
-      if (!policy || Object.keys(policy).some(k => !["roles", "jobs", "events"].includes(k))) return fail();
-      for (const [kind, choices] of [["roles", manifest.roles?.map(r => r.name) ?? []], ["jobs", manifest.jobs.map(j => j.id)], ["events", manifest.eventHandlers?.map(e => e.event) ?? []]] as const) {
+      if (!policy || Object.keys(policy).some(k => !["requires", "jobs", "events"].includes(k))) return fail();
+      // `requires`: conditions on the consumer's own ladder, any one admits a person; empty admits nobody.
+      const ladders = new Map([[manifest.addonId, new Set((manifest.duties ?? []).map(duty => duty.bit as number))]]);
+      if (!Array.isArray(policy.requires) || policy.requires.length > 100
+        || (policy.requires.length > 0 && !readPhisLevelRequirement(policy.requires, ladders, "requires").requirement)) return fail();
+      for (const [kind, choices] of [["jobs", manifest.jobs.map(j => j.id)], ["events", manifest.eventHandlers?.map(e => e.event) ?? []]] as const) {
         const selected = policy[kind];
         if (!Array.isArray(selected) || selected.length > 100 || new Set(selected).size !== selected.length || selected.some(k => !choices.includes(k))) return fail();
       }

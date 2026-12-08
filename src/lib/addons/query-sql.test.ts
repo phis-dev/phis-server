@@ -688,7 +688,7 @@ describe("a query guarded by a role", () => {
     ],
   };
 
-  function issuesFor(query: Record<string, unknown>, roles: string[]) {
+  function issuesFor(query: Record<string, unknown>) {
     const issues: string[] = [];
     validatePhisAddonQueryCatalog(
       {
@@ -698,7 +698,6 @@ describe("a query guarded by a role", () => {
       ownedSchema,
       "queries",
       issues,
-      new Set(roles),
     );
     return issues.join("\n");
   }
@@ -709,17 +708,12 @@ describe("a query guarded by a role", () => {
     idParameter: "id",
   };
 
-  it("refuses to change a table nobody owns without naming a role", () => {
-    expect(issuesFor(rename, ["curator"])).toMatch(/must state requiresRole/);
+  it("refuses to change a table nobody owns without stating requires", () => {
+    expect(issuesFor(rename)).toMatch(/must state requires/);
   });
 
-  it("accepts the same query once it names one", () => {
-    expect(issuesFor({ ...rename, requiresRole: "curator" }, ["curator"])).toBe("");
-  });
-
-  it("refuses a role the Add-on does not declare", () => {
-    expect(issuesFor({ ...rename, requiresRole: "invented" }, ["curator"]))
-      .toMatch(/does not name a role this Add-on declares/);
+  it("accepts the same query once it states one (the conditions are the contract reader's)", () => {
+    expect(issuesFor({ ...rename, requires: [{ ladder: "@acme/x", minLevel: "editor" }] })).toBe("");
   });
 
   it("leaves an owned table alone: the ladder is authority enough to be allowed to try", () => {
@@ -736,7 +730,6 @@ describe("a query guarded by a role", () => {
       owned,
       "queries",
       issues,
-      new Set(),
     );
     expect(issues).toEqual([]);
   });
@@ -771,7 +764,7 @@ describe("writing a json column", () => {
 
   function check(value: unknown) {
     const issues: string[] = [];
-    validatePhisAddonQueryCatalog(value, documentSchema, "queries", issues, new Set());
+    validatePhisAddonQueryCatalog(value, documentSchema, "queries", issues);
     return issues.join("\n");
   }
 
@@ -938,7 +931,7 @@ describe("an update that adds, and one that is guarded", () => {
 
   function check(value: unknown) {
     const issues: string[] = [];
-    validatePhisAddonQueryCatalog(value, stockSchema, "queries", issues, new Set());
+    validatePhisAddonQueryCatalog(value, stockSchema, "queries", issues);
     return issues.join("\n");
   }
 
@@ -1167,14 +1160,13 @@ describe("a query running with the Add-on's own authority", () => {
     ],
   };
 
-  function issuesFor(query: Record<string, unknown>, roles: string[] = ["clerk"]) {
+  function issuesFor(query: Record<string, unknown>) {
     const issues: string[] = [];
     validatePhisAddonQueryCatalog(
       { parameters, queries: [{ name: "q", ...query }] },
       authoritySchema,
       "queries",
       issues,
-      new Set(roles),
     );
     return issues.join("\n");
   }
@@ -1194,9 +1186,9 @@ describe("a query running with the Add-on's own authority", () => {
   });
 
   it("still asks for a role where the caller's authority is the one stated, or none is", () => {
-    expect(issuesFor({ ...claim, authority: "caller" })).toMatch(/must state requiresRole/);
-    expect(issuesFor(claim)).toMatch(/must state requiresRole/);
-    expect(issuesFor({ ...claim, authority: "caller", requiresRole: "clerk" })).toBe("");
+    expect(issuesFor({ ...claim, authority: "caller" })).toMatch(/must state requires/);
+    expect(issuesFor(claim)).toMatch(/must state requires/);
+    expect(issuesFor({ ...claim, authority: "caller", requires: [{ ladder: "@acme/x", minLevel: "editor" }] })).toBe("");
   });
 
   it("requires neither a guard nor an add: a counter has nothing to guard", () => {
@@ -1217,14 +1209,6 @@ describe("a query running with the Add-on's own authority", () => {
       kind: "insert", table: "booking", authority: "addon", groupParameter: "group_id",
       values: [{ column: "seats", value: { kind: "parameter", name: "quantity" } }],
     })).toBe("");
-  });
-
-  it("refuses a role beside it, in either direction", () => {
-    expect(issuesFor({ ...claim, authority: "addon", requiresRole: "clerk" }))
-      .toMatch(/states both authority "addon" and requiresRole/);
-    expect(issuesFor({
-      kind: "delete", table: "booking", idParameter: "id", authority: "addon", alsoAllowedByRole: "clerk",
-    })).toMatch(/states both authority "addon" and alsoAllowedByRole/);
   });
 
   it("refuses an authority it does not know", () => {
@@ -1253,7 +1237,7 @@ describe("a query running with the Add-on's own authority", () => {
   it("compiles to the statement a caller's query would have been, Site filter and key included", () => {
     const catalog = (authority?: "addon") => ({
       parameters,
-      queries: [{ name: "q", ...claim, ...(authority ? { authority } : { requiresRole: "clerk" }) }],
+      queries: [{ name: "q", ...claim, ...(authority ? { authority } : { requires: [{ ladder: "@acme/x", minLevel: "editor" }] }) }],
     }) as unknown as PhisAddonQueryCatalog;
     const asAddon = compilePhisAddonQueries(SCHEMA, authoritySchema, catalog("addon")).get("q")!;
     const asCaller = compilePhisAddonQueries(SCHEMA, authoritySchema, catalog()).get("q")!;
@@ -1266,8 +1250,8 @@ describe("a query running with the Add-on's own authority", () => {
       parameters,
       queries: [
         { name: "claim", ...claim, authority: "addon" },
-        { name: "rename", ...claim, requiresRole: "clerk" },
-        { name: "explicit", ...claim, authority: "caller", requiresRole: "clerk" },
+        { name: "rename", ...claim, requires: [{ ladder: "@acme/x", minLevel: "editor" }] },
+        { name: "explicit", ...claim, authority: "caller", requires: [{ ladder: "@acme/x", minLevel: "editor" }] },
         { name: "retire", kind: "delete", table: "offer", idParameter: "id", authority: "addon" },
       ],
     } as unknown as PhisAddonQueryCatalog;

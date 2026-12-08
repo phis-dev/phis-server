@@ -2,7 +2,8 @@ import { createHash } from "node:crypto";
 
 import { isPhisServiceInterfaceCurrent, isPhisServiceKind, PHIS_SERVICE_KINDS } from "./core-services.ts";
 import { validatePhisAddonQueryCatalog } from "./query-descriptor.ts";
-import { findPhisAddonRoleInclusionCycle } from "./role-inclusion.ts";
+import { validatePhisAddonManifestAccess } from "@phis/contracts/levels";
+import { PhiSiteGroupKind } from "@phis/contracts/site-groups";
 import { validatePhisAddonSchemaDescriptor } from "./schema-descriptor.ts";
 import { PHIS_ADDON_ID_PATTERN } from "./schema-name.ts";
 import {
@@ -11,7 +12,6 @@ import {
   PHIS_CORE_CAPABILITIES,
   PHIS_ADDON_JOB_INTERVALS,
   PHIS_ADDON_MANIFEST_VERSION,
-  PHIS_SITE_ACCESS,
   PhisAddonInstallationFlag,
   PhisAddonSecretFlag,
   type PhisAddonApiRouteDescriptor,
@@ -50,9 +50,8 @@ const PACKAGE_VERSION_PATTERN = /^\d+\.\d+\.\d+(?:-[0-9A-Za-z.-]+)?(?:\+[0-9A-Za
 const DIGEST_PATTERN = /^[a-f0-9]{64}$/;
 const ROUTE_SEGMENT_PATTERN = /^(?:[a-z0-9][a-z0-9._-]*|:[a-z][a-zA-Z0-9_]*)$/;
 const HTTP_METHODS = new Set(["DELETE", "GET", "PATCH", "POST", "PUT"]);
-const AUTH_POLICIES = new Set(["internal", "site-user", "site-admin", "operator"]);
+const AUTH_POLICIES = new Set(["internal", "site-user", "operator"]);
 const SETTING_NAME_PATTERN = /^[a-z][a-z0-9-]{0,63}$/;
-const SITE_ACCESS_VALUES = new Set<string>(Object.values(PHIS_SITE_ACCESS));
 /** A header name, lowercase, because that is how `Headers.get` will look for it. */
 const HTTP_HEADER_PATTERN = /^[a-z0-9][a-z0-9-]*$/;
 /**
@@ -108,17 +107,6 @@ function validateJobSchedule(value: unknown, field: string, issues: string[]) {
   }
 }
 
-/**
- * Whether at least one role can be reached without already holding another.
- *
- * A graph where every role is granted by a role is a set nobody enters. The Site Admin floor means it is
- * not a lock-out at runtime, but it is never what an author meant to write, and it is free to notice.
- */
-function hasReachableRoleRoot(roles: { name: string; grantableBy: unknown }[]) {
-  return roles.some((role) =>
-    isPhiRecord(role.grantableBy) && typeof role.grantableBy.siteAccess === "string"
-  );
-}
 const SETTING_TYPES = new Set(["text", "integer", "boolean"]);
 const OCCASION_PARAMETER_TYPES = new Set(["text", "path"]);
 /** Core fills these when it renders; an occasion declaring one would be overwritten without noticing. */
@@ -224,7 +212,7 @@ function validateApiRoute(
   if (typeof value.siteScoped !== "boolean") {
     issues.push(`${field}.siteScoped must be boolean.`);
   }
-  if ((auth === "site-user" || auth === "site-admin") && value.siteScoped !== true) {
+  if (auth === "site-user" && value.siteScoped !== true) {
     issues.push(`${field}.siteScoped must be true for ${auth}.`);
   }
   validatePositiveInteger(value.bodyLimitBytes, `${field}.bodyLimitBytes`, issues, false);
@@ -795,121 +783,14 @@ export function validatePhisAddonManifest(
     issues.push("sourceLocale is required where the manifest declares products, requires translations:v1 or provides a billing renderer: the language the Add-on's own texts are written in (its package's phis.sourceLocale).");
   }
 
-  const roles = Array.isArray(value.roles) ? value.roles : [];
-  if (value.roles !== undefined && !Array.isArray(value.roles)) {
-    issues.push("roles must be an array when it is stated at all.");
-  }
-  const roleNames: string[] = [];
-  for (const [index, role] of roles.entries()) {
-    if (!isPhiRecord(role)) {
-      issues.push(`roles[${index}] must be an object.`);
-      continue;
-    }
-    const name = readString(role.name, `roles[${index}].name`, issues);
-    if (name && !SETTING_NAME_PATTERN.test(name)) {
-      issues.push(`roles[${index}].name is invalid.`);
-    }
-    roleNames.push(name);
-    if (role.description !== undefined && typeof role.description !== "string") {
-      issues.push(`roles[${index}].description must be a string when it is stated at all.`);
-    }
-    const grantableBy = role.grantableBy;
-    if (!isPhiRecord(grantableBy)) {
-      issues.push(`roles[${index}].grantableBy must be an object.`);
-      continue;
-    }
-    // One source or the other, never both: two answers to "who may grant this" would need a rule about
-    // which one wins, and that rule would live nowhere the author can see it.
-    const bySiteAccess = grantableBy.siteAccess !== undefined;
-    const byRole = grantableBy.role !== undefined;
-    if (bySiteAccess === byRole) {
-      issues.push(`roles[${index}].grantableBy states either siteAccess or role, and not both.`);
-    } else if (bySiteAccess && !SITE_ACCESS_VALUES.has(String(grantableBy.siteAccess))) {
-      issues.push(`roles[${index}].grantableBy.siteAccess is not a Site access.`);
-    } else if (byRole && typeof grantableBy.role !== "string") {
-      issues.push(`roles[${index}].grantableBy.role must be a string.`);
-    }
-    if (role.includes !== undefined && (!Array.isArray(role.includes) || role.includes.some((entry) => typeof entry !== "string"))) {
-      issues.push(`roles[${index}].includes must be an array of role names when it is stated at all.`);
-    }
-    if (role.impliedBy !== undefined) {
-      // Exactly one Site access and nothing beside it: a second key would be a condition Core does not
-      // evaluate, and a role the author believed narrowed would be held by everybody with the access.
-      const impliedBy = role.impliedBy;
-      if (!isPhiRecord(impliedBy) || Object.keys(impliedBy).some((key) => key !== "siteAccess")
-        || impliedBy.siteAccess === undefined) {
-        issues.push(`roles[${index}].impliedBy states exactly { siteAccess } when it is stated at all.`);
-      } else if (!SITE_ACCESS_VALUES.has(String(impliedBy.siteAccess))) {
-        issues.push(`roles[${index}].impliedBy.siteAccess is not a Site access.`);
-      } else if (impliedBy.siteAccess === PHIS_SITE_ACCESS.siteAdmin) {
-        // A Site Admin holds every role already. Saying so again would read as if somebody else did not.
-        issues.push(`roles[${index}].impliedBy.siteAccess names site-admin, who holds every role already.`);
-      }
-    }
-  }
-  assertUnique(roleNames, "roles", issues);
-  for (const [index, role] of roles.entries()) {
-    // An inclusion names a role of this same Add-on, never the role itself, and each one once: a role
-    // implied from elsewhere would be a promise Core cannot keep.
-    const includes = isPhiRecord(role) && Array.isArray(role.includes) ? role.includes.filter((entry) => typeof entry === "string") : [];
-    for (const included of includes) {
-      if (!roleNames.includes(included)) {
-        issues.push(`roles[${index}].includes names "${included}", which is not a role this Add-on declares.`);
-      } else if (isPhiRecord(role) && included === role.name) {
-        issues.push(`roles[${index}].includes names the role itself.`);
-      }
-    }
-    if (new Set(includes).size !== includes.length) {
-      issues.push(`roles[${index}].includes names a role twice.`);
-    }
-  }
-  const inclusionCycle = findPhisAddonRoleInclusionCycle(
-    roles.filter(isPhiRecord).map((role) => ({
-      name: String(role.name),
-      includes: Array.isArray(role.includes) ? role.includes.filter((entry): entry is string => typeof entry === "string") : [],
-    })).map((role) => ({ ...role, includes: role.includes.filter((entry) => entry !== role.name) })),
-  );
-  if (inclusionCycle) {
-    issues.push(`roles include each other in a cycle (${inclusionCycle.join(" -> ")}); two roles that imply each other are one role.`);
-  }
-  for (const [index, role] of roles.entries()) {
-    // A role granted by another role has to name one this same Add-on declares. Pointing at a stranger
-    // would be a policy nobody here can evaluate.
-    const grantedBy = isPhiRecord(role) && isPhiRecord(role.grantableBy) ? role.grantableBy.role : undefined;
-    if (typeof grantedBy === "string" && !roleNames.includes(grantedBy)) {
-      issues.push(`roles[${index}].grantableBy.role does not name a role this Add-on declares.`);
-    }
-  }
-  if (roleNames.length > 0 && !hasReachableRoleRoot(roles as { name: string; grantableBy: unknown }[])) {
-    // Every role granted by another role, in a cycle, is a set nobody can ever enter. A Site Admin can
-    // still grant anything, so this is not fatal at runtime -- but it is never what the author meant.
-    issues.push("roles form a cycle: at least one role must be grantable by a Site access.");
-  }
-
-  if (value.groupWriter !== undefined) {
-    /*
-     * The right to make a group is stated the way the right to grant a role is, and checked the same
-     * way -- one source, never both, and a role it names has to be one this Add-on declares. A policy
-     * pointing at a stranger's role is one nobody here can evaluate, and would fail closed at the worst
-     * moment: when somebody is trying to enter a group nobody can enter.
-     */
-    const writer = value.groupWriter;
-    if (!isPhiRecord(writer) || !isPhiRecord(writer.allowedBy)) {
-      issues.push("groupWriter states an allowedBy object when it is stated at all.");
-    } else {
-      const bySiteAccess = writer.allowedBy.siteAccess !== undefined;
-      const byRole = writer.allowedBy.role !== undefined;
-      if (bySiteAccess === byRole) {
-        issues.push("groupWriter.allowedBy states either siteAccess or role, and not both.");
-      } else if (bySiteAccess && !SITE_ACCESS_VALUES.has(String(writer.allowedBy.siteAccess))) {
-        issues.push("groupWriter.allowedBy.siteAccess is not a Site access.");
-      } else if (byRole && typeof writer.allowedBy.role !== "string") {
-        issues.push("groupWriter.allowedBy.role must be a string.");
-      } else if (byRole && !roleNames.includes(String(writer.allowedBy.role))) {
-        issues.push("groupWriter.allowedBy.role does not name a role this Add-on declares.");
-      }
-    }
-  }
+  /*
+   * Who may do what: the duties of the Add-on's ladder, the Area and `requires` of every route and command,
+   * the `requires`/`alsoAllowedBy`/`ownerDuty` of every query, the `requires` of every slot, the group
+   * writer and the kind of every declared group -- the contract's own reader, so Core and an Add-on's build
+   * check the same thing (SERVER_ADDONS.md, "Areas and levels"). The vocabulary before ladders (`roles`,
+   * `requiresRole`, `site-admin`, `groupWriter.allowedBy`) is refused by name there.
+   */
+  issues.push(...validatePhisAddonManifestAccess(value));
 
   /*
    * The occasions an Add-on may write to a person about. Absent means none.
@@ -1135,21 +1016,12 @@ export function validatePhisAddonManifest(
     if (group.description !== undefined && typeof group.description !== "string") {
       issues.push(`groups[${index}].description must be a string when it is stated at all.`);
     }
-  }
-  assertUnique(groupKeys, "groups", issues);
-
-  // A slot's role is checked here rather than in the schema, which does not know the roles.
-  const declaredRoleNames = new Set(roleNames.filter((name) => name !== ""));
-  for (const [tableIndex, table] of (schema?.tables ?? []).entries()) {
-    for (const [slotIndex, slot] of (table.assets ?? []).entries()) {
-      if (slot.requiresRole !== undefined && !declaredRoleNames.has(slot.requiresRole)) {
-        issues.push(
-          `schema.tables[${tableIndex}].assets[${slotIndex}].requiresRole does not name a role this ` +
-          "Add-on declares.",
-        );
-      }
+    // Teams are staff structure the Admin and a Maintainer make; an Add-on's groups are Companies or Projects.
+    if (group.kind === PhiSiteGroupKind.Team) {
+      issues.push(`groups[${index}].kind is Team; an Add-on declares groups of kind Company or Project only.`);
     }
   }
+  assertUnique(groupKeys, "groups", issues);
 
   // As with `settings`: absent means none, and is what every manifest written before queries existed
   // says. Stating it is only required to be right, not to be present.
@@ -1159,7 +1031,6 @@ export function validatePhisAddonManifest(
       schema,
       "queries",
       issues,
-      new Set(roleNames.filter((name) => name !== "")),
     );
   }
 
@@ -1294,17 +1165,33 @@ export function digestPhisAddonManifest(manifest: PhisAddonManifestV1) {
 
 export function validatePhisAddonDesiredState(
   value: unknown,
-): { state: PhisAddonDesiredState | null; issues: string[] } {
+  options: {
+    /**
+     * Leave an entry whose embedded manifest this release cannot read out of the state, reporting it in
+     * `invalidManifests`, instead of refusing the whole state. What the serving process reads: a Core
+     * release whose manifest contract changed (0.12: roles became levels) makes every Add-on built before it
+     * unreadable until it is upgraded, and that must take that Add-on offline (`invalid_manifest`), not
+     * the Site. Every other issue still refuses the state.
+     */
+    tolerateInvalidManifests?: boolean;
+  } = {},
+): {
+  state: PhisAddonDesiredState | null;
+  issues: string[];
+  invalidManifests: { addonId: string; issues: string[] }[];
+} {
   const issues: string[] = [];
+  const invalidManifests: { addonId: string; issues: string[] }[] = [];
+  const skipped = new Set<number>();
   if (!isPhiRecord(value)) {
-    return { state: null, issues: ["Desired state must be an object."] };
+    return { state: null, issues: ["Desired state must be an object."], invalidManifests: [] };
   }
   if (value.formatVersion !== 1) {
     issues.push("formatVersion must be 1.");
   }
   if (!Array.isArray(value.addons)) {
     issues.push("addons must be an array.");
-    return { state: null, issues };
+    return { state: null, issues, invalidManifests: [] };
   }
 
   const addonIds: string[] = [];
@@ -1363,7 +1250,10 @@ export function validatePhisAddonDesiredState(
     // hand-edited entry cannot widen an Add-on's routes, capabilities, or schema without also
     // matching a digest it cannot compute for code it does not have.
     const embedded = validatePhisAddonManifest(addon.manifest);
-    if (!embedded.manifest) {
+    if (!embedded.manifest && options.tolerateInvalidManifests && addonId) {
+      invalidManifests.push({ addonId, issues: embedded.issues });
+      skipped.add(index);
+    } else if (!embedded.manifest) {
       for (const issue of embedded.issues) {
         issues.push(`addons[${index}].manifest: ${issue}`);
       }
@@ -1389,7 +1279,12 @@ export function validatePhisAddonDesiredState(
   assertUnique(packageNames, "addons.packageName", issues);
 
   return {
-    state: issues.length === 0 ? (value as PhisAddonDesiredState) : null,
+    state: issues.length === 0
+      ? (skipped.size === 0
+        ? value as PhisAddonDesiredState
+        : { ...(value as PhisAddonDesiredState), addons: (value as PhisAddonDesiredState).addons.filter((_entry, index) => !skipped.has(index)) })
+      : null,
     issues,
+    invalidManifests,
   };
 }

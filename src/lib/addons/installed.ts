@@ -6,6 +6,7 @@ import path from "node:path";
 import { pathToFileURL } from "node:url";
 
 import { getDefaultServerPhiRoot } from "@/lib/config-files";
+import { logRuntimeEvent } from "@/lib/log";
 import {
   resolvePhisAddonArtifactPath,
   resolvePhisAddonInstallRoot,
@@ -40,6 +41,8 @@ import type {
 type CachedDesiredState = {
   signature: string;
   entries: PhisAddonBuildManifest;
+  /** Entries left out because their stored manifest is unreadable to this release. */
+  invalid: { addonId: string; issues: string[] }[];
 };
 
 let cache: CachedDesiredState | null = null;
@@ -126,9 +129,11 @@ export function getPhisAddonInstalledManifest(): PhisAddonBuildManifest {
   }
 
   let entries: PhisAddonBuildManifest = Object.freeze({});
+  let invalid: { addonId: string; issues: string[] }[] = [];
   if (signature !== "absent") {
     const parsed = JSON.parse(readFileSync(filePath, "utf8")) as unknown;
-    const validation = validatePhisAddonDesiredState(parsed);
+    const validation = validatePhisAddonDesiredState(parsed, { tolerateInvalidManifests: true });
+    invalid = validation.invalidManifests;
     if (!validation.state) {
       // An unreadable desired state is an empty one: no Add-on becomes reachable by accident.
       throw new Error(
@@ -142,8 +147,25 @@ export function getPhisAddonInstalledManifest(): PhisAddonBuildManifest {
     );
   }
 
-  cache = { signature, entries };
+  cache = { signature, entries, invalid };
+  for (const entry of invalid) {
+    // Offline until upgraded: the entry is left out, so nothing reaches it. Said once per state read.
+    logRuntimeEvent("error", "addon.build_manifest.invalid", {
+      pluginKey: entry.addonId,
+      message: "The installed manifest is not readable by this Core release; the Add-on is offline until it is upgraded.",
+      meta: { issues: entry.issues.slice(0, 20) },
+    });
+  }
   return entries;
+}
+
+/**
+ * The installed Add-ons whose stored manifest this release cannot read, with why: offline
+ * (`invalid_manifest`) until `phis addon upgrade` installs a build of the current contract.
+ */
+export function listPhisAddonInvalidInstalledManifests(): readonly { addonId: string; issues: string[] }[] {
+  getPhisAddonInstalledManifest();
+  return cache?.invalid ?? [];
 }
 
 /**

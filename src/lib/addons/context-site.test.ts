@@ -21,7 +21,7 @@ const entry = vi.hoisted(() => {
     apiRoutes: [{ id: "day", method: "GET", path: "day", handler: "day", auth: "internal", siteScoped: true }],
     hooks: [{ id: "ping", method: "POST", path: "ping", handler: "ping", bodyLimitBytes: 1024, rateLimitClass: "hook", timeoutMs: 5_000, siteScoped: true }],
     jobs: [],
-    commands: [{ id: "day.show", handler: "showDay", description: "Shows the Site's day." }],
+    commands: [{ id: "day.show", handler: "showDay", description: "Shows the Site's day.", area: "app" }],
   };
   const respond = (kind: string) => (context: { site: unknown; clientIp: unknown }) => {
     state.seen.push({ kind, site: context.site, clientIp: context.clientIp });
@@ -44,6 +44,12 @@ vi.mock("@/lib/addons/installed", () => ({
 vi.mock("@/lib/addons/registry-state", () => ({ verifyPhisAddonRegistryState: async () => "ready" }));
 vi.mock("@/lib/addons/capabilities", () => ({ buildPhisAddonCapabilities: () => ({}) }));
 vi.mock("@/lib/addons/core-capabilities", () => ({ isPhisAddonCapabilityDeliverable: () => true }));
+// The command's Area is the App: the person named is a member, which is all it asks.
+vi.mock("@/lib/addons/levels-capability", () => ({
+  readPhisActingSubject: async () => ({ authenticated: true, enabled: true, coreRoleFlags: 0, roleClaims: [], levelClaims: [] }),
+  decidePhisAreaAdmission: () => ({ admitted: true }),
+  phisOwnLadderOf: () => undefined,
+}));
 vi.mock("@/lib/api-v1-guard", () => ({ guardApiV1: async () => null }));
 vi.mock("@/lib/rate-limit", () => ({ checkRateLimit: async () => null, getClientIp: () => "127.0.0.1" }));
 vi.mock("@/lib/site-context", () => ({ requireSiteFromRequest: async () => state.site }));

@@ -16,6 +16,7 @@ import {
   type PhisAddonHandler,
   type PhisAddonHookDescriptor,
   type PhisAddonHttpMethod,
+  type PhisAddonManifestV1,
   type PhisAddonRequestContext } from "@/lib/addons/contract";
 import { buildPhisAddonCapabilities } from "@/lib/addons/capabilities";
 import { PhisAddonAssetError } from "@/lib/addons/assets-capability";
@@ -23,7 +24,8 @@ import { verifyPhisAddonHookDelivery } from "@/lib/addons/hook-verification";
 import {
   } from "@/lib/addons/manifest";
 import { guardApiV1 } from "@/lib/api-v1-guard";
-import { requireSiteAdminOnlyApiContext } from "@/lib/guards/site-admin-api";
+import { decidePhisAreaAdmission, phisOwnLadderOf, readPhisActingSubject } from "@/lib/addons/levels-capability";
+import { isPhiCmsStaffAreaKey } from "@phis/contracts/cms";
 import { createLogger } from "@/lib/log";
 import { getPhisConfigSync } from "@/lib/config";
 import { resolvePhiSiteSourceLocale } from "@/lib/config-core";
@@ -126,6 +128,8 @@ async function readRequestBody(request: Request, limit: number) {
 async function resolveApiIdentity(
   request: NextRequest,
   descriptor: PhisAddonApiRouteDescriptor,
+  /** The manifest of the Add-on the route is its, whose own ladder `requires` is read against. */
+  ownManifest: Pick<PhisAddonManifestV1, "addonId" | "duties" | "sourceLocale">,
 ) {
   if (descriptor.auth === "operator") {
     const operator = getOperatorSessionFromRequest(request);
@@ -144,24 +148,6 @@ async function resolveApiIdentity(
       error: null,
       site,
       actor: { kind: "operator", id: operator.email } as const,
-    };
-  }
-
-  if (descriptor.auth === "site-admin") {
-    const result = await requireSiteAdminOnlyApiContext(request);
-    if (result.error || !result.context?.session) {
-      return {
-        error:
-          result.error ??
-          NextResponse.json({ error: "Authentication required." }, { status: 401 }),
-        site: null,
-        actor: null,
-      };
-    }
-    return {
-      error: null,
-      site: result.context.site,
-      actor: { kind: "user", id: result.context.session.userId } as const,
     };
   }
 
@@ -187,6 +173,24 @@ async function resolveApiIdentity(
       };
     }
     await touchSession(session);
+    /*
+     * The route's Area and `requires`, decided here before the handler exists (SERVER_ADDONS.md, "Areas and
+     * levels"): the effective Core roles must enter the Area, and one condition of `requires` must hold. A
+     * route in Public or the App asks for a signed-in person only, which the session already answered, so
+     * nothing more is read for it. Refused with 403 and nothing more: what would have been needed is the
+     * Site's staffing, not the caller's business.
+     */
+    if (isPhiCmsStaffAreaKey(descriptor.area)) {
+      const subject = await readPhisActingSubject(site.id, session.userId, phisOwnLadderOf(ownManifest));
+      const admission = decidePhisAreaAdmission(subject, descriptor.area, descriptor.requires);
+      if (!admission.admitted) {
+        return {
+          error: NextResponse.json({ error: "Not permitted." }, { status: 403 }),
+          site: null,
+          actor: null,
+        };
+      }
+    }
     return {
       error: null,
       site,
@@ -291,8 +295,11 @@ async function dispatchAddonAssetRequest(
     path,
     handler: "core.assets",
     auth: "site-user",
+    // The slot's `requires` and the row's authority decide inside; the route itself asks for a signed-in
+    // person, as an App route does.
+    area: "app",
     siteScoped: true,
-  });
+  }, entry.manifest);
   if (identity.error) {
     return identity.error;
   }
@@ -533,6 +540,7 @@ async function dispatchAddonRequest(
       ? await resolveApiIdentity(
           request,
           match.descriptor as PhisAddonApiRouteDescriptor,
+          entry.manifest,
         )
       : await resolveHookIdentity(
           request,

@@ -8,8 +8,12 @@ import { getPool } from "@/lib/db";
 import { USER_SITE_FLAG_DISABLED, isUserSiteEnabled } from "@/lib/user-site-flags";
 import { PHI_CORE_ROLE_PROVIDER_ID } from "@/lib/authorization";
 import { PhiBaseRole } from "@/lib/constants/phi-base-roles";
+import { phiEffectiveCoreRoleFlagsSql, phiLadderStandingRowsSql } from "@/db/ladder-grants.mts";
 
-/** `staff`: holds at least one Core staff role (role flags not 0); `customer`: holds none (role flags 0). */
+/**
+ * `staff`: holds at least one Core role, their own or a Team's (effective flags not 0); `customer`: holds
+ * none.
+ */
 export type AdminUserAccountType = "staff" | "customer";
 export type AdminUserSortKey = "name" | "email" | "accountType" | "enabled" | "createdAt" | "lastLoginAt";
 export type AdminUserSortOrder = "ascend" | "descend";
@@ -19,12 +23,12 @@ export type ListAdminUsersOptions = {
   accountType?: AdminUserAccountType | "all";
   enabled?: "all" | "enabled" | "disabled";
   /**
-   * Only users who hold one of `roles` in this Add-on: a stored grant of one of them, being an enabled
-   * Site Admin, who holds every declared role, or, with `impliedByRoleFlags`, an enabled membership with
-   * one of those Core roles -- the Site accesses one of `roles` is implied by, as masks
-   * (`phisSiteAccessCoreRoleFlags`; `resolvePhisAddonHeldRoles`). An empty list matches nobody.
+   * Only users who stand on this ladder: at least `minLevel` (default Member) or, with `duties`, holding one
+   * of those duty bits (any one admits) -- from their own grant or a Team's (`phiLadderStandingRowsSql`), a
+   * Manager holding every duty; and every enabled Site Admin, who holds every level and duty. The ladder is
+   * the caller's to check against the ladders that count on the Site.
    */
-  addonRoles?: { addonId: string; roles: readonly string[]; impliedByRoleFlags?: number };
+  ladder?: { ladder: string; minLevel?: number; duties?: number };
   sortKey?: AdminUserSortKey | string;
   sortOrder?: AdminUserSortOrder | string;
   page?: number;
@@ -39,6 +43,7 @@ type ListAdminUsersQueryResult = UserAccountRow & {
   last_name: string | null;
   company_name: string | null;
   core_role_flags: number;
+  effective_core_role_flags: number;
   user_site_flags: number;
   last_login_at: string | null;
   display_name: string;
@@ -106,9 +111,9 @@ export async function listAdminUsersForSite(siteId: number, options: ListAdminUs
 
   const accountType = options.accountType?.trim().toLowerCase();
   if (accountType === "staff") {
-    conditions.push(`COALESCE(core_claim.role_flags, 0) <> 0`);
+    conditions.push(`effective_roles.flags <> 0`);
   } else if (accountType === "customer") {
-    conditions.push(`COALESCE(core_claim.role_flags, 0) = 0`);
+    conditions.push(`effective_roles.flags = 0`);
   }
 
   const enabled = options.enabled?.trim().toLowerCase();
@@ -120,21 +125,22 @@ export async function listAdminUsersForSite(siteId: number, options: ListAdminUs
     params.push(USER_SITE_FLAG_DISABLED);
   }
 
-  if (options.addonRoles) {
-    params.push(options.addonRoles.addonId, [...options.addonRoles.roles], options.addonRoles.impliedByRoleFlags ?? 0);
-    const addonIdParam = params.length - 2;
-    const rolesParam = params.length - 1;
-    const impliedParam = params.length;
+  if (options.ladder) {
+    params.push(options.ladder.ladder, options.ladder.minLevel ?? 0, options.ladder.duties ?? 0);
+    const ladderParam = params.length - 2;
+    const levelParam = params.length - 1;
+    const dutiesParam = params.length;
     conditions.push(
       `(EXISTS (
-        SELECT 1 FROM phis.site_addon_user_roles addon_role
-        WHERE addon_role.site_id = $1
-          AND addon_role.user_id = ua.id
-          AND addon_role.addon_id = $${addonIdParam}
-          AND addon_role.role = ANY($${rolesParam}::text[])
+        SELECT 1 FROM (${phiLadderStandingRowsSql("$1", "ua.id")}) standing
+        WHERE standing.ladder_key = $${ladderParam}
+          AND (
+            ($${dutiesParam}::int = 0 AND standing.level >= GREATEST($${levelParam}::int, 1))
+            OR ($${levelParam}::int > 0 AND standing.level >= $${levelParam}::int)
+            OR ($${dutiesParam}::int <> 0 AND ((standing.duties & $${dutiesParam}::int) <> 0 OR standing.level >= 15))
+          )
       ) OR (
-        cardinality($${rolesParam}::text[]) > 0
-        AND (COALESCE(core_claim.role_flags, 0) & (${PhiBaseRole.Admin} | $${impliedParam}::int)) <> 0
+        (effective_roles.flags & ${PhiBaseRole.Admin}) <> 0
         AND (usr.user_site_flags & ${USER_SITE_FLAG_DISABLED}) = 0
       ))`,
     );
@@ -163,11 +169,12 @@ export async function listAdminUsersForSite(siteId: number, options: ListAdminUs
         up.last_name,
         up.company_name,
         COALESCE(core_claim.role_flags, 0) AS core_role_flags,
+        effective_roles.flags AS effective_core_role_flags,
         usr.user_site_flags,
         usr.last_login_at,
         COALESCE(${userDisplayNameSql("up")}, email.email_normalized) AS display_name,
         CASE
-          WHEN COALESCE(core_claim.role_flags, 0) <> 0 THEN 'staff'
+          WHEN effective_roles.flags <> 0 THEN 'staff'
           ELSE 'customer'
         END AS account_type,
         usr.user_site_flags & ${USER_SITE_FLAG_DISABLED} = 0 AS enabled
@@ -194,6 +201,9 @@ export async function listAdminUsersForSite(siteId: number, options: ListAdminUs
         ON core_claim.user_id = ua.id
        AND core_claim.site_id = $1
        AND core_claim.provider_id = '${PHI_CORE_ROLE_PROVIDER_ID}'
+      CROSS JOIN LATERAL (
+        SELECT ${phiEffectiveCoreRoleFlagsSql("$1", "ua.id")}::int AS flags
+      ) effective_roles
       WHERE usr.site_id = $1${conditions.length > 0 ? ` AND ${conditions.join(" AND ")}` : ""}
     )
     SELECT
@@ -225,7 +235,10 @@ export async function listAdminUsersForSite(siteId: number, options: ListAdminUs
       firstName: row.first_name,
       lastName: row.last_name,
       companyName: row.company_name,
+      /** The person's own Core roles, which a save edits. */
       coreRoleFlags: row.core_role_flags,
+      /** Their own and their Teams' (`phiEffectiveCoreRoleFlagsSql`): what they actually hold. */
+      effectiveCoreRoleFlags: row.effective_core_role_flags,
       siteFlags: row.user_site_flags,
       lastLoginAt: row.last_login_at,
       displayName: row.display_name,
@@ -310,6 +323,11 @@ export async function searchSiteMembers(input: {
   query: string;
   page: number;
   pageSize: number;
+  /**
+   * Only staff: enabled members holding a Core role, their own or a Team's (Staff included) -- the people a
+   * ladder's Manager hands levels to (`GET /api/site/grants/candidates`).
+   */
+  staffOnly?: boolean;
 }) {
   const query = input.query.trim();
   const pattern = `%${query.replace(/[%_\\]/gu, (match) => `\\${match}`)}%`;
@@ -327,9 +345,13 @@ export async function searchSiteMembers(input: {
            WHERE email.user_id = ua.id AND email.email_normalized ILIKE $3 ESCAPE '\\'
          )
          OR ($6::text IS NOT NULL AND (up.phone_digits LIKE '%' || $6 || '%' OR up.mobile_digits LIKE '%' || $6 || '%')))
+       AND (NOT $7 OR (
+         ${phiEffectiveCoreRoleFlagsSql("usm.site_id", "usm.user_id")} <> 0
+         AND (usm.user_site_flags & ${USER_SITE_FLAG_DISABLED}) = 0
+       ))
      ORDER BY LOWER(COALESCE(${userDisplayNameSql("up")}, '')), ua.id
      LIMIT $4 OFFSET $5`,
-    [input.siteId, query, pattern, input.pageSize, (input.page - 1) * input.pageSize, digits],
+    [input.siteId, query, pattern, input.pageSize, (input.page - 1) * input.pageSize, digits, input.staffOnly === true],
   );
   return rows.map((row) => ({ userId: row.id, displayName: row.display_name ?? `#${row.id}` }));
 }

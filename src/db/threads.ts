@@ -33,13 +33,13 @@ import { PhiBaseRole } from "@phis/contracts/access";
 import { enqueuePhisAddonThreadEventWithDb } from "@/db/addon-events";
 import { schedulePhisAddonEventDelivery } from "@/lib/addons/event-trigger";
 
-import { PHI_CORE_ROLE_PROVIDER_ID } from "@/lib/authorization";
 import { PHIS_SITE_ACCESS } from "@/lib/addons/contract";
 import { PHIS_USER_FIELD_BITS } from "@/lib/constants/users";
 import { readPhisSiteAccessHolder } from "@/lib/addons/site-access";
 import { resolvePhiLocaleCapability } from "@/lib/locale";
 import { PhiGroupMembershipFlags, PhiSiteGroupFlags } from "@/lib/constants/site-groups";
 import { readEffectiveGroupFlagsWithDb } from "@/db/site-groups";
+import { phiEffectiveCoreRoleFlagsSql } from "@/db/ladder-grants.mts";
 import {
   PHIS_THREAD_MESSAGE_MAX_ASSETS,
   PHIS_THREAD_MESSAGE_MAX_PAGE_SIZE,
@@ -353,13 +353,10 @@ function readerParamValue(reader: ThreadReader) {
  * a note written past the customer is the one thing that must not go.
  */
 export async function readCoreRoleFlags(db: DbQueryable, siteId: number, userId: number) {
+  // Their own Core roles and their Teams' (`phiEffectiveCoreRoleFlagsSql`).
   const { rows } = await db.query<{ role_flags: number }>(
-    `SELECT role_flags
-     FROM phis.user_site_role_claims
-     WHERE site_id = $1
-       AND user_id = $2
-       AND provider_id = $3`,
-    [siteId, userId, PHI_CORE_ROLE_PROVIDER_ID],
+    `SELECT ${phiEffectiveCoreRoleFlagsSql("$1", "$2")}::int AS role_flags`,
+    [siteId, userId],
   );
   return rows[0]?.role_flags ?? 0;
 }
@@ -388,10 +385,11 @@ async function assertUsersReachable(
 ) {
   if (userIds.length === 0) return;
   const { rows: staff } = await db.query<{ user_id: number }>(
-    `SELECT user_id
-     FROM phis.user_site_role_claims
-     WHERE site_id = $1 AND provider_id = $2 AND role_flags <> 0 AND user_id = ANY($3::int[])`,
-    [siteId, PHI_CORE_ROLE_PROVIDER_ID, userIds],
+    `SELECT membership.user_id
+     FROM phis.user_site_memberships membership
+     WHERE membership.site_id = $1 AND membership.user_id = ANY($2::int[])
+       AND ${phiEffectiveCoreRoleFlagsSql("membership.site_id", "membership.user_id")} <> 0`,
+    [siteId, userIds],
   );
   if (staff.length !== userIds.length) {
     throw new PhisThreadError("Only Staff can be brought into a thread.");
@@ -1875,8 +1873,8 @@ export async function listThreadCandidates(siteId: number, userId: number) {
             account.id,
             ${userDisplayNameSql("profile")} AS display_name,
             profile.company_name,
-            BOOL_OR((COALESCE(grp.flags, 0) & $4) <> 0) OVER (PARTITION BY account.id) AS show_company
-     FROM phis.user_site_role_claims claim
+            BOOL_OR((COALESCE(grp.flags, 0) & $3) <> 0) OVER (PARTITION BY account.id) AS show_company
+     FROM phis.user_site_memberships claim
      JOIN phis.user_account_directory account
        ON account.id = claim.user_id
      LEFT JOIN phis.user_profiles profile
@@ -1889,11 +1887,10 @@ export async function listThreadCandidates(siteId: number, userId: number) {
        ON grp.id = member.group_id
       AND grp.retired_at IS NULL
      WHERE claim.site_id = $1
-       AND claim.provider_id = $3
-       AND claim.role_flags <> 0
+       AND ${phiEffectiveCoreRoleFlagsSql("claim.site_id", "claim.user_id")} <> 0
        AND account.id <> $2
        AND (
-         $5
+         $4
          OR EXISTS (
            SELECT 1
            FROM phis.site_group_members shared
@@ -1907,7 +1904,7 @@ export async function listThreadCandidates(siteId: number, userId: number) {
          )
        )
      ORDER BY account.id, display_name ASC`,
-    [siteId, userId, PHI_CORE_ROLE_PROVIDER_ID, PhiSiteGroupFlags.ShowMemberCompany, mayReachAllStaff],
+    [siteId, userId, PhiSiteGroupFlags.ShowMemberCompany, mayReachAllStaff],
   );
 
   return {

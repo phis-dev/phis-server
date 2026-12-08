@@ -26,9 +26,12 @@ The following concepts are independent:
 - a Storage Profile binds an Asset to one physical Storage Provider and configuration;
 - an Asset delivery policy determines who may read its binary representation.
 
-Roles must not be inferred from groups. Group membership must not grant Site administration, Builder,
-publishing, support, or accounting authority. A Storage Provider must not decide application-level
-viewer authorization.
+Rights come from groups in exactly one way (0.12, owner decision 2026-12-08): a group of kind **Team**
+carries what the Admin (Core roles, never Admin or Maintainer) and a ladder's Manager (levels up to Editor,
+duties) granted it, for its members (AUTHORIZATION.md, section 5). A Company or a Project never carries a
+right, and no group's membership is read as a role by itself: a grant states it, and the user-management
+surface shows its origin ("Accountant through Team Accounting"). Group membership in a Team never grants
+Admin or Maintainer. A Storage Provider must not decide application-level viewer authorization.
 
 ## 2. General Site groups
 
@@ -41,6 +44,7 @@ site_groups
 ├── provider_id
 ├── key
 ├── name
+├── kind          Team 1, Company 2, Project 3 (fixed at creation)
 ├── flags
 ├── retired_at
 ├── created_at
@@ -99,6 +103,28 @@ authorization path. They must not create another effective group table or Client
 Changing effective group membership increments the affected user's Site
 `authorization_revision`. Group claim caches are keyed by `(site_id, user_id,
 authorization_revision)` and must not survive a revision change.
+
+### Group kinds
+
+Every group states what it is in `site_groups.kind` (`PhiSiteGroupKind` in `@phis/contracts/site-groups`):
+
+- **Team** (1): an internal staff group; the only kind that carries rights. Created by a Maintainer or the
+  Admin; Module seeds may declare one (Support queues are Teams).
+- **Company** (2): a customer or vendor firm; its level reaches the firm's rows in an Add-on (a vendor's
+  offers, a firm's licences), never a right. Created by a Maintainer, the Admin, or an Add-on (`groups:v1`
+  `create` with `kind`).
+- **Project** (3): a working group, the general group of 0.11. Created by a Maintainer, the Admin, or an
+  Add-on.
+
+The kind is stated at creation, required on every path (`POST /api/site/groups { key, name, kind }`, the v1
+route, Module seeds, an Add-on's declared and runtime groups) and never changed; asking for an existing key
+under another kind is refused. There is no CHECK on the value list: Core checks it at creation, and a value
+this build does not know carries no rights. Groups that existed before 0.12 were classified by the hand
+script (Support's seed group Team, the Marketplace's Company, Core's own groups Project).
+
+The group level reaches an Add-on's rows of that group for every kind. Who administers a Team beyond
+creating, naming and retiring it -- admitting Staff accounts, Team levels up to Editor, invitations -- is
+the Team rules' (BUILD-ORDER 0.12, built on top of this schema: `site_team_invitations`).
 
 ### Groups are flat, deliberately
 
@@ -459,7 +485,9 @@ more of them. Administering the members of an existing group is the group's own 
 belong to Site administration either, or every membership change would queue behind an Admin.
 
 ```text
-create a group                                = Maintainer | Admin
+create a group (states its kind)              = Maintainer | Admin (an Add-on: Company or Project)
+give a Team Core roles                        = Admin
+give a Team a ladder's level or duties        = Admin, or that ladder's Manager (up to Editor)
 retire a group                                = that group's Manager, or Maintainer | Admin
 reactivate a retired group                    = Maintainer | Admin
 grant or revoke the Manager level             = Maintainer | Admin
@@ -476,8 +504,9 @@ untouchable for them, since the levels are cumulative and both demoting and remo
 be a demotion. A group therefore cannot lose its last Manager from the inside, and only Maintainer or
 Admin can leave one without.
 
-A Manager admits existing Site users only. Every member needs a matching `user_site_memberships` row,
-so there is no invitation path through a group. And a Manager administers the local assertion only:
+A Manager admits existing Site users only. Every member needs a matching `user_site_memberships` row.
+For Teams this turns around in 0.12 (invitations by address, `site_team_invitations`; a Team's Manager
+admits Staff accounts only, never themselves), built on top of the Team tables. And a Manager administers the local assertion only:
 a membership contributed by a Directory source is not locally editable, which means the effective
 membership can be raised locally but never cut below what a source asserts.
 

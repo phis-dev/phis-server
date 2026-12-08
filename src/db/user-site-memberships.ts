@@ -13,7 +13,14 @@ import {
 import { USER_SITE_FLAG_DISABLED, isUserSiteEnabled } from "@/lib/user-site-flags";
 import { resolveEffectivePhiViewerRoleClaims } from "@/lib/effective-authorization";
 import { resolveEffectivePhiViewerGroupClaims } from "@/db/site-groups";
+import {
+  phiEffectiveCoreRoleFlagsSql,
+  readPhiLadderStandingRows,
+  readPhiTeamCoreRoleFlags,
+  type PhiLadderStandingRow,
+} from "@/db/ladder-grants.mts";
 import { readAvailablePhisProviderIds } from "@/lib/addons/capability-snapshot";
+import { listPhiCountingLadders, projectPhiViewerLevelClaims } from "@/lib/addons/ladders";
 import { toPhiIsoString } from "@/lib/helpers/timestamp";
 
 export type UserSiteMembershipRecord = {
@@ -88,9 +95,12 @@ export async function getUserSiteMembership(userId: number, siteId: number) {
 export async function getEffectiveUserSiteAuthorization(userId: number, siteId: number) {
   // The available providers are read once and handed to both projections, which would otherwise each
   // build the same capability snapshot.
-  const [membership, availableProviderIds] = await Promise.all([
+  const pool = getPool();
+  const [membership, availableProviderIds, teamCoreRoleFlags, ladderRows] = await Promise.all([
     getUserSiteMembership(userId, siteId),
     readAvailablePhisProviderIds(siteId),
+    readPhiTeamCoreRoleFlags(pool, siteId, userId),
+    readPhiLadderStandingRows(pool, siteId, userId),
   ]);
   const groupClaims = await resolveEffectivePhiViewerGroupClaims(siteId, userId, availableProviderIds);
   return composeEffectiveUserSiteAuthorization({
@@ -100,6 +110,8 @@ export async function getEffectiveUserSiteAuthorization(userId: number, siteId: 
       ? { siteFlags: membership.siteFlags, authorizationRevision: membership.authorizationRevision }
       : null,
     persistedRoleClaims: membership?.roleClaims ?? [],
+    teamCoreRoleFlags,
+    ladderRows,
     groupClaims,
     availableProviderIds,
   });
@@ -110,21 +122,35 @@ export async function getEffectiveUserSiteAuthorization(userId: number, siteId: 
  *
  * `getEffectiveUserSiteAuthorization` reads it in its own statements; the request-actor read
  * (`site-request-actor.ts`) takes it from the one statement that also reads the session. Both end here.
+ *
+ * The Core claim is the person's own flags OR their Teams' (`phiEffectiveCoreRoleFlagsSql` is the same rule
+ * in SQL), and `levelClaims` fold their own ladder grants with their Teams' (`projectPhiViewerLevelClaims`)
+ * over the ladders that count on the Site. A disabled membership holds nothing: no roles, no levels.
  */
 export function composeEffectiveUserSiteAuthorization(input: {
   userId: number;
   siteId: number;
   membership: { siteFlags: number; authorizationRevision: number } | null;
   persistedRoleClaims: readonly PhiViewerRoleClaim[];
+  /** The Core role flags the person holds through Teams (`phiTeamCoreRoleFlagsSql`). */
+  teamCoreRoleFlags: number;
+  /** What the person holds on each ladder, per origin (`phiLadderStandingRowsSql`). */
+  ladderRows: readonly PhiLadderStandingRow[];
   groupClaims: PhiViewerGroupClaim[];
   availableProviderIds: ReadonlySet<string>;
 }) {
-  const roleClaims = resolveEffectivePhiViewerRoleClaims(input.persistedRoleClaims, input.availableProviderIds);
+  const teamFlags = Number.isInteger(input.teamCoreRoleFlags) && input.teamCoreRoleFlags > 0 ? input.teamCoreRoleFlags : 0;
+  const roleClaims = resolveEffectivePhiViewerRoleClaims(input.persistedRoleClaims, input.availableProviderIds)
+    .map((claim) => claim.providerId === PHI_CORE_ROLE_PROVIDER_ID ? { ...claim, flags: claim.flags | teamFlags } : claim);
+  const levelClaims = projectPhiViewerLevelClaims(input.ladderRows, listPhiCountingLadders(input.availableProviderIds));
   return {
     userId: input.userId,
     siteId: input.siteId,
     roleClaims,
     groupClaims: input.groupClaims,
+    levelClaims,
+    /** The rows `levelClaims` were folded from, for a reader that counts a ladder the Site's list does not. */
+    ladderRows: input.ladderRows,
     coreRoleFlags:
       roleClaims.find((claim) => claim.providerId === PHI_CORE_ROLE_PROVIDER_ID)?.flags ?? 0,
     siteFlags: input.membership?.siteFlags ?? 0,
@@ -357,21 +383,20 @@ export async function clearPhiUserModuleStateKey(userId: number, siteId: number,
 }
 
 /**
- * The members of a Site whose own Core role claim holds one of `roleFlags` and whose membership is enabled,
- * by user id: who Core writes to in a Site role (the Accounting notice of proposed tax rates goes to Admin
- * and Accountant). The claim as stored; a Core Admin without a membership of the Site is not a member here.
+ * The members of a Site whose effective Core roles (their own and their Teams', `phiEffectiveCoreRoleFlagsSql`)
+ * hold one of `roleFlags` and whose membership is enabled, by user id: who Core writes to in a Site role (the
+ * Accounting notice of proposed tax rates goes to Admin and Accountant). A Core Admin without a membership of
+ * the Site is not a member here.
  */
 export async function listPhiSiteUserIdsWithCoreRoles(siteId: number, roleFlags: number): Promise<number[]> {
   const { rows } = await getPool().query<{ user_id: number }>(
-    `SELECT claim.user_id
-     FROM phis.user_site_role_claims claim
-     JOIN phis.user_site_memberships membership ON membership.user_id = claim.user_id AND membership.site_id = claim.site_id
-     WHERE claim.site_id = $1
-       AND claim.provider_id = $2
-       AND (claim.role_flags & $3) <> 0
-       AND (membership.user_site_flags & $4) = 0
-     ORDER BY claim.user_id`,
-    [siteId, PHI_CORE_ROLE_PROVIDER_ID, roleFlags, USER_SITE_FLAG_DISABLED],
+    `SELECT membership.user_id
+     FROM phis.user_site_memberships membership
+     WHERE membership.site_id = $1
+       AND (${phiEffectiveCoreRoleFlagsSql("membership.site_id", "membership.user_id")} & $2) <> 0
+       AND (membership.user_site_flags & $3) = 0
+     ORDER BY membership.user_id`,
+    [siteId, roleFlags, USER_SITE_FLAG_DISABLED],
   );
   return rows.map((row) => row.user_id);
 }

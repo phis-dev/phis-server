@@ -26,7 +26,8 @@ import { PhiMediaDeliveryPolicy, PhiMediaLifecycleStatus } from "@/db/media-spac
 import { replaceSiteContentEntryTags, setSiteContentEntryCategory } from "@/db/site-content-terms";
 import { userDisplayNameSql } from "@/db/user-profiles";
 import { USER_SITE_FLAG_DISABLED } from "@/lib/user-site-flags";
-import { PHI_CORE_ROLE_PROVIDER_ID, PhiBaseRole } from "@phis/contracts/access";
+import { phiEffectiveCoreRoleFlagsSql } from "@/db/ladder-grants.mts";
+import { PhiBaseRole } from "@phis/contracts/access";
 
 /*
  * Content types: entries that are content only, written by Authors and published by Publishers
@@ -993,15 +994,13 @@ export async function listSiteContentEntryAuthorCandidates(siteId: number): Prom
     `SELECT m.user_id,
             COALESCE(${userDisplayNameSql("profile")}, account.email_normalized, 'User #' || m.user_id::text) AS name
      FROM phis.user_site_memberships m
-     JOIN phis.user_site_role_claims claim
-       ON claim.user_id = m.user_id AND claim.site_id = m.site_id AND claim.provider_id = $2
      LEFT JOIN phis.user_profiles profile ON profile.user_id = m.user_id
      LEFT JOIN phis.user_account_directory account ON account.id = m.user_id
      WHERE m.site_id = $1
        AND (m.user_site_flags & ${USER_SITE_FLAG_DISABLED}) = 0
-       AND (claim.role_flags & $3) <> 0
+       AND (${phiEffectiveCoreRoleFlagsSql("m.site_id", "m.user_id")} & $2) <> 0
      ORDER BY LOWER(COALESCE(${userDisplayNameSql("profile")}, account.email_normalized, '')), m.user_id`,
-    [siteId, PHI_CORE_ROLE_PROVIDER_ID, ENTRY_AUTHOR_ROLE_FLAGS],
+    [siteId, ENTRY_AUTHOR_ROLE_FLAGS],
   );
   return rows.map((row) => ({ userId: row.user_id, name: row.name }));
 }
@@ -1044,12 +1043,10 @@ export async function curateSiteContentEntry(input: {
       const { rowCount } = await client.query(
         `SELECT 1
          FROM phis.user_site_memberships m
-         JOIN phis.user_site_role_claims claim
-           ON claim.user_id = m.user_id AND claim.site_id = m.site_id AND claim.provider_id = $3
          WHERE m.site_id = $1 AND m.user_id = $2
            AND (m.user_site_flags & ${USER_SITE_FLAG_DISABLED}) = 0
-           AND (claim.role_flags & $4) <> 0`,
-        [input.siteId, input.authorUserId, PHI_CORE_ROLE_PROVIDER_ID, ENTRY_AUTHOR_ROLE_FLAGS],
+           AND (${phiEffectiveCoreRoleFlagsSql("m.site_id", "m.user_id")} & $3) <> 0`,
+        [input.siteId, input.authorUserId, ENTRY_AUTHOR_ROLE_FLAGS],
       );
       if ((rowCount ?? 0) === 0) {
         return "author_not_eligible" as const;

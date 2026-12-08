@@ -3,7 +3,7 @@ import { spawn } from "node:child_process";
 import { access, chmod, chown, cp, mkdir, readFile, readdir, rename, rm, rmdir, stat, symlink, unlink, writeFile } from "node:fs/promises";
 import path from "node:path";
 
-import { PHI_CMS_AREA_KEYS } from "@phis/contracts/cms";
+import { PHI_CMS_AREA_KEYS, type PhiCmsAreaKey } from "@phis/contracts/cms";
 
 import { buildSiteModuleProjection, siteModuleClientProjectionFile } from "../cli/modules.mts";
 import { toPhiRecord } from "./helpers/record.ts";
@@ -11,7 +11,11 @@ import { precompressStaticDirectory } from "./static-precompress.mts";
 
 export const PHI_SITE_SCAFFOLD_VERSION = 3;
 
-const AREAS = ["accounting", "admin", "app", "builder", "editor"] as const;
+/**
+ * The Areas with a route tree of their own: every Area of the registry (`PHI_CMS_AREAS`) but Public, whose
+ * pages are the static tree and the catch-all. A Site gaining an Area gains its routes at the next reconcile.
+ */
+const AREAS = PHI_CMS_AREA_KEYS.filter((area): area is Exclude<PhiCmsAreaKey, "public"> => area !== "public");
 
 /**
  * The two route trees, each under its own root Layout.
@@ -66,13 +70,10 @@ const ROOT_SLOTS = [
  * client-navigates there in any case; the proxy reaches that tree with a document request.
  */
 const SLOT_DEFAULT = `import { createPhiNextAreaSlotDefault } from "@phis/ui/next/area-route";\n\nexport default createPhiNextAreaSlotDefault();\n`;
-const AREA_NAMES = {
-  accounting: "Accounting",
-  admin: "Admin",
-  app: "App",
-  builder: "Builder",
-  editor: "Editor",
-} as const;
+/** The name an Area's factories carry in `@phis/ui` (`createPhiIntraCmsSiteBridge`): its key, capitalised. */
+const AREA_NAMES = Object.fromEntries(
+  AREAS.map((area) => [area, `${area.charAt(0).toUpperCase()}${area.slice(1)}`]),
+) as Readonly<Record<typeof AREAS[number], string>>;
 
 export type PhiSiteScaffoldPackageManager = "pnpm" | "npm" | "yarn" | "bun";
 export const PHI_SITE_SCAFFOLD_PACKAGE_MANAGERS: readonly PhiSiteScaffoldPackageManager[] = ["pnpm", "npm", "yarn", "bun"];

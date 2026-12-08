@@ -16,13 +16,14 @@ vi.mock("@/db/user-admin", () => ({ searchSiteMembers: mocks.search }));
 
 import { GET } from "./route";
 
-function actor(flags: number) {
+function actor(flags: number, levelClaims: { ladder: `@${string}/${string}`; level: number; duties: number }[] = []) {
   return {
     session: { userId: 9 },
     siteRole: {
       enabled: true,
       roleClaims: flags ? [{ providerId: PHI_CORE_ROLE_PROVIDER_ID, flags }] : [],
       groupClaims: [],
+      levelClaims,
     },
   };
 }
@@ -62,6 +63,17 @@ describe("GET /api/site/members", () => {
     const response = await ask("?q=ada");
 
     expect(response.status).toBe(403);
+    expect(mocks.search).not.toHaveBeenCalled();
+  });
+
+  it("answers a Staff account holding Editor on a ladder of the Site, who names members inside that Add-on", async () => {
+    mocks.actor.mockResolvedValue(actor(PhiBaseRole.Staff, [{ ladder: "@acme/licences", level: 7, duties: 0 }]));
+    expect((await ask("?q=ada")).status).toBe(200);
+  });
+
+  it("refuses a Staff account that is only Author or Member on a ladder", async () => {
+    mocks.actor.mockResolvedValue(actor(PhiBaseRole.Staff, [{ ladder: "@acme/licences", level: 3, duties: 1 }]));
+    expect((await ask("?q=ada")).status).toBe(403);
     expect(mocks.search).not.toHaveBeenCalled();
   });
 

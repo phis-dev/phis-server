@@ -1,6 +1,6 @@
 import type { NextRequest } from "next/server";
 
-import { requireSiteAccountingApiContext } from "@/lib/guards/site-admin-api";
+import { requireSiteProductDirectoryApiContext } from "@/lib/guards/site-admin-api";
 import { answerSiteProductDirectory } from "@/lib/site-product-directory";
 
 export const dynamic = "force-dynamic";
@@ -17,7 +17,7 @@ export const dynamic = "force-dynamic";
  * Asset that is no image.
  */
 export async function GET(request: NextRequest) {
-  const { context, error } = await requireSiteAccountingApiContext(request);
+  const { context, error } = await requireSiteProductDirectoryApiContext(request);
   if (error) return error;
   return answerSiteProductDirectory(request, context);
 }

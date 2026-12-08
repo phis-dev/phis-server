@@ -99,7 +99,7 @@ describe("durable Payment execution", () => {
       (addon_id, package_name, package_version, server_abi, manifest_digest, release_build_id)
       VALUES ($1, $1, '0.1.0', '^1', repeat('0', 64), 'pgtest') ON CONFLICT (addon_id) DO NOTHING`, [addon]);
     for (const selected of [site, otherSite]) {
-      const policy = { roles: [], jobs: [], events: [] };
+      const policy = { requires: [], jobs: [], events: [] };
       const profile = await writePhisPaymentProfile(pool, selected.id, providerBinding.addonId, {
         key: "sandbox", providerKey: "@pgtest/payment-provider/test", mode: "test", credentialReferences: {}, observers: [], grants: [CONSUMER, OTHER_CONSUMER].map(consumerAddonId => ({
           consumerAddonId, operations: ["read", "create", "complete", "refresh", "capture", "cancel", "refund"], merchantActions: { capture: policy, cancel: policy, refund: policy },
@@ -551,7 +551,7 @@ describe("durable Payment execution", () => {
   });
   it("records each currency per declared policy beside the others, reads the features from the recording and asks again at most once a minute", async () => {
     const pool = await requirePhiTestDatabase();
-    const policy = { roles: [], jobs: [], events: [] };
+    const policy = { requires: [], jobs: [], events: [] };
     let profile = await writePhisPaymentProfile(pool, site.id, providerBinding.addonId, {
       key: "reach", providerKey: "@pgtest/payment-provider/test", mode: "test", credentialReferences: {}, observers: [],
       grants: [{ consumerAddonId: CONSUMER, operations: ["read"], merchantActions: { capture: policy, cancel: policy, refund: policy, profileRefresh: policy } }],
@@ -635,7 +635,7 @@ describe("durable Payment execution", () => {
   });
   it("lists the profiles whose grant for the consumer holds read, with their state, by key", async () => {
     const pool = await requirePhiTestDatabase();
-    const policy = { roles: [], jobs: [], events: [] };
+    const policy = { requires: [], jobs: [], events: [] };
     const merchantActions = { capture: policy, cancel: policy, refund: policy };
     const draft = (key: string, grants: unknown[]) => ({ key, providerKey: "@pgtest/payment-provider/test", mode: "test" as const, credentialReferences: {}, observers: [], grants } as PhisPaymentProfileDraft);
     await writePhisPaymentProfile(pool, site.id, providerBinding.addonId, draft("list-b", [{ consumerAddonId: CONSUMER, operations: ["read", "create"], merchantActions }]), false);

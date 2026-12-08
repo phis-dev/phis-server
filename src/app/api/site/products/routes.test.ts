@@ -15,7 +15,7 @@ const mocks = vi.hoisted(() => ({
   log: vi.fn(),
 }));
 
-vi.mock("@/lib/guards/site-admin-api", () => ({ requireSiteAccountingApiContext: mocks.guard }));
+vi.mock("@/lib/guards/site-admin-api", () => ({ requireSiteProductDirectoryApiContext: mocks.guard }));
 // The rule error stays real: the route decides the status from `instanceof`.
 vi.mock("@/db/products.mts", async (importOriginal) => ({
   ...(await importOriginal<typeof import("@/db/products.mts")>()),

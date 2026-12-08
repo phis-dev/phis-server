@@ -69,7 +69,7 @@ describe("putting bytes the Add-on holds", () => {
       actorUserId: "actorUserId" in options ? (options.actorUserId ?? null) : null,
       schema: descriptor,
       mayActOnRow: async () => options.mayActOnRow ?? true,
-      hasRole: async () => false,
+      meets: async () => false,
       proxyUploadUrl: ({ token }) => `/api/site/media/uploads/${token}`,
       announcesChanges: options.announces ?? false,
       unauthenticated: options.unauthenticated ?? false,

@@ -13,13 +13,18 @@ vi.mock("../../db/payments.mts", () => ({ listPhisPaymentProfilesGrantedTo: (...
 vi.mock("../../db/payment-subscriptions.mts", () => ({ readPhisPaymentSubscription: async () => ({ record: { id: "subscription-1", profileKey: "sandbox" } }) }));
 vi.mock("../db-transaction.ts", () => ({ withPoolTransaction: (...args: unknown[]) => dependencies.transaction(...args as []) }));
 vi.mock("../addons/site-access.ts", () => ({ holdsPhisSiteAccess: async () => dependencies.admin, holdsPhisBillingRole: async () => dependencies.billing }));
-vi.mock("../addons/roles-capability.ts", () => ({ buildPhisAddonRolesCapability: () => ({ has: async (role: string) => dependencies.role && role === "merchant" }) }));
+// The acting person's standing: Admin (`dependencies.admin`) or Editor on the consumer's ladder (`dependencies.role`).
+vi.mock("../addons/levels-capability.ts", () => ({ phisOwnLadderOf: () => undefined, readPhisActingSubject: async () => ({
+  authenticated: true, enabled: true, coreRoleFlags: dependencies.admin ? 1 : 0,
+  roleClaims: dependencies.admin ? [{ providerId: "@phis/server/core", flags: 1 }] : [],
+  levelClaims: dependencies.role ? [{ ladder: "@test/shop", level: 7, duties: 0 }] : [],
+}) }));
 
 describe("Core-bound Payment merchant authority", () => {
-  const manifest = { addonId: "@test/shop", roles: [{ name: "merchant" }], jobs: [{ id: "settle" }], eventHandlers: [{ event: "payment.changed" }] } as PhisAddonManifestV1;
+  const manifest = { addonId: "@test/shop", jobs: [{ id: "settle" }], eventHandlers: [{ event: "payment.changed" }] } as unknown as PhisAddonManifestV1;
   beforeEach(() => {
     dependencies.admin = false; dependencies.role = false; dependencies.transaction.mockClear();
-    const policy = { roles: ["merchant"], jobs: ["settle"], events: ["payment.changed"] };
+    const policy = { requires: [{ ladder: "@test/shop" as const, minLevel: "editor" as const }], jobs: ["settle"], events: ["payment.changed"] };
     dependencies.profile = { key: "sandbox", siteId: 1, providerKey: "@test/provider/main", providerAddonId: "@test/provider", mode: "test",
       credentialReferences: {}, observers: [], merchantIdentity: "acct_test", revision: 1, enabled: true, retired: false, probedAt: "2026-10-04T00:00:00.000Z", features: {}, grants: [{ consumerAddonId: manifest.addonId, operations: ["read", "refund"], merchantActions: { capture: policy, cancel: policy, refund: policy } }] } as PhisPaymentProfile;
     dependencies.payment = { record: { id: "payment-1", profileKey: "sandbox", status: "captured", pricing: { basis: "final", tax: "none" } }, consumerAddonId: manifest.addonId, siteId: 1 } as PhisStoredPayment;
@@ -48,7 +53,7 @@ describe("Core-bound Payment merchant authority", () => {
     await expect(tryRefund(authority)).rejects.toThrow("authorized-reservation-boundary");
     expect(dependencies.transaction).toHaveBeenCalledOnce();
   });
-  it("uses existing Site Admin or consumer role authority", async () => {
+  it("admits the Site Admin, and a person meeting the policy's requires on the consumer's ladder", async () => {
     dependencies.admin = true;
     await expect(tryRefund({ kind: "request", operator: false, actorUserId: 7 })).rejects.toThrow("authorized-reservation-boundary");
     dependencies.admin = false; dependencies.role = true;
@@ -62,8 +67,8 @@ describe("Core-bound Payment merchant authority", () => {
 });
 
 describe("a profile's recorded features, the two operations a hook may call", () => {
-  const manifest = { addonId: "@test/shop", roles: [{ name: "merchant" }], jobs: [], eventHandlers: [{ event: "payment.changed" }] } as unknown as PhisAddonManifestV1;
-  const policy = { roles: ["merchant"], jobs: [], events: [] };
+  const manifest = { addonId: "@test/shop", jobs: [], eventHandlers: [{ event: "payment.changed" }] } as unknown as PhisAddonManifestV1;
+  const policy = { requires: [{ ladder: "@test/shop" as const, minLevel: "editor" as const }], jobs: [], events: [] };
   const currency = { amounts: "single", conversion: "none", conversionCurrencies: [], conversionCost: null, settlementCurrencies: ["CHF"], flags: 0 };
   const every = { units: ["day", "week", "month", "year"], maxDays: null };
   const recording = { currency: "CHF", probedAt: "2026-11-21T10:00:00.000Z", policies: [
@@ -168,7 +173,7 @@ describe("a profile's recorded features, the two operations a hook may call", ()
 });
 
 describe("the profiles a consumer may choose from", () => {
-  const manifest = { addonId: "@test/shop", roles: [], jobs: [], eventHandlers: [] } as unknown as PhisAddonManifestV1;
+  const manifest = { addonId: "@test/shop", jobs: [], eventHandlers: [] } as unknown as PhisAddonManifestV1;
   it("names the profiles granted to this consumer on this Site, in one read", async () => {
     const summary = { profileKey: "stripe-ch", providerKey: "@test/provider/main", providerAddonId: "@test/provider", mode: "test", state: "enabled" };
     dependencies.granted.mockReset(); dependencies.granted.mockResolvedValue([summary]);

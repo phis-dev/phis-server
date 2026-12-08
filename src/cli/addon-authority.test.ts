@@ -30,7 +30,6 @@ function manifest(packageVersion: string, queries: unknown[]) {
     apiRoutes: [],
     hooks: [],
     jobs: [],
-    roles: [{ name: "clerk", grantableBy: { siteAccess: "site-admin" } }],
     schema: {
       descriptorVersion: 1,
       version: 1,
@@ -69,7 +68,7 @@ const refill = {
   kind: "update",
   name: "refill",
   table: "offer",
-  requiresRole: "clerk",
+  requires: [{ ladder: ADDON, minLevel: "editor" }],
   set: [{ column: "capacity", add: { kind: "parameter", name: "by" } }],
   idParameter: "id",
 };
@@ -144,12 +143,12 @@ describe("queries that run with the Add-on's own authority, as the operator is t
     expect(upgraded.warnings).toEqual([]);
   });
 
-  it("refuses to install a build that states a role beside the Add-on's authority", async () => {
+  it("refuses to install a build that states a level beside the Add-on's authority", async () => {
     const root = await phiRoot();
-    const contradictory = { ...claim, requiresRole: "clerk" };
+    const contradictory = { ...claim, requires: [{ ladder: ADDON, minLevel: "editor" }] };
     await expect(installAddon(
       root,
       new Map([["artifact", await artifact(root, manifest("1.0.0", [contradictory]))]]),
-    )).rejects.toThrow(/states both authority "addon" and requiresRole/);
+    )).rejects.toThrow(/under the Add-on's own authority asks for no level/);
   });
 });

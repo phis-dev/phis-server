@@ -2,7 +2,6 @@ import "server-only";
 
 import { PhiUserEmailSource } from "@phis/contracts/access";
 
-import { replacePhisUserAddonRoles } from "@/db/server-addon-roles.mts";
 import { setAdminUserEnabled } from "@/db/user-admin";
 import {
   updateUserAccountFlags,
@@ -18,13 +17,14 @@ import { PhiUserAccountFlag } from "@/lib/constants/user-account-flags";
 /**
  * What one save of a Site user in user administration writes, already decided by the caller.
  *
- * The caller has refused everything it can refuse (who may change what, who owns the account, which Add-on
- * roles the actor may give or take); what is left is the write, and the write is one transaction.
+ * The caller has refused everything it can refuse (who may change what, who owns the account); what is left
+ * is the write, and the write is one transaction. Levels and duties are granted elsewhere
+ * (`/api/site/grants`), never through this save.
  */
 export type SiteUserSave = {
   siteId: number;
   userId: number;
-  /** The acting Site Admin, recorded as the one who granted Add-on roles. */
+  /** The acting Site Admin. */
   actorUserId: number;
   /** The account's own fields, only where this Site owns the account alone; null leaves them as they are. */
   account: null | {
@@ -41,16 +41,10 @@ export type SiteUserSave = {
   enabled: boolean | null;
   /** Ask for a password change at the next sign-in; a hash is given only where the account has none yet. */
   passwordReset: null | { newPasswordHash: string | null };
-  /** The Add-on roles to give and take, as the difference already checked; null leaves them alone. */
-  addonRoles: null | {
-    grant: readonly { addonId: string; role: string }[];
-    revoke: readonly { addonId: string; role: string }[];
-  };
 };
 
 /**
- * Saves the person and, when the save carries them, the Add-on roles in ONE transaction: whatever fails,
- * nothing of it is stored. Sessions are ended in the same transaction, so a rolled-back save never signs
+ * Saves the person in ONE transaction: whatever fails, nothing of it is stored. Sessions are ended in the same transaction, so a rolled-back save never signs
  * anybody out.
  */
 export async function saveSiteUser(input: SiteUserSave) {
@@ -97,15 +91,6 @@ export async function saveSiteUser(input: SiteUserSave) {
       await revokeUserSessionsForSite(input.userId, input.siteId, client);
     }
 
-    if (input.addonRoles && (input.addonRoles.grant.length > 0 || input.addonRoles.revoke.length > 0)) {
-      return await replacePhisUserAddonRoles(client, {
-        siteId: input.siteId,
-        userId: input.userId,
-        grant: input.addonRoles.grant,
-        revoke: input.addonRoles.revoke,
-        grantedByUserId: input.actorUserId,
-      });
-    }
-    return { granted: [], revoked: [] };
+    return { saved: true as const };
   });
 }

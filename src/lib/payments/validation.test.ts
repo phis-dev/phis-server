@@ -235,24 +235,25 @@ describe("Payment authority inputs", () => {
       expect(() => buildPhisPaymentProviderContext({ ...profile, credentialReferences: { apiKey: reference } }, "demo", read)).toThrow();
     }
   });
-  it("refuses grants for undeclared roles, jobs, events or consumers without owner events", () => {
+  it("refuses grants for conditions off the consumer's ladder, undeclared jobs, events or consumers without owner events", () => {
     const provider = { addonId: "@phis/stripe", serviceProviders: [{ serviceKind: "@phis/server/service/payments", providerKey: "@phis/stripe/stripe" }] } as PhisAddonManifestV1;
-    const consumer = { addonId: "@test/consumer", requiredCoreCapabilities: ["@phis/server/payments:v1"], roles: [{ name: "merchant" }], jobs: [{ id: "settle" }], eventHandlers: [{ event: "payment.changed" }] } as PhisAddonManifestV1;
-    const empty = { roles: [], jobs: [], events: [] };
+    const consumer = { addonId: "@test/consumer", requiredCoreCapabilities: ["@phis/server/payments:v1"], duties: [{ bit: 0, label: "Refunds", description: "Refunds payments." }], jobs: [{ id: "settle" }], eventHandlers: [{ event: "payment.changed" }] } as unknown as PhisAddonManifestV1;
+    const empty = { requires: [] as unknown[], jobs: [], events: [] };
+    const merchant = [{ ladder: "@test/consumer", minLevel: "editor" }, { ladder: "@test/consumer", duty: 0 }];
     const draft = { key: "test", providerKey: "@phis/stripe/stripe", mode: "test", credentialReferences: { apiKey: "site:demo:addon:@phis/stripe:sandbox-api" },
-      grants: [{ consumerAddonId: consumer.addonId, operations: ["read", "refund"], merchantActions: { capture: empty, cancel: empty, refund: { ...empty, roles: ["merchant"] } } }],
+      grants: [{ consumerAddonId: consumer.addonId, operations: ["read", "refund"], merchantActions: { capture: empty, cancel: empty, refund: { ...empty, requires: merchant } } }],
       observers: [] as { observerAddonId: string }[] };
     expect(validatePhisPaymentProfileDraft(draft, "demo", provider, { [consumer.addonId]: consumer })).toEqual(draft);
-    const invalid = structuredClone(draft); invalid.grants[0]!.merchantActions.refund.roles = ["admin-of-another-addon"];
+    const invalid = structuredClone(draft); invalid.grants[0]!.merchantActions.refund.requires = [{ ladder: "@other/addon", minLevel: "manager" }];
     expect(() => validatePhisPaymentProfileDraft(invalid, "demo", provider, { [consumer.addonId]: consumer })).toThrow();
     expect(() => validatePhisPaymentProfileDraft(draft, "demo", provider, { [consumer.addonId]: { ...consumer, eventHandlers: [] } })).toThrow();
     // Who may ask the Provider again for the profile's reach: optional, checked like the others where stated.
     const refresh = structuredClone(draft) as typeof draft & { grants: { merchantActions: Record<string, unknown> }[] };
-    refresh.grants[0]!.merchantActions.profileRefresh = { ...empty, roles: ["merchant"] };
+    refresh.grants[0]!.merchantActions.profileRefresh = { ...empty, requires: merchant };
     expect(validatePhisPaymentProfileDraft(refresh, "demo", provider, { [consumer.addonId]: consumer })).toEqual(refresh);
-    refresh.grants[0]!.merchantActions.profileRefresh = { ...empty, roles: ["admin-of-another-addon"] };
+    refresh.grants[0]!.merchantActions.profileRefresh = { ...empty, requires: [{ ladder: "@test/consumer", duty: 3 }] };
     expect(() => validatePhisPaymentProfileDraft(refresh, "demo", provider, { [consumer.addonId]: consumer })).toThrow();
-    refresh.grants[0]!.merchantActions.profileRefresh = { roles: [] };
+    refresh.grants[0]!.merchantActions.profileRefresh = { ...empty, roles: [] };
     expect(() => validatePhisPaymentProfileDraft(refresh, "demo", provider, { [consumer.addonId]: consumer })).toThrow();
     // The observers are a list of their own, required, empty where nobody observes.
     const { observers: _observers, ...withoutObservers } = draft;

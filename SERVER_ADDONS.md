@@ -314,13 +314,13 @@ because a hook has no authentication policy to fall back on and Core will not gu
 | `rateLimitClass` | optional, absent means no limit | **required** | The bucket the request is counted in; see below. |
 | `verification` | -- | optional | How Core checks the caller's signature; see [External hooks](#external-hooks). |
 
-`auth` takes one of four values (`PhisAddonAuthPolicy`):
+`auth` takes one of three values (`PhisAddonAuthPolicy`):
 
 - `internal` -- the caller holds the internal API token, which is what a Site's server presents. No user
   is resolved; the handler sees an internal actor.
-- `site-user` -- the internal API token and a signed-in user of the Site. `siteScoped` must be `true`.
-- `site-admin` -- the internal API token and a signed-in user holding the Site admin role, refused with
-  `403` otherwise. `siteScoped` must be `true`.
+- `site-user` -- the internal API token and a signed-in user of the Site. `siteScoped` must be `true`, and
+  the route names its `area` and, in a staff Area, `requires`, which Core checks before the handler
+  ([Areas and levels](#areas-and-levels)); refused with `403` otherwise. (`site-admin` is gone since 0.12.)
 - `operator` -- an operator session. `siteScoped` is the descriptor's choice here, since an operator is
   not a user of any one Site.
 
@@ -878,7 +878,8 @@ the answer is one JSON value, which the CLI prints. A command context carries `a
 
 A command has an actor, and that is the line between it and a job. `--as` names a member of the Site
 who is not disabled, and the command's capabilities are bound to that person as a `site-user` route's
-are: the roles capability answers for them, the guarded queries refuse what they may not do, and what
+are: the command's `area` and `requires` are checked for them before its handler, `levels:v1` answers for
+them, the guarded queries refuse what they may not do, and what
 they write carries them as its author. A command can therefore do nothing that person could not do in
 the browser. Naming somebody is safe because the route takes only the internal token, which only the
 operator holds; no request to an Add-on's own routes reaches it.
@@ -1197,7 +1198,7 @@ dispatch, by the job runner, and when its service factory is resolved.
 | `@phis/server/assets:v1` | yes -- [`assets:v1`](#assetsv1) | files in the slots a table declared, in the Add-on's own Space |
 | `@phis/server/secrets:v1` | yes -- [`secrets:v1`](#secretsv1) | reading what the operator set as a secret |
 | `@phis/server/settings:v1` | yes -- [`settings:v1`](#settingsv1) | reading what the operator configured for the Site |
-| `@phis/server/roles:v1` | yes -- [Add-on roles](#add-on-roles) | whether the actor holds one of the Add-on's declared roles |
+| `@phis/server/levels:v1` | yes -- [Areas and levels](#areas-and-levels) | the actor's level and duties on the Add-on's ladder |
 | `@phis/server/payments:v1` | yes -- [PAYMENTS.md](./PAYMENTS.md) §4 | checkout, capture, refunds, subscriptions |
 | `@phis/server/payment-notifications:v1` | yes -- [PAYMENTS.md](./PAYMENTS.md) §7 and [External hooks](#external-hooks) | a Provider's notifications, in a bound hook |
 | `@phis/server/notifications:v1` | yes -- [`notifications:v1`](#notificationsv1) | writing to a person; Core addresses and sends |
@@ -1485,12 +1486,12 @@ change the row**. That last one matters: putting a file on a row changes it, so 
 authority that decides. Without it this would be a second, quieter way past the ladder -- a caller who
 may not edit an offering could still hang a package off it, which is editing it by another name.
 
-A slot may also state `requiresRole`, one of the Add-on's declared roles. It is asked first and refused
-loudly, as on a declared query, and it governs `begin`, `list` and `remove` on that slot; `list` without
-a slot takes every slot's role. On an owner- or group-scoped table it narrows -- the row's authority
-still has to agree. A table with neither has no row to judge, so validation makes every slot on it state
-a role, and the role is then the whole authority: that is how a category icon or a shop logo carries a
-file.
+A slot may also state `requires`, a requirement on the Add-on's ladder (any one of `{ ladder, minLevel }`,
+`{ ladder, duty }`). It is asked first and refused loudly, as on a declared query, and it governs `begin`,
+`list` and `remove` on that slot; `list` without a slot takes every slot's requirement. On an owner- or
+group-scoped table it narrows -- the row's authority still has to agree. A table with neither has no row to
+judge, so validation makes every slot on it state `requires`, and that is then the whole authority: that is
+how a category icon or a shop logo carries a file.
 
 Listing a `public` slot asks no role. Its files are fetched by anyone with the address, so which files a
 row carries is no secret, and a catalogue showing a product's pictures to a visitor has to be able to ask.
@@ -1664,23 +1665,23 @@ way, and a re-enabled Add-on finds its members still there.
 #### Groups an Add-on makes as it runs
 
 The `groups` list in a manifest is for the groups a Site always has -- known when the manifest was
-written, created per Site when the Site asks for the Add-on. `groupWriter: { allowedBy }` is for the
-other kind: one per vendor, per team, per tenant, whose number and names nobody knew in advance. It adds
-four methods to `groups:v1`:
+written, created per Site when the Site asks for the Add-on; each states its `kind` (Company 2 or Project 3;
+an Add-on declares no Team). `groupWriter: { requires }` is for the other kind: one per vendor, per tenant,
+whose number and names nobody knew in advance. It adds four methods to `groups:v1`:
 
 ```text
-create({ key, name })                    -> the group, made or already there
+create({ key, name, kind })              -> the group, made or already there (kind Company or Project)
 addMember({ groupId, userId, level })    -> boolean
 removeMember({ groupId, userId })        -> boolean
 retire({ groupId })                      -> boolean
 ```
 
-It is a **declaration** rather than a capability an Add-on simply has, for the reason `grantableBy`
-exists: the manifest is covered by a digest the running code cannot rewrite, so the author states who
-may cause a group and Core decides whether the condition is met. Without it, "an Add-on may make groups"
-would mean "an Add-on may make itself an authority container and fill it". `allowedBy` has the policy
-shape a role's `grantableBy` uses, is evaluated by the same function (`satisfiesPhisAddonGrantPolicy` in
-`src/lib/addons/role-granting.ts`), and has the same Site Admin floor. `addMember` also refuses a user who
+It is a **declaration** rather than a capability an Add-on simply has: the manifest is covered by a digest
+the running code cannot rewrite, so the author states who may cause a group and Core decides whether the
+condition is met. Without it, "an Add-on may make groups" would mean "an Add-on may make itself an
+authority container and fill it". `requires` is a requirement on the Add-on's ladder, met as a route's is
+(the Admin holds every level). `create` refuses a Team and refuses a key that exists under another kind: a
+group's kind never changes. `addMember` also refuses a user who
 is not an active member of the Site: a membership disabled on the Site, or an account disabled
 everywhere, counts as none.
 
@@ -1695,7 +1696,7 @@ against the provider-qualified key, and releasing it would let a later group of 
 them.
 
 The groups the manifest declares are not the writer's. They are the ones a Site always has and its
-administrators fill, and the writer's `allowedBy` may sit well below them: `create` refuses a declared
+administrators fill, and the writer's `requires` may sit well below them: `create` refuses a declared
 key, and `addMember`, `removeMember` and `retire` refuse a declared group.
 
 Nothing else changes: it is `phis.site_groups` with a different provider, so the ladder, the membership
@@ -2208,8 +2209,9 @@ A listing answers at most 500 entries, for one subject as for several: one that 
 **Another person's subject.** `subjectForUser({ userId })` answers the subject of a member of the Site,
 issued on first asking as `subject()` issues it, for staff acting on a person's behalf -- a licence granted
 by hand is the case that asked for it. It is allowed only while the acting user holds the Site access
-`accounting` or `support` (an Admin, an Accountant, a Supporter or a Maintainer), asked from the request's
-one read of their authorization snapshot that `authorization:v1` and `roles:v1` share; it throws for anybody
+`accounting` or `support` (an Admin, an Accountant, a Supporter or a Maintainer) or at least Editor on the
+calling Add-on's own ladder (its staff, in its own staff routes), asked from the request's one read of their
+authorization snapshot; it throws for anybody
 else, with nobody acting, and for a `userId` that is not a positive whole number. A user who is not a member
 of the Site answers `null` and is issued nothing. The Add-on keeps the subject and never the user id, which
 it holds only for the call; writing for the subject is `grant`'s question, as for any subject. The user id
@@ -2301,7 +2303,7 @@ throws, and so do `addresses` and `createAddress` without `address`.
 | Road | Who | What |
 | ---- | --- | ---- |
 | staff | an actor holding the Site access `support` | name, e-mail, telephone |
-| staff | an actor holding `accounting` (an Admin, a Maintainer, an Accountant) or `site-admin` | and the addresses |
+| staff | an actor holding `accounting` (an Admin, an Accountant) or `site-admin` | and the addresses |
 | self | the actor, about themself | all of their own |
 | background | nobody acting, under system authority: a job, an event handler, a verified hook | the fields the Site granted and the manifest still asks in `users.background` |
 
@@ -2718,261 +2720,73 @@ An occasion is rendered from the manifest installed at the moment of sending, so
 speaks with its current words, an occasion that was withdrawn settles the row without sending, and an
 Add-on that is disabled keeps its message owed until it is enabled again.
 
-### Add-on roles
+### Areas and levels
 
-`roles:v1` answers `has(role)` and `all()` for the acting user. The roles themselves are declared in the
-manifest, assigned in Core, and checked in three places: the handler, a declared query, and a browser
-access policy.
+Who may do what in an Add-on is two questions, answered by Core before the Add-on's code runs (0.12):
 
-#### Three questions, three mechanisms
-
-An Add-on that governs who may do what is always asking one of three questions, and answering all three
-with one tool is the mistake:
-
-| Question | Answered by |
-|---|---|
-| May this person do this **at all**? There is no row yet. | **Role** |
-| May this person touch **their own** row? | **`owner_user_id`** |
-| May several people share a row, each to a different depth? | **Group** and its ladder |
-
-The test: does the question concern a particular row? If not, it is a role. If yes and only the creator
-should reach it, ownership settles it. If yes and several people share it at different depths, it is a
-group.
-
-**A group is Core's vocabulary about shared rows; a role is the Add-on's vocabulary about actions.**
-Whatever Core evaluates has to be Core's word. The ladder's four levels are interpreted by
-`mayActOnScopedRow` (`src/lib/addons/capabilities.ts`): Author means "may change what is theirs", Editor
-"also what others wrote", Manager "also remove it". Core can apply that only because it knows what the
-words mean. Roles are opaque to Core by design: it stores them, answers `has()`, and compares a name. The
-ladder also hangs on the group while a role hangs on the Add-on, so the same person is Editor in one
-group and Member in another -- a dimension a role does not have.
-
-What already holds without any role:
-
-- Core writes the scope columns on insert, and a query descriptor has nowhere to name them, so an Add-on
-  cannot issue a row in somebody else's name.
-- Ownership works without any group. On a table that is `ownerScoped` and not `groupScoped`, the owner
-  reads and writes their rows and nobody else does.
-- A group means "everyone in here reads everything in here": a Member reads every row of the group. This
-  decides who may be put in a group -- never a customer, for instance.
-- An insert that names a group is refused unless the actor stands in it, loudly rather than silently: a
-  swallowed insert would look to the Add-on exactly like one that happened.
-- `data:v1` enforces the ladder on `update` and `delete` before the statement runs, whether or not the
-  Add-on declared `authorization:v1`.
-
-#### Declared in the manifest, held by Core
+1. **Which Area** -- a Core role's business. Every `site-user` route and every command names one Area of
+   the registry (`PHI_CMS_AREAS`: `public`, `app`, `admin`, `builder`, `editor`, `accounting`, `intra`).
+   Whoever's effective Core roles (their own and their Teams') the Area `admits` enters it; the Admin enters
+   every Area. `accounting` admits the Accountant and the Admin; `intra` every Core role, Staff included.
+2. **Which level or duty** -- the Add-on's ladder. A route or command in a staff Area states `requires`, a
+   non-empty any-of list of `{ ladder, minLevel }` and `{ ladder, duty }` on the Add-on's own ladder (its
+   id). Reading needs at least Member.
 
 ```ts
-roles: [
-  { name: "market-admin", grantableBy: { siteAccess: "site-admin" }, includes: ["reviewer"] },
-  { name: "vendor",       grantableBy: { role: "market-admin" } },
-  { name: "reviewer",     grantableBy: { role: "market-admin" } },
-]
+{ id: "orders", method: "GET", path: "orders", handler: "orders", auth: "site-user", siteScoped: true,
+  area: "intra", requires: [{ ladder: "@acme/shop", minLevel: "member" }] }
+{ id: "invoice", method: "POST", path: "orders/:id/invoice", handler: "invoice", auth: "site-user", siteScoped: true,
+  area: "accounting", requires: [{ ladder: "@acme/shop", minLevel: "manager" }, { ladder: "@acme/shop", duty: 0 }] }
+{ id: "mine", method: "GET", path: "my/orders", handler: "mine", auth: "site-user", siteScoped: true, area: "app" }
 ```
 
-A role is `{ name, description?, grantableBy, includes?, impliedBy? }` (`PhisAddonRoleDescriptor` in `@phis/contracts/addon`).
-`name` matches `^[a-z][a-z0-9-]{0,63}$` and is frozen from the first assignment: a grant is stored as
-text, and text does not follow a rename. `grantableBy` names exactly one of:
+The dispatcher checks both and answers `403` before the handler exists; a command run with `--as` is
+checked the same way and refused before its handler. A level never opens an Area and an Area never stands
+in for a level. A route in `public` or `app` states no `requires` -- customers hold no level, and staff work
+never sits behind a customer's door; the validator refuses one. `internal` and `operator` routes name
+neither. The route policy `site-admin` is gone: a Manager-only route is `area: <staff Area>, requires:
+[{ ladder, minLevel: "manager" }]`. A read route used from two staff Areas declares `intra`, whose admission
+contains `accounting`'s.
 
-- `{ siteAccess }` -- one of the Site accesses in `PHIS_SITE_ACCESS`: `site-admin`, `site-maintenance`,
-  `structure-authoring`, `content-editing`, `publishing`, `site-media`, `support`, `accounting`
-- `{ role }` -- another role this same Add-on declares
-
-The same bargain as `settings`: the Add-on states its vocabulary, Core holds the assignments, and the
-Add-on reads through `roles:v1` and never writes. There is no writer for the reason `settings:v1` and
-`secrets:v1` have none -- an Add-on able to grant its own roles could grant itself whatever those roles
-guard.
-
-`grantableBy` is how an Add-on decides for itself who may hand out its roles, **declaratively**. It lives
-in a manifest the digest covers, so the author sets the policy and the running code cannot rewrite it.
-Manifest validation (`src/lib/addons/manifest.ts`) refuses a `role` that names a role the Add-on does not
-declare, and refuses a role set in which no role is grantable by a Site access, because nobody could ever
-enter such a set. A Site Admin may always grant any role of any Add-on, so a badly declared graph never
-locks a Site out.
-
-`includes` is the ladder. A role usually stands above others: whoever administers the market also does
-what a reviewer does. Holding a role that includes another answers yes for the included one in every
-check Core makes -- `roles:v1` (`has()` and `all()`), `requiresRole` and `alsoAllowedByRole` on a query, a
-slot's `requiresRole`, a `{ role }` grant policy, and the viewer's `addonRoleClaims`. It is followed
-transitively and stays within the Add-on. What is stored is only what was granted, so revoking the upper
-role takes the implied ones with it, and the grant screens list grants, not implications
-(`expandPhisAddonHeldRoles` in `src/lib/addons/role-inclusion.ts`). Validation refuses an inclusion that
-names an undeclared role, the role itself, or a cycle: two roles that imply each other are one role.
-
-`impliedBy: { siteAccess }` hangs a role on a Site access, the derived rights of `PHIS_SITE_ACCESS_POLICIES`
-(`src/lib/addons/site-access.ts`):
-
-| Site access | Held by (enabled membership; a Site Admin holds every access) |
-| --- | --- |
-| `site-maintenance` | Maintainer |
-| `structure-authoring` | Maintainer, Builder |
-| `content-editing` | Maintainer, Author, Publisher |
-| `publishing` | Maintainer, Publisher |
-| `site-media` | Maintainer, Builder, Author, Publisher |
-| `support` | Maintainer, Supporter |
-| `accounting` | Maintainer, Accountant |
-
-Whoever holds the access holds the role without a grant of it, and what the role `includes` with it, in
-every check Core makes: `roles:v1`, `requiresRole` and `alsoAllowedByRole` on a query, a slot's
-`requiresRole`, a `{ role }` grant policy (and `groupWriter.allowedBy`), the viewer's `addonRoleClaims`, and
-the user-list filter by role. It is what two Add-ons that both need "whoever keeps the books" name instead of
-asking the Site to grant the same people twice; they still do not know each other. Nothing is stored:
-losing the access loses the role, a grant of the same role stays as it was, and it only ever widens who holds
-the role. Holding a role this way is not the standing to grant it; that stays `grantableBy`. The accesses are
-answered from the actor's authorization snapshot, read once per request (`roles:v1` shares it with
-`authorization:v1`) and not once per check. Validation accepts exactly `{ siteAccess }` naming one of the
-accesses above and refuses anything else; it refuses `site-admin` too, because a Site Admin holds every role
-already and the declaration would say nothing. `phis addon role --site <key>` prints it beside `grantableBy`.
-
-#### Where assignments are stored
-
-```sql
-CREATE TABLE phis.site_addon_user_roles (
-  site_id            SMALLINT     NOT NULL REFERENCES phis.sites(id) ON DELETE CASCADE,
-  addon_id           VARCHAR(255) NOT NULL REFERENCES phis.server_addons(addon_id) ON DELETE RESTRICT,
-  user_id            INT          NOT NULL REFERENCES phis.user_accounts(id) ON DELETE CASCADE,
-  role               VARCHAR(120) NOT NULL,
-  granted_by_user_id INT          NULL REFERENCES phis.user_accounts(id) ON DELETE SET NULL,
-  granted_at         TIMESTAMPTZ  NOT NULL DEFAULT NOW(),
-  PRIMARY KEY (site_id, addon_id, user_id, role),
-  CHECK (role <> '')
-);
-CREATE INDEX site_addon_user_roles_site_user_idx ON phis.site_addon_user_roles (site_id, user_id);
-```
-
-One Core table, not one per Add-on. That is what makes "what does this person hold on this Site" a single
-question across every installed Add-on -- with a private table per package, offboarding means visiting
-each of them. `role` is text rather than a foreign key: which roles exist is stated by the manifest, and
-a role table beside it would be a second truth, drifting at the next update. The primary key serves the
-runtime read; the index serves "what does this person hold, across all Add-ons".
-
-`phis addon purge` deletes an Add-on's assignments. `phis addon remove` and `phis addon disable` keep
-them.
-
-#### Reading, and what a new version drops
-
-`roles:v1` answers `has(role)` and `all()`, bound to the acting user of the request. No user id leaves
-Core: the Add-on learns whether, never who. Without an actor both answer no.
-
-A Site Admin holds every declared role of the Add-on without a stored assignment: `has()` is true for each
-declared role and `all()` returns them all, for as long as the actor is Site Admin on the Site. A holder of a
-Site access holds the roles that name it in `impliedBy`, and what they include, the same way. The same
-rule answers `requiresRole`/`alsoAllowedByRole`, a slot's `requiresRole` and the viewer's `addonRoleClaims`
-(`resolvePhisAddonHeldRoles`). Holding is not storage: the stored assignments are unchanged, and a recipient
-list built from "who has this role" must read them, not `roles:v1`, so an admin is not addressed by every
-role.
-
-Results are filtered against the roles the **current** manifest declares, the same way a stored setting
-nobody declared is ignored rather than handed over. An Add-on never sees a role it does not know.
-
-An assignment naming a role a newer version no longer declares is **kept**, never deleted: deleting would
-be silent loss of access during an upgrade. `readPhisAddonOrphanedRoles` (`src/db/server-addon-roles.mts`)
-lists such assignments per Site and role for the operator to decide on.
-
-#### A role in a declared query
-
-A declared query may state `requiresRole`, and Core refuses to run it for an actor who does not hold the
-name. Core still learns nothing: it does not know that `curator` moderates, only that this query is for
-whoever is one.
-
-That is what makes a table nobody owns writable. Without an owner and without a group there is no row for
-Core to judge, so the ladder answers no to every update and delete -- right for a row that should belong
-to somebody, wrong for a catalogue, a rate table or a moderation note. Such an update or delete must state
-a role, and validation refuses it otherwise. On an owned or grouped table the role narrows rather than
-replaces: both have to be satisfied. `alsoAllowedByRole` widens instead, for moderation (section 15,
-*Declared queries*).
-
-Where no role can fit -- a guest has none, and a customer's roles have no reason to name a stock count --
-a query may declare `authority: "addon"` instead and run with the Add-on's own authority. It is the
-bypass of both, declared on the one query, and the operator is shown it at install.
-
-#### Gating a surface on a role
-
-A role reaches the browser too, so a Module can leave out a link somebody would be refused anyway.
-`PhiViewerAccessPolicy` (`@phis/contracts/access`) has an `addon-roles` shape:
+**The ladder.** Levels are the group levels, Member 1 < Author 3 < Editor 7 < Manager 15, cumulative and
+named at the Add-on boundary (`"member"`...`"manager"`). Duties are at most five, fixed bits 0 to 4,
+declared in the manifest with a label and description in the Add-on's `sourceLocale` (required with duties),
+which the Site translates:
 
 ```ts
-{ access: "addon-roles", providerId: "@acme/market", allowedRoles: ["vendor"] }
+duties: [{ bit: 0, label: "Issue invoices", description: "Sells on invoice, writes off, credits." }],
 ```
 
-The held names travel with the viewer as `addonRoleClaims` (`/api/v1/auth/me`, reached through a Site's `/api/auth/me`), filtered to what the current
-manifest declares and to Add-ons enabled globally and for this Site (`src/lib/addons/viewer-roles.ts`). A
-viewer that carries no `addonRoleClaims` is denied. A Site Admin passes, as for every role and group
-policy, and carries every declared role of every enabled Add-on as claims. A holder of a Site access carries
-the roles it implies (`impliedBy`) and what they include. A Module may name only its own Add-on's roles (`isPhiAccessPolicyProviderOwned`).
+A bit is a duty's identity and is frozen from its first grant; a duty that goes away leaves its bit unused.
+The Admin holds every level and duty of every ladder, a Manager every duty of theirs, and a person's
+standing is the maximum of their own grant and their Teams' (AUTHORIZATION.md, section 5).
 
-The evaluator is `canPhiAccessSubjectReach` in `@phis/contracts/access`, compiled once and used by both
-`@phis/server` and `@phis/ui`.
+**Below the route.** Queries, slots and `groupWriter` state only `requires` (queries also `alsoAllowedBy`,
+inserts `ownerParameter` with `ownerDuty`), never an Area: they also run from jobs, events and verified
+hooks, where nobody acts and the requirement is not asked (the Add-on's own authority).
 
-**It is presentation, not protection.** Leaving a link out spares somebody a refusal; it does not make
-the page safe. The request behind the link is decided again by the handler, against `roles:v1`.
+**In the handler.** `@phis/server/levels:v1` answers the finer rules a descriptor cannot state -- a second
+duty on top of a level, a summary that shows a Manager more:
 
-#### Granting
-
-`POST /api/site/addon-roles` with `{ addonId, role, userId }` grants; `DELETE` with the same body
-revokes. Core resolves the descriptor from the installed manifest and evaluates `grantableBy` against the
-acting user (`src/lib/addons/role-granting.ts`): a Site access through the ordinary access policy, a role
-as held (stored in `site_addon_user_roles`, included, or implied by a Site access), and Site Admin always. Taking a role back needs the standing to have
-given it. An unknown Add-on or undeclared role answers 404, a refusal on standing 403.
-
-`PUT /api/site/addon-roles` with `{ userId, addonId, roles }` sets the roles that person holds in that
-Add-on to exactly `roles`: the same checks as `POST`/`DELETE` for each role to give and each role to take
-back, written all together or not at all.
-
-`GET /api/site/addon-roles` answers `{ addons }`, every declared role of every Add-on enabled on the Site,
-each marked `grantable` or not for the caller and carrying its `impliedBy` as declared, and with `?userId=`
-also what that person holds (`userId`, `held` stored, `implied` the roles a Site access hands them with the
-access named, `holdsAll` true for a Site Admin) -- the latter only for a caller who may grant at least one
-role. A role in `implied` is not stored and is not taken back by any of these calls. One screen therefore
-serves an operator and a `market-admin` alike. `AUTHORIZATION.md` section 5 has the exact shapes.
-
-An Add-on's own surface renders the screen and calls these routes; it never decides the answer, so
-somebody who reaches the screen without the standing is refused here rather than there. Finding the
-person to grant to is not part of the role routes: `GET /api/site/groups/candidates` searches a Site's
-people by name or address, but only for a caller who manages some group, and `GET /api/site/members` for
-the holders of the Site access `accounting` or `support` (AUTHORIZATION.md section 4).
-
-On the command line, `phis addon role --site <key>` lists what each installed Add-on declares
-(`--addon` narrows it), `--user <id>` shows what one person holds across Add-ons, and
-`--addon <id> --user <id> --grant <role>` / `--revoke <role>` set it. The operator is above the Site Admin
-floor, because somebody has to appoint the first person who can appoint others.
-
-#### A worked example: support
-
-Customers must not be in the team group -- a group grants read on everything in it. And an insert into a
-group-scoped table takes its group from a parameter, so a customer who is in no group cannot create such a
-row. Both facts push to two tables:
-
-```text
-requests   siteScoped, ownerScoped     what the customer files
-tickets    siteScoped, groupScoped     what a team runs
+```ts
+type PhisLevelsCapabilityV1 = {
+  level(ladder?): Promise<"member" | "author" | "editor" | "manager" | null>; // Admin -> "manager"
+  hasDuty(duty: number, ladder?): Promise<boolean>;                           // Manager and Admin -> true
+  duties(ladder?): Promise<number>;                                            // mask
+};
 ```
 
-The customer files a `request`; Core writes `owner_user_id` from the bound actor, and only they can read
-or change it. An agent accepts it and creates a `ticket` in their team, which they may because they are in
-that group. The customer follows progress through a declared query filtered on the acting user, which Core
-substitutes and the Add-on cannot aim at anybody else.
+The default ladder is the Add-on's own; another Add-on's ladder is refused with an error. Nobody acting
+answers null, false and 0. There is no writer: granting goes through Core (`/api/site/grants`, `phis grant`).
 
-| Person | Role | Team A | Team B | Result |
-|---|---|---|---|---|
-| customer | -- | -- | -- | sees only their own requests |
-| agent K | `agent` | Editor | Member | works A, reads along in B |
-| agent O | `agent` | Member | Manager | reads along in A, closes in B |
-| lead R | `support-admin`, `supervisor` | Manager | Manager | grants roles, everything in both teams |
+**Validation.** Core runs `validatePhisAddonManifestAccess` from `@phis/contracts/levels` as part of the
+manifest check. A manifest built before 0.12 (`roles`, `requiresRole`, `alsoAllowedByRole`, `ownerRole`, a
+slot's `requiresRole`, `groupWriter.allowedBy`, `auth: "site-admin"`) is refused by name at install; an
+installed one is left out of the serving process's state -- the Add-on is offline (`invalid_manifest`,
+logged as `addon.build_manifest.invalid`) until `phis addon upgrade` installs a build of the current contract.
 
-K and O hold the **same role** and may do quite different things. That is the argument for the ladder
-staying per group. The role covers what has no row: opening the agent workspace, accepting a request
-into a team at all. The group covers which team's tickets and how deep. Ownership covers the customer.
-
-#### Not part of this contract
-
-- **Moving a row to another group.** The scope columns are absent from an update descriptor, and an
-  insert into a group the actor is not in is refused, so a ticket cannot be escalated from one team to
-  another. The shape such an operation would take is the one designed for Media Assets in
-  [GROUPS_AND_STORAGE_PLANNED.md](./design/GROUPS_AND_STORAGE_PLANNED.md), section 2: a named operation
-  with its own guard rather than a generic endpoint, Core and Add-on each checking what they know, the
-  client naming the occasion and never the target, and a durable record.
-- **Binding roles to groups** as well as to users.
+**Merchant actions.** A payment profile's merchant action policy names `requires` on the consumer's ladder
+(empty: no person), beside its jobs and events (`PhisPaymentMerchantActionPolicy`).
 
 ### Capabilities an Add-on supplies
 
@@ -3308,21 +3122,19 @@ The declaration form carries what a real query needs and refuses what does not s
   vocabulary offers. It is an operator rather than a pattern: Core writes the statement and escapes the
   value, so a `%` in a search term is a character to look for rather than a wildcard that quietly
   matches everything.
-- a query may state `requiresRole`, and Core refuses to run it for an actor who does not hold that
-  name. Core learns no meaning from this -- it compares a name with what is stored, as `roles.has()`
-  does -- and what the role stands for remains the Add-on's own pairing of role and query. It is what
-  makes a table nobody owns writable: without an owner and without a group Core has no row to judge, so
-  such an update or delete must state a role, and validation refuses it otherwise. Where a row does have
-  an owner or a group, the role narrows rather than replaces.
-- `alsoAllowedByRole` is the other direction, and the one moderation needs. `requiresRole` asks for the
-  role *on top of* the ladder, which on an owned table means role and owner both -- something nobody
-  moderating a stranger's row can ever be. This one widens: the row is judged first, and a caller the
-  ladder turned down is let through on the role instead, while the owner keeps reaching their own row
-  without holding any. It is asked after the row rather than before it, because a role standing in for
-  an authority the row did not grant can only be weighed once the row has answered. The refusal stays
-  the ladder's silent zero, so a moderation query does not become a way of asking whether a row exists.
-  Only on an update or a delete, only on a table that has authority to stand in for, and never together
-  with `requiresRole` -- a query wanting both is two queries under one name.
+- a query may state `requires`, a requirement on the Add-on's ladder (any one of `{ ladder, minLevel }`,
+  `{ ladder, duty }`), and Core refuses to run it for an actor who does not meet it, the Admin holding every
+  level and duty. It is what makes a table nobody owns writable: without an owner and without a group Core
+  has no row to judge, so such an update or delete must state `requires`, and validation refuses it
+  otherwise. Where a row does have an owner or a group, the requirement narrows rather than replaces.
+- `alsoAllowedBy` is the other direction, and the one moderation needs. `requires` asks *on top of* the
+  row ladder, which on an owned table means level and owner both -- something nobody moderating a
+  stranger's row can ever be. This one widens: the row is judged first, and a caller the ladder turned down
+  is let through on the requirement instead, while the owner keeps reaching their own row without holding
+  anything. It is asked after the row, because a level standing in for an authority the row did not grant
+  can only be weighed once the row has answered. The refusal stays the ladder's silent zero. Only on an
+  update or a delete, only on a table that has authority to stand in for, and never together with
+  `requires`. Where no person acts -- a job, an event handler, a verified hook -- neither is asked.
 - `authority: "addon"` is the case between the caller's authority and a job's. A guest, or a customer
   holding no role, sets off a write only the Add-on may make in their name: a seat taken from a
   capacity, a code redeemed up to its limit, a download counted, a one-time code spent. Nobody owns the
@@ -3330,9 +3142,9 @@ The declaration form carries what a real query needs and refuses what does not s
   is for. With the declaration the query runs with the Add-on's own system authority, as in a job,
   whoever calls the route. It is a bypass and is written down as one: the Add-on vouches for this query,
   and neither the ladder, nor the caller's standing in the group an insert names, nor a role is asked.
-  It never stands beside `requiresRole` or `alsoAllowedByRole`, since a role narrows or widens the
-  caller's authority and this query does not run on it. On a table nobody owns it meets the requirement
-  to name a role. On an owned or grouped table it reaches any row of the Site, as a job does.
+  It never stands beside `requires` or `alsoAllowedBy`, since a level narrows or widens the caller's
+  authority and this query does not run on it. On a table nobody owns it meets the requirement to state
+  `requires`. On an owned or grouped table it reaches any row of the Site, as a job does.
 
   What it does not lift is in the statement. The Site filter stays, so the Add-on's authority ends where
   the Site does. An update or a delete still changes one row, addressed by its key. An insert still has
@@ -3349,12 +3161,12 @@ The declaration form carries what a real query needs and refuses what does not s
   `phis addon install`, `phis addon upgrade` and `phis addon check` list every such query by name, kind
   and table (`addonAuthorityQueries` in `--json`), and a `delete` among them a second time under
   `warnings`.
-- `ownerParameter` with `ownerRole` (contracts 0.11.1; owner, 2026-12-07) lets an insert hand its row to the
+- `ownerParameter` with `ownerDuty` (contracts 0.12; owner, 2026-12-07) lets an insert hand its row to the
   person staff act for: an accountant taking an order by telephone writes a row that is the customer's. Both
   or neither; only on an insert into an `ownerScoped` table; never with `authority: "addon"`; the parameter a
   declared `text` that is neither nullable nor a list, carrying the person's subject (`subjectForUser`), never
-  a user id; the role one the manifest declares. Core asks the role as `requiresRole` is asked, refuses a call
-  without a person acting (a job, an event handler, a hook -- which hold no role of their own) and a subject
+  a user id; `ownerDuty` a duty (`{ ladder, duty }`) the manifest declares. Core asks the duty as `requires` is
+  asked, refuses a call without a person acting (a job, an event handler, a hook -- which hold no duty) and a subject
   that is no enabled member of the Site, and then writes that member as `owner_user_id`; `created_by_user_id`
   and `actor` stay the caller. The manifest check refuses every other form; install, upgrade and check list
   such queries (`ownerHandoverQueries` in `--json`).
@@ -3451,9 +3263,9 @@ Whose authority a query runs under is said on the query itself, by at most one o
 
 | Field | On | Authority | Rules |
 | --- | --- | --- | --- |
-| `requiresRole` | every kind | the caller's, narrowed: the role on top of the ladder | Names a role the manifest declares. Required on an update or delete of a table with neither owner nor group, unless `authority` is `"addon"`. Refused loudly when the caller does not hold it. |
-| `alsoAllowedByRole` | `update`, `delete` | the caller's, widened: the role where the ladder said no | Only on an owned or grouped table. Never with `requiresRole`. The refusal stays the ladder's `null`. |
-| `authority` | every kind | `"caller"`, the default, or `"addon"`: the Add-on's own system authority, as in a job | `"addon"` never stands beside `requiresRole` or `alsoAllowedByRole`, and asks neither the ladder nor the caller's group. Site filter, one row per key and Core's scope columns hold as for any query. Listed by `phis addon install`, `upgrade` and `check`; a `delete` also as a warning. |
+| `requires` | every kind | the caller's, narrowed: a level or duty on top of the ladder | A requirement on the Add-on's ladder. Required on an update or delete of a table with neither owner nor group, unless `authority` is `"addon"`. Refused loudly when the caller does not meet it. |
+| `alsoAllowedBy` | `update`, `delete` | the caller's, widened: a level or duty where the ladder said no | Only on an owned or grouped table. Never with `requires`. The refusal stays the ladder's `null`. |
+| `authority` | every kind | `"caller"`, the default, or `"addon"`: the Add-on's own system authority, as in a job | `"addon"` never stands beside `requires` or `alsoAllowedBy`, and asks neither the ladder nor the caller's group. Site filter, one row per key and Core's scope columns hold as for any query. Listed by `phis addon install`, `upgrade` and `check`; a `delete` also as a warning. |
 
 A parameter is declared per query with a `name`, a `type` (`integer`, `bigInteger`, `text`, `boolean`,
 `instant`, `uuid` or `json`), and optionally `nullable` and `list`. A `json` parameter cannot be a list.

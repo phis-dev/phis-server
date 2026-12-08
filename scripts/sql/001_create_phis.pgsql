@@ -172,6 +172,11 @@ CREATE TABLE IF NOT EXISTS phis.site_groups (
   provider_id VARCHAR(255) NOT NULL,
   key VARCHAR(160) NOT NULL,
   name VARCHAR(255) NOT NULL,
+  -- What the group is (`PhiSiteGroupKind`: Team 1, Company 2, Project 3), stated by whoever creates it and
+  -- never changed afterwards. No CHECK on the list: Core checks the value where a group is created, and a
+  -- value this build does not know carries no rights (only a Team carries any). See
+  -- GROUPS_AND_STORAGE.md, "Group kinds".
+  kind SMALLINT NOT NULL,
   flags INT NOT NULL DEFAULT 0,
   -- Retirement, which replaces deleting a group: the row and its key stay, and a retired group grants
   -- nothing. `updated_at` cannot answer "since when", as every later edit overwrites it.
@@ -232,6 +237,139 @@ CREATE INDEX IF NOT EXISTS site_group_members_site_user_idx
 
 CREATE INDEX IF NOT EXISTS site_group_members_effective_idx
   ON phis.site_group_members (site_id, group_id, user_id, valid_until);
+
+-- What one person holds on one ladder of one Site: a level (Member 1, Author 3, Editor 7, Manager 15) and
+-- duty bits beside it (`PhiLadderGrant`, AUTHORIZATION.md, "Levels and duties").
+--
+-- `ladder_key` is the ladder's key and deliberately no foreign key: an Add-on's ladder is keyed by its id
+-- (`@phis/shop`), and a ladder Core may keep later by Core's provider with a qualifier
+-- (`@phis/server/core:accounting`), which no catalog row stands for. Which ladders count is the manifest's
+-- and the Site's question, answered where the grant is read; a grant of an Add-on the Site does not run
+-- counts for nothing and is removed with the Add-on (`phis addon purge`).
+CREATE TABLE IF NOT EXISTS phis.site_ladder_grants (
+  site_id SMALLINT NOT NULL,
+  user_id INT NOT NULL,
+  ladder_key VARCHAR(255) NOT NULL,
+  level SMALLINT NOT NULL,
+  -- Duty bits (`1 << bit`, bits 0 to 4); 0 for none.
+  duties SMALLINT NOT NULL DEFAULT 0,
+  granted_by_user_id INT NULL REFERENCES phis.user_accounts(id) ON DELETE SET NULL,
+  granted_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+  PRIMARY KEY (site_id, user_id, ladder_key),
+  CONSTRAINT site_ladder_grants_membership_fk
+    FOREIGN KEY (user_id, site_id)
+    REFERENCES phis.user_site_memberships (user_id, site_id)
+    ON DELETE CASCADE,
+  CONSTRAINT site_ladder_grants_ladder_key_check
+    CHECK (ladder_key ~ '^@[^/:[:space:]]+/[^/:[:space:]]+(/[^/:[:space:]]+)*(:[a-z][a-z0-9-]{0,63})?$'),
+  CONSTRAINT site_ladder_grants_level_check CHECK (level IN (1, 3, 7, 15)),
+  CONSTRAINT site_ladder_grants_duties_check CHECK (duties BETWEEN 0 AND 31)
+);
+
+-- "Who stands on this ladder", for the Add-on's grant page and the user list's ladder filter.
+CREATE INDEX IF NOT EXISTS site_ladder_grants_site_ladder_idx
+  ON phis.site_ladder_grants (site_id, ladder_key);
+
+-- The Core roles a Team carries for every member, whatever their level in it (`PhiTeamGrants.coreRoleFlags`).
+-- Never Admin (1) or Maintainer (16): those are only ever an account's own. Granted by the Admin alone.
+-- Counts only while the group is a Team (`kind` 1) and in service; see `phiEffectiveCoreRoleFlagsSql`.
+CREATE TABLE IF NOT EXISTS phis.site_team_core_roles (
+  group_id INT PRIMARY KEY,
+  site_id SMALLINT NOT NULL,
+  role_flags INT NOT NULL,
+  granted_by_user_id INT NULL REFERENCES phis.user_accounts(id) ON DELETE SET NULL,
+  granted_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+  CONSTRAINT site_team_core_roles_group_fk
+    FOREIGN KEY (group_id, site_id)
+    REFERENCES phis.site_groups (id, site_id)
+    ON DELETE CASCADE,
+  CONSTRAINT site_team_core_roles_flags_check
+    CHECK (role_flags > 0 AND role_flags <= 255 AND (role_flags & 17) = 0)
+);
+
+CREATE INDEX IF NOT EXISTS site_team_core_roles_site_idx
+  ON phis.site_team_core_roles (site_id);
+
+-- What a Team carries on one ladder (`PhiTeamLadderGrant`): a highest level, at most Editor. A member holds
+-- the lower of it and their own level in the Team. Same `ladder_key` rule as `site_ladder_grants`.
+CREATE TABLE IF NOT EXISTS phis.site_team_ladder_grants (
+  group_id INT NOT NULL,
+  site_id SMALLINT NOT NULL,
+  ladder_key VARCHAR(255) NOT NULL,
+  max_level SMALLINT NOT NULL,
+  granted_by_user_id INT NULL REFERENCES phis.user_accounts(id) ON DELETE SET NULL,
+  granted_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+  PRIMARY KEY (group_id, ladder_key),
+  CONSTRAINT site_team_ladder_grants_group_fk
+    FOREIGN KEY (group_id, site_id)
+    REFERENCES phis.site_groups (id, site_id)
+    ON DELETE CASCADE,
+  CONSTRAINT site_team_ladder_grants_ladder_key_check
+    CHECK (ladder_key ~ '^@[^/:[:space:]]+/[^/:[:space:]]+(/[^/:[:space:]]+)*(:[a-z][a-z0-9-]{0,63})?$'),
+  CONSTRAINT site_team_ladder_grants_max_level_check CHECK (max_level IN (1, 3, 7))
+);
+
+CREATE INDEX IF NOT EXISTS site_team_ladder_grants_site_ladder_idx
+  ON phis.site_team_ladder_grants (site_id, ladder_key);
+
+-- One duty a Team carries on a ladder, held by members whose level in the Team is at least
+-- `min_team_level` (`PhiTeamDutyGrant`). The Team level is what is compared, not the capped ladder level.
+CREATE TABLE IF NOT EXISTS phis.site_team_ladder_duties (
+  group_id INT NOT NULL,
+  ladder_key VARCHAR(255) NOT NULL,
+  duty SMALLINT NOT NULL,
+  min_team_level SMALLINT NOT NULL,
+  PRIMARY KEY (group_id, ladder_key, duty),
+  CONSTRAINT site_team_ladder_duties_grant_fk
+    FOREIGN KEY (group_id, ladder_key)
+    REFERENCES phis.site_team_ladder_grants (group_id, ladder_key)
+    ON DELETE CASCADE,
+  CONSTRAINT site_team_ladder_duties_duty_check CHECK (duty BETWEEN 0 AND 4),
+  CONSTRAINT site_team_ladder_duties_min_level_check CHECK (min_team_level IN (1, 3, 7, 15))
+);
+
+-- An invitation into a Team, by e-mail address (`PhiTeamInvitationInput`). The token is handed out once,
+-- in the mail, and kept only as its SHA-256 (hex). The inviter is always answered "sent", whether or not
+-- an account has the address (no enumeration: accounts are the installation's, not the Site's).
+--
+-- `state`: 1 sent (waiting for the person), 2 joined (accepted and in the Team), 3 requested (an existing
+-- account that is not Staff accepted; the Site's Maintainer or Admin decides -- `PhiTeamJoinRequest`),
+-- 4 approved (that request granted), 5 declined (that request refused), 6 revoked (withdrawn before it was
+-- accepted). Expiry is `expires_at`, not a state: an invitation past it is not accepted any more.
+CREATE TABLE IF NOT EXISTS phis.site_team_invitations (
+  id SERIAL PRIMARY KEY,
+  site_id SMALLINT NOT NULL,
+  group_id INT NOT NULL,
+  token_hash CHAR(64) NOT NULL,
+  email_normalized VARCHAR(254) NOT NULL,
+  -- The Team level the person joins at: Member 1, Author 3 or Editor 7.
+  level SMALLINT NOT NULL,
+  invited_by_user_id INT NULL REFERENCES phis.user_accounts(id) ON DELETE SET NULL,
+  state SMALLINT NOT NULL DEFAULT 1,
+  -- The account that accepted, set on acceptance (joined or requested).
+  accepted_user_id INT NULL REFERENCES phis.user_accounts(id) ON DELETE SET NULL,
+  requested_at TIMESTAMPTZ NULL,
+  decided_by_user_id INT NULL REFERENCES phis.user_accounts(id) ON DELETE SET NULL,
+  decided_at TIMESTAMPTZ NULL,
+  expires_at TIMESTAMPTZ NOT NULL,
+  created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+  updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+  CONSTRAINT site_team_invitations_token_hash_unique UNIQUE (token_hash),
+  CONSTRAINT site_team_invitations_group_fk
+    FOREIGN KEY (group_id, site_id)
+    REFERENCES phis.site_groups (id, site_id)
+    ON DELETE CASCADE,
+  CONSTRAINT site_team_invitations_token_hash_check CHECK (token_hash ~ '^[0-9a-f]{64}$'),
+  CONSTRAINT site_team_invitations_level_check CHECK (level IN (1, 3, 7)),
+  CONSTRAINT site_team_invitations_state_check CHECK (state BETWEEN 1 AND 6)
+);
+
+-- The open requests of a Site, which its Maintainer and Admin decide.
+CREATE INDEX IF NOT EXISTS site_team_invitations_site_state_idx
+  ON phis.site_team_invitations (site_id, state, requested_at);
+
+CREATE INDEX IF NOT EXISTS site_team_invitations_group_idx
+  ON phis.site_team_invitations (site_id, group_id, created_at);
 
 CREATE TABLE IF NOT EXISTS phis.directory_connections (
   id SERIAL PRIMARY KEY,
@@ -2544,32 +2682,6 @@ ALTER TABLE phis.media_spaces
 -- NULL is "no ceiling", the same reading as `media_spaces.quota_bytes`, and the used columns are a
 -- running total rather than something counted on demand: counting means listing the store, which is the
 -- unbounded operation the ceiling exists to prevent.
--- What roles of an Add-on one user holds on one Site.
---
--- The vocabulary belongs to the Add-on and is declared in its manifest; the assignments belong here, in
--- one Core table rather than one per Add-on. That is what makes "what does this person hold on this
--- Site" answerable across every installed Add-on at once -- with a private table per package, offboarding
--- would mean visiting each of them.
---
--- `role` is text and not a foreign key on purpose. Which roles exist is stated by the manifest, and that
--- is the only truth; a table of roles beside it would be a second one, drifting at the next update. The
--- price is that an assignment can outlive the role it names, which Core reports rather than deletes: a
--- silent removal during an upgrade is lost access nobody asked for.
-CREATE TABLE IF NOT EXISTS phis.site_addon_user_roles (
-  site_id SMALLINT NOT NULL REFERENCES phis.sites(id) ON DELETE CASCADE,
-  addon_id VARCHAR(255) NOT NULL REFERENCES phis.server_addons(addon_id) ON DELETE RESTRICT,
-  user_id INT NOT NULL REFERENCES phis.user_accounts(id) ON DELETE CASCADE,
-  role VARCHAR(120) NOT NULL,
-  granted_by_user_id INT NULL REFERENCES phis.user_accounts(id) ON DELETE SET NULL,
-  granted_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
-  CONSTRAINT site_addon_user_roles_pkey PRIMARY KEY (site_id, addon_id, user_id, role),
-  CONSTRAINT site_addon_user_roles_role_check CHECK (role <> '')
-);
-
--- "What does this person hold here", across Add-ons. The primary key already serves the runtime read.
-CREATE INDEX IF NOT EXISTS site_addon_user_roles_site_user_idx
-  ON phis.site_addon_user_roles (site_id, user_id);
-
 CREATE TABLE IF NOT EXISTS phis.server_addon_migrations (
   addon_id VARCHAR(255) NOT NULL REFERENCES phis.server_addons(addon_id) ON DELETE RESTRICT,
   migration_version SMALLINT NOT NULL,

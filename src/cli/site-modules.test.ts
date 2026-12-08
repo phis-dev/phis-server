@@ -34,7 +34,7 @@ describe("the generated Site Module projection", () => {
       expect(client.startsWith('"use client";')).toBe(true);
     }
     expect(Object.keys(clients).sort())
-      .toEqual(["accounting", "admin", "app", "builder", "editor", "public"]);
+      .toEqual(["accounting", "admin", "app", "builder", "editor", "intra", "public"]);
     expect(authoringClient).toContain("authoring: []");
     expect(authoringClient.startsWith('"use client";')).toBe(true);
   });
@@ -254,6 +254,7 @@ describe("writing the projection into a Site", () => {
       "src/generated/site-modules-client-builder.ts",
       "src/generated/site-modules-client-editor.ts",
       "src/generated/site-modules-client-accounting.ts",
+      "src/generated/site-modules-client-intra.ts",
       "src/generated/site-modules-authoring-client.ts",
       "src/generated/site-modules-fonts.ts",
       "src/generated/site-module-packages.json",

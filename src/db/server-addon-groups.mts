@@ -21,7 +21,7 @@ type Queryable = Pick<Pool | PoolClient, "query">;
 export type PhisAddonGroupAction = {
   key: string;
   groupId: number;
-  action: "created" | "present" | "restored" | "retired";
+  action: "created" | "present" | "restored" | "retired" | "kind_differs";
 };
 
 export async function ensurePhisAddonSiteGroups(
@@ -38,20 +38,25 @@ export async function ensurePhisAddonSiteGroups(
      * group declared again is one somebody asked for again. It is read before the upsert because
      * RETURNING reports the row as it now is, and what is worth telling an operator is what it was.
      */
-    const { rows: before } = await db.query<{ retired_at: string | null }>(
-      `SELECT retired_at FROM phis.site_groups
+    const { rows: before } = await db.query<{ id: number; retired_at: string | null; kind: number }>(
+      `SELECT id, retired_at, kind FROM phis.site_groups
         WHERE site_id = $1 AND provider_id = $2 AND key = $3`,
       [input.siteId, input.addonId, group.key],
     );
+    // A group's kind is fixed when it is made: one asked for again under another kind is refused, not changed.
+    if (before[0] && before[0].kind !== group.kind) {
+      actions.push({ key: group.key, groupId: before[0].id, action: "kind_differs" });
+      continue;
+    }
     const { rows } = await db.query<{ id: number }>(
-      `INSERT INTO phis.site_groups (site_id, provider_id, key, name)
-       VALUES ($1, $2, $3, $4)
+      `INSERT INTO phis.site_groups (site_id, provider_id, key, name, kind)
+       VALUES ($1, $2, $3, $4, $5)
        ON CONFLICT (site_id, provider_id, key) DO UPDATE
          SET name = EXCLUDED.name,
              retired_at = NULL,
              updated_at = NOW()
        RETURNING id`,
-      [input.siteId, input.addonId, group.key, group.name],
+      [input.siteId, input.addonId, group.key, group.name, group.kind],
     );
     const existing = before[0];
     actions.push({
@@ -73,12 +78,12 @@ export async function ensurePhisAddonSiteGroups(
  */
 export async function createPhisAddonSiteGroup(
   db: Queryable,
-  input: { addonId: string; siteId: number; key: string; name: string },
+  input: { addonId: string; siteId: number; key: string; name: string; kind: PhisAddonGroupDescriptor["kind"] },
 ) {
   const [action] = await ensurePhisAddonSiteGroups(db, {
     addonId: input.addonId,
     siteId: input.siteId,
-    declared: [{ key: input.key, name: input.name }],
+    declared: [{ key: input.key, name: input.name, kind: input.kind }],
   });
   return action!;
 }

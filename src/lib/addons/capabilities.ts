@@ -24,12 +24,13 @@ import { readEffectiveGroupMembershipFlags } from "@/db/site-groups";
 import { findEnabledMemberOfEntitlementSubject } from "@/db/entitlements.mts";
 import { PhiGroupMembershipFlags, phiGroupLevelOf } from "@/lib/constants/site-groups";
 import { holdsPhisBillingRole, readPhisSiteAccessHolder } from "./site-access.ts";
-import type { PhisSiteAccessHolder } from "./role-inclusion.ts";
+import type { PhisSiteAccessHolder } from "./site-access.ts";
 import { getPhisConfigSync } from "@/lib/config";
 import { resolvePhiSiteSourceLocale } from "@/lib/config-core";
 import { getPool } from "@/lib/db";
 import { buildPhisAddonDataCapability } from "./data-capability.ts";
-import { buildPhisAddonRolesCapability } from "./roles-capability.ts";
+import { buildPhisAddonLevelsCapability, phisOwnLadderOf, readPhisActingSubject, type PhisActingSubject } from "./levels-capability.ts";
+import { meetsPhisLevelRequirement } from "@phis/contracts/levels";
 import { buildPhisAddonGroupsCapability } from "./groups-capability.ts";
 import { buildPhisAddonResourceLinksCapability } from "./resource-links-capability.ts";
 import { buildPhisAddonSupportCapability } from "./support-capability.ts";
@@ -222,7 +223,7 @@ function buildAuthorizationCapability(input: {
   manifest: PhisAddonManifestV1;
   siteId: number;
   actorUserId: number | null;
-  /** The actor's Site accesses, read once for the request and shared with `roles:v1`. */
+  /** The actor's Site accesses, read once for the request. */
   readSiteAccess: () => Promise<PhisSiteAccessHolder>;
 }): PhisAuthorizationCapabilityV1 {
   const { manifest, siteId, actorUserId } = input;
@@ -285,8 +286,7 @@ export function buildPhisAddonCapabilities(input: {
   const required = input.manifest.requiredCoreCapabilities;
   /*
    * The actor's authorization snapshot, read at most once for everything built here that asks a Site
-   * access: `authorization:v1`'s `hasSiteAccess`, `roles:v1`, which needs it for the Site Admin floor
-   * and for the roles a Site access implies (`impliedBy`), `entitlements:v1`'s `subjectForUser` and `redeliver`,
+   * access: `authorization:v1`'s `hasSiteAccess`, `entitlements:v1`'s `subjectForUser` and `redeliver`,
    * `threads:v1`'s `fileOf`, and `users:v1`, whose staff road it decides. Read on the first question, not
    * before: most requests ask none.
    */
@@ -309,17 +309,25 @@ export function buildPhisAddonCapabilities(input: {
     capabilities.authorization = authorization;
   }
   /*
-   * Built whether or not the Add-on asked for `roles:v1`, for the reason the evaluator above is: a query
-   * that states `requiresRole` is guarded by Core, and an Add-on must not be able to drop the guard by
+   * The actor's standing -- effective Core roles and level claims -- read at most once, on the first
+   * question: what a query's, a slot's or a group writer's `requires` is met by, and what `levels:v1`
+   * answers. Used whether or not the Add-on asked for `levels:v1`, for the reason the evaluator above is: a
+   * query that states `requires` is guarded by Core, and an Add-on must not be able to drop the guard by
    * leaving a capability out of its manifest.
    */
-  const roles = buildPhisAddonRolesCapability({
-    addonId: input.manifest.addonId,
-    siteId,
-    actorUserId: input.actorUserId,
-    declared: input.manifest.roles ?? [],
-    readSiteAccess,
-  });
+  let subject: Promise<PhisActingSubject> | undefined;
+  const readSubject = () => {
+    subject ??= actorUserId == null
+      ? Promise.resolve<PhisActingSubject>({ authenticated: false, enabled: false, coreRoleFlags: 0, roleClaims: [], levelClaims: [] })
+      : readPhisActingSubject(siteId, actorUserId, phisOwnLadderOf(input.manifest));
+    return subject;
+  };
+  /** Whether the actor meets a requirement; a job and a verified hook act as the Add-on and meet every one. */
+  const meets = input.systemAuthority
+    ? () => Promise.resolve(true)
+    : async (requirement: Parameters<typeof meetsPhisLevelRequirement>[1]) =>
+      actorUserId != null && meetsPhisLevelRequirement(await readSubject(), requirement);
+  const levels = buildPhisAddonLevelsCapability({ addonId: input.manifest.addonId, actorUserId, readSubject });
   /*
    * What a delete does with the row's files, built from the schema rather than from the capability list.
    *
@@ -358,9 +366,7 @@ export function buildPhisAddonCapabilities(input: {
       mayUseGroup: input.systemAuthority
         ? () => Promise.resolve(true)
         : (groupId) => actorStandsInGroup(siteId, groupId, input.actorUserId),
-      hasRole: input.systemAuthority
-        ? () => Promise.resolve(true)
-        : (role) => roles.has(role),
+      meets,
       caller: input.systemAuthority !== true && input.unauthenticated !== true && input.actorUserId != null,
       resolveOwner: (subject) => findEnabledMemberOfEntitlementSubject(getPool(), siteId, subject),
       unauthenticated: input.unauthenticated === true && input.systemAuthority !== true,
@@ -384,8 +390,8 @@ export function buildPhisAddonCapabilities(input: {
       unauthenticated: input.unauthenticated === true && input.systemAuthority !== true,
     });
   }
-  if (required.includes(PHIS_CORE_CAPABILITIES.roles)) {
-    capabilities.roles = roles;
+  if (required.includes(PHIS_CORE_CAPABILITIES.levels)) {
+    capabilities.levels = levels;
   }
   if (required.includes(PHIS_CORE_CAPABILITIES.events) && input.siteKey) {
     capabilities.events = buildPhisAddonEventsCapability({
@@ -408,6 +414,7 @@ export function buildPhisAddonCapabilities(input: {
       siteId,
       actorUserId: input.actorUserId,
       readSiteAccess,
+      holdsOwnLadderEditor: () => meets([{ ladder: input.manifest.addonId as `@${string}/${string}`, minLevel: "editor" }]),
       unauthenticated: input.unauthenticated === true && input.systemAuthority !== true,
     });
   }
@@ -553,7 +560,7 @@ export function buildPhisAddonCapabilities(input: {
       actorUserId: input.actorUserId,
       groupWriter: input.manifest.groupWriter ?? null,
       declaredGroupKeys: (input.manifest.groups ?? []).map((group) => group.key),
-      declaredRoles: input.manifest.roles ?? [],
+      meets,
     });
   }
   // The two below address the Site by key rather than by id, because a storage prefix and a secret
@@ -612,9 +619,7 @@ export function buildPhisAddonCapabilities(input: {
           ? () => Promise.resolve(true)
           : ({ table, id, intent }) =>
             authorization.mayActOnRow({ table, id: id as number | string, intent }),
-        hasRole: input.systemAuthority
-          ? () => Promise.resolve(true)
-          : (role) => roles.has(role),
+        meets,
         // Core's own upload route, because an Add-on asset is an upload like any other. There is one
         // lifecycle and therefore one address it can be delivered to.
         proxyUploadUrl: ({ token }) => `/api/site/media/uploads/${token}`,

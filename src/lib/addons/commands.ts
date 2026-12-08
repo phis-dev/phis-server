@@ -7,6 +7,7 @@ import { buildPhisAddonCapabilities } from "./capabilities.ts";
 import { isPhisAddonRuntimeManifestCurrent } from "./installed.ts";
 import { requirePhisAddonServableEntry } from "./jobs.ts";
 import { verifyPhisAddonRegistryState } from "./registry-state.ts";
+import { decidePhisAreaAdmission, phisOwnLadderOf, readPhisActingSubject } from "./levels-capability.ts";
 import { getPhisConfigSync } from "@/lib/config";
 import { resolvePhiSiteSourceLocale } from "@/lib/config-core";
 
@@ -14,8 +15,8 @@ import { resolvePhiSiteSourceLocale } from "@/lib/config-core";
  * Running one of an Add-on's declared commands, for one Site, as one of its members.
  *
  * The shell's counterpart of a `site-user` route (SERVER_ADDONS.md, Commands). The operator names the
- * person with `--as`, and everything below is bound to them as a request of theirs would be: the roles
- * capability answers for them, the guarded queries refuse what they may not do, and what they write
+ * person with `--as`, and everything below is bound to them as a request of theirs would be: the command's
+ * Area and `requires` are checked for them, `levels:v1` answers for them, the guarded queries refuse what they may not do, and what they write
  * carries them as its author. Who that person may be is decided by the caller, which is the internal
  * route and therefore the operator -- never a request, which could otherwise act as somebody else.
  */
@@ -58,6 +59,25 @@ export async function runPhisAddonCommand(input: {
     throw refuse(
       `${addonId} is not ready: the registry does not describe this build. ` +
       "Run `phis addon migrate` and `phis addon reconcile` first.",
+    );
+  }
+
+  /*
+   * The command's Area and `requires`, as a route of this person's would be judged before its handler
+   * (SERVER_ADDONS.md, "Areas and levels"): `--as` names somebody, and the shell grants them nothing they
+   * could not do in the browser. A command in Public or the App asks only for a member of the Site, which
+   * the caller resolved.
+   */
+  const admission = decidePhisAreaAdmission(
+    await readPhisActingSubject(site.id, input.actorUserId, phisOwnLadderOf(entry.manifest)),
+    descriptor.area,
+    descriptor.requires,
+  );
+  if (!admission.admitted) {
+    throw refuse(
+      admission.reason === "area"
+        ? `The person named does not enter the ${descriptor.area} Area, which ${commandId} runs in.`
+        : `The person named does not hold the level or duty ${commandId} requires.`,
     );
   }
 

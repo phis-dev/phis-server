@@ -50,7 +50,7 @@ const DELIVERABLE_CAPABILITY_ID_SET = new Set<string>([
   CORE_CAPABILITY_IDS.assets,
   CORE_CAPABILITY_IDS.secrets,
   CORE_CAPABILITY_IDS.settings,
-  CORE_CAPABILITY_IDS.roles,
+  CORE_CAPABILITY_IDS.levels,
   CORE_CAPABILITY_IDS.payments,
   CORE_CAPABILITY_IDS.paymentNotifications,
   CORE_CAPABILITY_IDS.notifications,

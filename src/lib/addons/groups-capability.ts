@@ -2,7 +2,6 @@ import "server-only";
 
 import type {
   PhisAddonGroupWriterDescriptor,
-  PhisAddonRoleDescriptor,
   PhisGroupsCapabilityV1,
   PhisUserProjection,
 } from "./contract.ts";
@@ -27,7 +26,8 @@ import {
   retirePhisAddonSiteGroup,
 } from "@/db/server-addon-groups.mts";
 import { isPhiSiteMember } from "@/db/server-addon-owner.mts";
-import { satisfiesPhisAddonGrantPolicy } from "./role-granting.ts";
+import type { PhisLevelRequirement } from "@phis/contracts/levels";
+import { PhiSiteGroupKind } from "@phis/contracts/site-groups";
 import { getPool } from "@/lib/db";
 
 export class PhisAddonGroupWriteError extends Error {}
@@ -65,8 +65,8 @@ export function buildPhisAddonGroupsCapability(input: {
   groupWriter?: PhisAddonGroupWriterDescriptor | null;
   /** The keys of the groups the manifest declares, which the writer leaves alone. */
   declaredGroupKeys?: readonly string[];
-  /** The roles the manifest declares: a writer policy that names a role is met by what implies it too. */
-  declaredRoles?: readonly PhisAddonRoleDescriptor[];
+  /** Whether the actor meets a requirement on the Add-on's ladder (`groupWriter.requires` asks it). */
+  meets: (requirement: PhisLevelRequirement) => Promise<boolean>;
 }): PhisGroupsCapabilityV1 {
   const { addonId, siteId, actorUserId } = input;
   const declaredKeys = new Set(input.declaredGroupKeys ?? []);
@@ -79,7 +79,7 @@ export function buildPhisAddonGroupsCapability(input: {
    * here, and a swallowed write would look to an Add-on exactly like one that happened.
    */
   async function requireWriter() {
-    const policy = input.groupWriter?.allowedBy;
+    const policy = input.groupWriter?.requires;
     if (!policy) {
       throw new PhisAddonGroupWriteError(
         `${addonId} declares no groupWriter, so it cannot make or administer groups.`,
@@ -88,7 +88,7 @@ export function buildPhisAddonGroupsCapability(input: {
     if (actorUserId == null) {
       throw new PhisAddonGroupWriteError("A group is made for somebody, and nobody is acting here.");
     }
-    if (!await satisfiesPhisAddonGrantPolicy({ addonId, siteId, actorUserId, policy, declared: input.declaredRoles ?? [] })) {
+    if (!await input.meets(policy)) {
       throw new PhisAddonGroupWriteError(
         "This caller does not meet the policy the manifest states for making a group.",
       );
@@ -174,15 +174,22 @@ export function buildPhisAddonGroupsCapability(input: {
       return group ? project(shared.member, group.flags) : null;
     },
 
-    async create({ key, name }) {
+    async create({ key, name, kind }) {
       await requireWriter();
+      // An Add-on makes Companies and Projects; a Team is staff structure, made by the Admin or a Maintainer.
+      if (kind !== PhiSiteGroupKind.Company && kind !== PhiSiteGroupKind.Project) {
+        throw new PhisAddonGroupWriteError("An Add-on creates groups of kind Company or Project only.");
+      }
       if (declaredKeys.has(key)) {
         // The upsert would rename it and bring it back from retirement, and the writes after would fill it.
         throw new PhisAddonGroupWriteError(
           `"${key}" is a group the manifest declares; the writer makes groups of its own.`,
         );
       }
-      const action = await createPhisAddonSiteGroup(getPool(), { addonId, siteId, key, name });
+      const action = await createPhisAddonSiteGroup(getPool(), { addonId, siteId, key, name, kind });
+      if (action.action === "kind_differs") {
+        throw new PhisAddonGroupWriteError(`"${key}" exists as a group of another kind; a group's kind never changes.`);
+      }
       return { id: action.groupId, key: action.key, name };
     },
 

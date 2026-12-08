@@ -1,4 +1,5 @@
 import "server-only";
+import type { PhisLevelRequirement } from "@phis/contracts/levels";
 
 import { createHash, randomUUID } from "node:crypto";
 
@@ -122,8 +123,8 @@ export function buildPhisAddonAssetsCapability(input: {
   schema: PhisAddonSchemaDescriptor | null;
   /** The same row authority the data capability writes under: attaching a file changes the row. */
   mayActOnRow: (input: { table: string; id: unknown; intent: PhisRowIntent }) => Promise<boolean>;
-  /** Whether the actor holds one of this Add-on's roles: a slot's `requiresRole` asks it. */
-  hasRole: (role: string) => Promise<boolean>;
+  /** Whether the actor meets a requirement on the Add-on's ladder: a slot's `requires` asks it. */
+  meets: (requirement: PhisLevelRequirement) => Promise<boolean>;
   /** Where Core receives a body for a Provider that cannot take one directly. */
   proxyUploadUrl: (input: { token: string }) => string;
   /** Whether the Add-on declares a handler for `asset.changed`: only then is it told of a change to its slots. */
@@ -175,20 +176,20 @@ export function buildPhisAddonAssetsCapability(input: {
   }
 
   /**
-   * Who may act on these slots of this row: the slots' roles first, then the row.
+   * Who may act on these slots of this row: the slots' `requires` first, then the row.
    *
-   * The roles are asked before the row for the reason a declared query asks them first: whether this
+   * The requirements are asked before the row for the reason a declared query asks them first: whether this
    * caller may touch the slot at all does not depend on which row they named, and a refusal answered
-   * first cannot tell them the row exists. Refused loudly, unlike the ladder -- a missing role is not
+   * first cannot tell them the row exists. Refused loudly, unlike the ladder -- a missing level is not
    * "no row for you".
    *
    * On a table with neither owner nor group the row has no authority to give, and validation has made
-   * every slot there state a role. That role is then the whole of it, as it is for such a table's writes.
+   * every slot there state `requires`. That is then the whole of it, as it is for such a table's writes.
    *
-   * Reading a `public` slot asks no role. Its files are fetched by anyone who has the address, so saying
+   * Reading a `public` slot asks no level. Its files are fetched by anyone who has the address, so saying
    * which files the row carries gives away nothing the delivery has not -- and a catalogue that shows a
    * product's pictures to a visitor must be able to ask. The row's own authority still applies where
-   * there is one, and a slot that is not public keeps its role for reading too.
+   * there is one, and a slot that is not public keeps its `requires` for reading too.
    */
   async function requireSlotAuthority(
     table: string,
@@ -198,10 +199,9 @@ export function buildPhisAddonAssetsCapability(input: {
   ) {
     for (const slot of slots) {
       const openRead = intent === "read" && (slot.delivery ?? "public") === "public";
-      if (slot.requiresRole && !openRead && !await input.hasRole(slot.requiresRole)) {
+      if (slot.requires && !openRead && !await input.meets(slot.requires)) {
         throw new PhisAddonAssetError(
-          `Slot "${slot.name}" of "${table}" requires the role "${slot.requiresRole}", which this ` +
-          "actor does not hold.",
+          `Slot "${slot.name}" of "${table}" requires a level or duty this actor does not hold.`,
         );
       }
     }
@@ -210,9 +210,9 @@ export function buildPhisAddonAssetsCapability(input: {
       await requireRowAuthority(table, ownerId, intent);
       return;
     }
-    if (slots.some((slot) => !slot.requiresRole)) {
+    if (slots.some((slot) => !slot.requires)) {
       // Validation refuses such a manifest; reaching this is a descriptor that bypassed it.
-      throw new PhisAddonAssetError(`"${table}" judges no row, and a slot on it states no role.`);
+      throw new PhisAddonAssetError(`"${table}" judges no row, and a slot on it states no requires.`);
     }
   }
 

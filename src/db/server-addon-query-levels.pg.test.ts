@@ -2,13 +2,15 @@ import { Pool } from "pg";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
 
 import { applyPhisAddonSchema, dropPhisAddonSchema } from "./server-addon-schema.mts";
-import { grantPhisAddonUserRole, revokePhisAddonUserRole } from "./server-addon-roles.mts";
+import { removePhiLadderGrant, writePhiLadderGrant, writePhiTeamGrants } from "./ladder-grants.mts";
 import { getPhisConfigSync } from "@/lib/config";
 import { PHI_CORE_ROLE_PROVIDER_ID } from "@/lib/authorization";
 import { PhiBaseRole } from "@/lib/constants/phi-base-roles";
 import { buildPhisAddonCapabilities } from "@/lib/addons/capabilities";
 import {
+  addPhiTestGroupMember,
   closePhiTestPool,
+  createPhiTestGroup,
   createPhiTestSite,
   createPhiTestUser,
   dropPhiTestSites,
@@ -18,28 +20,17 @@ import {
 import type { PhisAddonManifestV1 } from "@/lib/addons/contract";
 
 /**
- * A query guarded by a role, running against a real database.
+ * A query guarded by a level or a duty (`requires`, `alsoAllowedBy`; 0.12), running against a real database.
  *
- * Two things are being shown, and the second is the reason the first exists.
- *
- * That the guard holds: a caller without the role is refused, and refused loudly rather than with the
- * silent zero the ladder gives -- there is nothing to withhold here, and an Add-on that offered the
- * action to the wrong person wants to hear so.
- *
- * And that it makes a table nobody owns writable at all. Without an owner and without a group Core has
- * no row to judge and answers no to every update and delete, which is right for a row that should
- * belong to somebody and wrong for a catalogue, a rate table or a moderation note. The role is the
- * missing authority, and it is in the descriptor rather than at the top of a handler because a check
- * that has to be remembered is one that eventually is not.
+ * That the guard holds: a caller below the level is refused, loudly rather than with the silent zero the
+ * row ladder gives. That it makes a table nobody owns writable at all, by whoever stands high enough on the
+ * Add-on's ladder. And that the standing is folded from the person's own grant and their Teams' -- Team
+ * level capped by the Team's highest level, a duty held from the Team level it names -- with the Admin
+ * holding every level and duty and nobody else holding anything by a Core role.
  */
 
 const SCHEMA = "phis_addon_pgtest_queryroles";
 const ADDON = "@pgtest/queryroles";
-const DECLARED_ROLES = [
-  // Whoever keeps the books curates too, without a grant: the role a Site access implies.
-  { name: "curator", grantableBy: { siteAccess: "site-admin" as const }, impliedBy: { siteAccess: "accounting" as const } },
-  { name: "vendor", grantableBy: { role: "curator" } },
-];
 
 const target = {
   schemaName: SCHEMA,
@@ -85,7 +76,8 @@ const manifest = {
   hooks: [],
   jobs: [],
   settings: [],
-  roles: DECLARED_ROLES,
+  sourceLocale: "en",
+  duties: [{ bit: 0, label: "Moderate", description: "Removes other people's reviews." }],
   schema: target.descriptor,
   queries: {
     parameters: {
@@ -102,14 +94,14 @@ const manifest = {
         kind: "insert",
         name: "add",
         table: "category",
-        requiresRole: "vendor",
+        requires: [{ ladder: ADDON, minLevel: "author" }],
         values: [{ column: "label", value: { kind: "parameter", name: "label" } }],
       },
       {
         kind: "update",
         name: "rename",
         table: "category",
-        requiresRole: "curator",
+        requires: [{ ladder: ADDON, minLevel: "editor" }],
         set: [{ column: "label", value: { kind: "parameter", name: "label" } }],
         idParameter: "id",
       },
@@ -121,12 +113,12 @@ const manifest = {
       },
       { kind: "select", name: "all_reviews", table: "review", limit: 25 },
       {
-        // The other direction to `requiresRole`: the row is judged first, and a caller the ladder turned
-        // down is let through on the role. The writer keeps reaching their own without holding any.
+        // The other direction to `requires`: the row is judged first, and a caller the row ladder turned
+        // down is let through on the duty. The writer keeps reaching their own without holding any.
         kind: "delete",
         name: "drop_review",
         table: "review",
-        alsoAllowedByRole: "curator",
+        alsoAllowedBy: [{ ladder: ADDON, duty: 0 }],
         idParameter: "id",
       },
     ],
@@ -136,7 +128,7 @@ const manifest = {
 
 let migrationPool: Pool;
 
-describe("a query that requires a role", () => {
+describe("a query that requires a level or a duty", () => {
   let site: PhiTestSite;
   let vendor: number;
   let curator: number;
@@ -165,20 +157,9 @@ describe("a query that requires a role", () => {
        ON CONFLICT (addon_id) DO NOTHING`,
       [ADDON],
     );
-    await grantPhisAddonUserRole(pool, {
-      addonId: ADDON,
-      siteId: site.id,
-      userId: vendor,
-      role: "vendor",
-      grantedByUserId: null,
-    });
-    await grantPhisAddonUserRole(pool, {
-      addonId: ADDON,
-      siteId: site.id,
-      userId: curator,
-      role: "curator",
-      grantedByUserId: null,
-    });
+    // vendor: Author; curator: Editor with the moderation duty.
+    await writePhiLadderGrant(pool, { siteId: site.id, userId: vendor, grant: { ladder: ADDON, level: 3, duties: 0 }, grantedByUserId: null });
+    await writePhiLadderGrant(pool, { siteId: site.id, userId: curator, grant: { ladder: ADDON, level: 7, duties: 1 }, grantedByUserId: null });
 
     const config = getPhisConfigSync().database;
     if (!config?.migrationUri || !config.uri) {
@@ -206,74 +187,56 @@ describe("a query that requires a role", () => {
       }
       await migrationPool.end();
     }
-    await pool.query(`DELETE FROM phis.site_addon_user_roles WHERE addon_id = $1`, [ADDON]);
+    await pool.query(`DELETE FROM phis.site_ladder_grants WHERE ladder_key = $1`, [ADDON]);
     await dropPhiTestSites();
     await pool.query(`DELETE FROM phis.server_addons WHERE addon_id = $1`, [ADDON]);
     await closePhiTestPool();
   });
 
-  it("refuses the insert to somebody who holds no role, and says why", async () => {
+  it("refuses the insert to somebody who holds no level, and says why", async () => {
     await expect(data(nobody).insert("add", { label: "crm" }))
-      .rejects.toThrow(/requires the role "vendor"/);
+      .rejects.toThrow(/requires a level or duty/);
   });
 
-  it("lets the holder through", async () => {
-    const row = await data(vendor).insert("add", { label: "crm" });
-    expect(row).toMatchObject({ label: "crm" });
+  it("lets the holder through, and anybody higher on the ladder", async () => {
+    expect(await data(vendor).insert("add", { label: "crm" })).toMatchObject({ label: "crm" });
+    expect(await data(curator).insert("add", { label: "fonts" })).toMatchObject({ label: "fonts" });
   });
 
-  it("does not accept the wrong role, even a more powerful one", async () => {
-    // Roles are names, not a hierarchy. Core compares one string and knows nothing about seniority --
-    // if a curator should also be able to add, the manifest says so by granting both.
-    await expect(data(curator).insert("add", { label: "fonts" }))
-      .rejects.toThrow(/requires the role "vendor"/);
-  });
-
-  it("writes a row nobody owns, which without a role nobody could change", async () => {
+  it("writes a row nobody owns, which without a level nobody could change", async () => {
     const added = await data(vendor).insert("add", { label: "before" });
     const id = String(added!.id);
-
-    // The ladder alone answers no here: there is no owner and no group, so there is no row to judge.
     await expect(data(vendor).update("rename", { id, label: "after" }))
-      .rejects.toThrow(/requires the role "curator"/);
-
+      .rejects.toThrow(/requires a level or duty/);
     expect(await data(curator).update("rename", { id, label: "after" }))
       .toMatchObject({ label: "after" });
-    const rows = (await data(curator).select("all")).rows;
-    expect(rows.some((row) => row.label === "after")).toBe(true);
   });
 
-  it("lets the writer reach their own row without holding any role", async () => {
+  it("lets the writer reach their own row without holding anything", async () => {
     const written = await data(nobody).insert("write_review", { body: "mine" });
-    // The row comes back, which is the only moment its columns can still be read.
     expect(await data(nobody).delete("drop_review", { id: String(written!.id) }))
       .toMatchObject({ body: "mine" });
   });
 
-  it("lets a role stand in where the ladder said no", async () => {
+  it("lets a duty stand in where the row ladder said no", async () => {
     const written = await data(nobody).insert("write_review", { body: "moderated" });
     const id = String(written!.id);
-
-    // Owned and not grouped, so there is no membership level to climb: a stranger is simply refused, and
-    // refused the ladder's way -- an empty answer, because saying more would tell them the row exists.
     expect(await data(vendor).delete("drop_review", { id })).toBeNull();
-    expect((await data(nobody).select("all_reviews")).rows.some((row) => row.body === "moderated"))
-      .toBe(true);
-
     expect(await data(curator).delete("drop_review", { id })).toMatchObject({ body: "moderated" });
   });
 
-  it("lets a Site Admin through every role guard with no stored role, and not a Site Admin of another Site", async () => {
+  it("lets a Site Admin through every guard with no grant, and neither a Maintainer nor an Admin of another Site", async () => {
     const pool = await requirePhiTestDatabase();
     const siteAdmin = await createPhiTestUser(site);
+    const maintainer = await createPhiTestUser(site);
     await pool.query(
-      `INSERT INTO phis.user_site_role_claims (user_id, site_id, provider_id, role_flags) VALUES ($1, $2, $3, $4)`,
-      [siteAdmin, site.id, PHI_CORE_ROLE_PROVIDER_ID, PhiBaseRole.Admin],
+      `INSERT INTO phis.user_site_role_claims (user_id, site_id, provider_id, role_flags) VALUES ($1, $2, $3, $4), ($5, $2, $3, $6)`,
+      [siteAdmin, site.id, PHI_CORE_ROLE_PROVIDER_ID, PhiBaseRole.Admin, maintainer, PhiBaseRole.Maintainer],
     );
     const added = await data(siteAdmin).insert("add", { label: "admin-made" });
-    expect(added).toMatchObject({ label: "admin-made" });
     expect(await data(siteAdmin).update("rename", { id: String(added!.id), label: "admin-renamed" }))
       .toMatchObject({ label: "admin-renamed" });
+    await expect(data(maintainer).insert("add", { label: "no" })).rejects.toThrow(/requires a level or duty/);
 
     const otherSite = await createPhiTestSite("addon-query-roles-other");
     const stranger = await createPhiTestUser(otherSite);
@@ -281,57 +244,53 @@ describe("a query that requires a role", () => {
       `INSERT INTO phis.user_site_role_claims (user_id, site_id, provider_id, role_flags) VALUES ($1, $2, $3, $4)`,
       [stranger, otherSite.id, PHI_CORE_ROLE_PROVIDER_ID, PhiBaseRole.Admin],
     );
-    await expect(data(stranger).insert("add", { label: "no" })).rejects.toThrow(/requires the role "vendor"/);
+    await expect(data(stranger).insert("add", { label: "no" })).rejects.toThrow(/requires a level or duty/);
   });
 
-  it("lets a holder of the Site access the role is implied by through both guards, and nobody beside them", async () => {
+  it("folds a Team's grant: min(highest level, Team level), the duty from its Team level, nothing from a Project", async () => {
     const pool = await requirePhiTestDatabase();
-    const accountant = await createPhiTestUser(site);
-    await pool.query(
-      `INSERT INTO phis.user_site_role_claims (user_id, site_id, provider_id, role_flags) VALUES ($1, $2, $3, $4)`,
-      [accountant, site.id, PHI_CORE_ROLE_PROVIDER_ID, PhiBaseRole.Accountant],
-    );
-    const supporter = await createPhiTestUser(site);
-    await pool.query(
-      `INSERT INTO phis.user_site_role_claims (user_id, site_id, provider_id, role_flags) VALUES ($1, $2, $3, $4)`,
-      [supporter, site.id, PHI_CORE_ROLE_PROVIDER_ID, PhiBaseRole.Supporter],
-    );
-
-    const added = await data(vendor).insert("add", { label: "ledger" });
-    const id = String(added!.id);
-    // requiresRole: curator, held through accounting.
-    expect(await data(accountant).update("rename", { id, label: "ledger-renamed" }))
-      .toMatchObject({ label: "ledger-renamed" });
-    await expect(data(supporter).update("rename", { id, label: "no" }))
-      .rejects.toThrow(/requires the role "curator"/);
-    // The implied role is curator alone: vendor is neither implied nor included.
-    await expect(data(accountant).insert("add", { label: "no" }))
-      .rejects.toThrow(/requires the role "vendor"/);
-
-    // alsoAllowedByRole: curator stands in where the ladder said no.
-    const written = await data(nobody).insert("write_review", { body: "audited" });
-    expect(await data(supporter).delete("drop_review", { id: String(written!.id) })).toBeNull();
-    expect(await data(accountant).delete("drop_review", { id: String(written!.id) }))
-      .toMatchObject({ body: "audited" });
-
-    // Losing the access loses the role: nothing was stored to keep it.
-    await pool.query(`DELETE FROM phis.user_site_role_claims WHERE site_id = $1 AND user_id = $2`, [site.id, accountant]);
-    await expect(data(accountant).update("rename", { id, label: "too late" }))
-      .rejects.toThrow(/requires the role "curator"/);
+    const team = await createPhiTestGroup(site, "query-levels-team", 1);
+    const project = await createPhiTestGroup(site, "query-levels-project", 3);
+    const editorMember = await createPhiTestUser(site);
+    const authorMember = await createPhiTestUser(site);
+    await addPhiTestGroupMember({ site, groupId: team, userId: editorMember, membershipFlags: 15 });
+    await addPhiTestGroupMember({ site, groupId: team, userId: authorMember, membershipFlags: 3 });
+    await addPhiTestGroupMember({ site, groupId: project, userId: authorMember, membershipFlags: 15 });
+    const client = await pool.connect();
+    try {
+      for (const groupId of [team, project]) {
+        await writePhiTeamGrants(client, {
+          siteId: site.id, grantedByUserId: null,
+          grants: { groupId, coreRoleFlags: 0, ladders: [{ ladder: ADDON, maxLevel: 7, duties: [{ duty: 0, minTeamLevel: 7 }] }] },
+        });
+      }
+    } finally {
+      client.release();
+    }
+    const added = await data(vendor).insert("add", { label: "team" });
+    // Team level Manager, capped at Editor: renames, and holds the duty.
+    expect(await data(editorMember).update("rename", { id: String(added!.id), label: "team-renamed" }))
+      .toMatchObject({ label: "team-renamed" });
+    // Team level Author: adds but does not rename, and has no duty; the Project's grant carries nothing.
+    expect(await data(authorMember).insert("add", { label: "by-author" })).toMatchObject({ label: "by-author" });
+    await expect(data(authorMember).update("rename", { id: String(added!.id), label: "no" }))
+      .rejects.toThrow(/requires a level or duty/);
+    const written = await data(nobody).insert("write_review", { body: "team-moderated" });
+    expect(await data(authorMember).delete("drop_review", { id: String(written!.id) })).toBeNull();
+    expect(await data(editorMember).delete("drop_review", { id: String(written!.id) })).toMatchObject({ body: "team-moderated" });
+    // A retired Team carries nothing from that moment.
+    await pool.query(`UPDATE phis.site_groups SET retired_at = NOW() WHERE id = $1`, [team]);
+    await expect(data(editorMember).update("rename", { id: String(added!.id), label: "retired" }))
+      .rejects.toThrow(/requires a level or duty/);
   });
 
-  it("stops the moment the role is taken away", async () => {
-    await revokePhisAddonUserRole(await requirePhiTestDatabase(), {
-      addonId: ADDON,
-      siteId: site.id,
-      userId: vendor,
-      role: "vendor",
-    });
+  it("stops the moment the grant is taken away", async () => {
+    await removePhiLadderGrant(await requirePhiTestDatabase(), { siteId: site.id, userId: vendor, ladder: ADDON });
     await expect(data(vendor).insert("add", { label: "too late" }))
-      .rejects.toThrow(/requires the role "vendor"/);
+      .rejects.toThrow(/requires a level or duty/);
   });
 
-  it("refuses a caller with no actor at all before it looks at roles", async () => {
+  it("refuses a caller with no actor at all before it looks at levels", async () => {
     const anonymous = buildPhisAddonCapabilities({
       manifest,
       manifestDigest: "pgtest-queryroles",

@@ -1,3 +1,4 @@
+import { deletePhiLadderGrantsOfLadder } from "./ladder-grants.mts";
 import { createHash } from "node:crypto";
 
 import type { Pool } from "pg";
@@ -362,14 +363,14 @@ export async function purgePhisAddon(pool: Pool, addonId: string) {
       [addonId],
     );
     /*
-     * Role grants go, unlike group memberships above.
+     * Level grants on the Add-on's ladder go, personal and Team, unlike group memberships above.
      *
      * A membership is a statement about a person that outlives the package -- the group keeps its key
-     * and its people, and a reinstall finds them again. A grant names a role that only this Add-on's
-     * manifest defines, so once it is gone the row means nothing; the foreign key says so too, and a
-     * purge that left them refused to run at all.
+     * and its people, and a reinstall finds them again. A grant names a ladder and duties only this Add-on's
+     * manifest defines, so once it is gone the row means nothing. No foreign key ties a grant to the Add-on
+     * (`ladder_key` is a ladder, not an Add-on row), so the purge removes them itself.
      */
-    await client.query(`DELETE FROM phis.site_addon_user_roles WHERE addon_id = $1`, [addonId]);
+    await deletePhiLadderGrantsOfLadder(client, addonId);
     await client.query(`DELETE FROM phis.site_server_addons WHERE addon_id = $1`, [addonId]);
     await client.query(`DELETE FROM phis.server_addon_migrations WHERE addon_id = $1`, [addonId]);
     await client.query(`DELETE FROM phis.server_capabilities WHERE provider_id = $1`, [addonId]);

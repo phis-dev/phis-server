@@ -1,7 +1,6 @@
 import "server-only";
 
 import { PHIS_SITE_ACCESS, type PhisSiteAccess } from "./contract.ts";
-import type { PhisSiteAccessHolder } from "./role-inclusion.ts";
 import { getEffectiveUserSiteAuthorization } from "@/db/user-site-memberships";
 import {
   canPhiViewerAccess,
@@ -20,11 +19,14 @@ import {
   type PhiViewerRoleClaim,
 } from "@/lib/authorization";
 
+/** Whether one person holds a Site access, bound to one read of their authorization snapshot. */
+export type PhisSiteAccessHolder = (access: PhisSiteAccess) => boolean;
+
 /**
  * The Site accesses an Add-on may name, and the Core policy each one means.
  *
- * `authorization:v1` answering `hasSiteAccess` and the role-granting check asking whether a person may
- * hand out a role both read this table. They used to keep a copy each, with the membership lookup and
+ * `authorization:v1` answering `hasSiteAccess` and Core's own questions (threads, users, entitlements) all
+ * read this table. They used to keep a copy each, with the membership lookup and
  * the evaluator call beside it; a ninth access added to one would have been an access the other did not
  * know, and an Add-on's question and its grant rule would have started to disagree.
  */
@@ -98,9 +100,8 @@ export function phisSiteAccessHolderOfCoreRoles(membership: { enabled: boolean; 
 /**
  * Every Site access of one person on one Site, from one read of their authorization snapshot.
  *
- * What a caller asks that has several access questions to put -- whether somebody is Site Admin, whether
- * they meet a grant policy, which Add-on roles a Site access hands them (`impliedBy`) -- so the snapshot is
- * read once rather than once per question.
+ * What a caller asks that has several access questions to put, so the snapshot is read once rather than
+ * once per question.
  */
 export async function readPhisSiteAccessHolder(siteId: number, userId: number): Promise<PhisSiteAccessHolder> {
   return phisSiteAccessHolderOf(await getEffectiveUserSiteAuthorization(userId, siteId));

@@ -84,18 +84,23 @@ describe("the commands an operator may give", () => {
   it("are optional, and admit an id, a handler, a description and an input hint", () => {
     expect(validatePhisAddonManifest(manifest()).issues).toEqual([]);
     expect(validatePhisAddonManifest(manifest({
-      commands: [{ id: "product.add", handler: "addProduct", description: "Adds a product.", input: "{ key, title }" }],
+      commands: [{ id: "product.add", handler: "addProduct", description: "Adds a product.", input: "{ key, title }", area: "app" }],
     })).issues).toEqual([]);
   });
 
   it("refuses a command without a description, a bad id and the same id twice", () => {
-    expect(validatePhisAddonManifest(manifest({ commands: [{ id: "product.add", handler: "addProduct" }] })).issues)
+    expect(validatePhisAddonManifest(manifest({ commands: [{ id: "product.add", handler: "addProduct", area: "app" }] })).issues)
       .toEqual(["commands[0].description must be a non-empty string."]);
-    expect(validatePhisAddonManifest(manifest({ commands: [{ id: "Product", handler: "addProduct", description: "x" }] })).issues)
+    expect(validatePhisAddonManifest(manifest({ commands: [{ id: "Product", handler: "addProduct", description: "x", area: "app" }] })).issues)
       .toEqual(["commands[0].id is invalid."]);
     expect(validatePhisAddonManifest(manifest({
-      commands: [{ id: "a", handler: "a", description: "x" }, { id: "a", handler: "b", description: "y" }],
+      commands: [{ id: "a", handler: "a", description: "x", area: "app" }, { id: "a", handler: "b", description: "y", area: "app" }],
     })).issues).toEqual([expect.stringContaining("commands")]);
+    // A command names its Area (0.12), and one in a staff Area its requirement.
+    expect(validatePhisAddonManifest(manifest({ commands: [{ id: "a", handler: "a", description: "x" }] })).issues.join("\n"))
+      .toMatch(/area must name one of the Site's Areas/u);
+    expect(validatePhisAddonManifest(manifest({ commands: [{ id: "a", handler: "a", description: "x", area: "intra" }] })).issues.join("\n"))
+      .toMatch(/must state requires/u);
     expect(validatePhisAddonManifest(manifest({ commands: {} })).issues)
       .toEqual(["commands must be an array when it is stated at all."]);
   });

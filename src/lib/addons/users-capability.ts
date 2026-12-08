@@ -10,7 +10,7 @@ import {
 } from "@phis/contracts/users";
 
 import { PHIS_SITE_ACCESS } from "./contract.ts";
-import type { PhisSiteAccessHolder } from "./role-inclusion.ts";
+import type { PhisSiteAccessHolder } from "./site-access.ts";
 import { getPool } from "@/lib/db";
 import { readPhisAddonUsersGrant } from "@/db/users-grants.mts";
 import {

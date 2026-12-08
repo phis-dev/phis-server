@@ -131,9 +131,10 @@ export const PHIS_COMMAND_FLAGS: Record<string, FlagSpec> = {
   "addon forget": { addon: S },
   "addon site": { addon: S, site: S, enable: B, disable: B, "without-module": B },
   "addon config": { addon: S, site: S, name: S, value: S },
-  // `--revoke` names a role here, where `site admin --revoke` is a switch: the reason this table is per
-  // command rather than one list of names.
-  "addon role": { site: S, addon: S, user: S, grant: S, revoke: S },
+  "grant show": { site: S, user: S },
+  "grant set": { site: S, user: S, ladder: S, level: S, duties: S },
+  "grant remove": { site: S, user: S, ladder: S },
+  "grant team": { site: S, group: S, "core-roles": S, ladder: S, "max-level": S, duty: L, "remove-ladder": S },
   "addon owner": { addon: S, site: S, from: S, to: S },
   "addon storage": {
     addon: S, site: S, "quota-bytes": S, "max-objects": S, unlimited: B, sweep: B, recount: B,
@@ -204,7 +205,7 @@ export const PHIS_COMMAND_FLAGS: Record<string, FlagSpec> = {
   "tax profile enable": { site: S, key: S },
   "tax profile disable": { site: S, key: S },
   "tax profile retire": { site: S, key: S },
-  "tax profile grant": { site: S, key: S, addon: S, operations: S, "refresh-roles": S, "refresh-jobs": S, "refresh-events": S },
+  "tax profile grant": { site: S, key: S, addon: S, operations: S, "refresh-requires": S, "refresh-jobs": S, "refresh-events": S },
   "tax profile revoke": { site: S, key: S, addon: S },
   "tax registrations list": { site: S, profile: S },
   "tax registrations add": { site: S, profile: S, jurisdictions: S, kind: S, from: S, to: S, "tax-id": S },

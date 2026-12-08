@@ -2,9 +2,12 @@ import "server-only";
 
 import type { PoolClient } from "pg";
 
+import type { PhiSiteGroupKindValue } from "@phis/contracts/site-groups";
+
 import { readAvailablePhisProviderIds } from "@/lib/addons/capability-snapshot";
 import type { PhiGroupProviderId, PhiViewerGroupClaim } from "@/lib/authorization";
 import { userDisplayNameSql } from "@/db/user-profiles";
+import { bumpPhiAuthorizationRevision, listPhiTeamMemberUserIds } from "@/db/ladder-grants.mts";
 import { getPool, withTransaction } from "@/lib/db";
 import {
   PHI_CORE_GROUP_PROVIDER_ID,
@@ -21,6 +24,8 @@ export type SiteGroupRecord = {
   providerId: PhiGroupProviderId;
   key: string;
   name: string;
+  /** What the group is (`PhiSiteGroupKind`): Team 1, Company 2, Project 3. Fixed at creation. */
+  kind: number;
   flags: number;
   /** When the group was retired, or `null` while it is in service. */
   retiredAt: string | null;
@@ -35,7 +40,7 @@ function normalizeGroupKey(value: string) {
 }
 
 type SiteGroupRow = {
-  id: number; site_id: number; provider_id: string; key: string; name: string; flags: number;
+  id: number; site_id: number; provider_id: string; key: string; name: string; kind: number; flags: number;
   retired_at: Date | string | null;
 };
 
@@ -48,6 +53,7 @@ function mapGroup(row: SiteGroupRow): SiteGroupRecord {
     providerId,
     key: row.key,
     name: row.name,
+    kind: row.kind,
     flags: row.flags,
     retiredAt: row.retired_at == null ? null : new Date(row.retired_at).toISOString(),
     authority: { providerId, connectionKey: null },
@@ -99,7 +105,7 @@ export async function listSiteGroups(
   const page = options?.page;
   if (page) params.push(page.pageSize, (page.page - 1) * page.pageSize);
   const { rows } = await getPool().query<SiteGroupRow & { member_count: number | string }>(
-    `SELECT g.id, g.site_id, g.provider_id, g.key, g.name, g.flags, g.retired_at,
+    `SELECT g.id, g.site_id, g.provider_id, g.key, g.name, g.kind, g.flags, g.retired_at,
             (SELECT COUNT(*) FROM phis.site_group_members m
               WHERE m.group_id = g.id AND m.site_id = g.site_id) AS member_count
      FROM phis.site_groups g
@@ -298,15 +304,19 @@ export async function countSiteGroupMembers(siteId: number, groupId: number) {
   return Number(rows[0]?.total ?? 0);
 }
 
-export async function createLocalSiteGroup(input: { siteId: number; key: string; name: string }) {
+/**
+ * Creates one of Core's own groups. `kind` is the caller's to have checked (`readPhiSiteGroupKind`) and who
+ * may create which kind is the route's question; it is never changed afterwards.
+ */
+export async function createLocalSiteGroup(input: { siteId: number; key: string; name: string; kind: PhiSiteGroupKindValue }) {
   const key = normalizeGroupKey(input.key);
   const name = input.name.trim();
   if (!name) throw new Error("Site group name is required.");
   const { rows } = await getPool().query<SiteGroupRow>(
-    `INSERT INTO phis.site_groups (site_id, provider_id, key, name)
-     VALUES ($1, $2, $3, $4)
-     RETURNING id, site_id, provider_id, key, name, flags, retired_at`,
-    [input.siteId, PHI_CORE_GROUP_PROVIDER_ID, key, name],
+    `INSERT INTO phis.site_groups (site_id, provider_id, key, name, kind)
+     VALUES ($1, $2, $3, $4, $5)
+     RETURNING id, site_id, provider_id, key, name, kind, flags, retired_at`,
+    [input.siteId, PHI_CORE_GROUP_PROVIDER_ID, key, name, input.kind],
   );
   return mapGroup(rows[0]!);
 }
@@ -379,7 +389,7 @@ export async function resolveEffectivePhiViewerGroupClaims(
 
 export async function getSiteGroupById(siteId: number, groupId: number) {
   const { rows } = await getPool().query<SiteGroupRow>(
-    `SELECT id, site_id, provider_id, key, name, flags, retired_at FROM phis.site_groups
+    `SELECT id, site_id, provider_id, key, name, kind, flags, retired_at FROM phis.site_groups
      WHERE site_id = $1 AND id = $2`,
     [siteId, groupId],
   );
@@ -419,7 +429,7 @@ export async function setSiteGroupFlags(siteId: number, groupId: number, flags: 
   const { rows } = await getPool().query<SiteGroupRow>(
     `UPDATE phis.site_groups SET flags = $3, updated_at = NOW()
      WHERE site_id = $1 AND id = $2 AND retired_at IS NULL
-     RETURNING id, site_id, provider_id, key, name, flags, retired_at`,
+     RETURNING id, site_id, provider_id, key, name, kind, flags, retired_at`,
     [siteId, groupId, normalizePhiSiteGroupFlags(flags)],
   );
   return rows[0] ? mapGroup(rows[0]) : null;
@@ -502,11 +512,9 @@ export async function setLocalSiteGroupMembership(input: {
     }
     const after = await readEffectiveGroupFlagsWithDb(client, input.siteId, input.userId);
     if (JSON.stringify(before) !== JSON.stringify(after)) {
-      await client.query(
-        `UPDATE phis.user_site_memberships SET authorization_revision = authorization_revision + 1,
-         updated_at = NOW() WHERE site_id = $1 AND user_id = $2`,
-        [input.siteId, input.userId],
-      );
+      // A Team's Core roles come and go with its membership, and a factor policy scoped to them may reach
+      // the person's sessions now: those look at it again too.
+      await bumpPhiAuthorizationRevision(client, { siteId: input.siteId, userIds: [input.userId], sessions: true });
     }
     return readWrittenGroupMembership(client, after, input);
   });
@@ -531,11 +539,9 @@ export async function removeLocalSiteGroupMembership(input: {
     );
     const after = await readEffectiveGroupFlagsWithDb(client, input.siteId, input.userId);
     if (JSON.stringify(before) !== JSON.stringify(after)) {
-      await client.query(
-        `UPDATE phis.user_site_memberships SET authorization_revision = authorization_revision + 1,
-         updated_at = NOW() WHERE site_id = $1 AND user_id = $2`,
-        [input.siteId, input.userId],
-      );
+      // A Team's Core roles come and go with its membership, and a factor policy scoped to them may reach
+      // the person's sessions now: those look at it again too.
+      await bumpPhiAuthorizationRevision(client, { siteId: input.siteId, userIds: [input.userId], sessions: true });
     }
     return readWrittenGroupMembership(client, after, input);
   });
@@ -567,22 +573,18 @@ export async function setSiteGroupRetirement(input: {
        SET retired_at = CASE WHEN $3 THEN NOW() ELSE NULL END, updated_at = NOW()
        WHERE site_id = $1 AND id = $2 AND provider_id = $4
          AND (retired_at IS NOT NULL) IS DISTINCT FROM $3
-       RETURNING id, site_id, provider_id, key, name, flags, retired_at`,
+       RETURNING id, site_id, provider_id, key, name, kind, flags, retired_at`,
       [input.siteId, input.groupId, input.retired, PHI_CORE_GROUP_PROVIDER_ID],
     );
     if (rows.length === 0) {
       return null;
     }
-    await client.query(
-      `UPDATE phis.user_site_memberships u
-       SET authorization_revision = authorization_revision + 1, updated_at = NOW()
-       WHERE u.site_id = $1 AND EXISTS (
-         SELECT 1 FROM phis.site_group_members m
-         WHERE m.site_id = u.site_id AND m.user_id = u.user_id AND m.group_id = $2
-           AND (m.valid_until IS NULL OR m.valid_until > NOW())
-       )`,
-      [input.siteId, input.groupId],
-    );
+    // A retired Team carries nothing from this moment, its Core roles included (sessions look again).
+    await bumpPhiAuthorizationRevision(client, {
+      siteId: input.siteId,
+      userIds: await listPhiTeamMemberUserIds(client, input.siteId, input.groupId),
+      sessions: true,
+    });
     return mapGroup(rows[0]!);
   });
 }

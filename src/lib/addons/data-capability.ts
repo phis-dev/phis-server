@@ -3,6 +3,7 @@ import "server-only";
 import type { PoolClient } from "pg";
 
 import { PHIS_ADDON_QUERY_MAX_LIST } from "./contract.ts";
+import type { PhisLevelRequirement } from "@phis/contracts/levels";
 import type {
   PhisAddonManifestV1,
   PhisAddonQueryArguments,
@@ -84,11 +85,14 @@ type Bound = {
   }) => Promise<boolean>;
   /** Whether the actor stands in the group an insert names. Injected for the same reason as above. */
   mayUseGroup: (groupId: unknown) => Promise<boolean>;
-  /** Whether the actor holds one of this Add-on's declared roles. Injected, like the two above. */
-  hasRole: (role: string) => Promise<boolean>;
+  /**
+   * Whether the actor meets a requirement (`PhisLevelRequirement`, any one condition) on the Add-on's ladder,
+   * the Admin and Manager rules included. Injected, like the two above; a job and a verified hook meet all.
+   */
+  meets: (requirement: PhisLevelRequirement) => Promise<boolean>;
   /**
    * A person acting, as opposed to a job, an event handler or a hook: the only caller who may name another
-   * person as a row's owner (`ownerParameter`), because only a caller holds a role of their own.
+   * person as a row's owner (`ownerParameter`), because only a caller holds a level of their own.
    */
   caller: boolean;
   /**
@@ -197,9 +201,9 @@ function descriptorParametersFor(manifest: PhisAddonManifestV1, name: string) {
       : undefined,
     group: descriptor.kind === "insert" ? descriptor.groupParameter : undefined,
     ownerParameter: descriptor.kind === "insert" ? descriptor.ownerParameter : undefined,
-    ownerRole: descriptor.kind === "insert" ? descriptor.ownerRole : undefined,
-    requiresRole: descriptor.requiresRole,
-    alsoAllowedByRole: descriptor.alsoAllowedByRole,
+    ownerDuty: descriptor.kind === "insert" ? descriptor.ownerDuty : undefined,
+    requires: descriptor.authority === "addon" ? undefined : descriptor.requires,
+    alsoAllowedBy: descriptor.authority === "addon" ? undefined : descriptor.alsoAllowedBy,
     addonAuthority: descriptor.authority === "addon",
     lists: (manifest.queries?.parameters[name] ?? [])
       .filter((parameter) => parameter.list === true)
@@ -345,25 +349,25 @@ async function run(
     );
   }
 
-  if (parameters.requiresRole) {
+  if (parameters.requires) {
     /*
      * Before everything else, including the read of the row: whether this caller may run this query at
      * all is a question that does not depend on which row they aimed it at, and answering it first is
      * what stops a refusal from telling them a row exists.
      *
-     * Refused loudly, unlike the ladder. A missing role is not "no row for you" -- there is nothing to
-     * withhold, and an Add-on that offered the action to the wrong person wants to hear so.
+     * Refused loudly, unlike the row ladder. A missing level is not "no row for you" -- there is nothing
+     * to withhold, and an Add-on that offered the action to the wrong person wants to hear so.
      */
-    if (!await bound.hasRole(parameters.requiresRole)) {
+    if (!await bound.meets(parameters.requires)) {
       throw new PhisAddonQueryError(
-        `Query "${name}" requires the role "${parameters.requiresRole}", which this actor does not hold.`,
+        `Query "${name}" requires a level or duty this actor does not hold.`,
       );
     }
   }
 
   /*
    * The Add-on's own authority, for this query and nothing else: the ladder and the group check below are
-   * passed over exactly as they are for a job, and a role guard was never declared beside it. Read from
+   * passed over exactly as they are for a job, and a level guard was never declared beside it. Read from
    * the descriptor on every call rather than from the capability, so the query before and the query
    * after it in the same request -- in the same transaction -- keep the caller's authority.
    *
@@ -376,8 +380,8 @@ async function run(
      *
      * Only asked where there is something to ask about. A table with no owner and no group carries no
      * row authority, so the ladder answers no to every row in it -- and putting that question to it
-     * anyway would make the role guard above decorative, allowing the attempt and then refusing it with
-     * a silent zero. Such a table's writes must state a role or the Add-on's own authority, which
+     * anyway would make the level guard above decorative, allowing the attempt and then refusing it with
+     * a silent zero. Such a table's writes must state `requires` or the Add-on's own authority, which
      * validation enforces, and that is then the whole of the authority rather than half of it.
      */
     const id = readArgument(args, parameters.id!, name);
@@ -385,13 +389,13 @@ async function run(
       /*
        * The declared bypass, and the only thing that is asked after the row rather than before it.
        *
-       * Order is the whole of it. The role stands in for an authority the row did not grant, so it can
+       * Order is the whole of it. `alsoAllowedBy` stands in for an authority the row did not grant, so it can
        * only be weighed once the row has answered -- ask it first and the owner's own path stops being
        * reachable without it. And the refusal stays the ladder's: a caller with neither the row nor the
-       * role gets the same silent zero as before, because the alternative would turn a moderation query
+       * level gets the same silent zero as before, because the alternative would turn a moderation query
        * into a way of asking whether a row exists.
        */
-      if (!parameters.alsoAllowedByRole || !await bound.hasRole(parameters.alsoAllowedByRole)) {
+      if (!parameters.alsoAllowedBy || !await bound.meets(parameters.alsoAllowedBy)) {
         return { rows: [] as PhisAddonQueryRow[], rowCount: 0, cursor: null };
       }
     }
@@ -417,11 +421,11 @@ async function run(
   }
 
   let ownerUserId: number | undefined;
-  if (kind === "insert" && parameters.ownerParameter && parameters.ownerRole) {
+  if (kind === "insert" && parameters.ownerParameter && parameters.ownerDuty) {
     /*
      * The row is handed to the person the caller names (`ownerParameter`). Only a person acting may do it, and
-     * only with the role the query names: a job, an event handler and a verified hook act for nobody and hold
-     * no role of their own, so the role answer they would get -- the Add-on's yes -- is not asked at all.
+     * only with the duty the query names (`ownerDuty`): a job, an event handler and a verified hook act for nobody and hold
+     * no level of their own, so the answer they would get -- the Add-on's yes -- is not asked at all.
      * Then the subject must be an enabled member of this Site, as a group must be one the caller stands in.
      * Refused loudly, like a group: a swallowed insert would look like one that happened.
      */
@@ -430,9 +434,9 @@ async function run(
         `Query "${name}" names the row's owner, and this call has no person acting: a job, an event handler or a hook cannot hand a row to somebody.`,
       );
     }
-    if (!await bound.hasRole(parameters.ownerRole)) {
+    if (!await bound.meets([parameters.ownerDuty])) {
       throw new PhisAddonQueryError(
-        `Query "${name}" names the row's owner, which needs the role "${parameters.ownerRole}" this actor does not hold.`,
+        `Query "${name}" names the row's owner, which needs duty ${parameters.ownerDuty.duty} on ${parameters.ownerDuty.ladder} this actor does not hold.`,
       );
     }
     const owner = await bound.resolveOwner(readArgument(args, parameters.ownerParameter, name));
@@ -606,7 +610,7 @@ export function buildPhisAddonDataCapability(input: {
   actorUserId: number | null;
   mayActOnRow: Bound["mayActOnRow"];
   mayUseGroup: Bound["mayUseGroup"];
-  hasRole: Bound["hasRole"];
+  meets: Bound["meets"];
   /** A person acting rather than a job, an event handler or a hook (`Bound.caller`). */
   caller: boolean;
   resolveOwner: Bound["resolveOwner"];
@@ -621,7 +625,7 @@ export function buildPhisAddonDataCapability(input: {
     actorUserId: input.actorUserId,
     mayActOnRow: input.mayActOnRow,
     mayUseGroup: input.mayUseGroup,
-    hasRole: input.hasRole,
+    meets: input.meets,
     caller: input.caller,
     resolveOwner: input.resolveOwner,
     unauthenticated: input.unauthenticated,

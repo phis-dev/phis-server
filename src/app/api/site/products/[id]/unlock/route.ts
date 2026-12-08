@@ -1,6 +1,6 @@
 import type { NextRequest } from "next/server";
 
-import { requireSiteAccountingApiContext } from "@/lib/guards/site-admin-api";
+import { requireSiteProductDirectoryApiContext } from "@/lib/guards/site-admin-api";
 import { answerSiteProductCommand } from "@/lib/site-product-directory";
 
 export const dynamic = "force-dynamic";
@@ -12,7 +12,7 @@ export const dynamic = "force-dynamic";
  * in every id).
  */
 export async function POST(request: NextRequest, { params }: { params: Promise<{ id: string }> }) {
-  const { context, error } = await requireSiteAccountingApiContext(request);
+  const { context, error } = await requireSiteProductDirectoryApiContext(request);
   if (error) return error;
   return answerSiteProductCommand(request, context, (await params).id, "unlock");
 }

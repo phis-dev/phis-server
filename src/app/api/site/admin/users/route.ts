@@ -9,24 +9,17 @@ import {
   getUserAccountById,
   removeUserAccountSiteMembership,
 } from "@/db/user-accounts";
-import { readPhiSiteUserAddonRoles, readPhiSiteUsersAddonRoles } from "@/db/server-addon-roles.mts";
+import {
+  readPhiLadderStandingRows,
+  readPhiTeamCoreRoleRows,
+} from "@/db/ladder-grants.mts";
 import { saveSiteUser } from "@/db/user-admin-save";
 import { listAdminUsersForSite, setAdminUserEnabled } from "@/db/user-admin";
 import { createUserPasswordResetToken } from "@/db/user-password-reset-tokens";
 import { getUserProfileByUserId, upsertUserProfile } from "@/db/user-profiles";
 import { getUserSiteMembership, upsertUserSiteMembership } from "@/db/user-site-memberships";
 import { readAvailablePhisProviderIds } from "@/lib/addons/capability-snapshot";
-import { listPhisAddonRolesImplying } from "@/lib/addons/role-inclusion";
-import { PHIS_SITE_ACCESS } from "@/lib/addons/contract";
-import { phisSiteAccessCoreRoleFlags, phisSiteAccessHolderOfCoreRoles } from "@/lib/addons/site-access";
-import { mayGrantPhisAddonRole } from "@/lib/addons/role-granting";
-import {
-  listPhiCountingAddonDeclaredRoles,
-  listPhiCountingAddonRolesHeldThroughSiteAccess,
-  listPhiInstalledAddonImpliedSiteAccesses,
-  selectPhiCountingAddonRoles,
-  type PhiCountingAddonRoleHeldThroughSiteAccess,
-} from "@/lib/addons/viewer-roles";
+import { listPhiCountingLadders, projectPhiUserStanding } from "@/lib/addons/ladders";
 import { getPool } from "@/lib/db";
 import { requireSiteAdminOnlyApiContext, requireSiteMaintainerApiContext } from "@/lib/guards/site-admin-api";
 import { PHI_BASE_ROLE_OPTIONS } from "@/lib/constants/phi-base-role-metadata";
@@ -49,7 +42,9 @@ import {
   readRequestBody,
 } from "@/lib/helpers/request";
 
-import { PhiUserEmailSource } from "@phis/contracts/access";
+import { PhiBaseRole, PhiUserEmailSource, isPhiLadderKey } from "@phis/contracts/access";
+import { PHI_LADDER_DUTY_MASK } from "@phis/contracts/levels";
+import { readPhiGroupMembershipLevel } from "@phis/contracts/site-groups";
 
 export const dynamic = "force-dynamic";
 
@@ -143,72 +138,35 @@ function buildBaseRoleFlagsFromSelection(value: unknown) {
   return flags;
 }
 
-type AddonRoleAssignment = { addonId: string; role: string };
-
 /**
- * The `addonRoles` of a save: the stored Add-on roles the person is to hold afterwards, one string
- * `"<addonId>:<role>"` per role (the value the user-management options Provider gives each role), split at its
- * last colon; one Add-on may appear several times. Anything but a list of such strings is null, a malformed list.
+ * The Staff bit across a save of `roles` (K12): it is set by naming `staff` in `roles` or by `staff: true`,
+ * and cleared only by `staff: false`. A `roles` list that leaves it out keeps what is stored -- an edit form
+ * that does not show the bit must not take it away.
  */
-function parseAddonRolesSelection(value: unknown): AddonRoleAssignment[] | null {
-  if (!Array.isArray(value)) {
-    return null;
-  }
-  const entries: AddonRoleAssignment[] = [];
-  for (const entry of value) {
-    if (typeof entry !== "string") {
-      return null;
-    }
-    const cut = entry.lastIndexOf(":");
-    const addonId = cut > 0 ? entry.slice(0, cut) : undefined;
-    const role = cut > 0 ? entry.slice(cut + 1) : undefined;
-    if (
-      addonId === undefined || role === undefined ||
-      !addonId.trim() || addonId.length > 255 || !role.trim() || role.length > 64
-    ) {
-      return null;
-    }
-    entries.push({ addonId: addonId.trim(), role: role.trim() });
-  }
-  return entries;
+function applyStaffRule(requested: number, current: number, body: Record<string, unknown>) {
+  if (body.staff === false) return requested & ~PhiBaseRole.Staff;
+  if (body.staff === true) return requested | PhiBaseRole.Staff;
+  return requested | (current & PhiBaseRole.Staff);
 }
 
 /**
- * The Add-on roles that count on this Site for each of the given members, as the list shows them, from one read
- * of the grants for all of them:
- *
- * - `stored`, the stored grants, narrowed to the ones that count -- the rule the viewer's `addonRoleClaims`
- *   apply -- but not expanded through `includes` and not widened for a Site Admin: what was granted is shown.
- *   The UI recognises a Site Admin by `roleTags` containing "admin".
- * - `implied`, what a Site access hands the member without a grant (`impliedBy`, with what it includes), each
- *   naming the access (`listPhiCountingAddonRolesHeldThroughSiteAccess`), whether or not it is stored as well;
- *   none for a Site Admin or a disabled membership. Answered from the `enabled` and Core role flags the caller
- *   read with the members (`phisSiteAccessHolderOfCoreRoles`), never per role or per member.
- *
- * The capability snapshot is read only when there is something to narrow: a grant on the page, or a member
- * holding a Site access an enabled Add-on hangs a role on.
+ * Everything one person holds on the Site with its origins (`PhiUserStanding`): their own Core roles and
+ * their Teams', and their standing on each ladder that counts here. Three reads, for one person.
  */
-async function readCountingAddonRoles(
-  siteId: number,
-  members: readonly { id: number; enabled: boolean; coreRoleFlags: number }[],
-  known: ReadonlySet<string> | null = null,
-) {
-  const grants = await readPhiSiteUsersAddonRoles(getPool(), { siteId, userIds: members.map((member) => member.id) });
-  const holders = new Map(members.map((member) => [member.id, phisSiteAccessHolderOfCoreRoles(member)] as const));
-  const impliedAccesses = listPhiInstalledAddonImpliedSiteAccesses();
-  const mayImply = [...holders.values()].some((holds) =>
-    !holds(PHIS_SITE_ACCESS.siteAdmin) && impliedAccesses.some((access) => holds(access)));
-  const availableProviderIds = grants.size > 0 || mayImply
-    ? (known ?? await readAvailablePhisProviderIds(siteId))
-    : new Set<string>();
-  return (userId: number): { stored: AddonRoleAssignment[]; implied: PhiCountingAddonRoleHeldThroughSiteAccess[] } => {
-    const counting = selectPhiCountingAddonRoles(grants.get(userId) ?? [], availableProviderIds);
-    const holds = holders.get(userId);
-    return {
-      stored: [...counting].flatMap(([addonId, roles]) => roles.map((role) => ({ addonId, role }))),
-      implied: holds ? listPhiCountingAddonRolesHeldThroughSiteAccess(availableProviderIds, holds) : [],
-    };
-  };
+async function readUserStanding(siteId: number, userId: number, personalCoreRoleFlags: number) {
+  const pool = getPool();
+  const [teamCoreRoleRows, ladderRows, availableProviderIds] = await Promise.all([
+    readPhiTeamCoreRoleRows(pool, siteId, userId),
+    readPhiLadderStandingRows(pool, siteId, userId),
+    readAvailablePhisProviderIds(siteId),
+  ]);
+  return projectPhiUserStanding({
+    userId,
+    personalCoreRoleFlags,
+    teamCoreRoleRows,
+    ladderRows,
+    ladders: listPhiCountingLadders(availableProviderIds),
+  });
 }
 
 async function sendPasswordResetMail(input: {
@@ -238,7 +196,11 @@ async function sendPasswordResetMail(input: {
 }
 
 /**
- * The Site's users, one page, each with the Core roles, the stored Add-on roles they were given and, as `impliedAddonRoles`, the ones a Site access hands them without a grant (a Site Admin holds every role besides); filterable by account type, enabled state, `addonId` and `addonRole`. `?userId=` answers the one user, with `addonRoles` as a list of `"<addonId>:<role>"` strings, one per role. `?historyUserId=` answers that user's login history on the Site (every session, revoked and expired ones too). The list and the history are open to a Site Maintainer as well, to read; `?userId=` is the Site Admin's.
+ * The Site's users, one page, each with their own Core roles (`coreRoleFlags`, `roleTags`, what a save edits)
+ * and their effective ones, Teams' included (`effectiveCoreRoleFlags`, `effectiveRoleTags`); filterable by
+ * account type (on the effective roles), enabled state and `ladder` (with `minLevel` and/or `duties`: who
+ * stands on that ladder, their own grant or a Team's, and every enabled Admin). `?userId=` answers the one
+ * user, with `standing` (`PhiUserStanding`: Core roles and ladders with their origins). `?historyUserId=` answers that user's login history on the Site (every session, revoked and expired ones too). The list and the history are open to a Site Maintainer as well, to read; `?userId=` is the Site Admin's.
  */
 export async function GET(request: NextRequest) {
   const { searchParams } = new URL(request.url);
@@ -292,7 +254,7 @@ export async function GET(request: NextRequest) {
     if (!target || !target.siteIds.includes(site.id) || !membership) {
       return NextResponse.json({ error: "User not found." }, { status: 404 });
     }
-    const addonRoles = (await readCountingAddonRoles(site.id, [{ ...membership, id: target.id }]))(target.id);
+    const standing = await readUserStanding(site.id, target.id, membership.coreRoleFlags);
     return NextResponse.json({
       user: {
         id: target.id,
@@ -304,51 +266,43 @@ export async function GET(request: NextRequest) {
         enabled: membership.enabled,
         coreRoleFlags: membership.coreRoleFlags,
         roleTags: buildRoleTags(membership.coreRoleFlags),
-        addonRoles: addonRoles.stored.map(({ addonId, role }) => `${addonId}:${role}`),
-        impliedAddonRoles: addonRoles.implied,
+        effectiveCoreRoleFlags: standing.coreRoles.flags,
+        effectiveRoleTags: buildRoleTags(standing.coreRoles.flags),
+        standing,
         self: target.id === session.userId,
       },
     });
   }
 
-  // An Add-on role filter. A malformed value is the caller's mistake; a well-formed one naming an Add-on
-  // this Site does not run, or a role it does not declare, matches nobody.
-  const addonIdParam = searchParams.get("addonId");
-  const addonRoleParam = searchParams.get("addonRole");
-  const addonIdFilter = addonIdParam === null ? null : addonIdParam.trim();
-  const addonRoleFilter = addonRoleParam === null ? null : addonRoleParam.trim();
-  if (addonIdFilter !== null && (!addonIdFilter || addonIdFilter.length > 255)) {
-    return NextResponse.json({ error: "Invalid addonId." }, { status: 400 });
-  }
-  if (addonRoleFilter !== null && addonIdFilter === null) {
-    return NextResponse.json({ error: "addonRole requires addonId." }, { status: 400 });
-  }
-  if (addonRoleFilter !== null && !/^[a-z][a-z0-9-]{0,63}$/.test(addonRoleFilter)) {
-    return NextResponse.json({ error: "Invalid addonRole." }, { status: 400 });
-  }
-  let addonRoles: { addonId: string; roles: string[]; impliedByRoleFlags: number } | undefined;
-  let availableProviderIds: ReadonlySet<string> | null = null;
-  if (addonIdFilter !== null) {
-    availableProviderIds = await readAvailablePhisProviderIds(site.id);
-    const declared = listPhiCountingAddonDeclaredRoles(availableProviderIds).get(addonIdFilter) ?? [];
-    // A named role is held stored or through a role that includes it, as `roles:v1` has() answers; the
-    // query adds the enabled Site Admins, who hold every declared role, and the enabled holders of a Site
-    // access one of those roles is implied by.
-    const roles = addonRoleFilter === null
-      ? declared.map((role) => role.name)
-      : listPhisAddonRolesImplying(declared, addonRoleFilter);
-    addonRoles = {
-      addonId: addonIdFilter,
-      roles,
-      impliedByRoleFlags: declared.reduce((flags, role) =>
-        role.impliedBy !== undefined && roles.includes(role.name)
-          ? flags | phisSiteAccessCoreRoleFlags(role.impliedBy.siteAccess)
-          : flags, 0),
-    };
+  /*
+   * A ladder filter: who stands on it at `minLevel` or above, or holds one of `duties` (a mask), from their own
+   * grant or a Team's -- what an Add-on's grant page and its pickers ask. A malformed value is the caller's
+   * mistake; a ladder that does not count on this Site matches only the Admins.
+   */
+  const ladderParam = searchParams.get("ladder");
+  let ladder: { ladder: string; minLevel?: number; duties?: number } | undefined;
+  if (ladderParam !== null) {
+    const minLevelParam = searchParams.get("minLevel");
+    const dutiesParam = searchParams.get("duties");
+    const minLevel = minLevelParam === null ? undefined : readPhiGroupMembershipLevel(Number(minLevelParam));
+    const duties = dutiesParam === null ? undefined : Number(dutiesParam);
+    if (!isPhiLadderKey(ladderParam.trim())) {
+      return NextResponse.json({ error: "Invalid ladder." }, { status: 400 });
+    }
+    if (minLevel === null || (minLevel !== undefined && String(minLevel) !== minLevelParam)) {
+      return NextResponse.json({ error: "Invalid minLevel." }, { status: 400 });
+    }
+    if (duties !== undefined && (!Number.isInteger(duties) || duties <= 0 || (duties & ~PHI_LADDER_DUTY_MASK) !== 0)) {
+      return NextResponse.json({ error: "Invalid duties." }, { status: 400 });
+    }
+    const counting = listPhiCountingLadders(await readAvailablePhisProviderIds(site.id));
+    ladder = { ladder: counting.has(ladderParam.trim()) ? ladderParam.trim() : "@phis/none", minLevel, duties };
+  } else if (searchParams.get("addonId") !== null || searchParams.get("addonRole") !== null) {
+    return NextResponse.json({ error: "addonId and addonRole are gone; filter by ladder, minLevel and duties." }, { status: 400 });
   }
 
   const result = await listAdminUsersForSite(site.id, {
-    addonRoles,
+    ladder,
     search: normalize(searchParams.get("search")) || normalize(searchParams.get("q")),
     accountType: parseAccountType(searchParams.get("accountType")),
     enabled: parseEnabledFilter(searchParams.get("enabled")),
@@ -357,11 +311,7 @@ export async function GET(request: NextRequest) {
     ...parsePhiPagination(searchParams, 20),
   });
 
-  // The page's stored grants in one read; what a Site access implies from the rows' own Core roles.
-  const addonRolesOf = await readCountingAddonRoles(site.id, result.rows, availableProviderIds);
-
   const rows = result.rows.map((row) => {
-    const addonRoles = addonRolesOf(row.id);
     return {
       id: row.id,
       name: row.displayName,
@@ -371,9 +321,9 @@ export async function GET(request: NextRequest) {
       userFlagTags: resolveUserAccountFlagTags(row.flags),
       siteFlagTags: buildUserSiteFlagTags(row.siteFlags),
       roleTags: buildRoleTags(row.coreRoleFlags),
-      addonRoles: addonRoles.stored,
-      impliedAddonRoles: addonRoles.implied,
       coreRoleFlags: row.coreRoleFlags,
+      effectiveRoleTags: buildRoleTags(row.effectiveCoreRoleFlags),
+      effectiveCoreRoleFlags: row.effectiveCoreRoleFlags,
       lastLoginAt: row.lastLoginAt,
       createdAt: row.createdAt,
       companyName: row.companyName,
@@ -526,7 +476,9 @@ export async function POST(request: NextRequest) {
 }
 
 /**
- * Saves one user: name, address, Core roles, enabled state and, with `addonRoles`, the stored Add-on roles over every Add-on that counts on the Site (enabled and available, the set `GET` shows), in one transaction (AUTHORIZATION.md section 5). `addonRoles` is a flat list of `"<addonId>:<role>"` strings, one per role; the answer carries it in the same form.
+ * Saves one user: name, address, own Core roles (Staff kept unless `staff: false`, `applyStaffRule`) and
+ * enabled state, in one transaction (AUTHORIZATION.md section 5). Levels and duties are not saved here; they
+ * are granted through `/api/site/grants`. The answer carries `standing` as `GET ?userId=` does.
  */
 export async function PUT(request: NextRequest) {
   const { context, error } = await requireSiteAdminOnlyApiContext(request);
@@ -560,9 +512,13 @@ export async function PUT(request: NextRequest) {
   const requestedDisplayName = Object.hasOwn(body, "displayName") ? normalizeNullableString(body.displayName) : undefined;
   // A save that does not mention roles leaves them as they are; read as an empty selection, it took
   // every role away from whoever was edited.
-  const requestedRoleFlags = body.roles === undefined
+  const requestedRoleFlags = body.roles === undefined && typeof body.staff !== "boolean"
     ? (currentMembership?.coreRoleFlags ?? 0)
-    : buildBaseRoleFlagsFromSelection(body.roles);
+    : applyStaffRule(
+      body.roles === undefined ? (currentMembership?.coreRoleFlags ?? 0) : buildBaseRoleFlagsFromSelection(body.roles),
+      currentMembership?.coreRoleFlags ?? 0,
+      body,
+    );
   const changePassword = normalizeBoolean(body.changePassword);
   const requestedEnabled = typeof body.enabled === "boolean" ? body.enabled : null;
   const effectiveRoleFlags = isSelf ? (currentMembership?.coreRoleFlags ?? 0) : requestedRoleFlags;
@@ -571,14 +527,11 @@ export async function PUT(request: NextRequest) {
     return NextResponse.json({ error: "Missing required fields." }, { status: 400 });
   }
 
-  // The stored Add-on roles the person is to hold afterwards, over every Add-on that counts on this Site;
-  // absent leaves them as they are, which is what every caller before this field did.
-  const wantedAddonRoles = body.addonRoles === undefined ? null : parseAddonRolesSelection(body.addonRoles);
-  if (body.addonRoles !== undefined && wantedAddonRoles === null) {
-    return NextResponse.json({ error: "addonRoles must be a list of \"<addonId>:<role>\" strings." }, { status: 400 });
+  if (body.addonRoles !== undefined) {
+    return NextResponse.json({ error: "addonRoles is gone; levels and duties are granted through /api/site/grants." }, { status: 400 });
   }
 
-  if (isSelf && body.roles !== undefined && requestedRoleFlags !== (currentMembership?.coreRoleFlags ?? 0)) {
+  if (isSelf && (body.roles !== undefined || typeof body.staff === "boolean") && requestedRoleFlags !== (currentMembership?.coreRoleFlags ?? 0)) {
     return NextResponse.json({ error: "Role changes are not allowed for your own account." }, { status: 403 });
   }
 
@@ -608,65 +561,8 @@ export async function PUT(request: NextRequest) {
     }
   }
 
-  /*
-   * The Add-on roles are a difference to what is stored, over the Add-ons that count here
-   * (`listPhiCountingAddonDeclaredRoles`: enabled and available) -- the set `GET` reads them from, so a save
-   * that sends back what it was shown changes nothing. Each role to give and each role to take back needs the
-   * actor's standing, as it would one at a time through `PUT /api/site/addon-roles`, and a single refusal
-   * stores nothing -- the person included. A stored role of an Add-on outside that set (not enabled here, or
-   * enabled but not available), or one its manifest no longer declares, is not shown and is left as it is;
-   * naming a role of such an Add-on is refused as `addon_unknown`.
-   */
-  let addonRoleChange: { grant: AddonRoleAssignment[]; revoke: AddonRoleAssignment[] } | null = null;
-  let availableProviderIds: ReadonlySet<string> | null = null;
-  if (wantedAddonRoles !== null) {
-    if (!currentMembership) {
-      return NextResponse.json({ error: "user_not_member" }, { status: 404 });
-    }
-    availableProviderIds = await readAvailablePhisProviderIds(site.id);
-    const declaredByAddon = listPhiCountingAddonDeclaredRoles(availableProviderIds);
-    for (const { addonId, role } of wantedAddonRoles) {
-      const declared = declaredByAddon.get(addonId);
-      if (declared === undefined) {
-        return NextResponse.json({ error: "addon_unknown", addonId, role }, { status: 404 });
-      }
-      if (!declared.some((descriptor) => descriptor.name === role)) {
-        return NextResponse.json({ error: "role_undeclared", addonId, role }, { status: 404 });
-      }
-    }
-    const wanted = new Set(wantedAddonRoles.map(({ addonId, role }) => `${addonId}\u0000${role}`));
-    const held = new Set((await readPhiSiteUserAddonRoles(getPool(), { siteId: site.id, userId: target.id }))
-      .map(({ addonId, role }) => `${addonId}\u0000${role}`));
-    const grant: AddonRoleAssignment[] = [];
-    const revoke: AddonRoleAssignment[] = [];
-    for (const [addonId, declared] of declaredByAddon) {
-      for (const { name: role } of declared) {
-        const key = `${addonId}\u0000${role}`;
-        if (wanted.has(key) === held.has(key)) {
-          continue;
-        }
-        const verdict = await mayGrantPhisAddonRole({
-          addonId,
-          siteId: site.id,
-          actorUserId: session.userId,
-          role,
-          declared,
-        });
-        if (!verdict.allowed) {
-          return NextResponse.json(
-            { error: verdict.reason, addonId, role },
-            { status: verdict.reason === "not_permitted" ? 403 : 404 },
-          );
-        }
-        (wanted.has(key) ? grant : revoke).push({ addonId, role });
-      }
-    }
-    addonRoleChange = { grant, revoke };
-  }
-
-  let savedAddonRoles: Awaited<ReturnType<typeof saveSiteUser>>;
   try {
-    savedAddonRoles = await saveSiteUser({
+    await saveSiteUser({
       siteId: site.id,
       userId: target.id,
       actorUserId: session.userId,
@@ -684,7 +580,6 @@ export async function PUT(request: NextRequest) {
       passwordReset: changePassword
         ? { newPasswordHash: target.passwordHash ? null : await hashPassword(randomBytes(32).toString("hex")) }
         : null,
-      addonRoles: addonRoleChange,
     });
   } catch (saveError) {
     // Somebody took the address between the check above and this write; nothing of the save is stored.
@@ -693,21 +588,6 @@ export async function PUT(request: NextRequest) {
     }
     throw saveError;
   }
-  for (const { addonId, role } of savedAddonRoles.granted) {
-    logRuntimeEvent("info", "addon.role.granted", {
-      siteKey: site.key,
-      pluginKey: addonId,
-      meta: { role, userId: target.id, added: true },
-    });
-  }
-  for (const { addonId, role } of savedAddonRoles.revoked) {
-    logRuntimeEvent("info", "addon.role.revoked", {
-      siteKey: site.key,
-      pluginKey: addonId,
-      meta: { role, userId: target.id, removed: true },
-    });
-  }
-
   if (changePassword) {
     try {
       const messageId = await sendPasswordResetMail({
@@ -748,11 +628,7 @@ export async function PUT(request: NextRequest) {
   }
 
   const savedEnabled = requestedEnabled ?? currentMembership?.enabled ?? true;
-  const savedRoles = (await readCountingAddonRoles(
-    site.id,
-    [{ id: target.id, enabled: savedEnabled, coreRoleFlags: effectiveRoleFlags }],
-    availableProviderIds,
-  ))(target.id);
+  const standing = await readUserStanding(site.id, target.id, effectiveRoleFlags);
   return NextResponse.json({
     userId: target.id,
     email: requestedEmail,
@@ -763,13 +639,23 @@ export async function PUT(request: NextRequest) {
     lastName: requestedLastName,
     companyName: requestedCompanyName,
     enabled: savedEnabled,
-    // As `GET ?userId=` answers them (`"<addonId>:<role>"` strings, `impliedAddonRoles` beside), read after the commit.
-    addonRoles: savedRoles.stored.map(({ addonId, role }) => `${addonId}:${role}`),
-    impliedAddonRoles: savedRoles.implied,
+    // As `GET ?userId=` answers it, read after the commit.
+    effectiveCoreRoleFlags: standing.coreRoles.flags,
+    effectiveRoleTags: buildRoleTags(standing.coreRoles.flags),
+    standing,
   });
 }
 
+/**
+ * One switch on one membership: `enabled` (the Site Admin's), or `staff` -- making an existing account Staff
+ * is the Maintainer's as well as the Admin's (owner, 2026-12-08), taking Staff away is the Admin's. Never on
+ * one's own account.
+ */
 export async function PATCH(request: NextRequest) {
+  const body = await readRequestBody(request);
+  if (typeof body.staff === "boolean" && body.enabled === undefined) {
+    return patchStaff(request, body);
+  }
   const { context, error } = await requireSiteAdminOnlyApiContext(request);
   if (error) {
     return error;
@@ -780,7 +666,6 @@ export async function PATCH(request: NextRequest) {
   const site = context.site;
 
   const { searchParams } = new URL(request.url);
-  const body = await readRequestBody(request);
   const userIdInput = normalize(searchParams.get("userId")) || normalize(String(body.userId ?? ""));
   const enabledInput = searchParams.get("enabled");
   const enabledValue =
@@ -817,6 +702,31 @@ export async function PATCH(request: NextRequest) {
     enabled: enabledValue,
     siteFlagTags: buildUserSiteFlagTags(updated.siteFlags),
   });
+}
+
+async function patchStaff(request: NextRequest, body: Record<string, unknown>) {
+  const { context, error } = body.staff === true
+    ? await requireSiteMaintainerApiContext(request)
+    : await requireSiteAdminOnlyApiContext(request);
+  if (error) {
+    return error;
+  }
+  const userId = parseStrictPositiveInt(body.userId);
+  if (!userId) {
+    return NextResponse.json({ error: "Missing userId." }, { status: 400 });
+  }
+  if (userId === context.session.userId) {
+    return NextResponse.json({ error: "Role changes are not allowed for your own account." }, { status: 403 });
+  }
+  const membership = await getUserSiteMembership(userId, context.site.id);
+  if (!membership) {
+    return NextResponse.json({ error: "User not found." }, { status: 404 });
+  }
+  const coreRoleFlags = body.staff === true
+    ? membership.coreRoleFlags | PhiBaseRole.Staff
+    : membership.coreRoleFlags & ~PhiBaseRole.Staff;
+  await upsertUserSiteMembership({ userId, siteId: context.site.id, coreRoleFlags });
+  return NextResponse.json({ userId, coreRoleFlags, roleTags: buildRoleTags(coreRoleFlags) });
 }
 
 export async function DELETE(request: NextRequest) {

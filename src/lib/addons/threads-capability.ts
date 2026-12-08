@@ -1,7 +1,7 @@
 import "server-only";
 
 import { PHIS_SITE_ACCESS, type PhisThreadsCapabilityV1 } from "./contract.ts";
-import type { PhisSiteAccessHolder } from "./role-inclusion.ts";
+import type { PhisSiteAccessHolder } from "./site-access.ts";
 import { getPool } from "@/lib/db";
 import { findEntitlementSubject } from "@/db/entitlements.mts";
 import { recordPhisUsersAccess } from "@/db/site-users";

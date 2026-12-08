@@ -25,7 +25,7 @@ describe("stored payment methods and charges without the customer", () => {
     for (const addon of [providerBinding.addonId, CONSUMER, OTHER_CONSUMER]) await pool.query(`INSERT INTO phis.server_addons
       (addon_id, package_name, package_version, server_abi, manifest_digest, release_build_id)
       VALUES ($1, $1, '0.1.0', '^1', repeat('0', 64), 'pgtest') ON CONFLICT (addon_id) DO NOTHING`, [addon]);
-    const policy = { roles: [], jobs: [], events: [] };
+    const policy = { requires: [], jobs: [], events: [] };
     const profile = await writePhisPaymentProfile(pool, site.id, providerBinding.addonId, {
       key: "sandbox", providerKey: "@pgtest/stored-provider/test", mode: "test", credentialReferences: {}, observers: [], grants: [
         { consumerAddonId: CONSUMER, operations: ["read", "create", "refresh", "refund", "method-store", "method-read", "method-remove"], merchantActions: { capture: policy, cancel: policy, refund: policy } },

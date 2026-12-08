@@ -12,14 +12,16 @@ vi.mock("@/lib/db", async () => {
   };
 });
 
+import { validatePhisAddonManifestAccess } from "@phis/contracts/levels";
+
 import { buildPhisAddonDataCapability } from "./data-capability";
 import { phisAddonOwnerHandovers, validatePhisAddonQueryCatalog } from "./query-descriptor.ts";
 import { compilePhisAddonQueries } from "./query-sql.ts";
 
 /*
- * An insert that names the row's owner (`ownerParameter`, `ownerRole`; contracts 0.11.1): staff acting for a
+ * An insert that names the row's owner (`ownerParameter`, `ownerDuty`; contracts 0.12): staff acting for a
  * customer write a row that is the customer's, the caller stays who acted. What the manifest check refuses,
- * the statement it compiles to, and what Core refuses when it runs -- without a caller, without the role,
+ * the statement it compiles to, and what Core refuses when it runs -- without a caller, without the duty,
  * with a subject that is no enabled member of the Site.
  */
 
@@ -41,44 +43,50 @@ const schema: PhisAddonSchemaDescriptor = {
 };
 
 const insertFor = { kind: "insert" as const, name: "order_for", table: "orders", values: [{ column: "note", value: { kind: "parameter" as const, name: "note" } }],
-  ownerParameter: "customer", ownerRole: "invoicing" };
+  ownerParameter: "customer", ownerDuty: { ladder: "@unit/owner" as const, duty: 0 as const } };
 
 const catalog: PhisAddonQueryCatalog = {
   parameters: { order_for: [{ name: "customer", type: "text" }, { name: "note", type: "text" }] },
   queries: [insertFor],
 };
 
-function issuesOf(query: Record<string, unknown>, parameters: unknown[] = [{ name: "customer", type: "text" }, { name: "note", type: "text" }], roles = ["invoicing"]) {
+function issuesOf(query: Record<string, unknown>, parameters: unknown[] = [{ name: "customer", type: "text" }, { name: "note", type: "text" }], dutyBits = [0]) {
   const issues: string[] = [];
-  validatePhisAddonQueryCatalog({ parameters: { [String(query.name)]: parameters }, queries: [query] }, schema, "queries", issues, new Set(roles));
+  const queries = { parameters: { [String(query.name)]: parameters }, queries: [query] };
+  validatePhisAddonQueryCatalog(queries, schema, "queries", issues);
+  // The conditions themselves are the contract reader's, run on the whole manifest as Core runs it.
+  issues.push(...validatePhisAddonManifestAccess({
+    addonId: "@unit/owner", sourceLocale: "en", schema, queries,
+    duties: dutyBits.map((bit) => ({ bit, label: `Duty ${bit}`, description: "A duty." })),
+  }));
   return issues;
 }
 
 describe("an insert naming the row's owner, as the manifest check reads it", () => {
-  it("is accepted with a text parameter and a declared role, and listed for the operator", () => {
+  it("is accepted with a text parameter and a declared duty, and listed for the operator", () => {
     expect(issuesOf(insertFor)).toEqual([]);
-    expect(phisAddonOwnerHandovers(catalog)).toEqual([{ query: "order_for", table: "orders", ownerParameter: "customer", ownerRole: "invoicing" }]);
+    expect(phisAddonOwnerHandovers(catalog)).toEqual([{ query: "order_for", table: "orders", ownerParameter: "customer", ownerDuty: { ladder: "@unit/owner", duty: 0 } }]);
   });
 
   it("is refused with only one of the two fields", () => {
-    const { ownerRole: _role, ...withoutRole } = insertFor;
+    const { ownerDuty: _duty, ...withoutDuty } = insertFor;
     const { ownerParameter: _parameter, ...withoutParameter } = insertFor;
-    expect(issuesOf(withoutRole).join(" ")).toMatch(/ownerParameter alone/u);
-    expect(issuesOf(withoutParameter).join(" ")).toMatch(/ownerRole alone/u);
+    expect(issuesOf(withoutDuty).join(" ")).toMatch(/ownerParameter and ownerDuty come together/u);
+    expect(issuesOf(withoutParameter).join(" ")).toMatch(/ownerParameter and ownerDuty come together/u);
   });
 
   it("is refused together with the Add-on's own authority", () => {
-    expect(issuesOf({ ...insertFor, authority: "addon" }).join(" ")).toMatch(/authority "addon" and ownerParameter/u);
+    expect(issuesOf({ ...insertFor, authority: "addon" }).join(" ")).toMatch(/runs under the caller's authority, never the Add-on's/u);
   });
 
   it("is refused on a table that has no owner, and on anything but an insert", () => {
-    expect(issuesOf({ ...insertFor, table: "drafts" }).join(" ")).toMatch(/not owner-scoped/u);
-    expect(issuesOf({ kind: "delete", name: "order_for", table: "orders", idParameter: "id", ownerParameter: "customer", ownerRole: "invoicing" },
-      [{ name: "id", type: "bigInteger" }, { name: "customer", type: "text" }]).join(" ")).toMatch(/belongs to an insert/u);
+    expect(issuesOf({ ...insertFor, table: "drafts" }).join(" ")).toMatch(/needs an ownerScoped table/u);
+    expect(issuesOf({ kind: "delete", name: "order_for", table: "orders", idParameter: "id", ownerParameter: "customer", ownerDuty: { ladder: "@unit/owner", duty: 0 } },
+      [{ name: "id", type: "bigInteger" }, { name: "customer", type: "text" }]).join(" ")).toMatch(/are for an insert/u);
   });
 
-  it("is refused for a role the manifest does not declare", () => {
-    expect(issuesOf(insertFor, undefined, ["clerk"]).join(" ")).toMatch(/ownerRole does not name a role/u);
+  it("is refused for a duty the manifest does not declare", () => {
+    expect(issuesOf(insertFor, undefined, [1]).join(" ")).toMatch(/is not a duty bit/u);
   });
 
   it("is refused for a parameter that is undeclared, not text, nullable or a list", () => {
@@ -99,10 +107,10 @@ describe("compiling it", () => {
 
 const manifest = { addonId: "@unit/owner", schema, queries: catalog } as unknown as PhisAddonManifestV1;
 
-function capability(input: { caller?: boolean; hasRole?: boolean; owner?: number | null } = {}) {
+function capability(input: { caller?: boolean; meets?: boolean; owner?: number | null } = {}) {
   return buildPhisAddonDataCapability({
     manifest, manifestDigest: "unit-owner", siteId: 1, actorUserId: input.caller === false ? null : 7,
-    mayActOnRow: async () => false, mayUseGroup: async () => false, hasRole: async () => input.hasRole ?? true,
+    mayActOnRow: async () => false, mayUseGroup: async () => false, meets: async () => input.meets ?? true,
     caller: input.caller ?? true, resolveOwner: async (subject) => (subject === "sub_customer" ? (input.owner === undefined ? 42 : input.owner) : null),
     unauthenticated: false,
   });
@@ -126,8 +134,8 @@ describe("running it", () => {
     expect(query).not.toHaveBeenCalled();
   });
 
-  it("is refused to a caller without the named role", async () => {
-    await expect(capability({ hasRole: false }).insert("order_for", { customer: "sub_customer", note: "x" })).rejects.toThrow(/role "invoicing"/u);
+  it("is refused to a caller without the named duty", async () => {
+    await expect(capability({ meets: false }).insert("order_for", { customer: "sub_customer", note: "x" })).rejects.toThrow(/needs duty 0 on @unit\/owner/u);
     expect(query).not.toHaveBeenCalled();
   });
 

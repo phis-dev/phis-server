@@ -178,7 +178,7 @@ describe("payments under stated tax", () => {
         VALUES ($1, $1, '0.1.0', '^1', repeat('0', 64), 'pgtest') ON CONFLICT (addon_id) DO NOTHING`, [addon]);
       await pool.query("INSERT INTO phis.site_server_addons (site_id, addon_id, configuration_status) VALUES ($1, $2, 'ready')", [site.id, addon]);
     }
-    const policy = { roles: [], jobs: [], events: [] };
+    const policy = { requires: [], jobs: [], events: [] };
     const operations = ["read", "create", "complete", "refresh", "capture", "cancel", "refund", "method-store", "method-read", "subscription-read",
       "subscription-create", "subscription-cancel", "subscription-change"] as const;
     const profile = await writePhisPaymentProfile(pool, site.id, providerBinding.addonId, { key: "sandbox", providerKey: "@pgtest/stated-provider/test", mode: "test",

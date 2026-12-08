@@ -572,7 +572,6 @@ function validateQuery(
   raw: unknown,
   schema: PhisAddonSchemaDescriptor,
   declared: ParameterDeclarations,
-  declaredRoles: Set<string>,
   field: string,
   issues: string[],
 ) {
@@ -593,58 +592,24 @@ function validateQuery(
     issues.push(`${field}.authority must be "caller" or "addon".`);
   }
   /*
-   * The Add-on's own authority, declared on this one query. A role guards the caller's authority --
-   * narrowing it or widening it -- and a query that does not run on the caller's authority has nothing
-   * for a role to act on, so stating one beside it is a contradiction rather than a refinement.
-   *
-   * What it does not lift is checked where it always is: the scope columns are refused in every
-   * insert's values below, this one's included, and an update or delete still addresses one row by its
-   * key.
+   * Who may run it: `requires` narrows the caller's authority, `alsoAllowedBy` widens it on an update or a
+   * delete, `ownerParameter` with `ownerDuty` hands an inserted row to a person the caller names. The
+   * conditions themselves -- ladder, level, duty, the Add-on's own authority beside them -- are the
+   * contract's reader's (`validatePhisAddonManifestAccess`, run on the whole manifest). What is checked here
+   * is what needs the schema and the parameters.
    */
   const addonAuthority = raw.authority === "addon";
-  if (addonAuthority && raw.requiresRole !== undefined) {
+  if (raw.alsoAllowedBy !== undefined && (raw.kind === "update" || raw.kind === "delete")
+    && table.ownerScoped !== true && table.groupScoped !== true) {
     issues.push(
-      `${field} states both authority "addon" and requiresRole. A role guards the caller's ` +
-      "authority, and this query does not run on it.",
+      `${field}.alsoAllowedBy stands in for row authority, and "${table.name}" has none to ` +
+      "stand in for. Such a table's writes state requires, which is then the whole authority.",
     );
-  }
-  if (addonAuthority && raw.alsoAllowedByRole !== undefined) {
-    issues.push(
-      `${field} states both authority "addon" and alsoAllowedByRole. A role widens the caller's ` +
-      "authority, and this query does not run on it.",
-    );
-  }
-  if (raw.requiresRole !== undefined) {
-    if (typeof raw.requiresRole !== "string" || !declaredRoles.has(raw.requiresRole)) {
-      issues.push(`${field}.requiresRole does not name a role this Add-on declares.`);
-    }
-  }
-  if (raw.alsoAllowedByRole !== undefined) {
-    if (typeof raw.alsoAllowedByRole !== "string" || !declaredRoles.has(raw.alsoAllowedByRole)) {
-      issues.push(`${field}.alsoAllowedByRole does not name a role this Add-on declares.`);
-    }
-    if (raw.requiresRole !== undefined) {
-      issues.push(
-        `${field} states both requiresRole and alsoAllowedByRole. One narrows and the other widens; ` +
-        "a query that wants both is two queries under one name.",
-      );
-    }
-    if (raw.kind !== "update" && raw.kind !== "delete") {
-      issues.push(
-        `${field}.alsoAllowedByRole is only meaningful on an update or a delete, ` +
-        "which are the only queries that judge a row. Use requiresRole.",
-      );
-    } else if (table.ownerScoped !== true && table.groupScoped !== true) {
-      issues.push(
-        `${field}.alsoAllowedByRole stands in for row authority, and "${table.name}" has none to ` +
-        "stand in for. Such a table's writes state requiresRole, which is then the whole authority.",
-      );
-    }
   }
   /*
    * A table with no owner and no group has no row-level authority, so Core answers no to every update
-   * and delete against it. A declared role is the only thing that can stand in for that -- and it has
-   * to be declared here rather than checked in a handler, or the guarantee is somebody's memory.
+   * and delete against it. A stated requirement is the only thing that can stand in for that -- and it
+   * has to be declared here rather than checked in a handler, or the guarantee is somebody's memory.
    *
    * The Add-on's own authority is the other declaration that does: such a query runs as the Add-on,
    * and the Add-on vouches for it in the descriptor, which is where an operator reads it.
@@ -652,51 +617,27 @@ function validateQuery(
   if (
     (raw.kind === "update" || raw.kind === "delete") &&
     table.ownerScoped !== true && table.groupScoped !== true &&
-    raw.requiresRole === undefined && !addonAuthority
+    raw.requires === undefined && !addonAuthority
   ) {
     issues.push(
       `${field} changes rows of "${table.name}", which is neither ownerScoped nor groupScoped. ` +
-      "Core has no row to judge, so such a query must state requiresRole.",
+      "Core has no row to judge, so such a query must state requires.",
     );
   }
   /*
-   * The owner named by the caller (`ownerParameter`, `ownerRole`): a hand-over of the row to somebody else,
-   * so both halves or neither, only on an insert into an owner-scoped table, only on the caller's own
-   * authority -- a query running as the Add-on asks no role, and the role is the point -- and the parameter
-   * a declared single text that cannot be null: the person's subject, which Core resolves on the Site.
+   * The owner named by the caller (`ownerParameter`, `ownerDuty`): the parameter must be a declared single
+   * text that cannot be null -- the person's subject, which Core resolves on the Site.
    */
-  if (raw.ownerParameter !== undefined || raw.ownerRole !== undefined) {
-    if (raw.ownerParameter === undefined || raw.ownerRole === undefined) {
+  if (raw.ownerParameter !== undefined) {
+    if (typeof raw.ownerParameter !== "string" || !parameters.has(raw.ownerParameter)) {
+      issues.push(`${field}.ownerParameter must name a declared parameter.`);
+    } else if (
+      declared.types.get(raw.ownerParameter) !== "text" || declared.nullable.has(raw.ownerParameter) || declared.lists.has(raw.ownerParameter)
+    ) {
       issues.push(
-        `${field} states ${raw.ownerParameter === undefined ? "ownerRole" : "ownerParameter"} alone. A row is handed to ` +
-        "another person only by a query that names both the parameter carrying their subject and the role the caller must hold.",
+        `${field}.ownerParameter "${raw.ownerParameter}" must be a text parameter that is neither nullable nor a list: ` +
+        "it carries the subject of the one person the row is for.",
       );
-    }
-    if (raw.kind !== "insert") {
-      issues.push(`${field}.ownerParameter belongs to an insert: only an insert writes a row's owner.`);
-    } else if (table.ownerScoped !== true) {
-      issues.push(`${field}.ownerParameter is set, but ${table.name} is not owner-scoped: it has no owner to name.`);
-    }
-    if (addonAuthority) {
-      issues.push(
-        `${field} states both authority "addon" and ownerParameter. Naming another person as the owner needs a ` +
-        "role the caller holds, and a query on the Add-on's own authority asks none.",
-      );
-    }
-    if (raw.ownerRole !== undefined && (typeof raw.ownerRole !== "string" || !declaredRoles.has(raw.ownerRole))) {
-      issues.push(`${field}.ownerRole does not name a role this Add-on declares.`);
-    }
-    if (raw.ownerParameter !== undefined) {
-      if (typeof raw.ownerParameter !== "string" || !parameters.has(raw.ownerParameter)) {
-        issues.push(`${field}.ownerParameter must name a declared parameter.`);
-      } else if (
-        declared.types.get(raw.ownerParameter) !== "text" || declared.nullable.has(raw.ownerParameter) || declared.lists.has(raw.ownerParameter)
-      ) {
-        issues.push(
-          `${field}.ownerParameter "${raw.ownerParameter}" must be a text parameter that is neither nullable nor a list: ` +
-          "it carries the subject of the one person the row is for.",
-        );
-      }
     }
   }
   /*
@@ -904,8 +845,6 @@ export function validatePhisAddonQueryCatalog(
   schema: PhisAddonSchemaDescriptor | null,
   field: string,
   issues: string[],
-  /** The role names the manifest declares. A query may only require one of these. */
-  declaredRoles: Set<string> = new Set(),
 ): PhisAddonQueryCatalog | null {
   const before = issues.length;
   if (!isPhiRecord(value)) {
@@ -994,7 +933,6 @@ export function validatePhisAddonQueryCatalog(
           jsons: new Set(),
           types: new Map(),
         },
-      declaredRoles,
       `${field}.queries[${index}]`,
       issues,
     );
@@ -1067,13 +1005,14 @@ export type PhisAddonOwnerHandover = {
   query: string;
   table: string;
   ownerParameter: string;
-  ownerRole: string;
+  /** The duty the caller must hold, as `ladder` and `duty` bit. */
+  ownerDuty: { ladder: string; duty: number };
 };
 
 /**
- * The inserts that hand the row they write to a person the caller names (`ownerParameter`, `ownerRole`).
+ * The inserts that hand the row they write to a person the caller names (`ownerParameter`, `ownerDuty`).
  *
- * Like `authority: "addon"`, not an error and still something the operator agrees to: whoever holds the role
+ * Like `authority: "addon"`, not an error and still something the operator agrees to: whoever holds the duty
  * writes rows that belong to another member of the Site. Listed where the bypasses are -- install, upgrade
  * and `phis addon check` -- in declaration order.
  */
@@ -1081,8 +1020,8 @@ export function phisAddonOwnerHandovers(
   catalog: PhisAddonQueryCatalog,
 ): PhisAddonOwnerHandover[] {
   return catalog.queries.flatMap((query) =>
-    query.kind === "insert" && query.ownerParameter !== undefined && query.ownerRole !== undefined
-      ? [{ query: query.name, table: query.table, ownerParameter: query.ownerParameter, ownerRole: query.ownerRole }]
+    query.kind === "insert" && query.ownerParameter !== undefined && query.ownerDuty !== undefined
+      ? [{ query: query.name, table: query.table, ownerParameter: query.ownerParameter, ownerDuty: { ladder: query.ownerDuty.ladder, duty: query.ownerDuty.duty } }]
       : []
   );
 }

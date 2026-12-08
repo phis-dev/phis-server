@@ -103,7 +103,6 @@ const manifest = {
   apiRoutes: [],
   hooks: [],
   jobs: [],
-  roles: [{ name: "clerk", grantableBy: { siteAccess: "site-admin" } }],
   schema,
   queries: {
     parameters: {
@@ -121,7 +120,7 @@ const manifest = {
         kind: "insert",
         name: "open_offer",
         table: "offer",
-        requiresRole: "clerk",
+        requires: [{ ladder: ADDON, minLevel: "editor" }],
         values: [
           { column: "capacity", value: { kind: "parameter", name: "capacity" } },
           { column: "label", value: { kind: "parameter", name: "label" } },
@@ -130,12 +129,12 @@ const manifest = {
       // The point of it: a seat taken on the Add-on's authority, guarded so the last one goes once.
       { kind: "update", name: "claim_seat", table: "offer", authority: "addon", ...seatGuard },
       // The same statement on the caller's authority, which on a table nobody owns must name a role.
-      { kind: "update", name: "claim_seat_as_caller", table: "offer", requiresRole: "clerk", ...seatGuard },
+      { kind: "update", name: "claim_seat_as_caller", table: "offer", requires: [{ ladder: ADDON, minLevel: "editor" }], ...seatGuard },
       {
         kind: "update",
         name: "relabel_offer",
         table: "offer",
-        requiresRole: "clerk",
+        requires: [{ ladder: ADDON, minLevel: "editor" }],
         set: [{ column: "label", value: { kind: "parameter", name: "label" } }],
         idParameter: "id",
       },
@@ -269,7 +268,7 @@ describe("a query that runs with the Add-on's own authority", () => {
     await closePhiTestPool();
   });
 
-  it("is a manifest Core admits, and would not admit with neither the authority nor a role", () => {
+  it("is a manifest Core admits, and would not admit with neither the authority nor a level", () => {
     expect(validatePhisAddonManifest(manifest).issues).toEqual([]);
     const stripped = {
       ...manifest,
@@ -285,7 +284,7 @@ describe("a query that runs with the Add-on's own authority", () => {
       },
     };
     expect(validatePhisAddonManifest(stripped).issues.join("\n"))
-      .toMatch(/changes rows of "offer".*must state requiresRole/);
+      .toMatch(/changes rows of "offer".*must state requires/);
   });
 
   it("lets a guest take a seat while there is one, and answers null when there is not", async () => {
@@ -315,9 +314,9 @@ describe("a query that runs with the Add-on's own authority", () => {
   it("refuses the same statement on the caller's authority to both, and writes nothing", async () => {
     const id = await openOffer(3);
     await expect(asGuest().update("claim_seat_as_caller", { id, ...one }))
-      .rejects.toThrow(/requires the role "clerk"/);
+      .rejects.toThrow(/requires a level or duty/);
     await expect(asUser(customer).update("claim_seat_as_caller", { id, ...one }))
-      .rejects.toThrow(/requires the role "clerk"/);
+      .rejects.toThrow(/requires a level or duty/);
     expect(await offer(id)).toMatchObject({ capacity: 3, taken: "0" });
   });
 
@@ -327,7 +326,7 @@ describe("a query that runs with the Add-on's own authority", () => {
       expect(await tx.update("claim_seat", { id, ...one })).toMatchObject({ capacity: 2 });
       // The next query is the caller's again, and the guest holds no clerk role.
       await tx.update("relabel_offer", { id, label: "Taken over" });
-    })).rejects.toThrow(/requires the role "clerk"/);
+    })).rejects.toThrow(/requires a level or duty/);
     // Thrown out of the body, so the seat went back with the rest of the unit of work.
     expect(await offer(id)).toMatchObject({ capacity: 3, taken: "0", label: "Workshop" });
   });

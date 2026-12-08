@@ -43,7 +43,7 @@ const entry = vi.hoisted(() => {
       timeoutMs: 5_000, siteScoped: true,
     }],
     jobs: [{ id: "close-day", handler: "closeDay" }],
-    commands: [{ id: "day.show", handler: "showDay", description: "Shows the Site's day." }],
+    commands: [{ id: "day.show", handler: "showDay", description: "Shows the Site's day.", area: "app" }],
     eventHandlers: [{ id: "closed", event: "@pgtest/time-zone:day.closed", handler: "closed" }],
     schema: null,
     migrationVersion: 0,
@@ -68,6 +68,12 @@ vi.mock("@/lib/addons/installed", () => ({
   isPhisAddonRuntimeManifestCurrent: () => true,
 }));
 vi.mock("@/lib/addons/registry-state", () => ({ verifyPhisAddonRegistryState: async () => "ready" }));
+// A command in the App asks only for a member; the standing is not what this test is about.
+vi.mock("@/lib/addons/levels-capability", () => ({
+  readPhisActingSubject: async () => ({ authenticated: true, enabled: true, coreRoleFlags: 0, roleClaims: [], levelClaims: [] }),
+  decidePhisAreaAdmission: () => ({ admitted: true }),
+  phisOwnLadderOf: () => undefined,
+}));
 vi.mock("@/lib/addons/capabilities", () => ({ buildPhisAddonCapabilities: () => ({}) }));
 vi.mock("@/lib/api-v1-guard", () => ({ guardApiV1: async () => null }));
 vi.mock("@/lib/rate-limit", () => ({ checkRateLimit: async () => null, getClientIp: () => "127.0.0.1" }));

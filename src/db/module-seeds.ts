@@ -1,5 +1,7 @@
 import "server-only";
 
+import { readPhiSiteGroupKind, type PhiSiteGroupKindValue } from "@phis/contracts/site-groups";
+
 import type { PoolClient } from "pg";
 
 import { logRuntimeEvent } from "@/lib/log";
@@ -29,7 +31,7 @@ type DbQueryable = Pick<PoolClient, "query">;
 const GROUP_KEY = /^[a-z0-9][a-z0-9._-]{0,159}$/u;
 const ROW_KEY = /^[a-z0-9][a-z0-9._-]{0,63}$/u;
 
-type DeclaredGroup = { key: string; name: string };
+type DeclaredGroup = { key: string; name: string; kind: PhiSiteGroupKindValue };
 type DeclaredQueue = { key: string; name: string; groupKey: string; flags?: number };
 type DeclaredTicketType = {
   key: string;
@@ -81,11 +83,13 @@ function readDeclaredSeeds(value: unknown, siteId: number): DeclaredSeed[] {
       const row = candidate as Record<string, unknown>;
       const key = readString(row.key, 160);
       const name = readString(row.name, 255);
-      if (!key || !name || !GROUP_KEY.test(key)) {
+      // The kind is required (`PhisDeclaredSiteGroup`): a group without one could never be told what it is.
+      const kind = readPhiSiteGroupKind(row.kind);
+      if (!key || !name || !GROUP_KEY.test(key) || kind === null) {
         logRuntimeEvent("warn", "site.module_seed.unreadable", { meta: { siteId, moduleId, kind: "group" } });
         continue;
       }
-      groups.push({ key, name });
+      groups.push({ key, name, kind });
     }
     if (groups.length) seed.groups = groups;
 
@@ -135,10 +139,10 @@ async function ensureSeededGroup(
   group: DeclaredGroup,
 ) {
   await db.query(
-    `INSERT INTO phis.site_groups (site_id, provider_id, key, name)
-     VALUES ($1, $2, $3, $4)
+    `INSERT INTO phis.site_groups (site_id, provider_id, key, name, kind)
+     VALUES ($1, $2, $3, $4, $5)
      ON CONFLICT (site_id, provider_id, key) DO NOTHING`,
-    [siteId, moduleId, group.key, group.name],
+    [siteId, moduleId, group.key, group.name, group.kind],
   );
   const { rows } = await db.query<{ id: number }>(
     `SELECT id FROM phis.site_groups

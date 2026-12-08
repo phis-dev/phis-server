@@ -67,7 +67,7 @@ async function cleanUp() {
   await migrationPool.query(`DROP SCHEMA IF EXISTS "${SCHEMA}" CASCADE`);
   await pool.query(`DELETE FROM phis.server_secrets WHERE addon_id = $1`, [ADDON_ID]);
   await pool.query(`DELETE FROM phis.server_addon_migrations WHERE addon_id = $1`, [ADDON_ID]);
-  await pool.query(`DELETE FROM phis.site_addon_user_roles WHERE addon_id = $1`, [ADDON_ID]);
+  await pool.query(`DELETE FROM phis.site_ladder_grants WHERE ladder_key = $1`, [ADDON_ID]);
   await pool.query(`DELETE FROM phis.site_server_addons WHERE addon_id = $1`, [ADDON_ID]);
   await pool.query(`DELETE FROM phis.server_addons WHERE addon_id = $1`, [ADDON_ID]);
 }
@@ -305,16 +305,15 @@ describe("Add-on migration runner", () => {
     });
 
     /*
-     * A role this Add-on handed out. It names a role only this manifest defines, so it cannot outlive
-     * the package -- and until it was deleted here the foreign key refused the purge outright, which is
-     * how an Add-on that had ever granted anything became unpurgeable.
+     * A level on this Add-on's ladder. It names a ladder only this manifest defines, so it cannot outlive
+     * the package; no foreign key ties it to the Add-on, so the purge removes it itself.
      */
     // An account of its own rather than a fixed id: the grant needs a user that exists, and the test
     // database holds whichever ids earlier runs left. `dropPhiTestSites` removes it again afterwards.
     const vendor = await createPhiTestUser(site);
     await pool.query(
-      `INSERT INTO phis.site_addon_user_roles (site_id, addon_id, user_id, role, granted_by_user_id)
-       VALUES ($1, $2, $3, 'vendor', $3) ON CONFLICT DO NOTHING`,
+      `INSERT INTO phis.site_ladder_grants (site_id, ladder_key, user_id, level, granted_by_user_id)
+       VALUES ($1, $2, $3, 7, $3) ON CONFLICT DO NOTHING`,
       [site.id, ADDON_ID, vendor],
     );
 
@@ -342,7 +341,7 @@ describe("Add-on migration runner", () => {
     expect(schemas).toHaveLength(0);
     expect(await readCatalog()).toBeNull();
     const { rows: grants } = await pool.query(
-      `SELECT 1 FROM phis.site_addon_user_roles WHERE addon_id = $1 AND user_id = $2`,
+      `SELECT 1 FROM phis.site_ladder_grants WHERE ladder_key = $1 AND user_id = $2`,
       [ADDON_ID, vendor],
     );
     expect(grants).toHaveLength(0);

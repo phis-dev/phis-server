@@ -11,12 +11,13 @@ import {
 import { claimDuePhisPaymentSubscriptions, releasePhisPaymentSubscription } from "../../db/payment-subscriptions.mts";
 import { withPoolTransaction } from "../db-transaction.ts";
 import { resolvePhisServiceProvider } from "../addons/services.ts";
-import { holdsPhisBillingRole, holdsPhisSiteAccess } from "../addons/site-access.ts";
-import { buildPhisAddonRolesCapability } from "../addons/roles-capability.ts";
+import { holdsPhisBillingRole } from "../addons/site-access.ts";
+import { phisOwnLadderOf, readPhisActingSubject } from "../addons/levels-capability.ts";
+import { meetsPhisLevelRequirement } from "@phis/contracts/levels";
 import { schedulePhisAddonEventDelivery } from "../addons/event-trigger.ts";
 import { resolvePhiSecret } from "../secrets/resolver";
 import { logRuntimeEvent, normalizeLogThrowable } from "../log";
-import { PHIS_SERVICE_KINDS, PHIS_SITE_ACCESS } from "@phis/contracts/addon";
+import { PHIS_SERVICE_KINDS } from "@phis/contracts/addon";
 import { PhisPaymentEngine, type PhisPaymentProviderFailure } from "./engine.ts";
 import { createPhisPaymentProvider } from "./provider.ts";
 import { reconcilePhisPayments } from "./recovery.ts";
@@ -68,8 +69,6 @@ export function buildPhisPaymentsCapability(input: {
   scope: PhisPaymentScope; manifest: PhisAddonManifestV1; authority: PhisPaymentAuthority; signal: AbortSignal;
 }) {
   const { scope, manifest, authority } = input;
-  const roles = buildPhisAddonRolesCapability({ addonId: scope.consumerAddonId, siteId: scope.siteId,
-    actorUserId: authority.kind === "request" ? authority.actorUserId : null, declared: manifest.roles ?? [] });
   const engine = new PhisPaymentEngine({ providerFailed: logPhisPaymentProviderFailure, reconcileRepeated: logPhisPaymentReconcileRepeated, entitlementListeners: listPhisEntitlementListeners,
     pool: getPool(), scope, signal: input.signal,
     publicBaseUrl: async () => { const site = await getSiteByKey(scope.siteKey); if (!site) throw new PhisPaymentError("not_found"); return site.publicBaseUrl; },
@@ -84,9 +83,8 @@ export function buildPhisPaymentsCapability(input: {
       if (authority.kind === "event") return !!manifest.eventHandlers?.some(e => e.event === authority.id) && policy.events.includes(authority.id);
       if (authority.operator) return true;
       if (authority.actorUserId === null) return false;
-      if (await holdsPhisSiteAccess(scope.siteId, authority.actorUserId, PHIS_SITE_ACCESS.siteAdmin)) return true;
-      for (const role of policy.roles) if (await roles.has(role)) return true;
-      return false;
+      // The Admin meets every requirement; anybody else one condition of `requires` on the consumer's ladder.
+      return meetsPhisLevelRequirement(await readPhisActingSubject(scope.siteId, authority.actorUserId, phisOwnLadderOf(manifest)), policy.requires);
     },
   });
   return Object.freeze({

@@ -1,4 +1,5 @@
 import { NextRequest, NextResponse } from "next/server";
+import { readPhiSiteGroupKind } from "@phis/contracts/site-groups";
 
 import {
   countSiteGroupMembers,
@@ -153,6 +154,7 @@ export async function GET(request: NextRequest) {
       id: group.id,
       key: group.key,
       name: group.name,
+      kind: group.kind,
       providerId: group.providerId,
       local: group.capabilities.includes("update"),
       // Null rather than zero where the actor is not in the group at all: "no level" and "the lowest
@@ -185,8 +187,11 @@ export async function GET(request: NextRequest) {
 export async function POST(request: NextRequest) {
   const guarded = await requireSiteMaintainerApiContext(request);
   if (guarded.error) return guarded.error;
-  const body = await request.json().catch(() => null) as { key?: unknown; name?: unknown } | null;
-  if (typeof body?.key !== "string" || typeof body?.name !== "string") {
+  const body = await request.json().catch(() => null) as { key?: unknown; name?: unknown; kind?: unknown } | null;
+  // Every group states its kind (Team 1, Company 2, Project 3), fixed from now on; a Maintainer or the Admin
+  // creates any of them here.
+  const kind = readPhiSiteGroupKind(body?.kind);
+  if (typeof body?.key !== "string" || typeof body?.name !== "string" || kind === null) {
     return NextResponse.json({ error: "invalid_group" }, { status: 400 });
   }
   try {
@@ -194,6 +199,7 @@ export async function POST(request: NextRequest) {
       siteId: guarded.context!.site!.id,
       key: body.key,
       name: body.name,
+      kind,
     });
     logRuntimeEvent("info", "site.groups.created", {
       siteKey: guarded.context!.site!.key,

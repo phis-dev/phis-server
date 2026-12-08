@@ -1,3 +1,4 @@
+import { readPhisLevelRequirement } from "@phis/contracts/levels";
 import { readFileSync } from "node:fs";
 import path from "node:path";
 import type { Pool } from "pg";
@@ -47,7 +48,7 @@ export const PHIS_TAX_USAGE = `Use:
   phis tax profile disable  --site <site key> --key <profile>
   phis tax profile retire   --site <site key> --key <profile>
   phis tax profile grant    --site <site key> --key <profile> --addon <@scope/name> --operations <calculate,record,reverse,read>
-                            [--refresh-roles <r,...>] [--refresh-jobs <j,...>] [--refresh-events <e,...>]
+                            [--refresh-requires <level|duty:<bit>,...>] [--refresh-jobs <j,...>] [--refresh-events <e,...>]
   phis tax profile revoke   --site <site key> --key <profile> --addon <@scope/name>
   phis tax registrations list --site <site key> --profile <profile>
   phis tax registrations add  --site <site key> --profile <profile> --jurisdictions <DE,FR,...> --kind <domestic|oss-union|oss-non-union|ioss|state|other>
@@ -148,7 +149,7 @@ async function probeProfile(root: string, pool: Pool, profile: PhisTaxProfile, s
   return recordPhisTaxProfileFeatures(pool, profile, probe.accountIdentity, validatePhisTaxProviderFeatures(probe.features));
 }
 
-const PROFILE_REFRESH_FLAGS = [["roles", "refresh-roles"], ["jobs", "refresh-jobs"], ["events", "refresh-events"]] as const;
+const PROFILE_REFRESH_FLAGS = [["requires", "refresh-requires"], ["jobs", "refresh-jobs"], ["events", "refresh-events"]] as const;
 
 async function runProfile(root: string, pool: Pool, command: string | undefined, flags: Flags, readSecret: SecretReader) {
   const selected = await site(pool, flag(flags, "site").toLowerCase());
@@ -211,15 +212,23 @@ async function runProfile(root: string, pool: Pool, command: string | undefined,
   const named = PROFILE_REFRESH_FLAGS.some(([, name]) => optional(flags, name) !== undefined);
   let profileRefresh: PhisPaymentMerchantActionPolicy | undefined;
   if (named) {
-    const choices = { roles: consumer.manifest.roles?.map(role => role.name) ?? [], jobs: consumer.manifest.jobs.map(job => job.id),
+    const choices = { jobs: consumer.manifest.jobs.map(job => job.id),
       events: (consumer.manifest.eventHandlers?.map(handler => handler.event) ?? []) as string[] };
-    const policy = { roles: [] as string[], jobs: [] as string[], events: [] as string[] };
+    const policy = { jobs: [] as string[], events: [] as string[] };
     for (const [kind, name] of PROFILE_REFRESH_FLAGS) {
+      if (kind === "requires") continue;
       policy[kind] = list(optional(flags, name));
       const unknown = policy[kind].filter(entry => !choices[kind].includes(entry));
       if (unknown.length) throw new PhisTaxError("invalid_input", `--${name} names what ${addonId} does not declare: ${unknown.join(", ")}.`);
     }
-    profileRefresh = policy;
+    // `--refresh-requires manager,editor,duty:0`: conditions on the consumer's own ladder, any one admits.
+    const conditions = list(optional(flags, "refresh-requires")).map(entry => entry.startsWith("duty:")
+      ? { ladder: addonId, duty: Number(entry.slice(5)) }
+      : { ladder: addonId, minLevel: entry });
+    const ladders = new Map([[addonId, new Set((consumer.manifest.duties ?? []).map(duty => duty.bit as number))]]);
+    const read = conditions.length === 0 ? { requirement: [], issues: [] } : readPhisLevelRequirement(conditions, ladders, "--refresh-requires");
+    if (!read.requirement) throw new PhisTaxError("invalid_input", read.issues.join("; "));
+    profileRefresh = { requires: read.requirement, ...policy };
   }
   await writePhisTaxGrant(pool, selected.id, key, { consumerAddonId: addonId, operations: operations as PhisTaxGrantedOperation[], merchantActions: profileRefresh ? { profileRefresh } : {} });
   return { data: { site: selected.key, profileKey: key, grants: await listPhisTaxGrants(pool, selected.id, key) },

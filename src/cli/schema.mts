@@ -176,8 +176,10 @@ export async function applyPhiCoreSchema(input: {
         "phis.server_capabilities",
         "phis.site_server_addons",
         "phis.server_secrets",
-        // Handed out by an Add-on and gone with it: a grant names a role only that manifest defines.
-        "phis.site_addon_user_roles",
+        // Grants on an Add-on's ladder, gone with it (`phis addon purge`): a ladder only that manifest defines.
+        "phis.site_ladder_grants",
+        "phis.site_team_ladder_grants",
+        "phis.site_team_ladder_duties",
       ]) {
         await client.query(`GRANT SELECT, INSERT, UPDATE, DELETE ON ${table} TO "${role}"`);
       }

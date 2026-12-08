@@ -22,7 +22,7 @@ describe.skipIf(!configured)("materializeSiteModuleSeedsWithDb", () => {
 
   const SEED = [{
     moduleId: "@phis/support/modules/support",
-    groups: [{ key: "support", name: "Support" }],
+    groups: [{ key: "support", name: "Support", kind: 1 }],
     supportQueues: [{ key: "entry", name: "Support", groupKey: "support", flags: 1 }],
     supportTicketTypes: [{ key: "request", name: "Request" }],
   }];

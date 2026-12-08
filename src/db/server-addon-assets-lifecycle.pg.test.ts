@@ -104,14 +104,14 @@ const descriptor: PhisAddonSchemaDescriptor = {
           cardinality: "one",
           maxBytes: 4096,
           contentTypes: ["image/png"],
-          requiresRole: "catalog-admin",
+          requires: [{ ladder: ADDON, minLevel: "manager" }],
         },
         {
           name: "sheet",
           cardinality: "one",
           maxBytes: 4096,
           contentTypes: ["image/png"],
-          requiresRole: "catalog-admin",
+          requires: [{ ladder: ADDON, minLevel: "manager" }],
           delivery: "internal",
         },
       ],
@@ -139,8 +139,8 @@ describe("putting a file on a row", () => {
     actorUserId?: number | null;
     /** Collects what the row authority was asked, so a test can name the intent and not just the answer. */
     intents?: string[];
-    /** The roles the actor holds. */
-    roles?: string[];
+    /** Whether the actor meets a slot's `requires`. */
+    meets?: boolean;
     /** Whether the Add-on declares a handler for `asset.changed`. */
     announces?: boolean;
   }) {
@@ -154,7 +154,7 @@ describe("putting a file on a row", () => {
         options?.intents?.push(intent);
         return options?.mayActOnRow ?? true;
       },
-      hasRole: async (role) => (options?.roles ?? []).includes(role),
+      meets: async () => options?.meets ?? false,
       proxyUploadUrl: ({ token }) => `/api/site/media/uploads/${token}`,
       announcesChanges: options?.announces ?? false,
     });
@@ -778,23 +778,23 @@ describe("putting a file on a row", () => {
     const ask = { table: "category", ownerId: categoryId, slot: "icon", contentType: "image/png", sizeBytes: PNG.byteLength };
 
     // Without the role: refused loudly, before any row is judged.
-    await expect(assets({ intents }).begin(ask)).rejects.toThrow(/requires the role "catalog-admin"/);
+    await expect(assets({ intents }).begin(ask)).rejects.toThrow(/requires a level or duty/);
     // Listing a public slot asks no role: its files are fetched by anyone with the address. A slot that
     // is not public keeps the role for reading too, and so does a listing that spans it.
     expect(await assets().list({ table: "category", ownerId: categoryId, slot: "icon" })).toEqual([]);
     await expect(assets().list({ table: "category", ownerId: categoryId, slot: "sheet" }))
-      .rejects.toThrow(/requires the role/);
+      .rejects.toThrow(/requires a level or duty/);
     await expect(assets().list({ table: "category", ownerId: categoryId }))
-      .rejects.toThrow(/requires the role/);
+      .rejects.toThrow(/requires a level or duty/);
 
     // With it: the role is the whole authority, the row's ladder is never asked.
-    const admin = assets({ roles: ["catalog-admin"], intents });
+    const admin = assets({ meets: true, intents });
     const reservation = await admin.begin(ask);
     await deliver(reservation.token, PNG, "image/png");
     const file = await admin.finalize({ table: "category", token: reservation.token });
     expect(await admin.list({ table: "category", ownerId: categoryId })).toHaveLength(1);
     expect(await assets().list({ table: "category", ownerId: categoryId, slot: "icon" })).toHaveLength(1);
-    await expect(assets().remove({ table: "category", id: file.id })).rejects.toThrow(/requires the role/);
+    await expect(assets().remove({ table: "category", id: file.id })).rejects.toThrow(/requires a level or duty/);
     expect(await admin.remove({ table: "category", id: file.id })).toBe(true);
     expect(intents).toEqual([]);
   });

@@ -1,13 +1,13 @@
 import "server-only";
 import type { PhisAddonManifestV1 } from "@phis/contracts/addon";
-import { PHIS_SERVICE_KINDS, PHIS_SITE_ACCESS } from "@phis/contracts/addon";
+import { PHIS_SERVICE_KINDS } from "@phis/contracts/addon";
 import type { PhisTaxesCapabilityV1 } from "@phis/contracts/taxes";
 import { getPool } from "../db";
 import { listDuePhisTaxRateSyncSites, readPhisTaxRateSource } from "../../db/taxes.mts";
 import { listUnresolvedPhisTaxOperations, prunePhisTaxLedger } from "../../db/tax-ledger.mts";
 import { resolvePhisServiceProvider } from "../addons/services.ts";
-import { holdsPhisSiteAccess } from "../addons/site-access.ts";
-import { buildPhisAddonRolesCapability } from "../addons/roles-capability.ts";
+import { phisOwnLadderOf, readPhisActingSubject } from "../addons/levels-capability.ts";
+import { meetsPhisLevelRequirement } from "@phis/contracts/levels";
 import { resolvePhiSecret } from "../secrets/resolver";
 import { logRuntimeEvent, normalizeLogThrowable } from "../log";
 import { PHIS_TAX_CALL_TIMEOUT_MS, PHIS_TAX_ID_CHECK_KEEP_DAYS, PHIS_TAX_RECOVERY_LIMIT } from "../constants/taxes.ts";
@@ -49,8 +49,6 @@ export function logPhisTaxProviderFailure(failure: PhisTaxProviderFailure) {
  */
 export function buildPhisTaxesCapability(input: { scope: PhisTaxScope; manifest: PhisAddonManifestV1; authority: PhisTaxAuthority; signal: AbortSignal }): PhisTaxesCapabilityV1 {
   const { scope, manifest, authority } = input;
-  const roles = buildPhisAddonRolesCapability({ addonId: scope.consumerAddonId, siteId: scope.siteId,
-    actorUserId: authority.kind === "request" ? authority.actorUserId : null, declared: manifest.roles ?? [] });
   const engine = new PhisTaxEngine({
     pool: getPool(), scope, signal: input.signal, providerFailed: logPhisTaxProviderFailure,
     resolveProvider: profile => resolvePhisTaxProvider(profile, scope.siteKey),
@@ -61,9 +59,8 @@ export function buildPhisTaxesCapability(input: { scope: PhisTaxScope; manifest:
       if (authority.kind === "event") return !!manifest.eventHandlers?.some(handler => handler.event === authority.id) && policy.events.includes(authority.id);
       if (authority.operator) return true;
       if (authority.actorUserId === null) return false;
-      if (await holdsPhisSiteAccess(scope.siteId, authority.actorUserId, PHIS_SITE_ACCESS.siteAdmin)) return true;
-      for (const role of policy.roles) if (await roles.has(role)) return true;
-      return false;
+      // The Admin meets every requirement; anybody else one condition of `requires` on the consumer's ladder.
+      return meetsPhisLevelRequirement(await readPhisActingSubject(scope.siteId, authority.actorUserId, phisOwnLadderOf(manifest)), policy.requires);
     },
   });
   return Object.freeze({

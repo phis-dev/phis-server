@@ -73,7 +73,8 @@ describe("an Add-on's Site access question", () => {
   });
 
   it("puts every access as the Core role mask its policy is, for a filter written in SQL", () => {
-    expect(phisSiteAccessCoreRoleFlags(PHIS_SITE_ACCESS.accounting)).toBe(PhiBaseRole.Maintainer | PhiBaseRole.Accountant);
+    // `accounting` is the Accountant (and the Admin through the evaluator), no longer a Maintainer (0.12, F6).
+    expect(phisSiteAccessCoreRoleFlags(PHIS_SITE_ACCESS.accounting)).toBe(PhiBaseRole.Accountant);
     expect(phisSiteAccessCoreRoleFlags(PHIS_SITE_ACCESS.support)).toBe(PhiBaseRole.Maintainer | PhiBaseRole.Supporter);
     for (const access of Object.values(PHIS_SITE_ACCESS)) {
       expect(phisSiteAccessCoreRoleFlags(access)).toBeGreaterThan(0);

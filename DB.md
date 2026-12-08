@@ -854,11 +854,12 @@ Contract:
   UPDATE phis.registration_intents SET flags = flags & ~1 WHERE flags & 1 <> 0;
   ```
 - `last_login_at` stores the last successful login for this user on this site.
-- `authorization_revision` increments whenever the user's Core role claim or effective group membership
-  on the Site changes, and participates in authorization-sensitive cache identity.
+- `authorization_revision` increments whenever the user's Core role claim, effective group membership, own
+  ladder grant, or a grant or the state of a Team they stand in changes on the Site, and participates in
+  authorization-sensitive cache identity.
 - `user_site_memberships` is the Site membership and Site-state source. Core role authority is stored in
-  `user_site_role_claims`, Add-on roles in `site_addon_user_roles`, and group membership in
-  `site_group_members`. `user_accounts` carries no role authority.
+  `user_site_role_claims` (own) and the Team tables, levels in `site_ladder_grants` and the Team tables,
+  and group membership in `site_group_members`. `user_accounts` carries no role authority.
 - `module_state` holds what a person decided, under keys a Module owns: an object whose keys are
   `<package>/<key>` and whose values follow the shapes in `@phis/contracts/user-state` (`flag`, `marker`,
   `value`, `set`). It is deliberately not `meta`: Core writes its own columns, a Module writes only
@@ -892,7 +893,10 @@ Contract:
 - A row for another provider counts only while that provider is available in the Site capability
   snapshot (`resolveEffectivePhiViewerRoleClaims`).
 - Zero assignments are represented by deleting the provider row.
-- Add-on roles are not bit flags and are not stored here; see `phis.site_addon_user_roles`.
+- This is the person's own claim. Their effective Core flags OR in the roles of every Team they stand in
+  (`phis.site_team_core_roles`); every SQL reader reads them through `phiEffectiveCoreRoleFlagsSql`
+  (`src/db/ladder-grants.mts`).
+- Levels on ladders are not bit flags here; see `phis.site_ladder_grants`.
 
 ### `phis.site_auth_config`
 
@@ -1581,6 +1585,7 @@ Contract:
 - `provider_id VARCHAR(255) NOT NULL` (CHECK: namespaced id)
 - `key VARCHAR(160) NOT NULL` (CHECK `~ '^[a-z0-9][a-z0-9._-]{0,159}$'`)
 - `name VARCHAR(255) NOT NULL`
+- `kind SMALLINT NOT NULL` (`PhiSiteGroupKind`: Team 1, Company 2, Project 3; no CHECK on the list)
 - `flags INT NOT NULL DEFAULT 0`
 - `retired_at TIMESTAMPTZ NULL`
 - `created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()`
@@ -1591,6 +1596,8 @@ Contract:
 Contract:
 - The group contract is defined in [GROUPS_AND_STORAGE.md](./GROUPS_AND_STORAGE.md).
 - `flags` follows `PhiSiteGroupFlags`: `1 << 0` shows each member's company to the other members.
+- `kind` is stated by whoever creates the group and never changed. Core checks it at creation; a value
+  this build does not know carries no rights. Only a Team (1) carries rights (the Team tables below).
 - `retired_at` carries group retirement, which replaces deletion: the row and its key stay, and a retired
   group grants nothing. It is its own column because `updated_at` moves on every later edit. See
   [GROUPS_AND_STORAGE.md](./GROUPS_AND_STORAGE.md#retiring-a-group).
@@ -2638,25 +2645,54 @@ Contract:
   store on this Site (`NULL` is no ceiling), set with `phis addon storage`. The used columns are running
   totals maintained by the writes, not counted on demand.
 
-### `phis.site_addon_user_roles`
+### `phis.site_ladder_grants`
 
-- `site_id SMALLINT NOT NULL REFERENCES phis.sites(id) ON DELETE CASCADE`
-- `addon_id VARCHAR(255) NOT NULL REFERENCES phis.server_addons(addon_id) ON DELETE RESTRICT`
-- `user_id INT NOT NULL REFERENCES phis.user_accounts(id) ON DELETE CASCADE`
-- `role VARCHAR(120) NOT NULL` (CHECK `role <> ''`)
-- `granted_by_user_id INT NULL REFERENCES phis.user_accounts(id) ON DELETE SET NULL`
-- `granted_at TIMESTAMPTZ NOT NULL DEFAULT NOW()`
-- `PRIMARY KEY (site_id, addon_id, user_id, role)`; index on `(site_id, user_id)`
+- `site_id SMALLINT NOT NULL`, `user_id INT NOT NULL`
+- `ladder_key VARCHAR(255) NOT NULL` (CHECK: ladder key, `@scope/name` with an optional `:qualifier`)
+- `level SMALLINT NOT NULL` (CHECK `IN (1, 3, 7, 15)`)
+- `duties SMALLINT NOT NULL DEFAULT 0` (CHECK `BETWEEN 0 AND 31`)
+- `granted_by_user_id INT NULL REFERENCES phis.user_accounts(id) ON DELETE SET NULL`, `granted_at TIMESTAMPTZ`
+- `PRIMARY KEY (site_id, user_id, ladder_key)`; FK `(user_id, site_id)` to `user_site_memberships` ON DELETE
+  CASCADE; index on `(site_id, ladder_key)`
 
 Contract:
-- One row grants one named Add-on role to one user on one Site. The role vocabulary is declared in the
-  Add-on manifest ([SERVER_ADDONS.md](./SERVER_ADDONS.md)); Core stores and answers with the names and never
-  interprets them.
-- `role` is text, not a foreign key: the manifest is the only catalog. A grant naming a role the current
-  manifest no longer declares is reported, never deleted by Core.
-- Re-granting keeps the first grant's `granted_by_user_id` and `granted_at`.
-- Access checks read these rows through the `addon-roles` access policy defined in
-  [AUTHORIZATION.md](./AUTHORIZATION.md).
+- One person's own level and duty bits on one ladder (`PhiLadderGrant`, AUTHORIZATION.md section 5).
+- `ladder_key` has no foreign key on purpose: an Add-on's ladder is keyed by its id, a later Core ladder by
+  `@phis/server/core:<qualifier>`, and neither is a catalog row. Which ladders count is decided where the
+  grant is read; `phis addon purge` deletes an Add-on's grants (personal and Team).
+
+### `phis.site_team_core_roles`, `phis.site_team_ladder_grants`, `phis.site_team_ladder_duties`
+
+- `site_team_core_roles`: `group_id INT PRIMARY KEY`, `site_id`, `role_flags INT` (CHECK `> 0`, `<= 255`,
+  `role_flags & 17 = 0`: never Admin or Maintainer), `granted_by_user_id`, `granted_at`; FK `(group_id,
+  site_id)` to `site_groups` ON DELETE CASCADE.
+- `site_team_ladder_grants`: `group_id`, `site_id`, `ladder_key`, `max_level SMALLINT` (CHECK `IN (1, 3, 7)`),
+  `granted_by_user_id`, `granted_at`; `PRIMARY KEY (group_id, ladder_key)`; FK to `site_groups` ON DELETE
+  CASCADE; index on `(site_id, ladder_key)`.
+- `site_team_ladder_duties`: `group_id`, `ladder_key`, `duty SMALLINT` (0..4), `min_team_level SMALLINT`
+  (1, 3, 7, 15); `PRIMARY KEY (group_id, ladder_key, duty)`; FK to `site_team_ladder_grants` ON DELETE CASCADE.
+
+Contract:
+- What a Team carries (`PhiTeamGrants`). Counted only while the group is of kind Team and not retired, and
+  only for memberships that are valid and were written by the group's own provider. A member holds the
+  Core roles, `LEAST(max_level, team_level)` on the ladder, and each duty whose `min_team_level` their Team
+  level reaches (`phiLadderStandingRowsSql`). A change moves every member's `authorization_revision`.
+
+### `phis.site_team_invitations`
+
+- `id SERIAL PRIMARY KEY`, `site_id`, `group_id` (FK `(group_id, site_id)` to `site_groups` ON DELETE CASCADE)
+- `token_hash CHAR(64) NOT NULL UNIQUE` (SHA-256 hex of the token, which only the mail carries)
+- `email_normalized VARCHAR(254) NOT NULL`, `level SMALLINT NOT NULL` (CHECK `IN (1, 3, 7)`)
+- `invited_by_user_id`, `accepted_user_id`, `decided_by_user_id` (each `REFERENCES user_accounts ON DELETE SET NULL`)
+- `state SMALLINT NOT NULL DEFAULT 1` (CHECK `BETWEEN 1 AND 6`), `requested_at`, `decided_at`,
+  `expires_at TIMESTAMPTZ NOT NULL`, `created_at`, `updated_at`
+- indexes on `(site_id, state, requested_at)` and `(site_id, group_id, created_at)`
+
+Contract:
+- An invitation into a Team by address (`PhiTeamInvitationInput`). `state`: 1 sent, 2 joined, 3 requested
+  (an existing account that is not Staff accepted; the Site's Maintainer or Admin decides,
+  `PhiTeamJoinRequest`), 4 approved, 5 declined, 6 revoked. Expiry is `expires_at`, not a state. The inviter
+  is always answered "sent": accounts are the installation's.
 
 ### `phis.server_addon_migrations`
 

@@ -40,6 +40,7 @@ function route(path: string) {
     path,
     handler: "thing",
     auth: "site-user",
+    area: "app",
     siteScoped: true,
   };
 }

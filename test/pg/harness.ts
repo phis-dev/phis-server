@@ -307,14 +307,17 @@ export async function createPhiTestUser(site: PhiTestSite): Promise<number> {
   return userId;
 }
 
-/** Core-provided so the claim projection, which filters on provider availability, actually sees it. */
-export async function createPhiTestGroup(site: PhiTestSite, key: string): Promise<number> {
+/**
+ * Core-provided so the claim projection, which filters on provider availability, actually sees it. A
+ * Project by default (`PhiSiteGroupKind`): a group that carries no rights unless a test asks for a Team.
+ */
+export async function createPhiTestGroup(site: PhiTestSite, key: string, kind = 3): Promise<number> {
   const pool = await requirePhiTestDatabase();
   const { rows } = await pool.query<{ id: number }>(
-    `INSERT INTO phis.site_groups (site_id, provider_id, key, name)
-     VALUES ($1, '@phis/server/core', $2, $2)
+    `INSERT INTO phis.site_groups (site_id, provider_id, key, name, kind)
+     VALUES ($1, '@phis/server/core', $2, $2, $3)
      RETURNING id`,
-    [site.id, key],
+    [site.id, key, kind],
   );
   return rows[0]!.id;
 }

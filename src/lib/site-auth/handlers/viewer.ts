@@ -1,7 +1,5 @@
 import { NextRequest, NextResponse } from "next/server";
 
-import { readPhiViewerAddonRoleClaims } from "@/lib/addons/viewer-roles";
-import { phisSiteAccessHolderOf } from "@/lib/addons/site-access";
 import { readSiteLocaleCodes } from "@/db/sites";
 import { getUserProfileByUserId } from "@/db/user-profiles";
 import { getSiteRequestActorFromRequest } from "@/db/site-request-actor";
@@ -46,12 +44,11 @@ export async function GET(request: NextRequest) {
     return NextResponse.json({ authenticated: false }, { status: 401 });
   }
   // The locale codes and nothing else: the full runtime config also resolves the theme and the logos.
-  // Four independent statements; the answer needs all of them and none needs another.
-  const [availableLocales, , profile, addonRoleClaims] = await Promise.all([
+  // Three independent statements; the answer needs all of them and none needs another.
+  const [availableLocales, , profile] = await Promise.all([
     readSiteLocaleCodes(site.id),
     touchSession(session),
     getUserProfileByUserId(user.id),
-    readPhiViewerAddonRoleClaims(site.id, user.id, siteRole.availableProviderIds, phisSiteAccessHolderOf(siteRole)),
   ]);
 
   let name = user.emailNormalized;
@@ -77,7 +74,11 @@ export async function GET(request: NextRequest) {
       name,
       roleClaims: siteRole.roleClaims,
       groupClaims: siteRole.groupClaims,
-      addonRoleClaims,
+      /*
+       * What the viewer holds on each ladder that counts here, their own grant and their Teams' folded
+       * (`PhiViewerLevelClaim`), read with the session. The Admin and Manager rules are the evaluators'.
+       */
+      levelClaims: siteRole.levelClaims,
       authorizationRevision: siteRole.authorizationRevision,
       /*
        * The language this person is being served, which is their saved choice where they made one and

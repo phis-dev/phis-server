@@ -8,7 +8,7 @@ import { getApiV1TokenMode, guardApiV1 } from "@/lib/api-v1-guard";
 import { PhiBaseRole } from "@/lib/constants/phi-base-roles";
 import {
   canPhiViewerAccess,
-  PHI_ACCESS_ACCOUNTING,
+  PHI_ACCESS_PRODUCT_DIRECTORY,
   PHI_ACCESS_BILLING,
   PHI_ACCESS_ACCOUNTING_OR_SUPPORT,
   PHI_ACCESS_CONTENT_EDITING,
@@ -181,10 +181,10 @@ export async function requireSiteSupportApiContext(request: NextRequest): Promis
   });
 }
 
-/** The Site's books: the product directory the operator administers, whichever shop sells from it. */
-export async function requireSiteAccountingApiContext(request: NextRequest): Promise<SiteAdminApiGuard> {
+/** The product directory the operator administers, whichever shop sells from it (`PHI_ACCESS_PRODUCT_DIRECTORY`). */
+export async function requireSiteProductDirectoryApiContext(request: NextRequest): Promise<SiteAdminApiGuard> {
   return requireSiteRoleApiContext(request, {
-    policy: PHI_ACCESS_ACCOUNTING,
+    policy: PHI_ACCESS_PRODUCT_DIRECTORY,
     missingRoleMessage: "Site accountant, maintainer, or admin role required.",
   });
 }

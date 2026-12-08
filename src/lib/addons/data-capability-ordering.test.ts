@@ -77,7 +77,7 @@ function capability() {
     actorUserId: 7,
     mayActOnRow: async () => false,
     mayUseGroup: async () => false,
-    hasRole: async () => true,
+    meets: async () => true,
     caller: true,
     resolveOwner: async () => null,
     unauthenticated: false,

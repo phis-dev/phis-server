@@ -52,7 +52,7 @@ function capability() {
     actorUserId: null,
     mayActOnRow: async () => false,
     mayUseGroup: async () => false,
-    hasRole: async () => false,
+    meets: async () => false,
     caller: false,
     resolveOwner: async () => null,
     unauthenticated: true,

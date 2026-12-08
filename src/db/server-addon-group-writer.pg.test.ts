@@ -2,7 +2,7 @@ import { afterAll, beforeAll, describe, expect, it } from "vitest";
 
 import { buildPhisAddonCapabilities } from "@/lib/addons/capabilities";
 import { PhiGroupMembershipFlags } from "@/lib/constants/site-groups";
-import { grantPhisAddonUserRole } from "./server-addon-roles.mts";
+import { writePhiLadderGrant } from "./ladder-grants.mts";
 import { ensurePhisAddonSiteGroups } from "./server-addon-groups.mts";
 import { getPool } from "@/lib/db";
 import { PhiUserAccountFlag } from "@/lib/constants/user-account-flags";
@@ -23,8 +23,8 @@ import type { PhisAddonManifestV1 } from "@/lib/addons/contract";
  * The declared list in a manifest is for the groups a Site always has, known when the manifest was
  * written. This is the other kind: one per vendor, per team, per tenant, whose number and names nobody
  * knew in advance. Two things keep it from being "a package may hand out standing" -- the manifest has
- * to ask for the writer, and the acting user has to meet the policy it states, neither of which the
- * running code can rewrite.
+ * to ask for the writer, and the acting user has to meet the `requires` it states, neither of which the
+ * running code can rewrite. An Add-on makes Companies and Projects, never a Team.
  */
 
 const ADDON = "@pgtest/groupwriter";
@@ -44,8 +44,7 @@ function manifestWith(groupWriter: unknown): PhisAddonManifestV1 {
     hooks: [],
     jobs: [],
     settings: [],
-    roles: [{ name: "curator", description: "Runs it.", grantableBy: { siteAccess: "site-admin" } }],
-    groups: [{ key: "staff", name: "Staff" }],
+    groups: [{ key: "staff", name: "Staff", kind: 2 }],
     schema: null,
     queries: null,
     migrationVersion: 1,
@@ -59,7 +58,7 @@ describe("an Add-on that makes its own groups", () => {
   let plain: number;
   let member: number;
 
-  function groups(actorUserId: number | null, groupWriter: unknown = { allowedBy: { role: "curator" } }) {
+  function groups(actorUserId: number | null, groupWriter: unknown = { requires: [{ ladder: ADDON, minLevel: "manager" }] }) {
     return buildPhisAddonCapabilities({
       manifest: manifestWith(groupWriter),
       manifestDigest: "pgtest-groupwriter",
@@ -84,8 +83,10 @@ describe("an Add-on that makes its own groups", () => {
         [addonId],
       );
     }
-    await grantPhisAddonUserRole(pool, {
-      addonId: ADDON, siteId: site.id, userId: curator, role: "curator", grantedByUserId: curator,
+    // The curator is the Add-on's Manager; `ladders.ts` counts only an enabled, available Add-on, which the
+    // capability does not ask here: `meets` reads the person's level claims, built from the grant.
+    await writePhiLadderGrant(pool, {
+      siteId: site.id, userId: curator, grant: { ladder: ADDON, level: 15, duties: 0 }, grantedByUserId: null,
     });
   });
 
@@ -93,7 +94,7 @@ describe("an Add-on that makes its own groups", () => {
     const pool = await requirePhiTestDatabase();
     await pool.query(`DELETE FROM phis.site_groups WHERE provider_id = ANY($1::varchar[])`,
       [[ADDON, OTHER]]);
-    await pool.query(`DELETE FROM phis.site_addon_user_roles WHERE addon_id = $1`, [ADDON]);
+    await pool.query(`DELETE FROM phis.site_ladder_grants WHERE ladder_key = $1`, [ADDON]);
     await dropPhiTestSites();
     await pool.query(`DELETE FROM phis.server_addons WHERE addon_id = ANY($1::varchar[])`,
       [[ADDON, OTHER]]);
@@ -101,34 +102,42 @@ describe("an Add-on that makes its own groups", () => {
   });
 
   it("makes a group and hands back the id the database assigned", async () => {
-    const group = await groups(curator).create({ key: "vendor-acme", name: "Acme GmbH" });
+    const group = await groups(curator).create({ key: "vendor-acme", name: "Acme GmbH", kind: 2 });
     expect(group).toMatchObject({ key: "vendor-acme", name: "Acme GmbH" });
     expect(group.id).toBeGreaterThan(0);
 
     // Asking again is the way to learn an id: the key is the Add-on's, the id is the database's.
-    expect((await groups(curator).create({ key: "vendor-acme", name: "Acme GmbH" })).id)
+    expect((await groups(curator).create({ key: "vendor-acme", name: "Acme GmbH", kind: 2 })).id)
       .toBe(group.id);
     // And it carries this Add-on as its provider, which is what every write checks afterwards.
     const { rows } = await getPool().query<{ provider_id: string }>(
       `SELECT provider_id FROM phis.site_groups WHERE id = $1`, [group.id],
     );
     expect(rows[0]!.provider_id).toBe(ADDON);
+    // A group's kind is fixed: the same key asked for as a Project is refused.
+    await expect(groups(curator).create({ key: "vendor-acme", name: "Acme GmbH", kind: 3 }))
+      .rejects.toThrow(/another kind/);
   });
 
   it("refuses where the manifest never asked for a writer", async () => {
-    await expect(groups(curator, null).create({ key: "vendor-nope", name: "Nope" }))
+    await expect(groups(curator, null).create({ key: "vendor-nope", name: "Nope", kind: 2 }))
       .rejects.toThrow(/declares no groupWriter/);
   });
 
   it("refuses somebody the declared policy does not admit", async () => {
     // The policy is the manifest's and the evaluation is Core's, which is what keeps "an Add-on defines
     // its own groups" from becoming "an Add-on fills them with whoever asks".
-    await expect(groups(plain).create({ key: "vendor-plain", name: "Plain" }))
+    await expect(groups(plain).create({ key: "vendor-plain", name: "Plain", kind: 2 }))
       .rejects.toThrow(/does not meet the policy/);
   });
 
+  it("makes no Team: a Team is the Admin's and a Maintainer's", async () => {
+    await expect(groups(curator).create({ key: "vendor-team", name: "Team", kind: 1 as never }))
+      .rejects.toThrow(/Company or Project only/);
+  });
+
   it("puts somebody in, at the level it was given", async () => {
-    const group = await groups(curator).create({ key: "vendor-members", name: "Members" });
+    const group = await groups(curator).create({ key: "vendor-members", name: "Members", kind: 2 });
     expect(await groups(curator).addMember({
       groupId: group.id, userId: member, level: "author",
     })).toBe(true);
@@ -155,7 +164,7 @@ describe("an Add-on that makes its own groups", () => {
   it("refuses somebody whose membership or account is disabled", async () => {
     // A membership for somebody who cannot sign in here grants nothing now and would come back to
     // life the day the account is enabled again.
-    const group = await groups(curator).create({ key: "vendor-disabled", name: "Disabled" });
+    const group = await groups(curator).create({ key: "vendor-disabled", name: "Disabled", kind: 2 });
     const siteDisabled = await createPhiTestUser(site);
     await getPool().query(
       `UPDATE phis.user_site_memberships SET user_site_flags = user_site_flags | $3
@@ -176,9 +185,9 @@ describe("an Add-on that makes its own groups", () => {
   it("leaves the groups the manifest declares to the Site", async () => {
     // Declared groups are the Site's to fill; a writer below its administrators must not reach them.
     const [declared] = await ensurePhisAddonSiteGroups(getPool(), {
-      addonId: ADDON, siteId: site.id, declared: [{ key: "staff", name: "Staff" }],
+      addonId: ADDON, siteId: site.id, declared: [{ key: "staff", name: "Staff", kind: 2 }],
     });
-    await expect(groups(curator).create({ key: "staff", name: "Renamed" }))
+    await expect(groups(curator).create({ key: "staff", name: "Renamed", kind: 2 }))
       .rejects.toThrow(/the manifest declares/);
     await expect(groups(curator).addMember({ groupId: declared!.groupId, userId: member, level: "member" }))
       .rejects.toThrow(/declared in the manifest/);
@@ -196,8 +205,8 @@ describe("an Add-on that makes its own groups", () => {
      */
     const pool = await requirePhiTestDatabase();
     const { rows } = await pool.query<{ id: number }>(
-      `INSERT INTO phis.site_groups (site_id, provider_id, key, name)
-       VALUES ($1, $2, 'theirs', 'Theirs') RETURNING id`,
+      `INSERT INTO phis.site_groups (site_id, provider_id, key, name, kind)
+       VALUES ($1, $2, 'theirs', 'Theirs', 2) RETURNING id`,
       [site.id, OTHER],
     );
     const foreign = rows[0]!.id;
@@ -209,7 +218,7 @@ describe("an Add-on that makes its own groups", () => {
   });
 
   it("retires its own, and a retired group stops being one it administers", async () => {
-    const group = await groups(curator).create({ key: "vendor-gone", name: "Gone" });
+    const group = await groups(curator).create({ key: "vendor-gone", name: "Gone", kind: 2 });
     expect(await groups(curator).retire({ groupId: group.id })).toBe(true);
     // Retirement is not deletion: the row and its key stay, so a later group cannot inherit its policies.
     const { rows } = await getPool().query<{ retired_at: string | null }>(

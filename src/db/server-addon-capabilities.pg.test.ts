@@ -66,6 +66,7 @@ describe("what an Add-on may learn about a person", () => {
       addonId: "@pgtest/capabilities",
       siteId: site.id,
       actorUserId,
+      meets: async () => false,
     });
   }
 

@@ -210,7 +210,8 @@ describe("CMS access policy write validation", () => {
     ["authenticated", { access: "authenticated" }],
     ["roles", { access: "roles", providerId: "@phis/server/core", allowedRoleFlags: 3 }],
     ["groups", { access: "groups", providerId: "@phis/server/core", allowedGroupKeys: ["press-team"] }],
-    ["addon-roles", { access: "addon-roles", providerId: "@acme/shop", allowedRoles: ["shop-manager"] }],
+    ["levels", { access: "levels", ladder: "@acme/shop", minLevel: 15 }],
+    ["levels (duty)", { access: "levels", ladder: "@acme/shop", duties: 1 }],
   ])("accepts a %s policy on a Page", (_shape, accessPolicy) => {
     const result = withPagePolicy(accessPolicy);
 
@@ -230,15 +231,19 @@ describe("CMS access policy write validation", () => {
     expect(result.ok).toBe(true);
   });
 
-  it("accepts an addon-roles policy on a Command Toolbar button", () => {
+  it("accepts a levels policy on a Command Toolbar button", () => {
     const payload = buildPagePayload();
     payload.contentWidgets[0]!.config = {
       buttons: [{
-        accessPolicy: { access: "addon-roles", providerId: "@acme/shop", allowedRoles: ["shop-manager"] },
+        accessPolicy: { access: "levels", ladder: "@acme/shop", minLevel: 7 },
       }],
     };
 
     expect(validateCmsPageWriteInput(payload).ok).toBe(true);
+  });
+
+  it("refuses the policy kind addon-roles, which 0.12 no longer reads", () => {
+    expect(withPagePolicy({ access: "addon-roles", providerId: "@acme/shop", allowedRoles: ["shop-manager"] }).ok).toBe(false);
   });
 
   it("stores each named group and role once", () => {
@@ -265,9 +270,9 @@ describe("CMS access policy write validation", () => {
    */
   it("accepts a policy naming an Add-on this Server has never seen", () => {
     const result = withPagePolicy({
-      access: "addon-roles",
-      providerId: "@nobody/never-installed",
-      allowedRoles: ["reviewer"],
+      access: "levels",
+      ladder: "@nobody/never-installed",
+      minLevel: 1,
     });
 
     expect(result.ok).toBe(true);

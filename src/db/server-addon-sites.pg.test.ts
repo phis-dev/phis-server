@@ -32,7 +32,7 @@ import {
  */
 
 const ADDON = "@pgtest/sites";
-const DECLARED = [{ key: "market", name: "Marketplace" }];
+const DECLARED = [{ key: "market", name: "Marketplace", kind: 2 as const }];
 
 let pool: Pool;
 

@@ -223,7 +223,7 @@ describe("site scaffold", () => {
     }
     expect(files["src/app/(site)/[root]/(pages)/@hero/default.tsx"]).toBeDefined();
     expect(files["src/app/(site)/builder/(root)/@drawer/default.tsx"]).toBeDefined();
-    expect(Object.keys(files).filter((file) => file.endsWith("/default.tsx"))).toHaveLength(60);
+    expect(Object.keys(files).filter((file) => file.endsWith("/default.tsx"))).toHaveLength(70); // six Area trees (intra since 0.12) and the Public one, ten slots each
   });
 
   it("ignores the runtime config, so a first commit cannot publish the internal token", async () => {

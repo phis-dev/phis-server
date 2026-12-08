@@ -84,7 +84,7 @@ describe.skipIf(!configured)("Accounting > Documents: settlements and write-offs
     state.userId = await createPhiTestUser(site);
     staffSubject = await ensureEntitlementSubject(pool, site.id, state.userId);
     await pool.query("INSERT INTO phis.user_profiles (user_id, first_name, last_name, display_name) VALUES ($1, 'Ada', 'King', 'Ada Lovelace')", [state.userId]);
-    const policy = { roles: [], jobs: [], events: [] };
+    const policy = { requires: [], jobs: [], events: [] };
     const profile = await writePhisPaymentProfile(pool, site.id, PROVIDER, {
       key: "sandbox", providerKey: `${PROVIDER}/test`, mode: "test", credentialReferences: {}, observers: [], grants: [
         { consumerAddonId: SELLER, operations: ["read", "create", "subscription-read", "subscription-create", "subscription-cancel", "subscription-change"],

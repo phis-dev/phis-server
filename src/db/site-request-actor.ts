@@ -13,6 +13,11 @@ import {
   projectPhiEffectiveGroupClaims,
   type PhiEffectiveGroupMemberRow,
 } from "@/db/site-groups";
+import {
+  phiLadderStandingRowsSql,
+  phiTeamCoreRoleFlagsSql,
+  type PhiLadderStandingRow,
+} from "@/db/ladder-grants.mts";
 import { mapUserAccountRow, userAccountProjection, type UserAccountRow } from "@/db/user-accounts";
 import {
   acceptSession,
@@ -36,6 +41,8 @@ import { phiPrepared } from "@/lib/db-prepared";
 type SiteRequestActorRow = UserSessionRecord & {
   authorization_revision: number;
   role_claims: Array<{ provider_id: string; role_flags: number }>;
+  team_core_role_flags: number;
+  ladder_rows: PhiLadderStandingRow[];
   group_rows: PhiEffectiveGroupMemberRow[];
   addon_states: PhisAddonCapabilityStateRow[];
   account_row: UserAccountRow | null;
@@ -47,7 +54,7 @@ type SiteRequestActorRow = UserSessionRecord & {
  *
  * Every signed-in request asks who is behind it before it does anything else, and the answer used to
  * come from five statements one after the other: the session, the membership again, the role claims,
- * the Add-on states for the capability snapshot, the group claims -- and the account where a handler
+ * the Add-on states for the capability snapshot, the group claims, the Team roles and the ladder standing -- and the account where a handler
  * needed it. All of it hangs off the one session row, so it is read as one row here: the session
  * projection `getSessionFromRequest` reads, with the rest as subqueries beside it. The subqueries are
  * the same SQL the single readers use (`phiEffectiveGroupMemberRowsSql`,
@@ -92,6 +99,11 @@ export async function getSiteRequestActorFromRequest(
               WHERE claim.user_id = session.user_id
                 AND claim.site_id = session.site_id
             ), '[]'::json) AS role_claims,
+            (${phiTeamCoreRoleFlagsSql("session.site_id", "session.user_id")})::int AS team_core_role_flags,
+            COALESCE((
+              SELECT json_agg(ladder_row)
+              FROM (${phiLadderStandingRowsSql("session.site_id", "session.user_id")}) AS ladder_row
+            ), '[]'::json) AS ladder_rows,
             COALESCE((
               SELECT json_agg(group_row)
               FROM (${phiEffectiveGroupMemberRowsSql("session.site_id", "session.user_id")}) AS group_row
@@ -127,6 +139,8 @@ export async function getSiteRequestActorFromRequest(
       providerId: claim.provider_id as PhiRoleProviderId,
       flags: claim.role_flags,
     })),
+    teamCoreRoleFlags: row.team_core_role_flags,
+    ladderRows: row.ladder_rows,
     groupClaims: projectPhiEffectiveGroupClaims(row.group_rows, availableProviderIds),
     availableProviderIds,
   });

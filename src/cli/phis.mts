@@ -72,11 +72,6 @@ import {
   prunePhisServerInstances,
 } from "../db/server-instances.mts";
 import { resolvePhisInstanceId } from "../lib/instance-identity.mts";
-import {
-  grantPhisAddonUserRole,
-  readPhiSiteUserAddonRoles,
-  revokePhisAddonUserRole,
-} from "../db/server-addon-roles.mts";
 import { getPhiAppRoot } from "../lib/app-paths.ts";
 import {
   applyPhiCoreSchema,
@@ -168,6 +163,7 @@ import {
 import { runPhisEntitlementCommand } from "./entitlements.mts";
 import { PHIS_BILLING_USAGE, runPhisBillingCommand } from "./billing.mts";
 import { PHIS_TAX_USAGE, runPhisTaxCommand } from "./taxes.mts";
+import { PHIS_GRANT_USAGE, runPhisGrantCommand } from "./grants.mts";
 import { setPhisBillingRetentionYears, setPhisBillingStorageQuota } from "../db/billing.mts";
 import { runPhisAddonUsersCommand } from "./users.mts";
 import { listUserListenersOf } from "../lib/addons/commerce-listeners.ts";
@@ -502,8 +498,6 @@ Usage:
   phis addon site    --addon <@scope/name> --site <site key> --enable [--without-module]
   phis addon site    --addon <@scope/name> --site <site key> --disable
   phis addon config  --addon <@scope/name> --site <site key> [--name <setting> [--value <value>]]
-  phis addon role    --site <site key> [--addon <@scope/name>] [--user <user id>]
-  phis addon role    --site <site key> --addon <@scope/name> --user <user id> --grant <role> | --revoke <role>
   phis addon owner   --addon <@scope/name> --site <site key> [--from <user id>|none] --to <user id>
   phis addon storage --addon <@scope/name> --site <site key> [--quota-bytes <n>] [--max-objects <n>] [--unlimited]
                      [--sweep] [--recount]
@@ -570,6 +564,7 @@ Usage:
 ${PHIS_BILLING_USAGE.replace(/^Use:\n/u, "")}
 
 ${PHIS_TAX_USAGE.replace(/^Use:\n/u, "")}
+${PHIS_GRANT_USAGE.replace(/^Use:\n/u, "")}
 
   phis secret init-key
   phis secret set   --name <name> [--site <site key>] [--addon <@scope/name>] [--value <value>]   (value from stdin without --value)
@@ -1282,7 +1277,7 @@ function reportPaymentReprobe(reprobe: PhisPaymentReprobe) {
  */
 function reportAddonAuthority(result: {
   addonAuthorityQueries: readonly { addonId: string; query: string; kind: string; table: string }[];
-  ownerHandoverQueries: readonly { addonId: string; query: string; table: string; ownerParameter: string; ownerRole: string }[];
+  ownerHandoverQueries: readonly { addonId: string; query: string; table: string; ownerParameter: string; ownerDuty: { ladder: string; duty: number } }[];
   warnings: readonly { message: string; addonId: string }[];
 }) {
   for (const entry of result.addonAuthorityQueries) {
@@ -1294,7 +1289,7 @@ function reportAddonAuthority(result: {
   for (const entry of result.ownerHandoverQueries) {
     console.log(
       `  ${entry.addonId}: query "${entry.query}" (insert on ${entry.table}) writes rows that belong to the member ` +
-      `"${entry.ownerParameter}" names, for whoever holds the role "${entry.ownerRole}".`,
+      `"${entry.ownerParameter}" names, for whoever holds duty ${entry.ownerDuty.duty} of ${entry.ownerDuty.ladder}.`,
     );
   }
   for (const warning of result.warnings) {
@@ -2361,129 +2356,6 @@ function printStageLeftovers(
     console.log(process.platform === "win32"
       ? "No stage is left on this host. To remove phis entirely, uninstall it in the Windows settings."
       : "No stage is left on this host. To remove phis entirely: apt purge phis, then deluser phis and delgroup phis.");
-  }
-}
-
-/**
- * What roles one installed Add-on declares, read from the desired state on disk.
- *
- * Not from `@/lib/addons/role-granting`, which is `server-only`: the CLI is a plain Node process and
- * would fail to resolve it. The desired state carries the validated manifest anyway -- that is what
- * "code and description travel together as one per-instance unit" buys.
- */
-function readDeclaredAddonRoles(addonId: string) {
-  const entry = listAddons(configRoot).addons.find((addon) => addon.addonId === addonId);
-  return entry ? entry.manifest.roles ?? [] : null;
-}
-
-/**
- * Reading and setting the Add-on roles one person holds on one Site.
- *
- * The operator's way in. Every declared policy still has a Site Admin floor, and an operator on the
- * command line is above that -- somebody has to be able to appoint the first person who can appoint
- * others, and it cannot be one of them.
- */
-async function runAddonRoleCommand(flags: FlagMap, json: boolean) {
-  const siteKey = getOptionalFlag(flags, "site");
-  if (!siteKey) {
-    throw new Error("Missing --site.");
-  }
-  const site = await getSiteByKey(siteKey);
-  const pool = getPool();
-  const grant = getOptionalFlag(flags, "grant");
-  const revoke = getOptionalFlag(flags, "revoke");
-  const userFlag = getOptionalFlag(flags, "user");
-  const addonId = getOptionalFlag(flags, "addon");
-
-  if (grant || revoke) {
-    const role = (grant ?? revoke)!;
-    if (!addonId) throw new Error("Missing --addon.");
-    if (!userFlag) throw new Error("Missing --user.");
-    const userId = Number.parseInt(userFlag, 10);
-    if (!Number.isSafeInteger(userId) || userId <= 0) {
-      throw new Error("--user must be a user id.");
-    }
-    const declared = readDeclaredAddonRoles(addonId);
-    if (declared === null) {
-      throw new Error(`${addonId} is not installed on this server.`);
-    }
-    if (!declared.some((entry) => entry.name === role)) {
-      throw new Error(
-        `${addonId} declares no role "${role}". Declared: ${
-          declared.map((entry) => entry.name).join(", ") || "none"
-        }.`,
-      );
-    }
-    if (grant) {
-      const { rows: memberships } = await pool.query(
-        "SELECT 1 FROM phis.user_site_memberships WHERE user_id = $1 AND site_id = $2",
-        [userId, site.id],
-      );
-      if (memberships.length === 0) {
-        throw new Error(`User ${userId} is not a member of ${site.key}; a role is held on a Site by its members.`);
-      }
-    }
-    const changed = grant
-      ? await grantPhisAddonUserRole(pool, {
-        addonId,
-        siteId: site.id,
-        userId,
-        role,
-        grantedByUserId: null,
-      })
-      : await revokePhisAddonUserRole(pool, { addonId, siteId: site.id, userId, role });
-    if (json) {
-      printJson({ site: site.key, addonId, role, userId, changed });
-    } else {
-      const verb = grant ? "Granted" : "Revoked";
-      console.log(
-        changed
-          ? `${verb} ${role} on ${addonId} for user ${userId} at ${site.key}.`
-          : `No change: user ${userId} already ${grant ? "held" : "did not hold"} ${role}.`,
-      );
-    }
-    return;
-  }
-
-  if (userFlag) {
-    const userId = Number.parseInt(userFlag, 10);
-    if (!Number.isSafeInteger(userId) || userId <= 0) {
-      throw new Error("--user must be a user id.");
-    }
-    const held = await readPhiSiteUserAddonRoles(pool, { siteId: site.id, userId });
-    if (json) {
-      printJson({ site: site.key, userId, held });
-    } else if (held.length === 0) {
-      console.log(`User ${userId} holds no Add-on roles at ${site.key}.`);
-    } else {
-      for (const entry of held) {
-        console.log(`  ${entry.addonId}  ${entry.role}`);
-      }
-    }
-    return;
-  }
-
-  // No user named: what could be granted here at all, which is what an operator needs before they can
-  // name one.
-  const addons = addonId
-    ? [addonId]
-    : [...new Set(listAddons(configRoot).addons.map((entry) => entry.addonId))];
-  const rows = addons.map((id) => ({ addonId: id, roles: readDeclaredAddonRoles(id) ?? [] }));
-  if (json) {
-    printJson({ site: site.key, addons: rows });
-    return;
-  }
-  for (const row of rows) {
-    console.log(`${row.addonId}: ${row.roles.length === 0 ? "declares no roles" : ""}`);
-    for (const role of row.roles) {
-      const by = "siteAccess" in role.grantableBy
-        ? `siteAccess=${role.grantableBy.siteAccess}`
-        : `role=${role.grantableBy.role}`;
-      // A role a Site access implies is held by everybody with that access, granted or not: the operator
-      // reading this list is about to grant it, and should see who has it already.
-      const implied = role.impliedBy ? `  impliedBy siteAccess=${role.impliedBy.siteAccess}` : "";
-      console.log(`  ${role.name}  grantableBy ${by}${implied}${role.description ? `  -- ${role.description}` : ""}`);
-    }
   }
 }
 
@@ -4457,8 +4329,10 @@ async function main() {
     return;
   }
 
-  if (group === "addon" && command === "role") {
-    await runAddonRoleCommand(flags, json);
+  if (group === "grant") {
+    const result = await runPhisGrantCommand(configRoot, getPool(), command, flags, parsed.lists);
+    if (json) printJson({ ok: true, action: `grant.${command}`, ...result.data });
+    else for (const line of result.lines) console.log(line);
     return;
   }
 

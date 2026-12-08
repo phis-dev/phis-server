@@ -20,7 +20,7 @@ import { listEntitlementListenersOf, listProductListenersOf } from "./commerce-l
 import { getPhisAddonInstalledManifest } from "./installed.ts";
 import { isPhisProductId, splitPhisProductId } from "./product-draft.ts";
 import { PHIS_SITE_ACCESS } from "./contract.ts";
-import type { PhisSiteAccessHolder } from "./role-inclusion.ts";
+import type { PhisSiteAccessHolder } from "./site-access.ts";
 import { getPool } from "@/lib/db";
 import { PHIS_ENTITLEMENT_LIST_MAX } from "@/lib/constants/products";
 import {
@@ -110,6 +110,12 @@ export function buildPhisAddonEntitlementsCapability(input: {
   actorUserId: number | null;
   /** The actor's Site accesses, read once for the request (`buildPhisAddonCapabilities`). */
   readSiteAccess: () => Promise<PhisSiteAccessHolder>;
+  /**
+   * Whether the actor holds at least Editor on this Add-on's own ladder: the staff of the Add-on who act on a
+   * member's behalf inside its staff routes (licence support), besides the Site accesses `accounting` and
+   * `support`. Absent, nobody meets it.
+   */
+  holdsOwnLadderEditor?: () => Promise<boolean>;
   /** True when nobody authenticated and no signature stood in for them -- an unverified hook. */
   unauthenticated?: boolean;
 }): PhisEntitlementsCapabilityV1 {
@@ -230,9 +236,9 @@ export function buildPhisAddonEntitlementsCapability(input: {
         throw new PhisEntitlementError("invalid_input", `${addonId} called entitlements.subjectForUser with a userId that is not a positive whole number.`);
       }
       const holds = actorUserId == null ? null : await input.readSiteAccess();
-      if (!holds || !(holds(PHIS_SITE_ACCESS.accounting) || holds(PHIS_SITE_ACCESS.support))) {
+      if (!holds || !(holds(PHIS_SITE_ACCESS.accounting) || holds(PHIS_SITE_ACCESS.support) || await input.holdsOwnLadderEditor?.() === true)) {
         throw new PhisEntitlementError("forbidden",
-          `${addonId} called entitlements.subjectForUser for a person acting without the Site access accounting or support; another member's subject is for staff acting on their behalf.`,
+          `${addonId} called entitlements.subjectForUser for a person acting without the Site access accounting or support or Editor on ${addonId}; another member's subject is for staff acting on their behalf.`,
         );
       }
       return ensureMemberEntitlementSubject(getPool(), siteId, userId);

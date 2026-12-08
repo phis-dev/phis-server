@@ -7,7 +7,7 @@ import { readPhisCurrentSiteAddresses, readPhisSiteMember, readPhisUserDescripti
 import { ensureThreadFile, listThreadsForUser } from "@/db/threads";
 import { getPool } from "@/lib/db";
 import { PHIS_SITE_ACCESS } from "@/lib/addons/contract";
-import type { PhisSiteAccessHolder } from "@/lib/addons/role-inclusion";
+import type { PhisSiteAccessHolder } from "@/lib/addons/site-access";
 import {
   PHIS_USER_FIELD_ALL_BITS,
   PHIS_USER_FIELD_BITS,
