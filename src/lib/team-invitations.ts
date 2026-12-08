@@ -119,6 +119,7 @@ export async function acceptPhiTeamInvitation(input: {
   const { site } = input;
   const invitation = await findPhiTeamInvitationByTokenHash(site.id, hashPhiTeamInvitationToken(input.token));
   if (!invitation) return { ok: false, status: 404, error: "invitation_unknown" };
+  if (invitation.state === PhiTeamInvitationState.Revoked) return { ok: false, status: 409, error: "invitation_revoked" };
   if (invitation.state !== PhiTeamInvitationState.Sent) return { ok: false, status: 409, error: "invitation_used" };
   if (invitation.expired) return { ok: false, status: 410, error: "invitation_expired" };
   if (invitation.groupRetired) return { ok: false, status: 409, error: "group_retired" };

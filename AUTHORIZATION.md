@@ -338,7 +338,10 @@ States: 1 sent, 2 joined, 3 requested, 4 approved, 5 declined, 6 revoked; an inv
 refused (`410 invitation_expired`) and listed as `expired`. The Team's Manager and the Admin list a Team's
 invitations (`GET /api/site/groups/invitations?groupId=`) and withdraw an open one
 (`DELETE ...?groupId=&id=`). The holder of a link reads what it is about without an account
-(`GET /api/v1/auth/team-invitation?token=`: Team name, level, `open | expired | closed`).
+(`GET /api/v1/auth/team-invitation?token=`, in the form-preview shape: `{ ok: true, status: "open", preview: {
+team } }`, else `{ ok: false, code }` with `invalid_token`, `invitation_unknown`, `expired` or `closed`).
+Acceptance refusals answer `{ ok: false, code, error }`: `invalid_token`, `invitation_unknown`,
+`invitation_expired`, `invitation_used`, `invitation_revoked`, `group_retired`.
 
 ### Support queues
 
@@ -364,8 +367,11 @@ below Editor answers `403 queue_level_too_low`; a ticket out of reach still answ
 
 The routes answer refusals as `403 { error }` (`self`, `not_permitted`, `level_too_high`,
 `manager_is_admins`) or `404 ladder_unknown`, never with what would have been needed. Reads:
-`GET /api/site/grants` (the counting ladders with their duties and what the caller may grant),
-`GET /api/site/grants/holders?ladder=`, `GET /api/site/grants/candidates?ladder=&q=` (Staff of the Site, for a
+`GET /api/site/grants` (the counting ladders with their duties and what the caller may grant; `?locale=`
+translates the duties' label and description from the Add-on's `sourceLocale` through the catalogue),
+`GET /api/site/grants/holders?ladder=` (each row with `self` for the caller's own), `GET /api/site/grants/teams`
+without `groupId` (the Teams in service, `{ id, name, kind }`, for whoever may read Team grants -- a ladder's
+Manager picks a Team from it without the Maintainer's group list), `GET /api/site/grants/candidates?ladder=&q=` (Staff of the Site, for a
 ladder's Manager), `GET /api/site/grants/standing?userId=` and `GET /api/site/grants/teams?groupId=`. Where a
 standing comes from is answered as `PhiUserStanding` ("Accountant through Team Accounting"); user
 administration answers it with a user's record. The operator uses `phis grant show|set|remove|team`.

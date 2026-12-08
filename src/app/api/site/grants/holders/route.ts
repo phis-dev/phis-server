@@ -15,8 +15,8 @@ export const dynamic = "force-dynamic";
 
 /**
  * Everybody who stands on one ladder (`?ladder=`), for its grant page: `{ ladder, holders: [{ userId,
- * displayName, level, duties, origins }] }`, the effective level and duties (own grant and Teams folded) and
- * each origin (`PhiGrantOrigin` with what it gives). The Admin, who holds every ladder, is not listed unless
+ * displayName, level, duties, origins, self }] }`, the effective level and duties (own grant and Teams folded) and
+ * each origin (`PhiGrantOrigin` with what it gives); `self` marks the caller's own row. The Admin, who holds every ladder, is not listed unless
  * granted. For the Admin, a Maintainer and the ladder's Manager.
  */
 export async function GET(request: NextRequest) {
@@ -51,7 +51,11 @@ export async function GET(request: NextRequest) {
     ladder: ladder.ladder,
     holders: [...byUser.values()].map((holder) => {
       const combined = combinePhiLadderStandings(holder.origins);
-      return { ...holder, level: combined.level, duties: combined.duties & ladder.dutyMask };
+      // `self`: the caller's own row, which no grant surface offers to change (nobody grants themselves).
+      return {
+        ...holder, level: combined.level, duties: combined.duties & ladder.dutyMask,
+        self: holder.userId === context.session.userId,
+      };
     }),
   });
 }

@@ -8,23 +8,25 @@ import { hashPhiTeamInvitationToken, readPhiTeamInvitationToken } from "@/lib/te
 export const dynamic = "force-dynamic";
 
 /**
- * What an invitation link is about, for the page that accepts it (`/team-invitation?token=`): `{ invitation:
- * { groupName, level, state: "open" | "expired" | "closed", expiresAt } }`. Only the holder of the link asks
- * it, and it says nothing about any account. `404 invitation_unknown` for a token that is no invitation here.
+ * What an invitation link is about, for the page that accepts it (`/team-invitation?token=`), in the shape the
+ * site UI's form preview reads: `{ ok: true, status: "open", preview: { team } }` while it can be accepted, else
+ * `{ ok: false, code, error }` -- `invalid_token` (400), `invitation_unknown` (404), `expired` (410), `closed`
+ * (409: accepted, decided, revoked, or its Team retired). Only the holder of the link asks it, and it says
+ * nothing about any account.
  */
 export async function GET(request: NextRequest) {
   const guardError = await guardApiV1(request, { requireInternalToken: true });
   if (guardError) return guardError;
   const site = await requireSiteFromRequest(request);
   if (!site) return NextResponse.json({ error: "Missing site context." }, { status: 400 });
+  const refuse = (code: string, status: number, error: string) => NextResponse.json({ ok: false, code, error }, { status });
   const token = readPhiTeamInvitationToken(request.nextUrl.searchParams.get("token"));
-  if (!token) return NextResponse.json({ error: "invalid_token" }, { status: 400 });
+  if (!token) return refuse("invalid_token", 400, "The invitation link is invalid.");
   const invitation = await findPhiTeamInvitationByTokenHash(site.id, hashPhiTeamInvitationToken(token));
-  if (!invitation) return NextResponse.json({ error: "invitation_unknown" }, { status: 404 });
-  const state = invitation.state !== PhiTeamInvitationState.Sent || invitation.groupRetired
-    ? "closed"
-    : invitation.expired ? "expired" : "open";
-  return NextResponse.json({
-    invitation: { groupName: invitation.groupName, level: invitation.level, state, expiresAt: invitation.expiresAt },
-  });
+  if (!invitation) return refuse("invitation_unknown", 404, "The invitation link is invalid.");
+  if (invitation.state !== PhiTeamInvitationState.Sent || invitation.groupRetired) {
+    return refuse("closed", 409, "This invitation can no longer be accepted.");
+  }
+  if (invitation.expired) return refuse("expired", 410, "This invitation has expired.");
+  return NextResponse.json({ ok: true, status: "open", preview: { team: invitation.groupName } });
 }

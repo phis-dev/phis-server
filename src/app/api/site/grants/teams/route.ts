@@ -3,7 +3,7 @@ import { NextResponse, type NextRequest } from "next/server";
 import { readPhiTeamGrants } from "@phis/contracts/levels";
 
 import { decidePhiTeamGrants, isPhiLadderManager, isPhiSiteAdmin, phiKnownLadders } from "@/lib/addons/ladders";
-import { listPhiTeamMemberUserIds, loadPhiTeamGrants, writePhiTeamGrants } from "@/db/ladder-grants.mts";
+import { listPhiTeamMemberUserIds, listPhiTeams, loadPhiTeamGrants, writePhiTeamGrants } from "@/db/ladder-grants.mts";
 import { phiGrantRefusalResponse, requirePhiGrantContext, requirePhiTeam } from "@/lib/grants-api";
 import { canPhiViewerAccess, PHI_ACCESS_SITE_MAINTENANCE } from "@/lib/authorization";
 import { getPool, withTransaction } from "@/lib/db";
@@ -17,7 +17,8 @@ export const dynamic = "force-dynamic";
  * ladder, a highest level up to Editor and duties each with the Team level that holds it.
  *
  * `GET ?groupId=` reads it: the Admin, a Maintainer, and anybody who manages a ladder that counts here (they
- * hand out Team grants on it). `PUT` with the whole `PhiTeamGrants` replaces it: Core roles are the Admin's
+ * hand out Team grants on it). `GET` without `groupId` answers the same people the Teams to choose from,
+ * `{ teams: [{ id, name, kind: 1 }] }` -- Teams in service, by name, nothing about their members. `PUT` with the whole `PhiTeamGrants` replaces it: Core roles are the Admin's
  * alone, a ladder's entry the Admin's or that ladder's Manager's, and nobody changes a Team they stand in
  * (`decidePhiTeamGrants`). Only a group of kind Team carries grants (409 `not_a_team`). Every member's
  * authorization revision moves with a change. Answers `{ team: PhiTeamGrants }` as stored afterwards.
@@ -25,12 +26,16 @@ export const dynamic = "force-dynamic";
 export async function GET(request: NextRequest) {
   const { error, context } = await requirePhiGrantContext(request);
   if (error) return error;
-  const groupId = parseStrictPositiveInt(request.nextUrl.searchParams.get("groupId"));
-  if (!groupId) return NextResponse.json({ error: "groupId is required." }, { status: 400 });
+  const rawGroupId = request.nextUrl.searchParams.get("groupId");
+  const groupId = rawGroupId === null ? null : parseStrictPositiveInt(rawGroupId);
+  if (rawGroupId !== null && !groupId) return NextResponse.json({ error: "groupId must be a group id." }, { status: 400 });
   const mayRead = isPhiSiteAdmin(context.subject)
     || canPhiViewerAccess(context.subject, PHI_ACCESS_SITE_MAINTENANCE)
     || [...context.ladders.values()].some((ladder) => isPhiLadderManager(context.subject, ladder.ladder));
   if (!mayRead) return phiGrantRefusalResponse("not_permitted");
+  // Without a group: the Teams to choose from, for whoever may read a Team's grants -- a ladder's Manager has
+  // no other way to the Site's Teams (`/api/site/groups?scope=site` is Maintainer and Admin).
+  if (groupId === null) return NextResponse.json({ teams: await listPhiTeams(getPool(), context.site.id) });
   const team = await requirePhiTeam(context.site.id, groupId);
   if (team.error) return team.error;
   return NextResponse.json({ team: await loadPhiTeamGrants(getPool(), context.site.id, groupId) });

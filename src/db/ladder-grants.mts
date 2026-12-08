@@ -321,6 +321,17 @@ export async function loadPhiGroupKind(db: Queryable, siteId: number, groupId: n
   return row ? { id: row.id, name: row.name, kind: row.kind, retired: row.retired_at !== null } : null;
 }
 
+/** The Site's Teams in service, by name: what a ladder's Manager picks a Team from for a Team grant. */
+export async function listPhiTeams(db: Queryable, siteId: number) {
+  const { rows } = await db.query<{ id: number; name: string }>(
+    `SELECT id, name FROM phis.site_groups
+     WHERE site_id = $1 AND kind = ${TEAM_KIND} AND retired_at IS NULL
+     ORDER BY LOWER(name), id`,
+    [siteId],
+  );
+  return rows.map((row) => ({ id: row.id, name: row.name, kind: TEAM_KIND }));
+}
+
 /** Everything one Team carries, as `PhiTeamGrants` (an empty grant for a group that carries nothing). */
 export async function loadPhiTeamGrants(db: Queryable, siteId: number, groupId: number): Promise<PhiTeamGrants> {
   const [roles, ladders, duties] = await Promise.all([

@@ -249,7 +249,7 @@ describe.skipIf(!configured)("groups by kind, candidates and Team invitations on
       const email = fresh();
       expect((await call(invite, people.teamManager, "/x", { method: "POST", body: { groupId: team, email, level: Author } })).body).toEqual({ status: "sent" });
       const token = tokenOf();
-      expect((await call(invitationInfo, 0, `/x?token=${token}`)).body.invitation).toMatchObject({ groupName: "Operations", level: Author, state: "open" });
+      expect((await call(invitationInfo, 0, `/x?token=${token}`)).body).toEqual({ ok: true, status: "open", preview: { team: "Operations" } });
       state.notify = [];
       expect((await call(accept, 0, "/x", { method: "POST", body: { token } })).body).toEqual({ outcome: "joined", groupId: team });
       const { rows } = await pool.query<{ user_id: number }>(`SELECT user_id FROM phis.user_emails WHERE email_normalized = $1`, [email]);
@@ -260,7 +260,8 @@ describe.skipIf(!configured)("groups by kind, candidates and Team invitations on
       expect(claim.rows[0]!.role_flags).toBe(PhiBaseRole.Staff);
       expect(state.notify.map((entry) => entry.occasion)).toEqual(["password_reset"]);
       expect((await call(accept, 0, "/x", { method: "POST", body: { token } })).body.error).toBe("invitation_used");
-      expect((await call(invitationInfo, 0, `/x?token=${token}`)).body.invitation.state).toBe("closed");
+      expect((await call(invitationInfo, 0, `/x?token=${token}`))).toMatchObject({ status: 409, body: { ok: false, code: "closed" } });
+      expect((await call(accept, 0, "/x", { method: "POST", body: { token } })).body).toMatchObject({ ok: false, code: "invitation_used" });
     });
 
     it("lets an existing Staff account join, keeps an existing member's level, and refuses an expired link", async () => {
@@ -275,8 +276,12 @@ describe.skipIf(!configured)("groups by kind, candidates and Team invitations on
       await call(invite, people.admin, "/x", { method: "POST", body: { groupId: team, email: fresh(), level: Member } });
       const expired = tokenOf();
       await pool.query(`UPDATE phis.site_team_invitations SET expires_at = NOW() - INTERVAL '1 minute' WHERE group_id = $1 AND state = 1`, [team]);
-      expect((await call(accept, 0, "/x", { method: "POST", body: { token: expired } })).status).toBe(410);
-      expect((await call(accept, 0, "/x", { method: "POST", body: { token: "0".repeat(64) } })).status).toBe(404);
+      expect((await call(accept, 0, "/x", { method: "POST", body: { token: expired } }))).toMatchObject({ status: 410, body: { code: "invitation_expired" } });
+      expect((await call(invitationInfo, 0, `/x?token=${expired}`))).toMatchObject({ status: 410, body: { ok: false, code: "expired" } });
+      expect((await call(accept, 0, "/x", { method: "POST", body: { token: "0".repeat(64) } }))).toMatchObject({ status: 404, body: { code: "invitation_unknown" } });
+      expect((await call(invitationInfo, 0, `/x?token=${"0".repeat(64)}`)).body).toMatchObject({ ok: false, code: "invitation_unknown" });
+      expect((await call(invitationInfo, 0, "/x?token=nope")).body).toMatchObject({ ok: false, code: "invalid_token" });
+      expect((await call(accept, 0, "/x", { method: "POST", body: { token: "nope" } })).body).toMatchObject({ ok: false, code: "invalid_token" });
     });
 
     it("turns a customer's acceptance into a request the Maintainer decides, never the person themselves", async () => {
@@ -306,11 +311,13 @@ describe.skipIf(!configured)("groups by kind, candidates and Team invitations on
 
     it("withdraws an open invitation, only of the Team named", async () => {
       await call(invite, people.teamManager, "/x", { method: "POST", body: { groupId: team, email: fresh(), level: Member } });
+      const token = tokenOf();
       const listed = (await call(invitations, people.teamManager, `/x?groupId=${team}`)).body.invitations;
       const open = listed.find((entry: { state: string }) => entry.state === "sent");
       expect((await call(revokeInvitation, people.teamManager, `/x?groupId=${company}&id=${open.id}`, { method: "DELETE" })).status).toBe(403);
       expect((await call(revokeInvitation, people.teamManager, `/x?groupId=${team}&id=${open.id}`, { method: "DELETE" })).body).toEqual({ id: open.id, state: "revoked" });
       expect((await call(revokeInvitation, people.teamManager, `/x?groupId=${team}&id=${open.id}`, { method: "DELETE" })).status).toBe(409);
+      expect((await call(accept, 0, "/x", { method: "POST", body: { token } }))).toMatchObject({ status: 409, body: { code: "invitation_revoked" } });
     });
   });
 });
