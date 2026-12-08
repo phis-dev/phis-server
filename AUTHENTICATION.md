@@ -168,6 +168,15 @@ a provider kind is permitted. Core derives the fixed issuer/discovery rules for 
 arbitrary browser-supplied issuer URLs are not trusted configuration. Microsoft configuration uses the
 Microsoft name and an explicit `common`, `organizations`, `consumers`, or concrete-tenant policy.
 
+Microsoft sends no `email_verified`, so Core decides itself whether its email is verified
+(`isMicrosoftEmailVerified`, `src/lib/site-auth/provider-flow.ts`): a personal account (consumer tenant
+`9188040d-6c67-4c5b-b112-36a304b66dad`) is, because Microsoft confirms that address when the account is
+made; a work account only with the claim `xms_edov` true, Microsoft's statement that the tenant owns the
+email's domain. A tenant admin can set any address on a user, so a work account's email is never trusted
+on its own (the "nOAuth" takeover). `xms_edov` is an optional claim: add it to the ID token under the app
+registration's Token configuration, or work accounts can neither register nor link by email and sign in
+only where their identity is linked already.
+
 An installation's provider settings are written in one place, `buildAuthInstallationConfig`
 (`src/lib/site-auth/installation-catalog.ts`), which both the create and the update route go through
 and which the Admin Form reaches through those routes. The settings are the requested `scopes`, the

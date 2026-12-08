@@ -108,6 +108,19 @@ function validateMicrosoftClaims(
   return tenant === "common";
 }
 
+/**
+ * Whether Microsoft vouches for the token's email. It sends no `email_verified`. A personal account (the
+ * consumer tenant) signs in with an address Microsoft confirmed when the account was made. In a work
+ * tenant an admin can set any address on a user, so there the email counts only with `xms_edov`,
+ * Microsoft's statement that the tenant owns the address's domain -- an optional claim the app
+ * registration has to ask for (AUTHENTICATION.md). Without it a work account signs in only where it is
+ * linked already.
+ */
+export function isMicrosoftEmailVerified(claims: Record<string, unknown>) {
+  const tenantId = typeof claims.tid === "string" ? claims.tid.toLowerCase() : "";
+  return tenantId === PHI_MICROSOFT_CONSUMER_TENANT_ID || isTrue(claims.xms_edov);
+}
+
 /*
  * What a login asks for when the installation names no scopes. Apple knows `name` and `email` beside
  * `openid` and no `profile`; its name arrives only once, in the first callback's form body, so it is
@@ -375,7 +388,9 @@ export async function completeProviderAuthentication(input: {
       subject: claims.sub,
       providerKey: installation.providerKey,
       email: typeof claims.email === "string" ? claims.email.trim().toLowerCase() : null,
-      emailVerified: isTrue(claims.email_verified),
+      emailVerified: input.methodKey === "microsoft"
+        ? isMicrosoftEmailVerified(claims as Record<string, unknown>)
+        : isTrue(claims.email_verified),
     };
   }
 
