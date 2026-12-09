@@ -1,3 +1,14 @@
+phis (0.13.1-1) unstable; urgency=medium
+
+  * Translation lists sort by a whitelisted key and carry each message's
+    last use date.
+  * An Add-on's translation without a context of its own is stored under
+    the bare Add-on id, without a trailing colon.
+  * Editor entry lists (news, blog) sort by title, author, category,
+    published and expires.
+
+ -- Marius Schumacher <marius.schumacher@phisys.com>  Wed, 09 Dec 2026 21:45:00 +0000
+
 phis (0.13.0-1) unstable; urgency=medium
 
   * Built on @phis/contracts 0.13. Add-on manifests need a name; an Add-on
