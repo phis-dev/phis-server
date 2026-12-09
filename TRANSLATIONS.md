@@ -655,7 +655,7 @@ Translations before anybody reads them, and with no provider at all. Four kinds 
   the Markdown Widget, unit by unit, through `/api/v1/tr` with the product's `sourceLocale`.
 - **An Add-on's words** (`translations:v1`, SERVER_ADDONS.md): what an Add-on keeps in its tables and a visitor
   reads, recorded by the Add-on on save under `<addonId>: <context>` (`@phis/shop: listing hint`), the
-  context built by Core as for another application's strings in the global store. One message per text, so a
+  context built by Core as for another application's strings in the global store (an Add-on that names no context is stored under the bare `<addonId>`). One message per text, so a
   hint twenty listings carry is translated once. Read with the Add-on's `translate`, which fills what is
   missing as a Widget's words are filled and never records a text itself.
 - **A billing renderer's words** (`@phis/server/service/billing-renderer`, PAYMENTS.md, rendered documents):

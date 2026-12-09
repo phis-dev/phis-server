@@ -31,9 +31,17 @@ describe("translations capability", () => {
     expect(state.ensure).toHaveBeenCalledTimes(1);
   });
 
+  it("records under the bare Add-on id when the Add-on names no context", async () => {
+    for (const context of ["", "   ", undefined]) {
+      state.ensure.mockClear();
+      await capability().record({ context: context as string, texts: ["x"] });
+      expect(state.ensure, String(context)).toHaveBeenCalledWith(7, ["x"], "@acme/shop");
+    }
+  });
+
   it("refuses a record from an unverified hook, a context that is not a word of the Add-on's, and too much", async () => {
     await expect(capability(true).record({ context: "listing hint", texts: ["x"] })).rejects.toThrow(/unverified hook/);
-    for (const context of ["", " padded", "[html]", "x".repeat(65), "line\nbreak", 7]) {
+    for (const context of [" padded", "[html]", "x".repeat(65), "line\nbreak", 7]) {
       await expect(capability().record({ context: context as string, texts: ["x"] }), String(context)).rejects.toThrow(/context/);
     }
     await expect(capability().record({ context: "hint", texts: Array.from({ length: 201 }, () => "x") })).rejects.toThrow(/at most 200/);

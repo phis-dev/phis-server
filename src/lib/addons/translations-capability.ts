@@ -9,6 +9,7 @@ import {
 } from "@phis/contracts/addon";
 
 import { resolvePhiLocaleBase, resolvePhiLocaleCapability } from "@/lib/locale";
+import { buildAddonTranslationContext } from "@/lib/translation-context";
 import { trackTranslationStandIns, translateSiteTextsWithCache } from "@/lib/translations";
 import { ensureSiteMessageIds } from "@/db/translations";
 
@@ -16,7 +17,7 @@ import { ensureSiteMessageIds } from "@/db/translations";
  * `translations:v1` for one request (SERVER_ADDONS.md, translations:v1): an Add-on's own words as source
  * texts of the Site's translation store, and read back in a reader's language.
  *
- * The Site and the Add-on are closed over. The stored context is built here -- `<addonId>: <context>` --
+ * The Site and the Add-on are closed over. The stored context is built here -- `<addonId>: <context>` (`<addonId>` alone without one) --
  * and never taken from the caller, which is the rule the global store applies to another application's
  * strings (TRANSLATIONS.md, "Somebody else's strings in the global store"): whatever an Add-on sends, its
  * texts begin with its own name and cannot land in a register of the platform's or of another Add-on.
@@ -46,19 +47,25 @@ export function buildPhisAddonTranslationsCapability(input: {
 
   /** The stored context: the Add-on's name in front of its own word, checked as a key is. */
   const readContext = (context: unknown) => {
+    if (context === undefined || context === null || (typeof context === "string" && context.trim() === "")) {
+      return buildAddonTranslationContext(addonId);
+    }
     if (
       typeof context !== "string" ||
       context.trim() !== context ||
-      context === "" ||
       context.length > PHIS_ADDON_TRANSLATION_CONTEXT_MAX ||
       context.startsWith("[") ||
       /[\u0000-\u001f]/u.test(context)
     ) {
       throw new PhisAddonTranslationsError(
-        `context is the Add-on's own word for its texts, 1 to ${PHIS_ADDON_TRANSLATION_CONTEXT_MAX} characters without a leading [ or surrounding spaces.`,
+        `context is the Add-on's own word for its texts, at most ${PHIS_ADDON_TRANSLATION_CONTEXT_MAX} characters without a leading [ or surrounding spaces, or none.`,
       );
     }
-    return `${addonId}: ${context}`;
+    try {
+      return buildAddonTranslationContext(addonId, context);
+    } catch (error) {
+      throw new PhisAddonTranslationsError(error instanceof Error ? error.message : "context is refused.");
+    }
   };
 
   const readTexts = (texts: unknown) => {

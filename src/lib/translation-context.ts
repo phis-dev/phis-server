@@ -67,3 +67,24 @@ export function hasTranslationContextFlag(
 ) {
   return parseTranslationContext(input).flags.includes(flag);
 }
+
+/** The longest stored translation context, in characters. */
+export const TRANSLATION_CONTEXT_MAX_LENGTH = 128;
+
+/**
+ * The stored context of an Add-on's words: `<addonId>: <context>`, or just `<addonId>` when the Add-on names
+ * no context (undefined, null, empty or whitespace only). The one place Core builds it (`translations:v1`,
+ * a billing renderer's words). A context opening with `[` is refused (it would read as a flag envelope), and
+ * the length limit is checked against the final string.
+ */
+export function buildAddonTranslationContext(addonId: string, context?: string | null) {
+  const word = context?.trim() ?? "";
+  if (word.startsWith("[")) {
+    throw new Error("An Add-on's translation context must not start with [.");
+  }
+  const stored = word === "" ? addonId : `${addonId}: ${word}`;
+  if (stored.length > TRANSLATION_CONTEXT_MAX_LENGTH) {
+    throw new Error(`Translation context exceeds ${TRANSLATION_CONTEXT_MAX_LENGTH} characters.`);
+  }
+  return stored;
+}

@@ -5,6 +5,7 @@ import {
   phisBillingRendererTextContext, type PhisBillingRenderBranding, type PhisBillingRendererProbe,
 } from "@phis/contracts/billing-renderer";
 
+import { buildAddonTranslationContext } from "../translation-context.ts";
 import { isPhiSameWrittenLanguage, resolvePhiLocaleCapability } from "../locale.ts";
 
 /**
@@ -109,7 +110,7 @@ export function groupPhisBillingRendererTexts(probe: Pick<PhisBillingRendererPro
 
 /** The stored context a renderer's word is kept under in the Site's translation store, as `translations:v1` builds it. */
 export function phisBillingRendererTextsContext(addonId: string, context: string = phisBillingRendererTextContext()): string {
-  return `${addonId}: ${context}`;
+  return buildAddonTranslationContext(addonId, context);
 }
 
 /**

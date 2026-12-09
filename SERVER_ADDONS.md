@@ -2384,9 +2384,9 @@ Page's words are, by the same people, the same files and the same provider. `rec
   external path under `[extern]<addonId>: <context>`. A translation held on the recorded message wins either
   way. Give `record` and `translate` the same language.
 - **Whose words.** The Site's, so the Site store (`tr_site_msg`). Core keeps
-  them under `<addonId>: <context>`: `context` is the Add-on's own natural-language word for what the texts
+  them under `<addonId>: <context>` (`<addonId>` alone when it names none): `context` is the Add-on's own natural-language word for what the texts
   are (`listing hint`, at most `PHIS_ADDON_TRANSLATION_CONTEXT_MAX` characters, no leading `[`, never an id or
-  an address), and Core puts the Add-on's id in front -- the rule the global store applies to another
+  an address; optional, and left out, empty or blank it is stored as the bare `<addonId>`), and Core puts the Add-on's id in front, the whole at most 128 characters, -- the rule the global store applies to another
   application's strings (TRANSLATIONS.md, "Somebody else's strings in the global store"): the stored context
   is Core's construction, so an Add-on's texts cannot land in a register of the platform's or of another
   Add-on, and the translator reads whose they are. The same text under the same context is one message
