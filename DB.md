@@ -1272,6 +1272,11 @@ Contract:
   `published_revision_id` and merges nothing; a Modules publish moves only `published_modules_revision_id`
   and runs the materializers (Media availability, thread kinds, Module seeds) in its transaction. A
   structure publish runs none of them, because a structure decides nothing about Modules.
+- The revision history lists the two apart: `GET /api/site/cms/revisions` takes `kind=area` for the structure
+  revisions (rows without the Modules flag, marked against the structure pointers) and `kind=modules` for the
+  Module selections (rows with the flag, marked against the Module pointers). Every row names its `kind`.
+  Restore and delete take the same `kind` and refuse a row of the other half as not found; a restored
+  Modules revision becomes the Module draft, a restored structure revision the structure draft.
 - Saving or publishing Modules never creates, changes or freezes a structure revision: an Area that never
   stored a structure keeps resolving to its code-owned shell however often its Modules are published.
 - The pointers carry no foreign key, like every other scope pointer: a revision row belongs to its scope

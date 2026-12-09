@@ -7,13 +7,13 @@ import { isLiveScopeRevision, type ResolvedRevisionScope } from "./site-revision
 
 const area = {
   kind: "area",
+  part: "structure",
   areaMask: 1,
   sourcePreset: {} as never,
   scopeId: 3,
   publishedRevisionId: 10,
   workingDraftRevisionId: 11,
-  workingModuleDraftRevisionId: 12,
-  publishedModulesRevisionId: 13,
+  otherPartRevisionIds: [13, 12],
 } satisfies ResolvedRevisionScope;
 
 describe("which revisions history may not delete", () => {

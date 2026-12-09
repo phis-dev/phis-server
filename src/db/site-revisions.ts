@@ -46,6 +46,11 @@ export type SiteRevisionScopeInput =
       sourcePreset: SiteRevisionPresetIdentity;
     }
   | {
+      /** An Area's Module selection: the Modules half of the Area's history, kept apart from its structure. */
+      kind: "modules";
+      areaMask: number;
+    }
+  | {
       kind: "page";
       areaMask: number;
       address: SiteRevisionPageAddress;
@@ -59,24 +64,25 @@ export type SiteRevisionScopeInput =
       key?: string | null;
     };
 
+/**
+ * What a history row or scope is of. `modules` is the Module-selection half of an Area, stored beside the
+ * Area's structure revisions in the same table and told apart by a flag; every other kind is its own table.
+ */
+export type SiteRevisionListKind = SiteRevisionKind | "modules";
+
 export type SiteRevisionScopeSummary = {
-  kind: SiteRevisionKind;
+  kind: SiteRevisionListKind;
   area: string;
   path: string | null;
   navKey: string | null;
   themeKey: string | null;
   publishedRevisionId: number | null;
   workingDraftRevisionId: number | null;
-  /**
-   * The Area's second Working Draft -- its Module selection, saved apart from its structure. Null for
-   * every other scope kind, which has only ever had one draft to begin with.
-   */
-  workingModuleDraftRevisionId: number | null;
-  /** The Area's published Module selection; null for every other scope kind. */
-  publishedModulesRevisionId: number | null;
 };
 
 export type SiteRevisionHistoryRow = {
+  /** `modules` for an Area's Module-selection revision, `area` for its structure, else the scope kind. */
+  kind: SiteRevisionListKind;
   revisionId: number;
   createdAt: string;
   createdByUserId: number | null;
@@ -121,8 +127,6 @@ function buildScopeSummary(
   pointers: {
     publishedRevisionId: number | null;
     workingDraftRevisionId: number | null;
-    workingModuleDraftRevisionId?: number | null;
-    publishedModulesRevisionId?: number | null;
   },
 ): SiteRevisionScopeSummary {
   if (input.kind === "navigation") {
@@ -135,8 +139,6 @@ function buildScopeSummary(
       themeKey: null,
       publishedRevisionId: pointers.publishedRevisionId,
       workingDraftRevisionId: pointers.workingDraftRevisionId,
-      workingModuleDraftRevisionId: null,
-      publishedModulesRevisionId: null,
     };
   }
 
@@ -149,8 +151,6 @@ function buildScopeSummary(
       themeKey: normalizeSiteThemeScopeKey(input.key),
       publishedRevisionId: pointers.publishedRevisionId,
       workingDraftRevisionId: pointers.workingDraftRevisionId,
-      workingModuleDraftRevisionId: null,
-      publishedModulesRevisionId: null,
     };
   }
 
@@ -165,9 +165,6 @@ function buildScopeSummary(
     themeKey: null,
     publishedRevisionId: pointers.publishedRevisionId,
     workingDraftRevisionId: pointers.workingDraftRevisionId,
-    // Only an "area" scope ever has these: a Page has no Modules of its own to select.
-    workingModuleDraftRevisionId: input.kind === "area" ? pointers.workingModuleDraftRevisionId ?? null : null,
-    publishedModulesRevisionId: input.kind === "area" ? pointers.publishedModulesRevisionId ?? null : null,
   };
 }
 
@@ -185,11 +182,10 @@ function mapRevisionRows(
     saved_by_label: string | null;
     tree_json: Record<string, unknown> | null;
   }>,
+  kind: SiteRevisionListKind,
   scope: {
     publishedRevisionId: number | null;
     workingDraftRevisionId: number | null;
-    workingModuleDraftRevisionId?: number | null;
-    publishedModulesRevisionId?: number | null;
   },
 ): SiteRevisionHistoryRow[] {
   return rows.map((row) => {
@@ -207,6 +203,7 @@ function mapRevisionRows(
         }
       : null;
     return {
+      kind,
       revisionId: row.id,
       createdAt: row.created_at,
       createdByUserId: row.created_by_user_id,
@@ -218,23 +215,29 @@ function mapRevisionRows(
         ? row.meta_json
         : {},
       sourceRevisionId: row.source_revision_id,
-      // An Area publishes its structure and its Module selection apart, so either pointer makes a row
-      // the published one of its half. A Modules revision carries no `sourcePreset`, so it reads null.
-      isPublished: scope.publishedRevisionId === row.id || scope.publishedModulesRevisionId === row.id,
-      // An Area keeps two Working Drafts open at once -- structure and Modules -- so a row is a
-      // Working Draft if it is either one, not only the first.
-      isWorkingDraft:
-        scope.workingDraftRevisionId === row.id || scope.workingModuleDraftRevisionId === row.id,
+      // An Area publishes its structure and its Module selection apart, so each kind reads only its own
+      // pointer pair. A Modules revision carries no `sourcePreset`, so it reads null.
+      isPublished: scope.publishedRevisionId === row.id,
+      isWorkingDraft: scope.workingDraftRevisionId === row.id,
       isDeleted: hasPhiFlag(row.flags, PhiCmsRevisionFlags.Deleted),
       sourcePreset,
     };
   });
 }
 
+/** Which half of an Area's history a scope reads: its structure revisions or its Module selections. */
+type AreaRevisionPart = "structure" | "modules";
+
+/** The condition that keeps one half of an Area's revision rows; the half is the Modules flag. */
+function areaPartSql(alias: string, part: AreaRevisionPart) {
+  return `(${alias}.flags & ${PhiCmsAreaRevisionFlags.Modules}) ${part === "modules" ? "<>" : "="} 0`;
+}
+
 async function listRevisionRowsWithDb(
   db: DbQueryable,
   table: SiteRevisionTable,
   scopeId: number,
+  part: AreaRevisionPart | null,
 ) {
   const { rows } = await db.query<{
     id: number;
@@ -291,7 +294,7 @@ async function listRevisionRowsWithDb(
        ON saved_account.id = saved.user_id
      LEFT JOIN phis.user_profiles saved_profile
        ON saved_profile.user_id = saved.user_id
-     WHERE revision.${table.scopeColumn} = $1
+     WHERE revision.${table.scopeColumn} = $1${part ? ` AND ${areaPartSql("revision", part)}` : ""}
      ORDER BY revision.created_at DESC, revision.id DESC`,
     [scopeId],
   );
@@ -382,13 +385,15 @@ async function getPageScopeWithDb(
 export type ResolvedRevisionScope =
   | {
       kind: "area";
+      /** The half of the Area the request is about; the two pointers below are that half's own. */
+      part: AreaRevisionPart;
       areaMask: number;
-      sourcePreset: SiteRevisionPresetIdentity;
+      sourcePreset: SiteRevisionPresetIdentity | null;
       scopeId: number | null;
       publishedRevisionId: number | null;
       workingDraftRevisionId: number | null;
-      workingModuleDraftRevisionId: number | null;
-      publishedModulesRevisionId: number | null;
+      /** The other half's pointers: they stay live whichever half a delete is about. */
+      otherPartRevisionIds: readonly (number | null)[];
     }
   | {
       kind: "page";
@@ -425,17 +430,20 @@ async function resolveRevisionScopeWithDb(
   options?: { forUpdate?: boolean },
 ): Promise<ResolvedRevisionScope> {
   const forUpdate = options?.forUpdate ?? false;
-  if (input.kind === "area") {
+  if (input.kind === "area" || input.kind === "modules") {
     const scope = await getAreaScopeWithDb(db, siteId, input.areaMask, forUpdate);
+    const structure = [scope?.publishedRevisionId ?? null, scope?.workingDraftRevisionId ?? null] as const;
+    const modules = [scope?.publishedModulesRevisionId ?? null, scope?.workingModuleDraftRevisionId ?? null] as const;
+    const own = input.kind === "modules" ? modules : structure;
     return {
       kind: "area",
+      part: input.kind === "modules" ? "modules" : "structure",
       areaMask: input.areaMask,
-      sourcePreset: input.sourcePreset,
+      sourcePreset: input.kind === "area" ? input.sourcePreset : null,
       scopeId: scope?.id ?? null,
-      publishedRevisionId: scope?.publishedRevisionId ?? null,
-      workingDraftRevisionId: scope?.workingDraftRevisionId ?? null,
-      workingModuleDraftRevisionId: scope?.workingModuleDraftRevisionId ?? null,
-      publishedModulesRevisionId: scope?.publishedModulesRevisionId ?? null,
+      publishedRevisionId: own[0],
+      workingDraftRevisionId: own[1],
+      otherPartRevisionIds: input.kind === "modules" ? structure : modules,
     };
   }
 
@@ -565,6 +573,31 @@ async function deleteScopeRevisionsWithDb(
   return removed.deletedCount;
 }
 
+/**
+ * An Area's history is two lists in one table. A delete that names a row of the other half is refused as
+ * not found, so a structure list never removes a Module selection nor the other way round.
+ */
+async function assertRevisionsOfAreaPartWithDb(
+  db: DbQueryable,
+  scope: ResolvedRevisionScope & { scopeId: number },
+  revisionIds: readonly number[],
+) {
+  if (scope.kind !== "area") {
+    return;
+  }
+  const { rows } = await db.query<{ count: string }>(
+    `SELECT COUNT(*)::text AS count
+     FROM phis.site_area_revisions revision
+     WHERE revision.area_scope_id = $1
+       AND revision.id = ANY($2::int[])
+       AND ${areaPartSql("revision", scope.part)}`,
+    [scope.scopeId, revisionIds],
+  );
+  if (Number(rows[0]?.count ?? 0) !== revisionIds.length) {
+    throw new SiteRevisionNotFoundError("One or more revisions were not found for the requested scope.");
+  }
+}
+
 export async function listSiteRevisionHistory(
   siteId: number,
   input: SiteRevisionScopeInput,
@@ -578,8 +611,6 @@ export async function listSiteRevisionHistory(
   const scopeSummary = buildScopeSummary(input, {
     publishedRevisionId: scope.publishedRevisionId,
     workingDraftRevisionId: scope.workingDraftRevisionId,
-    workingModuleDraftRevisionId: scope.kind === "area" ? scope.workingModuleDraftRevisionId : null,
-    publishedModulesRevisionId: scope.kind === "area" ? scope.publishedModulesRevisionId : null,
   });
 
   if (!scope.scopeId) {
@@ -589,10 +620,15 @@ export async function listSiteRevisionHistory(
     };
   }
 
-  const rows = await listRevisionRowsWithDb(db, SITE_REVISION_TABLES[scope.kind], scope.scopeId);
+  const rows = await listRevisionRowsWithDb(
+    db,
+    SITE_REVISION_TABLES[scope.kind],
+    scope.scopeId,
+    scope.kind === "area" ? scope.part : null,
+  );
   return {
     scope: scopeSummary,
-    rows: mapRevisionRows(rows, scope),
+    rows: mapRevisionRows(rows, input.kind, scope),
   };
 }
 
@@ -606,10 +642,7 @@ export function isLiveScopeRevision(scope: ResolvedRevisionScope, revisionId: nu
   return (
     scope.publishedRevisionId === revisionId ||
     scope.workingDraftRevisionId === revisionId ||
-    (scope.kind === "area" && (
-      scope.workingModuleDraftRevisionId === revisionId ||
-      scope.publishedModulesRevisionId === revisionId
-    ))
+    (scope.kind === "area" && scope.otherPartRevisionIds.includes(revisionId))
   );
 }
 
@@ -643,7 +676,12 @@ export async function restoreSiteRevision(
     const keepsDraftMeta = scope.kind === "area" || scope.kind === "page";
     // An Area's Modules revision is restored into its Module draft, a structure revision into its
     // structure draft: each half is restored where it is edited, and never into the other.
-    const restoresModules = scope.kind === "area" && hasPhiFlag(revision.flags, PhiCmsAreaRevisionFlags.Modules);
+    const restoresModules = scope.kind === "area" && scope.part === "modules";
+    if (scope.kind === "area" && hasPhiFlag(revision.flags, PhiCmsAreaRevisionFlags.Modules) !== restoresModules) {
+      throw new SiteRevisionNotFoundError(
+        `${restoresModules ? "Area Modules" : "Area structure"} revision not found for the requested scope.`,
+      );
+    }
     if (restoresModules) {
       const validated = validateCmsAreaModulesRevisionTree(revision.treeJson);
       if (!validated.ok) {
@@ -690,17 +728,10 @@ export async function restoreSiteRevision(
         workingDraftRevisionId: newRevisionId,
       });
     }
-    const areaPointers = scope.kind === "area"
-      ? {
-          workingModuleDraftRevisionId: restoresModules ? newRevisionId : scope.workingModuleDraftRevisionId,
-          publishedModulesRevisionId: scope.publishedModulesRevisionId,
-        }
-      : {};
     return {
       scope: buildScopeSummary(input, {
         publishedRevisionId: scope.publishedRevisionId,
-        workingDraftRevisionId: restoresModules ? scope.workingDraftRevisionId : newRevisionId,
-        ...areaPointers,
+        workingDraftRevisionId: newRevisionId,
       }),
       restoredFromRevisionId: input.revisionId,
       revisionId: newRevisionId,
@@ -730,6 +761,7 @@ export async function deleteSiteRevisionHistoryEntry(
       throw new SiteRevisionConflictError("Active published or draft revisions cannot be deleted.");
     }
 
+    await assertRevisionsOfAreaPartWithDb(client, { ...scope, scopeId: scope.scopeId }, [input.revisionId]);
     const deleted = (await deleteScopeRevisionsWithDb(
       client,
       siteId,
@@ -786,6 +818,7 @@ export async function deleteSiteRevisionHistoryEntries(
       throw new SiteRevisionConflictError("Active published or draft revisions cannot be deleted.");
     }
 
+    await assertRevisionsOfAreaPartWithDb(client, { ...scope, scopeId: scope.scopeId }, normalizedRevisionIds);
     const deletedCount = await deleteScopeRevisionsWithDb(
       client,
       siteId,

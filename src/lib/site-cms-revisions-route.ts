@@ -11,9 +11,9 @@ import {
   isSiteRevisionNotFoundError,
   listSiteRevisionHistory,
   restoreSiteRevision,
+  type SiteRevisionListKind,
   type SiteRevisionScopeInput,
 } from "@/db/site-revisions";
-import type { SiteRevisionKind } from "@/db/site-revision-scopes";
 import { resolvePhisCmsAreaMask } from "@/lib/constants/cms-areas";
 import { PhiCmsAuditEvent } from "@/lib/constants/phi-cms";
 import {
@@ -30,8 +30,10 @@ import {
 import { logRuntimeEvent, normalizeLogThrowable } from "@/lib/log";
 import { logSiteCmsAuditEvent } from "@/lib/site-cms-audit";
 
-function readRevisionKind(value: unknown): SiteRevisionKind | null {
-  return value === "area" || value === "page" || value === "navigation" || value === "theme" ? value : null;
+function readRevisionKind(value: unknown): SiteRevisionListKind | null {
+  return value === "area" || value === "modules" || value === "page" || value === "navigation" || value === "theme"
+    ? value
+    : null;
 }
 
 function resolveRevisionScopeInput(
@@ -48,7 +50,7 @@ function resolveRevisionScopeInput(
 ): SiteRevisionScopeInput {
   const kind = readRevisionKind(source.kind);
   if (!kind) {
-    throw new Error("kind must be one of area, page, navigation, or theme.");
+    throw new Error("kind must be one of area, modules, page, navigation, or theme.");
   }
 
   if (kind === "theme") {
@@ -72,6 +74,9 @@ function resolveRevisionScopeInput(
   const areaMask = resolvePhisCmsAreaMask(areaValue);
   const ownerModuleId = typeof source.ownerModuleId === "string" ? source.ownerModuleId.trim() : "";
   const presetKey = typeof source.presetKey === "string" ? source.presetKey.trim() : "";
+  if (kind === "modules") {
+    return { kind, areaMask };
+  }
   if (kind === "area") {
     if (!ownerModuleId || !presetKey) {
       throw new Error("ownerModuleId and presetKey must be provided for area revisions.");

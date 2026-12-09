@@ -22,7 +22,7 @@ import {
 } from "./site-pages";
 import { listPhiSiteActiveModuleIdsWithDb } from "./site-active-modules";
 import { countSiteCmsReferencesToPageWithDb } from "./site-cms-references";
-import { listSiteRevisionHistory, restoreSiteRevision } from "./site-revisions";
+import { deleteSiteRevisionHistoryEntry, listSiteRevisionHistory, restoreSiteRevision } from "./site-revisions";
 import { createPhiPageReference } from "@/lib/internal-references";
 import {
   validateCmsAreaModulesWriteInput,
@@ -233,14 +233,40 @@ describe("an Area's Module selection against PostgreSQL", () => {
     const firstModules = scope!.published_modules_revision_id!;
     const second = await saveSiteAreaModulesDraftRevision(site.id, modulesInput(["@acme/blog/modules/blog"]));
     await publishSiteAreaModulesRevision(site.id, { areaMask: APP_AREA });
-    const history = await listSiteRevisionHistory(site.id, { kind: "area", areaMask: APP_AREA, sourcePreset: BASE });
+    const history = await listSiteRevisionHistory(site.id, { kind: "modules", areaMask: APP_AREA });
+    expect(history.scope.kind).toBe("modules");
+    expect(history.rows.every((row) => row.kind === "modules" && row.sourcePreset === null)).toBe(true);
     expect(history.rows.find((row) => row.revisionId === second.revisionId)?.isPublished).toBe(true);
-    expect(history.rows.find((row) => row.revisionId === second.revisionId)?.sourcePreset).toBeNull();
-
-    const restoredModules = await restoreSiteRevision(site.id, {
+    expect(history.rows.find((row) => row.revisionId === firstModules)?.isPublished).toBe(false);
+    const structureHistory = await listSiteRevisionHistory(site.id, {
       kind: "area",
       areaMask: APP_AREA,
       sourcePreset: BASE,
+    });
+    expect(structureHistory.rows.length).toBeGreaterThan(0);
+    expect(structureHistory.rows.every((row) => row.kind === "area")).toBe(true);
+    expect(structureHistory.rows.some((row) => row.revisionId === second.revisionId)).toBe(false);
+    expect(structureHistory.rows.some((row) => row.revisionId === firstModules)).toBe(false);
+    expect(structureHistory.rows.filter((row) => row.isPublished)).toHaveLength(scope!.published_revision_id ? 1 : 0);
+    expect(history.rows.some((row) => row.revisionId === scope!.published_revision_id)).toBe(false);
+    // A delete names its own half only.
+    await expect(deleteSiteRevisionHistoryEntry(site.id, {
+      kind: "area",
+      areaMask: APP_AREA,
+      sourcePreset: BASE,
+      revisionId: firstModules,
+    })).rejects.toThrow(/not found/);
+    // A restore does too.
+    await expect(restoreSiteRevision(site.id, {
+      kind: "area",
+      areaMask: APP_AREA,
+      sourcePreset: BASE,
+      revisionId: firstModules,
+    })).rejects.toThrow(/not found/);
+
+    const restoredModules = await restoreSiteRevision(site.id, {
+      kind: "modules",
+      areaMask: APP_AREA,
       revisionId: firstModules,
     });
     const afterModules = await readScope(site.id);
