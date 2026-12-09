@@ -2,6 +2,8 @@ import "server-only";
 
 import type { PoolClient } from "pg";
 
+import { isPhiAdminExclusiveViolation } from "@phis/contracts/access";
+
 import { getPool, withTransaction, withTransactionOn } from "@/lib/db";
 import { announcePhisUserEvent, schedulePhisUserEventDelivery } from "@/lib/addons/user-events";
 import {
@@ -194,12 +196,23 @@ async function setRoleClaimWithClient(
   }
 }
 
+/** A write of a person's own Core roles that combines Admin with another role; nothing of it is stored. */
+export class PhiAdminExclusiveError extends Error {
+  readonly code = "admin_exclusive";
+  constructor() {
+    super("admin_exclusive: an Admin holds every role already; Admin cannot be combined with another Core role.");
+  }
+}
+
 export async function upsertUserSiteMembership(input: {
   userId: number;
   siteId: number;
   coreRoleFlags?: number;
   userSiteFlags?: number;
 }, db?: PoolClient) {
+  if (input.coreRoleFlags !== undefined && isPhiAdminExclusiveViolation(input.coreRoleFlags)) {
+    throw new PhiAdminExclusiveError();
+  }
   let registered: number[] = [];
   const membership = await withTransactionOn(db, async (client) => {
     const { rows } = await client.query<UserSiteMembershipRecord & { inserted?: boolean }>(

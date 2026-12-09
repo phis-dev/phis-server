@@ -17,6 +17,7 @@ import {
 } from "@/db/site-groups";
 import { phiTeamCarriesGrants } from "@/db/ladder-grants.mts";
 import { listGroupMediaSpaces } from "@/db/media-spaces";
+import { readMediaStorageProfileKeys } from "@/db/media-storage-settings";
 import {
   PhiGroupMembershipFlags,
   PhiSiteGroupFlags,
@@ -156,6 +157,14 @@ export async function GET(request: NextRequest) {
    * none -- reading must not be what creates it.
    */
   const spaces = await listGroupMediaSpaces(siteId, source.map((group) => group.id));
+  /*
+   * Where each Space writes new files, by the Profile's key -- for administration only: which buckets the
+   * operator set up is not something a member of a group needs to know. A group without a Space has
+   * none yet; the Site's default for new Group Spaces decides when one is made.
+   */
+  const profileKeys = scope === "site"
+    ? await readMediaStorageProfileKeys(siteId, [...spaces.values()].map((space) => space.defaultStorageProfileId))
+    : null;
 
   const rows = source.map((group) => {
     const space = spaces.get(group.id);
@@ -186,6 +195,9 @@ export async function GET(request: NextRequest) {
       spaceId: space?.id ?? null,
       spaceUsedBytes: space?.usedBytes ?? null,
       spaceQuotaBytes: space?.quotaBytes ?? null,
+      ...(profileKeys
+        ? { spaceStorageProfile: space ? profileKeys.get(space.defaultStorageProfileId) ?? null : null }
+        : {}),
     };
   });
   return NextResponse.json({ rows, total: total ?? rows.length });

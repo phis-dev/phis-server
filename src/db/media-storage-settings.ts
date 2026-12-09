@@ -179,6 +179,37 @@ export function checkSiteMediaStorageSettingsUpdate(
   return [...new Set(issues)];
 }
 
+/**
+ * The User and Group Spaces whose own Profile would fall outside an allowed list, as the addresses the
+ * Space route takes (`user:<id>`, `group:<id>`), with the total. An empty list restricts nothing and
+ * names none. The Site Space is not asked here: `checkSiteMediaStorageSettingsUpdate` covers it.
+ */
+export async function readSpacesOutsideAllowedStorageProfiles(
+  siteId: number,
+  allowedProfileIds: readonly number[],
+  limit = 5,
+): Promise<{ total: number; addresses: string[] }> {
+  if (allowedProfileIds.length === 0) return { total: 0, addresses: [] };
+  const { rows } = await getPool().query<{ address: string; total: string }>(
+    `SELECT CASE WHEN kind = 2 THEN 'user:' || user_id ELSE 'group:' || group_id END AS address,
+            count(*) OVER ()::text AS total
+       FROM phis.media_spaces
+      WHERE site_id = $1 AND kind IN (2, 3) AND NOT (default_storage_profile_id = ANY($2::int[]))
+      ORDER BY kind, id
+      LIMIT $3`,
+    [siteId, [...allowedProfileIds], limit],
+  );
+  return { total: Number(rows[0]?.total ?? 0), addresses: rows.map((row) => row.address) };
+}
+
+/** The sentence for `readSpacesOutsideAllowedStorageProfiles`, or nothing when no Space is affected. */
+export function describeSpacesOutsideAllowedStorageProfiles(found: { total: number; addresses: string[] }): string | null {
+  if (found.total === 0) return null;
+  const more = found.total - found.addresses.length;
+  return `allowedProfileIds: ${found.total} User or Group Space(s) still write to a Profile not in this list ` +
+    `(${found.addresses.join(", ")}${more > 0 ? `, and ${more} more` : ""}). Point them at an allowed Profile first.`;
+}
+
 /** One User or Group Space as the Admin storage table lists it. */
 export type SiteMediaSpaceAdminRow = {
   id: number;
@@ -248,8 +279,41 @@ export async function listSiteMediaSpacesForAdmin(
 }
 
 /**
+ * Whether a User or Group Space may be pointed at a Profile, named by id or by key: the Profile, or why
+ * not. Pure, and the one rule for every route that re-points such a Space.
+ *
+ * The Profile is one of the Site's media Profiles (`storage.profiles`, which never lists a CDN Profile)
+ * and among the offered ones where the Site restricts them. Where the Space would change Profile -- a
+ * `currentProfileId` of `null` is a Space not made yet -- it must also take new uploads, so a paused
+ * Profile is refused; keeping the one a Space already writes to is not a change. Whether every serving
+ * Instance holds the Provider is asked after this (`checkPhisStorageProviderReadiness`), for a change only.
+ */
+export function checkMediaSpaceStorageProfileChoice(
+  storage: SiteMediaStorageSettings,
+  requested: { id: number } | { key: string },
+  currentProfileId: number | null,
+): { profile: SiteMediaStorageProfileSummary; changes: boolean; issue: null } | { profile: null; changes: false; issue: string } {
+  const named = "id" in requested ? `#${requested.id}` : `"${requested.key}"`;
+  const profile = storage.profiles.find((candidate) => "id" in requested
+    ? candidate.id === requested.id
+    : candidate.key === requested.key);
+  if (!profile) {
+    return { profile: null, changes: false, issue: `Storage Profile ${named} is not a media Profile of this Site.` };
+  }
+  if (storage.allowedProfileIds.length > 0 && !storage.allowedProfileIds.includes(profile.id)) {
+    return { profile: null, changes: false, issue: `Storage Profile ${named} is not among the offered Profiles.` };
+  }
+  const changes = profile.id !== currentProfileId;
+  if (changes && profile.disabled) {
+    return { profile: null, changes: false, issue: `Storage Profile ${named} is paused and takes no new uploads.` };
+  }
+  return { profile, changes, issue: null };
+}
+
+/**
  * Points one User or Group Space at another Profile. Only new uploads follow; what the Space holds stays
- * where it was written. The caller checks the Profile against the offered list and the Instances.
+ * where it was written. The caller checks the Profile first (`checkMediaSpaceStorageProfileChoice`) and
+ * the Instances.
  */
 export async function setSiteMediaSpaceStorageProfile(siteId: number, spaceId: number, profileId: number) {
   const result = await getPool().query(
@@ -258,4 +322,18 @@ export async function setSiteMediaSpaceStorageProfile(siteId: number, spaceId: n
     [siteId, spaceId, profileId],
   );
   return (result.rowCount ?? 0) > 0;
+}
+
+/**
+ * The keys of some of a Site's Profiles, by id: what an administrator reads a Profile by, for a list
+ * that reports where each of its Spaces writes (the groups administration).
+ */
+export async function readMediaStorageProfileKeys(siteId: number, profileIds: readonly number[]) {
+  const ids = [...new Set(profileIds)];
+  if (ids.length === 0) return new Map<number, string>();
+  const { rows } = await getPool().query<{ id: number; key: string }>(
+    `SELECT id, key FROM phis.media_storage_profiles WHERE site_id = $1 AND id = ANY($2::int[])`,
+    [siteId, ids],
+  );
+  return new Map(rows.map((row) => [row.id, row.key]));
 }

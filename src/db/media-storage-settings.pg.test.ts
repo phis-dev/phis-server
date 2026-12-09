@@ -8,9 +8,12 @@ import {
   requirePhiTestDatabase,
   type PhiTestSite,
 } from "../../test/pg/harness";
+import { createPhiTestGroup, createPhiTestSpaceForGroup } from "../../test/pg/harness";
 import { ensureUserMediaSpace } from "./media-spaces";
 import {
+  describeSpacesOutsideAllowedStorageProfiles,
   listSiteMediaSpacesForAdmin,
+  readSpacesOutsideAllowedStorageProfiles,
   readSiteMediaStorageSettings,
   setSiteMediaSpaceStorageProfile,
   updateSiteMediaStorageSettings,
@@ -79,5 +82,21 @@ describe("Media storage settings against PostgreSQL", () => {
     expect(written.profiles.find((profile) => profile.id === site.storageProfileId)?.disabled).toBe(true);
     const cleared = await updateSiteMediaStorageSettings(site.id, { disabledProfileIds: [] });
     expect(cleared.profiles.every((profile) => !profile.disabled)).toBe(true);
+  });
+
+  it("names the User and Group Spaces a narrowed allowed list would strand", async () => {
+    expect(await readSpacesOutsideAllowedStorageProfiles(site.id, [])).toEqual({ total: 0, addresses: [] });
+    const userId = await createPhiTestUser(site);
+    const userSpace = await ensureUserMediaSpace(site.id, userId);
+    const groupId = await createPhiTestGroup(site, "pgtest-allowed-group");
+    const groupSpace = await createPhiTestSpaceForGroup(site, groupId);
+    await setSiteMediaSpaceStorageProfile(site.id, groupSpace, s3);
+    await updateSiteMediaStorageSettings(site.id, { defaultUserProfileId: null });
+    await setSiteMediaSpaceStorageProfile(site.id, userSpace.id, site.storageProfileId);
+    const found = await readSpacesOutsideAllowedStorageProfiles(site.id, [site.storageProfileId], 50);
+    expect(found.addresses).toContain(`group:${groupId}`);
+    expect(found.addresses).not.toContain(`user:${userId}`);
+    expect(describeSpacesOutsideAllowedStorageProfiles(found)).toMatch(new RegExp(`group:${groupId}`));
+    expect((await readSpacesOutsideAllowedStorageProfiles(site.id, [s3, site.storageProfileId])).total).toBe(0);
   });
 });

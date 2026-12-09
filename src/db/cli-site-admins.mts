@@ -5,6 +5,7 @@ import {
   PhiBaseRole,
   PhiUserEmailFlag,
   PhiUserEmailSource,
+  isPhiAdminExclusiveViolation,
 } from "@phis/contracts/access";
 
 import { withPoolTransaction } from "../lib/db-transaction.ts";
@@ -23,6 +24,17 @@ import { enqueuePhisUserEvent } from "./user-events.mts";
  * These duplicate what `@/db/user-accounts` does for the running server, because that module is
  * `server-only` and the CLI is not a server. The duplication is the boundary, not an oversight.
  */
+
+/** Making somebody Admin who holds other Core roles; the operator removes those first. */
+export class PhiCliAdminExclusiveError extends Error {
+  readonly code = "admin_exclusive";
+  constructor(email: string) {
+    super(
+      `admin_exclusive: ${email} holds other Core roles; an Admin holds no other role (Admin passes every role check). ` +
+        "Remove those roles first (Users in the Admin area), then make them an administrator.",
+    );
+  }
+}
 
 export type PhiCliSiteAdminGrant = {
   userId: number;
@@ -122,6 +134,11 @@ export async function grantPhiCliSiteAdmin(
     );
     const alreadyAdmin =
       ((before.rows[0]?.role_flags ?? 0) & PhiBaseRole.Admin) === PhiBaseRole.Admin;
+
+    // An Admin holds no other Core role: refused, not trimmed (the transaction rolls back, nothing is stored).
+    if (isPhiAdminExclusiveViolation((before.rows[0]?.role_flags ?? 0) | PhiBaseRole.Admin)) {
+      throw new PhiCliAdminExclusiveError(input.email);
+    }
 
     // `role_flags | EXCLUDED` rather than an assignment: an operator adding Admin must not silently
     // take away the roles somebody was already given through the UI.

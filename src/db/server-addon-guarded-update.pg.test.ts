@@ -52,7 +52,7 @@ const schema = {
 const OPENED = 4;
 
 const manifest = {
-  manifestVersion: 1,
+  manifestVersion: 1, name: "Test Add-on",
   addonId: ADDON,
   packageName: ADDON,
   packageVersion: "0.1.0",

@@ -17,7 +17,7 @@ import { validatePhisAddonManifest } from "./manifest.ts";
 
 function manifestWith(routes: unknown[], hooks: unknown[] = []) {
   return {
-    manifestVersion: 1,
+    manifestVersion: 1, name: "Test Add-on",
     addonId: "@acme/status",
     packageName: "@acme/status",
     packageVersion: "1.0.0",

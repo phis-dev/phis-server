@@ -18,7 +18,7 @@ vi.mock("@/lib/log", () => ({ logRuntimeEvent: vi.fn() }));
 
 describe("owner Payment outbox delivery", () => {
   beforeEach(() => {
-    const manifest: PhisAddonManifestV1 = { manifestVersion: 1, addonId: "@test/consumer", packageName: "@test/consumer", packageVersion: "0.1.0", serverAbi: "^1",
+    const manifest: PhisAddonManifestV1 = { manifestVersion: 1, addonId: "@test/consumer", name: "Consumer", packageName: "@test/consumer", packageVersion: "0.1.0", serverAbi: "^1",
       capabilities: [], serviceProviders: [], requiredCoreCapabilities: ["@phis/server/payments:v1"], apiRoutes: [], hooks: [], jobs: [], schema: null, migrationVersion: 0,
       eventHandlers: [{ id: "payment", event: "payment.changed", handler: "changed" }, { id: "thread", event: "thread.status.changed", handler: "changed" }, { id: "asset", event: "asset.changed", handler: "changed" }] };
     state.entry = { flags: 1, manifest, manifestDigest: digestPhisAddonManifest(manifest), load: async () => ({ phisAddon: { manifest, eventHandlers: { changed: state.handler } } }) };

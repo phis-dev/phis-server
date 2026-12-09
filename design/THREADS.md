@@ -181,6 +181,17 @@ Support is personal, and escalation needs a name to escalate past. Escalating ad
 person as a participant and writes a system message naming them. The customer never sees a group's
 member list, and never an address.
 
+**Whoever reaches a ticket reaches its thread** (owner, 2026-12-09). Participation is not the only way into
+a Support thread: a reader holding the Site access `support` (Supporter, Maintainer, Admin) who reaches the
+thread's ticket by the reach rule of `lib/support-reach.ts` (`readSupportTicketReach`) reads it and acts in it
+-- the thread detail, its messages (reply and internal note), read markers, participants -- although they
+sit in none of its groups. An Admin or Maintainer reaches every queue's tickets, so an Admin who is
+assigned a ticket is no longer answered 404 for its conversation. `readThreadRow` asks it only when
+participation found nothing, and only for kind `Support`, so a thread a person is in costs nothing extra and
+the one rule (ticket reach, as SQL) stays in `support-reach.ts`. Inbox lists are unchanged: they list a
+person's threads by participation, and the ticket queue is Support's own listing. Plain Staff and every other
+kind of thread keep the participation rule.
+
 ## 4. Message confidentiality
 
 Two independent message flags, and they answer different questions:
@@ -276,6 +287,12 @@ GET /api/site/threads/:threadId/messages/:messageId/assets/:assetId
 Core's route, on the thread surface, authorized by the predicate of section 7 and the flags of section
 4. The delivery policy of such an Asset is `Internal`: no browser URL reaches the Asset by its own id,
 whichever Space holds it, and the only way to its bytes is through the message that names it.
+
+`?variant=<key>` (the numeric `PhiImageAssetVariantKey`, as in the media variants route's path) answers an
+image's rendition, made by `ensureImageAssetVariant` after the same reader check, `inline` and
+`private, max-age=300`. The media variants route stays closed to an `Internal` Asset, so this is the only
+way to a thumbnail too. An unknown key is a 400; a file that is no image, or a rendition that cannot be
+made, gets the original.
 
 One route serves all of it. A customer's upload in their User Space, a Supporter's in theirs, a file an
 Add-on imported into its Add-on Space -- the reader is decided the same way each time, because none of

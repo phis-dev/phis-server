@@ -75,7 +75,7 @@ describe("granting the Admin role from the CLI", () => {
     expect(admins.find((entry) => entry.email === email)?.lastName).toBe("Lovelace");
   });
 
-  it("adds Admin to the roles somebody already has instead of replacing them", async () => {
+  it("refuses to make somebody Admin who holds other Core roles, and leaves their roles as they are", async () => {
     const pool = await requirePhiTestDatabase();
     const email = `${site.key}-author@example.invalid`;
 
@@ -92,14 +92,15 @@ describe("granting the Admin role from the CLI", () => {
       [userId, site.id, PHI_CORE_ROLE_PROVIDER_ID, PhiBaseRole.Author],
     );
 
-    await grantPhiCliSiteAdmin(pool, { siteId: site.id, email, passwordHash: "ignored" });
+    await expect(grantPhiCliSiteAdmin(pool, { siteId: site.id, email, passwordHash: "ignored" }))
+      .rejects.toThrow(/admin_exclusive/);
 
     const { rows } = await pool.query<{ role_flags: number }>(
       `SELECT role_flags FROM phis.user_site_role_claims
        WHERE user_id = $1 AND site_id = $2 AND provider_id = $3`,
       [userId, site.id, PHI_CORE_ROLE_PROVIDER_ID],
     );
-    expect(rows[0]!.role_flags).toBe(PhiBaseRole.Author | PhiBaseRole.Admin);
+    expect(rows[0]!.role_flags).toBe(PhiBaseRole.Author);
   });
 
   it("leaves an existing account's password alone", async () => {

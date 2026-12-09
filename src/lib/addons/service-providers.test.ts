@@ -16,7 +16,7 @@ const storageDigest = phisServiceInterfaceDigest(PHIS_SERVICE_KINDS.mediaStorage
 
 function manifest(overrides: Record<string, unknown> = {}) {
   return {
-    manifestVersion: PHIS_ADDON_MANIFEST_VERSION,
+    manifestVersion: PHIS_ADDON_MANIFEST_VERSION, name: "Test Add-on",
     addonId: "@phis/storage-s3",
     packageName: "@phis/storage-s3",
     packageVersion: "0.1.0",

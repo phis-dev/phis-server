@@ -454,7 +454,10 @@ export function readPhisCdnFileState(flags: number): PhisCdnAdminFileState {
 }
 
 /** One file as the CDN page shows it. A row without an origin is a sweep that did not run, never a CLI file. */
-export function presentPhisCdnAdminFile(row: PhisCdnFileRow, publicBaseUrl: string): PhisCdnAdminFileV1 {
+export function presentPhisCdnAdminFile(
+  row: PhisCdnFileRow,
+  publicBaseUrl: string,
+): PhisCdnAdminFileV1 {
   const kind = nameOrigin(row.origin);
   if (!kind) {
     throw new Error(`The CDN file ${row.object_key} has no origin; run the origin sweep in DB.md.`);

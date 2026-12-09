@@ -33,6 +33,7 @@ export async function GET(request: NextRequest) {
   return NextResponse.json({
     standing: projectPhiUserStanding({
       userId,
+      enabled: membership.enabled,
       personalCoreRoleFlags: membership.coreRoleFlags,
       teamCoreRoleRows,
       ladderRows,

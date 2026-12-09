@@ -33,6 +33,7 @@ export {
 import {
   PHI_CORE_ROLE_PROVIDER_ID,
   PhiBaseRole,
+  PHI_BASE_ROLE_MASK,
   canPhiAccessSubjectReach,
   type PhiLadderKey,
   type PhiViewerAccessPolicy,
@@ -47,6 +48,13 @@ export const PHI_ACCESS_SITE_ADMIN = {
   access: "roles",
   providerId: PHI_CORE_ROLE_PROVIDER_ID,
   allowedRoleFlags: PhiBaseRole.Admin,
+} as const satisfies PhiViewerAccessPolicy;
+
+/** Staff: whoever holds any Core role (`isPhiStaffRoleFlags`); customers hold none and are refused. */
+export const PHI_ACCESS_STAFF = {
+  access: "roles",
+  providerId: PHI_CORE_ROLE_PROVIDER_ID,
+  allowedRoleFlags: PHI_BASE_ROLE_MASK,
 } as const satisfies PhiViewerAccessPolicy;
 
 export const PHI_ACCESS_SITE_MAINTENANCE = {

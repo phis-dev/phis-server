@@ -8,7 +8,7 @@ import { validatePhisAddonManifest } from "./manifest.ts";
 
 function manifest(extra: Record<string, unknown> = {}, required: string[] = [PHIS_CORE_CAPABILITIES.users]) {
   return {
-    manifestVersion: 1,
+    manifestVersion: 1, name: "Test Add-on",
     addonId: "@acme/crm",
     packageName: "@acme/crm",
     packageVersion: "1.0.0",

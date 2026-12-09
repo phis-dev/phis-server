@@ -8,7 +8,7 @@ vi.mock("./installed.ts", () => ({
   getPhisAddonInstalledManifest: () => ({
     "@acme/shop": { flags: 1, manifest: { addonId: "@acme/shop", name: "Shop", packageName: "@acme/shop", sourceLocale: "en", levels: 15, duties: [{ bit: 0, label: "Invoices", description: "x" }] } },
     "@acme/off": { flags: 0, manifest: { addonId: "@acme/off", levels: 15 } },
-    "@acme/away": { flags: 1, manifest: { addonId: "@acme/away", levels: 15 } },
+    "@acme/away": { flags: 1, manifest: { addonId: "@acme/away", name: "Away", levels: 15 } },
     // Member and Editor only.
     "@acme/desk": { flags: 1, manifest: { addonId: "@acme/desk", levels: 1 | 4 } },
     // No levels: no ladder.
@@ -52,7 +52,7 @@ describe("the ladders that count on a Site", () => {
     expect(ladders.get(SHOP)!.levels).toBe(15);
     // An Add-on's ladder is called by its manifest name, else by its id.
     expect(ladders.get(SHOP)!.label).toBe("Shop");
-    expect(listPhiCountingLadders(new Set(["@acme/away"])).get("@acme/away" as PhiLadderKey)!.label).toBe("@acme/away");
+    expect(listPhiCountingLadders(new Set(["@acme/away"])).get("@acme/away" as PhiLadderKey)!.label).toBe("Away");
   });
 
   it("count Core's ladder on a Site without any Add-on", () => {
@@ -102,10 +102,23 @@ describe("levels a ladder offers", () => {
     expect(projectPhiViewerLevelClaims([{ ...desk(7), ladder_key: ACCOUNTING }], here, PhiBaseRole.Accountant))
       .toEqual([{ ladder: ACCOUNTING, level: 1, duties: 0 }]);
     const standing = projectPhiUserStanding({
-      userId: 9, personalCoreRoleFlags: PhiBaseRole.Staff, teamCoreRoleRows: [], ladderRows: [desk(15)], ladders: here,
+      userId: 9, enabled: true, personalCoreRoleFlags: PhiBaseRole.Staff, teamCoreRoleRows: [], ladderRows: [desk(15)], ladders: here,
     });
     // The origin keeps what was granted; the ladder's level is what it counts as.
-    expect(standing.ladders[0]).toMatchObject({ ladder: DESK, level: 7, origins: [{ level: 15 }] });
+    expect(standing.ladders[0]).toMatchObject({ ladder: DESK, level: 7, inactiveReason: "level", origins: [{ level: 15 }] });
+  });
+});
+
+describe("why a standing does not count as granted", () => {
+  const stand = (personalCoreRoleFlags: number, enabled = true, ladderRows = [row(7, 1)]) =>
+    projectPhiUserStanding({ userId: 9, enabled, personalCoreRoleFlags, teamCoreRoleRows: [], ladderRows, ladders }).ladders[0]!;
+
+  it("is null for Staff whose grant counts, and says staff, role or level otherwise", () => {
+    expect(stand(PhiBaseRole.Staff).inactiveReason).toBeNull();
+    expect(stand(0).inactiveReason).toBe("staff");
+    expect(stand(PhiBaseRole.Staff, false).inactiveReason).toBe("staff");
+    expect(stand(PhiBaseRole.Staff, true, [{ ...row(1, 0), ladder_key: ACCOUNTING }]).inactiveReason).toBe("role");
+    expect(stand(PhiBaseRole.Accountant, true, [{ ...row(1, 0), ladder_key: ACCOUNTING }]).inactiveReason).toBeNull();
   });
 });
 
@@ -123,7 +136,7 @@ describe("customers hold no level", () => {
 
   it("counts nothing for somebody who is no longer Staff", () => {
     expect(projectPhiViewerLevelClaims([row(15, 1)], ladders, 0)).toEqual([]);
-    const standing = projectPhiUserStanding({ userId: 9, personalCoreRoleFlags: 0, teamCoreRoleRows: [], ladderRows: [row(7, 1)], ladders });
+    const standing = projectPhiUserStanding({ userId: 9, enabled: true, personalCoreRoleFlags: 0, teamCoreRoleRows: [], ladderRows: [row(7, 1)], ladders });
     expect(standing.ladders[0]).toMatchObject({ ladder: SHOP, level: 0, duties: 0, origins: [{ level: 7, duties: 1 }] });
   });
 });
@@ -236,6 +249,7 @@ describe("the origin projection", () => {
   it("names the Team a Core role and a level come from", () => {
     const standing = projectPhiUserStanding({
       userId: 9,
+      enabled: true,
       personalCoreRoleFlags: PhiBaseRole.Staff,
       teamCoreRoleRows: [{ group_id: 5, group_name: "Accounting", team_level: 1, role_flags: PhiBaseRole.Accountant | PhiBaseRole.Admin }],
       ladderRows: [row(7, 1, { id: 5, level: 7 })],

@@ -55,7 +55,13 @@ import {
 } from "@/lib/constants/threads";
 import { PHIS_RESOURCE_LINK_THREAD_JOINS_SQL } from "@/db/resource-link-sql";
 import { recordSupportTicketMessageWithDb } from "@/db/support-ticket-ladder";
-import { supportQueueLevelSql, SUPPORT_WORKING_QUEUE_LEVEL } from "@/lib/support-reach";
+import { PHI_CORE_ROLE_PROVIDER_ID } from "@/lib/authorization";
+import {
+  readSupportTicketReach,
+  supportQueueLevelSql,
+  supportTicketReachSql,
+  SUPPORT_WORKING_QUEUE_LEVEL,
+} from "@/lib/support-reach";
 
 type DbQueryable = Pick<PoolClient, "query">;
 
@@ -806,6 +812,20 @@ export async function listThreadsForUser(
   };
 }
 
+/**
+ * The ticket reach a person brings to a Support thread, or null where they work no tickets: Support access
+ * (Supporter, Maintainer, Admin) is what lets anybody in, the reach rule says which tickets then.
+ */
+async function readSupportThreadReach(db: DbQueryable, siteId: number, userId: number) {
+  const holds = await readPhisSiteAccessHolder(siteId, userId);
+  if (!holds(PHIS_SITE_ACCESS.support)) return null;
+  const flags = await readCoreRoleFlags(db, siteId, userId);
+  return readSupportTicketReach({
+    session: { userId },
+    siteRole: { roleClaims: [{ providerId: PHI_CORE_ROLE_PROVIDER_ID, flags }] },
+  });
+}
+
 async function readThreadRow(
   db: DbQueryable,
   siteId: number,
@@ -826,7 +846,7 @@ async function readThreadRow(
   const readsParam = `$${params.length}`;
   const isStaff = knownStaff ?? await readerIsStaff(db, siteId, reader);
 
-  const { rows } = await db.query<ThreadRow>(
+  const select = (predicate: string) => db.query<ThreadRow>(
     `SELECT ${threadColumns(isStaff)},
             reads.last_read_message_id
      FROM phis.threads t
@@ -838,9 +858,30 @@ async function readThreadRow(
      WHERE t.site_id = $1
        AND t.id = $2
        AND ${SITE_KIND_AVAILABLE_SQL}
-       AND ${readerPredicate(reader, readerParam)}`,
+       AND ${predicate}`,
     params,
   );
+
+  let { rows } = await select(readerPredicate(reader, readerParam));
+  /*
+   * A Support thread is also reached by whoever reaches its ticket (`lib/support-reach.ts`): an Admin sees
+   * every queue's tickets and so their conversations, without sitting in the queue's group. Asked only
+   * where participation found nothing, so no thread a person is in pays for it, and only for a Support
+   * thread -- the one kind a ticket stands behind. The ticket's own reach rule is reused as SQL.
+   */
+  if (rows.length === 0 && reader.kind === "user") {
+    const reach = await readSupportThreadReach(db, siteId, reader.userId);
+    if (reach) {
+      const reachSql = supportTicketReachSql("reach_ticket", readerParam, reach);
+      ({ rows } = await select(`(t.kind = ${PhisThreadKind.Support} AND EXISTS (
+        SELECT 1 FROM phis.support_tickets reach_ticket
+        WHERE reach_ticket.thread_id = t.id
+          AND reach_ticket.site_id = t.site_id
+          AND ${readerParam}::int IS NOT NULL
+          ${reachSql ? `AND ${reachSql}` : ""}
+      ))`));
+    }
+  }
 
   const row = rows[0] ?? null;
   if (row && row.kind === PhisThreadKind.File && reader.kind === "user" && !await readerKeepsFiles(siteId, reader.userId)) {

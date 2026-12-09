@@ -34,7 +34,7 @@ const OTHER = "@pgtest/groupwriter-other";
 
 function manifestWith(groupWriter: unknown): PhisAddonManifestV1 {
   return {
-    manifestVersion: 1,
+    manifestVersion: 1, name: "Test Add-on",
     addonId: ADDON,
     packageName: ADDON,
     // Every level: the writer's policy asks for Manager.

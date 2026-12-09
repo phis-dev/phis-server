@@ -8,7 +8,7 @@ import { validatePhisAddonManifest } from "./manifest.ts";
 
 function manifest(entitlements: unknown, required: string[] = [PHIS_CORE_CAPABILITIES.entitlements]) {
   return {
-    manifestVersion: 1, addonId: "@acme/licenses", packageName: "@acme/licenses", packageVersion: "1.0.0", serverAbi: "^1",
+    manifestVersion: 1, name: "Test Add-on", addonId: "@acme/licenses", packageName: "@acme/licenses", packageVersion: "1.0.0", serverAbi: "^1",
     capabilities: [], serviceProviders: [], requiredCoreCapabilities: required, apiRoutes: [], hooks: [], jobs: [], schema: null, migrationVersion: 0,
     ...(entitlements === undefined ? {} : { entitlements }),
   };

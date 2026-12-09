@@ -516,7 +516,8 @@ phis site admin --site <site key> --email <email> --revoke
 - Grant (default): gives the account the Admin role on the Site, creating the account and its
   membership if the email is new. A password is written only for an account this call creates;
   without `--password` it gets a random password nobody knows, and the command says how to set one.
-  An existing account's password is never changed. Can be run for several administrators.
+  An existing account's password is never changed. Can be run for several administrators. An Admin holds
+  no other Core role: an account that holds one is refused (`admin_exclusive`, exit 1, nothing written).
 - `--list`: lists accounts holding the Admin role (email, user id, role flags, name, whether a
   password is set).
 - `--revoke`: removes the Admin role; the account and its other roles stay.
@@ -1218,7 +1219,10 @@ warning. An Instance that lacks the Provider later answers the affected media re
 Site administrators set the same things from the Storage panel of the Admin Media settings, among the
 Profiles created here: the Profile the Site Space writes to, the Profile new User and Group Spaces start
 on (existing ones keep theirs), the Profiles offered for that (empty offers all), and which are paused.
-Pointing a Space elsewhere moves no files.
+Pointing a Space elsewhere moves no files. One existing User or Group Space is pointed from the Spaces
+table of the same settings, and a group's from the Admin groups list
+(`PATCH /api/site/media/spaces/group:<id>` with `storageProfile`), under the same rules: an offered,
+enabled media Profile whose Provider every serving Instance holds.
 
 ### `phis storage disable|enable --site <site key> --key <profile key>`
 
@@ -1231,7 +1235,10 @@ variants, font subsets) are still written. Use it before moving Spaces to anothe
 
 ### `phis storage del --site <site key> --key <profile key>`
 
-Deletes the Profile. Refuses while a Space or an Asset still uses it.
+Deletes the Profile. Refuses, naming the counts, while a Space, an Asset, an image variant or a font subset
+still uses it, while an upload session still names it, or while it carries the CDN. Nothing is deleted to
+make room: expired upload sessions are released by `phis maintain --task upload-sessions` (and the
+scheduled job), after which the command can be run again; live ones go with their own expiry.
 
 ### `phis storage cors`
 

@@ -8,7 +8,11 @@ import {
   resolveMediaQuotaCeilingBytes,
   setMediaSpaceQuotaBytes,
 } from "@/db/media-spaces";
-import { readSiteMediaStorageSettings, setSiteMediaSpaceStorageProfile } from "@/db/media-storage-settings";
+import {
+  checkMediaSpaceStorageProfileChoice,
+  readSiteMediaStorageSettings,
+  setSiteMediaSpaceStorageProfile,
+} from "@/db/media-storage-settings";
 import { getPool } from "@/lib/db";
 import { requireSiteMaintainerApiContext } from "@/lib/guards/site-admin-api";
 import { requireJsonObjectBody } from "@/lib/helpers/request";
@@ -50,14 +54,14 @@ export async function PATCH(request: NextRequest, context: { params: Promise<{ i
     const text = typeof raw === "number" ? String(raw) : typeof raw === "string" ? raw.trim() : "";
     if (!/^[1-9][0-9]{0,9}$/u.test(text)) return refuse("storageProfileId must be a Storage Profile id.");
     profileId = Number(text);
-    const storage = await readSiteMediaStorageSettings(site.id);
-    const profile = storage.profiles.find((candidate) => candidate.id === profileId);
-    if (!profile) return refuse(`Storage Profile #${profileId} does not belong to this Site.`);
-    if (storage.allowedProfileIds.length > 0 && !storage.allowedProfileIds.includes(profileId)) {
-      return refuse(`Storage Profile #${profileId} is not among the offered Profiles.`);
-    }
-    if (profileId !== space.defaultStorageProfileId) {
-      if (profile.disabled) return refuse(`Storage Profile #${profileId} is paused and takes no new uploads.`);
+    const choice = checkMediaSpaceStorageProfileChoice(
+      await readSiteMediaStorageSettings(site.id),
+      { id: profileId },
+      space.defaultStorageProfileId,
+    );
+    if (choice.issue !== null) return refuse(choice.issue);
+    if (choice.changes) {
+      const profile = choice.profile;
       try {
         await checkPhisStorageProviderReadiness(getPool(), profile.providerId);
       } catch (readinessError) {

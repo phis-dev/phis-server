@@ -6,7 +6,7 @@ import { validatePhisAddonManifest } from "./manifest.ts";
 
 function manifest(extra: Record<string, unknown> = {}) {
   return {
-    manifestVersion: 1,
+    manifestVersion: 1, name: "Test Add-on",
     addonId: "@acme/shop",
     packageName: "@acme/shop",
     packageVersion: "1.0.0",

@@ -19,6 +19,7 @@ import {
   phisEffectiveLadderLevel,
   readPhisAddonLevels,
   type PhiGrantOrigin,
+  type PhiLadderInactiveReason,
   type PhiLadderGrant,
   type PhiLadderStanding,
   type PhiTeamGrants,
@@ -78,7 +79,7 @@ export function listPhiCountingLadders(availableProviderIds: ReadonlySet<string>
     const duties = entry.manifest.duties ?? [];
     ladders.set(addonId, {
       ladder: addonId as PhiLadderKey,
-      label: entry.manifest.name ?? addonId,
+      label: entry.manifest.name,
       duties,
       dutyMask: duties.reduce((mask, duty) => mask | (1 << duty.bit), 0),
       levels,
@@ -141,6 +142,26 @@ function teamOrigin(row: { group_id: number; group_name: string; team_level: num
 }
 
 /**
+ * Why a person's grants on a ladder do not count as granted, or null where they do (`PhiLadderInactiveReason`).
+ * One rule for the holders list and for a person's standing: not Staff or a disabled membership first, then a
+ * missing Area role, then a level the ladder no longer offers (`granted` above what `effective` counts).
+ */
+export function phiLadderInactiveReason(input: {
+  enabled: boolean;
+  /** The person's effective Core role flags, own and Teams'. */
+  roleFlags: number;
+  ladder: Pick<PhiCountingLadder, "ladder">;
+  /** The origins' levels as granted. */
+  granted: { level: number };
+  /** The origins' levels each counted as the highest level the ladder offers not above it. */
+  effective: number;
+}): PhiLadderInactiveReason | null {
+  if (!input.enabled || input.roleFlags === 0) return "staff";
+  if (!holdsPhiLadderRequiredRole(input.ladder.ladder, input.roleFlags)) return "role";
+  return input.granted.level > input.effective ? "level" : null;
+}
+
+/**
  * Everything one person holds on a Site with its origins (`PhiUserStanding`): what user administration and a
  * ladder's grant page show ("Accountant through Team Accounting"). Only counting ladders; the Admin's
  * standing on every ladder is read from `coreRoles.flags`, not listed. Each origin states the level it was
@@ -149,6 +170,8 @@ function teamOrigin(row: { group_id: number; group_name: string; team_level: num
  */
 export function projectPhiUserStanding(input: {
   userId: number;
+  /** Whether the person's membership of the Site is enabled. */
+  enabled: boolean;
   personalCoreRoleFlags: number;
   teamCoreRoleRows: readonly PhiTeamCoreRoleRow[];
   ladderRows: readonly PhiLadderStandingRow[];
@@ -160,6 +183,7 @@ export function projectPhiUserStanding(input: {
     const flags = row.role_flags & PHI_TEAM_GRANTABLE_ROLE_MASK;
     if (flags > 0) roleOrigins.push({ origin: teamOrigin(row), flags });
   }
+  const roleFlags = roleOrigins.reduce((flags, entry) => flags | entry.flags, 0);
   const ladders: PhiLadderStanding[] = [];
   // Staff: any Core role, own or a Team's (`isPhiSiteStaff`); nobody else holds a level.
   const staff = roleOrigins.length > 0;
@@ -173,14 +197,22 @@ export function projectPhiUserStanding(input: {
       level: row.level,
       duties: row.duties & ladder.dutyMask,
     }));
-    const combined = staff
-      ? combinePhiLadderStandings(origins.map((origin) => ({ level: phiEffectiveOriginLevel(origin.level, ladder), duties: origin.duties })))
-      : { level: 0, duties: 0 };
-    ladders.push({ ladder: ladder.ladder, level: combined.level, duties: combined.duties & ladder.dutyMask, origins });
+    const counted = combinePhiLadderStandings(origins.map((origin) => ({ level: phiEffectiveOriginLevel(origin.level, ladder), duties: origin.duties })));
+    const combined = staff ? counted : { level: 0, duties: 0 };
+    const reasonLevel = counted.level;
+    ladders.push({
+      ladder: ladder.ladder,
+      level: combined.level,
+      duties: combined.duties & ladder.dutyMask,
+      inactiveReason: phiLadderInactiveReason({
+        enabled: input.enabled, roleFlags, ladder, granted: combinePhiLadderStandings(origins), effective: reasonLevel,
+      }),
+      origins,
+    });
   }
   return {
     userId: input.userId,
-    coreRoles: { flags: roleOrigins.reduce((flags, entry) => flags | entry.flags, 0), origins: roleOrigins },
+    coreRoles: { flags: roleFlags, origins: roleOrigins },
     ladders,
   };
 }

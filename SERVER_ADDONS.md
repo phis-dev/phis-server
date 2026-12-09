@@ -2665,7 +2665,13 @@ store to hold one would make what is configured unreadable to the operator who c
 The declared descriptors are the shape of the answer, not the stored row. A value nobody set falls back
 to its declared default; a stored key nobody declares is ignored; a stored value of the wrong type falls
 back rather than being handed over. An Add-on therefore reads exactly what it declared it would read,
-whatever has accumulated in the column across versions. As with secrets, there is no writer.
+whatever has accumulated in the column across versions. As with secrets, the Add-on has no writer.
+
+The operator writes through the CLI or through Core's generic route `GET`/`PUT /api/site/addons/{scope}/{name}/settings`
+([API.md](./docs/API.md)), which an Add-on's own settings page (a Form over the route, relayed like Core's other site
+forms) uses: the Admin and the Manager on the Add-on's own ladder (its manifest `levels`) may read and save, partially,
+each value checked against the declared type (the body is one key per setting, as a relayed Form sends it), `null` clearing a setting, and the readiness of the Add-on recomputed from
+what is stored. An Add-on without a ladder is configured by the Admin alone. Secrets are never part of it.
 
 ### `notifications:v1`
 

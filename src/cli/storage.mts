@@ -627,10 +627,41 @@ export async function removeStorageProfile(pool: Pool, flags: FlagMap) {
   if (usedByCdn.length > 0) {
     throw new Error(`Storage Profile "${key}" holds the CDN of ${site.key}. Detach it first (phis cdn detach).`);
   }
-  if (Number(usedBySpaces[0]?.count ?? 0) > 0 || Number(usedByAssets[0]?.count ?? 0) > 0) {
+  // Derived files and upload sessions carry foreign keys on the Profile too: without counting them the
+  // DELETE would fail on the raw constraint once only they are left.
+  const { rows: usedByVariants } = await pool.query<{ count: string }>(
+    `SELECT count(*)::text FROM phis.image_asset_variants WHERE storage_profile_id = $1`,
+    [existing.id],
+  );
+  const { rows: usedBySubsets } = await pool.query<{ count: string }>(
+    `SELECT count(*)::text FROM phis.font_asset_subsets WHERE storage_profile_id = $1`,
+    [existing.id],
+  );
+  const { rows: usedBySessions } = await pool.query<{ total: string; expired: string }>(
+    `SELECT count(*)::text AS total, count(*) FILTER (WHERE expires_at < NOW())::text AS expired
+       FROM phis.media_upload_sessions WHERE site_id = $1 AND storage_profile_id = $2`,
+    [site.id, existing.id],
+  );
+  const spaces = Number(usedBySpaces[0]?.count ?? 0);
+  const assets = Number(usedByAssets[0]?.count ?? 0);
+  const variants = Number(usedByVariants[0]?.count ?? 0);
+  const subsets = Number(usedBySubsets[0]?.count ?? 0);
+  const sessions = Number(usedBySessions[0]?.total ?? 0);
+  const expiredSessions = Number(usedBySessions[0]?.expired ?? 0);
+  if (spaces > 0 || assets > 0 || variants > 0 || subsets > 0) {
     throw new Error(
-      `Storage Profile "${key}" is still used by ${usedBySpaces[0]?.count ?? 0} Space(s) and ` +
-      `${usedByAssets[0]?.count ?? 0} Asset(s). Point them elsewhere first.`,
+      `Storage Profile "${key}" is still used by ${spaces} Space(s), ${assets} Asset(s), ` +
+      `${variants} image variant(s) and ${subsets} font subset(s). Point the Spaces elsewhere and remove ` +
+      `or move the files first.`,
+    );
+  }
+  if (sessions > 0) {
+    // Nothing is deleted here: a session may belong to a transfer still running. Expired ones are
+    // released by the maintenance step; the others by their own expiry or when the upload ends.
+    throw new Error(
+      `Storage Profile "${key}" is still named by ${sessions} upload session(s), ${expiredSessions} of them ` +
+      `expired. Expired sessions are released by "phis maintain --task upload-sessions" (and the scheduled ` +
+      `job); try again once the others have finished or expired.`,
     );
   }
 

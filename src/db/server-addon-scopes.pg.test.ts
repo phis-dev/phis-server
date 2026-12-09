@@ -54,7 +54,7 @@ const target = {
 
 /** Just enough manifest for the capability to derive a schema name and find the table. */
 const manifest = {
-  manifestVersion: 1,
+  manifestVersion: 1, name: "Test Add-on",
   addonId: "@pgtest/listings",
   packageName: "@pgtest/listings-server",
   packageVersion: "0.1.0",

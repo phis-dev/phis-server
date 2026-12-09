@@ -153,6 +153,15 @@ describe("POST /api/site/admin/users", () => {
     expect(mocks.notify).toHaveBeenCalledTimes(1);
   });
 
+  it("refuses Admin together with another Core role before anything is written", async () => {
+    mocks.getByEmail.mockResolvedValue(null);
+    const response = await POST(request("POST", { ...RECORD, email: "new@example.test", roles: ["admin", "builder"] }));
+    expect(response.status).toBe(400);
+    expect(await response.json()).toMatchObject({ code: "admin_exclusive" });
+    expect(mocks.ensureAccount).not.toHaveBeenCalled();
+    expect(mocks.upsertMembership).not.toHaveBeenCalled();
+  });
+
   it("answers 409 when the address was registered between the lookup and the write", async () => {
     mocks.getByEmail.mockResolvedValue(null);
     mocks.ensureAccount.mockRejectedValue(new Error("ACCOUNT_EXISTS"));
@@ -241,6 +250,23 @@ describe("PUT /api/site/admin/users and the 0.12 role model", () => {
     expect(mocks.save).toHaveBeenLastCalledWith(expect.objectContaining({ coreRoleFlags: PhiBaseRole.Staff | PhiBaseRole.Accountant }));
   });
 
+  it("refuses Admin together with any other Core role, and lets Admin alone and other combinations through", async () => {
+    mocks.getMembership.mockResolvedValue({ coreRoleFlags: 0, enabled: true });
+    for (const roles of [["admin", "author"], ["admin", "staff"], ["admin", "maintainer", "supporter"]]) {
+      mocks.save.mockClear();
+      const response = await PUT(request("PUT", { ...RECORD, roles }));
+      expect(response.status).toBe(400);
+      expect(await response.json()).toMatchObject({ code: "admin_exclusive" });
+      expect(mocks.save).not.toHaveBeenCalled();
+    }
+    // Staff kept from the stored row counts as another role too: never trimmed silently.
+    mocks.getMembership.mockResolvedValue({ coreRoleFlags: PhiBaseRole.Staff, enabled: true });
+    expect((await PUT(request("PUT", { ...RECORD, roles: ["admin"] }))).status).toBe(400);
+    expect((await PUT(request("PUT", { ...RECORD, roles: ["admin"], staff: false }))).status).toBe(200);
+    expect(mocks.save).toHaveBeenLastCalledWith(expect.objectContaining({ coreRoleFlags: PhiBaseRole.Admin }));
+    expect((await PUT(request("PUT", { ...RECORD, roles: ["author", "publisher"] }))).status).toBe(200);
+  });
+
   it("refuses addonRoles, which are granted through /api/site/grants now", async () => {
     const response = await PUT(request("PUT", { ...RECORD, addonRoles: ["@acme/shop:manager"] }));
     expect(response.status).toBe(400);
@@ -272,6 +298,15 @@ describe("PATCH /api/site/admin/users { staff }", () => {
     expect(mocks.maintainerGuard).toHaveBeenCalled();
     expect(mocks.upsertMembership).toHaveBeenCalledWith({ userId: 41, siteId: 7, coreRoleFlags: PhiBaseRole.Staff });
     expect((await PATCH(request("PATCH", { userId: 3, staff: true }))).status).toBe(403);
+  });
+
+  it("refuses Staff on an Admin", async () => {
+    const { PATCH } = await import("./route");
+    mocks.getMembership.mockResolvedValue({ coreRoleFlags: PhiBaseRole.Admin, enabled: true });
+    const response = await PATCH(request("PATCH", { userId: 41, staff: true }));
+    expect(response.status).toBe(400);
+    expect(await response.json()).toMatchObject({ code: "admin_exclusive" });
+    expect(mocks.upsertMembership).not.toHaveBeenCalled();
   });
 
   it("takes Staff away only through the Admin's guard", async () => {
@@ -405,7 +440,7 @@ describe("GET /api/site/admin/users?userId with the standing", () => {
     expect(user.effectiveCoreRoleFlags).toBe(PhiBaseRole.Staff | PhiBaseRole.Accountant);
     // Undeclared duty bits and ladders that do not count here are not shown.
     expect(user.standing.ladders).toEqual([{
-      ladder: SHOP, level: 3, duties: 1,
+      ladder: SHOP, level: 3, duties: 1, inactiveReason: null,
       origins: [
         { origin: { kind: "personal" }, level: 3, duties: 0 },
         { origin: { kind: "team", groupId: 5, groupName: "Accounting", teamLevel: 3 }, level: 3, duties: 1 },

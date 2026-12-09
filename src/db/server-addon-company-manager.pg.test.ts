@@ -36,7 +36,7 @@ describe("a Company group's Manager administering colleagues through groups:v1",
   let project = 0;
 
   const manifest = {
-    manifestVersion: 1, addonId: ADDON, packageName: ADDON, levels: 15, packageVersion: "0.1.0", serverAbi: "1",
+    manifestVersion: 1, name: "Test Add-on", addonId: ADDON, packageName: ADDON, levels: 15, packageVersion: "0.1.0", serverAbi: "1",
     capabilities: [], serviceProviders: [], requiredCoreCapabilities: ["@phis/server/groups:v1"],
     apiRoutes: [], hooks: [], jobs: [], settings: [], groups: [], schema: null, queries: null, migrationVersion: 1,
     groupWriter: { requires: [{ ladder: ADDON, minLevel: "manager" }] },

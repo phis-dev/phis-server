@@ -64,7 +64,7 @@ const target = {
 };
 
 const manifest = {
-  manifestVersion: 1,
+  manifestVersion: 1, name: "Test Add-on",
   addonId: ADDON,
   packageName: ADDON,
   // Member, Author and Editor: the levels the queries below ask for.

@@ -14,7 +14,7 @@ const ADDON = "@acme/market";
 
 function manifest(extra: Record<string, unknown> = {}) {
   return {
-    manifestVersion: 1,
+    manifestVersion: 1, name: "Test Add-on",
     addonId: ADDON,
     packageName: ADDON,
     packageVersion: "1.0.0",
@@ -42,6 +42,11 @@ const issues = (extra: Record<string, unknown>) => validatePhisAddonManifest(man
 describe("an Add-on's access declarations", () => {
   it("accepts a manifest that declares no duties and no routes", () => {
     expect(validatePhisAddonManifest(manifest()).issues).toEqual([]);
+  });
+
+  it("refuses a manifest without a display name, or with an untrimmed one", () => {
+    expect(issues({ name: undefined })).toMatch(/name: is required/u);
+    expect(issues({ name: " Shop" })).toMatch(/name: must be trimmed/u);
   });
 
   it("has no ladder without levels: no duties and no condition on it, and a level only where it is offered", () => {

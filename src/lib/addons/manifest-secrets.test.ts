@@ -8,7 +8,7 @@ import { validatePhisAddonManifest } from "./manifest.ts";
 
 function manifest(extra: Record<string, unknown> = {}, required: string[] = []) {
   return {
-    manifestVersion: 1, addonId: "@acme/github", packageName: "@acme/github", packageVersion: "1.0.0", serverAbi: "^1",
+    manifestVersion: 1, name: "Test Add-on", addonId: "@acme/github", packageName: "@acme/github", packageVersion: "1.0.0", serverAbi: "^1",
     capabilities: [], serviceProviders: [], requiredCoreCapabilities: required, apiRoutes: [], hooks: [], jobs: [], schema: null, migrationVersion: 0,
     ...extra,
   };

@@ -54,6 +54,7 @@ import { getEffectiveUserSiteAuthorization } from "@/db/user-site-memberships";
 import { PHI_CORE_ACCOUNTING_LADDER } from "@/lib/authorization";
 import { GET as ladders } from "./route";
 import { GET as holders } from "./holders/route";
+import { GET as standing } from "./standing/route";
 import { GET as teams, PUT as putTeam } from "./teams/route";
 import { DELETE as revoke, PUT as grant } from "./personal/route";
 
@@ -162,6 +163,20 @@ describe.skipIf(!configured)("the grant pages' reads", () => {
     // Author is not offered: the grant counts as Member, the origin keeps what was granted.
     expect(rows[people.author]).toMatchObject({ level: 1, inactive: true, inactiveReason: "level", origins: [{ level: 3 }] });
     expect(rows[customer]).toMatchObject({ inactive: true, inactiveReason: "staff" });
+  });
+
+  it("lets plain Staff read their own standing, with why it does not count, and nobody else's", async () => {
+    state.actor = people.author;
+    const own = await read(standing, `/standing?userId=${people.author}`);
+    expect(own.status).toBe(200);
+    expect(own.body.standing.ladders).toContainEqual(expect.objectContaining({ ladder: LADDER, level: 1, inactiveReason: "level" }));
+    state.actor = people.editor;
+    const mine = await read(standing, `/standing?userId=${people.editor}`);
+    expect(mine.body.standing.ladders).toContainEqual(expect.objectContaining({ ladder: LADDER, level: 7, inactiveReason: null }));
+    expect((await read(standing, `/standing?userId=${people.author}`)).status).toBe(403);
+    state.actor = people.admin;
+    const other = await read(standing, `/standing?userId=${customer}`);
+    expect(other.body.standing.ladders).toContainEqual(expect.objectContaining({ ladder: LADDER, level: 0, inactiveReason: "staff" }));
   });
 
   it("evaluates the effective level: the highest offered one below a grant, and nothing for a customer", async () => {

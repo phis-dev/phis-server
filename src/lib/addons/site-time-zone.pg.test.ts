@@ -29,7 +29,7 @@ const EMITTED_EVENT = `${ADDON_ID}:day.closed`;
 const seen = vi.hoisted(() => [] as Array<{ kind: string; site: unknown }>);
 const entry = vi.hoisted(() => {
   const manifest = {
-    manifestVersion: 1,
+    manifestVersion: 1, name: "Test Add-on",
     addonId: "@pgtest/time-zone",
     packageName: "@pgtest/time-zone",
     packageVersion: "0.0.0",

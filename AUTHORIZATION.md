@@ -170,6 +170,11 @@ reader asks for the effective flags, in TypeScript through the snapshot and in S
 administration, notices, the author picker. Reusable access policies are centrally declared masks in
 `src/lib/authorization.ts`, not separate permissions:
 
+A Site Admin holds no other Core role (owner, 2026-12-09): Admin passes every role check already, so a write of a
+person's own Core roles that combines Admin with any other bit (Staff included) is refused -- `400 admin_exclusive` on
+`/api/site/admin/users`, an error from `phis site admin` -- and never trimmed. A Team's roles are not a person's own
+flags (a Team never carries Admin), so an Admin's effective access is unaffected by them.
+
 ```text
 Site administration  = Admin only
 Site maintenance     = Maintainer

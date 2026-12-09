@@ -19,7 +19,8 @@ and who reads them, what an attachment is, and how it is delivered are settled i
 
 A ticket is the work around a conversation, never the conversation. Support owns the type, the queue,
 the assignee, the tasks, the status ladder and the two clocks; the thread beneath it belongs to Core and
-is reached the same way every other thread is.
+is reached the same way every other thread is -- by participation -- and, for Support's own readers, by
+reach to the ticket as well (THREADS.md section 3, "Whoever reaches a ticket reaches its thread").
 
 That split is why `@phis/support` binds `threads:v1` and `resource-links:v1` and holds no message table
 of its own. It is also why this document can be short: what Support adds to a conversation is who is
@@ -134,8 +135,10 @@ one ticket type, not requestable -- and it is a declared seed, materialized on p
 built: `POST`/`PATCH` under `/api/site/support/queues` and `/api/site/support/ticket-types`, behind
 `Maintainer | Admin` rather than the Supporter role the listings use, because a queue names a group and
 creating groups is Site administration
-([GROUPS_AND_STORAGE.md](../GROUPS_AND_STORAGE.md) section 6). There is no CLI command, and no
-administration surface in `@phis/support` yet.
+([GROUPS_AND_STORAGE.md](../GROUPS_AND_STORAGE.md) section 6). There is no CLI command. `@phis/support`
+hosts the surface at `/settings/support` in two Areas: in `admin` (Maintainer and Admin) the categories, the
+defaults and the queues with full management, and in `intra` (Supporter) "My queues", the queues of the
+reader's teams, where only a queue's Manager renames. The routes' guards are unchanged.
 
 Three rules hold that administration together, and each is the seed's consequence. **A key is never
 edited**: it is what the seed finds its own rows by, so changing one would not rename a row, it would

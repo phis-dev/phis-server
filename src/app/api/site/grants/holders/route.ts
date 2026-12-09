@@ -4,11 +4,11 @@ import { isPhiLadderKey, type PhiLadderKey } from "@phis/contracts/access";
 import { combinePhiLadderStandings, type PhiGrantOrigin } from "@phis/contracts/levels";
 import type { PhiGroupMembershipFlagValue } from "@phis/contracts/site-groups";
 
-import { isPhiLadderManager, phiEffectiveOriginLevel } from "@/lib/addons/ladders";
+import { isPhiLadderManager, phiEffectiveOriginLevel, phiLadderInactiveReason } from "@/lib/addons/ladders";
 import { listPhiLadderHolderRows } from "@/db/ladder-grants.mts";
 import { userDisplayNameSql } from "@/db/user-profiles";
 import { phiGrantRefusalResponse, readPhiGrantLocale, requirePhiGrantContext, translatePhiLadderLabels } from "@/lib/grants-api";
-import { canPhiViewerAccess, holdsPhiLadderRequiredRole, PHI_ACCESS_SITE_MAINTENANCE } from "@/lib/authorization";
+import { canPhiViewerAccess, PHI_ACCESS_SITE_MAINTENANCE } from "@/lib/authorization";
 import { getPool } from "@/lib/db";
 
 export const dynamic = "force-dynamic";
@@ -73,10 +73,7 @@ export async function GET(request: NextRequest) {
       const combined = combinePhiLadderStandings(holder.origins.map((origin) => ({
         level: phiEffectiveOriginLevel(origin.level, ladder), duties: origin.duties,
       })));
-      const inactiveReason = !enabled || roleFlags === 0 ? "staff"
-        : !holdsPhiLadderRequiredRole(ladder.ladder, roleFlags) ? "role"
-          : granted.level > combined.level ? "level"
-            : null;
+      const inactiveReason = phiLadderInactiveReason({ enabled, roleFlags, ladder, granted, effective: combined.level });
       // `self`: the caller's own row, which no grant surface offers to change (nobody grants themselves).
       return {
         ...holder, level: combined.level, duties: combined.duties & ladder.dutyMask,

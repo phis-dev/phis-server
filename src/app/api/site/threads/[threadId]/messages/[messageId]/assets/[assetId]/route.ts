@@ -1,6 +1,8 @@
 import { NextRequest, NextResponse } from "next/server";
 
 import { getMediaAssetBySiteAndId } from "@/db/media";
+import { normalizePhiImageAssetVariantKey } from "@/lib/constants/media";
+import { ensureImageAssetVariant } from "@/lib/image-variants";
 import { getMediaStorageProfile } from "@/db/media-spaces";
 import { readThreadMessageAsset } from "@/db/threads";
 import { requireSiteAuthenticatedApiContext } from "@/lib/guards/site-admin-api";
@@ -23,6 +25,12 @@ export const dynamic = "force-dynamic";
  * address is checked against the others, which is why guessing an id gets nowhere the thread has not
  * already admitted the reader to.
  *
+ * `?variant=<key>` asks for a rendition of an image instead of the original: the numeric
+ * `PhiImageAssetVariantKey`, the same key the media variants route takes in its path. It is made only
+ * after the reader has been admitted, because the variants route refuses an `Internal` Asset to any
+ * browser. An unknown key is a 400; a file that is no image, or a rendition that cannot be made, is
+ * answered with the original, as without the parameter.
+ *
  * Streamed rather than read: delivery only moves bytes, and holding the object would make the largest
  * one a Site accepts the memory a single download costs.
  */
@@ -38,6 +46,12 @@ export async function GET(
   const userId = context?.session?.userId ?? null;
   if (!site || userId == null) {
     return NextResponse.json({ error: "Authentication required." }, { status: 401 });
+  }
+
+  const rawVariant = request.nextUrl.searchParams.get("variant");
+  const variantKey = rawVariant == null ? null : normalizePhiImageAssetVariantKey(rawVariant);
+  if (rawVariant != null && variantKey == null) {
+    return NextResponse.json({ error: "Unknown variant." }, { status: 400 });
   }
 
   const { threadId, messageId, assetId } = await params;
@@ -65,6 +79,23 @@ export async function GET(
   const asset = await getMediaAssetBySiteAndId(site.id, link.assetId);
   if (!asset) {
     return new NextResponse(null, { status: 404 });
+  }
+  if (variantKey != null) {
+    const variant = await ensureImageAssetVariant(asset, variantKey).catch(() => null);
+    const body = variant ? await variant.storage.getObjectStream(variant.storageKey) : null;
+    if (variant && body) {
+      return new NextResponse(body, {
+        status: 200,
+        headers: {
+          "content-type": variant.head.contentType || variant.contentType,
+          "content-length": String(variant.head.byteSize),
+          // Per reader like the original, but a rendition never changes under its key.
+          "cache-control": "private, max-age=300",
+          "content-disposition": "inline",
+          "x-content-type-options": "nosniff",
+        },
+      });
+    }
   }
   const profile = await getMediaStorageProfile(site.id, asset.storageProfileId);
   if (!profile) {

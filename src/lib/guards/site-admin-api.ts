@@ -19,6 +19,7 @@ import {
   PHI_ACCESS_SITE_ADMIN,
   PHI_ACCESS_SITE_MEDIA,
   PHI_ACCESS_STRUCTURE_AUTHORING,
+  PHI_ACCESS_STAFF,
   PHI_ACCESS_SUPPORT,
   PHI_CORE_ROLE_PROVIDER_ID,
   type PhiViewerAccessPolicy,
@@ -175,6 +176,14 @@ export const PHI_SITE_MEDIA_API_POLICY = {
 
 export async function requireSiteMediaApiContext(request: NextRequest): Promise<SiteAdminApiGuard> {
   return requireSiteRoleApiContext(request, PHI_SITE_MEDIA_API_POLICY);
+}
+
+/** Any signed-in Staff account of the Site (any Core role); customers are refused. */
+export async function requireSiteStaffApiContext(request: NextRequest): Promise<SiteAdminApiGuard> {
+  return requireSiteRoleApiContext(request, {
+    policy: PHI_ACCESS_STAFF,
+    missingRoleMessage: "Site staff required.",
+  });
 }
 
 export async function requireSiteSupportApiContext(request: NextRequest): Promise<SiteAdminApiGuard> {

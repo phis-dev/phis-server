@@ -34,6 +34,7 @@ function manifestWith(descriptor = incidentSchemaDescriptor): PhisAddonManifestV
   return {
     manifestVersion: 1,
     addonId: ADDON_ID,
+    name: "Tracker",
     packageName: "@pgtest/tracker-server",
     packageVersion: "0.1.0",
     serverAbi: "^1",

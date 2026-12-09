@@ -3,7 +3,9 @@ import { NextResponse } from "next/server";
 
 import {
   checkSiteMediaStorageSettingsUpdate,
+  describeSpacesOutsideAllowedStorageProfiles,
   readSiteMediaStorageSettings,
+  readSpacesOutsideAllowedStorageProfiles,
   updateSiteMediaStorageSettings,
   type SiteMediaStorageSettingsUpdate,
 } from "@/db/media-storage-settings";
@@ -75,6 +77,13 @@ export async function PATCH(request: NextRequest) {
   };
   const current = await readSiteMediaStorageSettings(site.id);
   issues.push(...checkSiteMediaStorageSettingsUpdate(current, update));
+  // A User or Group Space keeps the Profile it was made on; narrowing the list must not strand it.
+  if (update.allowedProfileIds) {
+    const stranded = describeSpacesOutsideAllowedStorageProfiles(
+      await readSpacesOutsideAllowedStorageProfiles(site.id, update.allowedProfileIds),
+    );
+    if (stranded) issues.push(stranded);
+  }
   if (issues.length > 0) {
     return NextResponse.json({ error: "Invalid Media storage settings payload.", details: issues }, { status: 400 });
   }

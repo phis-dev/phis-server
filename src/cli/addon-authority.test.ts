@@ -19,7 +19,7 @@ const ADDON = "@acme/tickets";
 
 function manifest(packageVersion: string, queries: unknown[]) {
   return {
-    manifestVersion: 1,
+    manifestVersion: 1, name: "Test Add-on",
     addonId: ADDON,
     packageName: ADDON,
     packageVersion,

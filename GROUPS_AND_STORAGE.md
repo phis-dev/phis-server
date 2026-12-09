@@ -528,6 +528,8 @@ give a Team a ladder's level or duties    Admin, or that ladder's       --
 set the Site quota ceiling per Space kind = Maintainer | Admin
 set that group's Space quota, up to the Site ceiling
                                           = that group's Manager, or Maintainer | Admin
+point that group's Space at another Storage Profile
+                                          = Maintainer | Admin
 write in the group's Media Space          = Author
 read and discover the group's Media Space = Member
 ```
@@ -589,6 +591,30 @@ The Site configuration additionally owns a maximum per-Space override for each S
 Manager may set that group's `quota_bytes` up to that ceiling; only Maintainer or Admin may move the
 ceiling itself. Without it, delegating capacity would delegate the Site budget: an actor who can raise
 their own allowance has no allowance.
+
+Both go through `PATCH /api/site/media/spaces/<address>`, `{ quotaBytes?, storageProfile? }` with at
+least one of them. `quotaBytes` is the override (`null` hands the Space back to the Site default); a
+Manager who names more than the ceiling, or `null` while a ceiling is set, gets 403
+`quota_ceiling_exceeded`. `storageProfile` is the key of the Storage Profile the Space writes new files
+to, Maintainer and Admin only (403 `space_forbidden` to a Manager), for a Group or User Space. It must be
+one of the Site's media Profiles -- never a CDN Profile -- among the offered ones
+(`allowed_storage_profile_ids`), and, where it changes the Space's Profile, not a paused one (400
+`invalid_storage_profile`); every serving Instance must hold its Provider, as for `phis storage use` (409
+`storage_provider_not_ready`). Existing Assets stay on the Profile they were written to. A group whose
+Space does not exist yet gets one from this route, once the request has passed every check: assigning
+capacity or storage is an administrative decision made ahead of use. The groups administration
+(`GET /api/site/groups?scope=site`) reports each row's `spaceStorageProfile`, the key of the Profile its
+Space writes to (`null` without a Space, where the Site's default for new Group Spaces will decide); the
+member scope does not carry it.
+
+Narrowing the allowed list (`allowed_storage_profile_ids`, `PATCH /api/site/admin/media/storage`
+`allowedProfileIds`) is refused with 400 while the Site Space, a default Profile or any User or Group
+Space still writes to a Profile that would fall out of it. The `details` name the Spaces by address
+(`user:<id>`, `group:<id>`, the first few and a count of the rest); point them elsewhere first.
+
+`phis storage del` likewise refuses while Spaces, Assets, image variants, font subsets or upload
+sessions still name the Profile, with the counts; expired sessions are released by
+`phis maintain --task upload-sessions`, never deleted by the command.
 
 ### Availability is separate from capacity
 
@@ -1224,8 +1250,9 @@ keeps ordinary authoring independent of the Groups Module. Anyone who needs thei
 `/app`, where the same memberships apply.
 
 Administration does not get a Space selector in the shared picker either. Another user's User Space is
-never listed; administration reaches it only by naming it as `user:<id>`, which only the Space quota route
-`PATCH /api/site/media/spaces/<address>` accepts, and only from Maintainer or Admin.
+never listed; administration reaches it only by naming it as `user:<id>`, which only the Space route
+`PATCH /api/site/media/spaces/<address>` (quota and Storage Profile) accepts, and only from Maintainer or
+Admin.
 
 A selector offers only Spaces the server returned as accessible. The Folder filter is scoped to the
 active Space. Upload inherits only the trusted active Space and explicitly selected Folder;

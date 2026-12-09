@@ -47,7 +47,7 @@ const target = {
 };
 
 const manifest = {
-  manifestVersion: 1,
+  manifestVersion: 1, name: "Test Add-on",
   addonId: "@pgtest/search",
   packageName: "@pgtest/search",
   packageVersion: "0.1.0",

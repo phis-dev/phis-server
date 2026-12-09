@@ -40,7 +40,7 @@ import {
   readRequestBody,
 } from "@/lib/helpers/request";
 
-import { PhiBaseRole, PhiUserEmailSource, isPhiLadderKey } from "@phis/contracts/access";
+import { PhiBaseRole, PhiUserEmailSource, isPhiAdminExclusiveViolation, isPhiLadderKey } from "@phis/contracts/access";
 import { PHI_LADDER_DUTY_MASK } from "@phis/contracts/levels";
 import { readPhiGroupMembershipLevel } from "@phis/contracts/site-groups";
 
@@ -62,6 +62,12 @@ const ACCOUNT_SHARED_RESPONSE = {
   code: "account_shared",
   error:
     "This account also belongs to other sites; only its roles and enabled state can be changed here.",
+} as const;
+
+/** A Site Admin holds no other Core role: Admin passes every role check already, so the combination is refused, never trimmed. */
+const ADMIN_EXCLUSIVE_RESPONSE = {
+  code: "admin_exclusive",
+  error: "An Admin holds every role already; Admin cannot be combined with another Core role.",
 } as const;
 
 function normalize(value: QueryValue) {
@@ -149,7 +155,7 @@ function applyStaffRule(requested: number, current: number, body: Record<string,
  * Everything one person holds on the Site with its origins (`PhiUserStanding`): their own Core roles and
  * their Teams', and their standing on each ladder that counts here. Three reads, for one person.
  */
-async function readUserStanding(siteId: number, userId: number, personalCoreRoleFlags: number) {
+async function readUserStanding(siteId: number, userId: number, personalCoreRoleFlags: number, enabled: boolean) {
   const pool = getPool();
   const [teamCoreRoleRows, ladderRows, availableProviderIds] = await Promise.all([
     readPhiTeamCoreRoleRows(pool, siteId, userId),
@@ -158,6 +164,7 @@ async function readUserStanding(siteId: number, userId: number, personalCoreRole
   ]);
   return projectPhiUserStanding({
     userId,
+    enabled,
     personalCoreRoleFlags,
     teamCoreRoleRows,
     ladderRows,
@@ -228,7 +235,7 @@ export async function GET(request: NextRequest) {
     if (!target || !target.siteIds.includes(site.id) || !membership) {
       return NextResponse.json({ error: "User not found." }, { status: 404 });
     }
-    const standing = await readUserStanding(site.id, target.id, membership.coreRoleFlags);
+    const standing = await readUserStanding(site.id, target.id, membership.coreRoleFlags, membership.enabled);
     return NextResponse.json({
       user: {
         id: target.id,
@@ -341,6 +348,10 @@ export async function POST(request: NextRequest) {
 
   if (!email || !firstName || !lastName) {
     return NextResponse.json({ error: "Missing required fields." }, { status: 400 });
+  }
+
+  if (isPhiAdminExclusiveViolation(roleFlags)) {
+    return NextResponse.json(ADMIN_EXCLUSIVE_RESPONSE, { status: 400 });
   }
 
   const existingUser = await getUserAccountByEmail(email);
@@ -458,7 +469,8 @@ export async function POST(request: NextRequest) {
 /**
  * Saves one user: name, address, own Core roles (Staff kept unless `staff: false`, `applyStaffRule`) and
  * enabled state, in one transaction (AUTHORIZATION.md section 5). Levels and duties are not saved here; they
- * are granted through `/api/site/grants`. The answer carries `standing` as `GET ?userId=` does.
+ * are granted through `/api/site/grants`. The answer carries `standing` as `GET ?userId=` does. Admin together with any
+ * other Core role is refused: `400 admin_exclusive`, nothing saved.
  */
 export async function PUT(request: NextRequest) {
   const { context, error } = await requireSiteAdminOnlyApiContext(request);
@@ -509,6 +521,10 @@ export async function PUT(request: NextRequest) {
 
   if (body.addonRoles !== undefined) {
     return NextResponse.json({ error: "addonRoles is gone; levels and duties are granted through /api/site/grants." }, { status: 400 });
+  }
+
+  if (!isSelf && (body.roles !== undefined || typeof body.staff === "boolean") && isPhiAdminExclusiveViolation(requestedRoleFlags)) {
+    return NextResponse.json(ADMIN_EXCLUSIVE_RESPONSE, { status: 400 });
   }
 
   if (isSelf && (body.roles !== undefined || typeof body.staff === "boolean") && requestedRoleFlags !== (currentMembership?.coreRoleFlags ?? 0)) {
@@ -607,7 +623,7 @@ export async function PUT(request: NextRequest) {
   }
 
   const savedEnabled = requestedEnabled ?? currentMembership?.enabled ?? true;
-  const standing = await readUserStanding(site.id, target.id, effectiveRoleFlags);
+  const standing = await readUserStanding(site.id, target.id, effectiveRoleFlags, savedEnabled);
   return NextResponse.json({
     userId: target.id,
     email: requestedEmail,
@@ -704,6 +720,9 @@ async function patchStaff(request: NextRequest, body: Record<string, unknown>) {
   const coreRoleFlags = body.staff === true
     ? membership.coreRoleFlags | PhiBaseRole.Staff
     : membership.coreRoleFlags & ~PhiBaseRole.Staff;
+  if (isPhiAdminExclusiveViolation(coreRoleFlags)) {
+    return NextResponse.json(ADMIN_EXCLUSIVE_RESPONSE, { status: 400 });
+  }
   await upsertUserSiteMembership({ userId, siteId: context.site.id, coreRoleFlags });
   return NextResponse.json({ userId, coreRoleFlags, roleTags: buildRoleTags(coreRoleFlags) });
 }
