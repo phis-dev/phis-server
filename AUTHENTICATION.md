@@ -286,7 +286,9 @@ hashing, verification, rehash policy, reset-token consumption, and session revoc
 operations. Login and recovery responses must not disclose whether an email or account exists.
 
 TOTP enrollment is Site-scoped. Core creates the secret and `otpauth` payload; the Auth UI may render its
-QR code and manual setup key. Enrollment becomes active only after the user confirms a valid six-digit
+QR code and manual setup key. The `otpauth` payload names the account by the person's normalized email address
+(the address they sign in with, not the user id) and carries the Site name as issuer, so the authenticator app
+lists it by a name the person recognises. Enrollment becomes active only after the user confirms a valid six-digit
 code. Recovery codes are generated once, displayed once, stored only as hashes, and consumed atomically.
 A set holds ten codes, each with its position 1 to 10 (`factor_data.position`); every answer that carries
 codes lists them in that order, so the first is code 1, and a printed list and the status below name a

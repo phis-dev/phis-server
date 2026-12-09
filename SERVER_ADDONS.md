@@ -276,6 +276,9 @@ Every Add-on exports a server-only manifest, `PhisAddonManifestV1` from `@phis/c
 
 - `manifestVersion`
 - `addonId` (the logical id; the route namespace is derived from it), `packageName`, `packageVersion`
+- `name`: the Add-on's display name in its `sourceLocale`, trimmed, 1 to 64 characters. **Required**, with no
+  fallback to `addonId`: manifest validation reports a missing or malformed one and Core refuses to install
+  or upgrade such a manifest. It is shown wherever people pick or see the Add-on and is not an identifier
 - `serverAbi`: the compatible Add-on ABI range
 - `capabilities`: provided capabilities with their interface digests
 - `serviceProviders`: service-provider descriptors when the Add-on implements a Core-owned service kind
