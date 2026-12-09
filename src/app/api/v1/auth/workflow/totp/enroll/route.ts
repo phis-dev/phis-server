@@ -1,5 +1,6 @@
 import { NextRequest, NextResponse } from "next/server";
 
+import { getUserAccountById } from "@/db/user-accounts";
 import { createPendingTotpFactor } from "@/db/user-auth-factors";
 import { getSessionFromRequest } from "@/db/user-sessions";
 import { verifyCsrfRequest } from "@/lib/auth";
@@ -31,6 +32,10 @@ export async function POST(request: NextRequest) {
   ) {
     return NextResponse.json({ error: "TOTP enrollment is not available in this workflow." }, { status: 409 });
   }
+  const user = await getUserAccountById(session.userId);
+  if (!user) {
+    return NextResponse.json({ error: "Authentication required." }, { status: 401 });
+  }
   const factor = await createPendingTotpFactor({
     userId: session.userId,
     siteId: session.siteId,
@@ -41,7 +46,8 @@ export async function POST(request: NextRequest) {
     otpauthUri: buildTotpUri({
       manualKey: factor.manualKey,
       issuer: siteContext.site.name,
-      accountName: `user-${session.userId}`,
+      // The address the person signs in with, so the authenticator app lists the account by a name they recognise.
+      accountName: user.emailNormalized,
     }),
   });
 }
