@@ -1151,6 +1151,15 @@ CREATE TABLE IF NOT EXISTS phis.user_auth_factors (
       FALSE
     )
   ),
+  -- A recovery code carries its place in its set of ten (`replaceRecoveryCodes`), 1 to 10, so the codes are
+  -- shown and numbered in the order they were printed and a used one is named by its number.
+  CONSTRAINT user_auth_factors_recovery_code_data_check CHECK (
+    factor_type <> 3 OR CASE
+      WHEN jsonb_typeof(factor_data->'position') = 'number'
+        THEN (factor_data->>'position')::numeric IN (1, 2, 3, 4, 5, 6, 7, 8, 9, 10)
+      ELSE FALSE
+    END
+  ),
   CONSTRAINT user_auth_factors_user_site_type_key_unique
     UNIQUE (user_id, site_id, factor_type, factor_key)
 );
@@ -1161,6 +1170,10 @@ CREATE INDEX IF NOT EXISTS user_auth_factors_user_site_type_idx
 CREATE UNIQUE INDEX IF NOT EXISTS user_auth_factors_passkey_key_unique_idx
   ON phis.user_auth_factors (factor_key)
   WHERE factor_type = 1;
+
+CREATE UNIQUE INDEX IF NOT EXISTS user_auth_factors_recovery_code_position_unique_idx
+  ON phis.user_auth_factors (user_id, site_id, (factor_data->'position'))
+  WHERE factor_type = 3;
 
 CREATE TABLE IF NOT EXISTS phis.auth_transactions (
   id UUID PRIMARY KEY,

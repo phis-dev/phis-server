@@ -8,7 +8,7 @@ public or internal token, and `session` is the visitor's Site session with the a
 passes (see [AUTHORIZATION.md](../AUTHORIZATION.md)). A route with no access entry performs its own checks
 or none; read its source. Request and response shapes are not listed; the source is linked per route.
 
-262 routes.
+263 routes.
 
 ## Contents
 
@@ -17,7 +17,7 @@ or none; read its source. Request and response shapes are not listed; the source
 - [`/api/site`](#apisite) (162)
 - [`/api/v1/addons`](#apiv1addons) (3)
 - [`/api/v1/admin`](#apiv1admin) (1)
-- [`/api/v1/auth`](#apiv1auth) (41)
+- [`/api/v1/auth`](#apiv1auth) (42)
 - [`/api/v1/email`](#apiv1email) (1)
 - [`/api/v1/entries`](#apiv1entries) (2)
 - [`/api/v1/forms`](#apiv1forms) (8)
@@ -321,7 +321,8 @@ Versioned API a Site calls server-to-server with its token (`x-phis-token`), and
 | PATCH | [`/api/v1/auth/account/passkeys/{passkeyId}`](../src/app/api/v1/auth/account/passkeys/[passkeyId]/route.ts) | CSRF token; Site session, checked in the handler; internal token | Renames one of the account's own passkeys: `{ label }`, 1-128 characters after trimming. Answers `{ passkey }` as `GET account/passkeys` lists it. Removal is `DELETE account/factors/:id`. |
 | POST | [`/api/v1/auth/account/passkeys/register/options`](../src/app/api/v1/auth/account/passkeys/register/options/route.ts) | CSRF token; Site session, checked in the handler; internal token | Starts registering a passkey for the signed-in account, or for a sign-in that has to enroll a second factor and may use a passkey for it. No body. Answers `{ options }`, the `PublicKeyCredentialCreationOptionsJSON` for `navigator.credentials.create()`; its challenge is good for one `register/verify` within five minutes. |
 | POST | [`/api/v1/auth/account/passkeys/register/verify`](../src/app/api/v1/auth/account/passkeys/register/verify/route.ts) | CSRF token; Site session, checked in the handler; internal token | Finishes a passkey registration: `{ response, label? }`, `response` being the browser's `RegistrationResponseJSON` and `label` the name to show (default "Passkey"). Answers `{ complete: false, passkey }` for a signed-in account; for a sign-in that had to enroll a second factor the sign-in completes with it: `{ complete: true, area, next, passkey }`. The person's first passkey brings recovery codes where they have none left: then the answer also carries `recoveryCodes: string[]`, shown once and never again. Refusals carry a `code` (`invalid_response`, `challenge_invalid`, `credential_exists`, `verification_failed`). |
-| GET | [`/api/v1/auth/account/security`](../src/app/api/v1/auth/account/security/route.ts) | Site session, checked in the handler; internal token | The signed-in account's own security: the Site's factor policy, its factors, linked identities and live sessions (neither revoked nor expired) -- the login history is for the Site Admin and the Site Maintainer, not the account. |
+| POST | [`/api/v1/auth/account/recovery-codes/regenerate`](../src/app/api/v1/auth/account/recovery-codes/regenerate/route.ts) | CSRF token; Site session, checked in the handler; internal token | Replaces the signed-in account's recovery codes on this Site with ten new ones. No body. Answers `{ recoveryCodes: string[] }` in position order (the first is code 1), shown once and never again; every earlier code, used or not, stops working in the same transaction. Only for a complete session of a person with a confirmed second factor (an authenticator app, or a passkey of the Site's host): `409` with `code` `second_factor_required` otherwise. `429 too_many_attempts` (with `Retry-After`) past five a minute per session and per account. |
+| GET | [`/api/v1/auth/account/security`](../src/app/api/v1/auth/account/security/route.ts) | Site session, checked in the handler; internal token | The signed-in account's own security: the Site's factor policy, its factors, linked identities and live sessions (neither revoked nor expired) -- the login history is for the Site Admin and the Site Maintainer, not the account. `recoveryCodes` is `{ total, remaining, used: [{ position, usedAt }] }` -- the used codes by their position in the set (1 to 10), in that order -- or `null` where the account has none; never the codes. |
 | DELETE | [`/api/v1/auth/account/sessions/{sessionId}`](../src/app/api/v1/auth/account/sessions/[sessionId]/route.ts) | CSRF token; Site session, checked in the handler; internal token |  |
 | POST | [`/api/v1/auth/account/sessions/revoke-others`](../src/app/api/v1/auth/account/sessions/revoke-others/route.ts) | CSRF token; Site session, checked in the handler; internal token | Ends every other live session of the signed-in account on this Site; the one asking stays signed in. No body. Answers `{ revoked }`, the number of sessions ended. |
 | PATCH | [`/api/v1/auth/admin/factor-policy`](../src/app/api/v1/auth/admin/factor-policy/route.ts) | CSRF token; session (requireAuthAdminSectionContext); session (requireAuthAdminSectionReadContext) | Flat section endpoint for the second-factor policy: `{ required, roles, enforcement, graceUntil }`. A required second factor is met by an authenticator app or a passkey. Requiring it switches the authenticator app on as a second factor, so every person can enroll one whatever device they have; passkeys follow their own section (`admin/passkey-method`). Answers `{ factorPolicy }`. |

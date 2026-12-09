@@ -43,6 +43,12 @@ export function tooManyAttemptsResponse(retryAfter: number) {
   );
 }
 
+/**
+ * New sets of recovery codes a minute, per session and per account. Nobody guesses here; the limit keeps a
+ * script from rewriting a person's codes in a loop and the audit log from filling with it.
+ */
+export const RECOVERY_CODE_REGENERATIONS_PER_MINUTE = 5;
+
 /** Passkey sign-in options a minute per client address: a login page asks for one on every load. */
 export const PASSKEY_SIGN_IN_OPTIONS_PER_MINUTE = 30;
 

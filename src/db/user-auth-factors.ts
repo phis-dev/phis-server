@@ -75,8 +75,12 @@ export async function listUserAuthFactors(userId: number, siteId: number) {
  * authenticator app, `passkey` for a passkey registered for the host the Site answers on now. A passkey
  * of a host the Site has left cannot answer a challenge, so it does not count.
  */
-export async function listConfirmedSecondFactorMethodKeys(userId: number, siteId: number) {
-  const { rows } = await getPool().query<{ factor_type: number; rp_id: string | null; public_base_url: string }>(
+export async function listConfirmedSecondFactorMethodKeys(
+  userId: number,
+  siteId: number,
+  client: Pick<PoolClient, "query"> = getPool(),
+) {
+  const { rows } = await client.query<{ factor_type: number; rp_id: string | null; public_base_url: string }>(
     `SELECT factor.factor_type, factor.factor_data->>'rpId' AS rp_id, site.public_base_url
      FROM phis.user_auth_factors AS factor
      JOIN phis.sites AS site ON site.id = factor.site_id
@@ -156,36 +160,95 @@ export async function confirmPendingTotpFactor(input: {
   });
 }
 
+/** How many codes a set holds; each has its position in the set, 1 to this. */
+export const PHI_RECOVERY_CODE_SET_SIZE = 10;
+
+function normalizeRecoveryCode(code: string) {
+  return code.replace(/[^A-Z0-9]/gi, "").toUpperCase();
+}
+
 /**
- * A new set of ten recovery codes for this person on this Site, replacing whatever set there was, inside
- * the caller's transaction. Only their hashes are stored; the codes are returned to be shown once.
+ * A new set of ten recovery codes for this person on this Site, replacing every code there was -- used and
+ * unused alike -- inside the caller's transaction. Each code is stored as its hash with its position in
+ * the set (`factor_data.position`, 1 to 10); the codes are returned in that order, to be shown once and
+ * numbered, so a printed list and the status `readRecoveryCodeStatus` gives later name a code alike.
+ *
+ * The person's membership row is locked first: two replacements racing each other (a regeneration and a
+ * confirmed authenticator app) then run one after the other, and the second set replaces the first whole.
  */
 export async function replaceRecoveryCodes(client: Pick<PoolClient, "query">, userId: number, siteId: number) {
+  await client.query(
+    `SELECT 1 FROM phis.user_site_memberships WHERE user_id = $1 AND site_id = $2 FOR UPDATE`,
+    [userId, siteId],
+  );
   await client.query(
     `DELETE FROM phis.user_auth_factors
      WHERE user_id = $1 AND site_id = $2 AND factor_type = $3`,
     [userId, siteId, PHI_AUTH_FACTOR_TYPES.recoveryCode],
   );
-  const recoveryCodes = Array.from({ length: 10 }, () => {
+  const recoveryCodes = Array.from({ length: PHI_RECOVERY_CODE_SET_SIZE }, () => {
     const raw = randomBytes(5).toString("hex").toUpperCase();
     return `${raw.slice(0, 5)}-${raw.slice(5)}`;
   });
-  for (const code of recoveryCodes) {
-    await client.query(
-      `INSERT INTO phis.user_auth_factors (
-         id, user_id, site_id, factor_type, factor_key, label, confirmed_at
-       ) VALUES ($1, $2, $3, $4, decode($5, 'hex'), $6, NOW())`,
-      [
-        randomUUID(),
-        userId,
-        siteId,
-        PHI_AUTH_FACTOR_TYPES.recoveryCode,
-        sha256Hex(code.replace(/[^A-Z0-9]/gi, "").toUpperCase()),
-        "Recovery code",
-      ],
-    );
-  }
+  await client.query(
+    `INSERT INTO phis.user_auth_factors (
+       id, user_id, site_id, factor_type, factor_key, factor_data, label, confirmed_at
+     )
+     SELECT code.id, $1, $2, $3, decode(code.key_hex, 'hex'),
+            jsonb_build_object('position', code.position), $7, NOW()
+     FROM unnest($4::uuid[], $5::text[], $6::int[]) AS code(id, key_hex, position)`,
+    [
+      userId,
+      siteId,
+      PHI_AUTH_FACTOR_TYPES.recoveryCode,
+      recoveryCodes.map(() => randomUUID()),
+      recoveryCodes.map((code) => sha256Hex(normalizeRecoveryCode(code))),
+      recoveryCodes.map((_, index) => index + 1),
+      "Recovery code",
+    ],
+  );
   return recoveryCodes;
+}
+
+/**
+ * A new set of recovery codes for a person who has a second factor to recover: a confirmed authenticator
+ * app or a passkey of the Site's current host. Every earlier code stops working in the same transaction.
+ * `null` where the person has no such factor -- codes stand in for a second factor and are nothing without one.
+ */
+export async function regenerateRecoveryCodes(input: { userId: number; siteId: number }) {
+  return withTransaction(async (client) => {
+    const methodKeys = await listConfirmedSecondFactorMethodKeys(input.userId, input.siteId, client);
+    if (methodKeys.length === 0) return null;
+    return replaceRecoveryCodes(client, input.userId, input.siteId);
+  });
+}
+
+export type PhiRecoveryCodeStatus = {
+  /** The codes of the current set. */
+  total: number;
+  /** Those not used yet. */
+  remaining: number;
+  /** The used ones by their position in the set, in that order, with when each was used. */
+  used: { position: number; usedAt: string }[];
+};
+
+/**
+ * What is left of this person's recovery codes on this Site, never the codes: `null` where they have none.
+ */
+export async function readRecoveryCodeStatus(userId: number, siteId: number): Promise<PhiRecoveryCodeStatus | null> {
+  const { rows } = await getPool().query<{ position: number; consumed_at: string | Date | null }>(
+    `SELECT (factor_data->>'position')::int AS position, consumed_at
+     FROM phis.user_auth_factors
+     WHERE user_id = $1 AND site_id = $2 AND factor_type = $3
+     ORDER BY (factor_data->>'position')::int`,
+    [userId, siteId, PHI_AUTH_FACTOR_TYPES.recoveryCode],
+  );
+  if (rows.length === 0) return null;
+  const used = rows.flatMap((row) => {
+    const usedAt = toPhiIsoString(row.consumed_at);
+    return usedAt ? [{ position: row.position, usedAt }] : [];
+  });
+  return { total: rows.length, remaining: rows.length - used.length, used };
 }
 
 export async function verifyConfirmedTotpFactor(input: {
@@ -231,9 +294,7 @@ export async function consumeRecoveryCode(input: {
   siteId: number;
   code: unknown;
 }) {
-  const code = typeof input.code === "string"
-    ? input.code.replace(/[^A-Z0-9]/gi, "").toUpperCase()
-    : "";
+  const code = typeof input.code === "string" ? normalizeRecoveryCode(input.code) : "";
   if (!/^[A-F0-9]{10}$/.test(code)) return false;
   const { rowCount } = await getPool().query(
     `UPDATE phis.user_auth_factors

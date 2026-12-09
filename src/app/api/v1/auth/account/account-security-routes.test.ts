@@ -11,6 +11,11 @@ const mocks = vi.hoisted(() => ({
   session: vi.fn(),
   revokeOthers: vi.fn(),
   log: vi.fn(),
+  regenerate: vi.fn(),
+  recoveryStatus: vi.fn(),
+  policy: vi.fn(),
+  sessions: vi.fn(),
+  attemptLimit: vi.fn(),
 }));
 
 vi.mock("server-only", () => ({}));
@@ -25,6 +30,7 @@ vi.mock("@/lib/auth", () => ({ verifyCsrfRequest: () => true }));
 vi.mock("@/lib/log", () => ({ logRuntimeEvent: mocks.log }));
 vi.mock("@/db/site-auth", () => ({
   readSiteAuthSettings: mocks.settings,
+  getSiteAuthPolicy: mocks.policy,
   listUserAuthIdentities: mocks.identities,
   pickSiteAuthMethod: (
     methods: Array<{ methodKey: string; stage: string; enabled: boolean }>,
@@ -37,11 +43,22 @@ vi.mock("@/db/user-auth-factors", () => ({
   PHI_AUTH_FACTOR_TYPES: { passkey: 1, totp: 2, recoveryCode: 3 },
   listUserAuthFactors: mocks.factors,
   deleteUserAuthFactor: mocks.deleteFactor,
+  regenerateRecoveryCodes: mocks.regenerate,
+  readRecoveryCodeStatus: mocks.recoveryStatus,
 }));
 vi.mock("@/db/user-passkeys", () => ({ listUserPasskeys: mocks.passkeys }));
 vi.mock("@/db/user-sessions", () => ({
   getSessionFromRequest: mocks.session,
   revokeOtherUserSessionsForSite: mocks.revokeOthers,
+  listLiveUserSessionsForSite: mocks.sessions,
+}));
+vi.mock("@/lib/site-auth/attempt-limit", () => ({
+  RECOVERY_CODE_REGENERATIONS_PER_MINUTE: 5,
+  checkAuthAttemptLimit: mocks.attemptLimit,
+  tooManyAttemptsResponse: (retryAfter: number) => new Response(
+    JSON.stringify({ code: "too_many_attempts" }),
+    { status: 429, headers: { "Retry-After": String(retryAfter) } },
+  ),
 }));
 vi.mock("@/lib/site-auth/assurance", () => ({
   siteFactorPolicyRequiresSecondFactor: (policy: { requirement: string | null }) =>
@@ -50,6 +67,8 @@ vi.mock("@/lib/site-auth/assurance", () => ({
 
 import { DELETE as deleteFactor } from "./factors/[factorId]/route";
 import { POST as revokeOthers } from "./sessions/revoke-others/route";
+import { POST as regenerateCodes } from "./recovery-codes/regenerate/route";
+import { GET as readSecurity } from "./security/route";
 
 const requiredPolicy = { factorPolicy: { requirement: "second-factor", roleFlags: 0 } };
 const noPolicy = { factorPolicy: { requirement: null, roleFlags: 0 } };
@@ -81,6 +100,10 @@ beforeEach(() => {
   mocks.factors.mockResolvedValue([]);
   mocks.passkeys.mockResolvedValue([]);
   mocks.deleteFactor.mockResolvedValue(true);
+  mocks.policy.mockResolvedValue(noPolicy);
+  mocks.sessions.mockResolvedValue([]);
+  mocks.recoveryStatus.mockResolvedValue(null);
+  mocks.attemptLimit.mockResolvedValue(null);
 });
 
 describe("DELETE account/factors/:id", () => {
@@ -163,5 +186,69 @@ describe("POST account/sessions/revoke-others", () => {
     );
     expect(response.status).toBe(401);
     expect(mocks.revokeOthers).not.toHaveBeenCalled();
+  });
+});
+
+describe("GET account/security", () => {
+  it("carries the recovery-code status, never the codes, and null without any", async () => {
+    mocks.factors.mockResolvedValue([factor("totp", 2), factor("recovery", 3)]);
+    mocks.recoveryStatus.mockResolvedValue({
+      total: 10,
+      remaining: 8,
+      used: [{ position: 3, usedAt: "2026-12-02T00:00:00.000Z" }, { position: 7, usedAt: "2026-12-01T00:00:00.000Z" }],
+    });
+    const body = await (await readSecurity(new NextRequest("https://server.test/api/v1/auth/account/security"))).json();
+    expect(body.recoveryCodes).toEqual({
+      total: 10,
+      remaining: 8,
+      used: [{ position: 3, usedAt: "2026-12-02T00:00:00.000Z" }, { position: 7, usedAt: "2026-12-01T00:00:00.000Z" }],
+    });
+    expect(body.factors.map((entry: { id: string }) => entry.id)).toEqual(["totp"]);
+    expect(mocks.recoveryStatus).toHaveBeenCalledWith(42, 7);
+
+    mocks.recoveryStatus.mockResolvedValue(null);
+    const none = await (await readSecurity(new NextRequest("https://server.test/api/v1/auth/account/security"))).json();
+    expect(none.recoveryCodes).toBeNull();
+  });
+});
+
+describe("POST account/recovery-codes/regenerate", () => {
+  const regenerate = () => regenerateCodes(
+    new NextRequest("https://server.test/api/v1/auth/account/recovery-codes/regenerate", { method: "POST" }),
+  );
+
+  it("answers ten new codes in position order", async () => {
+    const codes = Array.from({ length: 10 }, (_, index) => `AAAAA-0000${index}`);
+    mocks.regenerate.mockResolvedValue(codes);
+    const response = await regenerate();
+    expect(response.status).toBe(200);
+    expect(await response.json()).toEqual({ recoveryCodes: codes });
+    expect(mocks.regenerate).toHaveBeenCalledWith({ userId: 42, siteId: 7 });
+    expect(mocks.attemptLimit).toHaveBeenCalledWith(
+      expect.anything(),
+      ["recovery-codes:current-session", "recovery-codes:7:42"],
+      5,
+    );
+    expect(mocks.log).toHaveBeenCalledWith("info", "auth.recovery_codes.regenerated", expect.objectContaining({ userId: 42 }));
+  });
+
+  it("refuses a person without a second factor", async () => {
+    mocks.regenerate.mockResolvedValue(null);
+    const response = await regenerate();
+    expect(response.status).toBe(409);
+    expect(await response.json()).toMatchObject({ code: "second_factor_required" });
+  });
+
+  it("requires a complete session and stops at the attempt limit", async () => {
+    mocks.session.mockResolvedValue(null);
+    expect((await regenerate()).status).toBe(401);
+    expect(mocks.regenerate).not.toHaveBeenCalled();
+
+    mocks.session.mockResolvedValue({ id: "current-session", userId: 42, siteId: 7, coreRoleFlags: 0 });
+    mocks.attemptLimit.mockResolvedValue(30);
+    const limited = await regenerate();
+    expect(limited.status).toBe(429);
+    expect(limited.headers.get("Retry-After")).toBe("30");
+    expect(mocks.regenerate).not.toHaveBeenCalled();
   });
 });

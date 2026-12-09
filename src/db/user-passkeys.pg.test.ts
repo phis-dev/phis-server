@@ -200,8 +200,8 @@ describe("passkeys and sessions against PostgreSQL", () => {
     const person = await createPhiTestUser(site);
     const pool = await requirePhiTestDatabase();
     await pool.query(
-      `INSERT INTO phis.user_auth_factors (id, user_id, site_id, factor_type, factor_key, label, confirmed_at)
-       VALUES ($1, $2, $3, $4, $5, 'Recovery code', NOW())`,
+      `INSERT INTO phis.user_auth_factors (id, user_id, site_id, factor_type, factor_key, factor_data, label, confirmed_at)
+       VALUES ($1, $2, $3, $4, $5, '{"position": 1}', 'Recovery code', NOW())`,
       [randomUUID(), person, site.id, PHI_AUTH_FACTOR_TYPES.recoveryCode, randomBytes(32)],
     );
     const created = await createUserPasskey({

@@ -940,7 +940,8 @@ Contract:
 - `last_used_at TIMESTAMPTZ NULL`
 - `consumed_at TIMESTAMPTZ NULL`
 - `FOREIGN KEY (user_id, site_id) REFERENCES phis.user_site_memberships(user_id, site_id) ON DELETE CASCADE`
-- `UNIQUE (user_id, site_id, factor_type, factor_key)`; partial unique index on `factor_key` where `factor_type = 1`
+- `UNIQUE (user_id, site_id, factor_type, factor_key)`; partial unique index on `factor_key` where `factor_type = 1`;
+  partial unique index on `(user_id, site_id, factor_data->'position')` where `factor_type = 3`
 
 Contract:
 - Factor types are closed and numeric: `1 = passkey`, `2 = TOTP`, `3 = recovery code`.
@@ -956,6 +957,12 @@ Contract:
   and the BE/BS bits as `flags` (`PHI_PASSKEY_FLAGS`). A passkey is confirmed when it is stored.
 - TOTP seeds are encrypted, recovery codes are hashed, and successful enrollment requires a confirmed
   challenge (`confirmed_at`). A used recovery code sets `consumed_at`.
+- A recovery code's `factor_data` is `{ position }`, its place in its set of ten, 1 to 10
+  (`user_auth_factors_recovery_code_data_check`), unique per person and Site; codes are shown and reported
+  in that order. Added 2026-12-09 in the CREATE statement, with no schema version raised; an existing
+  database receives the CHECK and the index by hand, after its codes stored before then were given their
+  positions in one statement (numbered by id per person and Site). The development database
+  `phi_server_dev` received it so.
 
 ### `phis.auth_transactions`
 

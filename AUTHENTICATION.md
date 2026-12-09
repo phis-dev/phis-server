@@ -288,6 +288,17 @@ operations. Login and recovery responses must not disclose whether an email or a
 TOTP enrollment is Site-scoped. Core creates the secret and `otpauth` payload; the Auth UI may render its
 QR code and manual setup key. Enrollment becomes active only after the user confirms a valid six-digit
 code. Recovery codes are generated once, displayed once, stored only as hashes, and consumed atomically.
+A set holds ten codes, each with its position 1 to 10 (`factor_data.position`); every answer that carries
+codes lists them in that order, so the first is code 1, and a printed list and the status below name a
+code alike. `GET account/security` reports the set as `recoveryCodes: { total, remaining, used: [{
+position, usedAt }] }` -- the used ones by position, in that order -- or `null` where the person has none;
+the codes themselves are never shown again. `POST account/recovery-codes/regenerate` answers `{
+recoveryCodes: string[] }`, ten new codes, and every earlier code, used or not, stops working in the same
+transaction. It takes a complete session of a person with a confirmed second factor (an authenticator app,
+or a passkey of the Site's current host; `409 second_factor_required` otherwise), CSRF, and at most five a
+minute per session and per account (`429 too_many_attempts` with `Retry-After`). Every replacement of a
+set -- this one, a confirmed TOTP, a first passkey -- locks the person's Site membership first, so two of
+them run one after the other.
 
 An administrator who asks for a password change sets `PhiUserAccountFlag.MustChangePassword` and ends
 the person's sessions on that Site. A session of an account carrying the flag authorizes nothing but the
@@ -438,7 +449,7 @@ The `/api/v1/auth/*` operations are:
   `POST workflow/passkey/options`, `POST workflow/passkey/verify`;
 - `POST logout`;
 - `GET account/security`, `DELETE account/factors/:factorId`, `DELETE account/sessions/:sessionId`,
-  `POST account/sessions/revoke-others`;
+  `POST account/sessions/revoke-others`, `POST account/recovery-codes/regenerate`;
 - `GET account/passkeys`, `PATCH account/passkeys/:passkeyId`, `POST account/passkeys/register/options`,
   `POST account/passkeys/register/verify`;
 - `PATCH profile/name`, `PATCH profile/locale`, `PATCH profile/theme`, `PATCH profile/password`,
