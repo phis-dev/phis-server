@@ -272,6 +272,7 @@ export async function GET(request: NextRequest, { params }: EntryRouteContext) {
       pageSize,
       search: searchParams.get("search"),
       status: readStatusFilter(searchParams.get("status")),
+      sort: { key: searchParams.get("sortKey")?.trim() ?? null, order: searchParams.get("sortOrder")?.trim().toLowerCase() ?? null },
     }),
     // The offer a tag field picks from, answered beside the page so a picker needs no second endpoint.
     listSiteContentTagsInUse(site.id, SITE_CONTENT_ENTRY_KINDS[kind].type),

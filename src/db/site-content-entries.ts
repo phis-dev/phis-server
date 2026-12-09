@@ -881,6 +881,29 @@ type EditorEntryRow = {
 };
 
 /**
+ * What the editor's list can be sorted by (`?sortKey=&sortOrder=ascend|descend`, as the translation lists ask).
+ * A closed list: the key names a SQL expression here, never the request's own text. `author` and `category` are what the
+ * columns show; the entry id is the last tiebreaker, so a page boundary never moves between two reads.
+ */
+export const SITE_CONTENT_ENTRY_SORT_KEYS = ["title", "author", "category", "publishedAt", "expiresAt"] as const;
+export type SiteContentEntrySortKey = (typeof SITE_CONTENT_ENTRY_SORT_KEYS)[number];
+export type SiteContentEntrySort = { key: string | null; order: string | null };
+
+function buildEditorEntryOrderBy(sort: SiteContentEntrySort | undefined, fallback: string) {
+  const key = SITE_CONTENT_ENTRY_SORT_KEYS.find((entry) => entry === sort?.key);
+  if (!key) return fallback;
+  const direction = sort?.order === "descend" ? "DESC" : "ASC";
+  const expression: Record<SiteContentEntrySortKey, string> = {
+    title: "LOWER(COALESCE(tt.translation, mt.msg))",
+    author: `LOWER(COALESCE(${userDisplayNameSql("author_profile")}, author_account.email_normalized))`,
+    category: "LOWER((SELECT category_term.label FROM phis.site_content_terms category_term WHERE category_term.id = category_link.term_id))",
+    publishedAt: "c.published_at",
+    expiresAt: "c.expires_at",
+  };
+  return `${expression[key]} ${direction} NULLS LAST, c.id ${direction}`;
+}
+
+/**
  * The editor's list: every entry of the kind, in the words of its draft.
  *
  * It joins `current_version_id` rather than `published_version_id`, because what an editor edits is the
@@ -895,6 +918,7 @@ export async function listSiteContentEntriesForEditor(input: {
   pageSize: number;
   search?: string | null;
   status?: number | null;
+  sort?: SiteContentEntrySort;
 }): Promise<{ rows: SiteContentEntryEditorRecord[]; total: number; page: number; pageSize: number }> {
   const page = Math.max(1, Math.trunc(input.page) || 1);
   const pageSize = Math.max(1, Math.min(100, Math.trunc(input.pageSize) || 25));
@@ -935,7 +959,7 @@ export async function listSiteContentEntriesForEditor(input: {
        AND ($4::smallint IS NULL OR c.status = $4)
        -- The slug and the words as they were written: an editor searches for what they typed.
        AND ($5::text = '' OR c.slug ILIKE '%' || $5 || '%' OR mt.msg ILIKE '%' || $5 || '%')
-     ORDER BY COALESCE(c.published_at, c.created_at) DESC, c.sort_order ASC, c.id DESC
+     ORDER BY ${buildEditorEntryOrderBy(input.sort, "COALESCE(c.published_at, c.created_at) DESC, c.sort_order ASC, c.id DESC")}
      LIMIT $6
      OFFSET $7`,
     [
