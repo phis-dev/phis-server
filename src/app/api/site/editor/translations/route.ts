@@ -97,6 +97,7 @@ export async function GET(request: NextRequest) {
           context: contextFilter,
           search,
           status,
+          sort: { key: searchParams.get("sortKey")?.trim() ?? null, order: searchParams.get("sortOrder")?.trim().toLowerCase() ?? null },
         })
       : Promise.resolve({ rows: [], total: 0, page, pageSize }),
   ]);

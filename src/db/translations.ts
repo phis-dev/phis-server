@@ -595,6 +595,8 @@ export type SiteTranslationListRow = {
   translation: string;
   createdAt: string | null;
   updatedAt: string | null;
+  /** The day the message was last read (`tr_site_msg_usage`, YYYY-MM-DD), null where none was noted. */
+  lastUsedOn: string | null;
   protected: boolean;
 };
 
@@ -610,12 +612,38 @@ export type SiteTranslationContextRow = {
   count: number;
 };
 
+/**
+ * What a translation list can be sorted by (`?sortKey=&sortOrder=ascend|descend`, as the users list asks).
+ * A closed list: the key names a SQL expression here, never the request's own text. The message id is the
+ * last tiebreaker, so a page boundary never moves between two reads.
+ */
+export const SITE_TRANSLATION_SORT_KEYS = ["source", "sourceContext", "translation", "createdAt", "updatedAt", "lastUsedOn", "status"] as const;
+export type SiteTranslationSortKey = (typeof SITE_TRANSLATION_SORT_KEYS)[number];
+export type SiteTranslationSort = { key: string | null; order: string | null };
+
+function buildSiteTranslationOrderBy(sort: SiteTranslationSort | undefined, fallback: string, allowed: readonly SiteTranslationSortKey[]) {
+  const key = allowed.find((entry) => entry === sort?.key);
+  if (!key) return fallback;
+  const direction = sort?.order === "descend" ? "DESC" : "ASC";
+  const expression: Record<SiteTranslationSortKey, string> = {
+    source: "msg.msg",
+    sourceContext: "msg.ctx",
+    translation: "lang.translation",
+    createdAt: "msg.created_at",
+    updatedAt: "lang.updated_at",
+    lastUsedOn: "usage.last_used_on",
+    status: "(lang.msg_id IS NOT NULL AND NULLIF(BTRIM(lang.translation), '') IS NOT NULL)",
+  };
+  return `${expression[key]} ${direction} NULLS LAST, msg.id ${direction}`;
+}
+
 export async function listSiteTranslationRows(input: {
   siteId: number;
   locale: string;
   page: number;
   pageSize: number;
   search?: string | null;
+  sort?: SiteTranslationSort;
 }) {
   const siteId = input.siteId;
   const locale = input.locale.trim();
@@ -657,6 +685,7 @@ export async function listSiteTranslationRows(input: {
       translation: string;
       created_at: string | Date | null;
       updated_at: string | Date | null;
+      last_used_on: string | null;
       protected: boolean;
     }>(
       `SELECT
@@ -667,13 +696,19 @@ export async function listSiteTranslationRows(input: {
          lang.translation,
          msg.created_at,
          lang.updated_at,
+         to_char(usage.last_used_on, 'YYYY-MM-DD') AS last_used_on,
          (lang.source_hash IS NOT NULL) AS protected
        FROM phis.tr_site_lang lang
        JOIN phis.tr_site_msg msg ON msg.id = lang.msg_id
+       LEFT JOIN phis.tr_site_msg_usage usage ON usage.msg_id = msg.id
        WHERE msg.site_id = $1
          AND lang.locale = $2
          ${searchWhere}
-       ORDER BY lang.updated_at DESC NULLS LAST, msg.created_at DESC NULLS LAST, msg.id DESC
+       ORDER BY ${buildSiteTranslationOrderBy(
+         input.sort,
+         "lang.updated_at DESC NULLS LAST, msg.created_at DESC NULLS LAST, msg.id DESC",
+         ["source", "sourceContext", "translation", "createdAt", "updatedAt", "lastUsedOn"],
+       )}
        LIMIT $${limitParamIndex}
        OFFSET $${offsetParamIndex}`,
       params,
@@ -707,6 +742,7 @@ export async function listSiteTranslationRows(input: {
       translation: row.translation,
       createdAt: toPhiIsoString(row.created_at),
       updatedAt: toPhiIsoString(row.updated_at),
+      lastUsedOn: row.last_used_on,
       protected: row.protected,
     })),
     total: Number(totals?.filtered_total ?? 0),
@@ -746,6 +782,7 @@ export async function listSiteTranslationEditorRows(input: {
   context?: string | null;
   search?: string | null;
   status?: SiteTranslationEditorStatus | null;
+  sort?: SiteTranslationSort;
 }) {
   const siteId = input.siteId;
   const locale = input.locale.trim();
@@ -801,6 +838,7 @@ export async function listSiteTranslationEditorRows(input: {
     has_translation: boolean;
     created_at: string | Date | null;
     updated_at: string | Date | null;
+    last_used_on: string | null;
     protected: boolean;
     total_count: string | number;
   }>(
@@ -813,15 +851,20 @@ export async function listSiteTranslationEditorRows(input: {
        (lang.msg_id IS NOT NULL AND NULLIF(BTRIM(lang.translation), '') IS NOT NULL) AS has_translation,
        msg.created_at,
        lang.updated_at,
+       to_char(usage.last_used_on, 'YYYY-MM-DD') AS last_used_on,
        (lang.source_hash IS NOT NULL) AS protected,
        COUNT(*) OVER() AS total_count
      FROM phis.tr_site_msg msg
      LEFT JOIN phis.tr_site_lang lang ON lang.msg_id = msg.id AND lang.locale = $2
+     LEFT JOIN phis.tr_site_msg_usage usage ON usage.msg_id = msg.id
      WHERE ${whereParts.join("\n       AND ")}
-     ORDER BY
-       CASE WHEN lang.msg_id IS NULL OR NULLIF(BTRIM(lang.translation), '') IS NULL THEN 0 ELSE 1 END ASC,
+     ORDER BY ${buildSiteTranslationOrderBy(
+       input.sort,
+       `CASE WHEN lang.msg_id IS NULL OR NULLIF(BTRIM(lang.translation), '') IS NULL THEN 0 ELSE 1 END ASC,
        COALESCE(lang.updated_at, msg.created_at) DESC NULLS LAST,
-       msg.id DESC
+       msg.id DESC`,
+       SITE_TRANSLATION_SORT_KEYS,
+     )}
      LIMIT $${limitParamIndex}
      OFFSET $${offsetParamIndex}`,
     params,
@@ -838,6 +881,7 @@ export async function listSiteTranslationEditorRows(input: {
       hasTranslation: row.has_translation,
       createdAt: toPhiIsoString(row.created_at),
       updatedAt: toPhiIsoString(row.updated_at),
+      lastUsedOn: row.last_used_on,
       protected: row.protected,
     })),
     total: Number(rows[0]?.total_count ?? 0),

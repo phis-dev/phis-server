@@ -96,6 +96,7 @@ export async function GET(request: NextRequest) {
         page,
         pageSize,
         search,
+        sort: { key: searchParams.get("sortKey")?.trim() ?? null, order: searchParams.get("sortOrder")?.trim().toLowerCase() ?? null },
       })
     : { rows: [], total: 0, localeTotal: 0, page, pageSize };
 

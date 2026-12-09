@@ -558,6 +558,11 @@ Core notes the day it last answered a request for a message from a translation, 
 - What counts is a read in a translated language. A Site serving its source language asks Core nothing,
   so a text only ever shown in it has no reads -- it would be in the store only as a content message or
   because some reader asked for it in another language.
+- The Site's translation lists (`GET /api/site/admin/locales`, `GET /api/site/editor/translations`) answer
+  each row's day as `lastUsedOn` (`YYYY-MM-DD`, null where none was noted) from a LEFT JOIN on
+  `tr_site_msg_usage`, and sort by `?sortKey=` (`source`, `sourceContext`, `translation`, `createdAt`,
+  `updatedAt`, `lastUsedOn`; the editor list also `status`) with `?sortOrder=ascend|descend`, the users
+  list's parameters. An unknown key keeps the default order; the message id breaks ties.
 - A store tracked for fewer days than the question asks about reads as unread; the command says since when
   each store is tracked.
 
