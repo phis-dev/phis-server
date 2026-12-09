@@ -80,7 +80,7 @@ describe("Site Auth JSON configuration", () => {
       policy: {
         ...policy,
         factorPolicy: {
-          requiredMethod: "totp",
+          requirement: "second-factor",
           enforcement: "immediate",
           graceUntil: null,
           roleFlags: 1,
@@ -98,7 +98,7 @@ describe("Site Auth JSON configuration", () => {
     });
 
     expect(config.policy.factorPolicy).toEqual({
-      requiredMethod: "totp",
+      requirement: "second-factor",
       enforcement: "immediate",
       graceUntil: null,
       roleFlags: 1,
@@ -110,7 +110,7 @@ describe("Site Auth JSON configuration", () => {
       policy: {
         ...policy,
         factorPolicy: {
-          requiredMethod: "totp",
+          requirement: "second-factor",
           enforcement: "grace",
           graceUntil: null,
           roleFlags: 0,

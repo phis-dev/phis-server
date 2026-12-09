@@ -2,6 +2,7 @@ import "server-only";
 
 import { getPool, withTransaction } from "@/lib/db";
 import {
+  isPhiAuthFactorRequirement,
   isPhiAuthLinkingMode,
   isPhiAuthFactorEnforcementMode,
   isPhiAuthRegistrationMode,
@@ -82,7 +83,7 @@ function createDefaultSiteAuthConfiguration(): SiteAuthConfiguration {
       passwordPolicy: {},
       passkeyPolicy: {},
       factorPolicy: {
-        requiredMethod: null,
+        requirement: null,
         enforcement: "next-login",
         graceUntil: null,
         roleFlags: 0,
@@ -91,6 +92,7 @@ function createDefaultSiteAuthConfiguration(): SiteAuthConfiguration {
       sessionPolicy: {},
       allowedCallbackOrigins: [],
     },
+    // Passkeys are on from the start, for sign-in and as a second factor (owner, 2026-12-09).
     methods: [{
       methodKey: "password",
       stage: "primary",
@@ -98,19 +100,26 @@ function createDefaultSiteAuthConfiguration(): SiteAuthConfiguration {
       enabled: true,
       sortOrder: 10,
       presentation: { label: "Email and password" },
-    }],
+    }, ...(["primary", "second-factor"] as const).map((stage) => ({
+      methodKey: "passkey",
+      stage,
+      providerInstallationKey: null,
+      enabled: true,
+      sortOrder: 20,
+      presentation: { label: "Passkey" },
+    }))],
     providers: [],
   };
 }
 
 export function parseSiteAuthFactorPolicy(value: unknown): PhiAuthFactorPolicy {
   const policy = toPhiRecord(value);
-  const requiredMethod = policy.requiredMethod == null ? null : policy.requiredMethod;
+  const requirement = policy.requirement == null ? null : policy.requirement;
   const enforcement = policy.enforcement ?? "next-login";
   const graceUntil = policy.graceUntil == null ? null : policy.graceUntil;
   const roleFlags = policy.roleFlags ?? 0;
   if (
-    (requiredMethod !== null && requiredMethod !== "totp") ||
+    (requirement !== null && !isPhiAuthFactorRequirement(requirement)) ||
     !isPhiAuthFactorEnforcementMode(enforcement) ||
     (graceUntil !== null && (
       typeof graceUntil !== "string" ||
@@ -125,7 +134,7 @@ export function parseSiteAuthFactorPolicy(value: unknown): PhiAuthFactorPolicy {
     throw new Error("A grace enforcement policy requires graceUntil.");
   }
   return {
-    requiredMethod,
+    requirement: requirement as PhiAuthFactorPolicy["requirement"],
     enforcement,
     graceUntil,
     roleFlags: roleFlags as number,

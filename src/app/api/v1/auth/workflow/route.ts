@@ -22,6 +22,6 @@ export async function GET(request: NextRequest) {
   }
   return NextResponse.json({
     authenticated: session.authState === PHI_AUTH_SESSION_STATES.complete,
-    workflow: serializeAuthWorkflow(session),
+    workflow: await serializeAuthWorkflow(session),
   });
 }

@@ -8,7 +8,13 @@ import {
 } from "@/lib/site-auth/contracts";
 import { hasSiteAuthSecrets } from "@/lib/site-auth/secret-store";
 
-const IMPLEMENTED_METHODS = new Set(["password", "google", "apple", "github", "microsoft"]);
+const IMPLEMENTED_METHODS = new Set(["password", "passkey", "google", "apple", "github", "microsoft"]);
+
+/** Where each method without a provider installation starts: the password form posts, a passkey asks for options. */
+const LOCAL_METHOD_START_PATHS: Record<string, string> = {
+  password: "/api/auth/password/login",
+  passkey: "/api/auth/passkey/login/options",
+};
 
 export async function buildPublicAuthManifest(siteId: number): Promise<PhiPublicAuthManifest> {
   const { policy, methods } = await readSiteAuthSettings(siteId);
@@ -31,7 +37,9 @@ export async function buildPublicAuthManifest(siteId: number): Promise<PhiPublic
           return false;
         }
         if (!method.providerInstallationKey) {
-          return method.methodKey === "password";
+          // A passkey is listed for passwordless sign-in only; as a second factor the workflow offers it.
+          return method.methodKey === "password" ||
+            (method.methodKey === "passkey" && method.stage === "primary");
         }
         return Boolean(
           method.provider?.enabled &&
@@ -57,8 +65,8 @@ export async function buildPublicAuthManifest(siteId: number): Promise<PhiPublic
           ...(method.providerInstallationKey
             ? { installationKey: method.providerInstallationKey }
             : {}),
-          startPath: method.methodKey === "password"
-            ? "/api/auth/password/login"
+          startPath: !method.providerInstallationKey
+            ? LOCAL_METHOD_START_PATHS[method.methodKey]!
             : `/api/auth/providers/${encodeURIComponent(method.methodKey)}/start?installation=${encodeURIComponent(method.providerInstallationKey ?? "")}`,
         };
       }),

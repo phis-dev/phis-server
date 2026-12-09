@@ -5,7 +5,7 @@ vi.mock("server-only", () => ({}));
 const mocks = vi.hoisted(() => ({
   policy: vi.fn(),
   method: vi.fn(),
-  hasTotp: vi.fn(),
+  enrolled: vi.fn(),
   createSession: vi.fn(),
   updateSession: vi.fn(),
   sessionFromRequest: vi.fn(),
@@ -18,10 +18,10 @@ const mocks = vi.hoisted(() => ({
 vi.mock("@/db/site-auth", () => ({
   getSiteAuthPolicy: mocks.policy,
   readSiteAuthSettings: async () => ({ policy: await mocks.policy(), methods: [] }),
-  pickSiteAuthMethod: () => mocks.method(),
+  pickSiteAuthMethod: (_methods: unknown, methodKey: string) => mocks.method(methodKey),
 }));
 vi.mock("@/db/user-auth-factors", () => ({
-  hasConfirmedTotpFactor: mocks.hasTotp,
+  listConfirmedSecondFactorMethodKeys: mocks.enrolled,
 }));
 vi.mock("@/db/user-sessions", () => ({
   createUserSession: mocks.createSession,
@@ -39,14 +39,15 @@ import {
   completeSiteAuthenticationSession,
   reevaluateCompleteSession,
   resolveRequiredSessionState,
-  siteFactorPolicyRequiresTotp,
+  resolveWorkflowMethodKeys,
+  siteFactorPolicyRequiresSecondFactor,
 } from "./assurance";
 import { PHI_AUTH_SESSION_STATES } from "./contracts";
 
 const requiredPolicy = {
   revision: 4,
   factorPolicy: {
-    requiredMethod: "totp",
+    requirement: "second-factor",
     enforcement: "next-login",
     graceUntil: null,
     roleFlags: 0,
@@ -55,8 +56,10 @@ const requiredPolicy = {
 
 beforeEach(() => {
   mocks.policy.mockReset().mockResolvedValue(requiredPolicy);
-  mocks.method.mockReset().mockReturnValue({ enabled: true });
-  mocks.hasTotp.mockReset().mockResolvedValue(false);
+  // The authenticator app is on as a second factor, passkeys are not, unless a test says otherwise.
+  mocks.method.mockReset().mockImplementation((methodKey: string) =>
+    methodKey === "totp" ? { enabled: true } : null);
+  mocks.enrolled.mockReset().mockResolvedValue([]);
   mocks.createSession.mockReset().mockResolvedValue({
     id: "session-id",
     secret: "secret",
@@ -85,11 +88,12 @@ describe("Site authentication assurance", () => {
       state: PHI_AUTH_SESSION_STATES.factorEnrollmentRequired,
       policyRevision: 4,
       deferred: false,
+      methodKeys: ["totp"],
     });
   });
 
   it("requires a challenge when a confirmed TOTP factor exists", async () => {
-    mocks.hasTotp.mockResolvedValue(true);
+    mocks.enrolled.mockResolvedValue(["totp"]);
 
     const result = await resolveRequiredSessionState({
       siteId: 7,
@@ -162,11 +166,11 @@ describe("Site authentication assurance", () => {
   });
 
   it("scopes the required factor to the roles the policy names", () => {
-    const scoped = { requiredMethod: "totp" as const, roleFlags: 0b0100 };
-    expect(siteFactorPolicyRequiresTotp(scoped, 0b0100)).toBe(true);
-    expect(siteFactorPolicyRequiresTotp(scoped, 0b0001)).toBe(false);
-    expect(siteFactorPolicyRequiresTotp({ requiredMethod: "totp", roleFlags: 0 }, 0)).toBe(true);
-    expect(siteFactorPolicyRequiresTotp({ requiredMethod: null, roleFlags: 0 }, 0b0100)).toBe(false);
+    const scoped = { requirement: "second-factor" as const, roleFlags: 0b0100 };
+    expect(siteFactorPolicyRequiresSecondFactor(scoped, 0b0100)).toBe(true);
+    expect(siteFactorPolicyRequiresSecondFactor(scoped, 0b0001)).toBe(false);
+    expect(siteFactorPolicyRequiresSecondFactor({ requirement: "second-factor", roleFlags: 0 }, 0)).toBe(true);
+    expect(siteFactorPolicyRequiresSecondFactor({ requirement: null, roleFlags: 0 }, 0b0100)).toBe(false);
   });
 
   it("does not interrupt an existing session for next-login enforcement", async () => {
@@ -228,6 +232,104 @@ describe("Site authentication assurance", () => {
     // Policy and the factor method live in one row; the reevaluation and the state it resolves share
     // the read instead of each asking for it.
     expect(mocks.policy).toHaveBeenCalledTimes(1);
+  });
+});
+
+describe("a second factor, either kind", () => {
+  const resolve = (authMethodKeys: string[], login = true) => resolveRequiredSessionState({
+    siteId: 7,
+    userId: 42,
+    coreRoleFlags: 0,
+    authMethodKeys,
+    login,
+  });
+  const bothEnabled = () => mocks.method.mockImplementation((methodKey: string) =>
+    methodKey === "totp" || methodKey === "passkey" ? { enabled: true } : null);
+
+  beforeEach(() => {
+    mocks.policy.mockResolvedValue({
+      ...requiredPolicy,
+      factorPolicy: { ...requiredPolicy.factorPolicy, enforcement: "immediate" },
+    });
+  });
+
+  it("is met by a session signed in with a passkey alone", async () => {
+    for (const keys of [["passkey"], ["password", "passkey"], ["password", "totp"], ["google", "recovery-code"]]) {
+      const result = await resolve(keys);
+      expect(result.state).toBe(PHI_AUTH_SESSION_STATES.complete);
+      expect(result.methodKeys).toEqual([]);
+    }
+    expect(mocks.enrolled).not.toHaveBeenCalled();
+  });
+
+  it("is not met by a password or a provider sign-in alone", async () => {
+    expect((await resolve(["password"])).state).toBe(PHI_AUTH_SESSION_STATES.factorEnrollmentRequired);
+    expect((await resolve(["github"])).state).toBe(PHI_AUTH_SESSION_STATES.factorEnrollmentRequired);
+  });
+
+  it("challenges with a passkey where the person has only a passkey", async () => {
+    bothEnabled();
+    mocks.enrolled.mockResolvedValue(["passkey"]);
+    expect(await resolve(["password"])).toMatchObject({
+      state: PHI_AUTH_SESSION_STATES.factorChallengeRequired,
+      methodKeys: ["passkey"],
+    });
+  });
+
+  it("offers both methods in a challenge where the person has both", async () => {
+    bothEnabled();
+    mocks.enrolled.mockResolvedValue(["totp", "passkey"]);
+    expect(await resolve(["password"])).toMatchObject({
+      state: PHI_AUTH_SESSION_STATES.factorChallengeRequired,
+      methodKeys: ["totp", "passkey"],
+    });
+  });
+
+  it("offers every enabled method for enrollment", async () => {
+    bothEnabled();
+    expect(await resolve(["password"])).toMatchObject({
+      state: PHI_AUTH_SESSION_STATES.factorEnrollmentRequired,
+      methodKeys: ["totp", "passkey"],
+    });
+  });
+
+  it("does not challenge with a passkey the Site does not accept as a second factor", async () => {
+    mocks.enrolled.mockResolvedValue(["passkey"]);
+    expect(await resolve(["password"])).toMatchObject({
+      state: PHI_AUTH_SESSION_STATES.factorEnrollmentRequired,
+      methodKeys: ["totp"],
+    });
+  });
+
+  it("fails closed when no second-factor method is enabled", async () => {
+    mocks.method.mockReturnValue(null);
+    await expect(resolve(["password"])).rejects.toThrow("AUTH_REQUIRED_FACTOR_UNAVAILABLE");
+  });
+
+  it("starts a passkey sign-in complete and at the second-factor assurance level", async () => {
+    const session = await beginSiteAuthenticationSession({
+      request: loginRequest(),
+      userId: 42,
+      siteId: 7,
+      coreRoleFlags: 0,
+      authMethodKeys: ["passkey"],
+      nextPath: "/",
+    });
+    expect(session.authState).toBe(PHI_AUTH_SESSION_STATES.complete);
+    expect(session.workflowMethodKeys).toEqual([]);
+    expect(mocks.createSession).toHaveBeenCalledWith(expect.objectContaining({
+      assuranceLevel: 2,
+      authMethodKeys: ["passkey"],
+    }));
+  });
+
+  it("names the methods of a waiting workflow afresh", async () => {
+    bothEnabled();
+    mocks.enrolled.mockResolvedValue(["passkey"]);
+    const read = (authState: 1 | 2 | 3) => resolveWorkflowMethodKeys({ siteId: 7, userId: 42, authState });
+    expect(await read(PHI_AUTH_SESSION_STATES.factorChallengeRequired)).toEqual(["passkey"]);
+    expect(await read(PHI_AUTH_SESSION_STATES.factorEnrollmentRequired)).toEqual(["totp", "passkey"]);
+    expect(await read(PHI_AUTH_SESSION_STATES.complete)).toEqual([]);
   });
 });
 

@@ -914,7 +914,8 @@ Contract:
 - Policy contains registration, linking, password, passkey, factor, recovery, session, and callback-origin
   settings.
 - Methods contain the enabled method/stage combinations, order, installation key, and public
-  presentation metadata.
+  presentation metadata. The column default enables `password/primary`, `passkey/primary` and
+  `passkey/second-factor`.
 - Providers contain installation key, provider key, issuer, client id, opaque secret reference,
   non-secret adapter configuration, and enabled state.
 - Provider secret values never enter the JSON. The deployment secret store is authoritative.
@@ -949,7 +950,10 @@ Contract:
   codes; it is not a UUID or a repeated textual method label. A passkey credential id is unique across
   all users.
 - Passkeys store only public WebAuthn credential material and RP/origin scope; private keys remain on the
-  authenticator.
+  authenticator. A CHECK (`user_auth_factors_passkey_data_check`) holds a passkey row's `factor_data` to
+  `{ rpId, publicKey, userHandle, signCount, transports, flags[, aaguid] }`: the RP id it was registered
+  for, the COSE public key and WebAuthn user handle (base64url), the signature counter, the transports,
+  and the BE/BS bits as `flags` (`PHI_PASSKEY_FLAGS`). A passkey is confirmed when it is stored.
 - TOTP seeds are encrypted, recovery codes are hashed, and successful enrollment requires a confirmed
   challenge (`confirmed_at`). A used recovery code sets `consumed_at`.
 

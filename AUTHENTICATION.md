@@ -19,11 +19,11 @@ not covered by this Site-viewer contract.
 
 - global Phi users, verified email addresses, credentials, external identities, and Site memberships;
 - Site authentication policy and provider-installation validation;
-- password verification, OAuth 2.0/OpenID Connect callbacks, TOTP, recovery codes, account linking, and
-  session creation or revocation;
+- password verification, OAuth 2.0/OpenID Connect callbacks, TOTP, passkeys (WebAuthn), recovery codes,
+  account linking, and session creation or revocation;
 - CSRF protection, OAuth state, nonce, PKCE, redirect validation, rate limiting, and audit events;
-- the common first-party adapters for password, Google, Apple, GitHub, Microsoft identity platform,
-  TOTP, and recovery codes. Passkey, email OTP, and SMS OTP are reserved method keys with policy fields
+- the common first-party adapters for password, passkeys, Google, Apple, GitHub, Microsoft identity
+  platform, TOTP, and recovery codes. Email OTP and SMS OTP are reserved method keys with policy fields
   but no adapter; their design is in [AUTHENTICATION_PLANNED.md](./design/AUTHENTICATION_PLANNED.md).
 
 The first-party Site/client Auth Module is `@phis/ui/auth`. It owns presentation and browser
@@ -104,12 +104,13 @@ Authentication uses these relations:
 - `user_site_role_claims`: Site- and provider-scoped authorization claims;
 - `site_auth_config`: one versioned Site JSON document containing policy, enabled method/stage
   combinations, order, presentation, and non-secret provider installation configuration;
-- `user_auth_factors`: Site-scoped TOTP and recovery-code enrollments with a compact numeric factor type;
+- `user_auth_factors`: Site-scoped passkey, TOTP and recovery-code enrollments with a compact numeric
+  factor type;
 - `user_sessions`: Site membership, hashed session secret, authentication time, assurance level,
   workflow state (`auth_state`), the accepted Site policy revision, method keys, preserved `next` path,
   expiry, revocation, and request metadata;
-- `auth_transactions`: short-lived, one-use provider and link transactions with hashed state and nonce and
-  an encrypted payload;
+- `auth_transactions`: short-lived, one-use provider, link and passkey-challenge transactions with hashed
+  state and nonce and an encrypted payload;
 - `user_password_reset_tokens`: hashed, expiring, one-use reset tokens per Site membership;
 - `registration_intents`: pending registrations awaiting email verification.
 
@@ -134,8 +135,9 @@ installation key where applicable. The supported stages are:
 
 Method and stage are separate. The allowed stages per method key are fixed by `PHI_CORE_AUTH_METHODS`
 (`src/lib/site-auth/contracts.ts`): password and Google/Apple/GitHub/Microsoft login are `primary` or
-`step-up`; TOTP is `second-factor` or `step-up`; recovery codes are `recovery` only. The reserved keys
-`passkey`, `email-otp`, and `sms-otp` carry stage definitions but no adapter.
+`step-up`; a passkey is `primary` (passwordless sign-in), `second-factor` or `step-up`; TOTP is
+`second-factor` or `step-up`; recovery codes are `recovery` only. The reserved keys `email-otp` and
+`sms-otp` carry stage definitions but no adapter.
 
 The public Auth manifest exposes only currently usable method keys, stages, order, presentation metadata,
 and same-origin start actions. It exposes no client secret, secret reference, raw provider-installation id,
@@ -294,12 +296,43 @@ sign-in workflow and logout accept it; every other reader of the session sees no
 password change in front of whatever page was asked for. Changing the password, in the Profile or by a
 reset link, clears the flag.
 
-Passkeys (WebAuthn) and email or SMS one-time codes are not implemented; see
+Passkeys are WebAuthn credentials scoped to the Site: the relying-party id is the host of the Site's
+public URL and the expected origin its public origin, both read from the Site when a ceremony runs.
+Each passkey stores the RP id it was registered for, so a Site that moves to another host keeps the rows
+but they no longer sign in (`flags` bit 4 in the passkey list). Registration asks for a discoverable
+credential with user verification, attestation `none` (synced passkeys are welcome; their backup-eligible
+and backed-up bits are stored), and excludes the person's existing passkeys. Every challenge is an
+`auth_transactions` row: only its SHA-256 is stored, it lives five minutes, it is bound to its ceremony
+(`register`, `second-factor`, `sign-in`) and, where one exists, to the session that asked, and one
+conditional update spends it before the response is checked. Assertions require user verification; the
+signature counter may not go backwards (a counter that stays 0 is accepted, as synced authenticators
+report), and the stored counter is advanced only where it is still the one the assertion was checked
+against. A passwordless sign-in names no account up front (no `allowCredentials`, so Conditional UI
+works); the authenticator's user handle has to match the credential's.
+
+A passkey verified with user verification is a second factor on its own: a passkey sign-in completes
+under any factor policy, and a passkey after a password answers the second-factor challenge.
+
+A new Site offers passkeys from the start: the default `site_auth_config` enables `passkey` at `primary`
+(passwordless sign-in) and at `second-factor`; `PATCH admin/passkey-method` switches either off. A
+person's first passkey on a Site brings ten recovery codes where they have no unused ones -- generated,
+hashed and shown once exactly as with a confirmed TOTP, in the `recoveryCodes` field of
+`account/passkeys/register/verify` -- so a person who signs in with a password and is challenged for a
+passkey they have lost answers with a recovery code (`workflow/verify`, `methodKey: "recovery-code"`).
+`passkey/login/options` and `passkey/login/verify` are limited per client address (30 and 10 a minute;
+`429 too_many_attempts` with `Retry-After`), never per Site: nobody is known at that door yet.
+
+A person removes their own TOTP or passkey with `DELETE account/factors/:factorId`. An unfinished TOTP
+enrollment always goes. Where the Site requires a second factor of this person, the last usable one stays
+(`409 last_required_factor`); the last passkey of an account that has neither a password the Site accepts
+nor a linked provider the Site offers stays as well (`409 last_sign_in_method`).
+
+Email or SMS one-time codes are not implemented; see
 [AUTHENTICATION_PLANNED.md](./design/AUTHENTICATION_PLANNED.md).
 
 The server chooses the next step. `GET /api/v1/auth/workflow` returns the session's workflow state
-(`factor-enrollment-required`, `factor-challenge-required`, or `complete`), the method key, and the
-preserved `next` path. The client renders that state; it must not reconstruct the authentication state
+(`factor-enrollment-required`, `factor-challenge-required`, or `complete`), the second-factor method keys
+the state may use (`methodKeys`: `totp`, `passkey`; empty once complete), and the preserved `next` path. The client renders that state; it must not reconstruct the authentication state
 machine from enabled buttons or decide that MFA can be skipped.
 
 ## 9. Assurance gate and mandatory factor enrollment
@@ -319,10 +352,13 @@ whose `auth_state` is not complete. That state authorizes the current Auth workf
 approved recovery/support escape paths, and Core logout only. It never authorizes App, Admin, Builder,
 Editor, Accounting, their APIs, or another protected resource.
 
-When policy requires Site-scoped TOTP and the user has no acceptable active TOTP factor, Core returns a
-mandatory enrollment workflow instead of issuing the complete session. Core creates the pending secret
-and `otpauth` payload, accepts the submitted six-digit confirmation, and activates the factor only after
-successful verification. A user with an acceptable active factor receives the corresponding challenge.
+The factor policy's `requirement` is `"second-factor"` or `null`. A second factor is a confirmed TOTP or a
+passkey of the Site's current host, among the second-factor methods the Site has enabled. When policy
+requires one and the user has none, Core returns a mandatory enrollment workflow (`methodKeys`: every
+enabled second-factor method) instead of issuing the complete session: a TOTP is activated only after the
+six-digit confirmation, a passkey by its verified registration. A user with an acceptable active factor
+receives the challenge for the methods they have. A session whose recorded methods include `totp`,
+`passkey` or `recovery-code` meets the requirement.
 Only Core may mark enrollment, challenge, achieved assurance, and the Site session complete.
 
 Once complete, Core issues or upgrades the Site session and resolves the preserved, validated `next`
@@ -338,7 +374,7 @@ restricted to the required Auth workflow until policy is satisfied.
 
 External-provider MFA may satisfy policy only when Core validates an explicit provider assurance signal,
 such as configured OIDC `amr`/`acr` semantics, against a Site-owned trust mapping. Generic external MFA
-never satisfies a policy that explicitly requires a local Site TOTP enrollment.
+never satisfies a policy that requires a second factor enrolled on the Site (TOTP or passkey).
 
 A required-factor policy cannot become effective unless the active Auth UI provider set declares the
 necessary enrollment and challenge presentation capabilities and at least one compliant recovery or
@@ -365,6 +401,10 @@ Logout is a Core session operation and is available even when the Auth Module is
 CSRF-protected `POST`; `GET /logout` may render an Auth-Module confirmation/transition page but must not
 revoke a session merely by being fetched. Sites may revoke the current session, all sessions for the
 current Site, or all user sessions only through explicitly distinct authorized actions.
+`POST account/sessions/revoke-others` ends every other live session of the account on the Site and keeps
+the one that asks. The account's session list (`GET account/security`) carries per session the method
+keys it was signed in with (`authMethodKeys`, e.g. `["password", "totp"]`, `["passkey"]`, `["google"]`)
+and a short `browser`/`os` read from the User-Agent beside the raw string.
 
 A protected Area document rendered under a complete session may later observe Core's canonical
 expired/invalid-session result. If the active Auth UI provider projection for that Area declares
@@ -393,12 +433,18 @@ The `/api/v1/auth/*` operations are:
 - `POST password/login`, `POST password/reset/request`, `POST password/reset/confirm`;
 - `POST providers/:provider/start`, `GET providers/:provider/callback`, `POST providers/:provider/callback`
   (form-post providers only, answered with a `303` to the GET), `POST providers/link/confirm`;
-- `GET workflow`, `POST workflow/verify`, `POST workflow/totp/enroll`, `POST workflow/totp/confirm`;
+- `POST passkey/login/options`, `POST passkey/login/verify`;
+- `GET workflow`, `POST workflow/verify`, `POST workflow/totp/enroll`, `POST workflow/totp/confirm`,
+  `POST workflow/passkey/options`, `POST workflow/passkey/verify`;
 - `POST logout`;
-- `GET account/security`, `DELETE account/factors/:factorId`, `DELETE account/sessions/:sessionId`;
+- `GET account/security`, `DELETE account/factors/:factorId`, `DELETE account/sessions/:sessionId`,
+  `POST account/sessions/revoke-others`;
+- `GET account/passkeys`, `PATCH account/passkeys/:passkeyId`, `POST account/passkeys/register/options`,
+  `POST account/passkeys/register/verify`;
 - `PATCH profile/name`, `PATCH profile/locale`, `PATCH profile/theme`, `PATCH profile/password`,
   `POST profile/email/request`;
-- Site Admin operations: `PATCH admin/policy`, `PATCH admin/password-method`, `PATCH admin/totp-policy`,
+- Site Admin operations: `PATCH admin/policy`, `PATCH admin/password-method`, `PATCH admin/passkey-method`,
+  `PATCH admin/factor-policy`,
   `GET|POST|PATCH admin/installations`, `PATCH|DELETE admin/installations/:installationKey`,
   `POST admin/installations/:installationKey/test`.
 

@@ -2,6 +2,8 @@ import "server-only";
 
 import { randomBytes, randomUUID } from "node:crypto";
 
+import type { PoolClient } from "pg";
+
 import { getPool, withTransaction } from "@/lib/db";
 import { sha256Hex } from "@/lib/auth";
 import {
@@ -9,6 +11,11 @@ import {
   encryptAuthTransactionPayload,
 } from "@/lib/site-auth/transaction-crypto";
 import { createTotpSecret, resolveTotpCodeStep, verifyTotpCode } from "@/lib/site-auth/totp";
+import {
+  PHI_AUTH_SECOND_FACTOR_METHOD_KEYS,
+  type PhiAuthSecondFactorMethodKey,
+} from "@/lib/site-auth/contracts";
+import { resolvePasskeyRelyingParty } from "@/lib/site-auth/passkey-scope";
 import { toPhiIsoString } from "@/lib/helpers/timestamp";
 
 export const PHI_AUTH_FACTOR_TYPES = {
@@ -63,15 +70,29 @@ export async function listUserAuthFactors(userId: number, siteId: number) {
   }));
 }
 
-export async function hasConfirmedTotpFactor(userId: number, siteId: number) {
-  const { rows } = await getPool().query<{ present: boolean }>(
-    `SELECT EXISTS (
-       SELECT 1 FROM phis.user_auth_factors
-       WHERE user_id = $1 AND site_id = $2 AND factor_type = $3 AND confirmed_at IS NOT NULL
-     ) AS present`,
-    [userId, siteId, PHI_AUTH_FACTOR_TYPES.totp],
+/**
+ * The second-factor methods this person can be challenged with on this Site: `totp` for a confirmed
+ * authenticator app, `passkey` for a passkey registered for the host the Site answers on now. A passkey
+ * of a host the Site has left cannot answer a challenge, so it does not count.
+ */
+export async function listConfirmedSecondFactorMethodKeys(userId: number, siteId: number) {
+  const { rows } = await getPool().query<{ factor_type: number; rp_id: string | null; public_base_url: string }>(
+    `SELECT factor.factor_type, factor.factor_data->>'rpId' AS rp_id, site.public_base_url
+     FROM phis.user_auth_factors AS factor
+     JOIN phis.sites AS site ON site.id = factor.site_id
+     WHERE factor.user_id = $1 AND factor.site_id = $2 AND factor.factor_type IN ($3, $4)
+       AND factor.confirmed_at IS NOT NULL`,
+    [userId, siteId, PHI_AUTH_FACTOR_TYPES.passkey, PHI_AUTH_FACTOR_TYPES.totp],
   );
-  return rows[0]?.present === true;
+  const keys = new Set<PhiAuthSecondFactorMethodKey>();
+  for (const row of rows) {
+    if (row.factor_type === PHI_AUTH_FACTOR_TYPES.totp) {
+      keys.add("totp");
+    } else if (row.rp_id === resolvePasskeyRelyingParty(row.public_base_url).rpId) {
+      keys.add("passkey");
+    }
+  }
+  return PHI_AUTH_SECOND_FACTOR_METHOD_KEYS.filter((key) => keys.has(key));
 }
 
 export async function createPendingTotpFactor(input: {
@@ -130,32 +151,41 @@ export async function confirmPendingTotpFactor(input: {
        WHERE id = $1`,
       [factor.id],
     );
-    await client.query(
-      `DELETE FROM phis.user_auth_factors
-       WHERE user_id = $1 AND site_id = $2 AND factor_type = $3`,
-      [input.userId, input.siteId, PHI_AUTH_FACTOR_TYPES.recoveryCode],
-    );
-    const recoveryCodes = Array.from({ length: 10 }, () => {
-      const raw = randomBytes(5).toString("hex").toUpperCase();
-      return `${raw.slice(0, 5)}-${raw.slice(5)}`;
-    });
-    for (const code of recoveryCodes) {
-      await client.query(
-        `INSERT INTO phis.user_auth_factors (
-           id, user_id, site_id, factor_type, factor_key, label, confirmed_at
-         ) VALUES ($1, $2, $3, $4, decode($5, 'hex'), $6, NOW())`,
-        [
-          randomUUID(),
-          input.userId,
-          input.siteId,
-          PHI_AUTH_FACTOR_TYPES.recoveryCode,
-          sha256Hex(code.replace(/[^A-Z0-9]/gi, "").toUpperCase()),
-          "Recovery code",
-        ],
-      );
-    }
+    const recoveryCodes = await replaceRecoveryCodes(client, input.userId, input.siteId);
     return { factorId: factor.id, recoveryCodes };
   });
+}
+
+/**
+ * A new set of ten recovery codes for this person on this Site, replacing whatever set there was, inside
+ * the caller's transaction. Only their hashes are stored; the codes are returned to be shown once.
+ */
+export async function replaceRecoveryCodes(client: Pick<PoolClient, "query">, userId: number, siteId: number) {
+  await client.query(
+    `DELETE FROM phis.user_auth_factors
+     WHERE user_id = $1 AND site_id = $2 AND factor_type = $3`,
+    [userId, siteId, PHI_AUTH_FACTOR_TYPES.recoveryCode],
+  );
+  const recoveryCodes = Array.from({ length: 10 }, () => {
+    const raw = randomBytes(5).toString("hex").toUpperCase();
+    return `${raw.slice(0, 5)}-${raw.slice(5)}`;
+  });
+  for (const code of recoveryCodes) {
+    await client.query(
+      `INSERT INTO phis.user_auth_factors (
+         id, user_id, site_id, factor_type, factor_key, label, confirmed_at
+       ) VALUES ($1, $2, $3, $4, decode($5, 'hex'), $6, NOW())`,
+      [
+        randomUUID(),
+        userId,
+        siteId,
+        PHI_AUTH_FACTOR_TYPES.recoveryCode,
+        sha256Hex(code.replace(/[^A-Z0-9]/gi, "").toUpperCase()),
+        "Recovery code",
+      ],
+    );
+  }
+  return recoveryCodes;
 }
 
 export async function verifyConfirmedTotpFactor(input: {

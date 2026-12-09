@@ -94,7 +94,7 @@ export async function POST(request: NextRequest) {
           state: session.authState === PHI_AUTH_SESSION_STATES.factorEnrollmentRequired
             ? "factor-enrollment-required"
             : "factor-challenge-required",
-          methodKey: "totp",
+          methodKeys: session.workflowMethodKeys,
           next: confirmed.nextPath,
         },
       }),

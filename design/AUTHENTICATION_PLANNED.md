@@ -1,21 +1,11 @@
 # Authentication: Planned Parts
 
 **Status: design.** Nothing in this document is implemented. The contract that holds today is
-[AUTHENTICATION.md](../AUTHENTICATION.md); section numbers below refer to it. The method keys `passkey`,
-`email-otp`, and `sms-otp` and the `passkeyPolicy` field already exist in the Site authentication policy
-vocabulary (`src/lib/site-auth/contracts.ts`), and `user_auth_factors` reserves a passkey factor type, but
-no enrollment, challenge, or verification flow exists for them.
-
-## 1. Passkeys
-
-Passkeys use WebAuthn. Enrollment and assertion validation are server-generated challenges bound to the
-Site's approved origin and RP id. A passkey credential stores the credential id, public key, signature
-counter/backup state, transports where useful, user handle, RP scope, and timestamps; the private key
-never leaves the authenticator. A passkey may serve as primary authentication or satisfy a stronger
-factor according to Site policy.
-
-A passkey is a common primary method and may also satisfy second-factor or step-up policy (section 5).
-Account-linking confirmation (section 7) extends to a passkey proof without changing the linking decision.
+[AUTHENTICATION.md](../AUTHENTICATION.md); section numbers below refer to it. The method keys
+`email-otp` and `sms-otp` already exist in the Site authentication policy vocabulary
+(`src/lib/site-auth/contracts.ts`), but no enrollment, challenge, or verification flow exists for them.
+Passkeys were planned here as section 1 and are implemented (AUTHENTICATION.md section 8); a passkey
+proof for account linking (section 7) is still open.
 
 ## 2. Email and SMS one-time codes
 

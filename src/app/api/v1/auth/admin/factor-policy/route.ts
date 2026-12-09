@@ -16,12 +16,13 @@ import { logRuntimeEvent } from "@/lib/log";
 export const dynamic = "force-dynamic";
 
 /**
- * Flat section endpoint for the two-factor (TOTP) policy. Accepts exactly the Settings Form
- * values; the role bitmask, the grace clearing, and the required-policy/method coupling are
- * derived server-side.
+ * Flat section endpoint for the second-factor policy: `{ required, roles, enforcement, graceUntil }`.
+ * A required second factor is met by an authenticator app or a passkey. Requiring it switches the
+ * authenticator app on as a second factor, so every person can enroll one whatever device they have;
+ * passkeys follow their own section (`admin/passkey-method`). Answers `{ factorPolicy }`.
  */
 export async function PATCH(request: NextRequest) {
-  const guarded = await requireAuthAdminSectionWrite(request, "Invalid TOTP policy payload.");
+  const guarded = await requireAuthAdminSectionWrite(request, "Invalid factor policy payload.");
   if (!guarded.ok) {
     return guarded.response;
   }
@@ -41,13 +42,13 @@ export async function PATCH(request: NextRequest) {
   let factorPolicy;
   try {
     factorPolicy = parseSiteAuthFactorPolicy({
-      requiredMethod: body.required ? "totp" : null,
+      requirement: body.required ? "second-factor" : null,
       enforcement: body.enforcement ?? "next-login",
       graceUntil: body.enforcement === "grace" ? body.graceUntil ?? null : null,
       roleFlags,
     });
   } catch (caught) {
-    const message = caught instanceof Error ? caught.message : "Invalid TOTP policy.";
+    const message = caught instanceof Error ? caught.message : "Invalid factor policy.";
     return NextResponse.json({ error: message }, { status: 400 });
   }
 
@@ -64,7 +65,7 @@ export async function PATCH(request: NextRequest) {
     presentation: currentTotp?.presentation ?? { label: "Authenticator app" },
   });
   await updateSiteAuthPolicySections(context.siteId, { factorPolicy });
-  logRuntimeEvent("info", "auth.admin.totp-policy.updated", {
+  logRuntimeEvent("info", "auth.admin.factor-policy.updated", {
     siteKey: context.siteKey,
     userId: context.userId,
     method: request.method,
@@ -72,5 +73,5 @@ export async function PATCH(request: NextRequest) {
   });
 
   const settings = await buildAuthAdminSectionSettings(context.siteId);
-  return NextResponse.json({ totpPolicy: settings.totpPolicy });
+  return NextResponse.json({ factorPolicy: settings.factorPolicy });
 }

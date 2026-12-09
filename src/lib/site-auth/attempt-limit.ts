@@ -42,3 +42,21 @@ export function tooManyAttemptsResponse(retryAfter: number) {
     { status: 429, headers: { "Retry-After": String(retryAfter) } },
   );
 }
+
+/** Passkey sign-in options a minute per client address: a login page asks for one on every load. */
+export const PASSKEY_SIGN_IN_OPTIONS_PER_MINUTE = 30;
+
+/**
+ * A limit on one client address alone, for the doors nobody has to be anybody to knock at -- the
+ * passwordless sign-in, where there is no account, session or Site-wide key that would not lock out
+ * everybody else at once. Without a trusted address there is nothing to key on, and the request goes
+ * through: one bucket for every unattributable caller would be a Site-wide key by another name.
+ */
+export async function checkAuthAddressLimit(
+  request: { headers: Headers },
+  subject: string,
+  limit = AUTH_ATTEMPTS_PER_MINUTE,
+) {
+  const address = readPhiClientIp(request);
+  return address ? checkRateLimit(`auth-attempt:${subject}@${address}`, limit) : null;
+}

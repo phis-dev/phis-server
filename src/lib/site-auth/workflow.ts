@@ -5,29 +5,42 @@ import { NextResponse } from "next/server";
 import { getEffectiveUserSiteAuthorization, recordUserSiteLogin } from "@/db/user-site-memberships";
 import type { getSessionFromRequest } from "@/db/user-sessions";
 import { setAreaCookie } from "@/lib/auth";
-import { completeSiteAuthenticationSession } from "@/lib/site-auth/assurance";
-import { PHI_AUTH_SESSION_STATES } from "@/lib/site-auth/contracts";
+import { completeSiteAuthenticationSession, resolveWorkflowMethodKeys } from "@/lib/site-auth/assurance";
+import { PHI_AUTH_SESSION_STATES, type PhiAuthSecondFactorMethodKey } from "@/lib/site-auth/contracts";
 import { resolvePhiUserArea } from "@/lib/user-area";
 
 export type AuthWorkflowSession = NonNullable<Awaited<ReturnType<typeof getSessionFromRequest>>>;
 
-export function serializeAuthWorkflow(session: AuthWorkflowSession) {
-  const state = session.authState === PHI_AUTH_SESSION_STATES.factorEnrollmentRequired
+export function readAuthWorkflowStateName(authState: number) {
+  return authState === PHI_AUTH_SESSION_STATES.factorEnrollmentRequired
     ? "factor-enrollment-required"
-    : session.authState === PHI_AUTH_SESSION_STATES.factorChallengeRequired
+    : authState === PHI_AUTH_SESSION_STATES.factorChallengeRequired
       ? "factor-challenge-required"
       : "complete";
+}
+
+/**
+ * The workflow as the client renders it: the state, the second-factor methods it may use in that state
+ * (`[]` once complete), and the preserved destination.
+ */
+export async function serializeAuthWorkflow(session: AuthWorkflowSession) {
   return {
-    state,
-    methodKey: state === "complete" ? null : "totp",
+    state: readAuthWorkflowStateName(session.authState),
+    methodKeys: await resolveWorkflowMethodKeys({
+      siteId: session.siteId,
+      userId: session.userId,
+      authState: session.authState,
+    }),
     next: session.nextPath,
   } as const;
 }
 
 export async function createCompletedAuthWorkflowResponse(input: {
   session: AuthWorkflowSession;
-  methodKey: "totp" | "recovery-code";
+  methodKey: PhiAuthSecondFactorMethodKey | "recovery-code";
   recoveryCodes?: string[];
+  /** Further fields the completing route answers with, beside `complete`, `area` and `next`. */
+  extra?: Record<string, unknown>;
 }) {
   const authorization = await getEffectiveUserSiteAuthorization(
     input.session.userId,
@@ -55,6 +68,7 @@ export async function createCompletedAuthWorkflowResponse(input: {
     area,
     next: input.session.nextPath,
     ...(input.recoveryCodes ? { recoveryCodes: input.recoveryCodes } : {}),
+    ...input.extra,
   });
   if (input.session.expiresAt) {
     setAreaCookie(response, area, new Date(input.session.expiresAt));

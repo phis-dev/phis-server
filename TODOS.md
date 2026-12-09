@@ -301,7 +301,7 @@ processed.
 - **Where the replacement's capability check runs.** The control plane holds no Module metadata, so it
   cannot verify that the chosen projections provide `site-settings`, `account-security`, or in-place
   `primary-login`. The check belongs wherever the Module catalog is resolvable.
-- **Passkeys, email OTP, SMS OTP, setup token, and CLI emergency recovery**
+- **Email OTP, SMS OTP, setup token, CLI emergency recovery, and a passkey proof for account linking**
   ([AUTHENTICATION_PLANNED.md](./design/AUTHENTICATION_PLANNED.md)).
 - **Proof-of-work for public contributions (deferred, decided 11.11.2026).** Add an ALTCHA-style
   challenge (MIT library, self-hosted, no third party) to the form guard together with the first form whose

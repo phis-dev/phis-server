@@ -106,7 +106,7 @@ export async function updateSiteAuthPolicySections(
     passwordPolicy: change.passwordPolicy ?? current?.passwordPolicy ?? {},
     passkeyPolicy: change.passkeyPolicy ?? current?.passkeyPolicy ?? {},
     factorPolicy: change.factorPolicy ?? current?.factorPolicy ?? {
-      requiredMethod: null,
+      requirement: null,
       enforcement: "next-login",
       graceUntil: null,
       roleFlags: 0,
@@ -122,6 +122,8 @@ export async function buildAuthAdminSectionSettings(siteId: number) {
   const passwordMethod = methods.find(
     (method) => method.methodKey === "password" && method.stage === "primary",
   );
+  const passkeyEnabled = (stage: "primary" | "second-factor") =>
+    methods.find((method) => method.methodKey === "passkey" && method.stage === stage)?.enabled === true;
   const factorPolicy = policy?.factorPolicy ?? null;
   return {
     policy: {
@@ -133,8 +135,12 @@ export async function buildAuthAdminSectionSettings(siteId: number) {
       enabled: passwordMethod?.enabled ?? false,
       sortOrder: passwordMethod?.sortOrder ?? 0,
     },
-    totpPolicy: {
-      required: factorPolicy?.requiredMethod === "totp",
+    passkeyMethod: {
+      signIn: passkeyEnabled("primary"),
+      secondFactor: passkeyEnabled("second-factor"),
+    },
+    factorPolicy: {
+      required: factorPolicy?.requirement === "second-factor",
       enforcement: factorPolicy?.enforcement ?? "next-login",
       graceUntil: factorPolicy?.graceUntil ?? null,
       roles: readPhiBaseRoleKeys(factorPolicy?.roleFlags ?? 0),

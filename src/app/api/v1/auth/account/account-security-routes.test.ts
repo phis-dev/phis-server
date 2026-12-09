@@ -1,0 +1,167 @@
+import { beforeEach, describe, expect, it, vi } from "vitest";
+import { NextRequest } from "next/server";
+
+const mocks = vi.hoisted(() => ({
+  settings: vi.fn(),
+  identities: vi.fn(),
+  user: vi.fn(),
+  factors: vi.fn(),
+  passkeys: vi.fn(),
+  deleteFactor: vi.fn(),
+  session: vi.fn(),
+  revokeOthers: vi.fn(),
+  log: vi.fn(),
+}));
+
+vi.mock("server-only", () => ({}));
+vi.mock("@/lib/api-v1-guard", () => ({ guardApiV1: () => null }));
+vi.mock("@/lib/site-context", () => ({
+  requireSiteFromExplicitKeyRequest: async () => ({
+    site: { id: 7, key: "example", name: "Example", publicBaseUrl: "https://example.test" },
+    error: null,
+  }),
+}));
+vi.mock("@/lib/auth", () => ({ verifyCsrfRequest: () => true }));
+vi.mock("@/lib/log", () => ({ logRuntimeEvent: mocks.log }));
+vi.mock("@/db/site-auth", () => ({
+  readSiteAuthSettings: mocks.settings,
+  listUserAuthIdentities: mocks.identities,
+  pickSiteAuthMethod: (
+    methods: Array<{ methodKey: string; stage: string; enabled: boolean }>,
+    methodKey: string,
+    stage: string,
+  ) => methods.find((method) => method.methodKey === methodKey && method.stage === stage) ?? null,
+}));
+vi.mock("@/db/user-accounts", () => ({ getUserAccountById: mocks.user }));
+vi.mock("@/db/user-auth-factors", () => ({
+  PHI_AUTH_FACTOR_TYPES: { passkey: 1, totp: 2, recoveryCode: 3 },
+  listUserAuthFactors: mocks.factors,
+  deleteUserAuthFactor: mocks.deleteFactor,
+}));
+vi.mock("@/db/user-passkeys", () => ({ listUserPasskeys: mocks.passkeys }));
+vi.mock("@/db/user-sessions", () => ({
+  getSessionFromRequest: mocks.session,
+  revokeOtherUserSessionsForSite: mocks.revokeOthers,
+}));
+vi.mock("@/lib/site-auth/assurance", () => ({
+  siteFactorPolicyRequiresSecondFactor: (policy: { requirement: string | null }) =>
+    policy.requirement === "second-factor",
+}));
+
+import { DELETE as deleteFactor } from "./factors/[factorId]/route";
+import { POST as revokeOthers } from "./sessions/revoke-others/route";
+
+const requiredPolicy = { factorPolicy: { requirement: "second-factor", roleFlags: 0 } };
+const noPolicy = { factorPolicy: { requirement: null, roleFlags: 0 } };
+const passwordMethod = { methodKey: "password", stage: "primary", enabled: true };
+const githubMethod = { methodKey: "github", stage: "primary", enabled: true };
+
+const factor = (id: string, type: number, confirmed = true) => ({
+  id,
+  type,
+  label: null,
+  confirmedAt: confirmed ? "2026-12-01T00:00:00.000Z" : null,
+  createdAt: "2026-12-01T00:00:00.000Z",
+  lastUsedAt: null,
+});
+
+function remove(factorId: string) {
+  return deleteFactor(
+    new NextRequest(`https://server.test/api/v1/auth/account/factors/${factorId}`, { method: "DELETE" }),
+    { params: Promise.resolve({ factorId }) },
+  );
+}
+
+beforeEach(() => {
+  vi.clearAllMocks();
+  mocks.session.mockResolvedValue({ id: "current-session", userId: 42, siteId: 7, coreRoleFlags: 0 });
+  mocks.settings.mockResolvedValue({ policy: noPolicy, methods: [passwordMethod] });
+  mocks.identities.mockResolvedValue([]);
+  mocks.user.mockResolvedValue({ id: 42, passwordHash: "hash" });
+  mocks.factors.mockResolvedValue([]);
+  mocks.passkeys.mockResolvedValue([]);
+  mocks.deleteFactor.mockResolvedValue(true);
+});
+
+describe("DELETE account/factors/:id", () => {
+  it("removes an unfinished TOTP enrollment even where a second factor is required", async () => {
+    mocks.settings.mockResolvedValue({ policy: requiredPolicy, methods: [passwordMethod] });
+    mocks.factors.mockResolvedValue([factor("pending", 2, false)]);
+    const response = await remove("pending");
+    expect(response.status).toBe(200);
+    expect(mocks.deleteFactor).toHaveBeenCalledWith({ factorId: "pending", userId: 42, siteId: 7 });
+  });
+
+  it("refuses the last second factor where the Site requires one", async () => {
+    mocks.settings.mockResolvedValue({ policy: requiredPolicy, methods: [passwordMethod] });
+    mocks.factors.mockResolvedValue([factor("totp", 2), factor("recovery", 3)]);
+    const response = await remove("totp");
+    expect(response.status).toBe(409);
+    expect(await response.json()).toMatchObject({ code: "last_required_factor" });
+    expect(mocks.deleteFactor).not.toHaveBeenCalled();
+  });
+
+  it("removes a TOTP while a passkey of the Site's host meets the requirement", async () => {
+    mocks.settings.mockResolvedValue({ policy: requiredPolicy, methods: [passwordMethod] });
+    mocks.factors.mockResolvedValue([factor("totp", 2), factor("passkey", 1)]);
+    mocks.passkeys.mockResolvedValue([{ id: "passkey", rpId: "example.test" }]);
+    expect((await remove("totp")).status).toBe(200);
+
+    mocks.passkeys.mockResolvedValue([{ id: "passkey", rpId: "old.example.test" }]);
+    expect((await remove("totp")).status).toBe(409);
+  });
+
+  it("refuses the last passkey of an account without a password or a provider the Site offers", async () => {
+    mocks.user.mockResolvedValue({ id: 42, passwordHash: null });
+    mocks.identities.mockResolvedValue([{ providerKey: "google" }]);
+    mocks.factors.mockResolvedValue([factor("passkey", 1)]);
+    mocks.passkeys.mockResolvedValue([{ id: "passkey", rpId: "example.test" }]);
+    const response = await remove("passkey");
+    expect(response.status).toBe(409);
+    expect(await response.json()).toMatchObject({ code: "last_sign_in_method" });
+
+    mocks.identities.mockResolvedValue([{ providerKey: "github" }]);
+    mocks.settings.mockResolvedValue({ policy: noPolicy, methods: [githubMethod] });
+    expect((await remove("passkey")).status).toBe(200);
+  });
+
+  it("does not count a password the Site does not accept", async () => {
+    mocks.settings.mockResolvedValue({ policy: noPolicy, methods: [{ ...passwordMethod, enabled: false }] });
+    mocks.factors.mockResolvedValue([factor("passkey", 1)]);
+    mocks.passkeys.mockResolvedValue([{ id: "passkey", rpId: "example.test" }]);
+    expect((await remove("passkey")).status).toBe(409);
+  });
+
+  it("removes a passkey of an account that also has a password", async () => {
+    mocks.factors.mockResolvedValue([factor("passkey", 1)]);
+    mocks.passkeys.mockResolvedValue([{ id: "passkey", rpId: "example.test" }]);
+    expect((await remove("passkey")).status).toBe(200);
+  });
+
+  it("answers 404 for a factor that is not the account's, or a recovery code", async () => {
+    mocks.factors.mockResolvedValue([factor("recovery", 3)]);
+    expect((await remove("recovery")).status).toBe(404);
+    expect((await remove("unknown")).status).toBe(404);
+  });
+});
+
+describe("POST account/sessions/revoke-others", () => {
+  it("ends every other session of the account on this Site and keeps the current one", async () => {
+    mocks.revokeOthers.mockResolvedValue(3);
+    const response = await revokeOthers(
+      new NextRequest("https://server.test/api/v1/auth/account/sessions/revoke-others", { method: "POST" }),
+    );
+    expect(response.status).toBe(200);
+    expect(await response.json()).toEqual({ revoked: 3 });
+    expect(mocks.revokeOthers).toHaveBeenCalledWith({ userId: 42, siteId: 7, exceptSessionId: "current-session" });
+  });
+
+  it("requires a session", async () => {
+    mocks.session.mockResolvedValue(null);
+    const response = await revokeOthers(
+      new NextRequest("https://server.test/api/v1/auth/account/sessions/revoke-others", { method: "POST" }),
+    );
+    expect(response.status).toBe(401);
+    expect(mocks.revokeOthers).not.toHaveBeenCalled();
+  });
+});

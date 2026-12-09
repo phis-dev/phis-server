@@ -2,8 +2,13 @@ import "server-only";
 
 import type { NextRequest } from "next/server";
 
-import { getSiteAuthPolicy, pickSiteAuthMethod, readSiteAuthSettings } from "@/db/site-auth";
-import { hasConfirmedTotpFactor } from "@/db/user-auth-factors";
+import {
+  getSiteAuthPolicy,
+  pickSiteAuthMethod,
+  readSiteAuthSettings,
+  type SiteAuthMethod,
+} from "@/db/site-auth";
+import { listConfirmedSecondFactorMethodKeys } from "@/db/user-auth-factors";
 import {
   createUserSession,
   getSessionFromRequest,
@@ -14,8 +19,11 @@ import {
 import { createDeviceId, DEVICE_COOKIE_NAME, parseDeviceCookieValue } from "@/lib/auth";
 import { logRuntimeEvent } from "@/lib/log";
 import {
+  PHI_AUTH_SECOND_FACTOR_METHOD_KEYS,
+  PHI_AUTH_SECOND_FACTOR_SESSION_METHOD_KEYS,
   PHI_AUTH_SESSION_STATES,
   type PhiAuthFactorPolicy,
+  type PhiAuthSecondFactorMethodKey,
   type PhiAuthSessionState,
 } from "@/lib/site-auth/contracts";
 
@@ -24,19 +32,69 @@ function appliesToRoleScope(roleFlags: number, requiredRoleFlags: number) {
 }
 
 /**
- * Whether the Site's factor policy asks this person for an authenticator at all.
+ * Whether the Site's factor policy asks this person for a second factor at all.
  *
  * The policy names roles; no roles means everyone. Every place that enforces or protects the required
  * factor asks this one question, so a policy scoped to administrators cannot bind a Member in one
  * place and leave them free in another.
  */
-export function siteFactorPolicyRequiresTotp(
-  factorPolicy: Pick<PhiAuthFactorPolicy, "requiredMethod" | "roleFlags">,
+export function siteFactorPolicyRequiresSecondFactor(
+  factorPolicy: Pick<PhiAuthFactorPolicy, "requirement" | "roleFlags">,
   coreRoleFlags: number,
 ) {
   return (
-    factorPolicy.requiredMethod === "totp" && appliesToRoleScope(coreRoleFlags, factorPolicy.roleFlags)
+    factorPolicy.requirement === "second-factor" &&
+    appliesToRoleScope(coreRoleFlags, factorPolicy.roleFlags)
   );
+}
+
+/** Whether a session's recorded methods already include a second factor (or a recovery code for one). */
+export function sessionHasSecondFactor(authMethodKeys: readonly string[]) {
+  return authMethodKeys.some((key) =>
+    (PHI_AUTH_SECOND_FACTOR_SESSION_METHOD_KEYS as readonly string[]).includes(key));
+}
+
+/** The second-factor methods the Site has switched on, in their fixed order. */
+export function enabledSecondFactorMethodKeys(methods: readonly SiteAuthMethod[]) {
+  return PHI_AUTH_SECOND_FACTOR_METHOD_KEYS.filter(
+    (key) => pickSiteAuthMethod(methods, key, "second-factor")?.enabled === true,
+  );
+}
+
+/**
+ * The methods the workflow offers in a state that waits for a second factor: in a challenge, the
+ * enabled ones the person has a factor for; in an enrollment, every enabled one.
+ */
+function pickWorkflowMethodKeys(
+  available: readonly PhiAuthSecondFactorMethodKey[],
+  enrolled: readonly PhiAuthSecondFactorMethodKey[],
+) {
+  const usable = available.filter((key) => enrolled.includes(key));
+  return usable.length > 0
+    ? { state: PHI_AUTH_SESSION_STATES.factorChallengeRequired, methodKeys: usable }
+    : { state: PHI_AUTH_SESSION_STATES.factorEnrollmentRequired, methodKeys: [...available] };
+}
+
+/**
+ * What a session that waits for its second factor may use, asked afresh -- the workflow read and the
+ * sign-in answers name the methods, the session row only the state.
+ */
+export async function resolveWorkflowMethodKeys(input: {
+  siteId: number;
+  userId: number;
+  authState: PhiAuthSessionState;
+}): Promise<PhiAuthSecondFactorMethodKey[]> {
+  if (input.authState === PHI_AUTH_SESSION_STATES.complete) {
+    return [];
+  }
+  const [settings, enrolled] = await Promise.all([
+    readSiteAuthSettings(input.siteId),
+    listConfirmedSecondFactorMethodKeys(input.userId, input.siteId),
+  ]);
+  const available = enabledSecondFactorMethodKeys(settings.methods);
+  return input.authState === PHI_AUTH_SESSION_STATES.factorChallengeRequired
+    ? available.filter((key) => enrolled.includes(key))
+    : available;
 }
 
 function enforcementIsActive(input: {
@@ -75,42 +133,38 @@ export async function resolveRequiredSessionState(input: {
   // Policy and methods from one read of the row both live in.
   const settings = input.settings ?? await readSiteAuthSettings(input.siteId);
   const policy = settings.policy;
+  const complete = (policyRevision: number, deferred: boolean) => ({
+    state: PHI_AUTH_SESSION_STATES.complete as PhiAuthSessionState,
+    policyRevision,
+    deferred,
+    methodKeys: [] as PhiAuthSecondFactorMethodKey[],
+  });
   if (!policy) {
-    return { state: PHI_AUTH_SESSION_STATES.complete, policyRevision: 1, deferred: false } as const;
+    return complete(1, false);
   }
   if (
-    !siteFactorPolicyRequiresTotp(policy.factorPolicy, input.coreRoleFlags) ||
-    input.authMethodKeys.includes("totp")
+    !siteFactorPolicyRequiresSecondFactor(policy.factorPolicy, input.coreRoleFlags) ||
+    sessionHasSecondFactor(input.authMethodKeys)
   ) {
-    return {
-      state: PHI_AUTH_SESSION_STATES.complete,
-      policyRevision: policy.revision,
-      deferred: false,
-    } as const;
+    return complete(policy.revision, false);
   }
   if (!enforcementIsActive({
     enforcement: policy.factorPolicy.enforcement,
     graceUntil: policy.factorPolicy.graceUntil,
     login: input.login,
   })) {
-    return {
-      state: PHI_AUTH_SESSION_STATES.complete,
-      policyRevision: policy.revision,
-      deferred: isDeferredByGrace(policy.factorPolicy),
-    } as const;
+    return complete(policy.revision, isDeferredByGrace(policy.factorPolicy));
   }
-  const method = pickSiteAuthMethod(settings.methods, "totp", "second-factor");
-  if (!method?.enabled) {
+  const available = enabledSecondFactorMethodKeys(settings.methods);
+  if (available.length === 0) {
     throw new Error("AUTH_REQUIRED_FACTOR_UNAVAILABLE");
   }
-  const enrolled = await hasConfirmedTotpFactor(input.userId, input.siteId);
+  const enrolled = await listConfirmedSecondFactorMethodKeys(input.userId, input.siteId);
   return {
-    state: enrolled
-      ? PHI_AUTH_SESSION_STATES.factorChallengeRequired
-      : PHI_AUTH_SESSION_STATES.factorEnrollmentRequired,
+    ...pickWorkflowMethodKeys(available, enrolled),
     policyRevision: policy.revision,
     deferred: false,
-  } as const;
+  };
 }
 
 /**
@@ -164,7 +218,10 @@ export async function beginSiteAuthenticationSession(input: {
   const session = await createUserSession({
     userId: input.userId,
     siteId: input.siteId,
-    assuranceLevel: required.state === PHI_AUTH_SESSION_STATES.complete ? 1 : 0,
+    // A sign-in that carried its own second factor (a passkey) is at the level a completed challenge is.
+    assuranceLevel: required.state !== PHI_AUTH_SESSION_STATES.complete
+      ? 0
+      : sessionHasSecondFactor(input.authMethodKeys) ? 2 : 1,
     authState: required.state,
     authPolicyRevision: required.policyRevision,
     authMethodKeys: input.authMethodKeys,
@@ -188,7 +245,14 @@ export async function beginSiteAuthenticationSession(input: {
   if (required.state === PHI_AUTH_SESSION_STATES.complete) {
     await supersedeDeviceSessions({ sessionId: session.id, userId: input.userId, siteId: input.siteId });
   }
-  return { ...session, deviceId, authState: required.state, policyRevision: required.policyRevision };
+  return {
+    ...session,
+    deviceId,
+    authState: required.state,
+    policyRevision: required.policyRevision,
+    /** What the workflow offers when the session waits for its second factor; empty when complete. */
+    workflowMethodKeys: required.methodKeys,
+  };
 }
 
 export async function completeSiteAuthenticationSession(input: {
@@ -197,7 +261,7 @@ export async function completeSiteAuthenticationSession(input: {
   userId: number;
   coreRoleFlags: number;
   authMethodKeys: readonly string[];
-  completedMethodKey: "totp" | "recovery-code";
+  completedMethodKey: PhiAuthSecondFactorMethodKey | "recovery-code";
 }) {
   const policy = await getSiteAuthPolicy(input.siteId);
   const policyRevision = policy?.revision ?? 1;
@@ -242,5 +306,5 @@ export async function reevaluateCompleteSession(input: {
     authState: required.state,
     authPolicyRevision: required.policyRevision,
   });
-  return required.state as PhiAuthSessionState;
+  return required.state;
 }

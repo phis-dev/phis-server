@@ -1057,7 +1057,7 @@ CREATE TABLE IF NOT EXISTS phis.site_auth_config (
       "passwordPolicy": {},
       "passkeyPolicy": {},
       "factorPolicy": {
-        "requiredMethod": null,
+        "requirement": null,
         "enforcement": "next-login",
         "graceUntil": null,
         "roleFlags": 0
@@ -1073,6 +1073,20 @@ CREATE TABLE IF NOT EXISTS phis.site_auth_config (
       "enabled": true,
       "sortOrder": 10,
       "presentation": {"label": "Email and password"}
+    }, {
+      "methodKey": "passkey",
+      "stage": "primary",
+      "installationKey": null,
+      "enabled": true,
+      "sortOrder": 20,
+      "presentation": {"label": "Passkey"}
+    }, {
+      "methodKey": "passkey",
+      "stage": "second-factor",
+      "installationKey": null,
+      "enabled": true,
+      "sortOrder": 20,
+      "presentation": {"label": "Passkey"}
     }],
     "providers": []
   }'::jsonb,
@@ -1122,6 +1136,20 @@ CREATE TABLE IF NOT EXISTS phis.user_auth_factors (
   -- AES-256-GCM as `transaction-crypto.ts` writes it: a 12-byte initialization vector, a 16-byte tag.
   CONSTRAINT user_auth_factors_secret_size_check CHECK (
     octet_length(secret_iv) = 12 AND octet_length(secret_auth_tag) = 16
+  ),
+  -- A passkey carries what its assertions are checked against (`src/db/user-passkeys.ts`): the RP id it
+  -- was registered for, the COSE public key and the WebAuthn user handle (base64url), the signature
+  -- counter, the transports, and its BE/BS flags as bits (`PHI_PASSKEY_FLAGS`).
+  CONSTRAINT user_auth_factors_passkey_data_check CHECK (
+    factor_type <> 1 OR COALESCE(
+      jsonb_typeof(factor_data->'rpId') = 'string'
+      AND jsonb_typeof(factor_data->'publicKey') = 'string'
+      AND jsonb_typeof(factor_data->'userHandle') = 'string'
+      AND jsonb_typeof(factor_data->'signCount') = 'number'
+      AND jsonb_typeof(factor_data->'transports') = 'array'
+      AND jsonb_typeof(factor_data->'flags') = 'number',
+      FALSE
+    )
   ),
   CONSTRAINT user_auth_factors_user_site_type_key_unique
     UNIQUE (user_id, site_id, factor_type, factor_key)

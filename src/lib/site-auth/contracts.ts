@@ -32,12 +32,51 @@ export const PHI_AUTH_FACTOR_ENFORCEMENT_MODES = [
 export type PhiAuthFactorEnforcementMode =
   (typeof PHI_AUTH_FACTOR_ENFORCEMENT_MODES)[number];
 
+/**
+ * What a Site's factor policy can ask for. `second-factor` is met by any method in
+ * `PHI_AUTH_SECOND_FACTOR_METHOD_KEYS`: an authenticator app or a passkey, whichever the person has.
+ */
+export const PHI_AUTH_FACTOR_REQUIREMENTS = ["second-factor"] as const;
+
+export type PhiAuthFactorRequirement = (typeof PHI_AUTH_FACTOR_REQUIREMENTS)[number];
+
 export type PhiAuthFactorPolicy = {
-  requiredMethod: "totp" | null;
+  /** `null`: the Site asks for no second factor. */
+  requirement: PhiAuthFactorRequirement | null;
   enforcement: PhiAuthFactorEnforcementMode;
   graceUntil: string | null;
   roleFlags: number;
 };
+
+/**
+ * The methods a person enrolls and is challenged with when the policy asks for a second factor. A
+ * passkey proves possession and, with user verification, the person too -- so a passkey sign-in on its
+ * own meets the requirement, and a passkey after a password does as well.
+ */
+export const PHI_AUTH_SECOND_FACTOR_METHOD_KEYS = ["totp", "passkey"] as const;
+
+export type PhiAuthSecondFactorMethodKey = (typeof PHI_AUTH_SECOND_FACTOR_METHOD_KEYS)[number];
+
+/**
+ * The method keys that, recorded on a session, mean it carries a second factor: the two enrollable
+ * methods, and a recovery code, which stands in for them.
+ */
+export const PHI_AUTH_SECOND_FACTOR_SESSION_METHOD_KEYS = ["totp", "passkey", "recovery-code"] as const;
+
+/**
+ * What a passkey says about itself. `backupEligible` and `backedUp` are the authenticator's BE and BS
+ * flags (a synced passkey has both) and are stored with the credential; `otherDomain` is answered at
+ * read time: the passkey was registered for a host the Site no longer answers on and cannot sign in.
+ */
+export const PHI_PASSKEY_FLAGS = {
+  backupEligible: 1,
+  backedUp: 2,
+  otherDomain: 4,
+} as const;
+
+export function isPhiAuthFactorRequirement(value: unknown): value is PhiAuthFactorRequirement {
+  return typeof value === "string" && PHI_AUTH_FACTOR_REQUIREMENTS.includes(value as PhiAuthFactorRequirement);
+}
 
 export const PHI_AUTH_SESSION_STATES = {
   factorEnrollmentRequired: 1,

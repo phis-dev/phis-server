@@ -23,6 +23,7 @@ import {
   verifySecretHash,
 } from "@/lib/auth";
 import { toPhiIsoString } from "@/lib/helpers/timestamp";
+import { summarizeUserAgent } from "@/lib/site-auth/user-agent-summary";
 import { phiPrepared } from "@/lib/db-prepared";
 import { phiEffectiveCoreRoleFlagsSql } from "@/db/ladder-grants.mts";
 
@@ -268,6 +269,11 @@ async function selectUserSessionsForSite(userId: number, siteId: number, limit: 
     revokedAt: toPhiIsoString(row.revoked_at),
     ipAddress: row.ip_address,
     userAgent: row.user_agent,
+    // The short form of the User-Agent, beside it rather than instead of it.
+    ...summarizeUserAgent(row.user_agent),
+    // How the session was signed in, in the order the methods were used: `["password", "totp"]`,
+    // `["passkey"]`, `["google"]`.
+    authMethodKeys: row.auth_method_keys,
   }));
 }
 
@@ -527,6 +533,29 @@ export async function revokeOtherDeviceSessions(sessionId: string) {
        AND other.revoked_at IS NULL
        AND other.expires_at > NOW()`,
     [sessionId],
+  );
+  return rowCount ?? 0;
+}
+
+/**
+ * Every other live session of this account on this Site, revoked: "sign out everywhere else" from the
+ * session list. The session that asks stays; it is the one standing on the page. Answers how many it
+ * revoked.
+ */
+export async function revokeOtherUserSessionsForSite(input: {
+  userId: number;
+  siteId: number;
+  exceptSessionId: string;
+}) {
+  const { rowCount } = await getPool().query(
+    `UPDATE phis.user_sessions
+     SET revoked_at = NOW()
+     WHERE user_id = $1
+       AND site_id = $2
+       AND id <> $3::uuid
+       AND revoked_at IS NULL
+       AND expires_at > NOW()`,
+    [input.userId, input.siteId, input.exceptSessionId],
   );
   return rowCount ?? 0;
 }
