@@ -1,6 +1,8 @@
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
 
 import { buildPhisAddonCapabilities } from "@/lib/addons/capabilities";
+import { PHI_CORE_ROLE_PROVIDER_ID } from "@/lib/authorization";
+import { PhiBaseRole } from "@/lib/constants/phi-base-roles";
 import { PhiGroupMembershipFlags } from "@/lib/constants/site-groups";
 import { writePhiLadderGrant } from "./ladder-grants.mts";
 import { ensurePhisAddonSiteGroups } from "./server-addon-groups.mts";
@@ -35,6 +37,8 @@ function manifestWith(groupWriter: unknown): PhisAddonManifestV1 {
     manifestVersion: 1,
     addonId: ADDON,
     packageName: ADDON,
+    // Every level: the writer's policy asks for Manager.
+    levels: 15,
     packageVersion: "0.1.0",
     serverAbi: "1",
     capabilities: [],
@@ -83,6 +87,11 @@ describe("an Add-on that makes its own groups", () => {
         [addonId],
       );
     }
+    // Nobody who is not Staff holds a level (customers hold none): the curator is Staff.
+    await pool.query(
+      `INSERT INTO phis.user_site_role_claims (user_id, site_id, provider_id, role_flags) VALUES ($1, $2, $3, $4)`,
+      [curator, site.id, PHI_CORE_ROLE_PROVIDER_ID, PhiBaseRole.Staff],
+    );
     // The curator is the Add-on's Manager; `ladders.ts` counts only an enabled, available Add-on, which the
     // capability does not ask here: `meets` reads the person's level claims, built from the grant.
     await writePhiLadderGrant(pool, {

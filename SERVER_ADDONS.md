@@ -2411,7 +2411,7 @@ Page's words are, by the same people, the same files and the same provider. `rec
 `@phis/server/billing:v1` (`@phis/contracts/billing`, `PhisBillingCapabilityV1`; owner, 2026-11-27): every
 billing document of the Site in one place -- the Provider's, archived by Core after a payment, and those
 Add-ons issue -- read by the access rules of PAYMENTS.md section 16. The capability: `list`, `get`, `open`,
-`issue`, `preview`, `readFile`, `attachFile`, `void`, `recordSettlement`, `writeOff`, `listSeries`. An
+`issue`, `preview`, `readFile`, `attachFile`, `void`, `recordSettlement`, `writeOff`, `listSeries`, `terms`. An
 unverified hook reaches none of it.
 
 - **Reading.** Without `subject`, `list` answers what the Add-on issued and what documents its own sales
@@ -2430,7 +2430,7 @@ unverified hook reaches none of it.
   allow --site <key> --addon <id> --kinds invoice,credit-note`); an Add-on issues for another Add-on's sales
   only where that one's manifest names it in `billing.issuedBy`. `issue` writes the document and, for an
   invoice, credit note or reminder, numbers it from the open series of the key it names, which must list the
-  Add-on in its sources and the kind in its kinds. `listSeries` answers the open series it may number from.
+  Add-on in its sources and the kind in its kinds. `listSeries` answers the open series it may number from. `terms` answers the Site's payment term, `{ dueDays }` (0 to 90, 30 until the Site saved one under Accounting > Settings > Billing settings): an issuer computes `content.payment.dueAt` and `collection.dueDays` from it unless a person changed it for that draft.
   `attachFile` streams the PDF of a `pending` document once (size and sha256 checked); `void` withdraws one
   still `pending`. The content is a full invoice's (PAYMENTS.md section 16, Content): a buyer with address on an
   invoice, credit note and reminder, each line's `reference`, `kind` and `taxability`, payment terms with a
@@ -2753,7 +2753,14 @@ neither. The route policy `site-admin` is gone: a Manager-only route is `area: <
 contains `accounting`'s.
 
 **The ladder.** Levels are the group levels, Member 1 < Author 3 < Editor 7 < Manager 15, cumulative and
-named at the Add-on boundary (`"member"`...`"manager"`). Duties are at most five, fixed bits 0 to 4,
+named at the Add-on boundary (`"member"`...`"manager"`). The manifest declares which of them the ladder offers
+(owner, 2026-12-09): `levels`, `PhisLadderLevels` flags (Member 1, Author 2, Editor 4, Manager 8) with Member
+among them -- exactly the levels the Add-on asks for, e.g. `levels: PhisLadderLevels.Member |
+PhisLadderLevels.Manager`. Without `levels` the Add-on has **no ladder**: it states no `requires` and no
+`duties` (the manifest is refused otherwise) and does not appear where levels are granted. A condition asking
+for a level the ladder does not offer is refused; Core grants only offered levels, and a grant of a level the
+ladder stopped offering counts as the highest offered one below it (AUTHORIZATION.md, "Offered levels").
+Duties are at most five, fixed bits 0 to 4,
 declared in the manifest with a label and description in the Add-on's `sourceLocale` (required with duties),
 which the Site translates:
 

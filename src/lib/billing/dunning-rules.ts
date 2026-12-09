@@ -1,3 +1,4 @@
+import { PHIS_BILLING_DUE_DAYS_MAX } from "@phis/contracts/billing";
 import type { PhisBillingDeliveryChannel, PhisBillingDocumentDelivery, PhisBillingPaymentCode } from "@phis/contracts/billing";
 import { PHIS_PAYMENT_CURRENCY_EXPONENTS } from "@phis/contracts/payments";
 
@@ -50,6 +51,8 @@ export type PhisBillingDunningLevel = {
 
 export type PhisBillingSettingsValue = {
   delivery: PhisBillingDeliveryChannel;
+  /** The Site's payment term for invoices in days, a whole number 0 to 90 (the range payments:v1 accepts). */
+  dueDays: number;
   dunning: { series: string | null; interestRate: string | null; flags: number; levels: PhisBillingDunningLevel[] };
 };
 
@@ -57,12 +60,15 @@ export type PhisBillingSettingsValue = {
 export function phisBillingDefaultSettings(): PhisBillingSettingsValue {
   return {
     delivery: "email",
+    dueDays: PHIS_BILLING_DUE_DAYS_DEFAULT,
     dunning: {
       series: null, interestRate: null, flags: 0,
       levels: Array.from({ length: PHIS_BILLING_DUNNING_LEVELS }, () => ({ graceDays: PHIS_BILLING_DUNNING_GRACE_DAYS_DEFAULT, fees: {}, delivery: null, flags: 0 })),
     },
   };
 }
+
+export const PHIS_BILLING_DUE_DAYS_DEFAULT = 30;
 
 const invalid = (message: string): never => { throw new PhisBillingError("invalid_input", message); };
 const isRecord = (value: unknown): value is Record<string, unknown> => !!value && typeof value === "object" && !Array.isArray(value);
@@ -105,8 +111,12 @@ function readLevel(value: unknown, index: number): PhisBillingDunningLevel {
  * whether the series exists and numbers reminders is the caller's to check against the Site.
  */
 export function readPhisBillingSettingsInput(value: unknown): PhisBillingSettingsValue {
-  if (!isRecord(value)) return invalid("The body is { version, delivery, dunning }.");
+  if (!isRecord(value)) return invalid("The body is { version, delivery, dueDays, dunning }.");
   const delivery = readChannel(value.delivery, "delivery", false)!;
+  const dueDays = value.dueDays;
+  if (!Number.isInteger(dueDays) || (dueDays as number) < 0 || (dueDays as number) > PHIS_BILLING_DUE_DAYS_MAX) {
+    invalid(`dueDays is a whole number of days, 0 to ${PHIS_BILLING_DUE_DAYS_MAX}.`);
+  }
   const dunning = value.dunning;
   if (!isRecord(dunning)) return invalid("dunning is { series, interestRate, flags, levels }.");
   const flags = dunning.flags;
@@ -121,7 +131,7 @@ export function readPhisBillingSettingsInput(value: unknown): PhisBillingSetting
     invalid(`dunning.levels are exactly ${PHIS_BILLING_DUNNING_LEVELS}: the payment reminder, the first and the final reminder.`);
   }
   return {
-    delivery,
+    delivery, dueDays: dueDays as number,
     dunning: { series: series as string | null, interestRate: rate as string | null, flags: flags as number, levels: (dunning.levels as unknown[]).map(readLevel) },
   };
 }

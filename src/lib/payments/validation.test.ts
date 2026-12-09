@@ -237,7 +237,7 @@ describe("Payment authority inputs", () => {
   });
   it("refuses grants for conditions off the consumer's ladder, undeclared jobs, events or consumers without owner events", () => {
     const provider = { addonId: "@phis/stripe", serviceProviders: [{ serviceKind: "@phis/server/service/payments", providerKey: "@phis/stripe/stripe" }] } as PhisAddonManifestV1;
-    const consumer = { addonId: "@test/consumer", requiredCoreCapabilities: ["@phis/server/payments:v1"], duties: [{ bit: 0, label: "Refunds", description: "Refunds payments." }], jobs: [{ id: "settle" }], eventHandlers: [{ event: "payment.changed" }] } as unknown as PhisAddonManifestV1;
+    const consumer = { addonId: "@test/consumer", requiredCoreCapabilities: ["@phis/server/payments:v1"], levels: 15, duties: [{ bit: 0, label: "Refunds", description: "Refunds payments." }], jobs: [{ id: "settle" }], eventHandlers: [{ event: "payment.changed" }] } as unknown as PhisAddonManifestV1;
     const empty = { requires: [] as unknown[], jobs: [], events: [] };
     const merchant = [{ ladder: "@test/consumer", minLevel: "editor" }, { ladder: "@test/consumer", duty: 0 }];
     const draft = { key: "test", providerKey: "@phis/stripe/stripe", mode: "test", credentialReferences: { apiKey: "site:demo:addon:@phis/stripe:sandbox-api" },

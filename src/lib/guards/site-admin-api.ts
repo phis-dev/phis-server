@@ -7,7 +7,9 @@ import { touchSession } from "@/db/user-sessions";
 import { getApiV1TokenMode, guardApiV1 } from "@/lib/api-v1-guard";
 import { PhiBaseRole } from "@/lib/constants/phi-base-roles";
 import {
+  canPhiManageAccounting,
   canPhiViewerAccess,
+  PHI_ACCESS_ACCOUNTING_SETTINGS,
   PHI_ACCESS_PRODUCT_DIRECTORY,
   PHI_ACCESS_BILLING,
   PHI_ACCESS_ACCOUNTING_OR_SUPPORT,
@@ -105,6 +107,7 @@ export async function resolveSiteRoleApiContext(
     authenticated: true,
     roleClaims: siteRole.roleClaims,
     groupClaims: siteRole.groupClaims,
+    levelClaims: siteRole.levelClaims,
   }, options.policy)) {
     return {
       context,
@@ -198,6 +201,31 @@ export async function requireSiteBillingApiContext(request: NextRequest): Promis
     policy: PHI_ACCESS_BILLING,
     missingRoleMessage: "Site accountant or admin role required.",
   });
+}
+
+/**
+ * What defines the Site's accounting -- tax rates, changes, sources and registrations, the billing settings
+ * with the dunning, the number series (Accounting > Settings): a Manager on Core's ladder
+ * `@phis/server/core:accounting` who also works in Accounting (Accountant), and the Admin (owner, 2026-12-09).
+ * The level is the policy; the Accountant role is asked beside it, since a level never opens an Area
+ * (`canPhiManageAccounting`). Refused as a ladder requirement is: `403 { error: "Not permitted." }`.
+ */
+export async function requireSiteAccountingSettingsApiContext(request: NextRequest): Promise<SiteAdminApiGuard> {
+  const guarded = await requireSiteRoleApiContext(request, {
+    policy: PHI_ACCESS_ACCOUNTING_SETTINGS,
+    missingRoleMessage: "Not permitted.",
+  });
+  if (guarded.error) return guarded;
+  const { siteRole } = guarded.context;
+  if (!canPhiManageAccounting({
+    authenticated: true,
+    roleClaims: siteRole.roleClaims,
+    groupClaims: siteRole.groupClaims,
+    levelClaims: siteRole.levelClaims,
+  })) {
+    return { context: null, error: NextResponse.json({ error: "Not permitted." }, { status: 403 }) };
+  }
+  return guarded;
 }
 
 /**

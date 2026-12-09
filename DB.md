@@ -2664,7 +2664,8 @@ Contract:
 ### `phis.site_team_core_roles`, `phis.site_team_ladder_grants`, `phis.site_team_ladder_duties`
 
 - `site_team_core_roles`: `group_id INT PRIMARY KEY`, `site_id`, `role_flags INT` (CHECK `> 0`, `<= 255`,
-  `role_flags & 17 = 0`: never Admin or Maintainer), `granted_by_user_id`, `granted_at`; FK `(group_id,
+  `role_flags & 17 = 0`: never Admin or Maintainer; Staff (128) is refused by `PHI_TEAM_GRANTABLE_ROLE_MASK`
+  on write and masked away on read, every member being Staff already), `granted_by_user_id`, `granted_at`; FK `(group_id,
   site_id)` to `site_groups` ON DELETE CASCADE.
 - `site_team_ladder_grants`: `group_id`, `site_id`, `ladder_key`, `max_level SMALLINT` (CHECK `IN (1, 3, 7)`),
   `granted_by_user_id`, `granted_at`; `PRIMARY KEY (group_id, ladder_key)`; FK to `site_groups` ON DELETE
@@ -3504,14 +3505,14 @@ routes and `phis billing`. Kinds are stored as bits wherever a set of them is: 1
 ### `phis.billing_settings`
 
 - `site_id` primary key; `delivery_channel` (`email` or `paper`, default `email`): how a document reaches its
-  buyer where neither the buyer nor the issuer says otherwise; `dunning_series_key` (an open series of the key
+  buyer where neither the buyer nor the issuer says otherwise; `due_days SMALLINT NOT NULL DEFAULT 30` (0 to 90: the Site's payment term for invoices in days; issuers read it through `billing:v1` `terms()`); `dunning_series_key` (an open series of the key
   that numbers reminders; `NULL`: Core reminds of nothing yet), `dunning_interest_rate NUMERIC(7,4) NULL` (percent a
   year, more than 0 and at most 100), `dunning_flags SMALLINT` (1 `FeeTaxable`: a reminder fee carries VAT,
   calculated and recorded by Core through the invoice's recorded tax; 0 to 1), `dunning_levels JSONB` (exactly three `{ graceDays, fees, delivery, flags }`,
   flags 1 `Disabled` -- the first level only -- and 2 `Interest`; `fees` minor units per currency), `version`
   (optimistic, the PUT names it), `updated_by_user_id`, `updated_at`. Core's own, written by Admin and
   Accountant in Accounting; no row means the defaults (e-mail, no series, no interest, 14 days, nothing charged).
-  Added 2026-12-07 by hand on an existing database (`01-billing-delivery-dunning-0.11.1.sql`).
+  Added 2026-12-07 by hand on an existing database (`01-billing-delivery-dunning-0.11.1.sql`); `due_days` 2026-12-09 (`01-billing-due-days.sql`).
 
 ### `phis.billing_document_sources`
 

@@ -1,5 +1,6 @@
 import type { Pool, PoolClient } from "pg";
 
+import { phiSiteGroupInitialFlags } from "../lib/constants/site-groups.ts";
 import type { PhisAddonGroupDescriptor } from "../lib/addons/contract.ts";
 
 /**
@@ -49,14 +50,14 @@ export async function ensurePhisAddonSiteGroups(
       continue;
     }
     const { rows } = await db.query<{ id: number }>(
-      `INSERT INTO phis.site_groups (site_id, provider_id, key, name, kind)
-       VALUES ($1, $2, $3, $4, $5)
+      `INSERT INTO phis.site_groups (site_id, provider_id, key, name, kind, flags)
+       VALUES ($1, $2, $3, $4, $5, $6)
        ON CONFLICT (site_id, provider_id, key) DO UPDATE
          SET name = EXCLUDED.name,
              retired_at = NULL,
              updated_at = NOW()
        RETURNING id`,
-      [input.siteId, input.addonId, group.key, group.name, group.kind],
+      [input.siteId, input.addonId, group.key, group.name, group.kind, phiSiteGroupInitialFlags(group.kind)],
     );
     const existing = before[0];
     actions.push({

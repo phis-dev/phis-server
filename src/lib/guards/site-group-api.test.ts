@@ -15,6 +15,8 @@ import {
   PhiGroupMembershipFlags,
   PhiSiteGroupFlags,
   normalizePhiSiteGroupFlags,
+  phiSiteGroupFixedFlags,
+  phiSiteGroupInitialFlags,
 } from "@/lib/constants/site-groups";
 
 const MANAGER = { siteWide: false, membershipFlags: PhiGroupMembershipFlags.Manager };
@@ -99,6 +101,13 @@ describe("group display flags", () => {
   it("drops a bit this build does not know", () => {
     expect(normalizePhiSiteGroupFlags(PhiSiteGroupFlags.ShowMemberCompany | (1 << 5)))
       .toBe(PhiSiteGroupFlags.ShowMemberCompany);
+  });
+
+  it("starts every kind with the company shown and fixes it on for a Team and a Company only", () => {
+    for (const kind of [1, 2, 3]) expect(phiSiteGroupInitialFlags(kind)).toBe(PhiSiteGroupFlags.ShowMemberCompany);
+    expect(phiSiteGroupFixedFlags(1)).toBe(PhiSiteGroupFlags.ShowMemberCompany);
+    expect(phiSiteGroupFixedFlags(2)).toBe(PhiSiteGroupFlags.ShowMemberCompany);
+    expect(phiSiteGroupFixedFlags(3)).toBe(0);
   });
 
   it("treats anything that is not a flag value as none", () => {

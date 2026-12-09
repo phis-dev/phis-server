@@ -2,7 +2,7 @@ import { NextRequest, NextResponse } from "next/server";
 
 import { listPhisTaxRateChanges, readPhisTaxProfile } from "@/db/taxes.mts";
 import { getPool } from "@/lib/db";
-import { requireSiteBillingApiContext } from "@/lib/guards/site-admin-api";
+import { requireSiteAccountingSettingsApiContext } from "@/lib/guards/site-admin-api";
 import { readRequestBody } from "@/lib/helpers/request";
 import { proposePhisTaxRateChange, type PhisTaxRateChangeRequest } from "@/lib/taxes/rate-table";
 import {
@@ -22,12 +22,12 @@ const KIND_FIELDS = {
 } as const;
 
 /**
- * A rates profile's change log (Admin and Accountant), newest first: `?state=proposed|confirmed|rejected|superseded`,
+ * A rates profile's change log (Accounting > Settings: Manager on the accounting ladder, and the Admin), newest first: `?state=proposed|confirmed|rejected|superseded`,
  * `limit` (1-100, default 50), `cursor`. Answers `{ changes, cursor }`, each a `PhisTaxRateChange` with who
  * proposed and who decided it. `404` for no such profile.
  */
 export async function GET(request: NextRequest, { params }: { params: Promise<{ key: string }> }) {
-  const { context, error } = await requireSiteBillingApiContext(request);
+  const { context, error } = await requireSiteAccountingSettingsApiContext(request);
   if (error) return error;
   try {
     const { key } = await params;
@@ -46,7 +46,7 @@ export async function GET(request: NextRequest, { params }: { params: Promise<{ 
 }
 
 /**
- * Proposes a change of a rates profile's table, recorded as the acting person's (Admin and Accountant), with flat
+ * Proposes a change of a rates profile's table, recorded as the acting person's (Manager on the accounting ladder, and the Admin), with flat
  * fields (a relay form sends no objects), `""` for an optional text meaning `null`; `flags` lists `reverse-charge`
  * and `sourced`:
  * `{ kind: "open", country, region: string | null, category, taxability, rate (as shown, "8.1"), jurisdiction, label, flags, validFrom, validTo: string | null }`,
@@ -55,7 +55,7 @@ export async function GET(request: NextRequest, { params }: { params: Promise<{ 
  * person confirms it; a newer proposal for a row supersedes the pending one. Answers `201` with `{ change }`.
  */
 export async function POST(request: NextRequest, { params }: { params: Promise<{ key: string }> }) {
-  const { context, error } = await requireSiteBillingApiContext(request);
+  const { context, error } = await requireSiteAccountingSettingsApiContext(request);
   if (error) return error;
   try {
     const { key } = await params;

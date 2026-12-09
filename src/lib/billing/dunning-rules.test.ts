@@ -93,7 +93,7 @@ describe("the countries' suggestions", () => {
 
 describe("the billing settings as staff write them", () => {
   const valid = () => ({
-    version: 0, delivery: "email",
+    version: 0, delivery: "email", dueDays: 14,
     dunning: { series: "reminders", interestRate: "5", flags: PhisBillingDunningFlag.FeeTaxable, levels: [
       { graceDays: 10, fees: {}, delivery: null, flags: PhisBillingDunningLevelFlag.Disabled },
       { graceDays: 14, fees: { CHF: "2000", EUR: "0" }, delivery: null, flags: PhisBillingDunningLevelFlag.Interest },
@@ -107,6 +107,14 @@ describe("the billing settings as staff write them", () => {
     expect(read.dunning.levels[1]!.fees).toEqual({ CHF: "2000" });
     expect(read.dunning.levels[2]!.delivery).toBe("paper");
     expect(read.dunning.flags).toBe(PhisBillingDunningFlag.FeeTaxable);
+    expect(read.dueDays).toBe(14);
+  });
+
+  it("take a payment term of 0 to 90 whole days, nothing else", () => {
+    const withDays = (dueDays: unknown) => ({ ...valid(), dueDays });
+    expect(code(withDays(0))).toBe("accepted");
+    expect(code(withDays(90))).toBe("accepted");
+    for (const bad of [-1, 91, 1.5, "30", null, undefined, Number.NaN]) expect(code(withDays(bad))).toBe("invalid_input");
   });
 
   it("are refused where a rule breaks", () => {
@@ -124,7 +132,7 @@ describe("the billing settings as staff write them", () => {
   });
 
   it("default to e-mail, no series, no interest, 14 days a level and nothing charged", () => {
-    expect(phisBillingDefaultSettings()).toEqual({ delivery: "email", dunning: { series: null, interestRate: null, flags: 0, levels: [
+    expect(phisBillingDefaultSettings()).toEqual({ delivery: "email", dueDays: 30, dunning: { series: null, interestRate: null, flags: 0, levels: [
       { graceDays: 14, fees: {}, delivery: null, flags: 0 }, { graceDays: 14, fees: {}, delivery: null, flags: 0 }, { graceDays: 14, fees: {}, delivery: null, flags: 0 },
     ] } });
   });

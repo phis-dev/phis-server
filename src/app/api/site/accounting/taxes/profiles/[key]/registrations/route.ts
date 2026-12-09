@@ -2,7 +2,7 @@ import { NextRequest, NextResponse } from "next/server";
 
 import { listPhisTaxRegistrations, readPhisTaxProfile } from "@/db/taxes.mts";
 import { getPool } from "@/lib/db";
-import { requireSiteBillingApiContext } from "@/lib/guards/site-admin-api";
+import { requireSiteAccountingSettingsApiContext } from "@/lib/guards/site-admin-api";
 import { readRequestBody } from "@/lib/helpers/request";
 import { addPhisTaxRegistrations } from "@/lib/taxes/rate-table";
 import { phisTaxErrorResponse, phisTaxOptionalText } from "@/lib/taxes/routes";
@@ -10,9 +10,9 @@ import { PhisTaxError } from "@/lib/taxes/validation";
 
 export const dynamic = "force-dynamic";
 
-/** A profile's registrations (Admin and Accountant): `{ registrations }`, each `{ id, jurisdiction, kind, taxId, activeFrom, expiresAt }`. `404` for no such profile. */
+/** A profile's registrations (Accounting > Settings: Manager on the accounting ladder, and the Admin): `{ registrations }`, each `{ id, jurisdiction, kind, taxId, activeFrom, expiresAt }`. `404` for no such profile. */
 export async function GET(request: NextRequest, { params }: { params: Promise<{ key: string }> }) {
-  const { context, error } = await requireSiteBillingApiContext(request);
+  const { context, error } = await requireSiteAccountingSettingsApiContext(request);
   if (error) return error;
   try {
     const { key } = await params;
@@ -24,12 +24,12 @@ export async function GET(request: NextRequest, { params }: { params: Promise<{ 
 }
 
 /**
- * Adds registrations to a rates profile (Admin and Accountant), one per jurisdiction named:
+ * Adds registrations to a rates profile (Manager on the accounting ladder, and the Admin), one per jurisdiction named:
  * `{ jurisdictions (1-60), kind, taxId: string | null, activeFrom, expiresAt: string | null }` (`""` is null). Answers `201`
  * with `{ ids, registrations }`; `400` with the rule a field breaks, `409` for a tax service's or a retired profile.
  */
 export async function POST(request: NextRequest, { params }: { params: Promise<{ key: string }> }) {
-  const { context, error } = await requireSiteBillingApiContext(request);
+  const { context, error } = await requireSiteAccountingSettingsApiContext(request);
   if (error) return error;
   try {
     const { key } = await params;

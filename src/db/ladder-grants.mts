@@ -157,7 +157,7 @@ export async function readPhiEffectiveCoreRoleFlags(db: Queryable, siteId: numbe
 
 /**
  * Whether one person is Staff on a Site: an enabled member holding at least one Core role, their own or a
- * Team's (`Staff` itself included). Who a Team's Manager may admit, and whether an accepted invitation joins
+ * Team's (`Staff` itself only ever their own: a Team never carries it, joining one makes the account Staff). Who a Team's Manager may admit, and whether an accepted invitation joins
  * the Team or becomes a request to the Site's Maintainer and Admin.
  */
 export async function isPhiSiteStaff(db: Queryable, siteId: number, userId: number) {
@@ -321,13 +321,21 @@ export async function loadPhiGroupKind(db: Queryable, siteId: number, groupId: n
   return row ? { id: row.id, name: row.name, kind: row.kind, retired: row.retired_at !== null } : null;
 }
 
-/** The Site's Teams in service, by name: what a ladder's Manager picks a Team from for a Team grant. */
-export async function listPhiTeams(db: Queryable, siteId: number) {
+/**
+ * The Site's Teams in service, by name: what a ladder's Manager picks a Team from for a Team grant. With
+ * `roleFlags` only the Teams carrying at least one of those Core roles (a Core ladder's Area role,
+ * `PHI_CORE_LADDER_ROLES`).
+ */
+export async function listPhiTeams(db: Queryable, siteId: number, roleFlags = 0) {
   const { rows } = await db.query<{ id: number; name: string }>(
-    `SELECT id, name FROM phis.site_groups
-     WHERE site_id = $1 AND kind = ${TEAM_KIND} AND retired_at IS NULL
-     ORDER BY LOWER(name), id`,
-    [siteId],
+    `SELECT team.id, team.name FROM phis.site_groups team
+     WHERE team.site_id = $1 AND team.kind = ${TEAM_KIND} AND team.retired_at IS NULL
+       AND ($2::int = 0 OR EXISTS (
+         SELECT 1 FROM phis.site_team_core_roles team_role
+         WHERE team_role.group_id = team.id AND (team_role.role_flags & ${PHI_TEAM_GRANTABLE_ROLE_MASK} & $2::int) <> 0
+       ))
+     ORDER BY LOWER(team.name), team.id`,
+    [siteId, roleFlags],
   );
   return rows.map((row) => ({ id: row.id, name: row.name, kind: TEAM_KIND }));
 }
@@ -381,7 +389,8 @@ function sameLadderGrant(left: PhiTeamLadderGrant | undefined, right: PhiTeamLad
  * Replaces what one Team carries with `grants`, the whole of it: its Core roles and every ladder. Call it
  * inside a transaction. When anything changed, every member's authorization revision moves, and when the Core
  * roles changed, their sessions look at the factor policy again. Who may write what is the caller's question
- * (`decidePhiTeamGrants`); a Team never carries Admin or Maintainer, which the table refuses as well.
+ * (`decidePhiTeamGrants`); a Team never carries Admin or Maintainer, which the table refuses as well, nor
+ * Staff (every member is Staff already), which the mask drops here and the contract reader refuses.
  */
 export async function writePhiTeamGrants(
   db: Queryable,
@@ -452,25 +461,36 @@ export async function writePhiTeamGrants(
 /* Lists                                                                                             */
 /* ------------------------------------------------------------------------------------------------ */
 
-export type PhiLadderHolderRow = PhiLadderStandingRow & { user_id: number; display_name: string };
+export type PhiLadderHolderRow = PhiLadderStandingRow & {
+  user_id: number;
+  display_name: string;
+  core_role_flags: number;
+  /** Whether the membership is enabled: with `core_role_flags` <> 0, whether the holder is Staff (`isPhiSiteStaff`). */
+  enabled: boolean;
+};
 
 /**
- * Everybody who stands on one ladder of a Site, one row per origin, with the name they are shown under: what
- * the ladder's grant page lists. Built on `phiLadderStandingRowsSql` per member, so it folds as every other
- * reader folds. The Admin, who holds every ladder without a grant, is not listed unless granted.
+ * Everybody who stands on one ladder of a Site, one row per origin, with the name they are shown under and their
+ * effective Core role flags (`core_role_flags`, for a ladder that needs an Area role, and with `enabled` whether
+ * they are Staff, without which nothing counts): what the ladder's grant
+ * page lists. Built on `phiLadderStandingRowsSql` per member, so it folds as every other reader folds. The
+ * Admin, who holds every ladder without a grant, is not listed unless granted.
  */
 export async function listPhiLadderHolderRows(
   db: Queryable,
   input: { siteId: number; ladder: string; displayNameSql: (profileAlias: string) => string },
 ) {
   const { rows } = await db.query<PhiLadderHolderRow>(
-    `SELECT member.user_id, standing.*,
-            COALESCE(${input.displayNameSql("profile")}, '#' || member.user_id::text) AS display_name
-     FROM phis.user_site_memberships member
-     CROSS JOIN LATERAL (${phiLadderStandingRowsSql("member.site_id", "member.user_id")}) AS standing
-     LEFT JOIN phis.user_profiles profile ON profile.user_id = member.user_id
-     WHERE member.site_id = $1 AND standing.ladder_key = $2
-     ORDER BY display_name, member.user_id, standing.group_id NULLS FIRST`,
+    // Not aliased `member`: the shared SQL names its own Team memberships so, and would read itself.
+    `SELECT holder.user_id, standing.*,
+            COALESCE(${input.displayNameSql("profile")}, '#' || holder.user_id::text) AS display_name,
+            ${phiEffectiveCoreRoleFlagsSql("holder.site_id", "holder.user_id")}::int AS core_role_flags,
+            (holder.user_site_flags & ${USER_SITE_FLAG_DISABLED}) = 0 AS enabled
+     FROM phis.user_site_memberships holder
+     CROSS JOIN LATERAL (${phiLadderStandingRowsSql("holder.site_id", "holder.user_id")}) AS standing
+     LEFT JOIN phis.user_profiles profile ON profile.user_id = holder.user_id
+     WHERE holder.site_id = $1 AND standing.ladder_key = $2
+     ORDER BY display_name, holder.user_id, standing.group_id NULLS FIRST`,
     [input.siteId, input.ladder],
   );
   return rows;

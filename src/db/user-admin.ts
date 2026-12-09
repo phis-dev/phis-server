@@ -6,9 +6,13 @@ import type { PoolClient } from "pg";
 
 import { getPool } from "@/lib/db";
 import { USER_SITE_FLAG_DISABLED, isUserSiteEnabled } from "@/lib/user-site-flags";
-import { PHI_CORE_ROLE_PROVIDER_ID } from "@/lib/authorization";
+import { PhiGroupMembershipFlags } from "@phis/contracts/site-groups";
+import { phisOfferedLadderLevels } from "@phis/contracts/levels";
+
+import { holdsPhiLadderRequiredRole, PHI_CORE_ROLE_PROVIDER_ID, readPhiLadderRequiredRoleFlags } from "@/lib/authorization";
 import { PhiBaseRole } from "@/lib/constants/phi-base-roles";
 import { phiEffectiveCoreRoleFlagsSql, phiLadderStandingRowsSql } from "@/db/ladder-grants.mts";
+import { phiEffectiveOriginLevel, type PhiCountingLadder } from "@/lib/addons/ladders";
 
 /**
  * `staff`: holds at least one Core role, their own or a Team's (effective flags not 0); `customer`: holds
@@ -18,15 +22,27 @@ export type AdminUserAccountType = "staff" | "customer";
 export type AdminUserSortKey = "name" | "email" | "accountType" | "enabled" | "createdAt" | "lastLoginAt";
 export type AdminUserSortOrder = "ascend" | "descend";
 
+/**
+ * What one person holds on one ladder that counts on the Site: the effective level, as the viewer's `levelClaims`
+ * count it -- the highest over their own grant and every Team, each counted as the highest level the ladder offers
+ * not above it -- and nothing for somebody who is not Staff or lacks the Area role a Core ladder needs
+ * (`holdsPhiLadderRequiredRole`; such a grant counts for nothing, as `GET /api/site/grants/holders` marks it).
+ */
+export type AdminUserLadderLevel = { ladder: string; level: number };
+
 export type ListAdminUsersOptions = {
+  /** The ladders that count on the Site (`listPhiCountingLadders`): what `levels` and the ladder filter read. */
+  ladders: ReadonlyMap<string, PhiCountingLadder>;
   search?: string;
   accountType?: AdminUserAccountType | "all";
   enabled?: "all" | "enabled" | "disabled";
   /**
    * Only users who stand on this ladder: at least `minLevel` (default Member) or, with `duties`, holding one
    * of those duty bits (any one admits) -- from their own grant or a Team's (`phiLadderStandingRowsSql`), a
-   * Manager holding every duty; and every enabled Site Admin, who holds every level and duty. The ladder is
-   * the caller's to check against the ladders that count on the Site.
+   * Manager holding every duty; and every enabled Site Admin, who holds every level and duty. The level is the
+   * effective one, as `levels` and the viewer's `levelClaims` count it: each origin as the highest level the
+   * ladder offers not above it, nothing for somebody who is not Staff or lacks a Core ladder's Area role. A ladder
+   * not in `ladders` matches the Admins alone.
    */
   ladder?: { ladder: string; minLevel?: number; duties?: number };
   sortKey?: AdminUserSortKey | string;
@@ -50,6 +66,8 @@ type ListAdminUsersQueryResult = UserAccountRow & {
   account_type: AdminUserAccountType;
   enabled: boolean;
   total_count: number;
+  /** The highest stored level per ladder over every origin (empty for somebody without a Core role). */
+  ladder_levels: { ladder: string; level: number }[];
 };
 
 type SiteUserCountQueryResult = {
@@ -68,26 +86,53 @@ function escapeLike(value: string) {
   return value.replace(/[\\%_]/g, "\\$&");
 }
 
-function buildOrderBy(sortKey: string | undefined, sortOrder: AdminUserSortOrder) {
+function buildOrderBy(sortKey: string | undefined, sortOrder: AdminUserSortOrder, alias: string) {
   const direction = sortOrder === "descend" ? "DESC" : "ASC";
   switch (sortKey) {
     case "email":
-      return `base.email_normalized ${direction}, base.id ${direction}`;
+      return `${alias}.email_normalized ${direction}, ${alias}.id ${direction}`;
     case "accountType":
-      return `base.account_type ${direction}, base.id ${direction}`;
+      return `${alias}.account_type ${direction}, ${alias}.id ${direction}`;
     case "enabled":
-      return `base.enabled ${direction}, base.id ${direction}`;
+      return `${alias}.enabled ${direction}, ${alias}.id ${direction}`;
     case "createdAt":
-      return `base.created_at ${direction}, base.id ${direction}`;
+      return `${alias}.created_at ${direction}, ${alias}.id ${direction}`;
     case "lastLoginAt":
-      return `base.last_login_at ${direction} NULLS LAST, base.id ${direction}`;
+      return `${alias}.last_login_at ${direction} NULLS LAST, ${alias}.id ${direction}`;
     case "name":
     default:
-      return `base.display_name ${direction}, base.id ${direction}`;
+      return `${alias}.display_name ${direction}, ${alias}.id ${direction}`;
   }
 }
 
-export async function listAdminUsersForSite(siteId: number, options: ListAdminUsersOptions = {}) {
+/**
+ * The lowest stored level that counts as at least `level` on a ladder offering `offered`: the lowest offered level
+ * not below it, since a stored level counts as the highest offered level not above it. null where none does.
+ */
+function lowestStoredLevelCountingAs(level: number, offered: number): number | null {
+  return phisOfferedLadderLevels(offered).find((candidate) => candidate >= level) ?? null;
+}
+
+/** Each counting ladder a person holds a level on, in the Site's ladder order, at the effective level. */
+function projectAdminUserLadderLevels(
+  stored: readonly { ladder: string; level: number }[],
+  effectiveCoreRoleFlags: number,
+  ladders: ReadonlyMap<string, PhiCountingLadder>,
+): AdminUserLadderLevel[] {
+  // Customers hold no level (`projectPhiViewerLevelClaims`).
+  if (effectiveCoreRoleFlags === 0) return [];
+  const byLadder = new Map(stored.map((entry) => [entry.ladder, entry.level]));
+  const levels: AdminUserLadderLevel[] = [];
+  for (const [key, ladder] of ladders) {
+    const level = byLadder.get(key);
+    if (level === undefined || !holdsPhiLadderRequiredRole(key, effectiveCoreRoleFlags)) continue;
+    const effective = phiEffectiveOriginLevel(level, ladder);
+    if (effective > 0) levels.push({ ladder: key, level: effective });
+  }
+  return levels;
+}
+
+export async function listAdminUsersForSite(siteId: number, options: ListAdminUsersOptions) {
   const pool = getPool();
   const params: unknown[] = [siteId];
   const conditions: string[] = [];
@@ -126,24 +171,39 @@ export async function listAdminUsersForSite(siteId: number, options: ListAdminUs
   }
 
   if (options.ladder) {
-    params.push(options.ladder.ladder, options.ladder.minLevel ?? 0, options.ladder.duties ?? 0);
-    const ladderParam = params.length - 2;
-    const levelParam = params.length - 1;
-    const dutiesParam = params.length;
-    conditions.push(
-      `(EXISTS (
-        SELECT 1 FROM (${phiLadderStandingRowsSql("$1", "ua.id")}) standing
-        WHERE standing.ladder_key = $${ladderParam}
-          AND (
-            ($${dutiesParam}::int = 0 AND standing.level >= GREATEST($${levelParam}::int, 1))
-            OR ($${levelParam}::int > 0 AND standing.level >= $${levelParam}::int)
-            OR ($${dutiesParam}::int <> 0 AND ((standing.duties & $${dutiesParam}::int) <> 0 OR standing.level >= 15))
+    const ladder = options.ladders.get(options.ladder.ladder);
+    const minLevel = options.ladder.minLevel ?? 0;
+    const duties = options.ladder.duties ?? 0;
+    const adminCondition = `((effective_roles.flags & ${PhiBaseRole.Admin}) <> 0
+        AND (usr.user_site_flags & ${USER_SITE_FLAG_DISABLED}) = 0)`;
+    if (!ladder) {
+      conditions.push(adminCondition);
+    } else {
+      // Stored levels compared against the lowest one that counts as wanted: a level the ladder no longer offers
+      // counts as the highest offered one below it (`phisEffectiveLadderLevel`), so it never counts as more.
+      const levelThreshold = duties === 0 || minLevel > 0
+        ? lowestStoredLevelCountingAs(Math.max(minLevel, PhiGroupMembershipFlags.Member), ladder.levels)
+        : null;
+      // A Manager holds every duty, where the ladder offers Manager.
+      const managerThreshold = duties !== 0 ? lowestStoredLevelCountingAs(PhiGroupMembershipFlags.Manager, ladder.levels) : null;
+      params.push(ladder.ladder, levelThreshold, managerThreshold, duties & ladder.dutyMask, readPhiLadderRequiredRoleFlags(ladder.ladder));
+      const [ladderParam, levelParam, managerParam, dutiesParam, roleParam] = [4, 3, 2, 1, 0].map((back) => params.length - back);
+      conditions.push(
+        `((
+          effective_roles.flags <> 0
+          AND ($${roleParam}::int = 0 OR (effective_roles.flags & ($${roleParam}::int | ${PhiBaseRole.Admin})) <> 0)
+          AND EXISTS (
+            SELECT 1 FROM (${phiLadderStandingRowsSql("$1", "ua.id")}) standing
+            WHERE standing.ladder_key = $${ladderParam}
+              AND (
+                standing.level >= $${levelParam}::int
+                OR standing.level >= $${managerParam}::int
+                OR (standing.duties & $${dutiesParam}::int) <> 0
+              )
           )
-      ) OR (
-        (effective_roles.flags & ${PhiBaseRole.Admin}) <> 0
-        AND (usr.user_site_flags & ${USER_SITE_FLAG_DISABLED}) = 0
-      ))`,
-    );
+        ) OR ${adminCondition})`,
+      );
+    }
   }
 
   const pageSize = Math.max(1, Math.min(200, Math.trunc(options.pageSize ?? 20) || 20));
@@ -152,7 +212,6 @@ export async function listAdminUsersForSite(siteId: number, options: ListAdminUs
   params.push(pageSize, offset);
 
   const sortOrder = normalizeSortOrder(options.sortOrder);
-  const orderBy = buildOrderBy(options.sortKey, sortOrder);
 
   const sql = `
     WITH base AS (
@@ -205,14 +264,30 @@ export async function listAdminUsersForSite(siteId: number, options: ListAdminUs
         SELECT ${phiEffectiveCoreRoleFlagsSql("$1", "ua.id")}::int AS flags
       ) effective_roles
       WHERE usr.site_id = $1${conditions.length > 0 ? ` AND ${conditions.join(" AND ")}` : ""}
+    ),
+    paged AS (
+      SELECT
+        base.*,
+        COUNT(*) OVER()::int AS total_count
+      FROM base
+      ORDER BY ${buildOrderBy(options.sortKey, sortOrder, "base")}
+      LIMIT $${params.length - 1}
+      OFFSET $${params.length}
     )
-    SELECT
-      base.*,
-      COUNT(*) OVER()::int AS total_count
-    FROM base
-    ORDER BY ${orderBy}
-    LIMIT $${params.length - 1}
-    OFFSET $${params.length}
+    SELECT paged.*, ladder_levels.levels AS ladder_levels
+    FROM paged
+    -- Per ladder the highest stored level over every origin, for the page's rows only; nobody without a Core role
+    -- holds a level, so customers are not read.
+    CROSS JOIN LATERAL (
+      SELECT COALESCE(json_agg(json_build_object('ladder', standing.ladder_key, 'level', standing.level)), '[]'::json) AS levels
+      FROM (
+        SELECT origin.ladder_key, MAX(origin.level)::int AS level
+        FROM (${phiLadderStandingRowsSql("$1", "paged.id")}) origin
+        WHERE paged.effective_core_role_flags <> 0
+        GROUP BY origin.ladder_key
+      ) standing
+    ) ladder_levels
+    ORDER BY ${buildOrderBy(options.sortKey, sortOrder, "paged")}
   `;
 
   const [{ rows }, siteTotalResult] = await Promise.all([
@@ -244,6 +319,8 @@ export async function listAdminUsersForSite(siteId: number, options: ListAdminUs
       displayName: row.display_name,
       accountType: row.account_type,
       enabled: row.enabled,
+      /** Their effective level on each counting ladder (`AdminUserLadderLevel`), in the Site's ladder order. */
+      levels: projectAdminUserLadderLevels(row.ladder_levels, row.effective_core_role_flags, options.ladders),
     })),
     total,
     siteTotal,
@@ -328,10 +405,16 @@ export async function searchSiteMembers(input: {
    * ladder's Manager hands levels to (`GET /api/site/grants/candidates`).
    */
   staffOnly?: boolean;
+  /**
+   * With `staffOnly`: only those whose effective Core roles hold one of these flags, or Admin -- the role a
+   * Core ladder needs of its grantees (`PHI_CORE_LADDER_ROLES`, `holdsPhiLadderRequiredRole`). 0: any role.
+   */
+  roleFlags?: number;
 }) {
   const query = input.query.trim();
   const pattern = `%${query.replace(/[%_\\]/gu, (match) => `\\${match}`)}%`;
   const digits = phisPhoneQueryDigits(query);
+  const roleFlags = input.roleFlags ? input.roleFlags | PhiBaseRole.Admin : 0;
   const { rows } = await getPool().query<{ id: number; display_name: string | null }>(
     `SELECT ua.id, ${userDisplayNameSql("up")} AS display_name
      FROM phis.user_site_memberships usm
@@ -347,11 +430,12 @@ export async function searchSiteMembers(input: {
          OR ($6::text IS NOT NULL AND (up.phone_digits LIKE '%' || $6 || '%' OR up.mobile_digits LIKE '%' || $6 || '%')))
        AND (NOT $7 OR (
          ${phiEffectiveCoreRoleFlagsSql("usm.site_id", "usm.user_id")} <> 0
+         AND ($8::int = 0 OR (${phiEffectiveCoreRoleFlagsSql("usm.site_id", "usm.user_id")} & $8::int) <> 0)
          AND (usm.user_site_flags & ${USER_SITE_FLAG_DISABLED}) = 0
        ))
      ORDER BY LOWER(COALESCE(${userDisplayNameSql("up")}, '')), ua.id
      LIMIT $4 OFFSET $5`,
-    [input.siteId, query, pattern, input.pageSize, (input.page - 1) * input.pageSize, digits, input.staffOnly === true],
+    [input.siteId, query, pattern, input.pageSize, (input.page - 1) * input.pageSize, digits, input.staffOnly === true, roleFlags],
   );
   return rows.map((row) => ({ userId: row.id, displayName: row.display_name ?? `#${row.id}` }));
 }

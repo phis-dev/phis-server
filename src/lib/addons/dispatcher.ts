@@ -129,7 +129,7 @@ async function resolveApiIdentity(
   request: NextRequest,
   descriptor: PhisAddonApiRouteDescriptor,
   /** The manifest of the Add-on the route is its, whose own ladder `requires` is read against. */
-  ownManifest: Pick<PhisAddonManifestV1, "addonId" | "duties" | "sourceLocale">,
+  ownManifest: Pick<PhisAddonManifestV1, "addonId" | "packageName" | "duties" | "sourceLocale">,
 ) {
   if (descriptor.auth === "operator") {
     const operator = getOperatorSessionFromRequest(request);

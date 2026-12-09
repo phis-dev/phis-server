@@ -52,7 +52,8 @@ operations server-side; the shared access policy tests only effective membership
 groups.
 
 **Level claim.** What a person holds on one ladder (0.12). An Add-on has one ladder, keyed by its id; Core
-may later keep ladders of its own under `@phis/server/core:<qualifier>`:
+keeps ladders of its own under `@phis/server/core:<qualifier>` -- so far `@phis/server/core:accounting`
+(section 5):
 
 ```ts
 type PhiViewerLevelClaim = {
@@ -64,8 +65,8 @@ type PhiViewerLevelClaim = {
 
 The claim is the effective answer -- the maximum over the person's own grant and every Team they stand in
 (section 5) -- and carries neither the Admin nor the Manager rule: the evaluators apply those. Only ladders
-that count on the Site (the Add-on is enabled and available, section 7) are claimed, and only duty bits the
-current manifest declares.
+that count on the Site (Core's own always; an Add-on's while it is enabled and available, section 7) are
+claimed, and only duty bits the current manifest declares (a Core ladder declares none).
 
 A Server Add-on never evaluates any of this itself. It declares `@phis/server/authorization:v1` and
 `@phis/server/levels:v1` and receives bound objects on its request context: whether the acting user may act
@@ -180,6 +181,7 @@ Support              = Maintainer | Supporter
 Accounting           = Accountant
 Accounting or support = Maintainer | Accountant | Supporter
 Billing              = Accountant
+Accounting settings  = Manager on @phis/server/core:accounting (asked beside Billing)
 Product directory    = Maintainer | Accountant
 ```
 
@@ -230,9 +232,13 @@ The routes over the same data:
   - one's own documents, `GET /api/site/account/billing-documents` and `POST .../{id}/open`, need a signed-in,
     enabled membership and no role, and reach only the person's own documents, never a detached one;
   - every document of the Site, `GET /api/site/accounting/billing-documents`, `.../{id}`, `POST .../{id}/open`
-    and `.../{id}/retry`, and the number series, `/api/site/accounting/billing-series` (`GET`, `POST`), `/{id}`
-    (`PATCH`), `/{id}/close` and `/preview` (`POST`), are Admin and Accountant only to read and preview; adding, changing
-    and closing a series and saving the billing settings (`PUT`) are the Admin's alone;
+    and `.../{id}/retry`, and the dunning list, `GET /api/site/accounting/dunning`, are Admin and Accountant;
+  - what defines billing -- the number series, `/api/site/accounting/billing-series` (`GET`, `POST`), `/{id}`
+    (`PATCH`), `/{id}/close` and `/preview` (`POST`), and the billing settings with the dunning,
+    `/api/site/accounting/billing-settings` (`GET`, `PUT`) -- is Accounting settings: an Accountant who stands
+    at Manager on `@phis/server/core:accounting`, and the Admin (`PHI_ACCESS_ACCOUNTING_SETTINGS`,
+    `requireSiteAccountingSettingsApiContext`; owner, 2026-12-09, replacing the Admin-only rule of 2026-12-08).
+    Reading them is Settings as well; no daily page needs them;
   - a Supporter (and the Admin) who may work on a support ticket reads the list of its requester's documents
     while the ticket is open, `GET /api/site/support/tickets/{ticketId}/billing-documents`, without content
     and without opening a file; a Maintainer is refused there, though the Site access `support` admits one;
@@ -272,11 +278,31 @@ shared account removes only this Site's membership.
 ## 5. Levels, duties and Teams
 
 Core roles say which Areas a person enters and are, inside Core, the right itself. Everything finer is a
-**ladder** (0.12; `@phis/contracts/levels`). An Add-on has one, keyed by its id. A ladder has the group levels
--- Member 1 < Author 3 < Editor 7 < Manager 15, cumulative -- and at most five **duties**, fixed bits 0 to 4 in
-the manifest (`duties: [{ bit, label, description }]`, labels in the Add-on's `sourceLocale`), for what does
-not fit on the ladder. Reading needs at least Member: a new Add-on is seen by the Admin alone until somebody
-is granted a level.
+**ladder** (0.12; `@phis/contracts/levels`). An Add-on that declares the levels it offers has one, keyed by its
+id. A ladder has the group levels -- Member 1 < Author 3 < Editor 7 < Manager 15, cumulative -- and at most
+five **duties**, fixed bits 0 to 4 in the manifest (`duties: [{ bit, label, description }]`, labels in the
+Add-on's `sourceLocale`), for what does not fit on the ladder. Reading needs at least Member: a new Add-on is
+seen by the Admin alone until somebody is granted a level.
+
+**Offered levels** (owner, 2026-12-09). Every ladder states which of the four levels it offers, as
+`PhisLadderLevels` flags -- each level by the bit it adds to the one below: Member 1, Author 2, Editor 4,
+Manager 8 -- with Member always among them: an Add-on in its manifest's `levels` (exactly the levels it asks
+for), a Core ladder in `PHI_CORE_LADDER_LEVELS` beside `PHI_CORE_LADDERS`. **No declaration is no ladder**: an
+Add-on without `levels` asks for no level and declares no duties (its manifest is refused otherwise), does not
+appear in `GET /api/site/grants`, and nothing is granted on it (`404 ladder_unknown`). A level the ladder does
+not offer is not granted, to a person or to a Team (`409 level_not_offered`, `phis grant` the same), and a
+manifest condition asking for one is refused. A grant of a level the ladder stopped offering stays and counts
+as the highest offered level not above it (`phisEffectiveLadderLevel`; cumulative, so a Manager grant on a
+ladder that now offers up to Editor counts as Editor): that is the level in `levelClaims`, `levels` policies,
+`hasPhiLevel`, `levels:v1` and the Manager rule. `GET /api/site/grants/holders` marks such a holder
+`inactiveReason: "level"`.
+
+**Customers hold no level** (owner, 2026-12-09). A level or duty is granted only to somebody who is **Staff**
+on the Site -- an enabled member holding any Core role, their own or a Team's (`isPhiSiteStaff`), as the
+candidates list (`GET /api/site/grants/candidates`) already offered: `409 not_staff`, `phis grant set` the
+same; taking a grant back is always allowed. A grant whose holder is not (or no longer) Staff stays and counts
+for nothing: their `levelClaims` are empty, and the holders list marks them `inactiveReason: "staff"`. Before
+this, the routes and the CLI asked only for a Site membership, and such a grant counted.
 
 Three rules hold for every ladder and are the evaluators' (`@phis/contracts/access`), never a grant's:
 
@@ -285,13 +311,53 @@ Three rules hold for every ladder and are the evaluators' (`@phis/contracts/acce
 - the effective standing is the **maximum** over the person's own grant and every Team they stand in; there
   are no prohibitions.
 
+### Core ladders
+
+Core keeps a ladder for one of its own functions where a Core role opens the Area and the ladder decides what
+someone may do inside it. Its key is `@phis/server/core:<qualifier>` (`PHI_CORE_LADDERS` in
+`src/lib/authorization.ts`); it counts on every Site, since Core's provider is always effective (section 7),
+declares no duties, and is granted, listed and folded like an Add-on's ladder -- personal and Team grants,
+`GET /api/site/grants`, `phis grant --ladder`. Grant surfaces name a ladder by its `label` (owner, 2026-12-09):
+a Core ladder by a fixed English label (`PHI_CORE_LADDER_LABELS`, "Accounting"), translated through the
+catalogue (context `Web UI label`) where a grants read is asked with `?locale=`; an Add-on's ladder by the
+Add-on's manifest name (`name`, in its `sourceLocale`), else its id -- untranslated. `@phis/server/core:accounting`
+offers **Member and Manager** (`PHI_CORE_LADDER_LEVELS`).
+`PhiUserStanding` (`/standing`) is the contract's shape and names a ladder by its key only; a surface takes
+the label from `GET /api/site/grants`. A level on it opens no Area, and it gives nobody the Site
+member picker (`GET /api/site/members`), which an Add-on's ladder at Editor or with a duty does.
+
+- **`@phis/server/core:accounting`** (owner, 2026-12-09). The Accountant enters Accounting and does the daily
+  work: Taxes Journal, Report and Failed recordings; billing Documents, Dunning and To print with their acts
+  (record a payment, write off, mark sent). What *defines* the accounting -- Accounting > Settings: the tax
+  rates, their changes (propose, confirm, reject), the rate sources (Check now, presets, import), the tax
+  registrations, the billing settings with the dunning, and the number series -- needs an Accountant at
+  **Manager** on this ladder, or the Admin (`PHI_ACCESS_ACCOUNTING_SETTINGS`, `canPhiManageAccounting`,
+  `requireSiteAccountingSettingsApiContext`). Below Manager it opens nothing yet. Reading those Settings is
+  Settings too. Refused as an Add-on's ladder requirement is: `403 { error: "Not permitted." }`. The order and
+  schedule of the rate sources (`/api/site/settings/taxes/sources/*`) are Accounting settings as well. The
+  notice of a rate source's proposals (`tax_rates_proposed`) goes to the Admin and this ladder's Managers, not
+  to every Accountant (TAXES.md section 3.1).
+
+A Core ladder states the Area role it needs (`PHI_CORE_LADDER_ROLES`; `@phis/server/core:accounting`: the
+Accountant), and a level on it is granted only where that role is held (owner, 2026-12-09): to a person
+holding it effectively -- their own claim or a Team's, as `phiEffectiveCoreRoleFlagsSql` reads it, the Admin
+counting as holding every role -- and as a Team entry only to a Team that carries it itself
+(`site_team_core_roles`, the role and the entry may come in one change). Otherwise `409 { error:
+"role_required" }` (a Team's answer adds `ladder`); `phis grant set|team` refuses the same. Taking a grant
+back is always allowed. Nothing cascades when the role goes later: the grant stays and counts for nothing,
+since every use asks for the role as well (`canPhiManageAccounting`); `GET /api/site/grants/holders` marks
+such a row `inactive: true`, `inactiveReason: "role"`. The grant surfaces offer only who holds the role
+(`GET /api/site/grants/candidates`, `GET /api/site/grants/teams?ladder=`). An Add-on's ladder needs no role.
+
 ### Teams
 
 A group of kind **Team** (`site_groups.kind` 1) carries rights for its members; a Company (2) or a Project (3)
 never does, and a kind this build does not know carries nothing. A Team carries:
 
-- **Core roles** (`site_team_core_roles`), every member holds them whatever their Team level; never Admin or
-  Maintainer (`PHI_TEAM_GRANTABLE_ROLE_MASK`); granted by the Admin alone;
+- **Core roles** (`site_team_core_roles`), every member holds them whatever their Team level; never Admin,
+  Maintainer or Staff (`PHI_TEAM_GRANTABLE_ROLE_MASK`; owner, 2026-12-09: every member of a Team is Staff
+  already -- joining makes the account Staff -- so a Team carrying Staff said nothing, and a save with it is
+  refused `400 invalid_team_grants`); granted by the Admin alone;
 - per ladder a **highest level**, at most Editor (`site_team_ladder_grants`), a member holding
   `min(highest level, Team level)`;
 - per ladder **duties**, each with the Team level a member must stand at (`site_team_ladder_duties`); the
@@ -365,21 +431,33 @@ below Editor answers `403 queue_level_too_low`; a ticket out of reach still answ
 | A Team's Core roles (`PUT /api/site/grants/teams`) | the Admin |
 | A Team's ladder entry (same route) | the Admin; the ladder's Manager for that ladder, up to Editor |
 | Anything to oneself, or to a Team one stands in | nobody (the operator's `phis grant` stands above the Admin) |
+| A level on a Core ladder (`PHI_CORE_LADDER_ROLES`) | as above, and only to a person holding the ladder's Area role (own claim or a Team's) or to a Team carrying it -- the operator too; taking back always |
+| Any level or duty | only a level the ladder offers (`levels`), and to a person only if they are Staff -- the operator too; taking back always |
 
 The routes answer refusals as `403 { error }` (`self`, `not_permitted`, `level_too_high`,
-`manager_is_admins`) or `404 ladder_unknown`, never with what would have been needed. Reads:
-`GET /api/site/grants` (the counting ladders with their duties and what the caller may grant; `?locale=`
-translates the duties' label and description from the Add-on's `sourceLocale` through the catalogue),
-`GET /api/site/grants/holders?ladder=` (each row with `self` for the caller's own), `GET /api/site/grants/teams`
+`manager_is_admins`), `404 ladder_unknown`, or `409` -- `level_not_offered` (the ladder does not offer the
+level; a Team's answer adds `ladder`), `not_staff` (the person is not Staff), `role_required` (the person lacks a
+Core ladder's Area role; a Team's answer adds `ladder`) -- never with what would have been needed. These are
+asked only once the caller may grant at all, in that order. Reads:
+`GET /api/site/grants` (the counting ladders, each with its `label`, the levels it offers (`levels`), its duties
+and what the caller may grant;
+`?locale=` translates the duties' label and description from the Add-on's `sourceLocale` through the catalogue,
+and Core's ladder labels from English), `GET /api/site/grants/holders?ladder=` (the ladder with its `label`, the
+same `?locale=` and its `levels`, and each row with `self` for the caller's own and `inactive` with
+`inactiveReason` for a holder whose grants do not count as granted: `"staff"` not Staff, `"role"` without a
+Core ladder's Area role -- both count for nothing -- and `"level"` granted a level the ladder no longer offers,
+counted as the highest offered one below; `level` is the effective one), `GET /api/site/grants/teams`
 without `groupId` (the Teams in service, `{ id, name, kind }`, for whoever may read Team grants -- a ladder's
-Manager picks a Team from it without the Maintainer's group list), `GET /api/site/grants/candidates?ladder=&q=` (Staff of the Site, for a
-ladder's Manager), `GET /api/site/grants/standing?userId=` and `GET /api/site/grants/teams?groupId=`. Where a
+Manager picks a Team from it without the Maintainer's group list; `?ladder=` a Core ladder: only the Teams
+carrying its role), `GET /api/site/grants/candidates?ladder=&q=` (Staff of the Site, for a
+ladder's Manager; on a Core ladder only those holding its role, or the Admin), `GET /api/site/grants/standing?userId=` and `GET /api/site/grants/teams?groupId=`. Where a
 standing comes from is answered as `PhiUserStanding` ("Accountant through Team Accounting"); user
 administration answers it with a user's record. The operator uses `phis grant show|set|remove|team`.
 
 ### What an Add-on declares
 
-A `site-user` route and every command name an **Area** of the registry and, in a staff Area, a requirement
+The levels its ladder offers (`levels`, see "Offered levels"; without it the Add-on has no ladder). A
+`site-user` route and every command name an **Area** of the registry and, in a staff Area, a requirement
 `requires` -- an any-of list of `{ ladder, minLevel }` and `{ ladder, duty }`. A route or command in Public or
 the App states none: customers hold no level, and staff work never sits behind a customer's door. Core checks
 both before the handler runs: the effective Core roles must enter the Area (`canPhiCoreRolesEnterArea`) and
@@ -411,8 +489,8 @@ provider's row.
 
 Levels and Team rights are stored in `phis.site_ladder_grants` (person, Site, `ladder_key`, level, duties),
 `phis.site_team_core_roles`, `phis.site_team_ladder_grants` and `phis.site_team_ladder_duties` (section 5).
-`ladder_key` has no foreign key on purpose: a ladder is not an Add-on row, and a later Core ladder is stored
-the same way. Team invitations are `phis.site_team_invitations` (token hash, address, Team, level, state).
+`ladder_key` has no foreign key on purpose: a ladder is not an Add-on row, and a Core ladder
+(`@phis/server/core:accounting`) is stored the same way. Team invitations are `phis.site_team_invitations` (token hash, address, Team, level, state).
 
 Provider-qualified group claims use the one normalized `site_groups` and `site_group_members` path from
 [GROUPS_AND_STORAGE.md](./GROUPS_AND_STORAGE.md). Core role and group membership writers increment the
@@ -431,8 +509,9 @@ always effective.
 - A role flag claim of an unavailable provider is omitted from the effective claims.
 - A group claim is omitted when the group's provider or the membership's source provider is unavailable,
   when the group is retired, or when the membership has expired.
-- A level claim is omitted when the Add-on is not enabled globally or available for the Site, and a duty bit
-  the current manifest no longer declares is dropped from `levelClaims` and from `levels:v1`.
+- A level claim on an Add-on's ladder is omitted when the Add-on is not enabled globally or available for the
+  Site, and a duty bit the current manifest no longer declares is dropped from `levelClaims` and from
+  `levels:v1`. A Core ladder's claim is always effective.
 
 Disabling or removing an Add-on keeps its persisted rows; re-enabling a compatible provider restores
 them. `phis addon purge` deletes every grant on the Add-on's ladder, personal and Team, and retires its

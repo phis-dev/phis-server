@@ -13,12 +13,12 @@ const state = vi.hoisted(() => ({ site: null as null | { id: number; key: string
 
 vi.mock("@/lib/guards/site-admin-api", () => {
   const pass = async () => ({ context: { site: state.site, session: { userId: state.userId }, siteRole: {}, tokenMode: null }, error: null });
-  return { requireSiteBillingApiContext: pass, requireSiteAdminOnlyApiContext: pass };
+  return { requireSiteBillingApiContext: pass, requireSiteAccountingSettingsApiContext: pass };
 });
 vi.mock("@/lib/log", () => ({ logRuntimeEvent: () => {}, normalizeLogThrowable: (error: unknown) => error }));
 
-import { PHI_CORE_ROLE_PROVIDER_ID } from "@/lib/authorization";
-import { listPhiSiteUserIdsWithCoreRoles } from "@/db/user-site-memberships";
+import { PHI_CORE_ACCOUNTING_LADDER, PHI_CORE_ROLE_PROVIDER_ID } from "@/lib/authorization";
+import { writePhiLadderGrant } from "@/db/ladder-grants.mts";
 import { readPhisTaxProfile, setPhisTaxProfileState, writePhisTaxGrant, writePhisTaxProfile } from "@/db/taxes.mts";
 import { PhisTaxEngine } from "@/lib/taxes/engine";
 import { noticePhisTaxRatesProposed } from "@/lib/taxes/notice";
@@ -51,20 +51,27 @@ const sale = (): PhisTaxCalculateInput => ({
 describe.skipIf(!configured)("Accounting > Taxes routes on the database", () => {
   let pool: Pool;
   let site: PhiTestSite;
-  const people = { admin: 0, accountant: 0, maintainer: 0, disabled: 0 };
+  const people = { admin: 0, accountant: 0, maintainer: 0, disabled: 0, manager: 0, editor: 0 };
 
   beforeAll(async () => {
     pool = await requirePhiTestDatabase();
     site = await createPhiTestSite("tax-routes");
     await pool.query("UPDATE phis.sites SET time_zone = 'Europe/Zurich' WHERE id = $1", [site.id]);
     state.site = { id: site.id, key: site.key, timeZone: "Europe/Zurich" };
-    const roles = { admin: PhiBaseRole.Admin, accountant: PhiBaseRole.Accountant, maintainer: PhiBaseRole.Maintainer, disabled: PhiBaseRole.Accountant };
+    const roles = {
+      admin: PhiBaseRole.Admin, accountant: PhiBaseRole.Accountant, maintainer: PhiBaseRole.Maintainer, disabled: PhiBaseRole.Accountant,
+      manager: PhiBaseRole.Accountant, editor: PhiBaseRole.Accountant,
+    };
     for (const [name, flags] of Object.entries(roles) as [keyof typeof people, number][]) {
       people[name] = await createPhiTestUser(site);
       await pool.query("INSERT INTO phis.user_site_role_claims (user_id, site_id, provider_id, role_flags) VALUES ($1, $2, $3, $4)",
         [people[name], site.id, PHI_CORE_ROLE_PROVIDER_ID, flags]);
     }
     await pool.query("UPDATE phis.user_site_memberships SET user_site_flags = user_site_flags | 1 WHERE user_id = $1 AND site_id = $2", [people.disabled, site.id]);
+    // Who defines the taxes: Manager on Core's accounting ladder; an Editor there and a disabled Manager do not.
+    for (const [userId, level] of [[people.manager, 15], [people.editor, 7], [people.disabled, 15]] as const) {
+      await writePhiLadderGrant(pool, { siteId: site.id, userId, grant: { ladder: PHI_CORE_ACCOUNTING_LADDER, level, duties: 0 }, grantedByUserId: null });
+    }
     state.userId = people.accountant;
 
     await pool.query(`INSERT INTO phis.server_addons (addon_id, package_name, package_version, server_abi, manifest_digest, release_build_id)
@@ -139,12 +146,12 @@ describe.skipIf(!configured)("Accounting > Taxes routes on the database", () => 
     expect(set.schedule.lastRunAt).not.toBeNull();
   });
 
-  it("notifies the Site's enabled Admins and Accountants of a run's proposals, once each, and no Maintainer", async () => {
-    expect(await listPhiSiteUserIdsWithCoreRoles(site.id, PhiBaseRole.Admin | PhiBaseRole.Accountant)).toEqual([people.admin, people.accountant].sort((a, b) => a - b));
+  it("notifies the Site's enabled Admins and Managers of Core's accounting ladder of a run's proposals, once each, no other Accountant", async () => {
+    const recipients = [people.admin, people.manager].sort((a, b) => a - b);
     expect(await noticePhisTaxRatesProposed(site.id, { proposed: 2, date: "2026-12-06" })).toBe(2);
     const { rows } = await pool.query<{ recipient_user_id: number; occasion: string; provider_id: string; flags: number; params: Record<string, unknown> }>(
       "SELECT recipient_user_id, occasion, provider_id, flags, params FROM phis.notification_outbox WHERE site_id = $1 ORDER BY recipient_user_id", [site.id]);
-    expect(rows).toEqual([people.admin, people.accountant].sort((a, b) => a - b).map(userId => ({
+    expect(rows).toEqual(recipients.map(userId => ({
       recipient_user_id: userId, occasion: "tax_rates_proposed", provider_id: "@phis/server/core", flags: 0, params: { proposed: 2, date: "2026-12-06" } })));
   });
 

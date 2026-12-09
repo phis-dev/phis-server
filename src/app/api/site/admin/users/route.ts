@@ -20,6 +20,7 @@ import { getUserSiteMembership, upsertUserSiteMembership } from "@/db/user-site-
 import { readAvailablePhisProviderIds } from "@/lib/addons/capability-snapshot";
 import { listPhiCountingLadders, projectPhiUserStanding } from "@/lib/addons/ladders";
 import { getPool } from "@/lib/db";
+import { readPhiGrantLocale, translatePhiLadderLabels } from "@/lib/grants-api";
 import { requireSiteAdminOnlyApiContext, requireSiteMaintainerApiContext } from "@/lib/guards/site-admin-api";
 import { PHI_BASE_ROLE_OPTIONS } from "@/lib/constants/phi-base-role-metadata";
 import { PhiUserAccountFlag } from "@/lib/constants/user-account-flags";
@@ -166,9 +167,13 @@ async function readUserStanding(siteId: number, userId: number, personalCoreRole
 
 /**
  * The Site's users, one page, each with their own Core roles (`coreRoleFlags`, `roleTags`, what a save edits)
- * and their effective ones, Teams' included (`effectiveCoreRoleFlags`, `effectiveRoleTags`); filterable by
+ * and their effective ones, Teams' included (`effectiveCoreRoleFlags`, `effectiveRoleTags`), and `levels`: per
+ * ladder that counts here, in the Site's ladder order, `{ ladder, label, level }` with the effective level
+ * (their own grant and every Team, each counted as the highest level the ladder offers not above it; none for
+ * somebody who is not Staff or lacks a Core ladder's Area role -- the Admin's standing on every ladder is not
+ * listed) and the ladder's label as `GET /api/site/grants` names it (`?locale=` translates Core's). Filterable by
  * account type (on the effective roles), enabled state and `ladder` (with `minLevel` and/or `duties`: who
- * stands on that ladder, their own grant or a Team's, and every enabled Admin). `?userId=` answers the one
+ * stands on that ladder at that effective level, their own grant or a Team's, and every enabled Admin). `?userId=` answers the one
  * user, with `standing` (`PhiUserStanding`: Core roles and ladders with their origins). `?historyUserId=` answers that user's login history on the Site (every session, revoked and expired ones too). The list and the history are open to a Site Maintainer as well, to read; `?userId=` is the Site Admin's.
  */
 export async function GET(request: NextRequest) {
@@ -264,13 +269,16 @@ export async function GET(request: NextRequest) {
     if (duties !== undefined && (!Number.isInteger(duties) || duties <= 0 || (duties & ~PHI_LADDER_DUTY_MASK) !== 0)) {
       return NextResponse.json({ error: "Invalid duties." }, { status: 400 });
     }
-    const counting = listPhiCountingLadders(await readAvailablePhisProviderIds(site.id));
-    ladder = { ladder: counting.has(ladderParam.trim()) ? ladderParam.trim() : "@phis/none", minLevel, duties };
+    ladder = { ladder: ladderParam.trim(), minLevel, duties };
   } else if (searchParams.get("addonId") !== null || searchParams.get("addonRole") !== null) {
     return NextResponse.json({ error: "addonId and addonRole are gone; filter by ladder, minLevel and duties." }, { status: 400 });
   }
 
+  const asked = readPhiGrantLocale(request);
+  if (asked.error) return asked.error;
+  const ladders = listPhiCountingLadders(await readAvailablePhisProviderIds(site.id));
   const result = await listAdminUsersForSite(site.id, {
+    ladders,
     ladder,
     search: normalize(searchParams.get("search")) || normalize(searchParams.get("q")),
     accountType: parseAccountType(searchParams.get("accountType")),
@@ -280,6 +288,9 @@ export async function GET(request: NextRequest) {
     ...parsePhiPagination(searchParams, 20),
   });
 
+  // Only the ladders the page shows a level on are named, so a page without any asks no translation.
+  const shown = new Set(result.rows.flatMap((row) => row.levels.map((entry) => entry.ladder)));
+  const labels = await translatePhiLadderLabels([...ladders.values()].filter((entry) => shown.has(entry.ladder)), asked.locale);
   const rows = result.rows.map((row) => {
     return {
       id: row.id,
@@ -293,6 +304,7 @@ export async function GET(request: NextRequest) {
       coreRoleFlags: row.coreRoleFlags,
       effectiveRoleTags: buildRoleTags(row.effectiveCoreRoleFlags),
       effectiveCoreRoleFlags: row.effectiveCoreRoleFlags,
+      levels: row.levels.map((entry) => ({ ladder: entry.ladder, label: labels.get(entry.ladder) ?? entry.ladder, level: entry.level })),
       lastLoginAt: row.lastLoginAt,
       createdAt: row.createdAt,
       companyName: row.companyName,

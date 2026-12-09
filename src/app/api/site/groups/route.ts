@@ -20,6 +20,7 @@ import { listGroupMediaSpaces } from "@/db/media-spaces";
 import {
   PhiGroupMembershipFlags,
   PhiSiteGroupFlags,
+  phiSiteGroupFixedFlags,
   readPhiGroupMembershipFlags,
 } from "@/lib/constants/site-groups";
 import {
@@ -202,6 +203,9 @@ export async function POST(request: NextRequest) {
 /**
  * Writes one property of a group: how it displays its members, or whether it is still in service.
  *
+ * `showMemberCompany` is fixed on for a Team and a Company: turning it off there answers 409 `group_flag_fixed`.
+ * A new group of any kind starts with it on; only a Project may switch it off.
+ *
  * Retiring is a Manager operation, because a Manager runs the team and may end it. Putting one back is
  * not: a retired group grants nothing, so the Manager level in it is gone the moment it is retired and
  * cannot be the authority that returns it. Requiring Maintainer or Admin there keeps the way back open
@@ -322,6 +326,14 @@ export async function PATCH(request: NextRequest) {
 
   if (!can.flags) return notPermitted("A Team's settings are the admin's and the Team Manager's.");
   const flagName = flagNames[0]!;
+  // A Team and a Company always show their members' companies to each other; only a Project may switch it off.
+  if (flagName === "showMemberCompany" && body![flagName] === false
+    && (phiSiteGroupFixedFlags(group.kind) & PhiSiteGroupFlags.ShowMemberCompany) !== 0) {
+    return NextResponse.json({
+      error: "group_flag_fixed",
+      message: "A Team or Company always shows its members' companies; only a Project may switch it off.",
+    }, { status: 409 });
+  }
   return NextResponse.json({
     group: await setSiteGroupFlags(
       siteId,

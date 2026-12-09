@@ -4,6 +4,7 @@ import { readPhiSiteGroupKind, type PhiSiteGroupKindValue } from "@phis/contract
 
 import type { PoolClient } from "pg";
 
+import { phiSiteGroupInitialFlags } from "@/lib/constants/site-groups";
 import { logRuntimeEvent } from "@/lib/log";
 
 type DbQueryable = Pick<PoolClient, "query">;
@@ -139,10 +140,10 @@ async function ensureSeededGroup(
   group: DeclaredGroup,
 ) {
   await db.query(
-    `INSERT INTO phis.site_groups (site_id, provider_id, key, name, kind)
-     VALUES ($1, $2, $3, $4, $5)
+    `INSERT INTO phis.site_groups (site_id, provider_id, key, name, kind, flags)
+     VALUES ($1, $2, $3, $4, $5, $6)
      ON CONFLICT (site_id, provider_id, key) DO NOTHING`,
-    [siteId, moduleId, group.key, group.name, group.kind],
+    [siteId, moduleId, group.key, group.name, group.kind, phiSiteGroupInitialFlags(group.kind)],
   );
   const { rows } = await db.query<{ id: number }>(
     `SELECT id FROM phis.site_groups

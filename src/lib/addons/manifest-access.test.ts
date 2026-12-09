@@ -18,6 +18,8 @@ function manifest(extra: Record<string, unknown> = {}) {
     addonId: ADDON,
     packageName: ADDON,
     packageVersion: "1.0.0",
+    // Every level: the cases here ask for any of them.
+    levels: 15,
     serverAbi: "^1",
     capabilities: [],
     serviceProviders: [],
@@ -40,6 +42,16 @@ const issues = (extra: Record<string, unknown>) => validatePhisAddonManifest(man
 describe("an Add-on's access declarations", () => {
   it("accepts a manifest that declares no duties and no routes", () => {
     expect(validatePhisAddonManifest(manifest()).issues).toEqual([]);
+  });
+
+  it("has no ladder without levels: no duties and no condition on it, and a level only where it is offered", () => {
+    const staff = route({ auth: "site-user", area: "intra", requires: [{ ladder: ADDON, minLevel: "editor" }] });
+    expect(validatePhisAddonManifest(manifest({ levels: undefined })).issues).toEqual([]);
+    expect(issues({ levels: undefined, apiRoutes: [staff] })).toMatch(/is not one this declaration may name/u);
+    expect(issues({ levels: undefined, sourceLocale: "en", duties: [{ bit: 0, label: "A", description: "B" }] }))
+      .toMatch(/duties: a ladder's duties need its levels/u);
+    expect(issues({ levels: 1 | 8, apiRoutes: [staff] })).toMatch(/does not offer editor/u);
+    expect(issues({ levels: 8 })).toMatch(/levels: must include Member/u);
   });
 
   it("accepts duties with a source language, and refuses them without one, on a bit used twice, or above 4", () => {

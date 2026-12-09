@@ -31,7 +31,7 @@ import {
   type PhisBillingFeeTaxer,
 } from "./dunning-tax.ts";
 import {
-  PHIS_BILLING_DUNNING_SUGGESTIONS, PhisBillingDunningFlag, PhisBillingDunningLevelFlag, phisBillingDefaultSettings, phisBillingInterestMinor,
+  PHIS_BILLING_DUE_DAYS_DEFAULT, PHIS_BILLING_DUNNING_SUGGESTIONS, PhisBillingDunningFlag, PhisBillingDunningLevelFlag, phisBillingDefaultSettings, phisBillingInterestMinor,
   phisBillingNextDunningStep, phisBillingPaymentCodeForAmount, readPhisBillingSettingsInput, type PhisBillingDunningStep, type PhisBillingSettingsValue,
 } from "./dunning-rules.ts";
 import { parsePhisBillingTemplate, phisBillingCalendarOf, phisBillingCounterYear, renderPhisBillingNumber } from "./number-template.ts";
@@ -57,6 +57,8 @@ type Db = Pick<PoolClient, "query">;
 /** The settings as Accounting reads them: the values, what keeps the dunning from running, the countries' suggestions. */
 export type PhisBillingSettingsView = {
   delivery: PhisBillingSettingsValue["delivery"];
+  /** The Site's payment term for invoices in days, 0 to 90 (30 until saved). */
+  dueDays: number;
   dunning: {
     series: string | null;
     interestRate: string | null;
@@ -75,7 +77,7 @@ export type PhisBillingSettingsView = {
 function valueOf(stored: PhisStoredBillingSettings | null): PhisBillingSettingsValue {
   if (!stored) return phisBillingDefaultSettings();
   return {
-    delivery: stored.deliveryChannel,
+    delivery: stored.deliveryChannel, dueDays: stored.dueDays,
     dunning: { series: stored.dunningSeriesKey, interestRate: stored.dunningInterestRate, flags: stored.dunningFlags, levels: stored.dunningLevels },
   };
 }
@@ -93,10 +95,15 @@ async function viewOf(db: Db, siteId: number, stored: PhisStoredBillingSettings 
   if (!await seriesReady(db, siteId, value.dunning.series)) missing.push("series");
   if (!await readPhisBillingRenderer(db, siteId)) missing.push("renderer");
   return {
-    delivery: value.delivery,
+    delivery: value.delivery, dueDays: value.dueDays,
     dunning: { ...value.dunning, levels: value.dunning.levels.map((level, index) => ({ level: index + 1, ...level })) },
     missing, suggestions: PHIS_BILLING_DUNNING_SUGGESTIONS, version: stored?.version ?? 0, updatedAt: stored?.updatedAt ?? null,
   };
+}
+
+/** The Site's payment term in days (`billing:v1` `terms`): what it saved, 30 until it did. */
+export async function readPhisBillingDueDays(siteId: number): Promise<number> {
+  return (await readPhisBillingSettingsRow(getPool(), siteId))?.dueDays ?? PHIS_BILLING_DUE_DAYS_DEFAULT;
 }
 
 /** `GET /api/site/accounting/billing-settings`. */
@@ -105,7 +112,7 @@ export async function readPhisBillingSettings(siteId: number): Promise<PhisBilli
 }
 
 /**
- * `PUT /api/site/accounting/billing-settings`: `{ version, delivery, dunning }` over the version read; the
+ * `PUT /api/site/accounting/billing-settings`: `{ version, delivery, dueDays, dunning }` over the version read; the
  * series, where named, an open one of the Site that numbers reminders. Refused (`invalid_state`) where
  * somebody saved in between.
  */
@@ -118,7 +125,7 @@ export async function savePhisBillingSettings(staff: { siteId: number; actorUser
       throw new PhisBillingError("invalid_input", `dunning.series names no open series "${value.dunning.series}" that numbers reminders.`);
     }
     const saved = await writePhisBillingSettingsRow(db, {
-      siteId: staff.siteId, deliveryChannel: value.delivery, dunningSeriesKey: value.dunning.series, dunningInterestRate: value.dunning.interestRate,
+      siteId: staff.siteId, deliveryChannel: value.delivery, dueDays: value.dueDays, dunningSeriesKey: value.dunning.series, dunningInterestRate: value.dunning.interestRate,
       dunningFlags: value.dunning.flags, dunningLevels: value.dunning.levels, updatedByUserId: staff.actorUserId,
     }, version as number);
     if (!saved) throw new PhisBillingError("invalid_state", "The billing settings were saved by somebody else in the meantime; read them again.");

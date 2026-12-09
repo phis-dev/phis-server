@@ -8,7 +8,7 @@ import {
   type PhiLadderKey,
 } from "@phis/contracts/access";
 import { canPhiCoreRolesEnterArea, type PhiCmsAreaKey } from "@phis/contracts/cms";
-import { meetsPhisLevelRequirement, readPhisLevelName, type PhisLevelRequirement } from "@phis/contracts/levels";
+import { meetsPhisLevelRequirement, readPhisAddonLevels, readPhisLevelName, type PhisLevelRequirement } from "@phis/contracts/levels";
 
 import type { PhisAddonManifestV1, PhisLevelsCapabilityV1 } from "./contract.ts";
 import { projectPhiViewerLevelClaims, type PhiCountingLadder } from "./ladders.ts";
@@ -51,7 +51,7 @@ export async function readPhisActingSubject(
     ...subject,
     levelClaims: [
       ...subject.levelClaims,
-      ...projectPhiViewerLevelClaims(role.ladderRows ?? [], new Map([[ownLadder.ladder, ownLadder]])),
+      ...projectPhiViewerLevelClaims(role.ladderRows ?? [], new Map([[ownLadder.ladder, ownLadder]]), subject.coreRoleFlags),
     ],
   };
 }
@@ -137,13 +137,20 @@ export function buildPhisAddonLevelsCapability(input: {
   } satisfies PhisLevelsCapabilityV1);
 }
 
-/** An Add-on's own ladder as its manifest declares it, for `readPhisActingSubject`. */
-export function phisOwnLadderOf(manifest: Pick<PhisAddonManifestV1, "addonId" | "duties" | "sourceLocale">): PhiCountingLadder {
+/**
+ * An Add-on's own ladder as its manifest declares it, for `readPhisActingSubject`. Without `levels` it offers
+ * nothing, so nobody holds a level on it.
+ */
+export function phisOwnLadderOf(
+  manifest: Pick<PhisAddonManifestV1, "addonId" | "packageName" | "duties" | "levels" | "sourceLocale">,
+): PhiCountingLadder {
   const duties = manifest.duties ?? [];
   return {
     ladder: manifest.addonId as PhiLadderKey,
+    label: manifest.packageName,
     duties,
     dutyMask: duties.reduce((mask, duty) => mask | (1 << duty.bit), 0),
+    levels: readPhisAddonLevels(manifest.levels).levels,
     sourceLocale: manifest.sourceLocale ?? null,
   };
 }

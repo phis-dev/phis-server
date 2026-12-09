@@ -15,7 +15,9 @@ import {
   PhiSiteGroupFlags,
   normalizePhiGroupMembershipFlags,
   normalizePhiSiteGroupFlags,
+  phiSiteGroupInitialFlags,
 } from "@/lib/constants/site-groups";
+import { PhiSiteGroupKind } from "@phis/contracts/site-groups";
 
 type DbQueryable = Pick<PoolClient, "query">;
 
@@ -324,10 +326,10 @@ export async function createLocalSiteGroup(
   const name = input.name.trim();
   if (!name) throw new Error("Site group name is required.");
   const { rows } = await (db ?? getPool()).query<SiteGroupRow>(
-    `INSERT INTO phis.site_groups (site_id, provider_id, key, name, kind)
-     VALUES ($1, $2, $3, $4, $5)
+    `INSERT INTO phis.site_groups (site_id, provider_id, key, name, kind, flags)
+     VALUES ($1, $2, $3, $4, $5, $6)
      RETURNING id, site_id, provider_id, key, name, kind, flags, retired_at`,
-    [input.siteId, PHI_CORE_GROUP_PROVIDER_ID, key, name, input.kind],
+    [input.siteId, PHI_CORE_GROUP_PROVIDER_ID, key, name, input.kind, phiSiteGroupInitialFlags(input.kind)],
   );
   return mapGroup(rows[0]!);
 }
@@ -438,7 +440,8 @@ export async function readEffectiveGroupMembershipFlags(
  */
 export async function setSiteGroupFlags(siteId: number, groupId: number, flags: number) {
   const { rows } = await getPool().query<SiteGroupRow>(
-    `UPDATE phis.site_groups SET flags = $3, updated_at = NOW()
+    `UPDATE phis.site_groups SET flags = $3 | CASE WHEN kind = ${PhiSiteGroupKind.Project} THEN 0 ELSE ${PhiSiteGroupFlags.ShowMemberCompany} END,
+            updated_at = NOW()
      WHERE site_id = $1 AND id = $2 AND retired_at IS NULL
      RETURNING id, site_id, provider_id, key, name, kind, flags, retired_at`,
     [siteId, groupId, normalizePhiSiteGroupFlags(flags)],

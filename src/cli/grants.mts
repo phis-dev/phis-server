@@ -2,24 +2,30 @@ import type { Pool } from "pg";
 
 import { PHI_BASE_ROLE_OPTIONS, PHI_TEAM_GRANTABLE_ROLE_MASK, isPhiLadderKey, type PhiLadderKey } from "@phis/contracts/access";
 import {
+  isPhisLadderLevelOffered,
+  phisAddonKnownLadders,
   readPhiLadderGrant,
   readPhiTeamGrants,
   type PhiTeamLadderGrant,
+  type PhisKnownLadder,
   type PhisKnownLadders,
 } from "@phis/contracts/levels";
 import { PhiSiteGroupKind } from "@phis/contracts/site-groups";
 import { PhisAddonInstallationFlag } from "@phis/contracts/addon";
 
 import {
+  isPhiSiteStaff,
   loadPhiGroupKind,
   loadPhiLadderGrants,
   loadPhiTeamGrants,
+  readPhiEffectiveCoreRoleFlags,
   readPhiLadderStandingRows,
   readPhiTeamCoreRoleRows,
   removePhiLadderGrant,
   writePhiLadderGrant,
   writePhiTeamGrants,
 } from "../db/ladder-grants.mts";
+import { PHI_CORE_LADDER_LEVELS, PHI_CORE_LADDERS, holdsPhiLadderRequiredRole } from "../lib/authorization.ts";
 import { validatePhisAddonManifest } from "../lib/addons/manifest.ts";
 import { readAddonDesiredStateForChange } from "./addons.mts";
 
@@ -29,7 +35,10 @@ type FlagMap = Map<string, string | boolean>;
  * `phis grant`: levels, duties and Team grants from the command line -- the operator's way to appoint the
  * first Admin-free standing and to script a Site's grants anew (AUTHORIZATION.md, "Granting"). The operator
  * stands above the Admin: none of the route rules of who may grant what apply, but the model's own do -- a
- * level is one of the four, a duty one the Add-on declares, a Team carries no Admin, Maintainer or Manager.
+ * level is one the ladder offers (`PHI_CORE_LADDER_LEVELS`, an Add-on's manifest `levels`; an Add-on without
+ * `levels` has no ladder), a duty one the Add-on declares, a person granted a level is Staff (customers hold no
+ * level), a Team carries no Admin, Maintainer or Manager, and a level on a Core ladder goes only to whoever holds
+ * its Area role (`PHI_CORE_LADDER_ROLES`): a person holding it, their own or a Team's, a Team carrying it.
  */
 export const PHIS_GRANT_USAGE = `Use:
   phis grant show   --site <site key> --user <id|email>
@@ -72,13 +81,25 @@ async function member(pool: Pool, siteId: number, who: string) {
 }
 
 /**
- * The ladders of the installed, enabled Add-ons this release can read, with the duty bits each declares. An
- * Add-on whose stored manifest predates the current contract is offline and has no ladder to grant on.
+ * Core's own ladders, which declare no duties, and the ladders of the installed, enabled Add-ons this release
+ * can read, with the levels each offers and the duty bits each declares. An Add-on whose stored manifest predates
+ * the current contract is offline, and one without `levels` has no ladder: neither has one to grant on.
  */
 function installedLadders(root: string): PhisKnownLadders {
-  return new Map(readAddonDesiredStateForChange(root).state.addons
-    .filter((entry) => (entry.flags & PhisAddonInstallationFlag.Enabled) !== 0 && validatePhisAddonManifest(entry.manifest).manifest !== null)
-    .map((entry) => [entry.addonId, new Set((entry.manifest.duties ?? []).map((duty) => duty.bit as number))]));
+  return new Map([
+    ...PHI_CORE_LADDERS.map((ladder): [string, PhisKnownLadder] => [ladder, { levels: PHI_CORE_LADDER_LEVELS[ladder], duties: new Set() }]),
+    ...readAddonDesiredStateForChange(root).state.addons
+      .filter((entry) => (entry.flags & PhisAddonInstallationFlag.Enabled) !== 0 && validatePhisAddonManifest(entry.manifest).manifest !== null)
+      .flatMap((entry) => [...phisAddonKnownLadders(entry.manifest)]),
+  ]);
+}
+
+/** Refuses a level the ladder does not offer, as the grant routes answer `level_not_offered`. */
+function requireOffered(ladders: PhisKnownLadders, ladder: string, level: number) {
+  const known = ladders.get(ladder);
+  if (known && !isPhisLadderLevelOffered(known.levels, level)) {
+    throw new Error(`${ladder} does not offer level ${level}; it offers ${known.levels} (PhisLadderLevels flags: Member 1, Author 2, Editor 4, Manager 8).`);
+  }
 }
 
 function level(name: string | undefined, what: string) {
@@ -153,11 +174,19 @@ export async function runPhisGrantCommand(
       const changed = await removePhiLadderGrant(pool, { siteId: selected.id, userId, ladder });
       return { data: { site: selected.key, userId, ladder, changed }, lines: [changed ? `Removed ${ladder} from user ${userId}.` : `No change: user ${userId} held no grant on ${ladder}.`] };
     }
+    const known = installedLadders(root);
     const read = readPhiLadderGrant(
       { ladder, level: level(flag(flags, "level"), "--level"), duties: dutyMask(flag(flags, "duties")) },
-      installedLadders(root),
+      known,
     );
     if (!read.grant) throw new Error(read.issues.join("\n"));
+    requireOffered(known, ladder, read.grant.level);
+    if (!await isPhiSiteStaff(pool, selected.id, userId)) {
+      throw new Error(`User ${userId} is not Staff on ${selected.key} (no Core role, own or a Team's); customers hold no level.`);
+    }
+    if (!holdsPhiLadderRequiredRole(ladder, await readPhiEffectiveCoreRoleFlags(pool, selected.id, userId))) {
+      throw new Error(`User ${userId} does not hold the Area role ${ladder} needs; grant the role first.`);
+    }
     const changed = await writePhiLadderGrant(pool, { siteId: selected.id, userId, grant: read.grant, grantedByUserId: null });
     return { data: { site: selected.key, userId, grant: read.grant, changed }, lines: [changed ? `Granted ${ladder} level ${read.grant.level}, duties ${read.grant.duties} to user ${userId}.` : "No change."] };
   }
@@ -186,9 +215,17 @@ export async function runPhisGrantCommand(
       ];
     }
     const flagsValue = coreRoles === undefined ? before.coreRoleFlags : roleFlags(coreRoles);
-    if ((flagsValue & ~PHI_TEAM_GRANTABLE_ROLE_MASK) !== 0) throw new Error("A Team never carries Admin or Maintainer.");
-    const read = readPhiTeamGrants({ groupId, coreRoleFlags: flagsValue, ladders }, installedLadders(root));
+    if ((flagsValue & ~PHI_TEAM_GRANTABLE_ROLE_MASK) !== 0) throw new Error("A Team never carries Admin, Maintainer or Staff.");
+    // The entry this call sets needs a Team carrying its Area role; entries left as they were stay as they are.
+    if (ladder && !holdsPhiLadderRequiredRole(ladder, flagsValue)) {
+      throw new Error(`${group.name} does not carry the Area role ${ladder} needs; give the Team the role first (--core-roles).`);
+    }
+    const known = installedLadders(root);
+    const read = readPhiTeamGrants({ groupId, coreRoleFlags: flagsValue, ladders }, known);
     if (!read.grants) throw new Error(read.issues.join("\n"));
+    // The entry this call sets names a level its ladder offers; entries left as they were stay as they are.
+    const set = ladder ? read.grants.ladders.find((entry) => entry.ladder === ladder) : undefined;
+    if (set) requireOffered(known, set.ladder, set.maxLevel);
     const result = await withClient(pool, (client) =>
       writePhiTeamGrants(client, { siteId: selected.id, grants: read.grants!, grantedByUserId: null }));
     const after = await loadPhiTeamGrants(pool, selected.id, groupId);

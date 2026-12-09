@@ -23,6 +23,7 @@ function manifest(packageVersion: string, queries: unknown[]) {
     addonId: ADDON,
     packageName: ADDON,
     packageVersion,
+    levels: 15,
     serverAbi: "^1",
     capabilities: [],
     serviceProviders: [],

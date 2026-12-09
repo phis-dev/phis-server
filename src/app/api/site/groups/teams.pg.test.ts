@@ -199,6 +199,28 @@ describe.skipIf(!configured)("groups by kind, candidates and Team invitations on
       await pool.query(`DELETE FROM phis.site_team_core_roles WHERE group_id = $1`, [team]);
     });
 
+    it("keeps 'show company' on for a Team and a Company, and lets only a Project's Manager switch it off", async () => {
+      const flagOf = async (groupId: number) =>
+        (await pool.query<{ flags: number }>(`SELECT flags FROM phis.site_groups WHERE id = $1`, [groupId])).rows[0]!.flags & 1;
+      for (const [group, who] of [[team, people.admin], [company, people.maintainer]] as const) {
+        const refused = await call(patchGroup, who, `/x?groupId=${group}`, { method: "PATCH", body: { showMemberCompany: false } });
+        expect(refused.status).toBe(409);
+        expect(refused.body.error).toBe("group_flag_fixed");
+        expect((await call(patchGroup, who, `/x?groupId=${group}`, { method: "PATCH", body: { showMemberCompany: true } })).status).toBe(200);
+        expect(await flagOf(group)).toBe(1);
+        // Another switch never takes it away.
+        await call(patchGroup, who, `/x?groupId=${group}`, { method: "PATCH", body: { threads: true } });
+        expect(await flagOf(group)).toBe(1);
+      }
+      const made = await call(createGroup, people.maintainer, "/x", { method: "POST", body: { key: "proj-flag", name: "Flag", kind: 3 } });
+      expect(await flagOf(made.body.group.id)).toBe(1);
+      const off = await call(patchGroup, people.maintainer, `/x?groupId=${made.body.group.id}`, { method: "PATCH", body: { showMemberCompany: false } });
+      expect(off.status).toBe(200);
+      expect(await flagOf(made.body.group.id)).toBe(0);
+      const madeTeam = await call(createGroup, people.maintainer, "/x", { method: "POST", body: { key: "team-flag", name: "Flag", kind: 1 } });
+      expect(await flagOf(madeTeam.body.group.id)).toBe(1);
+    });
+
     it("keeps a Company administered as before: the Maintainer writes it", async () => {
       expect((await call(putMember, people.maintainer, `/x?groupId=${company}&userId=${people.customer}`, { method: "PUT", body: { membershipFlags: Editor } })).status).toBe(200);
       expect((await call(deleteMember, people.maintainer, `/x?groupId=${company}&userId=${people.customer}`, { method: "DELETE" })).status).toBe(200);

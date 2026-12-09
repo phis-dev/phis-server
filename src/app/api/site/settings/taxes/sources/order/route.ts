@@ -2,7 +2,7 @@ import { NextRequest, NextResponse } from "next/server";
 
 import { orderPhisTaxRateSources } from "@/db/taxes.mts";
 import { getPool } from "@/lib/db";
-import { requireSiteAdminOnlyApiContext } from "@/lib/guards/site-admin-api";
+import { requireSiteAccountingSettingsApiContext } from "@/lib/guards/site-admin-api";
 import { readRequestBody } from "@/lib/helpers/request";
 import { phisTaxErrorResponse, phisTaxSourceView } from "@/lib/taxes/routes";
 import { PhisTaxError } from "@/lib/taxes/validation";
@@ -10,12 +10,12 @@ import { PhisTaxError } from "@/lib/taxes/validation";
 export const dynamic = "force-dynamic";
 
 /**
- * The order the Site's rate sources are asked in, a Core setting of the administrator (Settings, Admin only;
- * Accountants read it through `GET /api/site/accounting/taxes/sources`): `{ keys }`, every source once, first
+ * The order the Site's rate sources are asked in, a Core setting of Accounting > Settings > Taxes (a Manager on
+ * `@phis/server/core:accounting` who works in Accounting, and the Admin; owner, 2026-12-09): `{ keys }`, every source once, first
  * first. Answers `{ sources }`; `400` where a source is missing, named twice or unknown.
  */
 export async function PUT(request: NextRequest) {
-  const { context, error } = await requireSiteAdminOnlyApiContext(request);
+  const { context, error } = await requireSiteAccountingSettingsApiContext(request);
   if (error) return error;
   try {
     const body = await readRequestBody(request);

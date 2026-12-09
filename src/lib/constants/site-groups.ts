@@ -6,7 +6,7 @@ export {
   readPhiGroupMembershipLevel,
   type PhiGroupMembershipFlagValue,
 } from "@phis/contracts/site-groups";
-import { PhiGroupMembershipFlags } from "@phis/contracts/site-groups";
+import { PhiGroupMembershipFlags, PhiSiteGroupKind } from "@phis/contracts/site-groups";
 import type { PhisGroupLevel } from "@phis/contracts/addon";
 
 /**
@@ -52,6 +52,23 @@ export const PhiSiteGroupFlags = {
   /** This group may address, and be addressed by, other groups. */
   CrossGroupThreads: 1 << 2,
 } as const;
+
+/**
+ * The display flags a group of this kind starts with. A group shows its members' companies by default
+ * whatever its kind: a Team's and a Company's switch is fixed on (`phiSiteGroupFixedFlags`), a Project's
+ * is its Manager's to turn off.
+ */
+export function phiSiteGroupInitialFlags(_kind: number) {
+  return PhiSiteGroupFlags.ShowMemberCompany;
+}
+
+/**
+ * The flags a group of this kind cannot be without: a Team and a Company always show their members'
+ * companies to each other (owner decision 2026-12-09); only a Project may switch it off.
+ */
+export function phiSiteGroupFixedFlags(kind: number) {
+  return kind === PhiSiteGroupKind.Project ? 0 : PhiSiteGroupFlags.ShowMemberCompany;
+}
 
 export function normalizePhiSiteGroupFlags(value: unknown) {
   const known =

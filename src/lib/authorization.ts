@@ -33,9 +33,12 @@ export {
 import {
   PHI_CORE_ROLE_PROVIDER_ID,
   PhiBaseRole,
+  canPhiAccessSubjectReach,
+  type PhiLadderKey,
   type PhiViewerAccessPolicy,
 } from "@phis/contracts/access";
 import type { PhiAccessSubject } from "@phis/contracts/access";
+import { PhisLadderLevels } from "@phis/contracts/levels";
 
 /** phi-server's viewer is the shared subject; the name is kept because the call sites use it. */
 export type PhiAuthorizationViewer = PhiAccessSubject;
@@ -111,6 +114,86 @@ export const PHI_ACCESS_BILLING = {
   providerId: PHI_CORE_ROLE_PROVIDER_ID,
   allowedRoleFlags: PhiBaseRole.Accountant,
 } as const satisfies PhiViewerAccessPolicy;
+
+/**
+ * The ladders Core keeps for its own functions (AUTHORIZATION.md, "Levels and duties"): keyed under Core's
+ * provider with a qualifier, and counting on every Site, since Core's provider is always effective (section 7).
+ * They carry no duties, and offer the levels `PHI_CORE_LADDER_LEVELS` names. Read by the Site's list of counting ladders (`listPhiCountingLadders`) and by the
+ * operator's `phis grant`, so both know the same ones.
+ */
+export const PHI_CORE_ACCOUNTING_LADDER = `${PHI_CORE_ROLE_PROVIDER_ID}:accounting` as const satisfies PhiLadderKey;
+
+export const PHI_CORE_LADDERS: readonly PhiLadderKey[] = [PHI_CORE_ACCOUNTING_LADDER];
+
+/**
+ * What a grant surface calls each of Core's ladders: an English source text, answered in the reader's
+ * language where a grants read is asked with `?locale=` (an Add-on's ladder is called by its package name,
+ * which is not translated). Owner, 2026-12-09.
+ */
+export const PHI_CORE_LADDER_LABELS: Readonly<Record<(typeof PHI_CORE_LADDERS)[number], string>> = {
+  [PHI_CORE_ACCOUNTING_LADDER]: "Accounting",
+};
+
+/**
+ * The Area role each of Core's ladders needs (owner, 2026-12-09): a level on it is granted only to somebody
+ * who holds that role -- their own or a Team's -- and a Team entry only to a Team that carries it, since a level
+ * opens no Area and would give anybody else nothing. Any one of the flags is enough. Every Core ladder states
+ * its role here; an Add-on's ladder needs none.
+ */
+export const PHI_CORE_LADDER_ROLES: Readonly<Record<(typeof PHI_CORE_LADDERS)[number], number>> = {
+  [PHI_CORE_ACCOUNTING_LADDER]: PhiBaseRole.Accountant,
+};
+
+/**
+ * The levels each of Core's ladders offers (`PhisLadderLevels` flags, Member always among them), declared here as
+ * an Add-on declares its ladder's in its manifest's `levels` (owner, 2026-12-09): a level it does not offer is not
+ * granted, and a grant of one counts as the highest offered level below it. `core:accounting` offers Member and
+ * Manager -- reading, and defining the Site's accounting (`PHI_ACCESS_ACCOUNTING_SETTINGS`).
+ */
+export const PHI_CORE_LADDER_LEVELS: Readonly<Record<(typeof PHI_CORE_LADDERS)[number], number>> = {
+  [PHI_CORE_ACCOUNTING_LADDER]: PhisLadderLevels.Member | PhisLadderLevels.Manager,
+};
+
+/** The role flags a ladder needs of whoever is granted a level on it (`PHI_CORE_LADDER_ROLES`); 0: none. */
+export function readPhiLadderRequiredRoleFlags(ladder: string): number {
+  return (PHI_CORE_LADDER_ROLES as Readonly<Record<string, number>>)[ladder] ?? 0;
+}
+
+/**
+ * Whether somebody with these effective Core role flags (own claim OR Teams') holds the role a ladder needs:
+ * always for a ladder that needs none, and for the Admin, who holds every role through the evaluator.
+ */
+export function holdsPhiLadderRequiredRole(ladder: string, effectiveRoleFlags: number): boolean {
+  const required = readPhiLadderRequiredRoleFlags(ladder);
+  return required === 0 || (effectiveRoleFlags & (required | PhiBaseRole.Admin)) !== 0;
+}
+
+/** Whether a ladder is one of Core's own rather than an Add-on's. */
+export function isPhiCoreLadder(ladder: string) {
+  return ladder.startsWith(`${PHI_CORE_ROLE_PROVIDER_ID}:`);
+}
+
+/**
+ * What defines the Site's accounting -- the tax rates and their changes, the rate sources, the tax
+ * registrations, the billing settings with the dunning, and the number series (Accounting > Settings): a
+ * Manager on Core's ladder `@phis/server/core:accounting`, and the Admin through the evaluator (owner,
+ * 2026-12-09). Asked on top of `PHI_ACCESS_BILLING`, which enters the Accounting routes at all: a level never
+ * opens an Area (`canPhiManageAccounting`). Replaces the Admin-only rule of 2026-12-08.
+ */
+export const PHI_ACCESS_ACCOUNTING_SETTINGS = {
+  access: "levels",
+  ladder: PHI_CORE_ACCOUNTING_LADDER,
+  minLevel: 15, // Manager
+} as const satisfies PhiViewerAccessPolicy;
+
+/**
+ * Whether a person may change what defines the Site's accounting: they work in Accounting (`PHI_ACCESS_BILLING`,
+ * Accountant or Admin) and stand at Manager on `@phis/server/core:accounting` (the Admin on every ladder).
+ */
+export function canPhiManageAccounting(subject: PhiAccessSubject) {
+  return canPhiAccessSubjectReach(subject, PHI_ACCESS_BILLING) &&
+    canPhiAccessSubjectReach(subject, PHI_ACCESS_ACCOUNTING_SETTINGS);
+}
 
 /**
  * The Site's product directory (`/api/site/products`): what a shop sells from, administered by the

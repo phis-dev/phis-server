@@ -56,7 +56,7 @@ function issuesOf(query: Record<string, unknown>, parameters: unknown[] = [{ nam
   validatePhisAddonQueryCatalog(queries, schema, "queries", issues);
   // The conditions themselves are the contract reader's, run on the whole manifest as Core runs it.
   issues.push(...validatePhisAddonManifestAccess({
-    addonId: "@unit/owner", sourceLocale: "en", schema, queries,
+    addonId: "@unit/owner", sourceLocale: "en", schema, queries, levels: 15,
     duties: dutyBits.map((bit) => ({ bit, label: `Duty ${bit}`, description: "A duty." })),
   }));
   return issues;

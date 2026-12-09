@@ -380,7 +380,7 @@ function listRow(id: number, coreRoleFlags = 0, effectiveCoreRoleFlags = coreRol
   return {
     id, displayName: `User ${id}`, emailNormalized: `u${id}@example.test`, accountType: "staff", enabled: true,
     flags: 0, siteFlags: 0, coreRoleFlags, effectiveCoreRoleFlags, lastLoginAt: null, createdAt: "x", companyName: null,
-    firstName: null, lastName: null,
+    firstName: null, lastName: null, levels: [] as { ladder: string; level: number }[],
   };
 }
 
@@ -390,7 +390,7 @@ describe("GET /api/site/admin/users?userId with the standing", () => {
     mocks.getMembership.mockResolvedValue({ coreRoleFlags: PhiBaseRole.Staff, enabled: true });
     mocks.available.mockResolvedValue(new Set([SHOP]));
     mocks.installed.mockReturnValue({
-      [SHOP]: { flags: 1, manifest: { addonId: SHOP, duties: [{ bit: 0, label: "Invoices", description: "Issues invoices." }] } },
+      [SHOP]: { flags: 1, manifest: { addonId: SHOP, levels: 15, duties: [{ bit: 0, label: "Invoices", description: "Issues invoices." }] } },
     });
     mocks.teamRoles.mockResolvedValue([{ group_id: 5, group_name: "Accounting", team_level: 3, role_flags: PhiBaseRole.Accountant }]);
     mocks.ladderRows.mockResolvedValue([
@@ -459,9 +459,29 @@ describe("GET /api/site/admin/users, the list", () => {
     ]);
   });
 
-  it("matches only the Admins for a ladder that does not count here", async () => {
+  it("hands the list the ladders that count here, which match a ladder that does not to the Admins alone", async () => {
     await list("?ladder=%40nobody%2Fnone");
-    expect(vi.mocked(listAdminUsersForSite).mock.calls[0]![1]?.ladder?.ladder).not.toBe("@nobody/none");
+    const options = vi.mocked(listAdminUsersForSite).mock.calls[0]![1]!;
+    expect(options.ladder?.ladder).toBe("@nobody/none");
+    expect(options.ladders.has("@nobody/none")).toBe(false);
+    expect([...options.ladders.keys()]).toContain("@phis/server/core:accounting");
+  });
+
+  it("answers each user's effective levels with the ladder's label, in the Site's ladder order", async () => {
+    mocks.installed.mockReturnValue({ [SHOP]: { flags: 1, manifest: { addonId: SHOP, name: "Shop", levels: 13 } } });
+    vi.mocked(listAdminUsersForSite).mockResolvedValue({
+      rows: [
+        { ...listRow(10, PhiBaseRole.Accountant), levels: [{ ladder: "@phis/server/core:accounting", level: 15 }, { ladder: SHOP, level: 7 }] },
+        listRow(11),
+      ],
+      total: 2, siteTotal: 2, page: 1, pageSize: 20,
+    } as never);
+    const { body } = await list();
+    expect(body.rows[0].levels).toEqual([
+      { ladder: "@phis/server/core:accounting", label: "Accounting", level: 15 },
+      { ladder: SHOP, label: "Shop", level: 7 },
+    ]);
+    expect(body.rows[1].levels).toEqual([]);
   });
 
   it("refuses malformed filters and the old addonId/addonRole with 400 and does not query", async () => {

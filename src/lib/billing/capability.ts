@@ -10,6 +10,7 @@ import {
   openPhisBillingDocument, readPhisBillingDocumentFile, recordPhisBillingSettlement, voidPhisBillingDocument, writeOffPhisBillingDocument,
   type PhisBillingActor, type PhisBillingIssueRules,
 } from "./documents.ts";
+import { readPhisBillingDueDays } from "./dunning.ts";
 import { PhisBillingError } from "./validation.ts";
 
 /** The enabled Add-ons that declare a handler for `billing-document.changed`. */
@@ -85,6 +86,7 @@ export function buildPhisAddonBillingCapability(input: {
     void: guard("void", (query) => voidPhisBillingDocument(actor, query)),
     recordSettlement: guard("recordSettlement", (query) => recordPhisBillingSettlement(actor, query)),
     writeOff: guard("writeOff", (query) => writeOffPhisBillingDocument(actor, query)),
+    terms: guard("terms", async () => ({ dueDays: await readPhisBillingDueDays(input.siteId) })),
     listSeries: guard("listSeries", () => listPhisBillingSeriesRecords(input.siteId, { open: true, source: addonId })),
   } satisfies PhisBillingCapabilityV1);
 }

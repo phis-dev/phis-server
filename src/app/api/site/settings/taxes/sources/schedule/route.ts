@@ -2,7 +2,7 @@ import { NextRequest, NextResponse } from "next/server";
 
 import { readPhisTaxRateSync, setPhisTaxRateSyncEvery } from "@/db/taxes.mts";
 import { getPool } from "@/lib/db";
-import { requireSiteAdminOnlyApiContext } from "@/lib/guards/site-admin-api";
+import { requireSiteAccountingSettingsApiContext } from "@/lib/guards/site-admin-api";
 import { readRequestBody } from "@/lib/helpers/request";
 import { phisTaxErrorResponse } from "@/lib/taxes/routes";
 import { PhisTaxError } from "@/lib/taxes/validation";
@@ -10,11 +10,12 @@ import { PhisTaxError } from "@/lib/taxes/validation";
 export const dynamic = "force-dynamic";
 
 /**
- * How many days apart the job `taxes.rates.sync` asks the Site's rate sources (Settings, Admin only):
+ * How many days apart the job `taxes.rates.sync` asks the Site's rate sources (Accounting > Settings > Taxes: a
+ * Manager on `@phis/server/core:accounting` who works in Accounting, and the Admin; 30 unless set):
  * `{ everyDays }` (1-366). Answers `{ schedule }` (`{ everyDays, lastRunAt, lastResult }`).
  */
 export async function PUT(request: NextRequest) {
-  const { context, error } = await requireSiteAdminOnlyApiContext(request);
+  const { context, error } = await requireSiteAccountingSettingsApiContext(request);
   if (error) return error;
   try {
     const body = await readRequestBody(request);

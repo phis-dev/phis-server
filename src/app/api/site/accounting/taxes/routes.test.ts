@@ -5,7 +5,7 @@ vi.mock("server-only", () => ({}));
 
 const mocks = vi.hoisted(() => ({
   billing: vi.fn(),
-  admin: vi.fn(),
+  settings: vi.fn(),
   listProfiles: vi.fn(),
   readProfile: vi.fn(),
   listRates: vi.fn(),
@@ -32,7 +32,9 @@ const mocks = vi.hoisted(() => ({
   preset: vi.fn(),
 }));
 
-vi.mock("@/lib/guards/site-admin-api", () => ({ requireSiteBillingApiContext: mocks.billing, requireSiteAdminOnlyApiContext: mocks.admin }));
+vi.mock("@/lib/guards/site-admin-api", () => ({
+  requireSiteBillingApiContext: mocks.billing, requireSiteAccountingSettingsApiContext: mocks.settings,
+}));
 vi.mock("@/lib/db", () => ({ getPool: () => ({}) }));
 vi.mock("@/db/taxes.mts", () => ({
   listPhisTaxProfiles: mocks.listProfiles, readPhisTaxProfile: mocks.readProfile, listPhisTaxRates: mocks.listRates, listPhisTaxRegistrations: mocks.listRegistrations,
@@ -94,31 +96,41 @@ beforeEach(() => {
   vi.clearAllMocks();
   const pass = { context: { site: SITE, session: { userId: USER }, siteRole: {}, tokenMode: null }, error: null };
   mocks.billing.mockResolvedValue(pass);
-  mocks.admin.mockResolvedValue(pass);
+  mocks.settings.mockResolvedValue(pass);
   mocks.readProfile.mockResolvedValue(profile);
   mocks.listRegistrations.mockResolvedValue([{ id: "r1", jurisdiction: "CH", kind: "domestic", taxId: null, activeFrom: "2024-01-01", expiresAt: null }]);
   mocks.readSync.mockResolvedValue({ everyDays: 7, lastRunAt: null, lastResult: null });
 });
 
 describe("Accounting > Taxes routes", () => {
-  it("answers the guard's refusal on every route before reading anything, and Settings asks the Admin-only guard", async () => {
+  it("answers the guard's refusal on every route before reading anything: daily work and Settings", async () => {
     const refusal = NextResponse.json({ error: "Site accountant or admin role required." }, { status: 403 });
     mocks.billing.mockResolvedValue({ context: null, error: refusal });
-    const accounting = [
-      call(profiles, "/api/site/accounting/taxes/profiles"), call(rates, "/x", { params: { key: "rates" } }), call(registrations, "/x", { params: { key: "rates" } }),
+    const daily = [
+      call(profiles, "/api/site/accounting/taxes/profiles"), call(transactions, "/x"), call(transaction, "/x", { params: { id: CHANGE_ID } }),
+      call(report, "/x?from=2026-01-01&to=2026-03-31"), call(recordings, "/x"), call(retry, "/x", { method: "POST", body: {}, params: { paymentId: PAYMENT } }),
+    ];
+    for (const response of await Promise.all(daily)) expect(response.status).toBe(403);
+    // What defines the taxes is Accounting > Settings: a Manager on the accounting ladder, whom an Accountant
+    // passing the daily guard is not.
+    mocks.billing.mockResolvedValue({ context: { site: SITE, session: { userId: USER } }, error: null });
+    mocks.settings.mockImplementation(async () => ({ context: null, error: NextResponse.json({ error: "Not permitted." }, { status: 403 }) }));
+    const settings = [
+      call(rates, "/x", { params: { key: "rates" } }), call(registrations, "/x", { params: { key: "rates" } }),
       call(addRegistration, "/x", { method: "POST", body: {}, params: { key: "rates" } }), call(endRegistration, "/x", { method: "POST", body: {}, params: { key: "rates", id: "r1" } }),
       call(changes, "/x", { params: { key: "rates" } }), call(propose, "/x", { method: "POST", body: {}, params: { key: "rates" } }),
       call(importPreset, "/x", { method: "POST", body: {}, params: { key: "rates" } }), call(confirm, "/x", { method: "POST", body: {}, params: { id: CHANGE_ID } }),
       call(reject, "/x", { method: "POST", body: {}, params: { id: CHANGE_ID } }), call(sources, "/x"), call(sync, "/x", { method: "POST" }),
-      call(preset, "/x", { params: { key: "estv", preset: "ch" } }), call(transactions, "/x"), call(transaction, "/x", { params: { id: CHANGE_ID } }),
-      call(report, "/x?from=2026-01-01&to=2026-03-31"), call(recordings, "/x"), call(retry, "/x", { method: "POST", body: {}, params: { paymentId: PAYMENT } }),
+      call(preset, "/x", { params: { key: "estv", preset: "ch" } }),
     ];
-    for (const response of await Promise.all(accounting)) expect(response.status).toBe(403);
-    // Settings is the Admin's alone: a passing Accounting guard does not reach it.
-    mocks.billing.mockResolvedValue({ context: { site: SITE, session: { userId: USER } }, error: null });
-    mocks.admin.mockResolvedValue({ context: null, error: NextResponse.json({ error: "Site admin role required." }, { status: 403 }) });
-    expect((await call(order, "/x", { method: "PUT", body: { keys: ["estv"] } })).status).toBe(403);
-    expect((await call(schedule, "/x", { method: "PUT", body: { everyDays: 3 } })).status).toBe(403);
+    for (const response of await Promise.all(settings)) {
+      expect(response.status).toBe(403);
+      expect(await response.json()).toEqual({ error: "Not permitted." });
+    }
+    // The sources' order and schedule are Settings as well (owner, 2026-12-09).
+    for (const response of [
+      await call(order, "/x", { method: "PUT", body: { keys: ["estv"] } }), await call(schedule, "/x", { method: "PUT", body: { everyDays: 3 } }),
+    ]) expect(response.status).toBe(403);
     for (const mock of [mocks.listProfiles, mocks.readProfile, mocks.listChanges, mocks.propose, mocks.claim, mocks.sync, mocks.order, mocks.setSync, mocks.retry]) {
       expect(mock).not.toHaveBeenCalled();
     }

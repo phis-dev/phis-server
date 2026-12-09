@@ -79,10 +79,12 @@ flags `ReverseChargeEligible` and `Sourced`, `checkedAt`, and since when no sour
 
 ### 3.1 Rate sources
 
-Rate sources are Add-ons of the service kind `tax-rates`. The administrator orders all of them in one list
+Rate sources are Add-ons of the service kind `tax-rates`. A Manager of Accounting orders all of them in one list
 per Site (`phis.tax_rate_sources.position`, a Core setting, not a contract shape). The Core job
-`taxes.rates.sync` runs daily at 04:10 UTC and asks each Site whose schedule falls due (every 7 days unless set,
-`phis.tax_rate_sync`); `phis tax sources sync` is "Check now". A run (`src/lib/taxes/rate-sync.ts`):
+`taxes.rates.sync` runs daily at 04:10 UTC and asks each Site whose schedule falls due (every 30 days unless
+set, `phis.tax_rate_sync`; owner, 2026-12-09: VAT rates are announced in advance, and a `LooksAhead` source is
+asked 60 days ahead, so a monthly run still sees a change before it applies); `phis tax sources sync` is
+"Check now". Order and schedule are set on Accounting > Settings > Taxes. A run (`src/lib/taxes/rate-sync.ts`):
 
 1. probes every source and records its coverage, presets and bits (`LooksAhead`, `Billed`);
 2. collects the `Sourced` rows still open (rows of category `*` are not asked);
@@ -98,8 +100,11 @@ per Site (`phis.tax_rate_sources.position`, a Core setting, not a contract shape
 A source is never asked during a checkout and changes nothing by itself. Adding a source that declares
 `Billed` shows how many pairs a run would ask and needs `--accept-billed`. A run that proposed changes -- the
 job's or a person's "Check now" -- logs `tax.rates.proposed` and writes one Core notification (occasion
-`tax_rates_proposed`, mail through the notification drain) to each enabled member of the Site whose Core role
-is Admin or Accountant (owner, 2026-12-06, answer 3); a run that proposed nothing writes to nobody. A notice
+`tax_rates_proposed`, mail through the notification drain) to each enabled member of the Site who is Admin or
+stands at **Manager** on Core's ladder `@phis/server/core:accounting` -- effective standing, their own grant and
+their Teams' folded as the evaluators fold them -- the people who confirm tax changes (owner, 2026-12-06, answer 3;
+recipients narrowed from every Accountant 2026-12-09, AUTHORIZATION.md "Core ladders"); a run that proposed
+nothing writes to nobody. A notice
 that cannot be written is logged (`tax.rates.notice_failed`) and the run stands. `phis tax sources sync` asks
 the sources without a notice: the operator sees its answer.
 
@@ -244,10 +249,14 @@ The Accounting > Taxes routes of the Site API (`/api/site/*` through the Site's 
 owner approved them on 2026-12-06 with answers 1 to 4 (design/TAXES.md status). Every route calls the functions
 the CLI calls; each is listed with its request and answer in [docs/API.md](./docs/API.md).
 
-- **Who.** The Site roles Admin and Accountant (`requireSiteBillingApiContext`, as billing documents), never
-  a Maintainer; Settings routes the Admin alone (`requireSiteAdminOnlyApiContext`). An Accountant may propose
-  and confirm the same change; the log records the person for each (`proposedBy`/`decidedBy` `user` with the
-  user id; the CLI records `operator`).
+- **Who.** The daily work -- profiles, the journal, the report, failed recordings -- is the Site roles Admin
+  and Accountant (`requireSiteBillingApiContext`, as billing documents), never a Maintainer. What defines the
+  taxes -- the rate table, its changes, the registrations, the sources with Check now, presets and import -- is
+  Accounting > Settings: an Accountant at Manager on Core's ladder `@phis/server/core:accounting`, and the
+  Admin (`requireSiteAccountingSettingsApiContext`, AUTHORIZATION.md "Core ladders"; owner, 2026-12-09),
+  refused with `403 { error: "Not permitted." }`. So are the sources' order and schedule (owner, 2026-12-09:
+  one Settings page Taxes for all of it). Whoever may propose may confirm the same change; the log records the
+  person for each (`proposedBy`/`decidedBy` `user` with the user id; the CLI records `operator`).
 - **Refusals** `{ error, code }` with the `PhisTaxErrorCode`: `400` invalid_input, `403` forbidden, `404`
   not_found, `409` invalid_state and idempotency_conflict (and any other code), `429` rate_limited, `503`
   provider_unavailable and profile_unavailable (also a rate source that is not installed or ready).
@@ -257,19 +266,22 @@ the CLI calls; each is listed with its request and answer in [docs/API.md](./doc
 - **Lists** newest first, `limit` 1 to 100 (default 50) and an opaque `cursor` (the last row's id; for
   recordings its payment and refund); dates `YYYY-MM-DD` in the Site's time zone.
 
-| Route | What |
-| --- | --- |
-| `GET accounting/taxes/profiles` | profiles without credentials, account identity or grants |
-| `GET accounting/taxes/profiles/:key/rates` | rows on a day (`on`, default today) or `all=1`, with `silentSince` |
-| `GET`, `POST accounting/taxes/profiles/:key/registrations`, `POST .../registrations/:id/end` | registrations; ending one a taxable row depends on is `409` |
-| `GET`, `POST accounting/taxes/profiles/:key/changes` | the change log; a proposal with flat fields (`open`, `replace` -- only rate, taxability, label, jurisdiction, flags -- or `close`; `flags` the names `reverse-charge`, `sourced`) |
-| `POST accounting/taxes/changes/:id/confirm`, `.../reject` | the decision, `{ change, openedRateId, recordedSince }` or `{ change }` |
-| `GET accounting/taxes/sources` | the sources in their order with the schedule, without credentials |
-| `POST accounting/taxes/sources/sync` | "Check now": once in 10 minutes per Site, counted from any run (`429`) |
-| `GET accounting/taxes/sources/:key/presets/:preset`, `POST accounting/taxes/profiles/:key/import` | a preset asked now; its import, all or none |
-| `PUT settings/taxes/sources/order`, `PUT settings/taxes/sources/schedule` | Admin only: the order (every source once) and `everyDays` 1-366 |
-| `GET accounting/taxes/transactions`, `.../transactions/:id` | the ledger (`mode` live by default), one transaction with its reversals |
-| `GET accounting/taxes/report` | `from`, `to` required; `format=csv` downloads |
-| `GET accounting/taxes/recordings`, `POST .../recordings/:paymentId/retry` | "Failed recordings" (`state` failed by default) and Retry (`refundId` absent: all of the payment, `null`: the capture) |
+| Route | Who | What |
+| --- | --- | --- |
+| `GET accounting/taxes/profiles` | Accountant | profiles without credentials, account identity or grants |
+| `GET accounting/taxes/profiles/:key/rates` | Manager | rows on a day (`on`, default today) or `all=1`, with `silentSince` |
+| `GET`, `POST accounting/taxes/profiles/:key/registrations`, `POST .../registrations/:id/end` | Manager | registrations; ending one a taxable row depends on is `409` |
+| `GET`, `POST accounting/taxes/profiles/:key/changes` | Manager | the change log; a proposal with flat fields (`open`, `replace` -- only rate, taxability, label, jurisdiction, flags -- or `close`; `flags` the names `reverse-charge`, `sourced`) |
+| `POST accounting/taxes/changes/:id/confirm`, `.../reject` | Manager | the decision, `{ change, openedRateId, recordedSince }` or `{ change }` |
+| `GET accounting/taxes/sources` | Manager | the sources in their order with the schedule, without credentials |
+| `POST accounting/taxes/sources/sync` | Manager | "Check now": once in 10 minutes per Site, counted from any run (`429`) |
+| `GET accounting/taxes/sources/:key/presets/:preset`, `POST accounting/taxes/profiles/:key/import` | Manager | a preset asked now; its import, all or none |
+| `PUT settings/taxes/sources/order`, `PUT settings/taxes/sources/schedule` | Manager | the order (every source once) and `everyDays` 1-366 |
+| `GET accounting/taxes/transactions`, `.../transactions/:id` | Accountant | the ledger (`mode` live by default), one transaction with its reversals |
+| `GET accounting/taxes/report` | Accountant | `from`, `to` required; `format=csv` downloads |
+| `GET accounting/taxes/recordings`, `POST .../recordings/:paymentId/retry` | Accountant | "Failed recordings" (`state` failed by default) and Retry (`refundId` absent: all of the payment, `null`: the capture) |
+
+Accountant: the Site roles Admin and Accountant. Manager: an Accountant at Manager on `@phis/server/core:accounting`,
+and the Admin.
 
 Setting up profiles and grants and adding or removing a source stay the operator's (`phis tax`).

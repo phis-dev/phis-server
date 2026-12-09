@@ -4,7 +4,13 @@ import { isPhiLadderKey, type PhiLadderKey } from "@phis/contracts/access";
 import { readPhiLadderGrant } from "@phis/contracts/levels";
 
 import { decidePhiLadderGrant, phiKnownLadders } from "@/lib/addons/ladders";
-import { loadPhiLadderGrant, removePhiLadderGrant, writePhiLadderGrant } from "@/db/ladder-grants.mts";
+import {
+  isPhiSiteStaff,
+  loadPhiLadderGrant,
+  readPhiEffectiveCoreRoleFlags,
+  removePhiLadderGrant,
+  writePhiLadderGrant,
+} from "@/db/ladder-grants.mts";
 import { getUserSiteMembership } from "@/db/user-site-memberships";
 import { phiGrantRefusalResponse, requirePhiGrantContext } from "@/lib/grants-api";
 import { getPool } from "@/lib/db";
@@ -17,8 +23,12 @@ export const dynamic = "force-dynamic";
  * One person's own grant on one ladder (`PhiLadderGrant`): `PUT { userId, grant: { ladder, level, duties } }`
  * sets it, replacing what was there; `DELETE { userId, ladder }` takes it back. The Admin grants anything, the
  * ladder's Manager levels up to Editor and every duty and never touches a Manager's grant, nobody grants to
- * themselves (`decidePhiLadderGrant`). The person must be a member of the Site. Answers `{ userId, grant }`
- * with the grant as stored afterwards (null when there is none).
+ * themselves (`decidePhiLadderGrant`). The person must be a member of the Site. Whoever grants, a grant is
+ * refused with 409 where the ladder does not offer the level (`level_not_offered`, `GET /api/site/grants`
+ * `levels`), where the person is not Staff -- no Core role, their own or a Team's; customers hold no level
+ * (`not_staff`) -- and on a ladder that needs an Area role (`PHI_CORE_LADDER_ROLES`:
+ * `@phis/server/core:accounting` the Accountant) where they do not hold it, their own or a Team's
+ * (`role_required`). Taking a grant back is always allowed. Answers `{ userId, grant }` with the grant as stored afterwards (null when there is none).
  */
 export async function PUT(request: NextRequest) {
   const { error, context } = await requirePhiGrantContext(request);
@@ -38,11 +48,17 @@ export async function PUT(request: NextRequest) {
   if (!await getUserSiteMembership(userId, context.site.id)) {
     return NextResponse.json({ error: "user_not_member" }, { status: 404 });
   }
-  const before = await loadPhiLadderGrant(getPool(), context.site.id, userId, grant.ladder);
+  const [before, targetRoleFlags, targetIsStaff] = await Promise.all([
+    loadPhiLadderGrant(getPool(), context.site.id, userId, grant.ladder),
+    readPhiEffectiveCoreRoleFlags(getPool(), context.site.id, userId),
+    isPhiSiteStaff(getPool(), context.site.id, userId),
+  ]);
   const verdict = decidePhiLadderGrant({
     actor: context.subject,
     actorUserId: context.session.userId,
     targetUserId: userId,
+    targetRoleFlags,
+    targetIsStaff,
     ladders: context.ladders,
     ladder: grant.ladder,
     before,
@@ -76,6 +92,9 @@ export async function DELETE(request: NextRequest) {
     actor: context.subject,
     actorUserId: context.session.userId,
     targetUserId: userId,
+    // Taking a grant back asks no role and no Staff.
+    targetRoleFlags: 0,
+    targetIsStaff: false,
     ladders: context.ladders,
     ladder,
     before,

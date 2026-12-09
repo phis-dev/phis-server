@@ -9,6 +9,8 @@ vi.mock("@/lib/addons/capability-snapshot", async (importOriginal) => ({
 }));
 
 import { buildPhisAddonCapabilities } from "@/lib/addons/capabilities";
+import { PHI_CORE_ROLE_PROVIDER_ID } from "@/lib/authorization";
+import { PhiBaseRole } from "@/lib/constants/phi-base-roles";
 import { PhiGroupMembershipFlags } from "@/lib/constants/site-groups";
 import { writePhiLadderGrant } from "./ladder-grants.mts";
 import { getPool } from "@/lib/db";
@@ -34,7 +36,7 @@ describe("a Company group's Manager administering colleagues through groups:v1",
   let project = 0;
 
   const manifest = {
-    manifestVersion: 1, addonId: ADDON, packageName: ADDON, packageVersion: "0.1.0", serverAbi: "1",
+    manifestVersion: 1, addonId: ADDON, packageName: ADDON, levels: 15, packageVersion: "0.1.0", serverAbi: "1",
     capabilities: [], serviceProviders: [], requiredCoreCapabilities: ["@phis/server/groups:v1"],
     apiRoutes: [], hooks: [], jobs: [], settings: [], groups: [], schema: null, queries: null, migrationVersion: 1,
     groupWriter: { requires: [{ ladder: ADDON, minLevel: "manager" }] },
@@ -58,6 +60,11 @@ describe("a Company group's Manager administering colleagues through groups:v1",
       `INSERT INTO phis.server_addons (addon_id, package_name, package_version, server_abi, manifest_digest, release_build_id)
        VALUES ($1, $1, '0.1.0', '1', repeat('0', 64), 'pgtest') ON CONFLICT (addon_id) DO NOTHING`,
       [ADDON],
+    );
+    // Nobody who is not Staff holds a level (customers hold none): the curator is Staff.
+    await pool.query(
+      `INSERT INTO phis.user_site_role_claims (user_id, site_id, provider_id, role_flags) VALUES ($1, $2, $3, $4)`,
+      [people.curator, site.id, PHI_CORE_ROLE_PROVIDER_ID, PhiBaseRole.Staff],
     );
     await writePhiLadderGrant(pool, {
       siteId: site.id, userId: people.curator, grant: { ladder: ADDON, level: 15, duties: 0 }, grantedByUserId: null,

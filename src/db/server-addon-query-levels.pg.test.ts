@@ -67,6 +67,8 @@ const manifest = {
   manifestVersion: 1,
   addonId: ADDON,
   packageName: ADDON,
+  // Member, Author and Editor: the levels the queries below ask for.
+  levels: 1 | 2 | 4,
   packageVersion: "0.1.0",
   serverAbi: "1",
   capabilities: [],
@@ -156,6 +158,11 @@ describe("a query that requires a level or a duty", () => {
        VALUES ($1, $1, '0.1.0', '1', repeat('0', 64), 'pgtest')
        ON CONFLICT (addon_id) DO NOTHING`,
       [ADDON],
+    );
+    // Nobody who is not Staff holds a level (customers hold none): the ladder's holders are Staff.
+    await pool.query(
+      `INSERT INTO phis.user_site_role_claims (user_id, site_id, provider_id, role_flags) VALUES ($1, $3, $4, $5), ($2, $3, $4, $5)`,
+      [vendor, curator, site.id, PHI_CORE_ROLE_PROVIDER_ID, PhiBaseRole.Staff],
     );
     // vendor: Author; curator: Editor with the moderation duty.
     await writePhiLadderGrant(pool, { siteId: site.id, userId: vendor, grant: { ladder: ADDON, level: 3, duties: 0 }, grantedByUserId: null });
@@ -253,6 +260,11 @@ describe("a query that requires a level or a duty", () => {
     const project = await createPhiTestGroup(site, "query-levels-project", 3);
     const editorMember = await createPhiTestUser(site);
     const authorMember = await createPhiTestUser(site);
+    // Joining a Team makes an account Staff (a Team never carries Staff itself).
+    await pool.query(
+      `INSERT INTO phis.user_site_role_claims (user_id, site_id, provider_id, role_flags) VALUES ($1, $3, $4, $5), ($2, $3, $4, $5)`,
+      [editorMember, authorMember, site.id, PHI_CORE_ROLE_PROVIDER_ID, PhiBaseRole.Staff],
+    );
     await addPhiTestGroupMember({ site, groupId: team, userId: editorMember, membershipFlags: 15 });
     await addPhiTestGroupMember({ site, groupId: team, userId: authorMember, membershipFlags: 3 });
     await addPhiTestGroupMember({ site, groupId: project, userId: authorMember, membershipFlags: 15 });

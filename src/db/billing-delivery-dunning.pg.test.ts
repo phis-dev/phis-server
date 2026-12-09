@@ -9,6 +9,7 @@ import { PhisSiteAddressFlags } from "@phis/contracts/users";
 import { changePhisBillingDeliveryByStaff, markPhisBillingDocumentMailed } from "@/lib/billing/delivery";
 import { createPhisBillingSeries, issuePhisBillingDocument, recordPhisBillingSettlement, type PhisBillingActor } from "@/lib/billing/documents";
 import { dunPhisBillingInvoice, listPhisBillingDunning, readPhisBillingSettings, runPhisBillingDunning, savePhisBillingSettings } from "@/lib/billing/dunning";
+import { buildPhisAddonBillingCapability } from "@/lib/billing/capability";
 import { PhisBillingDunningFlag, PhisBillingDunningLevelFlag } from "@/lib/billing/dunning-rules";
 import { writeOffPhisBillingDocumentByStaff } from "@/lib/billing/staff";
 import { recordPhisBillingFeeTax } from "@/lib/billing/dunning-tax";
@@ -206,10 +207,10 @@ describe("billing documents Core delivers, reminds of, and previews", () => {
   });
 
   describe("Core's dunning", () => {
-    const settings = async (overrides: { firstOff?: boolean; interest?: string | null; fee?: string; feeTaxable?: boolean } = {}) => {
+    const settings = async (overrides: { firstOff?: boolean; interest?: string | null; fee?: string; feeTaxable?: boolean; dueDays?: number } = {}) => {
       const current = await readPhisBillingSettings(site.id);
       return savePhisBillingSettings({ siteId: site.id, actorUserId: userId }, {
-        version: current.version, delivery: "email",
+        version: current.version, delivery: "email", dueDays: overrides.dueDays ?? 30,
         dunning: { series: "reminders", interestRate: overrides.interest ?? null, flags: overrides.feeTaxable ? PhisBillingDunningFlag.FeeTaxable : 0, levels: [
           { graceDays: 10, fees: {}, delivery: null, flags: overrides.firstOff ? PhisBillingDunningLevelFlag.Disabled : 0 },
           { graceDays: 10, fees: { CHF: overrides.fee ?? "2000" }, delivery: null, flags: PhisBillingDunningLevelFlag.Interest },
@@ -241,6 +242,21 @@ describe("billing documents Core delivers, reminds of, and previews", () => {
       expect(saved).toMatchObject({ missing: [], dunning: { series: "reminders" } });
       // Somebody saving over an older version is refused.
       expect(await refusal(savePhisBillingSettings({ siteId: site.id, actorUserId: userId }, { ...saved, version: saved.version - 1 }))).toBe("invalid_state");
+    });
+
+    it("keeps the Site's payment term, 30 days until saved, and refuses one out of range", async () => {
+      const terms = (siteId: number, unauthenticated = false) => buildPhisAddonBillingCapability({
+        manifest: { addonId: "terms-probe" } as never, siteId, actorUserId: null, billingStaff: async () => false, unauthenticated }).terms();
+      const fresh = await createPhiTestSite("dunning-terms");
+      // No settings row yet: the schema's default.
+      expect(await terms(fresh.id)).toEqual({ dueDays: 30 });
+      expect(await refusal(terms(fresh.id, true))).toBe("forbidden");
+      expect((await settings({ dueDays: 45 })).dueDays).toBe(45);
+      expect(await terms(site.id)).toEqual({ dueDays: 45 });
+      expect((await readPhisBillingSettings(site.id)).dueDays).toBe(45);
+      expect(await refusal(settings({ dueDays: 91 }))).toBe("invalid_input");
+      expect((await settings({ dueDays: 0 })).dueDays).toBe(0);
+      await settings();
     });
 
     it("reminds level by level, waits for each to go out and its period to pass, then ends; once per day", async () => {

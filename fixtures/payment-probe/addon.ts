@@ -4,7 +4,7 @@ import type { PhisPaymentMoney, PhisPaymentPricing } from "@phis/contracts/payme
 const param = (name: string) => ({ kind: "parameter" as const, name });
 const parameters = [{ name: "payment_id", type: "uuid" as const }];
 export const manifest: PhisAddonManifestV1 = {
-  manifestVersion: 1, addonId: "@phis/payment-probe", packageName: "@phis/payment-probe", packageVersion: "0.3.0", serverAbi: "^1",
+  manifestVersion: 1, addonId: "@phis/payment-probe", name: "Payment probe", packageName: "@phis/payment-probe", packageVersion: "0.3.0", serverAbi: "^1",
   capabilities: [], serviceProviders: [], requiredCoreCapabilities: ["@phis/server/payments:v1", "@phis/server/data:v1", "@phis/server/settings:v1", "@phis/server/notifications:v1"],
   apiRoutes: [
     { id: "checkout", method: "POST", path: "checkout", handler: "checkout", auth: "operator", siteScoped: true, timeoutMs: 15000 },

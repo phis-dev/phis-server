@@ -15,6 +15,7 @@ import { resolveEffectivePhiViewerRoleClaims } from "@/lib/effective-authorizati
 import { resolveEffectivePhiViewerGroupClaims } from "@/db/site-groups";
 import {
   phiEffectiveCoreRoleFlagsSql,
+  phiLadderStandingRowsSql,
   readPhiLadderStandingRows,
   readPhiTeamCoreRoleFlags,
   type PhiLadderStandingRow,
@@ -125,7 +126,8 @@ export async function getEffectiveUserSiteAuthorization(userId: number, siteId: 
  *
  * The Core claim is the person's own flags OR their Teams' (`phiEffectiveCoreRoleFlagsSql` is the same rule
  * in SQL), and `levelClaims` fold their own ladder grants with their Teams' (`projectPhiViewerLevelClaims`)
- * over the ladders that count on the Site. A disabled membership holds nothing: no roles, no levels.
+ * over the ladders that count on the Site, each origin as the highest level the ladder offers not above it; a
+ * person without any Core role (not Staff) holds no level. A disabled membership holds nothing: no roles, no levels.
  */
 export function composeEffectiveUserSiteAuthorization(input: {
   userId: number;
@@ -142,7 +144,9 @@ export function composeEffectiveUserSiteAuthorization(input: {
   const teamFlags = Number.isInteger(input.teamCoreRoleFlags) && input.teamCoreRoleFlags > 0 ? input.teamCoreRoleFlags : 0;
   const roleClaims = resolveEffectivePhiViewerRoleClaims(input.persistedRoleClaims, input.availableProviderIds)
     .map((claim) => claim.providerId === PHI_CORE_ROLE_PROVIDER_ID ? { ...claim, flags: claim.flags | teamFlags } : claim);
-  const levelClaims = projectPhiViewerLevelClaims(input.ladderRows, listPhiCountingLadders(input.availableProviderIds));
+  const coreRoleFlags = roleClaims.find((claim) => claim.providerId === PHI_CORE_ROLE_PROVIDER_ID)?.flags ?? 0;
+  // Nobody but Staff holds a level: with no Core role at all (customers) the grants count for nothing.
+  const levelClaims = projectPhiViewerLevelClaims(input.ladderRows, listPhiCountingLadders(input.availableProviderIds), coreRoleFlags);
   return {
     userId: input.userId,
     siteId: input.siteId,
@@ -151,8 +155,7 @@ export function composeEffectiveUserSiteAuthorization(input: {
     levelClaims,
     /** The rows `levelClaims` were folded from, for a reader that counts a ladder the Site's list does not. */
     ladderRows: input.ladderRows,
-    coreRoleFlags:
-      roleClaims.find((claim) => claim.providerId === PHI_CORE_ROLE_PROVIDER_ID)?.flags ?? 0,
+    coreRoleFlags,
     siteFlags: input.membership?.siteFlags ?? 0,
     authorizationRevision: input.membership?.authorizationRevision ?? 0,
     /** The providers available on the Site, for a caller that has a further question about them. */
@@ -384,9 +387,8 @@ export async function clearPhiUserModuleStateKey(userId: number, siteId: number,
 
 /**
  * The members of a Site whose effective Core roles (their own and their Teams', `phiEffectiveCoreRoleFlagsSql`)
- * hold one of `roleFlags` and whose membership is enabled, by user id: who Core writes to in a Site role (the
- * Accounting notice of proposed tax rates goes to Admin and Accountant). A Core Admin without a membership of
- * the Site is not a member here.
+ * hold one of `roleFlags` and whose membership is enabled, by user id: who Core writes to in a Site role (a Team
+ * join request goes to Admin and Maintainer). A Core Admin without a membership of the Site is not a member here.
  */
 export async function listPhiSiteUserIdsWithCoreRoles(siteId: number, roleFlags: number): Promise<number[]> {
   const { rows } = await getPool().query<{ user_id: number }>(
@@ -397,6 +399,34 @@ export async function listPhiSiteUserIdsWithCoreRoles(siteId: number, roleFlags:
        AND (membership.user_site_flags & $3) = 0
      ORDER BY membership.user_id`,
     [siteId, roleFlags, USER_SITE_FLAG_DISABLED],
+  );
+  return rows.map((row) => row.user_id);
+}
+
+/**
+ * The members of a Site who hold one of `roleFlags` (effective, as `listPhiSiteUserIdsWithCoreRoles` reads them)
+ * or stand at `minLevel` or higher on `ladder` -- effective standing, their own grant and their Teams' folded as
+ * `phiLadderStandingRowsSql` folds them, the highest origin counting -- with the membership enabled, by user id.
+ * Who Core writes to about one ladder's work: the Accounting notice of proposed tax rates goes to the Admin and
+ * the Managers of `@phis/server/core:accounting` (owner, 2026-12-09). Levels are cumulative flags, so `>=`
+ * is "at least".
+ */
+export async function listPhiSiteUserIdsWithCoreRolesOrLadderLevel(
+  siteId: number,
+  input: { roleFlags: number; ladder: string; minLevel: number },
+): Promise<number[]> {
+  const { rows } = await getPool().query<{ user_id: number }>(
+    `SELECT membership.user_id
+     FROM phis.user_site_memberships membership
+     WHERE membership.site_id = $1
+       AND (membership.user_site_flags & $3) = 0
+       AND ((${phiEffectiveCoreRoleFlagsSql("membership.site_id", "membership.user_id")} & $2) <> 0
+         OR EXISTS (
+           SELECT 1 FROM (${phiLadderStandingRowsSql("membership.site_id", "membership.user_id")}) AS standing
+           WHERE standing.ladder_key = $4 AND standing.level >= $5
+         ))
+     ORDER BY membership.user_id`,
+    [siteId, input.roleFlags, USER_SITE_FLAG_DISABLED, input.ladder, input.minLevel],
   );
   return rows.map((row) => row.user_id);
 }

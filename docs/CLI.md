@@ -1045,10 +1045,16 @@ Refuses when the Add-on is not activated for the Site (`addon site --enable` fir
 ### `phis grant`
 
 Levels, duties and Team grants (AUTHORIZATION.md, "Granting"). The operator stands above the Admin: none of
-the route rules of who may grant what apply, but the model's own do -- a level is one of Member, Author,
-Editor and Manager, a duty is a bit the Add-on declares (0 to 4), and a Team carries no Admin, Maintainer or
-Manager. A ladder is the id of an installed, enabled Add-on whose manifest is current; an older one is offline
-and has none.
+the route rules of who may grant what apply, but the model's own do -- a level is one the ladder offers (an
+Add-on's manifest `levels`, a Core ladder's `PHI_CORE_LADDER_LEVELS`; AUTHORIZATION.md, "Offered levels"), a
+duty is a bit the Add-on declares (0 to 4), `set` grants only to a member who is Staff (any Core role, own or a
+Team's; customers hold no level), a Team carries no Admin, Maintainer or Manager, and a level on a Core ladder
+goes only to a member holding its Area role (own or a Team's; for `@phis/server/core:accounting` the
+Accountant) or, with `team --ladder`, to a Team carrying it (`--core-roles` in the same call counts).
+`remove` and `--remove-ladder` always work. A ladder is one of Core's own (`@phis/server/core:accounting`,
+Member and Manager, without duties; AUTHORIZATION.md, "Core ladders") or the id of an installed, enabled
+Add-on whose manifest is current and declares `levels`; an older one is offline, and one without `levels` has
+no ladder.
 
 ```text
 phis grant show   --site <site key> --user <id|email>
@@ -1063,7 +1069,7 @@ phis grant team   --site <site key> --group <id> [--core-roles <role,...>|none]
   each with where it comes from (their own grant or a Team).
 - `set`/`remove`: a member's own level and duties on a ladder; `set` replaces the earlier grant.
 - `team`: a Team's grants. Without a change flag it prints them. `--core-roles` takes Core role keys
-  (`none` clears them; never `admin` or `maintainer`), `--ladder` with `--max-level` (up to Editor) sets the
+  (`none` clears them; never `admin`, `maintainer` or `staff` -- every member is Staff already), `--ladder` with `--max-level` (up to Editor) sets the
   Team's ceiling on a ladder, each `--duty <bit>:<team level>` gives a duty from that Team level on, and
   `--remove-ladder` takes a ladder away. The group must be a Team.
 
@@ -1872,7 +1878,7 @@ phis entitlement delivery --site demo --entry 1234 --product @acme/domains:ch --
 
 Core keeps the Site's billing documents and number series (`billing:v1`, [PAYMENTS.md](../PAYMENTS.md) section
 16). `phis billing` allows the Add-ons that issue documents, defines number series (the Accounting page
-"Number series" does the same for the Admin, whom the Accountant only reads), lists and retries documents, and selects the Site's
+"Number series" does the same for an Accountant at Manager on `@phis/server/core:accounting` and for the Admin), lists and retries documents, and selects the Site's
 billing renderer. `--site <site key>` is required on every subcommand.
 
 ```bash

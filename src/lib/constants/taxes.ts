@@ -50,8 +50,12 @@ export const PHIS_TAX_COVERAGE_MAX_COUNTRIES = 50;
 export const PHIS_TAX_RETENTION_YEARS = 10;
 /** How far ahead a source that `LooksAhead` is asked, so a change is seen before it applies. */
 export const PHIS_TAX_RATES_LOOKAHEAD_DAYS = 60;
-/** How many days apart `taxes.rates.sync` asks a Site's sources unless the administrator set another. */
-export const PHIS_TAX_RATES_SYNC_DEFAULT_DAYS = 7;
+/**
+ * How many days apart `taxes.rates.sync` asks a Site's sources unless the Site set another: monthly (owner,
+ * 2026-12-09). VAT rates are announced in advance, and a `LooksAhead` source is asked
+ * `PHIS_TAX_RATES_LOOKAHEAD_DAYS` ahead, so a monthly run still sees a change before it applies.
+ */
+export const PHIS_TAX_RATES_SYNC_DEFAULT_DAYS = 30;
 /** "Check now" asks a Site's rate sources at most once in this long, counted from the last run of the job or a person. */
 export const PHIS_TAX_RATES_CHECK_NOW_SECONDS = 10 * 60;
 /** The most pairs one `reportRates` call is asked about; more are asked in further calls. */

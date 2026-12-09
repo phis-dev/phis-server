@@ -27,7 +27,7 @@ The following concepts are independent:
 - an Asset delivery policy determines who may read its binary representation.
 
 Rights come from groups in exactly one way (0.12, owner decision 2026-12-08): a group of kind **Team**
-carries what the Admin (Core roles, never Admin or Maintainer) and a ladder's Manager (levels up to Editor,
+carries what the Admin (Core roles, never Admin, Maintainer or Staff) and a ladder's Manager (levels up to Editor,
 duties) granted it, for its members (AUTHORIZATION.md, section 5). A Company or a Project never carries a
 right, and no group's membership is read as a role by itself: a grant states it, and the user-management
 surface shows its origin ("Accountant through Team Accounting"). Group membership in a Team never grants
@@ -183,8 +183,10 @@ What a member sees of the others is narrower than what administration sees. A co
 by name, so name and level are shown and the address is not -- an assignment needs the address on the
 server, not in the hands of whoever picks. The company sits in between: unremarkable in one team,
 telling in a group where people from several companies work together. That is a judgement only the
-group's Manager can make, so it is theirs: `site_groups.flags` carries `ShowMemberCompany`, off by
-default, and when it is off the field is absent from the answer rather than hidden in the interface.
+group's Manager can make -- for a Project. A Team and a Company always show it: `site_groups.flags` carries
+`ShowMemberCompany`, set when any group is made and fixed on for the kinds 1 and 2 (a `PATCH` turning it off
+answers 409 `group_flag_fixed`, and `setSiteGroupFlags` keeps the bit), so only a Project's Manager can switch
+it off. When it is off the field is absent from the answer rather than hidden in the interface.
 
 A Manager finds people to add through `GET /api/site/groups/candidates?groupId=`, not through the Site's
 user list, which stays Maintainer-only. It is the narrow middle: matched on name or address, capped, and

@@ -3,18 +3,18 @@ import { NextRequest, NextResponse } from "next/server";
 import { listPhisBillingIssuers } from "@/lib/billing/capability";
 import { createPhisBillingSeries, listPhisBillingSeriesRecords } from "@/lib/billing/documents";
 import { phisBillingErrorResponse } from "@/lib/billing/routes";
-import { requireSiteAdminOnlyApiContext, requireSiteBillingApiContext } from "@/lib/guards/site-admin-api";
+import { requireSiteAccountingSettingsApiContext } from "@/lib/guards/site-admin-api";
 import { readRequestBody } from "@/lib/helpers/request";
 
 export const dynamic = "force-dynamic";
 
 /**
- * "Number series" in Accounting, Admin and Accountant only: `{ series }`, every series of the Site newest
+ * "Number series" in Accounting > Settings, for a Manager on `@phis/server/core:accounting` who works in Accounting, and the Admin: `{ series }`, every series of the Site newest
  * first, each with the number the next issue would get now (`next`) and `issuers`, the installed Add-ons a
  * series may name (their manifest declares `billing.issues`).
  */
 export async function GET(request: NextRequest) {
-  const { context, error } = await requireSiteBillingApiContext(request);
+  const { context, error } = await requireSiteAccountingSettingsApiContext(request);
   if (error) return error;
   return NextResponse.json({ series: await listPhisBillingSeriesRecords(context.site.id), issuers: listPhisBillingIssuers() });
 }
@@ -25,7 +25,7 @@ export async function GET(request: NextRequest) {
  * with `{ series }`; `400` with the rule a field breaks, `409` where the key already has an open series.
  */
 export async function POST(request: NextRequest) {
-  const { context, error } = await requireSiteAdminOnlyApiContext(request);
+  const { context, error } = await requireSiteAccountingSettingsApiContext(request);
   if (error) return error;
   const body = await readRequestBody(request);
   try {

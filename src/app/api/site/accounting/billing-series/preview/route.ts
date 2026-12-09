@@ -2,7 +2,7 @@ import { NextRequest, NextResponse } from "next/server";
 
 import { previewPhisBillingSeries } from "@/lib/billing/documents";
 import { phisBillingErrorResponse } from "@/lib/billing/routes";
-import { requireSiteBillingApiContext } from "@/lib/guards/site-admin-api";
+import { requireSiteAccountingSettingsApiContext } from "@/lib/guards/site-admin-api";
 import { readRequestBody } from "@/lib/helpers/request";
 
 export const dynamic = "force-dynamic";
@@ -13,7 +13,7 @@ export const dynamic = "force-dynamic";
  * the browser.
  */
 export async function POST(request: NextRequest) {
-  const { context, error } = await requireSiteBillingApiContext(request);
+  const { context, error } = await requireSiteAccountingSettingsApiContext(request);
   if (error) return error;
   const body = await readRequestBody(request);
   try {

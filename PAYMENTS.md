@@ -1291,8 +1291,10 @@ merchant's own, issued by Add-ons -- and shows a person all of theirs and Admin 
   withdrawn as incomplete has it reversed in full.
   It is rendered by the Site's renderer and delivered like every document (the level's channel where set).
   Its own lines are settled, written off or withdrawn by staff only: `billing:v1` refuses the issuer.
-  Settings and the dunning list: `GET`/`PUT /api/site/accounting/billing-settings` (read by Admin and Accountant, changed by the Admin only;
+  Settings and the dunning list: `GET`/`PUT /api/site/accounting/billing-settings` (Accounting > Settings: read and changed by an Accountant at Manager on `@phis/server/core:accounting` and by the Admin, AUTHORIZATION.md "Core ladders";
   `phis.billing_settings`), `GET /api/site/accounting/dunning`. Per-country values are only proposed.
+  The settings also carry `dueDays` (0 to 90, 30 until saved, the range `payments:v1` accepts): the Site's payment term for
+  invoices, set under Accounting > Settings > Billing settings ("Payment term (days)"). Issuers read it through `billing:v1` `terms()` (`{ dueDays }`).
 - **Preview.** `preview` renders what `issue` would store now, checked as `issue` checks it (without the
   idempotency key, file and own number, which it refuses, and without requiring the recorded tax), through a
   renderer whose recorded and current probe declare `PhisBillingRendererFlag.Preview`, with
@@ -1352,7 +1354,7 @@ merchant's own, issued by Add-ons -- and shows a person all of theirs and Admin 
 - **Reading the file back.** `readFile` streams the stored file of an `available` document, as stored, to the
   Add-on that issued it or whose sale it documents, without an acting user (a job resends it or attaches it to
   a mail); `null` for anybody else and for a document without a file.
-- **Number series.** Defined by the Admin (read by the Accountant) in Accounting (`/api/site/accounting/billing-series`) or
+- **Number series.** Defined in Accounting > Settings by an Accountant at Manager on `@phis/server/core:accounting` or the Admin (`/api/site/accounting/billing-series`) or
   by `phis billing series`. The template is literal text (`A-Z a-z 0-9 - _ / .`), exactly one serial `{x…}`
   whose number of `x` is a minimum width that keeps counting past it, and at most once each `{YYYY}`, `{YY}`
   and `{MM}` (the issue date in the Site's time zone; a month never resets). `reset: "yearly"` needs a year in

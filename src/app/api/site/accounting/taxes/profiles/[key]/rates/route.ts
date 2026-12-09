@@ -2,19 +2,19 @@ import { NextRequest, NextResponse } from "next/server";
 
 import { listPhisTaxRates, readPhisTaxProfile } from "@/db/taxes.mts";
 import { getPool } from "@/lib/db";
-import { requireSiteBillingApiContext } from "@/lib/guards/site-admin-api";
+import { requireSiteAccountingSettingsApiContext } from "@/lib/guards/site-admin-api";
 import { phisTaxErrorResponse, phisTaxRateView, readPhisTaxDateParam } from "@/lib/taxes/routes";
 import { PhisTaxError, phisTaxDateIn } from "@/lib/taxes/validation";
 
 export const dynamic = "force-dynamic";
 
 /**
- * A profile's rate table (Admin and Accountant): `?on=YYYY-MM-DD` the rows that apply that day (default
+ * A profile's rate table (Accounting > Settings: Manager on `@phis/server/core:accounting` who works in Accounting, and the Admin): `?on=YYYY-MM-DD` the rows that apply that day (default
  * today in the Site's time zone), `?all=1` every row. Answers `{ on, rows }` (`on` `null` for all), each row
  * a `PhisTaxRate` with `silentSince`, the day its sources stopped answering for it. `404` for no such profile.
  */
 export async function GET(request: NextRequest, { params }: { params: Promise<{ key: string }> }) {
-  const { context, error } = await requireSiteBillingApiContext(request);
+  const { context, error } = await requireSiteAccountingSettingsApiContext(request);
   if (error) return error;
   try {
     const { key } = await params;

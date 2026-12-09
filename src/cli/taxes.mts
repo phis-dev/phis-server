@@ -1,4 +1,4 @@
-import { readPhisLevelRequirement } from "@phis/contracts/levels";
+import { phisAddonKnownLadders, readPhisLevelRequirement } from "@phis/contracts/levels";
 import { readFileSync } from "node:fs";
 import path from "node:path";
 import type { Pool } from "pg";
@@ -225,7 +225,7 @@ async function runProfile(root: string, pool: Pool, command: string | undefined,
     const conditions = list(optional(flags, "refresh-requires")).map(entry => entry.startsWith("duty:")
       ? { ladder: addonId, duty: Number(entry.slice(5)) }
       : { ladder: addonId, minLevel: entry });
-    const ladders = new Map([[addonId, new Set((consumer.manifest.duties ?? []).map(duty => duty.bit as number))]]);
+    const ladders = phisAddonKnownLadders(consumer.manifest);
     const read = conditions.length === 0 ? { requirement: [], issues: [] } : readPhisLevelRequirement(conditions, ladders, "--refresh-requires");
     if (!read.requirement) throw new PhisTaxError("invalid_input", read.issues.join("; "));
     profileRefresh = { requires: read.requirement, ...policy };

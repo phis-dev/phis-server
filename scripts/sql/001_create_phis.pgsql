@@ -4227,6 +4227,8 @@ CREATE TABLE IF NOT EXISTS phis.billing_settings (
   -- tax profile and buyer; unset, it is outside-scope (DE, AT: damages). Interest never carries any.
   dunning_flags SMALLINT NOT NULL DEFAULT 0 CHECK (dunning_flags BETWEEN 0 AND 1),
   dunning_levels JSONB NOT NULL CHECK (jsonb_typeof(dunning_levels) = 'array' AND jsonb_array_length(dunning_levels) = 3),
+  -- The Site's payment term for invoices, in days after the issue date (0 = due at once); payments:v1 accepts 0 to 90.
+  due_days SMALLINT NOT NULL DEFAULT 30 CHECK (due_days BETWEEN 0 AND 90),
   version INT NOT NULL DEFAULT 1 CHECK (version > 0),
   updated_by_user_id INT NULL REFERENCES phis.user_accounts(id) ON DELETE SET NULL,
   updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
