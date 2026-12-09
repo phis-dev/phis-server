@@ -1,3 +1,31 @@
+phis (0.13.0-1) unstable; urgency=medium
+
+  * Built on @phis/contracts 0.13. Add-on manifests need a name; an Add-on
+    without one is refused at install and upgrade. Offered levels decide
+    whether an Add-on has a ladder; levels it does not offer and levels for
+    customers are refused. Teams carry no Staff, an Admin holds no other
+    Core role, and Team/Company groups always show the company.
+  * Core ladder for Accounting: its settings need Manager on it. Payment
+    term for invoices (billing terms) and tax rate sync from sources.
+  * Passkeys as second factor and for passwordless sign-in, site-scoped, on
+    by default; the factor policy requires a second factor (authenticator
+    app or passkey) instead of TOTP only. Recovery codes are numbered, show
+    which were used and can be regenerated; the first passkey brings a set.
+    Sessions record their sign-in method and a short browser/OS, and all
+    other sessions can be ended. Authenticator apps list the account by
+    email. Per-address limits on passkey sign-in.
+  * Installed add-ons list for Staff and add-on settings for the Site Admin
+    or the add-on's Manager. Support threads are readable by ticket reach;
+    thread attachments take a variant. Microsoft sign-in verifies email for
+    personal accounts.
+  * Revision history: Area Modules revisions are their own kind, separate
+    from Area structure revisions.
+  * Existing databases need the hand SQL of the 0.13 rollout (payment term,
+    no Staff on Teams, admin exclusive, company flag, passkey policy,
+    recovery code positions) before this version starts.
+
+ -- Marius Schumacher <marius.schumacher@phisys.com>  Wed, 09 Dec 2026 18:05:00 +0000
+
 phis (0.12.0-1) unstable; urgency=medium
 
   * Built on @phis/contracts 0.12: one role model. Areas come from the
