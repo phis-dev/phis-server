@@ -23,15 +23,6 @@ export const PHI_AUTH_LINKING_MODES = [
 
 export type PhiAuthLinkingMode = (typeof PHI_AUTH_LINKING_MODES)[number];
 
-export const PHI_AUTH_FACTOR_ENFORCEMENT_MODES = [
-  "next-login",
-  "immediate",
-  "grace",
-] as const;
-
-export type PhiAuthFactorEnforcementMode =
-  (typeof PHI_AUTH_FACTOR_ENFORCEMENT_MODES)[number];
-
 /**
  * What a Site's factor policy can ask for. `second-factor` is met by any method in
  * `PHI_AUTH_SECOND_FACTOR_METHOD_KEYS`: an authenticator app or a passkey, whichever the person has.
@@ -40,12 +31,35 @@ export const PHI_AUTH_FACTOR_REQUIREMENTS = ["second-factor"] as const;
 
 export type PhiAuthFactorRequirement = (typeof PHI_AUTH_FACTOR_REQUIREMENTS)[number];
 
+/**
+ * Whom a Site's factor policy asks, as bits of `audienceFlags`. Staff is an account with at least one Core
+ * role (its effective Core role flags are not 0), a customer one without. Every account is exactly one
+ * of the two.
+ */
+export const PHI_AUTH_FACTOR_AUDIENCE = {
+  staff: 1,
+  customers: 2,
+} as const;
+
+export type PhiAuthFactorAudienceKey = keyof typeof PHI_AUTH_FACTOR_AUDIENCE;
+
+export const PHI_AUTH_FACTOR_AUDIENCE_KEYS = Object.keys(PHI_AUTH_FACTOR_AUDIENCE) as PhiAuthFactorAudienceKey[];
+
+/** Every audience bit Core knows; a stored policy with any other bit is invalid. */
+export const PHI_AUTH_FACTOR_AUDIENCE_MASK = PHI_AUTH_FACTOR_AUDIENCE.staff | PHI_AUTH_FACTOR_AUDIENCE.customers;
+
 export type PhiAuthFactorPolicy = {
   /** `null`: the Site asks for no second factor. */
   requirement: PhiAuthFactorRequirement | null;
-  enforcement: PhiAuthFactorEnforcementMode;
+  /**
+   * `null`: the requirement holds from each person's next sign-in, and a session that is already
+   * complete stays so. An instant: until then a sign-in without the second factor is still complete;
+   * from then on every sign-in and every running session needs it. An instant already passed asks it of
+   * every sign-in at once, and of every running session.
+   */
   graceUntil: string | null;
-  roleFlags: number;
+  /** `PHI_AUTH_FACTOR_AUDIENCE` bits; `0` asks nobody, whatever `requirement` says. */
+  audienceFlags: number;
 };
 
 /**
@@ -201,13 +215,6 @@ export function isPhiAuthRegistrationMode(value: unknown): value is PhiAuthRegis
 
 export function isPhiAuthLinkingMode(value: unknown): value is PhiAuthLinkingMode {
   return typeof value === "string" && PHI_AUTH_LINKING_MODES.includes(value as PhiAuthLinkingMode);
-}
-
-export function isPhiAuthFactorEnforcementMode(
-  value: unknown,
-): value is PhiAuthFactorEnforcementMode {
-  return typeof value === "string" &&
-    PHI_AUTH_FACTOR_ENFORCEMENT_MODES.includes(value as PhiAuthFactorEnforcementMode);
 }
 
 export function isPhiAuthSessionState(value: unknown): value is PhiAuthSessionState {

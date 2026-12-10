@@ -75,15 +75,14 @@ describe("Site Auth JSON configuration", () => {
     })).toThrow("Duplicate Auth method/stage");
   });
 
-  it("normalizes the required-factor enforcement policy", () => {
+  it("normalizes the required-factor policy", () => {
     const config = parseSiteAuthConfiguration(7, {
       policy: {
         ...policy,
         factorPolicy: {
           requirement: "second-factor",
-          enforcement: "immediate",
-          graceUntil: null,
-          roleFlags: 1,
+          graceUntil: "2026-12-31T23:00:00.000Z",
+          audienceFlags: 1,
         },
       },
       providers: [],
@@ -99,25 +98,40 @@ describe("Site Auth JSON configuration", () => {
 
     expect(config.policy.factorPolicy).toEqual({
       requirement: "second-factor",
-      enforcement: "immediate",
-      graceUntil: null,
-      roleFlags: 1,
+      graceUntil: "2026-12-31T23:00:00.000Z",
+      audienceFlags: 1,
     });
   });
 
-  it("rejects a grace policy without a deadline", () => {
-    expect(() => parseSiteAuthConfiguration(7, {
+  it("reads an absent audience as nobody and ignores fields the policy no longer has", () => {
+    const config = parseSiteAuthConfiguration(7, {
       policy: {
         ...policy,
-        factorPolicy: {
-          requirement: "second-factor",
-          enforcement: "grace",
-          graceUntil: null,
-          roleFlags: 0,
-        },
+        factorPolicy: { requirement: "second-factor", enforcement: "immediate", roleFlags: 4 },
       },
       providers: [],
       methods: [],
-    })).toThrow("requires graceUntil");
+    });
+
+    expect(config.policy.factorPolicy).toEqual({
+      requirement: "second-factor",
+      graceUntil: null,
+      audienceFlags: 0,
+    });
+  });
+
+  it("rejects an audience bit Core does not know, and a deadline that is no instant", () => {
+    for (const factorPolicy of [
+      { requirement: "second-factor", audienceFlags: 4 },
+      { requirement: "second-factor", audienceFlags: -1 },
+      { requirement: "second-factor", audienceFlags: "3" },
+      { requirement: "second-factor", audienceFlags: 1, graceUntil: "soon" },
+    ]) {
+      expect(() => parseSiteAuthConfiguration(7, {
+        policy: { ...policy, factorPolicy },
+        providers: [],
+        methods: [],
+      })).toThrow("Invalid Site Auth factor policy.");
+    }
   });
 });

@@ -149,7 +149,7 @@ Site policy also owns:
 - existing-account linking mode: `disabled`, `verified-email-confirm`, or `verified-email-auto`;
 - whether privileged-account automatic linking is explicitly allowed, defaulting to `false`;
 - password, passkey, MFA, step-up, recovery, and session policy;
-- required-factor enforcement timing and membership/role scope;
+- the required factor's audience (staff, customers) and optional grace deadline;
 - provider restrictions such as Google hosted domains or GitHub organizations;
 - approved callback origins and relative post-authentication destinations.
 
@@ -380,10 +380,15 @@ Site route catalog, navigation falls back to that Area's root.
 
 The same assurance result is mandatory at every protected Area route and API boundary. Client redirects,
 navigation visibility, and UI state are not enforcement. Sessions record the Site Auth policy revision
-under which they were accepted. When policy changes, Core reevaluates stale sessions according to the
-configured activation mode: immediately, at the next login, or after an explicit grace deadline. The
-policy may apply to every Site membership or an explicit role scope. An insufficient session becomes
-restricted to the required Auth workflow until policy is satisfied.
+under which they were accepted. The factor policy names its audience in `audienceFlags`
+(`PHI_AUTH_FACTOR_AUDIENCE`): staff (`1`), an account with at least one effective Core role, and customers
+(`2`), an account with none; `0` asks nobody. Its `graceUntil` decides when the requirement binds. Without
+one it binds from each person's next sign-in, and a session that is already complete stays so. With one
+ahead, a sign-in without the second factor still completes and so does a running session, and both are
+asked again on each request until the deadline. Once it has passed -- or where it was set in the past --
+every sign-in and every running session needs the factor. A change of a person's Core roles makes their
+sessions look at the policy again, since it may move them from one audience to the other. An insufficient
+session becomes restricted to the required Auth workflow until policy is satisfied.
 
 External-provider MFA may satisfy policy only when Core validates an explicit provider assurance signal,
 such as configured OIDC `amr`/`acr` semantics, against a Site-owned trust mapping. Generic external MFA
@@ -488,7 +493,7 @@ MFA/step-up, recovery, session, callback-origin, hosted-domain, and organization
 The surface uses a provider catalog rather than treating provider buttons as configuration. It keeps
 installation enablement separate from login-method presentation and exposes provider-specific non-secret
 fields, exact callback URI, ordering, restrictions, and validation/test state. It also configures whether
-a factor is allowed or required, its enforcement timing and scope, and accepted recovery paths.
+a factor is allowed or required, for whom (staff, customers) and from when, and accepted recovery paths.
 
 Secrets are write-only. Admin reads return only configured/missing/invalid/rotation-needed status and
 non-secret identifiers. Secret creation, replacement, test, and rotation use an authorized server-side

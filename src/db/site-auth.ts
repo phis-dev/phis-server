@@ -4,9 +4,9 @@ import { getPool, withTransaction } from "@/lib/db";
 import {
   isPhiAuthFactorRequirement,
   isPhiAuthLinkingMode,
-  isPhiAuthFactorEnforcementMode,
   isPhiAuthRegistrationMode,
   isPhiAuthStage,
+  PHI_AUTH_FACTOR_AUDIENCE_MASK,
   type PhiAuthLinkingMode,
   type PhiAuthFactorPolicy,
   type PhiAuthMethodPresentation,
@@ -84,9 +84,8 @@ function createDefaultSiteAuthConfiguration(): SiteAuthConfiguration {
       passkeyPolicy: {},
       factorPolicy: {
         requirement: null,
-        enforcement: "next-login",
         graceUntil: null,
-        roleFlags: 0,
+        audienceFlags: 0,
       },
       recoveryPolicy: { recoveryCodes: true },
       sessionPolicy: {},
@@ -112,32 +111,32 @@ function createDefaultSiteAuthConfiguration(): SiteAuthConfiguration {
   };
 }
 
+/**
+ * The stored factor policy, strictly: `requirement`, `graceUntil` and `audienceFlags`, each absent as its
+ * neutral value (`null`, `null`, `0`) and wrong as an error. Fields the policy no longer has are not read.
+ */
 export function parseSiteAuthFactorPolicy(value: unknown): PhiAuthFactorPolicy {
   const policy = toPhiRecord(value);
   const requirement = policy.requirement == null ? null : policy.requirement;
-  const enforcement = policy.enforcement ?? "next-login";
   const graceUntil = policy.graceUntil == null ? null : policy.graceUntil;
-  const roleFlags = policy.roleFlags ?? 0;
+  const audienceFlags = policy.audienceFlags ?? 0;
   if (
     (requirement !== null && !isPhiAuthFactorRequirement(requirement)) ||
-    !isPhiAuthFactorEnforcementMode(enforcement) ||
     (graceUntil !== null && (
       typeof graceUntil !== "string" ||
       !Number.isFinite(new Date(graceUntil).getTime())
     )) ||
-    !Number.isInteger(roleFlags) ||
-    (roleFlags as number) < 0
+    typeof audienceFlags !== "number" ||
+    !Number.isInteger(audienceFlags) ||
+    audienceFlags < 0 ||
+    (audienceFlags & ~PHI_AUTH_FACTOR_AUDIENCE_MASK) !== 0
   ) {
     throw new Error("Invalid Site Auth factor policy.");
   }
-  if (enforcement === "grace" && graceUntil === null) {
-    throw new Error("A grace enforcement policy requires graceUntil.");
-  }
   return {
     requirement: requirement as PhiAuthFactorPolicy["requirement"],
-    enforcement,
-    graceUntil,
-    roleFlags: roleFlags as number,
+    graceUntil: graceUntil as string | null,
+    audienceFlags,
   };
 }
 

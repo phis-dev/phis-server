@@ -70,8 +70,8 @@ import { POST as revokeOthers } from "./sessions/revoke-others/route";
 import { POST as regenerateCodes } from "./recovery-codes/regenerate/route";
 import { GET as readSecurity } from "./security/route";
 
-const requiredPolicy = { factorPolicy: { requirement: "second-factor", roleFlags: 0 } };
-const noPolicy = { factorPolicy: { requirement: null, roleFlags: 0 } };
+const requiredPolicy = { factorPolicy: { requirement: "second-factor", audienceFlags: 3 } };
+const noPolicy = { factorPolicy: { requirement: null, audienceFlags: 3 } };
 const passwordMethod = { methodKey: "password", stage: "primary", enabled: true };
 const githubMethod = { methodKey: "github", stage: "primary", enabled: true };
 

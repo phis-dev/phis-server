@@ -9,7 +9,7 @@ import {
 import { verifyCsrfRequest } from "@/lib/auth";
 import { requireSiteAdminOnlyApiContext } from "@/lib/guards/site-admin-api";
 import { requireJsonObjectBody } from "@/lib/helpers/request";
-import { readPhiBaseRoleKeys } from "@/lib/constants/phi-base-roles";
+import { PHI_AUTH_FACTOR_AUDIENCE, PHI_AUTH_FACTOR_AUDIENCE_KEYS } from "@/lib/site-auth/contracts";
 
 export type AuthAdminSectionContext = {
   siteId: number;
@@ -107,9 +107,8 @@ export async function updateSiteAuthPolicySections(
     passkeyPolicy: change.passkeyPolicy ?? current?.passkeyPolicy ?? {},
     factorPolicy: change.factorPolicy ?? current?.factorPolicy ?? {
       requirement: null,
-      enforcement: "next-login",
       graceUntil: null,
-      roleFlags: 0,
+      audienceFlags: 0,
     },
     recoveryPolicy: change.recoveryPolicy ?? current?.recoveryPolicy ?? {},
     sessionPolicy: change.sessionPolicy ?? current?.sessionPolicy ?? {},
@@ -141,9 +140,10 @@ export async function buildAuthAdminSectionSettings(siteId: number) {
     },
     factorPolicy: {
       required: factorPolicy?.requirement === "second-factor",
-      enforcement: factorPolicy?.enforcement ?? "next-login",
+      audience: PHI_AUTH_FACTOR_AUDIENCE_KEYS.filter(
+        (key) => ((factorPolicy?.audienceFlags ?? 0) & PHI_AUTH_FACTOR_AUDIENCE[key]) !== 0,
+      ),
       graceUntil: factorPolicy?.graceUntil ?? null,
-      roles: readPhiBaseRoleKeys(factorPolicy?.roleFlags ?? 0),
     },
   };
 }

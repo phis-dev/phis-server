@@ -42,15 +42,15 @@ import {
   resolveWorkflowMethodKeys,
   siteFactorPolicyRequiresSecondFactor,
 } from "./assurance";
-import { PHI_AUTH_SESSION_STATES } from "./contracts";
+import { PHI_AUTH_FACTOR_AUDIENCE, PHI_AUTH_SESSION_STATES } from "./contracts";
 
 const requiredPolicy = {
   revision: 4,
   factorPolicy: {
     requirement: "second-factor",
-    enforcement: "next-login",
     graceUntil: null,
-    roleFlags: 0,
+    // Staff and customers.
+    audienceFlags: 3,
   },
 };
 
@@ -165,15 +165,18 @@ describe("Site authentication assurance", () => {
     expect(mocks.revokeSession).not.toHaveBeenCalled();
   });
 
-  it("scopes the required factor to the roles the policy names", () => {
-    const scoped = { requirement: "second-factor" as const, roleFlags: 0b0100 };
-    expect(siteFactorPolicyRequiresSecondFactor(scoped, 0b0100)).toBe(true);
-    expect(siteFactorPolicyRequiresSecondFactor(scoped, 0b0001)).toBe(false);
-    expect(siteFactorPolicyRequiresSecondFactor({ requirement: "second-factor", roleFlags: 0 }, 0)).toBe(true);
-    expect(siteFactorPolicyRequiresSecondFactor({ requirement: null, roleFlags: 0 }, 0b0100)).toBe(false);
+  it("asks the audience the policy names: staff with a Core role, customers without", () => {
+    const staff = { requirement: "second-factor" as const, audienceFlags: PHI_AUTH_FACTOR_AUDIENCE.staff };
+    const customers = { requirement: "second-factor" as const, audienceFlags: PHI_AUTH_FACTOR_AUDIENCE.customers };
+    expect(siteFactorPolicyRequiresSecondFactor(staff, 0b0100)).toBe(true);
+    expect(siteFactorPolicyRequiresSecondFactor(staff, 0)).toBe(false);
+    expect(siteFactorPolicyRequiresSecondFactor(customers, 0)).toBe(true);
+    expect(siteFactorPolicyRequiresSecondFactor(customers, 0b0001)).toBe(false);
+    expect(siteFactorPolicyRequiresSecondFactor({ requirement: "second-factor", audienceFlags: 0 }, 0)).toBe(false);
+    expect(siteFactorPolicyRequiresSecondFactor({ requirement: null, audienceFlags: 3 }, 0b0100)).toBe(false);
   });
 
-  it("does not interrupt an existing session for next-login enforcement", async () => {
+  it("does not interrupt an existing session without a deadline", async () => {
     const result = await resolveRequiredSessionState({
       siteId: 7,
       userId: 42,
@@ -185,6 +188,44 @@ describe("Site authentication assurance", () => {
     expect(result.state).toBe(PHI_AUTH_SESSION_STATES.complete);
   });
 
+  it("lets a sign-in under a running deadline complete, and asks its session again", async () => {
+    mocks.policy.mockResolvedValue({
+      ...requiredPolicy,
+      factorPolicy: { ...requiredPolicy.factorPolicy, graceUntil: new Date(Date.now() + 86_400_000).toISOString() },
+    });
+    const session = await beginSiteAuthenticationSession({
+      request: loginRequest(),
+      userId: 42,
+      siteId: 7,
+      coreRoleFlags: 0,
+      authMethodKeys: ["password"],
+      nextPath: "/",
+    });
+
+    expect(session.authState).toBe(PHI_AUTH_SESSION_STATES.complete);
+    // `0` is older than every revision: the session is looked at again once the deadline has passed.
+    expect(mocks.createSession).toHaveBeenCalledWith(expect.objectContaining({
+      authState: PHI_AUTH_SESSION_STATES.complete,
+      authPolicyRevision: 0,
+    }));
+  });
+
+  it("asks a sign-in for the factor at once where the deadline is today or past", async () => {
+    mocks.policy.mockResolvedValue({
+      ...requiredPolicy,
+      factorPolicy: { ...requiredPolicy.factorPolicy, graceUntil: new Date(Date.now() - 1_000).toISOString() },
+    });
+    const result = await resolveRequiredSessionState({
+      siteId: 7,
+      userId: 42,
+      coreRoleFlags: 0,
+      authMethodKeys: ["password"],
+      login: true,
+    });
+
+    expect(result.state).toBe(PHI_AUTH_SESSION_STATES.factorEnrollmentRequired);
+  });
+
   it("keeps a session under a running grace deadline stale, to ask it again once passed", async () => {
     const stale = {
       sessionId: "session-id", siteId: 7, userId: 42, coreRoleFlags: 0,
@@ -192,7 +233,7 @@ describe("Site authentication assurance", () => {
     };
     mocks.policy.mockResolvedValue({
       ...requiredPolicy,
-      factorPolicy: { ...requiredPolicy.factorPolicy, enforcement: "grace",
+      factorPolicy: { ...requiredPolicy.factorPolicy,
         graceUntil: new Date(Date.now() + 86_400_000).toISOString() },
     });
     expect(await reevaluateCompleteSession(stale)).toBe(PHI_AUTH_SESSION_STATES.complete);
@@ -201,7 +242,7 @@ describe("Site authentication assurance", () => {
 
     mocks.policy.mockResolvedValue({
       ...requiredPolicy,
-      factorPolicy: { ...requiredPolicy.factorPolicy, enforcement: "grace",
+      factorPolicy: { ...requiredPolicy.factorPolicy,
         graceUntil: new Date(Date.now() - 1_000).toISOString() },
     });
     expect(await reevaluateCompleteSession(stale))
@@ -212,7 +253,7 @@ describe("Site authentication assurance", () => {
     }));
   });
 
-  it("records the revision under next-login, which an existing session never meets", async () => {
+  it("records the revision without a deadline, which an existing session never meets", async () => {
     await reevaluateCompleteSession({
       sessionId: "session-id", siteId: 7, userId: 42, coreRoleFlags: 0,
       authMethodKeys: ["password"], authPolicyRevision: 3,
@@ -223,7 +264,7 @@ describe("Site authentication assurance", () => {
   it("reads the Site's auth settings once for a reevaluation", async () => {
     mocks.policy.mockResolvedValue({
       ...requiredPolicy,
-      factorPolicy: { ...requiredPolicy.factorPolicy, enforcement: "immediate" },
+      factorPolicy: { ...requiredPolicy.factorPolicy, graceUntil: new Date(Date.now() - 1_000).toISOString() },
     });
     await reevaluateCompleteSession({
       sessionId: "session-id", siteId: 7, userId: 42, coreRoleFlags: 0,
@@ -249,7 +290,7 @@ describe("a second factor, either kind", () => {
   beforeEach(() => {
     mocks.policy.mockResolvedValue({
       ...requiredPolicy,
-      factorPolicy: { ...requiredPolicy.factorPolicy, enforcement: "immediate" },
+      factorPolicy: { ...requiredPolicy.factorPolicy, graceUntil: new Date(Date.now() - 1_000).toISOString() },
     });
   });
 

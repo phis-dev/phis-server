@@ -19,6 +19,7 @@ import {
 import { createDeviceId, DEVICE_COOKIE_NAME, parseDeviceCookieValue } from "@/lib/auth";
 import { logRuntimeEvent } from "@/lib/log";
 import {
+  PHI_AUTH_FACTOR_AUDIENCE,
   PHI_AUTH_SECOND_FACTOR_METHOD_KEYS,
   PHI_AUTH_SECOND_FACTOR_SESSION_METHOD_KEYS,
   PHI_AUTH_SESSION_STATES,
@@ -27,24 +28,26 @@ import {
   type PhiAuthSessionState,
 } from "@/lib/site-auth/contracts";
 
-function appliesToRoleScope(roleFlags: number, requiredRoleFlags: number) {
-  return requiredRoleFlags === 0 || (roleFlags & requiredRoleFlags) !== 0;
+/** The audience an account falls in: staff where it holds any Core role, a customer where it holds none. */
+export function readPhiAuthFactorAudience(coreRoleFlags: number) {
+  return coreRoleFlags !== 0 ? PHI_AUTH_FACTOR_AUDIENCE.staff : PHI_AUTH_FACTOR_AUDIENCE.customers;
 }
 
 /**
  * Whether the Site's factor policy asks this person for a second factor at all.
  *
- * The policy names roles; no roles means everyone. Every place that enforces or protects the required
- * factor asks this one question, so a policy scoped to administrators cannot bind a Member in one
- * place and leave them free in another.
+ * The policy names its audience, staff and customers (`PHI_AUTH_FACTOR_AUDIENCE`); the person's
+ * effective Core role flags say which one they are. Every place that enforces or protects the required
+ * factor asks this one question, so a policy for staff cannot bind a customer in one place and leave a
+ * Supporter free in another.
  */
 export function siteFactorPolicyRequiresSecondFactor(
-  factorPolicy: Pick<PhiAuthFactorPolicy, "requirement" | "roleFlags">,
+  factorPolicy: Pick<PhiAuthFactorPolicy, "requirement" | "audienceFlags">,
   coreRoleFlags: number,
 ) {
   return (
     factorPolicy.requirement === "second-factor" &&
-    appliesToRoleScope(coreRoleFlags, factorPolicy.roleFlags)
+    (factorPolicy.audienceFlags & readPhiAuthFactorAudience(coreRoleFlags)) !== 0
   );
 }
 
@@ -97,28 +100,15 @@ export async function resolveWorkflowMethodKeys(input: {
     : available;
 }
 
-function enforcementIsActive(input: {
-  enforcement: "next-login" | "immediate" | "grace";
-  graceUntil: string | null;
-  login: boolean;
-}) {
-  if (input.login || input.enforcement === "immediate") return true;
-  if (input.enforcement === "next-login") return false;
-  return Boolean(input.graceUntil && new Date(input.graceUntil).getTime() <= Date.now());
-}
-
 /**
- * A grace deadline that has not passed yet, for a session it will apply to once it has.
- *
- * Such a session is complete for now and not for good. The reevaluation must not record the policy
- * revision it checked against, or the revisions are equal the moment the deadline passes and nothing
- * looks at the session again until its owner signs in anew -- up to the session's full lifetime.
+ * A grace deadline that has not passed yet: the requirement is announced and not in force. A sign-in
+ * without the second factor is complete, and so is a running session -- complete for now and not for
+ * good. Neither may record the policy revision it was checked against, or the revisions are equal the
+ * moment the deadline passes and nothing looks at the session again until its owner signs in anew -- up
+ * to the session's full lifetime.
  */
-function isDeferredByGrace(policy: { enforcement: string; graceUntil: string | null }) {
-  return (
-    policy.enforcement === "grace" &&
-    Boolean(policy.graceUntil && new Date(policy.graceUntil).getTime() > Date.now())
-  );
+function graceIsRunning(graceUntil: string | null) {
+  return graceUntil !== null && new Date(graceUntil).getTime() > Date.now();
 }
 
 export async function resolveRequiredSessionState(input: {
@@ -148,12 +138,15 @@ export async function resolveRequiredSessionState(input: {
   ) {
     return complete(policy.revision, false);
   }
-  if (!enforcementIsActive({
-    enforcement: policy.factorPolicy.enforcement,
-    graceUntil: policy.factorPolicy.graceUntil,
-    login: input.login,
-  })) {
-    return complete(policy.revision, isDeferredByGrace(policy.factorPolicy));
+  // Without a deadline the requirement binds from the next sign-in, and a session that is already
+  // complete stays so. A deadline ahead binds nobody yet; one passed -- or set in the past -- binds every
+  // sign-in and every running session.
+  if (graceIsRunning(policy.factorPolicy.graceUntil)) {
+    // `0` is older than every revision: a session begun or kept under the deadline is asked again.
+    return complete(0, true);
+  }
+  if (policy.factorPolicy.graceUntil === null && !input.login) {
+    return complete(policy.revision, false);
   }
   const available = enabledSecondFactorMethodKeys(settings.methods);
   if (available.length === 0) {
