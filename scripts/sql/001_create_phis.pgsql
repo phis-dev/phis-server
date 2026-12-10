@@ -1058,9 +1058,8 @@ CREATE TABLE IF NOT EXISTS phis.site_auth_config (
       "passkeyPolicy": {},
       "factorPolicy": {
         "requirement": null,
-        "enforcement": "next-login",
         "graceUntil": null,
-        "roleFlags": 0
+        "audienceFlags": 0
       },
       "recoveryPolicy": {"recoveryCodes": true},
       "sessionPolicy": {},
