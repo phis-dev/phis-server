@@ -1,3 +1,15 @@
+phis (0.13.2-1) unstable; urgency=medium
+
+  * The second-factor policy names its audience, staff (accounts with a Core
+    role) and customers, instead of Core roles, and drops the enforcement
+    mode: without a date it applies from the next sign-in, a date ahead is a
+    transition period, a date reached binds every sign-in and session.
+    PATCH admin/factor-policy takes { required, audience, graceUntil }.
+  * The CREATE script's default factor policy has the new shape; existing
+    databases change it by hand.
+
+ -- Marius Schumacher <marius.schumacher@phisys.com>  Thu, 10 Dec 2026 12:10:14 +0000
+
 phis (0.13.1-1) unstable; urgency=medium
 
   * Translation lists sort by a whitelisted key and carry each message's
