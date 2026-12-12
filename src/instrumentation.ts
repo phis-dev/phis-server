@@ -45,11 +45,17 @@ export async function register() {
     return;
   }
 
-  throw new Error(
+  /*
+   * Ends the process rather than throwing: Next.js logs an error thrown here ("Failed to prepare server")
+   * and keeps serving, so a throw would let an installation run on the key baked into the build -- the one
+   * every installation of the same artifact shares. Found by the container check (12.12.2026).
+   */
+  console.error(
     `${problem} Server Actions encrypt their bound arguments with this key, and a build carries one ` +
       "baked in, so every installation of the same artifact would share it. Set it per installation, " +
       "identically across the instances of one installation. Generate one with " +
       "`head -c 32 /dev/urandom | base64` and put it in the stage environment file " +
       "(/srv/phis/stages/<stage>/.env for the Debian package).",
   );
+  process.exit(1);
 }

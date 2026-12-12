@@ -23,7 +23,15 @@ function setEnv(values: Partial<Record<(typeof TOUCHED)[number], string>>) {
   Object.assign(env, values);
 }
 
+// `register` ends the process on a bad key; here the exit throws instead, so each case can see it.
+const exit = vi.spyOn(process, "exit").mockImplementation(((code?: number) => {
+  throw new Error(`process.exit(${code})`);
+}) as typeof process.exit);
+const logged = vi.spyOn(console, "error").mockImplementation(() => undefined);
+
 afterEach(() => {
+  exit.mockClear();
+  logged.mockClear();
   for (const [key, value] of original) {
     if (value === undefined) {
       delete env[key];
@@ -34,9 +42,10 @@ afterEach(() => {
 });
 
 describe("register", () => {
-  it("refuses to start in production without a Server Actions key", async () => {
+  it("ends the process in production without a Server Actions key", async () => {
     setEnv({ NEXT_RUNTIME: "nodejs", NODE_ENV: "production" });
-    await expect(register()).rejects.toThrow("NEXT_SERVER_ACTIONS_ENCRYPTION_KEY is not set");
+    await expect(register()).rejects.toThrow("process.exit(1)");
+    expect(logged.mock.calls[0]?.[0]).toContain("NEXT_SERVER_ACTIONS_ENCRYPTION_KEY is not set");
   });
 
   it("accepts base64 of 32 bytes", async () => {
@@ -54,7 +63,8 @@ describe("register", () => {
       NODE_ENV: "production",
       NEXT_SERVER_ACTIONS_ENCRYPTION_KEY: "Irwk7FifZ3yjrlw6acFQEw==",
     });
-    await expect(register()).rejects.toThrow("must decode to 32 bytes, not 16");
+    await expect(register()).rejects.toThrow("process.exit(1)");
+    expect(logged.mock.calls[0]?.[0]).toContain("must decode to 32 bytes, not 16");
   });
 
   it("refuses a value that is not base64", async () => {
@@ -63,7 +73,8 @@ describe("register", () => {
       NODE_ENV: "production",
       NEXT_SERVER_ACTIONS_ENCRYPTION_KEY: "!!!!",
     });
-    await expect(register()).rejects.toThrow("is not valid base64");
+    await expect(register()).rejects.toThrow("process.exit(1)");
+    expect(logged.mock.calls[0]?.[0]).toContain("is not valid base64");
   });
 
   it("leaves development alone, where every build makes its own key", async () => {
