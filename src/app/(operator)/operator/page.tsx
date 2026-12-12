@@ -22,7 +22,7 @@ import {
   resolveStageWebServer,
 } from "@/lib/operator-runtime";
 import {
-  getConfiguredCdnBaseUrlSync,
+  getConfiguredMirrorBaseUrlSync,
   getConfiguredTranslationSupportedLocalesSync,
   normalizeTranslationMode,
   resolveTranslationLocaleSourceState,
@@ -209,7 +209,7 @@ export default async function OperatorPage({
         validationError={translationError}
         successMessage={translationSuccess ? translationsLabels.success : null}
         successNotificationId={translationSuccess}
-        cdnBaseUrl={getConfiguredCdnBaseUrlSync()}
+        mirrorBaseUrl={getConfiguredMirrorBaseUrlSync()}
         deeplApiKey={config.deepl?.apiKey?.trim() ?? ""}
         deeplApiUrl={config.deepl?.apiUrl?.trim() ?? ""}
         initialAllowPublicReads={config.translation?.allowPublicReads === true}

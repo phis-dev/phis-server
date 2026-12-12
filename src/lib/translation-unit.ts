@@ -281,7 +281,7 @@ function logProviderFallback(input: {
  *
  * The token belongs to that shape rather than being an addition to it. `guardApiV1` refuses a request
  * carrying no token at all, and `api.publicToken` is what a mirror recognises a public read by -- so an
- * installation with a `cdnBaseUrl` and no `api.phisCdnPublicToken` is answered 403 for every batch and
+ * installation with a `mirrorBaseUrl` and no `api.phisCdnPublicToken` is answered 403 for every batch and
  * reads it as "the CDN does not hold these". This call went out without one for a while, which made
  * `cdn+deepl` a slower `deepl` and nothing more. The operator's CDN check sends the same token.
  *
@@ -300,7 +300,7 @@ async function requestCdnTranslations(input: {
   sourceLocale?: string;
   format: PhisTranslationUnitFormat;
 }): Promise<string[] | null> {
-  const baseUrl = (getPhisConfigSync().translation?.cdnBaseUrl?.trim() || "").replace(/\/+$/, "");
+  const baseUrl = (getPhisConfigSync().translation?.mirrorBaseUrl?.trim() || "").replace(/\/+$/, "");
   if (!baseUrl) {
     return null;
   }

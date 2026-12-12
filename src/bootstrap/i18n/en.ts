@@ -48,7 +48,7 @@ export const bootstrapEn = {
   translationAiLinkHref: "https://www.deepl.com/pro/change-plan#api",
   translationCdnLabel: "CDN, then DeepL",
   translationCdnDescription:
-    "Ask cdn.phis.dev for the platform's own messages first and DeepL for the rest. A DeepL key is optional: without one the interface is still translated, and only site content and conversation messages are not.",
+    "Ask api.phis.dev for the platform's own messages first and DeepL for the rest. A DeepL key is optional: without one the interface is still translated, and only site content and conversation messages are not.",
   translationAddonLabel: "Translation add-on",
   translationAddonDescription:
     "Hand translation to the service provider an add-on supplies and the operator selects. What it talks to is the provider's own business.",
@@ -205,7 +205,7 @@ export const bootstrapEn = {
       summary:
         "Choose how phis should handle UI translations and multilingual site support.",
       description:
-        "Pick one translation strategy before the first site is configured. DeepL needs credentials, CDN mode depends on cdn.phis.dev, custom mode forwards to your own endpoint, and English-only keeps the UI in English while multilingual sites must be translated manually.",
+        "Pick one translation strategy before the first site is configured. DeepL needs credentials, mirror mode depends on api.phis.dev, custom mode forwards to your own endpoint, and English-only keeps the UI in English while multilingual sites must be translated manually.",
       actions: [
         "DeepL with API key and endpoint.",
         "CDN-based translation for UI only.",

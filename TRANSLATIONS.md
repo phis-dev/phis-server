@@ -228,7 +228,7 @@ installation that has worded its own global messages picks `deepl` to keep them.
 **The CDN is asked with a token, because it is our own route on somebody else's installation.** The
 request is the public form of `/api/v1/tr`: `api.phisCdnPublicToken` in `x-phis-token`, no Site header,
 global messages only. A mirror refuses a request that carries no token at all, so an installation with a
-`translation.cdnBaseUrl` and no token is answered `403` for every batch -- which the step reads as "not
+`translation.mirrorBaseUrl` and no token is answered `403` for every batch -- which the step reads as "not
 held there" and falls through, quietly turning `cdn+deepl` into `deepl`. The operator's CDN check sends
 the same token and reports the refusal.
 
@@ -327,9 +327,11 @@ activated before Core resolves its factory, and it declares what it supports on 
 
 ### How a mirror is served
 
+**A mirror lives on the API host, not the CDN's.** The CDN's host is a pure, immutable file host; the mirror's two doors are dynamic and are published under the API host (`phis api nginx`, [docs/INSTALL.md](./docs/INSTALL.md), "API host"), `https://api.phis.dev` by default.
+
 **A mirror is a deployment, not a feature.** Nothing in this codebase makes an installation a CDN. A
 mirror is an ordinary phis-server that a reverse proxy publishes under a host name of its own, with two
-paths reachable and nothing else, which is why `translation.cdnBaseUrl` names a *server* address. The
+paths reachable and nothing else, which is why `translation.mirrorBaseUrl` names a *server* address. The
 installation behind it is ordinary in every other respect, and its own mode is not `cdn+deepl`: a mirror
 pointed at itself would ask over HTTP for what it had just failed to find in its own tables.
 

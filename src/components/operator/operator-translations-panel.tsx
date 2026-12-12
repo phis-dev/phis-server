@@ -114,7 +114,7 @@ export function OperatorTranslationsPanel({
   validationError,
   successMessage,
   successNotificationId,
-  cdnBaseUrl,
+  mirrorBaseUrl,
   deeplApiKey,
   deeplApiUrl,
   initialAllowPublicReads,
@@ -134,7 +134,7 @@ export function OperatorTranslationsPanel({
   validationError: string | null;
   successMessage: string | null;
   successNotificationId: string | null;
-  cdnBaseUrl: string;
+  mirrorBaseUrl: string;
   deeplApiKey: string;
   deeplApiUrl: string;
   initialAllowPublicReads: boolean;
@@ -378,7 +378,7 @@ export function OperatorTranslationsPanel({
                           <input
                             className="ui_input"
                             type="url"
-                            value={cdnBaseUrl}
+                            value={mirrorBaseUrl}
                             readOnly
                           />
                         </div>

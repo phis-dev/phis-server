@@ -211,13 +211,6 @@ export function namePhisCdnUploadStatus(status: number): PhisCdnUploadStatus {
 /** The most files one read returns; `cdn:v1` caps `limit` here. */
 export const PHIS_CDN_LIST_LIMIT = 500;
 
-/*
- * The first segment `api` is refused, because the CDN's host may share its name with a translation
- * mirror whose two doors are `/api/v1/tr` and `/api/v1/locales` (cdn.phis.dev does). A file under those
- * paths could never be reached, and refusing the whole segment keeps the rule one word long.
- */
-const RESERVED_NAMES = new Set(["api"]);
-
 export type PhisCdnKeyParts = { key: string; name: string; version: string; fileName: string };
 
 /** Whether each segment holds its own pattern: the version may carry a colon, name and file name may not. */
@@ -247,9 +240,6 @@ export function explainPhisCdnKeyRefusal(name: string, version: string, fileName
     if (typeof segment !== "string" || !pattern.test(segment)) {
       return `${label} "${String(segment)}" is not a CDN key segment: ${allowed}, not starting with a dot, tilde or colon, at most 200.`;
     }
-  }
-  if (RESERVED_NAMES.has(name.toLowerCase())) {
-    return `--name "${name}" is reserved: the CDN host may serve /api/ for something else.`;
   }
   return null;
 }

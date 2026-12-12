@@ -49,7 +49,7 @@ import { resolvePhiStorageAdapter, type StorageSecretReader } from "./storage.mt
  * See GROUPS_AND_STORAGE.md, "A Site's CDN".
  */
 
-type FlagMap = Map<string, string | boolean>;
+export type FlagMap = Map<string, string | boolean>;
 
 export type PhisCdnCommandDeps = {
   root: string;
@@ -61,20 +61,20 @@ export type PhisCdnCommandDeps = {
   progress?: (line: string) => void;
 };
 
-const NGINX_ACME_WEBROOT = "/var/www/phis-acme";
+export const NGINX_ACME_WEBROOT = "/var/www/phis-acme";
 
-function optional(flags: FlagMap, key: string) {
+export function optional(flags: FlagMap, key: string) {
   const value = flags.get(key);
   return typeof value === "string" && value.trim() ? value.trim() : undefined;
 }
 
-function required(flags: FlagMap, key: string) {
+export function required(flags: FlagMap, key: string) {
   const value = optional(flags, key);
   if (!value) throw new Error(`Missing --${key}.`);
   return value;
 }
 
-async function requireSite(pool: Pool, flags: FlagMap) {
+export async function requireSite(pool: Pool, flags: FlagMap) {
   const siteKey = required(flags, "site").toLowerCase();
   const { rows } = await pool.query<{ id: number; key: string }>(`SELECT id, key FROM phis.sites WHERE key = $1`, [siteKey]);
   if (!rows[0]) throw new Error(`Site ${siteKey} does not exist.`);
@@ -383,7 +383,7 @@ export function renderPhisCdnNginxConfig(input: { host: string; upstream: string
   return `${lines.join("\n")}\n`;
 }
 
-function readUpstream(flags: FlagMap) {
+export function readUpstream(flags: FlagMap) {
   const upstream = required(flags, "upstream");
   let url: URL;
   try {
@@ -396,7 +396,7 @@ function readUpstream(flags: FlagMap) {
   return url.origin;
 }
 
-function writeNginx(host: string, content: string) {
+export function writeNginx(host: string, content: string) {
   if (process.platform === "win32") {
     throw new Error(describePhiLinuxOnly("Writing the CDN's nginx site (--write)"));
   }

@@ -1367,6 +1367,30 @@ redirect. Without `--write` the file is printed; with it, it is written to
 `phis cdn nginx --write` for the plain host, a certificate with `certbot certonly --webroot`, then the HTTPS
 file. DNS must point here first.
 
+## api
+
+The API host of a Site: one name per Site (for example `api.example.com` for Site `acme`) under which the
+dynamic public endpoints are reachable, apart from the CDN's host, which stays a pure file host. Both commands
+are modelled on `phis cdn nginx` and `phis cdn tls`.
+
+### `phis api nginx --site <site key> --host <api host> --upstream <site origin> [--core <core origin>] [--tls] [--write]`
+
+The server block for `--host`. It publishes an allowlist and answers `404` for every other path:
+`/api/hooks/` and `/api/addons/` go to `--upstream`, the Site's own origin (Core resolves the Site from the
+`x-phis-site-key` header the Site's proxy sets), and the exact paths `/api/v1/tr` and `/api/v1/locales`, the
+translation mirror, go to `--core`, the Core's origin (default `http://127.0.0.1:<PORT>` of the stage, 5301
+for the package). `Host`, `X-Forwarded-Host`, `X-Forwarded-Proto` and `X-Forwarded-For` are passed; an incoming
+`Authorization` and every `x-phis-*` header the Site's proxy sets are blanked first. No cache rules are added: the
+responses set their own headers. Request bodies are capped at 1 MiB. Port 80 answers certbot's challenge from
+`/var/www/phis-acme`; `--tls` adds the 443 host with the Let's Encrypt paths and turns port 80 into a redirect.
+Without `--write` the file is printed; with it, it is written to `/etc/nginx/sites-available/<host>.conf`,
+linked, checked with `nginx -t` and reloaded. It is not recorded in `phis-proxy.json`.
+
+### `phis api tls --site <site key> --host <api host> --upstream <site origin> [--core <core origin>] [--email <email>]`
+
+`phis api nginx --write` for the plain host, a certificate with `certbot certonly --webroot`, then the HTTPS
+file. DNS must point here first.
+
 ## secret
 
 Secrets are stored encrypted in `phis.server_secrets` with `secrets.encryptionKey`. A reference is

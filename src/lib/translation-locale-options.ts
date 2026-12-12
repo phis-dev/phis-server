@@ -104,8 +104,8 @@ export function getConfiguredTranslationSupportedLocalesSync() {
   );
 }
 
-export function getConfiguredCdnBaseUrlSync() {
-  return getPhisConfigSync().translation?.cdnBaseUrl?.trim() || "https://cdn.phis.dev";
+export function getConfiguredMirrorBaseUrlSync() {
+  return getPhisConfigSync().translation?.mirrorBaseUrl?.trim() || "https://api.phis.dev";
 }
 
 function coerceConfiguredLocales(
@@ -141,11 +141,11 @@ function getStaticLocaleCatalogOptions() {
 async function fetchCdnLocaleOptions() {
   const config = getPhisConfigSync();
   const token = config.api?.phisCdnPublicToken?.trim();
-  const cdnBaseUrl = getConfiguredCdnBaseUrlSync().replace(/\/+$/, "");
+  const mirrorBaseUrl = getConfiguredMirrorBaseUrlSync().replace(/\/+$/, "");
   const { signal, clear } = createTimeoutSignal(1500);
 
   try {
-    const response = await fetch(`${cdnBaseUrl}/api/v1/locales`, {
+    const response = await fetch(`${mirrorBaseUrl}/api/v1/locales`, {
       method: "GET",
       headers: token ? { [PHIS_TOKEN_HEADER]: token } : {},
       cache: "no-store",

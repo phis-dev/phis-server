@@ -28,7 +28,7 @@ import { isPhiSecretReference } from "@/lib/secrets/reference";
 import { PHIS_TOKEN_HEADER } from "@/lib/constants/http-headers";
 import { PHIS_TRANSLATION_WRITE_WINDOW_MAX_MS } from "@/lib/translation-write-mode";
 import {
-  getConfiguredCdnBaseUrlSync,
+  getConfiguredMirrorBaseUrlSync,
   getConfiguredTranslationSupportedLocalesSync,
   normalizeTranslationMode,
   resolveTranslationLocaleSourceState,
@@ -84,7 +84,7 @@ async function verifyDeepLMode(input: { apiKey: string; apiUrl: string }) {
 async function verifyCdnMode() {
   const mergedConfig = readMergedPhiConfigSync();
   const token = mergedConfig.api?.phisCdnPublicToken?.trim();
-  const url = `${getConfiguredCdnBaseUrlSync().replace(/\/+$/, "")}/api/v1/locales`;
+  const url = `${getConfiguredMirrorBaseUrlSync().replace(/\/+$/, "")}/api/v1/locales`;
   const { signal, clear } = createTimeoutSignal(2000);
 
   try {

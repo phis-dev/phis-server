@@ -35,8 +35,8 @@ describe("CDN keys", () => {
     expect(readPhisCdnKey("a/1/with space")).toBeNull();
   });
 
-  it("refuses the reserved name and bad segments with the flag that carried them", () => {
-    expect(() => buildPhisCdnKey("api", "v1", "tr")).toThrow(/reserved/u);
+  it("refuses bad segments with the flag that carried them", () => {
+    expect(buildPhisCdnKey("api", "v1", "tr").key).toBe("api/v1/tr");
     expect(() => buildPhisCdnKey("ok", "../1", "x.bin")).toThrow(/--version/u);
     expect(buildPhisCdnKey("whisper", "3.1+cpu", "model.bin").key).toBe("whisper/3.1+cpu/model.bin");
   });

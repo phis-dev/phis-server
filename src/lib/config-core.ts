@@ -235,7 +235,7 @@ export type PhisConfig = {
      * machine has nothing to authenticate with.
      */
     secretReference?: string;
-    cdnBaseUrl?: string;
+    mirrorBaseUrl?: string;
     supportedLocales?: string[];
     allowedLocales?: string[];
     allowPublicWrites?: boolean;
@@ -296,7 +296,7 @@ export const DEFAULT_CONFIG: PhisConfig = {
   translation: {
     sourceLocale: "en",
     mode: "none",
-    cdnBaseUrl: "https://cdn.phis.dev",
+    mirrorBaseUrl: "https://api.phis.dev",
     supportedLocales: ["en"],
     allowedLocales: ["en"],
     allowPublicWrites: false,

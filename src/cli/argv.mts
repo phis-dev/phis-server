@@ -171,6 +171,8 @@ export const PHIS_COMMAND_FLAGS: Record<string, FlagSpec> = {
   "cdn check": { site: S, adopt: B },
   "cdn nginx": { site: S, upstream: S, tls: B, write: B },
   "cdn tls": { site: S, upstream: S, email: S },
+  "api nginx": { site: S, host: S, upstream: S, core: S, tls: B, write: B },
+  "api tls": { site: S, host: S, upstream: S, core: S, email: S },
 
   "payment profile list": { site: S },
   "payment profile add": { site: S, file: S },

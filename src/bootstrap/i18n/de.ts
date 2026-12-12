@@ -48,7 +48,7 @@ export const bootstrapDe = {
   translationAiLinkHref: "https://www.deepl.com/pro/change-plan#api",
   translationCdnLabel: "CDN, dann DeepL",
   translationCdnDescription:
-    "Die Texte der Plattform zuerst bei cdn.phis.dev anfragen, den Rest bei DeepL. Ein DeepL-Schlüssel ist optional: ohne ihn wird die Oberfläche trotzdem übersetzt, nur Site-Inhalte und Konversationsnachrichten nicht.",
+    "Die Texte der Plattform zuerst bei api.phis.dev anfragen, den Rest bei DeepL. Ein DeepL-Schlüssel ist optional: ohne ihn wird die Oberfläche trotzdem übersetzt, nur Site-Inhalte und Konversationsnachrichten nicht.",
   translationAddonLabel: "Übersetzungs-Add-on",
   translationAddonDescription:
     "Die Übersetzung übernimmt der Service-Anbieter, den ein Add-on liefert und der Operator auswählt. Womit er arbeitet, ist seine Sache.",
@@ -205,7 +205,7 @@ export const bootstrapDe = {
       summary:
         "Festlegen, wie phis UI-Übersetzungen und mehrsprachige Site-Unterstützung behandeln soll.",
       description:
-        "Vor der ersten Site muss ein Übersetzungsmodus gewählt werden. DeepL braucht Zugangsdaten, CDN-Modus hängt von cdn.phis.dev ab, der Custom-Modus leitet an einen eigenen Endpoint weiter, und bei Englisch-only bleibt die UI englisch, während mehrsprachige Sites manuell übersetzt werden müssen.",
+        "Vor der ersten Site muss ein Übersetzungsmodus gewählt werden. DeepL braucht Zugangsdaten, Mirror-Modus hängt von api.phis.dev ab, der Custom-Modus leitet an einen eigenen Endpoint weiter, und bei Englisch-only bleibt die UI englisch, während mehrsprachige Sites manuell übersetzt werden müssen.",
       actions: [
         "DeepL mit API-Key und Endpunkt.",
         "CDN-basierte Translation nur für die UI.",

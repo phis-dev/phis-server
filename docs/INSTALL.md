@@ -634,9 +634,31 @@ Both commands write the whole file again: change their flags rather than the fil
 `proxy tls` put that domain on HTTPS behind that web server, else as plain HTTP. Plain HTTP over a TLS proxy
 takes `phis proxy config <apache|nginx> --domain <host> --write` without `--tls`.
 
+### API host
+
+A Site's dynamic public endpoints -- webhooks (`/api/hooks/`), Add-on routes (`/api/addons/`) and, on the
+installation that serves one, the translation mirror (`/api/v1/tr`, `/api/v1/locales`) -- are published under
+a host of their own, one per Site, so the CDN's host stays a pure file host that never proxies the application.
+Anything else on this host answers `404`.
+
+1. DNS: an A and AAAA record for the host (`api.example.com`) pointing at this machine.
+2. Write the plain file and get the certificate, then the HTTPS file, in one step:
+
+```sh
+phis api tls --site acme --host api.example.com --upstream http://127.0.0.1:53001 --email ops@example.com
+```
+
+   `--upstream` is the Site's origin (what its web-server block proxies to); `--core` is the Core's origin and
+   defaults to the stage's own port. `phis api nginx --site acme --host api.example.com --upstream <origin> [--tls]`
+   prints the file, and with `--write` places it. Both write the whole file again: change the flags, not the file.
+3. Point readers at it: other installations read translations with `translation.mirrorBaseUrl`
+   (default `https://api.phis.dev`).
+
+[`phis api` in the CLI reference](./CLI.md#api) lists the flags.
+
 ### A translation mirror
 
-An installation that other installations read global translations from -- `translation.cdnBaseUrl` on
+A mirror is published under the API host above (`phis api nginx`), which carries the two doors already. An installation that other installations read global translations from -- `translation.mirrorBaseUrl` on
 their side, `cdn+deepl` as their mode -- is published differently from a Site or an operator host. It
 needs `api.publicToken` set and `translation.allowPublicReads` on, and its host name answers two paths
 and nothing else:
@@ -644,7 +666,7 @@ and nothing else:
 ```nginx
 server {
     listen 443 ssl;
-    server_name cdn.example.test;
+    server_name api.example.test;
 
     # certificates, HSTS
 

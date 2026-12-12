@@ -213,6 +213,7 @@ import {
   useStorageProfile,
   setStorageProfileEnabled,
 } from "./storage.mts";
+import { runPhisApiCommand } from "./api-host.mts";
 import { prunePhisCdnUploadsForCli, runPhisCdnCommand } from "./cdn.mts";
 import { ensurePhisSiteIdentityWithDb, rotatePhisSiteIdentityWithDb } from "../db/site-identity.mts";
 import { PHI_MEDIA_STORAGE_LIFECYCLE_DAYS } from "../lib/media-storage-policies-core.ts";
@@ -536,6 +537,8 @@ Usage:
   phis cdn check    --site <site key> [--adopt]
   phis cdn nginx    --site <site key> --upstream <origin> [--tls] [--write]
   phis cdn tls      --site <site key> --upstream <origin> [--email <email>]
+  phis api nginx    --site <site key> --host <api host> --upstream <site origin> [--core <origin>] [--tls] [--write]
+  phis api tls      --site <site key> --host <api host> --upstream <site origin> [--core <origin>] [--email <email>]
 
   phis payment profile list   --site <site key>
   phis payment profile add    --site <site key> --file <profile.json>
@@ -4029,6 +4032,21 @@ async function main() {
     const result = await runPhisEntitlementCommand(configRoot, getPool(), [command ?? "", ...remaining], flags);
     if (json) printJson({ ok: true, action: `entitlement.${[command, ...remaining].filter(Boolean).join(".")}`, ...result.data });
     else for (const line of result.lines) console.log(line);
+    return;
+  }
+
+  if (group === "api") {
+    const result = await runPhisApiCommand({ root: configRoot, pool: getPool() }, command, flags);
+    if (json) {
+      printJson(result);
+      return;
+    }
+    if (result.action === "api.nginx") {
+      if (!result.written) process.stdout.write(result.content);
+      else console.log(`Wrote ${result.written.path} for ${result.host} and reloaded nginx.`);
+    } else {
+      console.log(`Obtained a certificate for ${result.host} and wrote ${result.written.path}.`);
+    }
     return;
   }
 

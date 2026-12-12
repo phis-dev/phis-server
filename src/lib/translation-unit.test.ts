@@ -43,7 +43,7 @@ describe("the CDN step of cdn+deepl", () => {
   beforeEach(() => {
     vi.clearAllMocks();
     configure({
-      translation: { mode: "cdn+deepl", cdnBaseUrl: "https://cdn.phis.dev/" },
+      translation: { mode: "cdn+deepl", mirrorBaseUrl: "https://api.phis.dev/" },
       api: { phisCdnPublicToken: "public-token" },
     });
   });
@@ -63,13 +63,13 @@ describe("the CDN step of cdn+deepl", () => {
 
     expect(fetchMock).toHaveBeenCalledTimes(1);
     const [url, init] = fetchMock.mock.calls[0] as unknown as [string, RequestInit];
-    expect(url).toBe("https://cdn.phis.dev/api/v1/tr");
+    expect(url).toBe("https://api.phis.dev/api/v1/tr");
     expect(init.headers).toMatchObject({ "x-phis-token": "public-token" });
     expect(init.headers).not.toHaveProperty("x-phis-site-key");
   });
 
   it("asks without a token where none is configured, and takes the refusal as no answer", async () => {
-    configure({ translation: { mode: "cdn+deepl", cdnBaseUrl: "https://cdn.phis.dev" } });
+    configure({ translation: { mode: "cdn+deepl", mirrorBaseUrl: "https://api.phis.dev" } });
     const fetchMock = answerWith({ error: "Forbidden." }, false);
 
     // No DeepL key behind the step, so a refused CDN leaves an installation that translates nothing.
