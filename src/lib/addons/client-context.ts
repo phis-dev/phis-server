@@ -100,18 +100,17 @@ function readLanguages(header: string | null) {
 /**
  * The client of a request, limited to the fields an Add-on's manifest asked for (`requestContext`).
  *
- * Null where `readPhiClientIp` has no verified address -- no trusted proxy, a chain shorter than the hops
- * claimed -- because then the headers are not a visitor's: a Site rendering a page calls Core with its own
- * User-Agent, and that must never pass for a visitor's. The address is only ever the one counted from the
- * right through the trusted proxies. Nothing is stored. `GlobalPrivacyControl` is delivered whatever was
+ * The address is not part of it: that is `clientIp`. Null where `readPhiClientIp` has no verified address --
+ * no trusted proxy, a chain shorter than the hops claimed -- because then the headers are not known to be a
+ * visitor's: a Site rendering a page calls Core with its own User-Agent and no forwarding header, and that
+ * must never pass for a visitor's. Nothing is stored. `GlobalPrivacyControl` is delivered whatever was
  * asked, as it protects the visitor.
  */
 export function readPhisAddonClient(
   request: { headers: Headers },
   fields: readonly PhisClientField[],
 ): PhisAddonClient | null {
-  const ip = readPhiClientIp(request);
-  if (ip === null) return null;
+  if (readPhiClientIp(request) === null) return null;
 
   const wants = (field: PhisClientField) => fields.includes(field);
   const headers = request.headers;
@@ -128,7 +127,6 @@ export function readPhisAddonClient(
   }
 
   return {
-    ip: wants("ip") ? ip : null,
     userAgent: wants("userAgent") && userAgent ? userAgent : null,
     platform,
     languages: wants("languages") ? readLanguages(headers.get("accept-language")) : [],

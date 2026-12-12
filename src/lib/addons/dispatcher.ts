@@ -33,6 +33,7 @@ import { resolveRequestLocale } from "@/lib/locale";
 import { getOperatorSessionFromRequest } from "@/lib/operator-auth";
 import { checkRateLimit, getClientIp } from "@/lib/rate-limit";
 import { readPhisAddonClient, withoutPhisClientHeaders } from "@/lib/addons/client-context";
+import { readPhiClientIp } from "@/lib/helpers/request";
 import { requireSiteFromRequest } from "@/lib/site-context";
 
 const DEFAULT_API_BODY_LIMIT_BYTES = 1024 * 1024;
@@ -666,11 +667,17 @@ async function dispatchAddonRequest(
         // The reader's language, as Core's own reads resolve it, for what the handler answers in it.
         locale: resolveRequestLocale(request.headers),
         /*
-         * The client as Core verified it, limited to what the manifest asked for (`requestContext`): the
-         * address counted from the right through the trusted proxies (`readPhiClientIp`), never a header the
-         * visitor writes. A hook gets it as well -- the Site's door puts a browser behind one, as a download
-         * does -- and where a provider's server delivers it, the data is that server's. The headers above
-         * went without the ones that speak of the client; this is the way to them.
+         * The visitor's address as Core reads it for rate limits and sessions (`readPhiClientIp`): the
+         * forwarding header counted from the right through the trusted proxy hops (`TRUST_PROXY`), never
+         * its first entry, which a visitor writes. A hook has no visitor behind it -- a provider's server
+         * delivers it -- so it is told none.
+         */
+        clientIp: kind === "api" ? readPhiClientIp(request) : null,
+        /*
+         * The rest of the client, limited to what the manifest asked for (`requestContext`). A hook gets it
+         * as well -- the Site's door puts a browser behind one, as a download does -- and where a provider's
+         * server delivers it, the data is that server's. The headers above went without the ones that speak
+         * of the client; this is the way to them.
          */
         client: readPhisAddonClient(request, entry.manifest.requestContext ?? []),
         // Built here, per request, so the Site and actor above are the ones closed over. A capability

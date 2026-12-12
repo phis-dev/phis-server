@@ -35,7 +35,7 @@ beforeEach(() => {
   mocks.actor.mockResolvedValue(actorWith(PhiBaseRole.Admin));
   mocks.installed = {
     "@acme/releases": { manifest: { name: "Releases", requestContext: ["userAgent", "platform"] } },
-    "@acme/off": { manifest: { name: "Off", requestContext: ["ip"] } },
+    "@acme/off": { manifest: { name: "Off", requestContext: ["languages"] } },
     "@acme/none": { manifest: { name: "None" } },
   };
   mocks.states.mockResolvedValue(new Map([

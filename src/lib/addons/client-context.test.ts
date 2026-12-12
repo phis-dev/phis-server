@@ -6,29 +6,26 @@ vi.mock("server-only", () => ({}));
 
 import { isPhisClientHeader, readPhisAddonClient, withoutPhisClientHeaders } from "./client-context";
 
-const ALL: PhisClientField[] = ["ip", "userAgent", "platform", "languages"];
+const ALL: PhisClientField[] = ["userAgent", "platform", "languages"];
 const read = (headers: Record<string, string>, fields: PhisClientField[] = ALL) =>
   readPhisAddonClient({ headers: new Headers(headers) }, fields);
 
 afterEach(() => { vi.unstubAllEnvs(); });
 
 describe("the client of a request", () => {
-  it("counts the address from the right, so an invented left entry does not count", () => {
-    vi.stubEnv("TRUST_PROXY", "1");
-    expect(read({ "x-forwarded-for": "6.6.6.6, 203.0.113.9" })?.ip).toBe("203.0.113.9");
-  });
-
-  it("is null without a trusted proxy and with a chain shorter than the hops", () => {
+  it("is null without a trusted proxy, with a chain shorter than the hops, and without a forwarded address", () => {
     vi.stubEnv("TRUST_PROXY", "0");
     expect(read({ "x-forwarded-for": "203.0.113.9", "user-agent": "x" })).toBeNull();
     vi.stubEnv("TRUST_PROXY", "2");
     expect(read({ "x-forwarded-for": "203.0.113.9", "user-agent": "x" })).toBeNull();
+    vi.stubEnv("TRUST_PROXY", "1");
+    expect(read({ "user-agent": "Next.js Site" })).toBeNull();
   });
 
-  it("falls back to X-Real-IP only where there is no list", () => {
-    vi.stubEnv("TRUST_PROXY", "1");
-    expect(read({ "x-real-ip": "198.51.100.4" })?.ip).toBe("198.51.100.4");
-    expect(read({ "x-real-ip": "198.51.100.4", "x-forwarded-for": "203.0.113.9" })?.ip).toBe("203.0.113.9");
+  it("takes the verified address from the right, so an invented left entry does not open it", () => {
+    vi.stubEnv("TRUST_PROXY", "2");
+    expect(read({ "x-forwarded-for": "6.6.6.6, 203.0.113.9", "user-agent": "x" })?.userAgent).toBe("x");
+    expect(read({ "x-forwarded-for": "203.0.113.9", "user-agent": "x" })).toBeNull();
   });
 
   it("cuts the User-Agent at 512 characters", () => {
@@ -64,7 +61,7 @@ describe("the client of a request", () => {
     expect(read({ ...base, "sec-ch-ua-mobile": "?1" })?.flags).toBe(PhisClientFlag.Mobile);
     expect(read({ ...base, "user-agent": "Mozilla/5.0 (Android) Mobile Safari" })?.flags).toBe(PhisClientFlag.Mobile);
     expect(read({ ...base, "user-agent": "Mozilla/5.0 (Android) Mobile Safari", "sec-ch-ua-mobile": "?0" })?.flags).toBe(0);
-    expect(read({ ...base, "sec-ch-ua-mobile": "?1" }, ["ip"])?.flags).toBe(0);
+    expect(read({ ...base, "sec-ch-ua-mobile": "?1" }, ["userAgent"])?.flags).toBe(0);
   });
 
   it("orders the languages by weight, drops q=0 and *, keeps the region, and stops at 8", () => {
@@ -81,7 +78,7 @@ describe("the client of a request", () => {
     vi.stubEnv("TRUST_PROXY", "1");
     expect(read({
       "x-forwarded-for": "203.0.113.9", "user-agent": "Mozilla/5.0 (Windows NT 10.0)", "accept-language": "de", "sec-gpc": "1",
-    }, [])).toEqual({ ip: null, userAgent: null, platform: null, languages: [], flags: PhisClientFlag.GlobalPrivacyControl });
+    }, [])).toEqual({ userAgent: null, platform: null, languages: [], flags: PhisClientFlag.GlobalPrivacyControl });
     expect(read({ "x-forwarded-for": "203.0.113.9", "sec-gpc": "0" }, [])?.flags).toBe(0);
   });
 });

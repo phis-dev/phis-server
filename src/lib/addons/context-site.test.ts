@@ -12,20 +12,20 @@ vi.mock("server-only", () => ({}));
 
 const state = vi.hoisted(() => ({
   site: null as null | Record<string, unknown>,
-  seen: [] as Array<{ kind: string; site: unknown; client?: unknown; headers?: Headers }>,
+  seen: [] as Array<{ kind: string; site: unknown; clientIp?: unknown; client?: unknown; headers?: Headers }>,
 }));
 const entry = vi.hoisted(() => {
   const manifest = {
     addonId: "@acme/days",
     requiredCoreCapabilities: [],
-    requestContext: ["ip", "userAgent", "platform", "languages"],
+    requestContext: ["userAgent", "platform", "languages"],
     apiRoutes: [{ id: "day", method: "GET", path: "day", handler: "day", auth: "internal", siteScoped: true }],
     hooks: [{ id: "ping", method: "POST", path: "ping", handler: "ping", bodyLimitBytes: 1024, rateLimitClass: "hook", timeoutMs: 5_000, siteScoped: true }],
     jobs: [],
     commands: [{ id: "day.show", handler: "showDay", description: "Shows the Site's day.", area: "app" }],
   };
-  const respond = (kind: string) => (context: { site: unknown; client: unknown; headers: Headers }) => {
-    state.seen.push({ kind, site: context.site, client: context.client, headers: context.headers });
+  const respond = (kind: string) => (context: { site: unknown; clientIp: unknown; client: unknown; headers: Headers }) => {
+    state.seen.push({ kind, site: context.site, clientIp: context.clientIp, client: context.client, headers: context.headers });
     return Response.json({ ok: true });
   };
   const phisAddon = {
@@ -125,21 +125,21 @@ describe("the client on a request and a hook", () => {
     "stripe-signature": "t=1,v1=abc",
   };
 
-  it("hands routes and hooks the client counted from the right through the trusted hops, never the first entry", async () => {
+  it("hands routes the address and routes and hooks the client, the address counted from the right through the trusted hops, never the first entry", async () => {
     vi.stubEnv("TRUST_PROXY", "1");
     await dispatchPhisAddonRequest(new NextRequest("http://localhost/api/addons/acme/days/day", { method: "GET", headers: visitor }), "api",
       { scope: "acme", name: "days", path: ["day"] });
     const expected = {
-      ip: "203.0.113.9",
       userAgent: visitor["user-agent"],
       platform: "windows",
       languages: ["de-CH", "en"],
       flags: PhisClientFlag.GlobalPrivacyControl,
     };
-    expect(state.seen.at(-1)).toMatchObject({ kind: "request", client: expected });
+    expect(state.seen.at(-1)).toMatchObject({ kind: "request", clientIp: "203.0.113.9", client: expected });
     await dispatchPhisAddonRequest(new NextRequest("http://localhost/api/hooks/acme/days/ping", { method: "POST", headers: visitor, body: "{}" }), "hook",
       { scope: "acme", name: "days", path: ["ping"] });
-    expect(state.seen.at(-1)).toMatchObject({ kind: "hook", client: expected });
+    // A hook has no visitor to name an address for, yet the Site's door puts a browser behind it.
+    expect(state.seen.at(-1)).toMatchObject({ kind: "hook", clientIp: null, client: expected });
   });
 
   it("withholds the headers that speak of the client and keeps the others", async () => {
@@ -157,11 +157,11 @@ describe("the client on a request and a hook", () => {
     vi.stubEnv("TRUST_PROXY", "0");
     await dispatchPhisAddonRequest(new NextRequest("http://localhost/api/addons/acme/days/day", { method: "GET", headers: visitor }), "api",
       { scope: "acme", name: "days", path: ["day"] });
-    expect(state.seen.at(-1)).toMatchObject({ kind: "request", client: null });
+    expect(state.seen.at(-1)).toMatchObject({ kind: "request", clientIp: null, client: null });
     // A Site rendering a page calls Core with its own User-Agent and no forwarding header.
     vi.stubEnv("TRUST_PROXY", "1");
     await dispatchPhisAddonRequest(new NextRequest("http://localhost/api/addons/acme/days/day", { method: "GET",
       headers: { "x-phis-site-key": "days", "user-agent": "Next.js Site" } }), "api", { scope: "acme", name: "days", path: ["day"] });
-    expect(state.seen.at(-1)).toMatchObject({ kind: "request", client: null });
+    expect(state.seen.at(-1)).toMatchObject({ kind: "request", clientIp: null, client: null });
   });
 });
