@@ -232,7 +232,7 @@ describe.skipIf(!configured)("cdn-publish:v1 and the CDN pipeline", () => {
     const body = Buffer.from("x");
     const plain = request("/x.zip", body);
     expect(await importPhisCdnFile(pool, null, plain, caller())).toMatchObject({ ok: false, refusal: "not-configured" });
-    expect(await importPhisCdnFile(pool, target, { ...plain, name: "api" }, caller())).toMatchObject({ refusal: "invalid-key" });
+    expect(await importPhisCdnFile(pool, target, { ...plain, name: ".p" }, caller())).toMatchObject({ refusal: "invalid-key" });
     expect(await importPhisCdnFile(pool, target, { ...plain, fileName: "x:y.zip" }, caller())).toMatchObject({ refusal: "invalid-key" });
     expect(await importPhisCdnFile(pool, target, { ...plain, fileName: "x.html" }, caller())).toMatchObject({ refusal: "content-type-refused" });
     expect(await importPhisCdnFile(pool, target, plain, caller({ maxObjectBytes: 0 }))).toMatchObject({ refusal: "too-large" });
@@ -387,7 +387,7 @@ describe.skipIf(!configured)("cdn-publish:v1 and the CDN pipeline", () => {
   it("refuses a put by the rules of an import, and past 16 MiB or the Site's largest object", async () => {
     const put = { name: "feeds", version: "2026-12-06", fileName: "snapshot.json", body: "{}" };
     expect(await putPhisCdnFile(pool, null, put, caller())).toMatchObject({ ok: false, refusal: "not-configured" });
-    expect(await putPhisCdnFile(pool, target, { ...put, name: "api" }, caller())).toMatchObject({ refusal: "invalid-key" });
+    expect(await putPhisCdnFile(pool, target, { ...put, name: ".p" }, caller())).toMatchObject({ refusal: "invalid-key" });
     expect(await putPhisCdnFile(pool, target, { ...put, fileName: "feed.html" }, caller())).toMatchObject({ refusal: "content-type-refused" });
     expect(await putPhisCdnFile(pool, target, { ...put, fileName: "appcast.json", contentType: "application/rss+xml" }, caller()))
       .toMatchObject({ refusal: "content-type-refused" });
