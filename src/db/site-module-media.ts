@@ -99,6 +99,32 @@ export async function siteModuleMediaReferencesAsset(db: DbQueryable, siteId: nu
   return rows[0]!.referenced;
 }
 
+/** Mapping sources, irrespective of installation state; the caller reads the operator's desired state. */
+export async function listSiteModuleMediaAssetReferences(db: DbQueryable, siteId: number, assetId: number) {
+  const { rows } = await db.query<{ site_key: string; package_name: string; key: string }>(
+    `SELECT s.key AS site_key, m.package_name, m.key FROM phis.site_module_media m
+      JOIN phis.sites s ON s.id = m.site_id WHERE m.site_id = $1 AND m.asset_id = $2
+      ORDER BY m.package_name, m.key`,
+    [siteId, assetId],
+  );
+  return rows.map((row) => ({ siteKey: row.site_key, packageName: row.package_name, key: row.key }));
+}
+
+/** A branch deletion removes every descendant Folder, so every mapped Folder in it must be checked. */
+export async function listSiteModuleMediaFolderBranchReferences(db: DbQueryable, siteId: number, spaceId: number, folderId: number) {
+  const { rows } = await db.query<{ site_key: string; package_name: string; key: string; folder_id: number }>(
+    `WITH RECURSIVE branch AS (
+       SELECT id FROM phis.media_folders WHERE site_id = $1 AND space_id = $2 AND id = $3
+       UNION SELECT f.id FROM phis.media_folders f JOIN branch b ON f.parent_id = b.id
+         WHERE f.site_id = $1 AND f.space_id = $2
+     ) SELECT s.key AS site_key, m.package_name, m.key, m.folder_id
+       FROM phis.site_module_media_folders m JOIN branch b ON b.id = m.folder_id
+       JOIN phis.sites s ON s.id = m.site_id WHERE m.site_id = $1 ORDER BY m.package_name, m.key`,
+    [siteId, spaceId, folderId],
+  );
+  return rows.map((row) => ({ siteKey: row.site_key, packageName: row.package_name, key: row.key, folderId: row.folder_id }));
+}
+
 export async function listSiteModuleMediaFolders(db: DbQueryable, siteId: number) {
   const { rows } = await db.query(
     `SELECT package_name, key, folder_id, flags, updated_at FROM phis.site_module_media_folders

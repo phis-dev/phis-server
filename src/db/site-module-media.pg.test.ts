@@ -1,5 +1,6 @@
-import { afterAll, beforeAll, describe, expect, it, vi } from "vitest";
+import { afterAll, afterEach, beforeAll, describe, expect, it, vi } from "vitest";
 import sharp from "sharp";
+import { NextRequest } from "next/server";
 
 /*
  * The Module media import against the development database: idempotency, repair, the hand binding, the
@@ -9,6 +10,16 @@ import sharp from "sharp";
  */
 
 const stored = vi.hoisted(() => new Map<string, Buffer>());
+const desired = vi.hoisted(() => ({
+  sites: {} as Record<string, { modules: { packageName: string; origin: "local" }[] }>,
+  site: { id: 0, key: "" },
+}));
+vi.mock("@/lib/site-module-desired-state.mts", () => ({ readSiteModuleDesiredState: () => ({ formatVersion: 1, sites: desired.sites }) }));
+vi.mock("@/lib/guards/site-media-api", () => ({
+  requireMediaAssetContext: async () => ({ site: desired.site, session: { userId: null }, error: null }),
+  requireMediaManagementSiteContext: async () => ({ site: desired.site, session: { userId: null }, siteWide: true, error: null }),
+  readRequestedMediaSpaceId: () => null,
+}));
 
 vi.mock("@/lib/api-v1-guard", () => ({ guardApiV1: () => null, getApiV1TokenMode: () => "internal" }));
 vi.mock("@/lib/media-storage", async (importOriginal) => ({
@@ -36,8 +47,9 @@ import { SITE_FLAG_ACTIVE } from "@/lib/site-flags";
 import { PhiMediaFolderFlags, PhisSiteModuleMediaFlag } from "@/lib/constants/media";
 import { getMediaAssetBySiteAndId } from "@/db/media";
 import { buildPhisAddonMediaReleaseCapability } from "@/lib/addons/media-release-capability";
-import { deleteStoredPhiMediaAsset } from "@/lib/media-asset-delete";
 import { collectMediaAssetDeleteReferences } from "@/lib/media-delete-guard";
+import { DELETE as deleteAsset } from "@/app/api/site/media/[id]/route";
+import { DELETE as deleteFolder } from "@/app/api/site/media/folders/[id]/route";
 import {
   bindModuleMedia,
   importModuleMediaFile,
@@ -65,10 +77,14 @@ describe("Module media import against PostgreSQL", () => {
     return { packageName: PKG, key, folderKey: null, alt: `Alt ${key}`, title: null, originalName: `${key}.png`, body, ...extra };
   }
   const assetCount = async (s = site) => Number((await sql<{ n: string }>(`SELECT count(*) n FROM phis.media_assets WHERE site_id = $1`, [s.id]))[0]!.n);
+  const removeAsset = (id: number) => deleteAsset(new NextRequest(`http://phis.test/api/site/media/${id}`, { method: "DELETE" }), { params: Promise.resolve({ id: String(id) }) });
+  const removeFolder = (id: number) => deleteFolder(new NextRequest(`http://phis.test/api/site/media/folders/${id}`, { method: "DELETE" }), { params: Promise.resolve({ id: String(id) }) });
+  const installPackage = () => { desired.sites[site.key] = { modules: [{ packageName: PKG, origin: "local" }] }; };
 
   beforeAll(async () => {
     await dropPhiTestSites();
     site = await createPhiTestSite("modmedia");
+    desired.site = ref(site);
     other = await createPhiTestSite("modmedia-other");
     await sql(`UPDATE phis.sites SET flags = flags | $2 WHERE id = ANY($1)`, [[site.id, other.id], SITE_FLAG_ACTIVE]);
     png = await sharp({ create: { width: 8, height: 6, channels: 3, background: "#ff0000" } }).png().toBuffer();
@@ -79,8 +95,31 @@ describe("Module media import against PostgreSQL", () => {
     await dropPhiTestSites();
     await closePhiTestPool();
   });
+  afterEach(() => { desired.sites = {}; });
 
   describe("folders", () => {
+    it.each([false, true])("guards mapped descendants and direct folders, frees old bindings and removed packages (hand binding: %s)", async (bound) => {
+      const key = `guard-folder-${bound}`;
+      const [parent] = await sql<{ id: number }>(`INSERT INTO phis.media_folders (site_id, space_id, name) VALUES ($1, $2, $3) RETURNING id`, [site.id, site.siteSpaceId, `Parent ${bound}`]);
+      const child = await importModuleMediaFolder(ref(site), { packageName: PKG, key, name: `Child ${bound}`, parentKey: null });
+      await sql(`UPDATE phis.media_folders SET parent_id = $1 WHERE id = $2`, [parent!.id, child.folderId]);
+      if (bound) await bindModuleMedia(ref(site), { packageName: PKG, key, folder: child.folderId! });
+      installPackage();
+      expect((await removeFolder(child.folderId!)).status).toBe(409);
+      const blockedBranch = await removeFolder(parent!.id);
+      expect(blockedBranch.status).toBe(409);
+      expect(await blockedBranch.json()).toMatchObject({ error: "media_folder_in_use", message: expect.stringContaining(`key=${key}`) });
+      expect(await sql(`SELECT id FROM phis.media_folders WHERE id = $1`, [child.folderId])).toHaveLength(1);
+
+      const [replacement] = await sql<{ id: number }>(`INSERT INTO phis.media_folders (site_id, space_id, name) VALUES ($1, $2, $3) RETURNING id`, [site.id, site.siteSpaceId, `Replacement ${bound}`]);
+      await bindModuleMedia(ref(site), { packageName: PKG, key, folder: replacement!.id });
+      expect((await removeFolder(parent!.id)).status).toBe(200);
+      expect(await sql(`SELECT id FROM phis.media_folders WHERE id = $1`, [child.folderId])).toEqual([]);
+      expect((await removeFolder(replacement!.id)).status).toBe(409);
+      delete desired.sites[site.key];
+      expect((await removeFolder(replacement!.id)).status).toBe(200);
+      expect(await sql(`SELECT folder_id FROM phis.site_module_media_folders WHERE site_id = $1 AND key = $2`, [site.id, key])).toEqual([{ folder_id: null }]);
+    });
     it("creates by name under the declared parent, and does nothing the second time", async () => {
       const root = await importModuleMediaFolder(ref(site), { packageName: PKG, key: "root", name: "Acme", parentKey: null });
       expect(root).toMatchObject({ status: "created" });
@@ -135,6 +174,16 @@ describe("Module media import against PostgreSQL", () => {
   });
 
   describe("files", () => {
+    it("frees an old Asset immediately after its installed package name is rebound", async () => {
+      const old = await importModuleMediaFile(ref(site), file("guard-rebind", png));
+      const replacement = await importModuleMediaFile(ref(site), file("guard-replacement", png));
+      installPackage();
+      expect((await removeAsset(old.assetId!)).status).toBe(409);
+      await bindModuleMedia(ref(site), { packageName: PKG, key: "guard-rebind", asset: replacement.assetId! });
+      expect((await removeAsset(old.assetId!)).status).toBe(200);
+      const references = await collectMediaAssetDeleteReferences(site.id, { id: replacement.assetId!, siteId: site.id });
+      expect(references).toContainEqual(expect.objectContaining({ scope: "module", module: { packageName: PKG, key: "guard-rebind" } }));
+    });
     it("writes an ordinary Asset with its folder, texts, digest, size, dimensions and provenance, and books the quota", async () => {
       const folder = await importModuleMediaFolder(ref(site), { packageName: PKG, key: "icons", name: "Icons", parentKey: null });
       const usedBefore = (await readPhiTestSpaceBytes(site.siteSpaceId))!.used;
@@ -208,10 +257,11 @@ describe("Module media import against PostgreSQL", () => {
       expect(row).toEqual({ asset_id: mine!.id, flags: PhisSiteModuleMediaFlag.Bound });
     });
 
-    it.each([false, true])("keeps a package Asset during automatic release (hand binding: %s), permits manual deletion and repairs it", async (bound) => {
+    it.each([false, true])("blocks installed package Asset deletion (hand binding: %s), frees it after removal, and repairs external deletion", async (bound) => {
       const key = bound ? "release-bound" : "release-package";
       const original = await importModuleMediaFile(ref(site), file(key, png));
       if (bound) await bindModuleMedia(ref(site), { packageName: PKG, key, asset: original.assetId! });
+      installPackage();
       const asset = (await getMediaAssetBySiteAndId(site.id, original.assetId!))!;
       const capability = buildPhisAddonMediaReleaseCapability({
         addonId: "@pgtest/pictures", siteId: site.id, siteKey: site.key, actorUserId: null,
@@ -222,9 +272,17 @@ describe("Module media import against PostgreSQL", () => {
       expect(stored.has(asset.storageKey)).toBe(true);
       expect(await readPhiTestSpaceBytes(site.siteSpaceId)).toEqual(usedBefore);
 
-      // Package names do not add a refusal to the manual Media library delete guard.
+      expect(await collectMediaAssetDeleteReferences(site.id, asset)).toEqual([
+        expect.objectContaining({ scope: "module", module: { packageName: PKG, key } }),
+      ]);
+      const blocked = await removeAsset(asset.id);
+      expect(blocked.status).toBe(409);
+      expect(await blocked.json()).toMatchObject({ error: "media_asset_in_use", message: expect.stringContaining(PKG) });
+      delete desired.sites[site.key];
       expect(await collectMediaAssetDeleteReferences(site.id, asset)).toEqual([]);
-      expect(await deleteStoredPhiMediaAsset(asset, site.key)).toBe(true);
+      // Automatic release protects every mapping even after the operator removes the package.
+      expect(await capability.release({ ids: [asset.id] })).toEqual([{ id: asset.id, released: "kept" }]);
+      expect((await removeAsset(asset.id)).status).toBe(200);
       expect(await sql(`SELECT asset_id, flags FROM phis.site_module_media WHERE site_id = $1 AND key = $2`, [site.id, key]))
         .toEqual([{ asset_id: null, flags: bound ? PhisSiteModuleMediaFlag.Bound : 0 }]);
       expect(stored.has(asset.storageKey)).toBe(false);

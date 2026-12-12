@@ -898,14 +898,21 @@ file`, `hand binding`, `missing` or `no longer declared`. Exits `1` when a decla
 Points a declared name at an Asset (`--asset`) or Folder (`--folder`) of the Site Space of the Site, for
 example the pictures that already lie in the library as uploads. Core validates the target; the name must be
 one the package declares. It sets `Bound`, so `sync` leaves the name alone while its target exists and the
-Site follows the binding. Deleting the target ends the binding; the next `sync` restores the package file
+Site follows the binding. If the target disappears externally, the binding ends; the next `sync` restores the package file
 or folder and clears `Bound`.
 `--reset` ends a binding by removing its row, so the next `sync` writes the package's file again; it refuses a
 name that is not bound.
 
 Automatic Add-on `media-release:v1` keeps Assets referenced by any Module media name of the same Site,
-including hand bindings. Manual Media library deletion remains allowed under its existing checks; a
-deleted target is restored from the package on the next `sync`.
+including hand bindings and mappings left after package removal. Manual Media library deletion refuses
+an Asset while a same-Site mapping names it and that package remains in the Site's CLI desired state
+(`config/phis-modules.json`). The refusal names the package and key. Folder deletion applies the same
+installed-package rule to the entire branch, including mapped descendants. Rebind the name to another
+Asset/Folder, or remove the package with `phis module del`, before deleting; a removed package's leftover
+mapping does not block manual deletion. Core reads the running stage's desired state on each check,
+without caching it or inferring installation from Add-on activation. These checks use the existing
+manual pre-delete flow; they do not serialize concurrent hand bindings. An external deletion still
+leaves an orphan target that the next `sync` repairs from the package.
 
 ### `phis module products sync|list`
 

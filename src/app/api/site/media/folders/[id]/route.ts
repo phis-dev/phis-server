@@ -16,6 +16,7 @@ import {
 import { logRuntimeEvent, normalizeLogThrowable } from "@/lib/log";
 import { resolveAuthorizedMediaSpace } from "@/db/media-spaces";
 import { nextMediaSpaceError } from "@/lib/media-response";
+import { collectInstalledModuleMediaFolderReferences } from "@/lib/site-module-media-delete-guard";
 import {
   normalizeNonNegativeInteger,
   normalizeString,
@@ -230,6 +231,14 @@ export async function DELETE(
         { error: "media_folder_locked", message: "The Media Folder is locked." },
         { status: 409 },
       );
+    }
+
+    const moduleReferences = await collectInstalledModuleMediaFolderReferences(site.id, space.id, folderId);
+    if (moduleReferences.length > 0) {
+      return NextResponse.json({
+        error: "media_folder_in_use",
+        message: `Media Folder branch is still referenced by installed Module packages: ${moduleReferences.map((entry) => `${entry.packageName} (key=${entry.key}, folder=${entry.folderId})`).join("; ")}. Rebind these names or remove the packages before deleting.`,
+      }, { status: 409 });
     }
 
     const deleted = await deleteMediaFolderBySite(site.id, space.id, folderId);

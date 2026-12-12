@@ -6,6 +6,7 @@ const mocks = vi.hoisted(() => ({
   getPool: vi.fn(),
   productIds: vi.fn(),
   addonRows: vi.fn(),
+  moduleRows: vi.fn(),
   installed: {} as Record<string, { flags: number; manifest: unknown }>,
 }));
 
@@ -13,6 +14,7 @@ vi.mock("@/lib/db", () => ({ getPool: mocks.getPool }));
 vi.mock("@/db/products.mts", () => ({ listProductIdsWithImage: mocks.productIds }));
 vi.mock("@/db/server-addon-media-references.mts", () => ({ listPhisAddonRowsReferencingMediaAsset: mocks.addonRows }));
 vi.mock("@/lib/addons/installed", () => ({ getPhisAddonInstalledManifest: () => mocks.installed }));
+vi.mock("@/lib/site-module-media-delete-guard", () => ({ collectInstalledModuleMediaAssetReferences: mocks.moduleRows }));
 
 import { collectMediaAssetDeleteReferences } from "./media-delete-guard";
 
@@ -57,6 +59,7 @@ beforeEach(() => {
   mocks.getPool.mockReset();
   mocks.productIds.mockReset().mockResolvedValue([]);
   mocks.addonRows.mockReset().mockResolvedValue([]);
+  mocks.moduleRows.mockReset().mockResolvedValue([]);
   mocks.installed = {};
 });
 
@@ -120,6 +123,14 @@ function installAddons() {
  * and this is the reader that can tell the difference.
  */
 describe("The Asset delete guard", () => {
+  it("reports an installed Module media name with its package and key", async () => {
+    pool();
+    mocks.moduleRows.mockResolvedValue([{ siteKey: "example", packageName: "@acme/pictures", key: "icon" }]);
+    expect(await collectMediaAssetDeleteReferences(31, asset())).toEqual([
+      expect.objectContaining({ scope: "module", module: { packageName: "@acme/pictures", key: "icon" }, matchedValue: "9" }),
+    ]);
+    expect(mocks.moduleRows).toHaveBeenCalledWith(31, 9, mocks.getPool());
+  });
   it("asks for this Site's references to this Asset alone", async () => {
     const statements = pool();
     await collectMediaAssetDeleteReferences(31, asset());

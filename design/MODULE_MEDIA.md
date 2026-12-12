@@ -194,12 +194,19 @@ An admin page for it is a later step.
    equals `source_checksum`); an Asset somebody changed is left. Where Core cannot replace an Asset's
    content under its id, following means a new Asset and the row moved to it; a stored Page keeps the old
    picture.
-3. **A deleted Asset or folder is written again on the next `sync`.** Manual Media library deletion
-   remains allowed under its existing checks. This includes hand-bound targets: their missing target
-   ends the binding, and `sync` clears `Bound` and restores the package file or folder (`repaired`).
-   Automatic Add-on `media-release:v1` keeps every Asset referenced by a Module media name of the same
-   Site, including hand bindings. This additional check runs under the Asset lock in the release
-   transaction and does not change the manual deletion guard or dialog.
+3. **Installed package media is protected from manual deletion.** An Asset referenced by a same-Site
+   Module media row cannot be deleted in the Media library while its package remains in that Site's
+   CLI desired state (`config/phis-modules.json`). This includes package imports and hand bindings.
+   Folder deletion checks every mapped Folder in the deleted branch, including descendants. The 409
+   response names the package and key; rebind the name or remove the package before deleting. Once a
+   package is removed, its leftover mapping no longer blocks manual deletion; rebinding also frees the
+   old target. Core uses the shared CLI file reader against the running stage's configuration root on
+   every check, without caching installation state or inferring it from Add-on activation.
+   Automatic Add-on `media-release:v1` still keeps every Asset referenced by any Module media name of
+   the same Site, even after package removal, under the Asset lock in the release transaction.
+   The manual guards retain the existing pre-delete flow and do not serialize concurrent bindings.
+   An Asset or Folder deleted externally is still restored on the next `sync`: an orphan hand binding
+   ends, `Bound` is cleared, and the package file or folder is restored (`repaired`).
 4. **An existing Site binds by hand**: where the pictures already lie in the library as uploads
    (dev.phisys.com), the names are bound to those Assets once by `bind`, so nothing lies there twice.
 

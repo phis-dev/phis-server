@@ -13,6 +13,7 @@ import {
 import { PHIS_ADDON_CORE_REFERENCES } from "@/lib/addons/contract";
 import { getPhisAddonInstalledManifest } from "@/lib/addons/installed";
 import { derivePhisAddonSchemaName } from "@/lib/addons/schema-name";
+import { collectInstalledModuleMediaAssetReferences } from "@/lib/site-module-media-delete-guard";
 
 export type MediaDeleteGuardReference = {
   /**
@@ -20,7 +21,9 @@ export type MediaDeleteGuardReference = {
    * `addon`: a row of an installed Add-on's table names it in a `core.mediaAsset` column; `addon` says
    * which, and `fieldPath` is `<table>.<column>`.
    */
-  scope: "page" | "navigation" | "content" | "area" | "theme" | "product" | "addon";
+  scope: "page" | "navigation" | "content" | "area" | "theme" | "product" | "addon" | "module";
+  /** Present for an installed Module package's declared or hand-bound media name. */
+  module?: { packageName: string; key: string };
   pageId: number | null;
   pagePath: string | null;
   areaMask: number | null;
@@ -154,6 +157,16 @@ export async function collectMediaAssetDeleteReferences(
         column: source.column,
         rowId,
       },
+    });
+  }
+  for (const source of await collectInstalledModuleMediaAssetReferences(siteId, asset.id, db)) {
+    references.push({
+      scope: "module",
+      module: { packageName: source.packageName, key: source.key },
+      pageId: null, pagePath: null, areaMask: null, areaPresetId: null, regionId: null, regionType: null,
+      regionKey: null, slotIndex: null, layoutNodeId: null, widgetId: null, widgetType: null, contentId: null,
+      contentType: null, contentSlug: null, contentVersionId: null,
+      fieldPath: source.key, matchType: "assetId", matchedValue: String(asset.id), addon: null,
     });
   }
   return references;

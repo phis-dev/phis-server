@@ -130,6 +130,14 @@ describe("DELETE /api/site/media/:id", () => {
     { params: Promise.resolve({ id: "17" }) },
   );
 
+  it("names an installed Module package and key with a remedy when refusing deletion", async () => {
+    mocks.references.mockResolvedValue([{ scope: "module", module: { packageName: "@acme/pictures", key: "icon" } }]);
+    const response = await remove();
+    expect(response.status).toBe(409);
+    expect(await response.json()).toMatchObject({ error: "media_asset_in_use", message: expect.stringMatching(/@acme\/pictures.*key=icon.*rebind.*remove the package/) });
+    expect(mocks.remove).not.toHaveBeenCalled();
+  });
+
   it("refuses an Asset a product wears like any other reference, naming the product", async () => {
     mocks.references.mockResolvedValue([{ scope: "product", fieldPath: "@phis/shop:cover-shop", areaMask: null, pagePath: null, regionKey: null, widgetType: null, widgetId: null, layoutNodeId: null, contentId: null, contentSlug: null }]);
     const response = await remove();

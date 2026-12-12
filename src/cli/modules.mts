@@ -9,6 +9,13 @@ import {
   siteModulePackageDeclaresFonts,
 } from "./module-package.mts";
 
+import {
+  siteModuleDesiredStatePath,
+  type PhiSiteModuleEntry,
+  type PhiSiteModuleDesiredState,
+} from "../lib/site-module-desired-state.mts";
+export { readSiteModuleDesiredState, type PhiSiteModuleEntry, type PhiSiteModuleDesiredState } from "../lib/site-module-desired-state.mts";
+
 /**
  * What Site Modules an operator installed, and the projection generated from it.
  *
@@ -22,17 +29,6 @@ import {
  * Add-on which is installed once for the machine.
  */
 
-export type PhiSiteModuleEntry = {
-  packageName: string;
-  origin: "local" | "resolved" | "source";
-  spec?: string;
-};
-
-export type PhiSiteModuleDesiredState = {
-  formatVersion: 1;
-  sites: Record<string, { modules: PhiSiteModuleEntry[] }>;
-};
-
 const PROJECTION_SERVER = "src/generated/site-modules.ts";
 const PROJECTION_AUTHORING_CLIENT = "src/generated/site-modules-authoring-client.ts";
 const PROJECTION_FONTS = "src/generated/site-modules-fonts.ts";
@@ -43,10 +39,6 @@ export function siteModuleClientProjectionFile(area: PhiCmsAreaKey) {
   return `src/generated/site-modules-client-${area}.ts`;
 }
 
-function desiredStatePath(root: string) {
-  return path.join(root, "config", "phis-modules.json");
-}
-
 function writeAtomic(filePath: string, content: string) {
   mkdirSync(path.dirname(filePath), { recursive: true });
   const temporaryPath = `${filePath}.tmp`;
@@ -54,41 +46,8 @@ function writeAtomic(filePath: string, content: string) {
   renameSync(temporaryPath, filePath);
 }
 
-/**
- * Absence is an empty state, not an error.
- *
- * An installation that never added a Module has no file, and refusing to read one would make every
- * `module list` on a fresh machine look like a fault.
- */
-export function readSiteModuleDesiredState(root: string): PhiSiteModuleDesiredState {
-  const file = desiredStatePath(root);
-  if (!existsSync(file)) {
-    return { formatVersion: 1, sites: {} };
-  }
-
-  let parsed: unknown;
-  try {
-    parsed = JSON.parse(readFileSync(file, "utf8")) as unknown;
-  } catch (error) {
-    throw new Error(
-      `Could not parse ${file}: ${error instanceof Error ? error.message : String(error)}`,
-    );
-  }
-
-  const state = parsed as Partial<PhiSiteModuleDesiredState>;
-  if (state?.formatVersion !== 1 || typeof state.sites !== "object" || state.sites === null) {
-    throw new Error(`Invalid Site Module desired state in ${file}.`);
-  }
-  for (const [siteKey, site] of Object.entries(state.sites)) {
-    if (!Array.isArray(site?.modules)) {
-      throw new Error(`Invalid Site Module desired state for site "${siteKey}" in ${file}.`);
-    }
-  }
-  return state as PhiSiteModuleDesiredState;
-}
-
 export function writeSiteModuleDesiredState(root: string, state: PhiSiteModuleDesiredState) {
-  writeAtomic(desiredStatePath(root), `${JSON.stringify(state, null, 2)}\n`);
+  writeAtomic(siteModuleDesiredStatePath(root), `${JSON.stringify(state, null, 2)}\n`);
 }
 
 /**

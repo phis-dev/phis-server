@@ -2588,8 +2588,12 @@ that this Add-on may delete what the Site's people uploaded, and an Add-on that 
   library's delete refuses on (Pages, Navigation, Content, Areas and Themes in a revision still pointed at,
   a product's picture, every `core.mediaAsset` column of every installed Add-on, the caller's own included)
   plus Module media names of the same Site and a message's attachment -- and deletes only at zero.
-  The Module media check applies to automatic release only; manual Media library deletion retains its
-  existing checks, and the next Module media sync repairs a deleted target, including an orphaned hand binding.
+  Automatic release protects every same-Site Module media mapping, including hand bindings and mappings
+  left after package removal. Manual Media library deletion protects a mapped Asset or Folder only
+  while the package remains in the Site's CLI desired state (`config/phis-modules.json`); Folder deletion
+  includes mapped descendants. A manual refusal names the package/key, so the operator can rebind the
+  name or remove the package first. External deletion still leaves a target that the next Module media
+  sync repairs, including an orphaned hand binding.
   Anything left, or an Asset in a locked Folder, is
   `kept`: nothing happens, it is not an error, and what holds the Asset is not said. The order is: read
   the ids, delete or clear the rows naming them through `data:v1`, and call `release` once that has

@@ -22,6 +22,9 @@ import { readPhisMediaRequestArea } from "@/lib/media-request-area";
 export const dynamic = "force-dynamic";
 
 function describeMediaAssetReference(reference: Awaited<ReturnType<typeof collectMediaAssetDeleteReferences>>[number]) {
+  if (reference.scope === "module" && reference.module) {
+    return `module package=${reference.module.packageName}, key=${reference.module.key} (rebind the name or remove the package before deleting)`;
+  }
   if (reference.scope === "product") {
     return `product=${reference.fieldPath}`;
   }
