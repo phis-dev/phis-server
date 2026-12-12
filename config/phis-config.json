@@ -39,7 +39,6 @@
   "translation": {
     "sourceLocale": "en",
     "mode": "none",
-    "cdnBaseUrl": "https://cdn.phis.dev",
     "supportedLocales": [
       "de",
       "en",
@@ -47,6 +46,7 @@
       "es"
     ],
     "allowPublicWrites": false,
-    "allowPublicReads": false
+    "allowPublicReads": false,
+    "mirrorBaseUrl": "https://api.phis.dev"
   }
 }
