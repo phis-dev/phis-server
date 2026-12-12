@@ -2,30 +2,30 @@ name: phis-prod
 
 services:
   phis:
-    build:
-      context: .
-    image: phis:prod
-    container_name: phis-prod
+    image: "${PHIS_IMAGE:?Set PHIS_IMAGE to a pinned Core image available locally}"
+    pull_policy: never
+    user: "10001:10001"
+    init: true
     restart: unless-stopped
+    stop_grace_period: 60s
     env_file:
-      - .env.prod
+      - "${PHIS_PROD_RUNTIME_ENV_FILE:?Set PHIS_PROD_RUNTIME_ENV_FILE to the private runtime env file}"
     environment:
-      - NODE_ENV=production
-      - PHI_SERVER_MODE=prod
-      - PORT=3000
-    working_dir: /app
-    command: sh -c "npm run build && npm run start -- --hostname 0.0.0.0 --port 3000"
+      NODE_ENV: production
+      PHIS_ROOT: /srv/phis/stages/prod
+      PHIS_INSTANCE_ID: phis-prod
+      HOSTNAME: 0.0.0.0
+      PORT: "5301"
     volumes:
-      - .:/app
-      - phis-node-modules-prod:/app/node_modules
+      - type: bind
+        source: "${PHIS_PROD_STATE_DIR:?Set PHIS_PROD_STATE_DIR to an existing state directory}"
+        target: /srv/phis/stages/prod
+        bind:
+          create_host_path: false
+      - type: bind
+        source: "${PHIS_PROD_MEDIA_DIR:?Set PHIS_PROD_MEDIA_DIR to an existing media directory}"
+        target: /srv/phis/media
+        bind:
+          create_host_path: false
     ports:
-      - "3000:3000"
-    networks:
-      - phis-prod
-
-networks:
-  phis-prod:
-    name: phis-prod-net
-
-volumes:
-  phis-node-modules-prod:
+      - "127.0.0.1:5301:5301"

@@ -1,0 +1,92 @@
+name: Test a released Core container
+
+on:
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: Published Core release tag
+        type: string
+        required: true
+        default: v0.14.0
+
+permissions:
+  contents: read
+
+jobs:
+  container-test:
+    if: github.ref == 'refs/heads/main'
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - arch: amd64
+            runner: ubuntu-24.04
+          - arch: arm64
+            runner: ubuntu-24.04-arm
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          persist-credentials: false
+
+      - uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4
+
+      - name: Build and test the published Debian payload
+        env:
+          ARCH: ${{ matrix.arch }}
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          RELEASE_TAG: ${{ inputs.tag }}
+        run: |
+          set -euo pipefail
+          number='(0|[1-9][0-9]*)'
+          identifier="($number|[0-9]*[A-Za-z-][0-9A-Za-z-]*)"
+          if [[ ! "$RELEASE_TAG" =~ ^v$number\.$number\.$number(-$identifier(\.$identifier)*)?$ ]]; then
+            echo 'Expected a version tag such as v0.14.0 or v0.14.0-rc.1' >&2
+            exit 1
+          fi
+          version="${RELEASE_TAG#v}"
+          repo="repos/$GITHUB_REPOSITORY"
+          release=$(gh api "$repo/releases/tags/$RELEASE_TAG")
+          if ! jq -e --arg tag "$RELEASE_TAG" '.tag_name == $tag and .draft == false' <<< "$release" >/dev/null; then
+            echo 'Expected a published release for the requested tag' >&2
+            exit 1
+          fi
+          release_id=$(jq -er '.id' <<< "$release")
+          asset=$(gh api --paginate "$repo/releases/$release_id/assets?per_page=100" |
+            jq -ces --arg prefix "phis_${version}-" --arg arch "$ARCH" '
+              [.[][] | select(.state == "uploaded" and (.name | startswith($prefix))) |
+                select(.name | ltrimstr($prefix) | test("^[0-9][0-9A-Za-z.+~]*\\+trixie_" + $arch + "\\.deb$"))]
+              | if length == 1 then .[0] else error("Expected exactly one matching trixie Debian package") end')
+          asset_id=$(jq -er '.id' <<< "$asset")
+          asset_name=$(jq -er '.name' <<< "$asset")
+          published_digest=$(jq -r '.digest // empty' <<< "$asset")
+          release_sha=$(gh api "$repo/commits/$RELEASE_TAG" --jq '.sha')
+          [[ "$release_sha" =~ ^[0-9a-f]{40}$ ]]
+
+          context="$RUNNER_TEMP/phis-container-context"
+          mkdir "$context"
+          install -m 0644 Dockerfile .dockerignore LICENSE NOTICE THIRD-PARTY-NOTICES.md "$context/"
+          gh api -H 'Accept: application/octet-stream' "$repo/releases/assets/$asset_id" > "$context/phis.deb"
+          unset GH_TOKEN
+          checksum=$(sha256sum "$context/phis.deb" | cut -d ' ' -f 1)
+          digest_status='No SHA-256 digest published in release metadata'
+          if [[ "$published_digest" =~ ^sha256:[0-9a-fA-F]{64}$ ]]; then
+            if [[ "${published_digest,,}" != "sha256:$checksum" ]]; then
+              echo 'Downloaded Debian package does not match the published digest' >&2
+              exit 1
+            fi
+            digest_status='Verified against release metadata'
+          fi
+
+          image="phis-server:container-test-$ARCH"
+          docker buildx build --platform "linux/$ARCH" --load --provenance=false \
+            --build-arg "PHIS_VERSION=$version" \
+            --label "org.opencontainers.image.revision=$release_sha" \
+            --label "com.phis.debian.release=$RELEASE_TAG" \
+            --label "com.phis.debian.sha256=$checksum" \
+            --label "com.phis.container.workflow.revision=$GITHUB_SHA" \
+            --tag "$image" "$context"
+          sh scripts/check-container.sh "$image"
+          printf 'Core container smoke test passed on `%s`\n\n- Release `%s` at `%s`\n- Asset `%s`\n- Download SHA-256 `%s` (%s)\n' \
+            "$ARCH" "$RELEASE_TAG" "$release_sha" "$asset_name" "$checksum" "$digest_status" >> "$GITHUB_STEP_SUMMARY"

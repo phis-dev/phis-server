@@ -1,0 +1,9 @@
+# This Dockerfile consumes a minimal artifact context, never a source checkout.
+# Copy this file into that context, as described in docs/DOCKER.md.
+**
+!Dockerfile
+!.dockerignore
+!phis.deb
+!LICENSE
+!NOTICE
+!THIRD-PARTY-NOTICES.md

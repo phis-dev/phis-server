@@ -2,30 +2,30 @@ name: phis-dev
 
 services:
   phis:
-    build:
-      context: .
-    image: phis:dev
-    container_name: phis-dev
+    image: "${PHIS_IMAGE:?Set PHIS_IMAGE to a pinned Core image available locally}"
+    pull_policy: never
+    user: "10001:10001"
+    init: true
     restart: unless-stopped
+    stop_grace_period: 60s
     env_file:
-      - .env.dev
+      - "${PHIS_DEV_RUNTIME_ENV_FILE:?Set PHIS_DEV_RUNTIME_ENV_FILE to the private runtime env file}"
     environment:
-      - NODE_ENV=development
-      - PHI_SERVER_MODE=dev
-      - PORT=3101
-    working_dir: /app
-    command: sh -c "npm run dev -- --hostname 0.0.0.0 --port 3101"
+      NODE_ENV: production
+      PHIS_ROOT: /srv/phis/stages/prod
+      PHIS_INSTANCE_ID: phis-dev
+      HOSTNAME: 0.0.0.0
+      PORT: "5301"
     volumes:
-      - .:/app
-      - phis-node-modules-dev:/app/node_modules
+      - type: bind
+        source: "${PHIS_DEV_STATE_DIR:?Set PHIS_DEV_STATE_DIR to an existing state directory}"
+        target: /srv/phis/stages/prod
+        bind:
+          create_host_path: false
+      - type: bind
+        source: "${PHIS_DEV_MEDIA_DIR:?Set PHIS_DEV_MEDIA_DIR to an existing media directory}"
+        target: /srv/phis/media
+        bind:
+          create_host_path: false
     ports:
-      - "3101:3101"
-    networks:
-      - phis-dev
-
-networks:
-  phis-dev:
-    name: phis-dev-net
-
-volumes:
-  phis-node-modules-dev:
+      - "127.0.0.1:3101:5301"

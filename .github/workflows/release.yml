@@ -267,3 +267,128 @@ jobs:
             --title "$GITHUB_REF_NAME" \
             --generate-notes \
             "$RUNNER_TEMP"/out/*.deb "$RUNNER_TEMP"/out/*.msi
+
+  # Packaging checks only: no registry writes. Each native runner reuses the
+  # checked .deb from this run, tests that exact image and saves it for publishing.
+  image-build:
+    needs: build
+    if: github.event_name == 'push'
+    permissions:
+      contents: read
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - arch: amd64
+            runner: ubuntu-24.04
+          - arch: arm64
+            runner: ubuntu-24.04-arm
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v5
+
+      - uses: actions/download-artifact@v4
+        with:
+          name: deb-${{ matrix.arch }}
+          path: ${{ runner.temp }}/deb
+
+      - uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4
+
+      - name: Assemble a context containing only release inputs
+        env:
+          ARCH: ${{ matrix.arch }}
+        run: |
+          set -euo pipefail
+          version="$(node -p "require('./package.json').version")"
+          base="$(dpkg-parsechangelog -SVersion)"
+          test "$GITHUB_REF_NAME" = "v$version"
+          context="$RUNNER_TEMP/phis-container-context"
+          mkdir -p "$context"
+          install -m 0644 Dockerfile .dockerignore LICENSE NOTICE THIRD-PARTY-NOTICES.md "$context/"
+          install -m 0644 "$RUNNER_TEMP/deb/phis_${base}+trixie_${ARCH}.deb" "$context/phis.deb"
+          sha256sum "$context/phis.deb" | cut -d ' ' -f 1 > "$RUNNER_TEMP/deb-sha256.txt"
+
+      - name: Build and check the candidate image without publishing
+        env:
+          ARCH: ${{ matrix.arch }}
+        run: |
+          set -euo pipefail
+          version="$(node -p "require('./package.json').version")"
+          image="phis-server:${version}-${ARCH}-candidate"
+          docker buildx build --platform "linux/$ARCH" --load --provenance=false \
+            --build-arg "PHIS_VERSION=$version" \
+            --label "org.opencontainers.image.revision=$GITHUB_SHA" \
+            --label "com.phis.debian.sha256=$(cat "$RUNNER_TEMP/deb-sha256.txt")" \
+            --tag "$image" "$RUNNER_TEMP/phis-container-context"
+          sh scripts/check-container.sh "$image"
+          mkdir -p "$RUNNER_TEMP/phis-image"
+          docker save --output "$RUNNER_TEMP/phis-image/image.tar" "$image"
+          cp "$RUNNER_TEMP/deb-sha256.txt" "$RUNNER_TEMP/phis-image/deb-sha256.txt"
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: image-${{ matrix.arch }}
+          path: ${{ runner.temp }}/phis-image/*
+          if-no-files-found: error
+          retention-days: 7
+
+  # Disabled until the Owner enables PHIS_CONTAINER_PUBLISH and configures the
+  # container-publish environment's required reviewers. Never rebuild after the
+  # smoke tests: publish the exact saved images, then their combined manifest.
+  image-publish:
+    needs: [image-build, release]
+    if: github.event_name == 'push' && vars.PHIS_CONTAINER_PUBLISH == 'true'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    environment: container-publish
+    permissions:
+      contents: read
+      packages: write
+      attestations: write
+      id-token: write
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: image-*
+          path: ${{ runner.temp }}/images
+
+      - uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4
+
+      - uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Publish the tested images and version manifest
+        id: image
+        run: |
+          set -euo pipefail
+          version="${GITHUB_REF_NAME#v}"
+          image="ghcr.io/${GITHUB_REPOSITORY,,}"
+          refs=()
+          for arch in amd64 arm64; do
+            docker load --input "$RUNNER_TEMP/images/image-$arch/image.tar"
+            local_image="phis-server:${version}-${arch}-candidate"
+            test "$(docker image inspect --format '{{index .Config.Labels "org.opencontainers.image.revision"}}' "$local_image")" = "$GITHUB_SHA"
+            test "$(docker image inspect --format '{{index .Config.Labels "org.opencontainers.image.version"}}' "$local_image")" = "$version"
+            test "$(docker image inspect --format '{{.Architecture}}' "$local_image")" = "$arch"
+            test "$(docker image inspect --format '{{index .Config.Labels "com.phis.debian.sha256"}}' "$local_image")" = "$(cat "$RUNNER_TEMP/images/image-$arch/deb-sha256.txt")"
+            ref="$image:${version}-${arch}-run${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}"
+            docker tag "$local_image" "$ref"
+            docker push "$ref"
+            refs+=("$ref")
+          done
+          docker buildx imagetools create --tag "$image:$version" "${refs[@]}"
+          digest="$(docker buildx imagetools inspect "$image:$version" --format '{{.Manifest.Digest}}')"
+          echo "name=$image" >> "$GITHUB_OUTPUT"
+          echo "digest=$digest" >> "$GITHUB_OUTPUT"
+          printf 'Container image: `%s:%s` (`%s`)\n' "$image" "$version" "$digest" >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Attest the published manifest
+        uses: actions/attest@v4
+        with:
+          subject-name: ${{ steps.image.outputs.name }}
+          subject-digest: ${{ steps.image.outputs.digest }}
+          push-to-registry: true
