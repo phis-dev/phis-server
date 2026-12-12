@@ -522,8 +522,9 @@ gives no such assurance, and one built on a model may well rewrite.
 about a river it becomes `Ufer`, with one about depositing money it stays `Bank`. The context never
 appears in the output.
 
-**Free tier limits**: 500,000 characters per month (readable from `/v2/usage` as `character_limit`), 128
-KiB per request. No maximum number of `text` parameters per request is documented -- our
+**Free tier limits**: the character allowance is DeepL's and changes with its plans (it was 500,000 a month;
+as of December 2026 the free plan is reported as 1,000,000 characters once), so phis states no figure: the
+account's own is read from `/v2/usage` (`character_count`, `character_limit`). 128 KiB per request. No maximum number of `text` parameters per request is documented -- our
 `DEEPL_MAX_TEXTS_PER_REQUEST` of 50 is a limit we chose, not one DeepL states. Rate limiting answers
 `429` with no documented request-per-second figure; concurrency was not measured.
 
