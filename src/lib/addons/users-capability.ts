@@ -8,6 +8,7 @@ import {
   type PhisUserField,
   type PhisUsersCapabilityV1,
 } from "@phis/contracts/users";
+import type { PhisGroupLevel } from "@phis/contracts/addon";
 
 import { PHIS_SITE_ACCESS } from "./contract.ts";
 import type { PhisSiteAccessHolder } from "./site-access.ts";
@@ -15,11 +16,14 @@ import { getPool } from "@/lib/db";
 import { readPhisAddonUsersGrant } from "@/db/users-grants.mts";
 import {
   createPhisSiteAddress,
+  endPhisSiteAddressShare,
   findPhisSiteSubjectMember,
   readPhisCurrentSiteAddresses,
   readPhisSiteAddressesByIds,
   readPhisUserDescriptions,
+  PhisSiteUsersError,
   recordPhisUsersAccess,
+  sharePhisSiteAddress,
 } from "@/db/site-users";
 import { PhisSiteAddressInputError, readPhisSiteAddressFlags, readPhisSiteAddressInput } from "@/lib/site-address-input";
 import {
@@ -47,7 +51,9 @@ const ADDRESS = PHIS_USER_FIELD_BITS.address;
  * `@phis/server/users:v1`: a person of the Site, field by field by the acting person (SERVER_ADDONS.md,
  * users:v1).
  *
- * Three roads, decided per person asked about and never by the Add-on:
+ * Four roads, decided per person asked about and never by the Add-on (the fourth, **shared**, only widens
+ * `addresses`: the person's address an Add-on's staff of the manifest's `users.shared.level` read once the
+ * person shared it with the Add-on for a record of its own):
  *
  * - **staff**: a person acting with the Site access `support` (name, e-mail, telephone) or `accounting`
  *   (those and the addresses; a Site Admin holds it too), from the request's one read of their
@@ -71,12 +77,15 @@ export function buildPhisAddonUsersCapability(input: {
   access: PhisAddonUsersAccess | undefined;
   /** The actor's Site accesses, read once for the request (`buildPhisAddonCapabilities`). */
   readSiteAccess: () => Promise<PhisSiteAccessHolder>;
+  /** Whether the acting person holds at least this level on the Add-on's own ladder (the Site Admin every one). */
+  holdsLevel: (level: PhisGroupLevel) => Promise<boolean>;
   /** Nobody acting and system authority: a job, an event handler, a verified hook. */
   background: boolean;
   /** True when nobody authenticated and no signature stood in for them -- an unverified hook. */
   unauthenticated?: boolean;
 }): PhisUsersCapabilityV1 {
-  const { addonId, siteId, actorUserId } = input;
+  const { addonId, siteId, actorUserId, holdsLevel } = input;
+  const shared = input.access?.shared;
   const listed = phisUserFieldBitsOf((input.access?.fields ?? []).filter(isPhisUserField));
   const listedBackground = phisUserFieldBitsOf((input.access?.background ?? []).filter(isPhisUserField)) & listed;
 
@@ -209,7 +218,7 @@ export function buildPhisAddonUsersCapability(input: {
       }
       if (ids.length === 0) return [];
       // The widest road the caller stands on: anybody's on the Site, or only the acting person's own.
-      let road: PhisUsersAccessRoadValue;
+      let road: PhisUsersAccessRoadValue | null = null;
       let ownerUserId: number | null = null;
       if ((await staffBits() & ADDRESS) !== 0) {
         road = PhisUsersAccessRoad.Staff;
@@ -218,23 +227,71 @@ export function buildPhisAddonUsersCapability(input: {
         ownerUserId = actorUserId;
       } else if ((await backgroundBits() & ADDRESS) !== 0) {
         road = PhisUsersAccessRoad.Background;
-      } else {
-        return [];
       }
-      const found = await readPhisSiteAddressesByIds({ siteId, ids, ownerUserId });
-      if (found.length > 0) {
+      const own = road === null ? [] : await readPhisSiteAddressesByIds({ siteId, ids, ownerUserId });
+      if (own.length > 0 && road !== null) {
         await recordPhisUsersAccess(null, {
           siteId,
           addonId,
           actorUserId,
           road,
           operation: PhisUsersAccessOperation.Addresses,
-          subjects: found.flatMap((address) => (address.subject ? [address.subject] : [])),
-          addressIds: found.map((address) => address.id),
+          subjects: own.flatMap((address) => (address.subject ? [address.subject] : [])),
+          addressIds: own.map((address) => address.id),
           fields: ADDRESS,
         });
       }
-      return found;
+      // What the person's own road does not answer, the Add-on's shares do, to the staff of its ladder.
+      if (road === PhisUsersAccessRoad.Staff || actorUserId == null || shared === undefined || !(await holdsLevel(shared.level))) {
+        return own;
+      }
+      const answered = new Set(own.map((address) => address.id));
+      const rest = ids.filter((id) => !answered.has(id));
+      const sharedFound = rest.length === 0 ? [] : await readPhisSiteAddressesByIds({ siteId, ids: rest, ownerUserId: null, sharedWith: addonId });
+      if (sharedFound.length === 0) return own;
+      await recordPhisUsersAccess(null, {
+        siteId,
+        addonId,
+        actorUserId,
+        road: PhisUsersAccessRoad.Shared,
+        operation: PhisUsersAccessOperation.Addresses,
+        subjects: sharedFound.flatMap((address) => (address.subject ? [address.subject] : [])),
+        addressIds: sharedFound.map((address) => address.id),
+        fields: ADDRESS,
+      });
+      const order = new Map(ids.map((id, index) => [id, index]));
+      return [...own, ...sharedFound].sort((a, b) => order.get(a.id)! - order.get(b.id)!);
+    },
+
+    async shareAddress(shareInput) {
+      requireBelievableCaller("shareAddress");
+      requireListed("shareAddress", ADDRESS);
+      if (shared === undefined) {
+        throw new PhisAddonUsersError(`${addonId} called users.shareAddress, but its manifest does not declare users.shared.`);
+      }
+      const addressId = shareInput?.addressId;
+      if (!Number.isSafeInteger(addressId) || (addressId as number) <= 0) {
+        throw new PhisAddonUsersError(`${addonId} called users.shareAddress with an addressId that is no address id.`);
+      }
+      if (actorUserId == null) {
+        throw new PhisAddonUsersError(`${addonId} called users.shareAddress without an acting person; a person shares their own address.`);
+      }
+      try {
+        await sharePhisSiteAddress({ siteId, addonId, userId: actorUserId, addressId: addressId as number });
+      } catch (error) {
+        if (error instanceof PhisSiteUsersError) {
+          throw new PhisAddonUsersError(`${addonId} called users.shareAddress, but ${error.message}`);
+        }
+        throw error;
+      }
+    },
+
+    async endAddressShare(endInput) {
+      const addressId = endInput?.addressId;
+      if (!Number.isSafeInteger(addressId) || (addressId as number) <= 0) {
+        throw new PhisAddonUsersError(`${addonId} called users.endAddressShare with an addressId that is no address id.`);
+      }
+      return { ended: await endPhisSiteAddressShare({ siteId, addonId, addressId: addressId as number }) };
     },
 
     async createAddress(createInput) {

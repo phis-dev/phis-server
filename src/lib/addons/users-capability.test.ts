@@ -5,6 +5,9 @@ vi.mock("server-only", () => ({}));
 const state = vi.hoisted(() => ({
   siteAccess: new Set<string>(),
   grant: 0,
+  holdsLevel: false,
+  shares: vi.fn(async (_input: Record<string, unknown>) => undefined),
+  ends: vi.fn(async (_input: Record<string, unknown>) => 1),
   describe: vi.fn(async (_input: Record<string, unknown>): Promise<unknown[]> => []),
   current: vi.fn(async (_siteId: number, _userIds: readonly number[]) => new Map()),
   byIds: vi.fn(async (_input: Record<string, unknown>): Promise<unknown[]> => []),
@@ -21,6 +24,9 @@ vi.mock("@/db/site-users", () => ({
   createPhisSiteAddress: (input: Record<string, unknown>) => state.create(input),
   findPhisSiteSubjectMember: (siteId: number, subject: string) => state.member(siteId, subject),
   recordPhisUsersAccess: (db: unknown, entry: Record<string, unknown>) => state.log(db, entry),
+  sharePhisSiteAddress: (input: Record<string, unknown>) => state.shares(input),
+  endPhisSiteAddressShare: (input: Record<string, unknown>) => state.ends(input),
+  PhisSiteUsersError: class PhisSiteUsersError extends Error {},
 }));
 
 import { PhisSiteAddressFlags, type PhisUserField } from "@phis/contracts/users";
@@ -37,6 +43,7 @@ function capability(overrides: Partial<Parameters<typeof buildPhisAddonUsersCapa
     actorUserId: 9,
     access: { fields: ALL, background: ["name", "address"] },
     readSiteAccess: async () => (access: string) => state.siteAccess.has(access),
+    holdsLevel: async () => state.holdsLevel,
     background: false,
     ...overrides,
   });
@@ -52,6 +59,8 @@ describe("users capability", () => {
   beforeEach(() => {
     state.siteAccess = new Set();
     state.grant = 0;
+    state.holdsLevel = false;
+    state.byIds.mockImplementation(async () => []);
   });
 
   it("refuses an unverified hook, a field the manifest does not list, and malformed or too many subjects", async () => {
@@ -127,6 +136,43 @@ describe("users capability", () => {
     await capability().addresses({ ids: [5] });
     expect(state.byIds).toHaveBeenLastCalledWith({ siteId: 7, ids: [5], ownerUserId: 9 });
     await expect(capability().addresses({ ids: [0] })).rejects.toThrow(/not address ids/u);
+  });
+
+  describe("shared addresses", () => {
+    const shared = { fields: ["address"] as PhisUserField[], shared: { level: "manager" as const } };
+    const person = (id: number) => ({ id, subject: "sub_person", flags: 1 });
+
+    it("answers a shared id to the holder of the declared level on the shared road, and logs it", async () => {
+      state.holdsLevel = true;
+      state.byIds.mockImplementation(async (input) => (input.sharedWith ? [person(5)] : []));
+      expect(await capability({ access: shared }).addresses({ ids: [5, 6] })).toEqual([person(5)]);
+      expect(state.byIds).toHaveBeenLastCalledWith({ siteId: 7, ids: [5, 6], ownerUserId: null, sharedWith: "@acme/crm" });
+      expect(state.log).toHaveBeenLastCalledWith(null, expect.objectContaining({ road: PhisUsersAccessRoad.Shared, addressIds: [5] }));
+    });
+
+    it("answers nothing below the level, without a declaration, and without an acting person", async () => {
+      state.byIds.mockImplementation(async (input) => (input.sharedWith ? [person(5)] : []));
+      expect(await capability({ access: shared }).addresses({ ids: [5] })).toEqual([]);
+      state.holdsLevel = true;
+      expect(await capability({ access: { fields: ["address"] } }).addresses({ ids: [5] })).toEqual([]);
+      expect(await capability({ access: shared, actorUserId: null }).addresses({ ids: [5] })).toEqual([]);
+    });
+
+    it("leaves an id that is not shared absent", async () => {
+      state.holdsLevel = true;
+      state.byIds.mockImplementation(async () => []);
+      expect(await capability({ access: shared }).addresses({ ids: [8] })).toEqual([]);
+    });
+
+    it("shares only the acting person's own address, and ends only this Add-on's share", async () => {
+      await capability({ access: shared }).shareAddress({ addressId: 5 });
+      expect(state.shares).toHaveBeenLastCalledWith({ siteId: 7, addonId: "@acme/crm", userId: 9, addressId: 5 });
+      await expect(capability({ access: shared, actorUserId: null }).shareAddress({ addressId: 5 })).rejects.toThrow(/acting person/u);
+      await expect(capability({ access: { fields: ["address"] } }).shareAddress({ addressId: 5 })).rejects.toThrow(/users\.shared/u);
+      await expect(capability({ access: shared }).shareAddress({ addressId: 0 })).rejects.toThrow(/no address id/u);
+      expect(await capability({ access: shared, actorUserId: null }).endAddressShare({ addressId: 5 })).toEqual({ ended: 1 });
+      expect(state.ends).toHaveBeenLastCalledWith({ siteId: 7, addonId: "@acme/crm", addressId: 5 });
+    });
   });
 
   it("writes an address for the person, for accounting on a member's behalf and for a guest, and refuses the rest", async () => {

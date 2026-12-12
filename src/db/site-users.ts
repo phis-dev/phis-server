@@ -202,6 +202,8 @@ export async function readPhisSiteAddressesByIds(input: {
   siteId: number;
   ids: readonly number[];
   ownerUserId: number | null;
+  /** Narrows them to the addresses shared with this Add-on (`addon_address_shares`). */
+  sharedWith?: string;
 }): Promise<PhisSiteAddress[]> {
   if (input.ids.length === 0) {
     return [];
@@ -213,15 +215,85 @@ export async function readPhisSiteAddressesByIds(input: {
        JOIN phis.site_addresses a ON a.id = ask.id AND a.site_id = $1
        ${ADDRESS_SUBJECT_JOIN}
        WHERE ($3::int IS NULL OR a.user_id = $3::int)
+         AND ($4::text IS NULL OR EXISTS (
+           SELECT 1 FROM phis.addon_address_shares h
+           WHERE h.site_id = a.site_id AND h.addon_id = $4::text AND h.address_id = a.id))
        GROUP BY a.id, s.reference
      ), ${MARK_HANDED_OUT}
      SELECT * FROM picked ORDER BY ord`,
-    [input.siteId, input.ids, input.ownerUserId],
+    [input.siteId, input.ids, input.ownerUserId, input.sharedWith ?? null],
   );
   return rows.map((row) => {
     const { userId: _userId, ...address } = mapAddress(row);
     return address;
   });
+}
+
+/**
+ * The person shares one of their own current addresses with an Add-on (`users:v1` `shareAddress`): the
+ * address is marked handed out and the share row written, once; sharing again changes nothing. Throws
+ * `PhisSiteUsersError` for an address that is not a current address of this person on this Site (a guest's,
+ * another person's, `Superseded`, `Removed`, or none).
+ */
+export async function sharePhisSiteAddress(input: { siteId: number; addonId: string; userId: number; addressId: number }): Promise<void> {
+  await withTransaction(async (client) => {
+    const { rows } = await client.query<{ subject: string }>(
+      `UPDATE phis.site_addresses a
+       SET flags = a.flags | ${PHIS_SITE_ADDRESS_FLAG_HANDED_OUT}
+       FROM phis.entitlement_subjects s
+       WHERE a.id = $3 AND a.site_id = $1 AND a.user_id = $2 AND (a.flags & ${PHIS_SITE_ADDRESS_RETIRED_FLAGS}) = 0
+         AND s.site_id = a.site_id AND s.user_id = a.user_id
+       RETURNING s.reference AS subject`,
+      [input.siteId, input.userId, input.addressId],
+    );
+    if (rows.length === 0) {
+      throw new PhisSiteUsersError("addressId is no current address of this person on this Site.");
+    }
+    await client.query(
+      `INSERT INTO phis.addon_address_shares (site_id, addon_id, address_id, subject)
+       VALUES ($1, $2, $3, $4)
+       ON CONFLICT (site_id, addon_id, address_id) DO NOTHING`,
+      [input.siteId, input.addonId, input.addressId, rows[0]!.subject],
+    );
+  });
+}
+
+/** Ends an Add-on's share of one address; answers how many rows ended (0 or 1). */
+export async function endPhisSiteAddressShare(input: { siteId: number; addonId: string; addressId: number }): Promise<number> {
+  const result = await getPool().query(
+    `DELETE FROM phis.addon_address_shares WHERE site_id = $1 AND addon_id = $2 AND address_id = $3`,
+    [input.siteId, input.addonId, input.addressId],
+  );
+  return result.rowCount ?? 0;
+}
+
+/** Ends every share an Add-on holds on the Site (the Site admin's revoke); answers how many ended. */
+export async function endPhisSiteAddressSharesOfAddon(siteId: number, addonId: string): Promise<number> {
+  const result = await getPool().query(
+    `DELETE FROM phis.addon_address_shares WHERE site_id = $1 AND addon_id = $2`,
+    [siteId, addonId],
+  );
+  return result.rowCount ?? 0;
+}
+
+/** The Add-ons each address is shared with, by address id, for the person's account. */
+export async function readPhisSiteAddressShares(siteId: number, addressIds: readonly number[]): Promise<Map<number, string[]>> {
+  const byAddress = new Map<number, string[]>();
+  if (addressIds.length === 0) {
+    return byAddress;
+  }
+  const { rows } = await getPool().query<{ address_id: number; addon_id: string }>(
+    `SELECT address_id, addon_id FROM phis.addon_address_shares
+     WHERE site_id = $1 AND address_id = ANY($2::int[])
+     ORDER BY address_id, created_at, addon_id`,
+    [siteId, [...addressIds]],
+  );
+  for (const row of rows) {
+    const list = byAddress.get(row.address_id) ?? [];
+    list.push(row.addon_id);
+    byAddress.set(row.address_id, list);
+  }
+  return byAddress;
 }
 
 /**

@@ -60,6 +60,8 @@ export const PhisUsersAccessRoad = {
   Background: 3,
   /** A guest's address written by a request with neither, a checkout without an account. */
   Checkout: 4,
+  /** A person holding the declared level on the Add-on's ladder reading an address shared with it. */
+  Shared: 5,
 } as const;
 export type PhisUsersAccessRoadValue = (typeof PhisUsersAccessRoad)[keyof typeof PhisUsersAccessRoad];
 
@@ -85,6 +87,7 @@ export const PHIS_USERS_ACCESS_ROAD_NAMES: Readonly<Record<number, string>> = Ob
   [PhisUsersAccessRoad.Self]: "self",
   [PhisUsersAccessRoad.Background]: "background",
   [PhisUsersAccessRoad.Checkout]: "checkout",
+  [PhisUsersAccessRoad.Shared]: "shared",
 });
 export const PHIS_USERS_ACCESS_OPERATION_NAMES: Readonly<Record<number, string>> = Object.freeze({
   [PhisUsersAccessOperation.Describe]: "describe",

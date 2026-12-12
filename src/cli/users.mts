@@ -4,6 +4,7 @@ import type { PhisAddonManifestV1 } from "@phis/contracts/addon";
 import type { PhisUserField } from "@phis/contracts/users";
 
 import {
+  countPhisAddonAddressShares,
   grantPhisAddonUsersBackground,
   listPhisAddonUsersGrants,
   revokePhisAddonUsersBackground,
@@ -85,11 +86,16 @@ export async function runPhisAddonUsersCommand(pool: Pool, input: {
   if (addonFlag && listed.length === 0) {
     throw new Error(`${addonFlag} is not installed on this server or does not require users:v1.`);
   }
-  const rows = describePhisAddonUsersAccess(listed, await listPhisAddonUsersGrants(pool, site.id));
+  const rows = describePhisAddonUsersAccess(
+    listed,
+    await listPhisAddonUsersGrants(pool, site.id),
+    await countPhisAddonAddressShares(pool, site.id),
+  );
   const lines = rows.length === 0
     ? [`No installed Add-on requires users:v1.`]
     : rows.map((row) => `${row.addonId}  fields=${row.fields.join(",") || "-"}  background=${row.background.join(",") || "-"}`
       + `  granted=${row.granted.join(",") || "-"}  effective=${row.effective.join(",") || "-"}`
+      + (row.shared ? `  shared=${row.shared}(${row.shares})` : "")
       + (row.awaiting.length > 0 ? `  awaiting=${row.awaiting.join(",")}` : "")
       + (row.grantedAt ? `  since ${row.grantedAt} by ${row.grantedByUserId == null ? "the operator" : `user ${row.grantedByUserId}`}` : ""));
   return { data: { site: site.key, addons: rows }, lines };

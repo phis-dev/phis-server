@@ -11,7 +11,8 @@ export const dynamic = "force-dynamic";
  * This Site's `users:v1` access log, newest first, a page at a time (`page`, `pageSize` up to 100, 25 by
  * default), narrowed with `subject` (an entitlement subject among those named) and `addonId`: `{ items: [{
  * at, addonId, actor: { userId, displayName } | null, road, operation, subjects, addressIds, fields }] }`.
- * `road` is `staff`, `self`, `background` or `checkout`; `operation` `describe`, `addresses`,
+ * `road` is `staff`, `self`, `background`, `checkout` or `shared` (staff of an Add-on's ladder reading an address
+ * shared with it); `operation` `describe`, `addresses`,
  * `createAddress`, `fileOf` or `customerFile` (Core's own, `addonId` `@phis/server`); `fields` the
  * `users:v1` fields the answer carried. Site Admin only.
  */

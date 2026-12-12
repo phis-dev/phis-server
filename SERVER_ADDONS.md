@@ -2323,13 +2323,15 @@ state are not part of this service; see
 
 A person of the Site, as far as whoever is behind the call may read them (`@phis/contracts/users`, whose
 header is the specification): `describe({ subjects, fields })`, `addresses({ ids })`, `createAddress({
-subject, address, flags, replaces? })`. Built by `src/lib/addons/users-capability.ts`; the reads, the address
+subject, address, flags, replaces? })`, `shareAddress({ addressId })`, `endAddressShare({ addressId })`. Built by `src/lib/addons/users-capability.ts`; the reads, the address
 book and the log are `src/db/site-users.ts`.
 
-**The manifest.** `users: { fields, background? }` is required with the capability and refused without it:
+**The manifest.** `users: { fields, background?, shared? }` is required with the capability and refused without it:
 `fields` a non-empty list of `PHIS_USER_FIELDS` (`name`, `email`, `phone`, `address`) without duplicates,
 `background` a part of them. A field `fields` does not list is refused on every road: `describe` naming one
-throws, and so do `addresses` and `createAddress` without `address`.
+throws, and so do `addresses` and `createAddress` without `address`. `shared: { level }` names a
+`PhisGroupLevel` the Add-on's own ladder offers (`levels`) and needs `address` among `fields`; the manifest
+reader refuses it otherwise. See **Shared addresses** below.
 
 **The roads**, decided per person asked about, never by the Add-on:
 
@@ -2357,6 +2359,21 @@ on this Site. Nothing is read that nobody on the call may be told.
 duplicates, at most 1000 ids: anybody's for staff with `address`, the actor's own on the self road, anybody's
 in the background with `address` granted; an id of another Site, or one the road does not reach, is absent.
 
+**Shared addresses** (`phis.addon_address_shares`, DB.md). A fourth, narrower road for what a person handed to
+the Add-on for a record of its own. `shareAddress({ addressId })` works only on the self road: the acting
+person owns the address, it is current (neither `Superseded` nor `Removed`) and not a guest's, and the
+manifest declares `users.shared`; it is idempotent and marks the address handed out. From then on
+`addresses({ ids })` also answers that id (not `describe`) to an actor holding at least `users.shared.level`
+on the Add-on's own ladder, the Site Admin holding every level, and logs it on the road `shared` (5). No
+grant: the declaration is the Admin's to see and the person's choice of the address is the consent. The
+person cannot withdraw a share while the Add-on uses it; the Add-on calls `endAddressShare({ addressId })`
+(any road, its own share only, `{ ended }`) when none of its records points at the address any more, the
+address's deletion takes its shares, and the Site Admin ends every share of an Add-on with `DELETE
+/api/site/admin/users-access/{addonId}/shares` (`{ ended }`). The account's `GET /api/site/account/addresses`
+names, per address, `sharedWith: [{ id, name }]` (`name` the manifest's, as `GET /api/site/addons`), and
+the Admin's `GET /api/site/admin/users-access` rows carry `shared` (the level or null) and `shares` (the
+count).
+
 **The address book** (`phis.site_addresses`, DB.md) is per Site and never changes an entry's text.
 `createAddress` writes for the person themself, for a member by an actor holding `accounting`, or for a guest
 (`subject: null`) by anybody but an unverified hook -- a checkout without an account is a request nobody
@@ -2376,7 +2393,7 @@ under the same rules, never marking an address handed out. Their numbers are `PA
 
 **The access log.** Every answer that carries personal data is written to `phis.users_access_log` before it
 is handed over: who, which Add-on, which road (`checkout` for a guest's address written with neither an
-actor nor system authority), which call, which subjects and addresses, which fields. It is kept for the
+actor nor system authority, `shared` for an address read by the staff of the Add-on it was shared with), which call, which subjects and addresses, which fields. It is kept for the
 Site's `users_access_log_days` (90 unless `phis site set --users-access-log-days` says otherwise); the Core
 job `users-access-log.prune` and `phis maintain` (`users-access-log`) forget older rows.
 

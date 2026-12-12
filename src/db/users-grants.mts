@@ -74,3 +74,12 @@ export async function listPhisAddonUsersGrants(db: DbQueryable, siteId: number):
     grantedAt: row.granted_at.toISOString(),
   }));
 }
+
+/** How many addresses are shared with each Add-on on the Site (`users:v1` `shareAddress`), by Add-on id. */
+export async function countPhisAddonAddressShares(db: DbQueryable, siteId: number): Promise<Map<string, number>> {
+  const { rows } = await db.query<{ addon_id: string; shares: string }>(
+    `SELECT addon_id, COUNT(*) AS shares FROM phis.addon_address_shares WHERE site_id = $1 GROUP BY addon_id`,
+    [siteId],
+  );
+  return new Map(rows.map((row) => [row.addon_id, Number(row.shares)]));
+}

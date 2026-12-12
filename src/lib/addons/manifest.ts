@@ -2,7 +2,8 @@ import { createHash } from "node:crypto";
 
 import { isPhisServiceInterfaceCurrent, isPhisServiceKind, PHIS_SERVICE_KINDS } from "./core-services.ts";
 import { validatePhisAddonQueryCatalog } from "./query-descriptor.ts";
-import { validatePhisAddonManifestAccess } from "@phis/contracts/levels";
+import { PHIS_GROUP_LEVELS, type PhisGroupLevel } from "@phis/contracts/addon";
+import { phisLadderLevelFlag, phisLevelValue, readPhisAddonLevels, validatePhisAddonManifestAccess } from "@phis/contracts/levels";
 import { PhiSiteGroupKind } from "@phis/contracts/site-groups";
 import { validatePhisAddonSchemaDescriptor } from "./schema-descriptor.ts";
 import { PHIS_ADDON_ID_PATTERN } from "./schema-name.ts";
@@ -967,7 +968,7 @@ export function validatePhisAddonManifest(
     issues.push("users must be an object when it is stated at all.");
   } else {
     for (const key of Object.keys(value.users)) {
-      if (key !== "fields" && key !== "background") issues.push(`users.${key} is not part of users; users states fields and background.`);
+      if (key !== "fields" && key !== "background" && key !== "shared") issues.push(`users.${key} is not part of users; users states fields, background and shared.`);
     }
     const readFields = (list: unknown, field: string, nonEmpty: boolean) => {
       if (!Array.isArray(list) || (nonEmpty && list.length === 0)) {
@@ -987,6 +988,20 @@ export function validatePhisAddonManifest(
     if (value.users.background !== undefined) {
       for (const field of readFields(value.users.background, "users.background", false)) {
         if (!fields.includes(field)) issues.push(`users.background names ${field}, which users.fields does not list.`);
+      }
+    }
+    if (value.users.shared !== undefined) {
+      const shared = value.users.shared;
+      if (!isPhiRecord(shared) || Object.keys(shared).some((key) => key !== "level")) {
+        issues.push("users.shared must be an object stating only level.");
+      } else if (typeof shared.level !== "string" || !(PHIS_GROUP_LEVELS as readonly string[]).includes(shared.level)) {
+        issues.push(`users.shared.level must be one of ${PHIS_GROUP_LEVELS.join(", ")}.`);
+      } else {
+        if (!fields.includes("address")) issues.push("users.shared reads addresses; users.fields must list address.");
+        const offered = readPhisAddonLevels(value.levels).levels;
+        if ((offered & phisLadderLevelFlag(phisLevelValue(shared.level as PhisGroupLevel))) === 0) {
+          issues.push(`users.shared.level ${shared.level} is not a level this Add-on's ladder offers (levels).`);
+        }
       }
     }
   }

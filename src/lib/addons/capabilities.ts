@@ -30,7 +30,8 @@ import { resolvePhiSiteSourceLocale } from "@/lib/config-core";
 import { getPool } from "@/lib/db";
 import { buildPhisAddonDataCapability } from "./data-capability.ts";
 import { buildPhisAddonLevelsCapability, phisOwnLadderOf, readPhisActingSubject, type PhisActingSubject } from "./levels-capability.ts";
-import { meetsPhisLevelRequirement } from "@phis/contracts/levels";
+import { hasPhiLevel, type PhiLadderKey } from "@phis/contracts/access";
+import { meetsPhisLevelRequirement, phisLevelValue } from "@phis/contracts/levels";
 import { buildPhisAddonGroupsCapability } from "./groups-capability.ts";
 import { buildPhisAddonResourceLinksCapability } from "./resource-links-capability.ts";
 import { buildPhisAddonSupportCapability } from "./support-capability.ts";
@@ -524,6 +525,8 @@ export function buildPhisAddonCapabilities(input: {
       actorUserId: input.actorUserId,
       access: input.manifest.users,
       readSiteAccess,
+      holdsLevel: async (level) => actorUserId != null
+        && hasPhiLevel(await readSubject(), input.manifest.addonId as PhiLadderKey, phisLevelValue(level)),
       background: input.systemAuthority === true && input.actorUserId == null,
       unauthenticated: input.unauthenticated === true && input.systemAuthority !== true,
     });

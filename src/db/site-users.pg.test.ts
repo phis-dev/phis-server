@@ -64,12 +64,13 @@ describe.skipIf(process.env.PHIS_PG_TEST !== "1")("users:v1", () => {
   let ada: number;
   let subject: string;
 
-  const capability = (actorUserId: number | null, options: { background?: boolean; backgroundFields?: PhisUserField[]; on?: PhiTestSite } = {}) =>
+  const capability = (actorUserId: number | null, options: { background?: boolean; backgroundFields?: PhisUserField[]; on?: PhiTestSite; shared?: boolean; holdsLevel?: boolean } = {}) =>
     buildPhisAddonUsersCapability({
       addonId: READER,
       siteId: (options.on ?? site).id,
       actorUserId,
-      access: { fields: ALL, background: options.backgroundFields ?? ["name", "address"] },
+      access: { fields: ALL, background: options.backgroundFields ?? ["name", "address"], ...(options.shared ? { shared: { level: "manager" as const } } : {}) },
+      holdsLevel: async () => options.holdsLevel === true,
       readSiteAccess: async () => (actorUserId == null ? () => false : readPhisSiteAccessHolder((options.on ?? site).id, actorUserId)),
       background: options.background === true,
     });
@@ -315,6 +316,66 @@ describe.skipIf(process.env.PHIS_PG_TEST !== "1")("users:v1", () => {
       expect(await outbox(site)).toHaveLength(2);
       const [described] = await capability(person).describe({ subjects: [own], fields: ["address"] });
       expect(described!.addresses).toEqual([]);
+    });
+  });
+
+  describe("shared addresses", () => {
+    const sharedRows = async (id: number) => {
+      const pool = await requirePhiTestDatabase();
+      const { rows } = await pool.query(`SELECT addon_id FROM phis.addon_address_shares WHERE site_id = $1 AND address_id = $2`, [site.id, id]);
+      return rows;
+    };
+
+    it("lets the holder of the level read what a person shared, logs it on the shared road, and nobody else", async () => {
+      const person = await createPhiTestUser(site);
+      const pool = await requirePhiTestDatabase();
+      const own = await ensureEntitlementSubject(pool, site.id, person);
+      const home = await capability(person).createAddress({ subject: own, address: HOME, flags: PhisSiteAddressFlags.Billing });
+      const unshared = await capability(person).createAddress({ subject: own, address: { ...HOME, city: "Bath" }, flags: PhisSiteAddressFlags.Billing });
+      await clear();
+      const asPerson = capability(person, { shared: true });
+      await asPerson.shareAddress({ addressId: home.id });
+      await asPerson.shareAddress({ addressId: home.id });
+      expect(await sharedRows(home.id)).toHaveLength(1);
+
+      const manager = capability(author, { shared: true, holdsLevel: true });
+      expect((await manager.addresses({ ids: [home.id, unshared.id] })).map((address) => address.id)).toEqual([home.id]);
+      const log = await logOf(site);
+      expect(log.at(-1)).toMatchObject({ actor_user_id: author, road: PhisUsersAccessRoad.Shared, operation: 2, address_ids: [home.id] });
+      // A member of the ladder below the level, and an Add-on that declares nothing, read nothing.
+      expect(await capability(author, { shared: true }).addresses({ ids: [home.id] })).toEqual([]);
+      expect(await capability(author, { holdsLevel: true }).addresses({ ids: [home.id] })).toEqual([]);
+    });
+
+    it("shares only the person's own current address, and ends only the Add-on's own share", async () => {
+      const person = await createPhiTestUser(site);
+      const pool = await requirePhiTestDatabase();
+      const own = await ensureEntitlementSubject(pool, site.id, person);
+      const first = await capability(person).createAddress({ subject: own, address: HOME, flags: PhisSiteAddressFlags.Billing });
+      const asPerson = capability(person, { shared: true });
+      await expect(capability(author, { shared: true }).shareAddress({ addressId: first.id })).rejects.toThrow(/current address of this person/u);
+      const guest = await capability(null, { background: false }).createAddress({ subject: null, address: HOME, flags: PhisSiteAddressFlags.Billing });
+      await expect(asPerson.shareAddress({ addressId: guest.id })).rejects.toThrow(/current address of this person/u);
+      await asPerson.shareAddress({ addressId: first.id });
+      expect(await capability(null, { shared: true }).endAddressShare({ addressId: first.id + 1000000 })).toEqual({ ended: 0 });
+      // A newer version supersedes it: the old one is no longer shared again, its share stays until ended.
+      await asPerson.createAddress({ subject: own, address: { ...HOME, line1: "2 New Road" }, flags: PhisSiteAddressFlags.Billing, replaces: first.id });
+      await expect(asPerson.shareAddress({ addressId: first.id })).rejects.toThrow(/current address of this person/u);
+      expect(await sharedRows(first.id)).toHaveLength(1);
+    });
+
+    it("ends the share when the Add-on says so, and with the address when it is deleted", async () => {
+      const person = await createPhiTestUser(site);
+      const pool = await requirePhiTestDatabase();
+      const own = await ensureEntitlementSubject(pool, site.id, person);
+      const address = await capability(person).createAddress({ subject: own, address: HOME, flags: PhisSiteAddressFlags.Billing });
+      await capability(person, { shared: true }).shareAddress({ addressId: address.id });
+      expect(await capability(author, { shared: true }).endAddressShare({ addressId: address.id })).toEqual({ ended: 1 });
+      expect(await sharedRows(address.id)).toHaveLength(0);
+      expect(await capability(author, { shared: true, holdsLevel: true }).addresses({ ids: [address.id] })).toEqual([]);
+      await capability(person, { shared: true }).shareAddress({ addressId: address.id });
+      await pool.query(`DELETE FROM phis.site_addresses WHERE id = $1`, [address.id]);
+      expect(await sharedRows(address.id)).toHaveLength(0);
     });
   });
 

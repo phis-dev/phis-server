@@ -59,6 +59,24 @@ describe("users in a manifest", () => {
   });
 });
 
+describe("users.shared in a manifest", () => {
+  const ladder = { levels: 9, levelDescriptions: { member: "Reads.", manager: "Verifies." }, sourceLocale: "en" };
+  const sharedIssues = (users: unknown, extra: Record<string, unknown> = ladder) =>
+    validatePhisAddonManifest(manifest({ users, ...extra })).issues;
+
+  it("admits a level the ladder offers, with address among the fields", () => {
+    expect(sharedIssues({ fields: ["address"], shared: { level: "manager" } })).toEqual([]);
+  });
+
+  it("refuses a level the ladder does not offer, a ladder without levels, no address and a malformed level", () => {
+    expect(sharedIssues({ fields: ["address"], shared: { level: "editor" } }).join("\n")).toMatch(/users\.shared\.level editor is not a level/u);
+    expect(sharedIssues({ fields: ["address"], shared: { level: "manager" } }, {}).join("\n")).toMatch(/users\.shared\.level manager is not a level/u);
+    expect(sharedIssues({ fields: ["name"], shared: { level: "manager" } })).toContain("users.shared reads addresses; users.fields must list address.");
+    expect(sharedIssues({ fields: ["address"], shared: { level: "boss" } }).join("\n")).toMatch(/users\.shared\.level must be one of/u);
+    expect(sharedIssues({ fields: ["address"], shared: { level: "manager", extra: 1 } }).join("\n")).toMatch(/users\.shared must be an object stating only level/u);
+  });
+});
+
 describe("requestContext in a manifest", () => {
   const issuesOfContext = (requestContext: unknown) => validatePhisAddonManifest(manifest({ requestContext }, [])).issues;
 

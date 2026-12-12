@@ -10,6 +10,7 @@ const mocks = vi.hoisted(() => {
     actor: vi.fn(),
     current: vi.fn(async (_siteId: number, _userIds: readonly number[], _options: unknown) => new Map()),
     create: vi.fn(async (input: Record<string, unknown>): Promise<unknown> => ({ id: 31, subject: "sub_me", ...(input.address as object), flags: input.flags })),
+    shares: vi.fn(async (_siteId: number, _ids: readonly number[]) => new Map<number, string[]>()),
     remove: vi.fn(async (_input: Record<string, unknown>): Promise<"deleted" | "removed" | null> => "deleted"),
   };
 });
@@ -24,7 +25,9 @@ vi.mock("@/db/site-users", () => ({
   readPhisCurrentSiteAddresses: mocks.current,
   createPhisSiteAddress: mocks.create,
   removePhisSiteAddress: mocks.remove,
+  readPhisSiteAddressShares: mocks.shares,
 }));
+vi.mock("@/lib/addons/installed", () => ({ getPhisAddonInstalledManifest: () => ({ "@phis/domains": { manifest: { name: "Domains" } } }) }));
 
 import { GET, POST } from "./route";
 import { DELETE, PUT } from "./[id]/route";
@@ -45,8 +48,20 @@ describe("/api/site/account/addresses", () => {
   it("lists the person's current addresses, not marking them handed out", async () => {
     mocks.current.mockResolvedValueOnce(new Map([[9, [{ id: 3 }]]]));
     const response = await GET(new NextRequest(url));
-    expect(await response.json()).toEqual({ items: [{ id: 3 }] });
+    expect(await response.json()).toEqual({ items: [{ id: 3, sharedWith: [] }] });
     expect(mocks.current).toHaveBeenCalledWith(4, [9], { handedOut: false });
+  });
+
+  it("names the Add-ons an address is shared with by their display name", async () => {
+    mocks.current.mockResolvedValueOnce(new Map([[9, [{ id: 3 }, { id: 4 }]]]));
+    mocks.shares.mockResolvedValueOnce(new Map([[3, ["@phis/domains", "@gone/addon"]]]));
+    expect(await (await GET(new NextRequest(url))).json()).toEqual({
+      items: [
+        { id: 3, sharedWith: [{ id: "@phis/domains", name: "Domains" }, { id: "@gone/addon", name: "@gone/addon" }] },
+        { id: 4, sharedWith: [] },
+      ],
+    });
+    expect(mocks.shares).toHaveBeenCalledWith(4, [3, 4]);
   });
 
   it("writes a new address with 201 and a new version with 200, for the person and never handed out", async () => {

@@ -3716,9 +3716,28 @@ CREATE TABLE IF NOT EXISTS phis.addon_users_grants (
   CONSTRAINT addon_users_grants_fields_check CHECK (fields BETWEEN 1 AND 15)
 );
 
+-- An address a person shared with an Add-on (users:v1 `shareAddress`): the Add-on's staff of the manifest's
+-- `users.shared.level` read it through `addresses` while the row stands. The row is the state; the Add-on
+-- ends it (`endAddressShare`) once none of its records uses the address, the Site's admin may end every
+-- share of an Add-on, and the address's deletion takes its shares with it. `subject` is the person's
+-- entitlement subject, kept so the account can say what is shared without a join.
+CREATE TABLE IF NOT EXISTS phis.addon_address_shares (
+  site_id SMALLINT NOT NULL REFERENCES phis.sites(id) ON DELETE CASCADE,
+  addon_id VARCHAR(255) NOT NULL REFERENCES phis.server_addons(addon_id) ON DELETE CASCADE,
+  address_id INT NOT NULL REFERENCES phis.site_addresses(id) ON DELETE CASCADE,
+  subject VARCHAR(40) NOT NULL,
+  created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+  PRIMARY KEY (site_id, addon_id, address_id)
+);
+
+-- A person's shares, which the account shows under each address.
+CREATE INDEX IF NOT EXISTS addon_address_shares_address_idx
+  ON phis.addon_address_shares (address_id);
+
 -- Every users:v1 answer that carried a person's data, kept for the Site's `users_access_log_days`: who
 -- asked (`actor_user_id`, NULL without an acting person), through which Add-on, by which road
--- (1 = staff, 2 = self, 3 = background, 4 = checkout: a guest's address written without either), with
+-- (1 = staff, 2 = self, 3 = background, 4 = checkout: a guest's address written without either, 5 = shared:
+-- staff of an Add-on's ladder reading an address a person shared with it), with
 -- which call (`operation`: 1 = describe, 2 = addresses, 3 = createAddress, 4 = threads:v1 fileOf in the
 -- background, 5 = Core's customer file, GET /api/site/members/{userId}/file, whose `addon_id` is
 -- '@phis/server'), about which subjects and addresses, and which fields (bits as in `addon_users_grants`). No foreign keys besides the Site: the
@@ -3734,7 +3753,7 @@ CREATE TABLE IF NOT EXISTS phis.users_access_log (
   address_ids INT[] NOT NULL DEFAULT '{}',
   fields SMALLINT NOT NULL,
   created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
-  CONSTRAINT users_access_log_road_check CHECK (road BETWEEN 1 AND 4),
+  CONSTRAINT users_access_log_road_check CHECK (road BETWEEN 1 AND 5),
   CONSTRAINT users_access_log_operation_check CHECK (operation BETWEEN 1 AND 5),
   CONSTRAINT users_access_log_fields_check CHECK (fields BETWEEN 1 AND 15)
 );

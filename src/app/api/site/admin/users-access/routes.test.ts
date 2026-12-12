@@ -10,6 +10,8 @@ const mocks = vi.hoisted(() => ({
   actor: vi.fn(),
   grants: vi.fn(async (_pool: unknown, _siteId: number): Promise<unknown[]> => []),
   grant: vi.fn(async (_pool: unknown, _input: Record<string, unknown>): Promise<boolean> => true),
+  shares: vi.fn(async (_pool: unknown, _siteId: number) => new Map<string, number>()),
+  endShares: vi.fn(async (_siteId: number, _addonId: string) => 3),
   revoke: vi.fn(async (_pool: unknown, _input: Record<string, unknown>) => true),
   days: vi.fn(async (_siteId: number): Promise<number | null> => 90),
   setDays: vi.fn(async (_siteId: number, _days: number) => undefined),
@@ -27,17 +29,20 @@ vi.mock("@/db/users-grants.mts", () => ({
   listPhisAddonUsersGrants: mocks.grants,
   grantPhisAddonUsersBackground: mocks.grant,
   revokePhisAddonUsersBackground: mocks.revoke,
+  countPhisAddonAddressShares: mocks.shares,
 }));
 vi.mock("@/db/site-users", () => ({
   readPhisUsersAccessLogDays: mocks.days,
   setPhisUsersAccessLogDays: mocks.setDays,
   listPhisUsersAccessLog: mocks.log,
+  endPhisSiteAddressSharesOfAddon: mocks.endShares,
 }));
 
 import { GET } from "./route";
 import { DELETE, PUT } from "./[addonId]/route";
 import { PUT as PUT_RETENTION } from "./retention/route";
 import { GET as GET_LOG } from "./log/route";
+import { DELETE as DELETE_SHARES } from "./[addonId]/shares/route";
 
 const CRM = "@acme/crm";
 const actorWith = (flags: number) => ({
@@ -65,9 +70,22 @@ describe("/api/site/admin/users-access", () => {
       retentionDays: 90,
       addons: [{
         addonId: CRM, fields: ["name", "email", "address"], background: ["name", "address"], granted: ["name", "email"],
-        effective: ["name"], awaiting: ["address"], grantedAt: "2026-11-24T00:00:00.000Z", grantedByUserId: 7,
+        effective: ["name"], awaiting: ["address"], grantedAt: "2026-11-24T00:00:00.000Z", grantedByUserId: 7, shared: null, shares: 0,
       }],
     });
+  });
+
+  it("lists the level that reads shared addresses and how many are shared, and ends them all for the Admin only", async () => {
+    mocks.installed[CRM] = { flags: 1, manifest: { requiredCoreCapabilities: [PHIS_CORE_CAPABILITIES.users], users: { fields: ["address"], shared: { level: "manager" } } } };
+    mocks.shares.mockResolvedValueOnce(new Map([[CRM, 3]]));
+    const [row] = (await (await GET(new NextRequest(url))).json()).addons;
+    expect(row).toMatchObject({ shared: "manager", shares: 3 });
+    const revoke = () => DELETE_SHARES(new NextRequest(`${url}/${encodeURIComponent(CRM)}/shares`, { method: "DELETE" }), { params: Promise.resolve({ addonId: CRM }) });
+    const response = await revoke();
+    expect(await response.json()).toEqual({ ended: 3 });
+    expect(mocks.endShares).toHaveBeenCalledWith(4, CRM);
+    mocks.actor.mockResolvedValue(actorWith(PhiBaseRole.Accountant));
+    expect((await revoke()).status).toBe(403);
   });
 
   it("grants a part of what the manifest asks, in the Admin's name, and answers the row", async () => {

@@ -2096,13 +2096,45 @@ Contract:
 - Granted, withdrawn and listed by the Site Admin (`/api/site/admin/users-access`, `granted_by_user_id` the Admin) and by the operator with `phis addon users` (`granted_by_user_id` NULL). Purging the Add-on deletes its grants.
 - A grant that includes `name`, while the manifest asks `name` in the background, also opens the person's file to the Add-on with nobody acting: `threads:v1` `fileOf`, and `get` and `reply` on that file (the reader predicate joins this table, so withdrawing the grant ends the reach at once).
 
+### `phis.addon_address_shares`
+
+- `site_id SMALLINT NOT NULL REFERENCES phis.sites(id) ON DELETE CASCADE`
+- `addon_id VARCHAR(255) NOT NULL REFERENCES phis.server_addons(addon_id) ON DELETE CASCADE`
+- `address_id INT NOT NULL REFERENCES phis.site_addresses(id) ON DELETE CASCADE`
+- `subject VARCHAR(40) NOT NULL`
+- `created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()`
+- `PRIMARY KEY (site_id, addon_id, address_id)`; index `addon_address_shares_address_idx` on `(address_id)`
+
+Contract:
+- An address a person shared with an Add-on (`users:v1` `shareAddress`, SERVER_ADDONS.md): the row is the whole state, there is no flag. While it stands, `addresses({ ids })` answers the id to staff holding the manifest's `users.shared.level` on the Add-on's ladder. `subject` is the person's entitlement subject on the Site.
+- Written by the person's own call, deleted by the Add-on (`endAddressShare`), by the Site Admin (`DELETE /api/site/admin/users-access/{addonId}/shares`), and by cascade with the address, the Add-on's purge or the Site.
+- Shown in the person's account (`sharedWith` of `GET /api/site/account/addresses`) and counted per Add-on on the admin's users-access page.
+
+Existing databases take the table and the widened road check by hand (`/var/tmp/core-0.14/sql/addon-address-shares.sql`, one transaction, as the serving role):
+
+```sql
+BEGIN;
+CREATE TABLE IF NOT EXISTS phis.addon_address_shares (
+  site_id SMALLINT NOT NULL REFERENCES phis.sites(id) ON DELETE CASCADE,
+  addon_id VARCHAR(255) NOT NULL REFERENCES phis.server_addons(addon_id) ON DELETE CASCADE,
+  address_id INT NOT NULL REFERENCES phis.site_addresses(id) ON DELETE CASCADE,
+  subject VARCHAR(40) NOT NULL,
+  created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+  PRIMARY KEY (site_id, addon_id, address_id)
+);
+CREATE INDEX IF NOT EXISTS addon_address_shares_address_idx ON phis.addon_address_shares (address_id);
+ALTER TABLE phis.users_access_log DROP CONSTRAINT IF EXISTS users_access_log_road_check;
+ALTER TABLE phis.users_access_log ADD CONSTRAINT users_access_log_road_check CHECK (road BETWEEN 1 AND 5);
+COMMIT;
+```
+
 ### `phis.users_access_log`
 
 - `id BIGSERIAL PRIMARY KEY`
 - `site_id SMALLINT NOT NULL REFERENCES phis.sites(id) ON DELETE CASCADE`
 - `addon_id VARCHAR(255) NOT NULL`
 - `actor_user_id INT NULL`
-- `road SMALLINT NOT NULL` (`CHECK BETWEEN 1 AND 4`)
+- `road SMALLINT NOT NULL` (`CHECK BETWEEN 1 AND 5`)
 - `operation SMALLINT NOT NULL` (`CHECK BETWEEN 1 AND 5`)
 - `subjects VARCHAR(40)[] NOT NULL DEFAULT '{}'`, `address_ids INT[] NOT NULL DEFAULT '{}'`
 - `fields SMALLINT NOT NULL` (`CHECK BETWEEN 1 AND 15`)
@@ -2110,7 +2142,7 @@ Contract:
 - index `users_access_log_site_idx` on `(site_id, created_at)`
 
 Contract:
-- One row per `users:v1` answer that carried personal data, written before it is handed over: who asked (`actor_user_id`, NULL with nobody acting), which Add-on, by which road (`PhisUsersAccessRoad`: `1 = staff`, `2 = self`, `3 = background`, `4 = checkout`, a guest's address written by a request with neither), which call (`operation`: `1 = describe`, `2 = addresses`, `3 = createAddress`, `4 = fileOf` in the background, `5 = customerFile`, Core's own `GET /api/site/members/{userId}/file` with `addon_id = '@phis/server'`), about which subjects and addresses, and which fields (bits as in `addon_users_grants`). A `describe` that answered on two roads writes one row per road; an answer that carried nothing writes none.
+- One row per `users:v1` answer that carried personal data, written before it is handed over: who asked (`actor_user_id`, NULL with nobody acting), which Add-on, by which road (`PhisUsersAccessRoad`: `1 = staff`, `2 = self`, `3 = background`, `4 = checkout`, a guest's address written by a request with neither, `5 = shared`, staff of an Add-on's ladder reading an address shared with it), which call (`operation`: `1 = describe`, `2 = addresses`, `3 = createAddress`, `4 = fileOf` in the background, `5 = customerFile`, Core's own `GET /api/site/members/{userId}/file` with `addon_id = '@phis/server'`), about which subjects and addresses, and which fields (bits as in `addon_users_grants`). A `describe` that answered on two roads writes one row per road; an answer that carried nothing writes none.
 - No foreign keys besides the Site: the log outlives the Add-on, the account and the address it names.
 - Read by the Site Admin, newest first, through `GET /api/site/admin/users-access/log`; the retention is set with `PUT /api/site/admin/users-access/retention` or `phis site set --users-access-log-days`.
 - Retention: the Core job `users-access-log.prune` (daily 03:10; by hand `phis maintain`, `users-access-log`) deletes rows older than the Site's `sites.users_access_log_days`, in batches of 1000 (at most 50 per run).

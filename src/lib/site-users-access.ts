@@ -1,6 +1,6 @@
 import "server-only";
 
-import { listPhisAddonUsersGrants } from "@/db/users-grants.mts";
+import { countPhisAddonAddressShares, listPhisAddonUsersGrants } from "@/db/users-grants.mts";
 import { getPool } from "@/lib/db";
 import { getPhisAddonInstalledManifest } from "@/lib/addons/installed";
 import { describePhisAddonUsersAccess } from "@/lib/addons/users-access";
@@ -18,5 +18,6 @@ export function listInstalledPhisUsersReaders() {
 
 export async function readSitePhisUsersAccess(siteId: number, addonId?: string) {
   const readers = listInstalledPhisUsersReaders().filter((entry) => addonId === undefined || entry.addonId === addonId);
-  return describePhisAddonUsersAccess(readers, await listPhisAddonUsersGrants(getPool(), siteId));
+  const [grants, shares] = await Promise.all([listPhisAddonUsersGrants(getPool(), siteId), countPhisAddonAddressShares(getPool(), siteId)]);
+  return describePhisAddonUsersAccess(readers, grants, shares);
 }

@@ -1,4 +1,5 @@
 import { PHIS_CORE_CAPABILITIES, type PhisAddonManifestV1 } from "@phis/contracts/addon";
+import type { PhisGroupLevel } from "@phis/contracts/addon";
 import type { PhisUserField } from "@phis/contracts/users";
 
 import type { PhisAddonUsersGrant } from "../../db/users-grants.mts";
@@ -19,6 +20,10 @@ export type PhisAddonUsersAccessRow = {
   awaiting: PhisUserField[];
   grantedAt: string | null;
   grantedByUserId: number | null;
+  /** The ladder level whose holders read the addresses people share with the Add-on, or null. */
+  shared: PhisGroupLevel | null;
+  /** How many addresses are shared with the Add-on on this Site now. */
+  shares: number;
 };
 
 export function isPhisUsersReader(manifest: Pick<PhisAddonManifestV1, "requiredCoreCapabilities">) {
@@ -28,6 +33,7 @@ export function isPhisUsersReader(manifest: Pick<PhisAddonManifestV1, "requiredC
 export function describePhisAddonUsersAccess(
   addons: readonly { addonId: string; manifest: Pick<PhisAddonManifestV1, "requiredCoreCapabilities" | "users"> }[],
   grants: readonly PhisAddonUsersGrant[],
+  shares: ReadonlyMap<string, number> = new Map(),
 ): PhisAddonUsersAccessRow[] {
   const byAddon = new Map(grants.map((grant) => [grant.addonId, grant]));
   return addons
@@ -45,6 +51,8 @@ export function describePhisAddonUsersAccess(
         awaiting: background.filter((field) => (grantedBits & phisUserFieldBitsOf([field])) === 0),
         grantedAt: held?.grantedAt ?? null,
         grantedByUserId: held?.grantedByUserId ?? null,
+        shared: entry.manifest.users?.shared?.level ?? null,
+        shares: shares.get(entry.addonId) ?? 0,
       };
     });
 }
