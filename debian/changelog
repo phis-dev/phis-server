@@ -1,3 +1,13 @@
+phis (0.14.2-1) unstable; urgency=medium
+
+  * A verified Add-on hook delivery whose handler fails (an exception, an
+    invalid answer or a non-2xx status) gives its delivery ID back, so the
+    sender's redelivery is processed; a delivery handled with 2xx stays
+    deduplicated. A handler still running past Core's timeout keeps the ID
+    until it settles. No schema or contract change.
+
+ -- Marius Schumacher <marius.schumacher@phisys.com>  Sat, 12 Dec 2026 20:45:24 +0000
+
 phis (0.14.1-1) unstable; urgency=medium
 
   * Without a valid NEXT_SERVER_ACTIONS_ENCRYPTION_KEY the server now ends
