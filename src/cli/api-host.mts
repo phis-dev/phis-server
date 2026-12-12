@@ -46,12 +46,15 @@ export function renderPhisApiNginxConfig(input: { site: string; host: string; up
     "        proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;",
     "        proxy_connect_timeout 5s;",
   ];
-  const location = (match: string, upstream: string, timeouts: string) => [
+  // The mirror's own credential: a mirror client sends the published read token in x-phis-token, and Core's
+  // /api/v1 guard reads it from there, so the two mirror doors pass it (as the cdn host's doors did).
+  const mirrorStripped = stripped.filter((line) => !line.includes("x-phis-token"));
+  const location = (match: string, upstream: string, timeouts: string, strip = stripped) => [
     `    location ${match} {`,
     `        proxy_pass ${upstream};`,
     ...forwarded,
     ...timeouts.split("\n"),
-    ...stripped,
+    ...strip,
     "    }",
   ];
   const site = "        proxy_read_timeout 60s;\n        proxy_send_timeout 60s;";
@@ -62,9 +65,9 @@ export function renderPhisApiNginxConfig(input: { site: string; host: string; up
     "",
     ...location("/api/addons/", input.upstream, site),
     "",
-    ...location("= /api/v1/tr", input.core, mirror),
+    ...location("= /api/v1/tr", input.core, mirror, mirrorStripped),
     "",
-    ...location("= /api/v1/locales", input.core, mirror),
+    ...location("= /api/v1/locales", input.core, mirror, mirrorStripped),
     "",
     "    # Everything else is not published here.",
     "    location / {",

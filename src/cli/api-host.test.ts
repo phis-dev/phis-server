@@ -33,9 +33,15 @@ describe("renderPhisApiNginxConfig", () => {
 
   it("strips the internal headers and the caller's credentials in every proxied location", () => {
     const content = renderPhisApiNginxConfig(input);
-    for (const header of ["Authorization", "x-phis-site-key", "x-phis-token"]) {
+    for (const header of ["Authorization", "x-phis-site-key", "x-phis-internal-token"]) {
       expect(content.split(`proxy_set_header ${header} "";`)).toHaveLength(5);
     }
+    // x-phis-token is the mirror client's read token: stripped at the Site doors, passed at the mirror's.
+    const block = (match: string) => content.split(`location ${match} {`)[1].split("\n    }")[0];
+    expect(block("/api/hooks/")).toContain('proxy_set_header x-phis-token "";');
+    expect(block("/api/addons/")).toContain('proxy_set_header x-phis-token "";');
+    expect(block("= /api/v1/tr")).not.toContain("x-phis-token");
+    expect(block("= /api/v1/locales")).not.toContain("x-phis-token");
     expect(content).not.toContain("proxy_cache");
     expect(content).not.toContain("add_header Cache-Control");
   });
