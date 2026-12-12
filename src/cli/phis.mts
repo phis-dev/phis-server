@@ -172,10 +172,13 @@ import { runPhisProductCommand } from "./products.mts";
 import { reconcileProductSupplyAfterChange, syncAddonProductsAtSite } from "./product-sync.mts";
 import {
   bindModuleMedia,
+  checkModuleMedia,
   describeModuleMediaOutcome,
   listModuleMedia,
   syncModuleMedia,
+  syncModuleMediaWithWarnings,
 } from "./module-media.mts";
+import { runSiteUpdateAfterInstall } from "./site-update.mts";
 import {
   describeModuleProductOutcome,
   describeModuleProductStates,
@@ -237,7 +240,6 @@ import {
   type SiteModuleBlockUsageRecord,
 } from "../db/site-module-usage.ts";
 import {
-  buildPhiSiteReleaseArtifact,
   PHI_SITE_SCAFFOLD_PACKAGE_MANAGERS,
   reconcilePhiSiteScaffold,
   resolvePhiSiteInstallArgs,
@@ -1476,6 +1478,16 @@ async function runSiteCheckCommand(flags: FlagMap, json: boolean) {
     throw new Error(`Site ${site.key} answered ${response.status}${body?.error ? `: ${body.error}` : ""}.`);
   }
 
+  try {
+    await checkModuleMedia({
+      siteKey: site.key,
+      siteRoot: resolveSiteSource(site, mergedConfig.sites).path,
+      packageNames: (readSiteModuleDesiredState(configRoot).sites[site.key]?.modules ?? []).map((entry) => entry.packageName),
+    });
+  } catch (error) {
+    console.warn(`Warning: Could not locate Module media declarations for ${site.key}: ${error instanceof Error ? error.message : String(error)}. Check the Site source path, then run phis module media sync --site ${site.key}.`);
+  }
+
   if (json) {
     printJson(body);
   } else if (body.ok) {
@@ -1856,6 +1868,9 @@ async function runSiteModuleCommand(command: string, remaining: readonly string[
     writeSiteModuleDesiredState(configRoot, state);
     const result = writeSiteModuleProjection(siteRoot, state.sites[site.key].modules);
     const report = inspectSiteModulePackage(siteRoot, packageName);
+    if (report.root !== null) {
+      await syncModuleMediaWithWarnings({ siteKey: site.key, siteRoot, packageNames: [packageName] });
+    }
     if (json) {
       printJson({ site: site.key, root: siteRoot, added: entry, report, ...result });
     } else {
@@ -2408,50 +2423,18 @@ async function runSiteScaffoldCommand(
   if (shouldInstall) {
     await runPhiSitePackageCommand(result.root, manager, resolvePhiSiteInstallArgs(manager, false));
   }
-  /*
-   * Between the install and the build: the packages are in `node_modules`, so what they declare can be read,
-   * and the build that follows may already name the pictures. Core does the writing; a refused item or an
-   * unreachable Core stops the update here, before a release is built that would lack them.
-   */
-  let moduleMedia: Awaited<ReturnType<typeof syncModuleMedia>> | null = null;
-  if (mode === "update") {
-    moduleMedia = await syncModuleMedia({
-      siteKey: site.key,
-      siteRoot: result.root,
-      packageNames: (readSiteModuleDesiredState(configRoot).sites[site.key]?.modules ?? []).map((entry) => entry.packageName),
-    });
-    if (!json) {
-      for (const item of moduleMedia.items.filter((entry) => entry.status !== "unchanged")) {
-        console.log(`  module media: ${describeModuleMediaOutcome(item)}`);
-      }
-    }
-    if (moduleMedia.refused.length > 0) {
-      throw new Error(
-        `phis update stopped: Core refused ${moduleMedia.refused.length} Module media item(s):\n` +
-        moduleMedia.refused.map((item) => `  ${describeModuleMediaOutcome(item)}`).join("\n"),
-      );
-    }
-  }
-  /*
-   * After the pictures, which a proposed product may name. The proposals are handed to Core, which takes
-   * them when a Site Admin activates the package in the Builder; taking one makes a product as somebody,
-   * so the update takes them itself only with `--as`. A proposal not taken yet is a state, not a fault.
-   */
-  let moduleProducts: Awaited<ReturnType<typeof syncModuleProducts>> | null = null;
-  if (mode === "update") {
-    const packageNames = (readSiteModuleDesiredState(configRoot).sites[site.key]?.modules ?? []).map((entry) => entry.packageName);
-    moduleProducts = await syncModuleProducts({ siteKey: site.key, siteRoot: result.root, packageNames, as: getOptionalFlag(flags, "as") });
-    if (!json) {
-      for (const item of moduleProducts.items.filter((entry) => entry.status !== "taken")) {
-        console.log(`  module products: ${describeModuleProductOutcome(item)}`);
-      }
-    }
-  }
-  if (mode === "update") {
-    await runPhiSitePackageCommand(result.root, manager, ["run", "typecheck"]);
-    await runPhiSitePackageCommand(result.root, manager, ["run", "build"]);
-  }
-  const release = mode === "update" ? await buildPhiSiteReleaseArtifact(result.root) : null;
+  // The installed packages declare media and products; media failures warn without blocking the build.
+  const updated = mode === "update" ? await runSiteUpdateAfterInstall({
+    siteKey: site.key,
+    siteRoot: result.root,
+    packageNames: (readSiteModuleDesiredState(configRoot).sites[site.key]?.modules ?? []).map((entry) => entry.packageName),
+    manager,
+    as: getOptionalFlag(flags, "as"),
+    json,
+  }) : null;
+  const moduleMedia = updated?.moduleMedia ?? null;
+  const moduleProducts = updated?.moduleProducts ?? null;
+  const release = updated?.release ?? null;
   // The release links to this file rather than carrying it, so a release built without it starts and fails.
   const runtimeConfigMissing = mode === "update" && !existsSync(path.join(result.root, "config", "site-runtime.json"));
   if (json) {

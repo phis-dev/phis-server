@@ -127,6 +127,25 @@ twice. For every declared folder, then every file:
 It is idempotent, writes nothing when nothing is missing, and never deletes an Asset. Removing the
 package leaves the Assets and the rows; `phis module del` says so.
 
+`phis update` invokes the same sync logic after dependency installation and before typecheck/build.
+`phis module add` invokes it for the added package when that package is already installed; otherwise
+the command keeps its installation hint. A refused item, invalid declaration or unreachable Core is a
+warning in these automatic imports, with package/key context where available and a sync command to
+retry. The Site update or addition continues, so an unavailable media service does not prevent building
+the Site. The explicit `phis module media sync` command still fails on these conditions.
+
+Product proposals can refer to these pictures. An update whose media sync failed or refused an item
+therefore defers product synchronization, warns with `phis module products sync --site <site key>` as
+the remedy, and continues the build. After successful media sync, product errors retain their existing
+failure policy. Warnings remain visible on stderr with `--json`.
+
+`phis site check --key <site key>` reads the installed declarations and uses the same missing-target
+semantics as `phis module media list`. It warns once per declared file or folder without an Asset or
+Folder, including a `Bound` row with a `NULL` target, naming package/key and the media sync command.
+This is a read-only check: it never repairs rows or imports objects. Media inspection failures warn
+without changing the existing capability diagnostic's exit status, and no Core request is needed when
+no installed package declares media.
+
 Because a missing Asset is simply written again, the step repairs itself after a restore that lost
 files, and on a Site moved to another Core it creates the Module's pictures afresh with that Core's ids
 -- they need not be part of any backup.

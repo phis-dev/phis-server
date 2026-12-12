@@ -161,6 +161,25 @@ export type ModuleMediaSyncReport = {
   refused: PhisModuleMediaOutcome[];
 };
 
+/** Update and add can finish without pictures; the explicit sync command remains strict. */
+export async function syncModuleMediaWithWarnings(
+  input: Parameters<typeof syncModuleMedia>[0],
+  warn: (message: string) => void = console.warn,
+): Promise<ModuleMediaSyncReport | null> {
+  const sourceArg = `'${input.siteRoot.replace(/'/g, "'\\''")}'`;
+  const remedy = `Run phis module media sync --site ${input.siteKey} --path ${sourceArg} after fixing the cause.`;
+  try {
+    const report = await syncModuleMedia(input);
+    for (const item of report.refused) {
+      warn(`Warning: Module media ${describeModuleMediaOutcome(item)}. Continuing; package media may be missing. ${remedy}`);
+    }
+    return report;
+  } catch (error) {
+    warn(`Warning: Module media sync for ${input.siteKey} (${input.packageNames.join(", ")}) failed: ${error instanceof Error ? error.message : String(error)}. Continuing; package media may be missing. ${remedy}`);
+    return null;
+  }
+}
+
 /**
  * Posts what the Site's packages declare and Core does not hold yet.
  *
@@ -203,6 +222,8 @@ export async function syncModuleMedia(input: {
       const answer = await callCore(core, "/api/v1/module-media/folder", {
         method: "POST",
         json: { package: entry.packageName, key: folder.key, name: folder.name, ...(folder.parent ? { parent: folder.parent } : {}) },
+      }).catch((error: unknown) => {
+        throw new Error(`${entry.packageName} folder "${folder.key}": ${error instanceof Error ? error.message : String(error)}`);
       });
       items.push(answer!.result as PhisModuleMediaOutcome);
     }
@@ -228,7 +249,9 @@ export async function syncModuleMedia(input: {
       form.set("alt", file.declaration.alt);
       if (file.declaration.title) form.set("title", file.declaration.title);
       form.set("originalName", path.basename(file.absolutePath));
-      const answer = await callCore(core, "/api/v1/module-media/file", { method: "POST", form });
+      const answer = await callCore(core, "/api/v1/module-media/file", { method: "POST", form }).catch((error: unknown) => {
+        throw new Error(`${entry.packageName} file "${key}": ${error instanceof Error ? error.message : String(error)}`);
+      });
       items.push(answer!.result as PhisModuleMediaOutcome);
     }
   }
@@ -289,6 +312,28 @@ export async function listModuleMedia(input: {
     }
   }
   return { rows, issues };
+}
+
+/** Same missing predicate as list, with no writes and no Core request when no package declares media. */
+export async function checkModuleMedia(
+  input: Parameters<typeof listModuleMedia>[0],
+  warn: (message: string) => void = console.warn,
+): Promise<void> {
+  const sourceArg = `'${input.siteRoot.replace(/'/g, "'\\''")}'`;
+  const remedy = `Run phis module media sync --site ${input.siteKey} --path ${sourceArg}.`;
+  try {
+    const packages = readModuleMediaPackages(input.siteRoot, input.packageNames);
+    for (const issue of packages.flatMap((entry) => entry.issues)) {
+      warn(`Warning: Module media declaration: ${issue}. Fix the declaration, then ${remedy}`);
+    }
+    if (!packages.some((entry) => entry.manifest && entry.manifest.folders.length + entry.manifest.files.length > 0)) return;
+    const { rows } = await listModuleMedia(input);
+    for (const row of rows.filter((entry) => entry.state === "missing")) {
+      warn(`Warning: ${row.packageName} ${row.kind} "${row.key}" has no ${row.kind === "file" ? "Asset" : "Folder"} on ${input.siteKey}. ${remedy}`);
+    }
+  } catch (error) {
+    warn(`Warning: Could not check Module media for ${input.siteKey}: ${error instanceof Error ? error.message : String(error)}. ${remedy}`);
+  }
 }
 
 export type ModuleMediaBindRequest =

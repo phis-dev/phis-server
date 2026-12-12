@@ -3,10 +3,10 @@ import { mkdirSync, mkdtempSync, rmSync, symlinkSync, writeFileSync } from "node
 import { createHash } from "node:crypto";
 import { tmpdir } from "node:os";
 import path from "node:path";
-import { afterEach, beforeEach, describe, expect, it } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
 import { CAN_LINK_FILES } from "../../test/symlinks";
-import { listModuleMedia, readModuleMediaPackages, syncModuleMedia } from "./module-media.mts";
+import { checkModuleMedia, listModuleMedia, readModuleMediaPackages, syncModuleMedia, syncModuleMediaWithWarnings } from "./module-media.mts";
 
 const PKG = "@acme/pictures";
 const PNG = Buffer.from("not-really-a-png");
@@ -224,5 +224,53 @@ describe("sync talks to Core over HTTP only", () => {
       "folder old-folder no longer declared",
       "file retired no longer declared",
     ]);
+  });
+
+  it.each([false, true])("warns for each missing file and folder without repairing them (orphan Bound: %s)", async (bound) => {
+    mapping = bound ? {
+      folders: [{ packageName: PKG, key: "root", folderId: null, bound: true }],
+      files: [{ packageName: PKG, key: "icon", assetId: null, sourceChecksum: null, bound: true }],
+    } : { folders: [], files: [] };
+    const warn = vi.fn();
+    await checkModuleMedia({ siteKey: "acme", siteRoot: root, packageNames: [PKG] }, warn);
+    expect(warn.mock.calls.map(([message]) => message)).toEqual([
+      expect.stringContaining(`${PKG} folder "root" has no Folder`),
+      expect.stringContaining(`${PKG} file "icon" has no Asset`),
+    ]);
+    for (const [message] of warn.mock.calls) expect(message).toContain("phis module media sync --site acme");
+    expect(seen.map((entry) => `${entry.method} ${entry.url}`)).toEqual(["GET /api/v1/module-media"]);
+  });
+
+  it("does not warn for existing targets or undeclared rows", async () => {
+    mapping = {
+      folders: [{ packageName: PKG, key: "root", folderId: 3, bound: true }],
+      files: [
+        { packageName: PKG, key: "icon", assetId: 9, sourceChecksum: null, bound: true },
+        { packageName: PKG, key: "old", assetId: null, sourceChecksum: null, bound: false },
+      ],
+    };
+    const warn = vi.fn();
+    await checkModuleMedia({ siteKey: "acme", siteRoot: root, packageNames: [PKG] }, warn);
+    expect(warn).not.toHaveBeenCalled();
+    expect(seen).toHaveLength(1);
+  });
+
+  it("skips Core in automatic sync and check when no installed package declares media", async () => {
+    writePackage(undefined);
+    rmSync(path.join(root, "config"), { recursive: true });
+    const warn = vi.fn();
+    const input = { siteKey: "acme", siteRoot: root, packageNames: [PKG, "@acme/not-installed"] };
+    expect(await syncModuleMediaWithWarnings(input, warn)).toMatchObject({ declared: 0 });
+    await checkModuleMedia(input, warn);
+    expect(warn).not.toHaveBeenCalled();
+    expect(seen).toHaveLength(0);
+  });
+
+  it("warns if the read-only media check cannot reach Core", async () => {
+    writeFileSync(path.join(root, "config", "site-runtime.json"), JSON.stringify({ phis: { apiBaseUrl: "http://127.0.0.1:1", internalToken: "t" } }));
+    const warn = vi.fn();
+    await checkModuleMedia({ siteKey: "acme", siteRoot: root, packageNames: [PKG] }, warn);
+    expect(warn).toHaveBeenCalledWith(expect.stringMatching(/Could not check Module media.*not reachable.*phis module media sync --site acme/));
+    expect(seen).toHaveLength(0);
   });
 });

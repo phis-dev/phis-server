@@ -536,6 +536,13 @@ defaults to `http://<host>:<port>` of the Site's first configured instance (see
 [`site config`](#phis-site-config)). Exits `1` when a Module is deactivated. Requires
 `api.internalToken` and a reachable Site. Run it after server or Site updates.
 
+Also reads the installed packages in the Site's configured source directory and the Module media mapping
+from the Core in `config/site-runtime.json`. Warns once per declared file or folder without an Asset or
+Folder, including a hand binding whose target was deleted. Each warning names the package and key and
+gives `phis module media sync --site <site key>` as the remedy. This check is read-only and does not repair
+media. Media inspection or Core connection failures are warnings; they do not change the capability
+diagnostic's exit status. No media request is made when no installed package declares media.
+
 ### `phis site config`
 
 Instance locations are derived from `phis-config.json` unless overridden in
@@ -721,10 +728,17 @@ Review `kept` entries by hand; a kept route file can collide with its new locati
 install (`pnpm install --no-frozen-lockfile`, `npm install`, `yarn install`, `bun install`),
 the Module media import (`phis module media sync`, below; skipped when no installed package declares
 media), `run typecheck`, `run build`, and then packages a release into `.phis/releases/<release id>/`.
-A refused media item, an invalid declaration or a Core that cannot be reached stops `update` before the
-build. It then hands the products the installed packages propose to Core, which takes them when a Site Admin
+A refused media item, an invalid declaration or a Core that cannot be reached prints a warning and a
+`phis module media sync --site <site key>` remedy, then continues with the build. Media import is
+idempotent and uses the same logic as the explicit command. Because product proposals may name missing
+pictures, an incomplete media import defers the product synchronization for this update and prints a
+`phis module products sync --site <site key>` remedy; no product proposals are changed in that case.
+This lets the operator build the Site and repair its media after fixing Core or the declaration.
+After a successful media import it hands the products the installed packages propose to Core, which takes them when a Site Admin
 activates the package in the Builder (`phis module products sync`, below); with `--as <email|user id>` it takes
 them now, as that member. A proposal that waits or is refused is printed and does not stop it.
+Product synchronization errors after successful media import retain their existing failure behavior and
+can stop the update. Warnings are printed to stderr, including with `--json`.
 `update` does not raise dependency versions; change them in the Site first (e.g. `npm install @phis/ui@<version>`),
 then run `update`.
 
@@ -798,6 +812,12 @@ Builder. When the package was not installed yet, run `phis module sync` after th
 the font projection is read from the installed package, and without it a Module's typefaces stay out
 of the build.
 
+If the package is already installed, also imports its declared media through the same idempotent logic
+as `phis module media sync`, using the running Core in the Site's runtime configuration. Media failures
+warn with the package/key where available and a sync command to retry; they do not undo or abort the
+addition. If the package is not installed yet, the existing installation hint remains; run
+`phis module media sync --site <site key>` after installing, or use `phis update <site key>`.
+
 ### `phis module del --site <site key> --package <@scope/name> [--force] [--path <dir>]`
 
 Removes the Module from the desired state, its dependency from `package.json` and rewrites the
@@ -864,6 +884,9 @@ recorded. Core applies the rules itself and answers per item `unchanged`, `creat
 
 Nothing is ever deleted: removing a package leaves its Assets and rows. Exits `1` when an item is refused,
 the declaration is invalid or Core cannot be reached.
+`update` and an already-installed `module add` use this same import automatically, but report media
+failures as warnings so those commands can continue. The explicit `module media sync` command remains
+strict. `site check` only reads the mapping and warns about missing targets; it never imports them.
 
 #### `phis module media list --site <site key> [--path <dir>]`
 
