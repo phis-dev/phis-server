@@ -127,7 +127,13 @@ docker start "$no_key" >/dev/null
 container_exited() {
   [ "$(docker inspect --format '{{.State.Status}}' "$no_key")" = exited ]
 }
-wait_for 'Core to exit without a Server Actions key' container_exited
+if ! wait_for 'Core to exit without a Server Actions key' container_exited; then
+  echo 'Missing-key Core container state' >&2
+  docker inspect --format 'status={{.State.Status}} running={{.State.Running}} exitCode={{.State.ExitCode}}' "$no_key" >&2 || :
+  echo 'Missing-key Core container logs' >&2
+  docker logs "$no_key" >&2 || :
+  exit 1
+fi
 [ "$(docker inspect --format '{{.State.ExitCode}}' "$no_key")" -ne 0 ]
 if ! docker logs "$no_key" 2>&1 | grep -Fq 'NEXT_SERVER_ACTIONS_ENCRYPTION_KEY is not set'; then
   echo 'Core did not report the missing Server Actions key' >&2
