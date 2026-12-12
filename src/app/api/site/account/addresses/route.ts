@@ -21,7 +21,7 @@ export async function GET(request: NextRequest) {
 
 /**
  * Writes an address for the signed-in person: `{ address: PhisSiteAddressInput, flags }`, `flags` of
- * `Billing`, `Shipping`, `DefaultBilling`, `DefaultShipping`, `PaperDocuments`, `Contact` (at least one purpose, a default only with its
+ * `Billing`, `Shipping`, `DefaultBilling`, `DefaultShipping` (at least one purpose, a default only with its
  * purpose). Answers `201` with the `PhisSiteAddress`; one equal in every part to a current one is that one,
  * given the purposes and defaults besides, and a default moves from the address that held it. `400` for an
  * address or flags that are refused.

@@ -2363,7 +2363,7 @@ in the background with `address` granted; an id of another Site, or one the road
 signed in to, and what it is answered is only what it just gave, so a guest's address replaces nothing and
 holds no default, and every one is a new row. A subject that is no member of the Site is refused; so is a
 subject from the background road, which reads and never writes a person's address. The flags are the
-caller's `Billing`, `Shipping`, `DefaultBilling`, `DefaultShipping`, `PaperDocuments` and `Contact` (at least one of `Billing` and `Shipping`, which the table's purpose check requires of every row, `Contact` beside it; a default only
+caller's `Billing`, `Shipping`, `DefaultBilling` and `DefaultShipping` (at least one purpose, a default only
 with its purpose); `Superseded` and `Removed` are Core's. An address equal in every part to one of the
 person's current ones is that one, given the purposes and defaults asked besides, rather than a second; a
 default moves from the address that held it; `replaces`, one of the person's current addresses, becomes

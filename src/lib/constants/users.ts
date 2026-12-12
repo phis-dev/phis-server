@@ -32,15 +32,11 @@ export const PHIS_SITE_ADDRESS_CONTRACT_FLAGS = Object.values(PhisSiteAddressFla
 
 /**
  * What a caller states of an address: its purposes, its defaults and the person's wish for billing documents
- * on paper (`PaperDocuments`) and whether it is a contact address (`Contact`). Core keeps Superseded and Removed.
+ * on paper (`PaperDocuments`). Core keeps Superseded and Removed.
  */
 export const PHIS_SITE_ADDRESS_WRITABLE_FLAGS =
   PhisSiteAddressFlags.Billing | PhisSiteAddressFlags.Shipping
-  | PhisSiteAddressFlags.DefaultBilling | PhisSiteAddressFlags.DefaultShipping | PhisSiteAddressFlags.PaperDocuments
-  | PhisSiteAddressFlags.Contact;
-
-/** The bits that are part of what an entry says: an entry differing only in one of them is another version. */
-export const PHIS_SITE_ADDRESS_VERSIONED_FLAGS = PhisSiteAddressFlags.PaperDocuments | PhisSiteAddressFlags.Contact;
+  | PhisSiteAddressFlags.DefaultBilling | PhisSiteAddressFlags.DefaultShipping | PhisSiteAddressFlags.PaperDocuments;
 
 export const PHIS_SITE_ADDRESS_DEFAULT_FLAGS = PhisSiteAddressFlags.DefaultBilling | PhisSiteAddressFlags.DefaultShipping;
 
