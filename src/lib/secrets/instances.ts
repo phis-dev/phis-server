@@ -48,7 +48,7 @@ export const PhisSecretAuditAction = {
 /** What the instances need of a manifest. */
 export type PhisSecretInstanceManifest = Pick<
   PhisAddonManifestV1,
-  "addonId" | "name" | "secretKinds" | "secretUses" | "requiredCoreCapabilities" | "eventHandlers"
+  "addonId" | "name" | "sourceLocale" | "secretKinds" | "secretUses" | "requiredCoreCapabilities" | "eventHandlers"
 >;
 
 /**
