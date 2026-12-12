@@ -638,7 +638,7 @@ An Add-on handler receives one argument, `PhisAddonRequestContext` from `@phis/c
   Site sends for the page it draws, else `Accept-Language`, else `en` -- a locale key; `null` where no reader
   stands behind the request (an Add-on that runs a route for a command, which writes and reads the texts as
   written). What a handler hands `products:v1` and `translations:v1` to answer a reader in their language
-- `client`: what else Core read of the client of the request, limited to what the manifest asked for in
+- `client`: the client of the request, limited to what the manifest asked for in
   `requestContext` (see "Request context" below); `null` where Core verified no client address
 - `capabilities`: the Core capabilities the manifest declared, bound to this Site and actor (section 13)
 - `signal`: an `AbortSignal` that fires when the caller aborts or the declared `timeoutMs` elapses; a
@@ -989,20 +989,20 @@ from being inserted into a thread row.
 ### Request context
 
 An Add-on learns about the client of a request only what its manifest asks for:
-`requestContext?: readonly PhisClientField[]`, a list of `userAgent`, `platform`, `languages`, each at
+`requestContext?: readonly PhisClientField[]`, a list of `ip`, `userAgent`, `platform`, `languages`, each at
 most once (`validatePhisAddonManifest` refuses an unknown field and a duplicate, and the list is part of the
 manifest digest). Core fills `context.client` (`PhisAddonClient`) for routes and hooks alike; a field not asked
-for is `null` (`languages`: empty). The address is not among them: it stays `clientIp`, which a route is always handed
-(`readPhiClientIp`, counted from the right through the trusted proxy hops, `TRUST_PROXY`, see the [README](./README.md)).
+for is `null` (`languages`: empty).
 
 | Field | Where it comes from |
 | --- | --- |
+| `ip` | `readPhiClientIp`: `X-Forwarded-For` counted from the right through the trusted proxy hops (`TRUST_PROXY`, see the [README](./README.md)), never its first entry, which a visitor writes; `X-Real-IP` only where there is no list. Nothing else carries the address: there is no `clientIp` |
 | `userAgent` | `User-Agent`, cut at 512 characters (as `user_sessions.user_agent`) |
 | `platform` | `Sec-CH-UA-Platform` (Chromium over HTTPS; `"macOS"` is `macos`, `"Chrome OS"` and `"Chromium OS"` are `chromeos`, `"Unknown"` is `other`), else the operating system the User-Agent names; one of `android`, `chromeos`, `ios`, `linux`, `macos`, `windows`, `other` |
 | `languages` | `Accept-Language` in order of preference, `q` above 0, `*` left out, at most 8, spelled as BCP 47 (`de-CH`), region kept; `locale` stays the resolved Site language |
 | `flags` | `PhisClientFlag.GlobalPrivacyControl` for `Sec-GPC: 1`, always, whatever the manifest asks (it protects the visitor); `Mobile` for `Sec-CH-UA-Mobile: ?1` or "Mobi" in the User-Agent, only with `platform` asked for |
 
-`client` is `null` where Core has no verified client address (the test is `readPhiClientIp`, so the address itself is not handed on here): a command, `TRUST_PROXY=0`, a forwarding chain
+`client` is `null` where Core has no verified client address: a command, `TRUST_PROXY=0`, a forwarding chain
 shorter than the hops claimed, and a Site rendering a page, which calls Core with its own User-Agent and no
 forwarding header. Without a verified address the other headers are not a visitor's, so none of them is handed on.
 A hook that a provider's server delivers directly carries that server's data.

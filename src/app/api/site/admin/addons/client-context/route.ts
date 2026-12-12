@@ -10,7 +10,7 @@ export const dynamic = "force-dynamic";
 /**
  * What the active Add-ons of this Site learn about the client of a request (manifest `requestContext`):
  * `{ addons: [{ addonId, name, fields }] }`, one row per Add-on that is enabled for the Site and asks for
- * at least one of `userAgent`, `platform`, `languages`. Core stores none of it; the list is what the
+ * at least one of `ip`, `userAgent`, `platform`, `languages`. Core stores none of it; the list is what the
  * Site's privacy notice names. Site Admin only.
  */
 export async function GET(request: NextRequest) {

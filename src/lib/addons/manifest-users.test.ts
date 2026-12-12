@@ -63,14 +63,14 @@ describe("requestContext in a manifest", () => {
   const issuesOfContext = (requestContext: unknown) => validatePhisAddonManifest(manifest({ requestContext }, [])).issues;
 
   it("admits the known fields, once each, or none", () => {
-    expect(issuesOfContext(["userAgent", "platform", "languages"])).toEqual([]);
+    expect(issuesOfContext(["ip", "userAgent", "platform", "languages"])).toEqual([]);
     expect(issuesOfContext([])).toEqual([]);
   });
 
   it("refuses an unknown field, a duplicate and a non-array", () => {
-    expect(issuesOfContext(["userAgent", "ip"])).toEqual(["requestContext[1] must be one of userAgent, platform, languages."]);
+    expect(issuesOfContext(["ip", "cookie"])).toEqual(["requestContext[1] must be one of ip, userAgent, platform, languages."]);
     expect(issuesOfContext(["platform", "platform"])).toEqual(['requestContext contains duplicate "platform".']);
-    expect(issuesOfContext("ip")).toEqual(["requestContext must be an array of userAgent, platform, languages when it is stated at all."]);
+    expect(issuesOfContext("ip")).toEqual(["requestContext must be an array of ip, userAgent, platform, languages when it is stated at all."]);
   });
 
   it("changes the manifest digest", () => {
