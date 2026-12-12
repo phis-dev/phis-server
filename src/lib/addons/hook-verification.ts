@@ -24,8 +24,8 @@ import { resolvePhiSecret } from "@/lib/secrets/resolver";
 
 export type PhisAddonHookVerificationOutcome =
   /** The signature matched and this delivery had not been taken before. The handler may write. */
-  | { outcome: "verified" }
-  /** The same delivery id arrived again. Nothing to do, and the sender should stop retrying. */
+  | { outcome: "verified"; claim?: { deliveryId: string; receivedAt: string } }
+  /** A successful delivery or an attempt that is still running already holds this delivery id. */
   | { outcome: "duplicate" }
   /** The caller failed the check. */
   | { outcome: "rejected"; reason: string }
@@ -120,7 +120,8 @@ export async function verifyPhisAddonHookDelivery(input: {
   }
   // Claimed only after the signature matched: an unsigned request must not be able to fill this table,
   // nor to spend somebody else's delivery id before the real delivery arrives.
-  return await claimPhisAddonHookDelivery(addonId, deliveryId)
-    ? { outcome: "verified" }
+  const receivedAt = await claimPhisAddonHookDelivery(addonId, deliveryId);
+  return receivedAt != null
+    ? { outcome: "verified", claim: { deliveryId, receivedAt } }
     : { outcome: "duplicate" };
 }

@@ -2779,14 +2779,15 @@ CREATE TABLE IF NOT EXISTS phis.server_addon_migrations (
 
 -- Which signed deliveries this server has already accepted.
 --
--- A webhook is retried whenever the sender is unsure it arrived, and a retry carries the delivery id of
+-- A sender may retry a webhook when unsure it arrived, and a retry carries the delivery id of
 -- the first attempt. Without this table the second copy would be a second message in somebody's thread,
 -- and an integration would have to make every handler idempotent by itself -- which is exactly the work
 -- Core can do once, at the door, for every Add-on.
 --
--- The row is written before the handler runs, not after. A delivery that was accepted and then failed
--- halfway is not one to replay blindly: the sender's retry would repeat whatever the first attempt
--- already did. What a handler needs to survive is stated in its own tables, where it can be seen.
+-- The row reserves the delivery before the handler runs. A successful 2xx handler keeps it; a failed
+-- handler releases its own reservation. A timeout alone keeps it until the actual handler settles,
+-- so a late handler cannot race another attempt. Partial side effects still need Add-on idempotency.
+-- A crashed process leaves an unknown outcome claimed; these rows have no automatic recovery state.
 --
 -- No Site column. A delivery id is the sender's, unique in their system and not per Site, and a hook
 -- that is not Site-scoped has no Site to record anyway.

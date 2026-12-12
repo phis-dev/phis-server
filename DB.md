@@ -2805,6 +2805,13 @@ Contract:
   thread, and it is done once for every Add-on rather than in each handler.
 - The insert is the claim. Two instances handed the same retry both reach the statement and exactly one
   inserts, which is the primary key's answer and not a read followed by a write.
+- A 2xx handler response keeps the row. Dispatch failures before the handler, handler exceptions,
+  invalid responses and non-2xx handler responses release only that reservation, matched on its
+  original `received_at` without losing timestamp precision. The same signed delivery can then retry.
+  A timed-out handler retains its reservation until it actually settles; a late success remains
+  deduplicated and a late failure releases it. Partial side effects remain the Add-on's idempotency
+  responsibility. Crashes, unsettled handlers and database release failures remain conservatively
+  claimed; no recovery state or schema change is introduced.
 - Only a hook whose descriptor states `verification.deliveryIdHeader` produces rows. No Site column: a
   delivery id is the sender's and is unique in their system, not per Site.
 - The Core job `hook-deliveries.prune` (daily; by hand `phis maintain`, `hook-deliveries`) drops rows older than 30 days (batches of 1000, at most 50 per run) -- far past any sender's retry

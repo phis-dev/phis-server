@@ -21,6 +21,7 @@ import {
 import { buildPhisAddonCapabilities } from "@/lib/addons/capabilities";
 import { PhisAddonAssetError } from "@/lib/addons/assets-capability";
 import { verifyPhisAddonHookDelivery } from "@/lib/addons/hook-verification";
+import { releasePhisAddonHookDelivery } from "@/db/addon-hook-deliveries";
 import {
   } from "@/lib/addons/manifest";
 import { guardApiV1 } from "@/lib/api-v1-guard";
@@ -563,6 +564,18 @@ async function dispatchAddonRequest(
     }
   }
 
+  let hookClaim: { deliveryId: string; receivedAt: string } | undefined;
+  let hookHandlerStarted = false;
+  const releaseHookClaim = async () => {
+    if (!hookClaim) return;
+    try {
+      await releasePhisAddonHookDelivery(addonId, hookClaim.deliveryId, hookClaim.receivedAt);
+    } catch (error) {
+      // Unknown database state must not erase a later claim or hide the original dispatch failure.
+      logger.error("addon.hook.claim_release.failed", { error });
+    }
+  };
+
   try {
     const registryState = await verifyPhisAddonRegistryState(
       entry,
@@ -618,11 +631,11 @@ async function dispatchAddonRequest(
         return unavailable(requestId);
       }
       if (result.outcome === "duplicate") {
-        // Accepted, and already handled. A retry is the sender being unsure, and the answer it needs is
-        // that there is nothing left to do -- not an error it will keep retrying.
+        // A successful delivery, or an attempt that is still running, already owns this ID.
         logger.info("addon.hook.duplicate");
         return NextResponse.json({ ok: true, duplicate: true });
       }
+      hookClaim = result.claim;
       verified = true;
     }
 
@@ -642,8 +655,22 @@ async function dispatchAddonRequest(
       return unavailable(requestId);
     }
 
+    const dispatchHandler: PhisAddonHandler = hookClaim ? async (context) => {
+      hookHandlerStarted = true;
+      let succeeded = false;
+      try {
+        const response = await handler(context);
+        succeeded = response instanceof Response && response.ok;
+        return response;
+      } finally {
+        // A timeout only ends Core's wait. Keep the reservation until the actual handler settles,
+        // so an uncooperative late handler cannot race another attempt with the same delivery ID.
+        if (!succeeded) await releaseHookClaim();
+      }
+    } : handler;
+
     const response = await invokeHandler(
-      handler,
+      dispatchHandler,
       {
         addonId,
         requestId,
@@ -704,5 +731,8 @@ async function dispatchAddonRequest(
   } catch (error) {
     logger.error("addon.dispatch.failed", { error });
     return unavailable(requestId);
+  } finally {
+    // Runtime loading, manifest checks and capability construction can fail before invocation.
+    if (hookClaim && !hookHandlerStarted) await releaseHookClaim();
   }
 }

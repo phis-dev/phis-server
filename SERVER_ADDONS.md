@@ -590,8 +590,19 @@ signature compared in variable time.
 - `secret` is resolved per Site, through the same reference machinery `secrets:v1` uses, so a verified
   hook is necessarily `siteScoped: true` -- the manifest refuses one that is not.
 - `deliveryIdHeader`, where stated, is claimed in `phis.addon_hook_deliveries` after the signature
-  matched and before the handler runs. A repeat answers `200 {"ok":true,"duplicate":true}`, which is
-  what makes the sender stop retrying; an error would make it retry harder.
+  matched and before the handler runs. A successful **2xx** handler response keeps the claim; a repeat
+  answers `200 {"ok":true,"duplicate":true}` without invoking the handler. A failed runtime load,
+  thrown handler error, invalid response or non-2xx response releases only that attempt's claim so
+  the same signed delivery ID can be processed again. Partial side effects still need idempotent
+  Add-on operations; Core does not roll them back.
+- A timeout stops Core waiting, not necessarily the handler. While the handler is still running its
+  claim stays reserved and duplicates are acknowledged without starting concurrent work. Its eventual
+  2xx response keeps the claim; eventual failure releases it. A process crash, a handler that never
+  settles or a failed database release leaves the claim conservatively reserved; this change adds no
+  automatic recovery for those unknown outcomes or for historical claims.
+- Claim release matches the original `received_at` at full database precision, so stale cleanup cannot
+  delete a later reservation. Signature verification still precedes every duplicate check. Providers
+  decide when to redeliver; GitHub requires manual or separately automated redelivery.
 - A missing or unreadable secret answers **503**, not 401. The caller did nothing wrong, and 503 is what
   makes the sender try again once the operator has finished configuring the Add-on.
 - A bad signature answers **401** and nothing else happens.
