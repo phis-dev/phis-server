@@ -131,7 +131,13 @@ export type PhisConfig = {
    */
   secrets?: {
     encryptionKey?: string;
+    /** Required beside `encryptionKey`: it names the key on every row sealed with it. */
     encryptionKeyVersion?: number;
+    /**
+     * The keys a rotation (`phis secret rotate-key`) replaced. They only read, and only until
+     * `phis secret reencrypt` has moved their rows; `phis secret drop-previous-keys` removes them.
+     */
+    previousKeys?: { version: number; encryptionKey: string }[];
   };
   forms?: {
     timeouts?: {
@@ -682,6 +688,33 @@ export function validatePhiConfig(config: PhisConfig) {
       config.secrets.encryptionKeyVersion < 1)
   ) {
     issues.push("secrets.encryptionKeyVersion must be a positive integer.");
+  }
+
+  if (config.secrets?.encryptionKey !== undefined && config.secrets.encryptionKeyVersion === undefined) {
+    issues.push("secrets.encryptionKeyVersion is required beside secrets.encryptionKey: it names the key on every row sealed with it.");
+  }
+
+  if (config.secrets?.previousKeys !== undefined) {
+    const previous = config.secrets.previousKeys as unknown;
+    const current = config.secrets.encryptionKeyVersion;
+    if (!Array.isArray(previous) || config.secrets.encryptionKey === undefined) {
+      issues.push("secrets.previousKeys must be a list, and only beside secrets.encryptionKey.");
+    } else {
+      const versions = new Set<number>();
+      for (const [index, entry] of previous.entries()) {
+        const record = entry as { version?: unknown; encryptionKey?: unknown } | null;
+        if (typeof record?.encryptionKey !== "string" || !/^[a-f0-9]{64}$/i.test(record.encryptionKey)) {
+          issues.push(`secrets.previousKeys[${index}].encryptionKey must be a 64-character hex string.`);
+        }
+        const version = record?.version;
+        if (typeof version !== "number" || !Number.isInteger(version) || version < 1
+          || (typeof current === "number" && version >= current) || versions.has(version)) {
+          issues.push(`secrets.previousKeys[${index}].version must be a positive integer below secrets.encryptionKeyVersion, each once.`);
+        } else {
+          versions.add(version);
+        }
+      }
+    }
   }
 
   // `auth.secrets` used to live here in cleartext. It is a row in `phis.server_secrets` now, and an

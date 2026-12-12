@@ -3419,9 +3419,10 @@ CREATE TABLE IF NOT EXISTS phis.addon_event_outbox (
   CONSTRAINT addon_event_outbox_event_check CHECK (event <> ''),
   CONSTRAINT addon_event_outbox_hop_check CHECK (hop >= 0),
   CONSTRAINT addon_event_outbox_subject_check CHECK (
-    (subject_kind = 'thread' AND thread_id IS NOT NULL AND payment_id IS NULL AND subscription_id IS NULL AND emitter IS NULL AND event NOT IN ('payment.changed', 'entitlement.changed', 'product.changed', 'asset.changed', 'user.registered', 'user.changed', 'billing-document.changed') AND event NOT LIKE '@%') OR
+    (subject_kind = 'thread' AND thread_id IS NOT NULL AND payment_id IS NULL AND subscription_id IS NULL AND emitter IS NULL AND event NOT IN ('payment.changed', 'entitlement.changed', 'product.changed', 'asset.changed', 'user.registered', 'user.changed', 'secret-instance.changed', 'billing-document.changed') AND event NOT LIKE '@%') OR
     (subject_kind = 'billing-document' AND thread_id IS NULL AND payment_id IS NULL AND subscription_id IS NULL AND emitter IS NULL AND event = 'billing-document.changed') OR
     (subject_kind = 'user' AND thread_id IS NULL AND payment_id IS NULL AND subscription_id IS NULL AND emitter IS NULL AND event IN ('user.registered', 'user.changed')) OR
+    (subject_kind = 'secret-instance' AND thread_id IS NULL AND payment_id IS NULL AND subscription_id IS NULL AND emitter IS NULL AND event = 'secret-instance.changed') OR
     (subject_kind = 'entitlement' AND thread_id IS NULL AND payment_id IS NULL AND subscription_id IS NULL AND emitter IS NULL AND event = 'entitlement.changed') OR
     (subject_kind = 'asset' AND thread_id IS NULL AND payment_id IS NULL AND subscription_id IS NULL AND emitter IS NULL AND event = 'asset.changed') OR
     (subject_kind = 'product' AND thread_id IS NULL AND payment_id IS NULL AND subscription_id IS NULL AND emitter IS NULL AND event = 'product.changed') OR
@@ -3825,8 +3826,10 @@ CREATE INDEX IF NOT EXISTS users_access_log_site_idx
 -- is written once and read by all of them. The key that decrypts these rows is deliberately not here:
 -- it lives in each instance's runtime configuration and is the only material a new host needs.
 --
--- `key_version` is worth nothing until the first rotation and cannot be added after it, because by
--- then there is ciphertext whose key is no longer known.
+-- `key_version` names the root key that sealed the row: the current `secrets.encryptionKey`, or one of
+-- `secrets.previousKeys` until `phis secret reencrypt` has moved the row. Every row is sealed with its
+-- `reference` as additional authenticated data, so a ciphertext copied to another row does not decrypt;
+-- version 1 is the format from before release 0.14, read without it until `reencrypt` moves it.
 CREATE TABLE IF NOT EXISTS phis.server_secrets (
   reference VARCHAR(512) PRIMARY KEY,
   site_id SMALLINT NULL REFERENCES phis.sites(id) ON DELETE CASCADE,
@@ -3854,6 +3857,87 @@ CREATE INDEX IF NOT EXISTS server_secrets_addon_idx
   ON phis.server_secrets (addon_id)
   WHERE addon_id IS NOT NULL;
 
+-- Secret instances (SERVER_ADDONS.md, `secrets:v1`): one set of values of a kind an Add-on's manifest
+-- declares (`secretKinds`), created per Site by its Admin -- or a Manager of the Add-on where the kind
+-- says ManagerMayManage -- in Core's form or with `phis secret instance`. The Add-on keeps only the id.
+-- The secret fields are `phis.server_secrets` rows named `i.<uuid32>.<field>` under the owner Add-on and
+-- the Site; `public_fields` holds the fields the kind marks Public, in plain text, by declared name.
+-- Instance and field rows are written in one transaction; a replace writes the whole set and raises
+-- `version`. `kind` is checked against the installed manifest by Core, not here.
+-- flags: 1 = Withdrawn (values and public fields deleted, the row kept for its metadata and audit).
+-- `bound_label` is what the Add-on said uses it (`bindInstance`), NULL is unused; `bound_at` is when it
+-- was last bound and stays when it is released, so an instance ever in use is never purged. An instance
+-- with neither `bound_at` nor `last_read_at` older than 7 days is purged by the Core job
+-- `secret-instances.purge`. `last_read_at` is written at most once a minute.
+CREATE TABLE IF NOT EXISTS phis.server_secret_instances (
+  id UUID PRIMARY KEY,
+  site_id SMALLINT NOT NULL REFERENCES phis.sites(id) ON DELETE CASCADE,
+  addon_id VARCHAR(255) NOT NULL REFERENCES phis.server_addons(addon_id) ON DELETE CASCADE,
+  kind VARCHAR(48) NOT NULL,
+  label VARCHAR(120) NOT NULL,
+  public_fields JSONB NOT NULL DEFAULT '{}'::jsonb,
+  version INTEGER NOT NULL DEFAULT 1,
+  flags SMALLINT NOT NULL DEFAULT 0,
+  bound_label VARCHAR(160) NULL,
+  bound_at TIMESTAMPTZ NULL,
+  created_by INT NULL REFERENCES phis.user_accounts(id) ON DELETE SET NULL,
+  created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+  rotated_at TIMESTAMPTZ NULL,
+  withdrawn_at TIMESTAMPTZ NULL,
+  last_read_at TIMESTAMPTZ NULL,
+  CONSTRAINT server_secret_instances_kind_check CHECK (kind ~ '^[a-z][a-z0-9.-]{0,47}$'),
+  CONSTRAINT server_secret_instances_label_check CHECK (label <> ''),
+  CONSTRAINT server_secret_instances_public_fields_check CHECK (jsonb_typeof(public_fields) = 'object'),
+  CONSTRAINT server_secret_instances_version_check CHECK (version > 0),
+  CONSTRAINT server_secret_instances_flags_check CHECK (flags BETWEEN 0 AND 1),
+  CONSTRAINT server_secret_instances_withdrawn_check CHECK (((flags & 1) <> 0) = (withdrawn_at IS NOT NULL))
+);
+
+CREATE INDEX IF NOT EXISTS server_secret_instances_site_idx
+  ON phis.server_secret_instances (site_id, addon_id, kind);
+
+-- The purge's walk: instances never bound and never read, oldest first.
+CREATE INDEX IF NOT EXISTS server_secret_instances_unused_idx
+  ON phis.server_secret_instances (created_at)
+  WHERE bound_at IS NULL AND last_read_at IS NULL;
+
+-- One instance granted to one other Add-on by the Site's Admin: the owner's kind is Shareable and the
+-- grantee declares the use (`secretUses`), both checked by Core when granting. The grantee then reads that
+-- instance and no other; a revoked grant reads `missing`.
+CREATE TABLE IF NOT EXISTS phis.server_secret_instance_grants (
+  instance_id UUID NOT NULL REFERENCES phis.server_secret_instances(id) ON DELETE CASCADE,
+  grantee_addon_id VARCHAR(255) NOT NULL REFERENCES phis.server_addons(addon_id) ON DELETE CASCADE,
+  granted_by INT NULL REFERENCES phis.user_accounts(id) ON DELETE SET NULL,
+  created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+  PRIMARY KEY (instance_id, grantee_addon_id)
+);
+
+CREATE INDEX IF NOT EXISTS server_secret_instance_grants_grantee_idx
+  ON phis.server_secret_instance_grants (grantee_addon_id);
+
+-- Every write to an instance, kept as long as the Site: no value, no field name, only the kind, the
+-- actor and the version. No foreign key to the instance or the actor -- the trail outlives both.
+-- action: 1 create, 2 replace, 3 withdraw, 4 delete, 5 grant, 6 revoke, 7 purge of an unused instance.
+-- actor_user_id NULL: the host operator with the CLI, or (action 7) the scheduler. `grantee_addon_id` is
+-- the Add-on a grant or revoke names, and only those.
+CREATE TABLE IF NOT EXISTS phis.server_secret_audit (
+  id BIGSERIAL PRIMARY KEY,
+  site_id SMALLINT NOT NULL REFERENCES phis.sites(id) ON DELETE CASCADE,
+  instance_id UUID NOT NULL,
+  addon_id VARCHAR(255) NOT NULL,
+  kind VARCHAR(48) NOT NULL,
+  action SMALLINT NOT NULL,
+  actor_user_id INT NULL,
+  version INTEGER NOT NULL,
+  grantee_addon_id VARCHAR(255) NULL,
+  created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+  CONSTRAINT server_secret_audit_action_check CHECK (action BETWEEN 1 AND 7),
+  CONSTRAINT server_secret_audit_grantee_check CHECK ((action IN (5, 6)) = (grantee_addon_id IS NOT NULL))
+);
+
+CREATE INDEX IF NOT EXISTS server_secret_audit_site_idx ON phis.server_secret_audit (site_id, created_at);
+CREATE INDEX IF NOT EXISTS server_secret_audit_instance_idx ON phis.server_secret_audit (instance_id);
+
 -- The Site's own key pair for site-identity:v1 (SERVER_ADDONS.md, `site-identity:v1`), made on first use.
 -- `site_uuid` is the Site's stable identifier for whoever it proves itself to (a vendor's licence server):
 -- made with the first key, never replaced by a rotation, and carried along by a restored backup.
@@ -3865,7 +3949,8 @@ CREATE TABLE IF NOT EXISTS phis.site_identities (
 
 -- The Site's Ed25519 keys: exactly one current key (`retired_at` NULL) and at most one retired predecessor,
 -- whose public half stays readable for 30 days. The private key is PKCS#8, sealed as a server secret is
--- (AES-256-GCM under secrets.encryptionKey, `key_version` naming the key) and cleared when it is retired.
+-- (AES-256-GCM under secrets.encryptionKey, `key_version` naming the key, `site-identity-key:<kid>` as
+-- additional authenticated data) and cleared when it is retired; `phis secret reencrypt` moves it too.
 CREATE TABLE IF NOT EXISTS phis.site_identity_keys (
   id SERIAL PRIMARY KEY,
   site_id SMALLINT NOT NULL REFERENCES phis.site_identities(site_id) ON DELETE CASCADE,

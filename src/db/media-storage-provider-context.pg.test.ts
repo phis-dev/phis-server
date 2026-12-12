@@ -1,11 +1,11 @@
-import { afterAll, beforeAll, describe, expect, it } from "vitest";
+import { afterAll, beforeAll, describe, expect, it, vi } from "vitest";
 
 import { PhisAddonInstallationFlag } from "@phis/contracts/addon";
 
 import { buildPhisMediaStorageServiceContext } from "@/lib/media-storage";
 import { writePhisSecretWithDb } from "./server-secrets-store.mts";
 import { buildPhiSecretReference } from "@/lib/secrets/reference";
-import { readPhiSecretEncryptionKey } from "@/lib/secrets/resolver";
+import { requirePhiSecretKeyring } from "@/lib/secrets/resolver";
 import {
   closePhiTestPool,
   createPhiTestSite,
@@ -13,6 +13,9 @@ import {
   requirePhiTestDatabase,
   type PhiTestSite,
 } from "../../test/pg/harness";
+
+vi.mock("@/lib/config", async (importOriginal) =>
+  (await import("../../test/pg/secret-keyring")).withPhiTestSecretKeys(await importOriginal<typeof import("@/lib/config")>()));
 
 const PROBE_PROVIDER_ID = "@pgtest/storage-probe" as const;
 
@@ -31,7 +34,7 @@ describe("what a Storage Provider factory is handed", () => {
     await writePhisSecretWithDb(pool, {
       reference,
       value: "the-provider-credential",
-      key: readPhiSecretEncryptionKey(),
+      key: requirePhiSecretKeyring().current,
       siteId: site.id,
     });
   });

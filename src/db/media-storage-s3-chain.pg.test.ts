@@ -1,9 +1,9 @@
-import { afterAll, beforeAll, describe, expect, it } from "vitest";
+import { afterAll, beforeAll, describe, expect, it, vi } from "vitest";
 
 import { createPhisMediaStorageServiceForProfile } from "@/lib/media-storage";
 import { writePhisSecretWithDb } from "./server-secrets-store.mts";
 import { buildPhiSecretReference } from "@/lib/secrets/reference";
-import { readPhiSecretEncryptionKey } from "@/lib/secrets/resolver";
+import { requirePhiSecretKeyring } from "@/lib/secrets/resolver";
 import {
   closePhiTestPool,
   createPhiTestSite,
@@ -12,6 +12,9 @@ import {
   requirePhiTestDatabase,
   type PhiTestSite,
 } from "../../test/pg/harness";
+
+vi.mock("@/lib/config", async (importOriginal) =>
+  (await import("../../test/pg/secret-keyring")).withPhiTestSecretKeys(await importOriginal<typeof import("@/lib/config")>()));
 
 /**
  * The whole chain, from a Storage Profile row to bytes in a bucket.
@@ -51,7 +54,7 @@ describe.skipIf(!configured)("a Storage Profile that names the S3 Add-on", () =>
     await writePhisSecretWithDb(pool, {
       reference,
       value: secretAccessKey!,
-      key: readPhiSecretEncryptionKey(),
+      key: requirePhiSecretKeyring().current,
       siteId: site.id,
     });
     profile = {

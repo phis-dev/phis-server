@@ -5,6 +5,7 @@ import {
   encryptPhiSecret,
   type PhiSecretCipherRecord,
   type PhiSecretEncryptionKey,
+  type PhiSecretKeyring,
 } from "../lib/secrets/crypto.ts";
 import { isPhiSecretReference, parsePhiSecretReference } from "../lib/secrets/reference.ts";
 
@@ -60,7 +61,9 @@ function toCipher(row: SecretRow): PhiSecretCipherRecord {
  *
  * The owner columns are derived from the reference rather than passed alongside it, so the row cannot
  * disagree with the name it is stored under -- and deleting a Site or an Add-on takes its secrets with
- * it through the foreign keys rather than through a sweep somebody has to remember to run.
+ * it through the foreign keys rather than through a sweep somebody has to remember to run. The value is
+ * sealed with the current key and the reference as additional authenticated data, so the ciphertext reads
+ * back under this reference and no other.
  */
 export async function writePhisSecretWithDb(
   db: DbQueryable,
@@ -85,7 +88,7 @@ export async function writePhisSecretWithDb(
     throw new Error("Refusing to store an empty secret.");
   }
 
-  const cipher = encryptPhiSecret(input.value, input.key);
+  const cipher = encryptPhiSecret(input.value, input.key, input.reference);
   const { rows } = await db.query<SecretRow>(
     `INSERT INTO phis.server_secrets (
        reference, site_id, addon_id, key_version, ciphertext, iv, auth_tag
@@ -122,7 +125,7 @@ export async function writePhisSecretWithDb(
 export async function readPhisSecretWithDb(
   db: DbQueryable,
   reference: string,
-  key: PhiSecretEncryptionKey,
+  keyring: PhiSecretKeyring,
 ): Promise<string | null> {
   if (!isPhiSecretReference(reference)) return null;
   const { rows } = await db.query<SecretRow>(
@@ -134,7 +137,7 @@ export async function readPhisSecretWithDb(
   );
   const row = rows[0];
   if (!row) return null;
-  return decryptPhiSecret(toCipher(row), key);
+  return decryptPhiSecret(toCipher(row), keyring, row.reference);
 }
 
 /**
@@ -200,4 +203,152 @@ export async function listPhisSecretsWithDb(db: DbQueryable, filter?: {
     params,
   );
   return rows.map(toRecord);
+}
+
+/** Rows a reencrypt moves at most per transaction. */
+export const PHI_SECRET_REENCRYPT_BATCH_DEFAULT = 200;
+
+/** The AAD a Site identity's private key is sealed with: its key id, which names its public half. */
+export function phiSiteIdentityKeyAad(kid: string) {
+  return `site-identity-key:${kid}`;
+}
+
+/**
+ * How many sealed values are under a key version below the current one, per place and version: what
+ * `phis secret reencrypt` still has to move, and what keeps an operator from dropping `previousKeys`.
+ */
+export async function countPhisSecretsBelowKeyVersionWithDb(
+  db: DbQueryable,
+  currentVersion: number,
+  options: { siteIds?: readonly number[] } = {},
+) {
+  const { rows } = await db.query<{ place: "server_secrets" | "site_identity_keys"; key_version: number; count: string }>(
+    `SELECT 'server_secrets' AS place, key_version, COUNT(*)::text AS count
+       FROM phis.server_secrets WHERE key_version < $1 AND ($2::smallint[] IS NULL OR site_id = ANY($2::smallint[]))
+      GROUP BY key_version
+     UNION ALL
+     SELECT 'site_identity_keys' AS place, key_version, COUNT(*)::text AS count
+       FROM phis.site_identity_keys WHERE key_version IS NOT NULL AND key_version < $1
+        AND ($2::smallint[] IS NULL OR site_id = ANY($2::smallint[]))
+      GROUP BY key_version
+     ORDER BY 1, 2`,
+    [currentVersion, options.siteIds ? [...options.siteIds] : null],
+  );
+  return rows.map((row) => ({ place: row.place, keyVersion: row.key_version, count: Number(row.count) }));
+}
+
+type Transactional = { connect(): Promise<Pick<PoolClient, "query" | "release">> };
+
+/**
+ * Re-seals every value under a key version below the current one with the current key, in batches of
+ * `batchSize`, each its own transaction whose rows are locked `FOR UPDATE SKIP LOCKED` -- so two runs, or a
+ * run beside a writer, never seal one row twice and never wait on each other. A value that does not
+ * decrypt is left where it is and counted, never written over: the operator sets it again. Rows of version
+ * 1 are read without AAD and come out bound to their place, which is how an installation from before
+ * release 0.14 reaches the one format.
+ *
+ * Answers what moved and what could not be read, by place.
+ */
+export async function reencryptPhisSecretsWithDb(
+  pool: Transactional,
+  keyring: PhiSecretKeyring,
+  options: {
+    batchSize?: number;
+    signal?: AbortSignal;
+    /** Only these Sites' values; the operator's run walks everything. */
+    siteIds?: readonly number[];
+  } = {},
+) {
+  const siteIds = options.siteIds ? [...options.siteIds] : null;
+  const batchSize = Math.max(1, Math.min(options.batchSize ?? PHI_SECRET_REENCRYPT_BATCH_DEFAULT, 5000));
+  const current = keyring.current;
+  const result = { secrets: 0, identityKeys: 0, unreadable: [] as string[] };
+  const skipped: string[] = [];
+  const skippedKeys: number[] = [];
+  const inBatch = async (work: (client: Pick<PoolClient, "query">) => Promise<number>) => {
+    const client = await pool.connect();
+    try {
+      await client.query("BEGIN");
+      const moved = await work(client);
+      await client.query("COMMIT");
+      return moved;
+    } catch (error) {
+      await client.query("ROLLBACK").catch(() => undefined);
+      throw error;
+    } finally {
+      client.release();
+    }
+  };
+  for (;;) {
+    if (options.signal?.aborted) return result;
+    const seen = await inBatch(async (client) => {
+      const { rows } = await client.query<SecretRow>(
+        `SELECT reference, site_id, addon_id, key_version, ciphertext, iv, auth_tag, created_at, updated_at
+           FROM phis.server_secrets
+          WHERE key_version < $1 AND reference <> ALL($2::text[])
+            AND ($4::smallint[] IS NULL OR site_id = ANY($4::smallint[]))
+          ORDER BY reference
+          LIMIT $3
+          FOR UPDATE SKIP LOCKED`,
+        [current.version, skipped, batchSize, siteIds],
+      );
+      for (const row of rows) {
+        let value: string;
+        try {
+          value = decryptPhiSecret(toCipher(row), keyring, row.reference);
+        } catch {
+          skipped.push(row.reference);
+          result.unreadable.push(row.reference);
+          continue;
+        }
+        const sealed = encryptPhiSecret(value, current, row.reference);
+        await client.query(
+          `UPDATE phis.server_secrets
+              SET key_version = $2, ciphertext = $3, iv = $4, auth_tag = $5
+            WHERE reference = $1 AND key_version = $6`,
+          [row.reference, sealed.keyVersion, sealed.ciphertext, sealed.iv, sealed.authTag, row.key_version],
+        );
+        result.secrets += 1;
+      }
+      return rows.length;
+    });
+    if (seen === 0) break;
+  }
+  for (;;) {
+    if (options.signal?.aborted) return result;
+    const seen = await inBatch(async (client) => {
+      const { rows } = await client.query<{ id: number; kid: string; key_version: number; ciphertext: Buffer; iv: Buffer; auth_tag: Buffer }>(
+        `SELECT id, kid, key_version, ciphertext, iv, auth_tag
+           FROM phis.site_identity_keys
+          WHERE key_version IS NOT NULL AND key_version < $1 AND id <> ALL($2::int[])
+            AND ($4::smallint[] IS NULL OR site_id = ANY($4::smallint[]))
+          ORDER BY id
+          LIMIT $3
+          FOR UPDATE SKIP LOCKED`,
+        [current.version, skippedKeys, batchSize, siteIds],
+      );
+      for (const row of rows) {
+        const aad = phiSiteIdentityKeyAad(row.kid);
+        let value: string;
+        try {
+          value = decryptPhiSecret({ ciphertext: row.ciphertext, iv: row.iv, authTag: row.auth_tag, keyVersion: row.key_version }, keyring, aad);
+        } catch {
+          skippedKeys.push(row.id);
+          result.unreadable.push(`site identity key ${row.kid}`);
+          continue;
+        }
+        const sealed = encryptPhiSecret(value, current, aad);
+        await client.query(
+          `UPDATE phis.site_identity_keys
+              SET key_version = $2, ciphertext = $3, iv = $4, auth_tag = $5
+            WHERE id = $1 AND key_version = $6`,
+          [row.id, sealed.keyVersion, sealed.ciphertext, sealed.iv, sealed.authTag, row.key_version],
+        );
+        result.identityKeys += 1;
+      }
+      return rows.length;
+    });
+    if (seen === 0) break;
+  }
+  return result;
 }

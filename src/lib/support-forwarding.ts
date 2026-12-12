@@ -59,7 +59,7 @@ const installedTargets: SupportForwardingTargetSource = async (site) => {
   const { listPhisServiceProviders, resolvePhisServiceProvider } = await import("@/lib/addons/services");
   const { PHIS_SERVICE_KINDS } = await import("@/lib/addons/core-services");
   const { getPhisAddonInstalledManifest } = await import("@/lib/addons/installed");
-  const { buildPhisAddonSecretsCapability } = await import("@/lib/addons/secrets-capability");
+  const { buildPhisInstalledAddonSecretsCapability } = await import("@/lib/addons/secrets-capability");
   const { buildPhisAddonSettingsCapability } = await import("@/lib/addons/settings-capability");
 
   const targets: ForwardingTarget[] = [];
@@ -75,8 +75,7 @@ const installedTargets: SupportForwardingTargetSource = async (site) => {
       const context: PhisSupportForwardingServiceContext = {
         providerId: resolved.addonId,
         siteKey: site.key,
-        secrets: buildPhisAddonSecretsCapability({ addonId: resolved.addonId, siteKey: site.key,
-          declared: getPhisAddonInstalledManifest()[resolved.addonId]?.manifest.secrets }),
+        secrets: buildPhisInstalledAddonSecretsCapability({ addonId: resolved.addonId, siteId: site.id, siteKey: site.key }),
         settings: buildPhisAddonSettingsCapability({
           addonId: resolved.addonId,
           siteId: site.id,

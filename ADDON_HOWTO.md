@@ -66,6 +66,13 @@ Media Assets. Some that are easy to miss:
   `sourceLocale`) in the probe's `texts`, with `%1` placeholders; Core translates them through the Site's
   translation store and hands them in the document's language (`input.texts`) -- never keep tables of other
   languages in the renderer.
+- A credential an operator enters for a record your Add-on keeps -- a registrar account per profile, a mail
+  relay, an API key per connection: a secret instance (`secrets:v1`, [SERVER_ADDONS.md](./SERVER_ADDONS.md#secret-instances)).
+  Declare the kind in `secretKinds` (one kind per credential shape; mark user names, account ids and endpoints
+  `Public`), keep only the instance id in your row, put `PhiSecretInstancePicker` in your form, call
+  `bindInstance` when you save the row and `releaseInstance` when you delete it, and `readInstance` at the
+  start of every call to the external system. Never a column, a setting or a `secrets` name of your own for
+  it, never a route of yours that receives the value, and never a cache of what `readInstance` answered.
 - A Widget shown only when the record a Page is about has a field: the `record` condition source
   (`@phis/contracts/conditions`), not a component of your own.
 - Delivering what another Add-on supplies -- licence keys for products `@phis/products` keeps, an instance for a
@@ -507,6 +514,9 @@ and enable last.
   `media-release:v1` is called only after the rows naming the ids are gone
 - whatever you report as missing names the capability table, routes and Modules you checked
 - handlers honour `context.signal` and stop when it aborts
+- a credential the operator enters per record is a secret instance (`secretKinds`), read with `readInstance`
+  per call and never stored, logged or cached; `bindInstance` on save, `releaseInstance` on delete; a
+  `missing` or `withdrawn` answer is a state your record shows, `unreadable` an error to retry
 - the digest of the file you hand over is the digest you tell the operator
 
 ## 9. A minimal Add-on, end to end

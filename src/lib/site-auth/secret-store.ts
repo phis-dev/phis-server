@@ -6,7 +6,7 @@ import {
   writePhisSecret,
 } from "@/db/server-secrets";
 import { buildPhiAuthSecretReference } from "@/lib/secrets/reference";
-import { readPhiSecretEncryptionKey, resolvePhiSecret } from "@/lib/secrets/resolver";
+import { requirePhiSecretKeyring, resolvePhiSecret } from "@/lib/secrets/resolver";
 
 /**
  * Where an authentication provider's client secret is kept.
@@ -33,7 +33,7 @@ export async function writeSiteAuthSecret(reference: string, value: string, site
   await writePhisSecret({
     reference,
     value: normalized,
-    key: readPhiSecretEncryptionKey(),
+    key: requirePhiSecretKeyring().current,
     siteId,
   });
 }

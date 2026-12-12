@@ -38,6 +38,8 @@ import { buildPhisAddonSupportCapability } from "./support-capability.ts";
 import { buildPhisAddonThreadsCapability } from "./threads-capability.ts";
 import { buildPhisAddonUsersCapability } from "./users-capability.ts";
 import { buildPhisAddonSecretsCapability } from "./secrets-capability.ts";
+import { getPhisAddonInstalledManifest } from "./installed.ts";
+import { findPhisSecretKind } from "@/lib/secrets/instances";
 import { buildPhisAddonSettingsCapability } from "./settings-capability.ts";
 import { buildPhisAddonCdnCapability } from "./cdn-capability.ts";
 import { buildPhisAddonCdnPublishCapability } from "./cdn-publish-capability.ts";
@@ -633,8 +635,14 @@ export function buildPhisAddonCapabilities(input: {
     if (required.includes(PHIS_CORE_CAPABILITIES.secrets)) {
       capabilities.secrets = buildPhisAddonSecretsCapability({
         addonId: input.manifest.addonId,
+        siteId,
         siteKey,
-        declared: input.manifest.secrets,
+        manifest: input.manifest,
+        // A granted instance's fields are the owner's kind, as its installed manifest declares it today.
+        ownerKind: (addonId, kind) => findPhisSecretKind(
+          addonId === input.manifest.addonId ? input.manifest : getPhisAddonInstalledManifest()[addonId]?.manifest,
+          kind,
+        ),
       });
     }
   }

@@ -5,7 +5,8 @@ import type { Pool, PoolClient } from "pg";
 import { PHIS_SITE_IDENTITY_PREVIOUS_KEY_DAYS, type PhisSiteIdentityV1 } from "@phis/contracts/addon";
 
 import { withPoolTransaction } from "../lib/db-transaction.ts";
-import { decryptPhiSecret, encryptPhiSecret, type PhiSecretEncryptionKey } from "../lib/secrets/crypto.ts";
+import { decryptPhiSecret, encryptPhiSecret, type PhiSecretKeyring } from "../lib/secrets/crypto.ts";
+import { phiSiteIdentityKeyAad } from "./server-secrets-store.mts";
 import {
   buildPhisSiteIdentitySignedBytes,
   generatePhisSiteIdentityKeyPair,
@@ -21,7 +22,8 @@ import {
  * make one key.
  *
  * The private key is encrypted the way every server secret is (`src/lib/secrets/crypto.ts`, AES-256-GCM
- * under `secrets.encryptionKey`, the key version kept on the row), so a database dump alone does not hold
+ * under `secrets.encryptionKey`, the key version kept on the row, bound to its key id as additional
+ * authenticated data so it cannot be moved to another key's row), so a database dump alone does not hold
  * it; a dump restored with the same runtime key is the same Site, by design. A rotation destroys the old
  * private key and keeps its public half readable as `previous` for `PHIS_SITE_IDENTITY_PREVIOUS_KEY_DAYS`.
  *
@@ -80,9 +82,9 @@ export async function readPhisSiteIdentityWithDb(db: Db, siteId: number): Promis
   };
 }
 
-async function insertKey(client: Db, siteId: number, key: PhiSecretEncryptionKey) {
+async function insertKey(client: Db, siteId: number, keyring: PhiSecretKeyring) {
   const pair = generatePhisSiteIdentityKeyPair();
-  const cipher = encryptPhiSecret(pair.privateKeyPkcs8, key);
+  const cipher = encryptPhiSecret(pair.privateKeyPkcs8, keyring.current, phiSiteIdentityKeyAad(pair.kid));
   await client.query(
     `INSERT INTO phis.site_identity_keys (site_id, kid, public_key, key_version, ciphertext, iv, auth_tag)
      VALUES ($1, $2, $3, $4, $5, $6, $7)`,
@@ -107,11 +109,11 @@ async function lockIdentity(client: Db, siteId: number) {
 export async function ensurePhisSiteIdentityWithDb(
   pool: Connectable,
   siteId: number,
-  readKey: () => PhiSecretEncryptionKey,
+  readKeyring: () => PhiSecretKeyring,
 ): Promise<PhisSiteIdentityV1> {
   const existing = await readPhisSiteIdentityWithDb(pool, siteId);
   if (existing) return existing;
-  const key = readKey();
+  const keyring = readKeyring();
   return withPoolTransaction(pool, async (client) => {
     await lockIdentity(client, siteId);
     const { rows } = await client.query(
@@ -119,7 +121,7 @@ export async function ensurePhisSiteIdentityWithDb(
       [siteId],
     );
     if (rows.length === 0) {
-      await insertKey(client, siteId, key);
+      await insertKey(client, siteId, keyring);
     }
     return (await readPhisSiteIdentityWithDb(client, siteId))!;
   });
@@ -135,10 +137,10 @@ export async function ensurePhisSiteIdentityWithDb(
 export async function signWithPhisSiteIdentityWithDb(
   pool: Connectable,
   input: { siteId: number; addonId: string; purpose: unknown; payload: unknown },
-  readKey: () => PhiSecretEncryptionKey,
+  readKeyring: () => PhiSecretKeyring,
 ) {
   const bytes = buildPhisSiteIdentitySignedBytes(input);
-  await ensurePhisSiteIdentityWithDb(pool, input.siteId, readKey);
+  await ensurePhisSiteIdentityWithDb(pool, input.siteId, readKeyring);
   const { rows } = await pool.query<{ kid: string; key_version: number; ciphertext: Buffer; iv: Buffer; auth_tag: Buffer }>(
     `SELECT kid, key_version, ciphertext, iv, auth_tag
        FROM phis.site_identity_keys
@@ -151,7 +153,8 @@ export async function signWithPhisSiteIdentityWithDb(
   }
   const privateKey = decryptPhiSecret(
     { ciphertext: row.ciphertext, iv: row.iv, authTag: row.auth_tag, keyVersion: row.key_version },
-    readKey(),
+    readKeyring(),
+    phiSiteIdentityKeyAad(row.kid),
   );
   return {
     signature: signPhisSiteIdentityBytes(privateKey, bytes).toString("base64url"),
@@ -168,7 +171,7 @@ export async function signWithPhisSiteIdentityWithDb(
 export async function rotatePhisSiteIdentityWithDb(
   pool: Connectable,
   siteId: number,
-  key: PhiSecretEncryptionKey,
+  keyring: PhiSecretKeyring,
 ): Promise<PhisSiteIdentityV1> {
   return withPoolTransaction(pool, async (client) => {
     await lockIdentity(client, siteId);
@@ -182,7 +185,7 @@ export async function rotatePhisSiteIdentityWithDb(
         WHERE site_id = $1 AND retired_at IS NULL`,
       [siteId],
     );
-    await insertKey(client, siteId, key);
+    await insertKey(client, siteId, keyring);
     return (await readPhisSiteIdentityWithDb(client, siteId))!;
   });
 }

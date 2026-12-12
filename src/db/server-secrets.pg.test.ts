@@ -16,8 +16,9 @@ import {
   type PhiTestSite,
 } from "../../test/pg/harness";
 
-const key = { keyHex: "c".repeat(64), version: 1 };
-const otherKey = { keyHex: "d".repeat(64), version: 1 };
+const key = { keyHex: "c".repeat(64), version: 2 };
+const keyring = { current: key, previous: [] };
+const otherKeyring = { current: { keyHex: "d".repeat(64), version: 2 }, previous: [] };
 
 describe("server secret store", () => {
   let site: PhiTestSite;
@@ -44,8 +45,8 @@ describe("server secret store", () => {
 
     await writePhisSecretWithDb(pool, { reference, value: "hunter2", key, siteId: site.id });
 
-    expect(await readPhisSecretWithDb(pool, reference, key)).toBe("hunter2");
-    expect(await readPhisSecretWithDb(pool, reference, key)).not.toBeNull();
+    expect(await readPhisSecretWithDb(pool, reference, keyring)).toBe("hunter2");
+    expect(await readPhisSecretWithDb(pool, reference, keyring)).not.toBeNull();
   });
 
   it("never stores the value in a readable column", async () => {
@@ -80,7 +81,7 @@ describe("server secret store", () => {
     const before = await listPhisSecretsWithDb(pool, { siteId: site.id });
     await writePhisSecretWithDb(pool, { reference, value: "second", key, siteId: site.id });
 
-    expect(await readPhisSecretWithDb(pool, reference, key)).toBe("second");
+    expect(await readPhisSecretWithDb(pool, reference, keyring)).toBe("second");
     expect((await listPhisSecretsWithDb(pool, { siteId: site.id })).length).toBe(before.length);
   });
 
@@ -93,13 +94,13 @@ describe("server secret store", () => {
     });
     await writePhisSecretWithDb(pool, { reference, value: "x", key, siteId: site.id });
 
-    await expect(readPhisSecretWithDb(pool, reference, otherKey)).rejects.toThrow();
+    await expect(readPhisSecretWithDb(pool, reference, otherKeyring)).rejects.toThrow();
   });
 
   it("answers null for a secret nobody configured", async () => {
     const pool = await requirePhiTestDatabase();
-    expect(await readPhisSecretWithDb(pool, "core:pgtest-never-written", key)).toBeNull();
-    expect(await readPhisSecretWithDb(pool, "core:pgtest-never-written", key)).toBeNull();
+    expect(await readPhisSecretWithDb(pool, "core:pgtest-never-written", keyring)).toBeNull();
+    expect(await readPhisSecretWithDb(pool, "core:pgtest-never-written", keyring)).toBeNull();
   });
 
   it("derives the owner columns from the reference", async () => {
@@ -115,7 +116,7 @@ describe("server secret store", () => {
       .find((entry) => entry.reference === reference)!;
     expect(stored.addonId).toBeNull();
     expect(stored.siteId).toBe(site.id);
-    expect(stored.keyVersion).toBe(1);
+    expect(stored.keyVersion).toBe(2);
   });
 
   it("refuses a Site-scoped reference without a Site, and the reverse", async () => {
@@ -153,11 +154,11 @@ describe("server secret store", () => {
       name: "goes-away",
     });
     await writePhisSecretWithDb(pool, { reference, value: "x", key, siteId: doomed.id });
-    expect(await readPhisSecretWithDb(pool, reference, key)).not.toBeNull();
+    expect(await readPhisSecretWithDb(pool, reference, keyring)).not.toBeNull();
 
     await pool.query(`DELETE FROM phis.sites WHERE id = $1`, [doomed.id]);
 
-    expect(await readPhisSecretWithDb(pool, reference, key)).toBeNull();
+    expect(await readPhisSecretWithDb(pool, reference, keyring)).toBeNull();
   });
 
   it("deletes on request and reports whether anything went", async () => {
@@ -189,6 +190,21 @@ describe("server secret store", () => {
     expect(rows[0]).toEqual({ iv: 12, tag: 16, ct: Buffer.byteLength("sized") });
   });
 
+  it("refuses a ciphertext moved to another row: each is bound to its reference", async () => {
+    const pool = await requirePhiTestDatabase();
+    const from = buildPhiSecretReference({ owner: { kind: "core" }, siteKey: site.key, name: "moved-from" });
+    const to = buildPhiSecretReference({ owner: { kind: "core" }, siteKey: site.key, name: "moved-to" });
+    await writePhisSecretWithDb(pool, { reference: from, value: "the-real-one", key, siteId: site.id });
+    await writePhisSecretWithDb(pool, { reference: to, value: "another", key, siteId: site.id });
+    await pool.query(
+      `UPDATE phis.server_secrets t SET ciphertext = f.ciphertext, iv = f.iv, auth_tag = f.auth_tag
+         FROM phis.server_secrets f WHERE f.reference = $1 AND t.reference = $2`,
+      [from, to],
+    );
+    expect(await readPhisSecretWithDb(pool, from, keyring)).toBe("the-real-one");
+    await expect(readPhisSecretWithDb(pool, to, keyring)).rejects.toThrow();
+  });
+
   it("reads a secret that was stored as hex text before the conversion", async () => {
     const pool = await requirePhiTestDatabase();
     const reference = buildPhiSecretReference({
@@ -196,7 +212,7 @@ describe("server secret store", () => {
       siteKey: site.key,
       name: "legacy",
     });
-    const record = encryptPhiSecret("legacy-value", key);
+    const record = encryptPhiSecret("legacy-value", key, reference);
     await pool.query(
       `INSERT INTO phis.server_secrets (reference, site_id, key_version, ciphertext, iv, auth_tag)
        VALUES ($1, $2, $3, decode($4, 'hex'), decode($5, 'hex'), decode($6, 'hex'))`,
@@ -205,6 +221,6 @@ describe("server secret store", () => {
         record.ciphertext.toString("hex"), record.iv.toString("hex"), record.authTag.toString("hex"),
       ],
     );
-    expect(await readPhisSecretWithDb(pool, reference, key)).toBe("legacy-value");
+    expect(await readPhisSecretWithDb(pool, reference, keyring)).toBe("legacy-value");
   });
 });

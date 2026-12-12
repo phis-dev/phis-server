@@ -16,6 +16,7 @@ const MAINTENANCE_JOBS: Record<string, { jobId: string; every: string; at?: stri
   "support-requester-window": { jobId: "support-tickets.close", every: "daily", at: "02:55" },
   payments: { jobId: "payments.recover", every: "hourly" },
   "users-access-log": { jobId: "users-access-log.prune", every: "daily", at: "03:10" },
+  "secret-instances": { jobId: "secret-instances.purge", every: "daily", at: "03:50" },
 };
 
 describe("Core's own jobs", () => {

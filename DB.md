@@ -3139,7 +3139,7 @@ the capture, a refund (also a refund that failed and came back), a dispute.
 - `addon_id VARCHAR(255) NOT NULL REFERENCES phis.server_addons(addon_id) ON DELETE CASCADE`
 - `event VARCHAR(120) NOT NULL` (CHECK `<> ''`)
 - `thread_id INT NULL REFERENCES phis.threads(id) ON DELETE CASCADE`
-- `subject_kind VARCHAR(16) NOT NULL DEFAULT 'thread'` (`thread`, `payment`, `subscription`, `emitted`, `entitlement`, `product`, `asset`, `user` or `billing-document`; the last for `billing-document.changed`, payload `{ documentId, reference, version }`)
+- `subject_kind VARCHAR(16) NOT NULL DEFAULT 'thread'` (`thread`, `payment`, `subscription`, `emitted`, `entitlement`, `product`, `asset`, `user`, `secret-instance` or `billing-document`; the last for `billing-document.changed`, payload `{ documentId, reference, version }`; `secret-instance` for `secret-instance.changed`, payload `{ id, secretKind, action, version }`)
 - A `payment.changed` row of the subject `subscription` carries `changeId` and `moment` in its payload (phis-contracts 0.9).
 - `payment_id UUID NULL REFERENCES phis.payments(id) ON DELETE RESTRICT`
 - `payload JSONB NOT NULL DEFAULT '{}'::jsonb`
@@ -3162,7 +3162,13 @@ the capture, a refund (also a refund that failed and came back), a dispute.
   `payload = { subject, product }` (a redelivery adds `redelivery`, below); a product subject has the same absences, the event `product.changed`, and
   `payload = { productId }`; an asset subject has the same absences, the event `asset.changed`, and
   `payload = { table, ownerId, slot }`; a user subject has the same absences, the event `user.registered`
-  with `payload = { subject }` or `user.changed` with `payload = { subject, fields }`.
+  with `payload = { subject }` or `user.changed` with `payload = { subject, fields }`; a secret-instance
+  subject has the same absences and the event `secret-instance.changed`, which no thread subject carries.
+
+Secret instance events (SERVER_ADDONS.md, `secrets:v1`; `enqueuePhisSecretInstanceEvent`,
+`src/db/server-secret-instances.mts`): one row for the owner Add-on and, for `granted` and `revoked`, one for the
+grantee, each where it is requested-enabled and `ready` on the Site, requires `secrets:v1` and declares a handler,
+with `subject_kind = 'secret-instance'`, in the transaction of the write or the purge. Facts only, never a value.
 
 User events (SERVER_ADDONS.md, `users:v1`; `enqueuePhisUserEvent`, `src/db/user-events.mts`): one row per Add-on of
 the Site that is requested-enabled, `ready`, requires `users:v1` and declares a handler for the event, with
@@ -3296,12 +3302,203 @@ Contract:
 Contract:
 - Every secret the server holds, encrypted, so every instance reads the same store. The decryption key is
   not in the database: it is `secrets.encryptionKey` in each instance's runtime configuration, and
-  `key_version` records which key version encrypted the row.
+  `key_version` records which key version encrypted the row -- the current one, or one of
+  `secrets.previousKeys` until `phis secret reencrypt` has moved the row.
+- Every row is sealed with its `reference` as additional authenticated data: a ciphertext copied into another
+  row does not decrypt there. Key version 1 is the format before release 0.14, sealed without it; such a row
+  is read without AAD while its key is held, and nothing is sealed under version 1 any more. `phis secret
+  rotate-key` + `reencrypt` move every row to the bound format; `phis secret check` reports the rows below
+  the current version.
+- A name starting with `i.` is a field of a secret instance (`i.<uuid32>.<field>`, below): written and deleted
+  only with its instance, never through `phis secret set` or `del`.
 - `reference` is the secret's readable name, for example `core:smtp-password`,
   `site:acme:core:smtp-password`, or `site:acme:addon:@phis/storage-s3:secret-access-key`
   (`src/lib/secrets/reference.ts`). `site_id` and `addon_id` are derived from the reference on write,
   so deleting a Site or an Add-on removes its secrets.
 - Secrets are managed with `phis secret`.
+
+### `phis.server_secret_instances`
+
+- `id UUID PRIMARY KEY`
+- `site_id SMALLINT NOT NULL REFERENCES phis.sites(id) ON DELETE CASCADE`
+- `addon_id VARCHAR(255) NOT NULL REFERENCES phis.server_addons(addon_id) ON DELETE CASCADE`
+- `kind VARCHAR(48) NOT NULL` (CHECK `^[a-z][a-z0-9.-]{0,47}$`)
+- `label VARCHAR(120) NOT NULL` (CHECK `<> ''`)
+- `public_fields JSONB NOT NULL DEFAULT '{}'` (CHECK an object)
+- `version INTEGER NOT NULL DEFAULT 1` (CHECK `> 0`)
+- `flags SMALLINT NOT NULL DEFAULT 0` (CHECK `BETWEEN 0 AND 1`): `1` Withdrawn; CHECK `server_secret_instances_withdrawn_check`: Withdrawn exactly when `withdrawn_at` is set
+- `bound_label VARCHAR(160) NULL`, `bound_at TIMESTAMPTZ NULL`
+- `created_by INT NULL REFERENCES phis.user_accounts(id) ON DELETE SET NULL`
+- `created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()`, `rotated_at`, `withdrawn_at`, `last_read_at TIMESTAMPTZ NULL`
+- index `server_secret_instances_site_idx` on `(site_id, addon_id, kind)`; partial index `server_secret_instances_unused_idx` on `(created_at) WHERE bound_at IS NULL AND last_read_at IS NULL`
+
+Contract:
+- A secret instance (SERVER_ADDONS.md, `secrets:v1`, Secret instances): one set of values of a kind the owner
+  Add-on's manifest declares (`secretKinds`), made per Site by its Admin -- or a Manager of the Add-on for a
+  `ManagerMayManage` kind -- through `/api/site/admin/secrets/...` or `phis secret instance`
+  (`src/db/server-secret-instances.mts`). `kind` is checked against the installed manifest by Core, not by SQL.
+- The secret fields are `server_secrets` rows named `i.<uuid32>.<field lowercased>` under the owner and the Site,
+  written and replaced in the transaction of the instance; `public_fields` holds the fields the kind marks
+  `Public`, in plain text, by declared name. A replace writes the whole set and raises `version`; a withdraw
+  deletes the rows and the public fields and keeps this row.
+- `bound_label` is what the Add-on said uses it (`bindInstance`), NULL is unused; `bound_at` is when it was last
+  bound and stays when it is released. `last_read_at` is written by a decrypting read at most once a minute.
+  The Core job `secret-instances.purge` (daily 03:50; `phis maintain`, `secret-instances`) deletes an instance
+  with neither `bound_at` nor `last_read_at` once it is older than 7 days, with its rows, audited.
+- Not part of a Site package or a Site export; a cloned Site's ids read `missing`.
+
+### `phis.server_secret_instance_grants`
+
+- `instance_id UUID NOT NULL REFERENCES phis.server_secret_instances(id) ON DELETE CASCADE`
+- `grantee_addon_id VARCHAR(255) NOT NULL REFERENCES phis.server_addons(addon_id) ON DELETE CASCADE`
+- `granted_by INT NULL REFERENCES phis.user_accounts(id) ON DELETE SET NULL` -- NULL: the host operator
+- `created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()`
+- `PRIMARY KEY (instance_id, grantee_addon_id)`, index on `(grantee_addon_id)`
+
+Contract:
+- One instance granted by the Site's Admin to one other Add-on: the owner's kind is `Shareable` and the grantee
+  declares the use (`secretUses`), both checked by Core when granting. The grantee reads exactly the granted
+  instances of a kind it declared; a revoked grant reads `missing`. No wildcard, no Site-wide grant.
+
+### `phis.server_secret_audit`
+
+- `id BIGSERIAL PRIMARY KEY`
+- `site_id SMALLINT NOT NULL REFERENCES phis.sites(id) ON DELETE CASCADE`
+- `instance_id UUID NOT NULL`, `addon_id VARCHAR(255) NOT NULL`, `kind VARCHAR(48) NOT NULL` -- no foreign keys
+- `action SMALLINT NOT NULL` (CHECK `BETWEEN 1 AND 7`): `1` create, `2` replace, `3` withdraw, `4` delete, `5` grant, `6` revoke, `7` purge of an unused instance
+- `actor_user_id INT NULL` -- NULL: the host operator (CLI) or, for `7`, the scheduler
+- `version INTEGER NOT NULL` -- the instance's version after the action
+- `grantee_addon_id VARCHAR(255) NULL` -- CHECK `server_secret_audit_grantee_check`: set exactly for `5` and `6`
+- `created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()`
+- index on `(site_id, created_at)`, index on `(instance_id)`
+
+Contract:
+- Every write to an instance, in its transaction: no value and no field name, only the kind, the actor and the
+  version. The trail outlives the instance and the actor and is kept as long as the Site (no retention job).
+  `bindInstance` and `releaseInstance` change a label and are not audited.
+
+Existing databases (before release 0.14) receive the three tables above, the two CDN tables before them, the two
+`site_cdns` columns with their constraints, and the widened `addon_event_outbox_subject_check`, by hand and in one
+transaction (`psql -X -v ON_ERROR_STOP=1 -1 -f`); the statements are those of the creation script:
+
+```sql
+-- 1. CDN: the private bucket and the signing secret reference of a Site's CDN.
+ALTER TABLE phis.site_cdns ADD COLUMN private_storage_profile_id INT NULL;
+ALTER TABLE phis.site_cdns ADD COLUMN signing_secret_reference VARCHAR(512) NULL;
+ALTER TABLE phis.site_cdns ADD CONSTRAINT site_cdns_private_profile_fk FOREIGN KEY (private_storage_profile_id, site_id)
+    REFERENCES phis.media_storage_profiles(id, site_id);
+ALTER TABLE phis.site_cdns ADD CONSTRAINT site_cdns_private_check CHECK (
+    (private_storage_profile_id IS NULL AND signing_secret_reference IS NULL) OR
+    (private_storage_profile_id IS NOT NULL AND signing_secret_reference IS NOT NULL
+      AND private_storage_profile_id <> storage_profile_id)
+  );
+
+-- 2. CDN: what a Private file requires, and Core's mint records. (site_cdn_files.flags gains the
+--    Private state bit 8, documented only: no constraint changes.)
+CREATE TABLE IF NOT EXISTS phis.site_cdn_file_requirements (
+  file_id BIGINT NOT NULL REFERENCES phis.site_cdn_files(id) ON DELETE CASCADE,
+  product_id INT NOT NULL REFERENCES phis.products(id),
+  PRIMARY KEY (file_id, product_id)
+);
+
+CREATE INDEX IF NOT EXISTS site_cdn_file_requirements_product_idx ON phis.site_cdn_file_requirements (product_id);
+
+CREATE TABLE IF NOT EXISTS phis.site_cdn_grants (
+  id BIGSERIAL PRIMARY KEY,
+  site_id SMALLINT NOT NULL REFERENCES phis.site_cdns(site_id) ON DELETE CASCADE,
+  file_id BIGINT NOT NULL REFERENCES phis.site_cdn_files(id) ON DELETE CASCADE,
+  subject VARCHAR(64) NOT NULL,
+  addon_id VARCHAR(255) NULL,
+  nonce CHAR(16) NOT NULL,
+  flags SMALLINT NOT NULL DEFAULT 0,
+  minted_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+  expires_at TIMESTAMPTZ NOT NULL,
+  CONSTRAINT site_cdn_grants_nonce_unique UNIQUE (site_id, nonce),
+  CONSTRAINT site_cdn_grants_nonce_check CHECK (nonce ~ '^[A-Za-z0-9_-]{16}$'),
+  CONSTRAINT site_cdn_grants_flags_check CHECK (flags BETWEEN 0 AND 1),
+  CONSTRAINT site_cdn_grants_expiry_check CHECK (expires_at > minted_at)
+);
+
+CREATE INDEX IF NOT EXISTS site_cdn_grants_file_idx ON phis.site_cdn_grants (site_id, file_id, minted_at DESC);
+CREATE INDEX IF NOT EXISTS site_cdn_grants_minted_idx ON phis.site_cdn_grants (minted_at);
+
+-- 3. Secret instances, their grants and their audit trail.
+CREATE TABLE IF NOT EXISTS phis.server_secret_instances (
+  id UUID PRIMARY KEY,
+  site_id SMALLINT NOT NULL REFERENCES phis.sites(id) ON DELETE CASCADE,
+  addon_id VARCHAR(255) NOT NULL REFERENCES phis.server_addons(addon_id) ON DELETE CASCADE,
+  kind VARCHAR(48) NOT NULL,
+  label VARCHAR(120) NOT NULL,
+  public_fields JSONB NOT NULL DEFAULT '{}'::jsonb,
+  version INTEGER NOT NULL DEFAULT 1,
+  flags SMALLINT NOT NULL DEFAULT 0,
+  bound_label VARCHAR(160) NULL,
+  bound_at TIMESTAMPTZ NULL,
+  created_by INT NULL REFERENCES phis.user_accounts(id) ON DELETE SET NULL,
+  created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+  rotated_at TIMESTAMPTZ NULL,
+  withdrawn_at TIMESTAMPTZ NULL,
+  last_read_at TIMESTAMPTZ NULL,
+  CONSTRAINT server_secret_instances_kind_check CHECK (kind ~ '^[a-z][a-z0-9.-]{0,47}$'),
+  CONSTRAINT server_secret_instances_label_check CHECK (label <> ''),
+  CONSTRAINT server_secret_instances_public_fields_check CHECK (jsonb_typeof(public_fields) = 'object'),
+  CONSTRAINT server_secret_instances_version_check CHECK (version > 0),
+  CONSTRAINT server_secret_instances_flags_check CHECK (flags BETWEEN 0 AND 1),
+  CONSTRAINT server_secret_instances_withdrawn_check CHECK (((flags & 1) <> 0) = (withdrawn_at IS NOT NULL))
+);
+
+CREATE INDEX IF NOT EXISTS server_secret_instances_site_idx
+  ON phis.server_secret_instances (site_id, addon_id, kind);
+CREATE INDEX IF NOT EXISTS server_secret_instances_unused_idx
+  ON phis.server_secret_instances (created_at)
+  WHERE bound_at IS NULL AND last_read_at IS NULL;
+
+CREATE TABLE IF NOT EXISTS phis.server_secret_instance_grants (
+  instance_id UUID NOT NULL REFERENCES phis.server_secret_instances(id) ON DELETE CASCADE,
+  grantee_addon_id VARCHAR(255) NOT NULL REFERENCES phis.server_addons(addon_id) ON DELETE CASCADE,
+  granted_by INT NULL REFERENCES phis.user_accounts(id) ON DELETE SET NULL,
+  created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+  PRIMARY KEY (instance_id, grantee_addon_id)
+);
+
+CREATE INDEX IF NOT EXISTS server_secret_instance_grants_grantee_idx
+  ON phis.server_secret_instance_grants (grantee_addon_id);
+
+CREATE TABLE IF NOT EXISTS phis.server_secret_audit (
+  id BIGSERIAL PRIMARY KEY,
+  site_id SMALLINT NOT NULL REFERENCES phis.sites(id) ON DELETE CASCADE,
+  instance_id UUID NOT NULL,
+  addon_id VARCHAR(255) NOT NULL,
+  kind VARCHAR(48) NOT NULL,
+  action SMALLINT NOT NULL,
+  actor_user_id INT NULL,
+  version INTEGER NOT NULL,
+  grantee_addon_id VARCHAR(255) NULL,
+  created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+  CONSTRAINT server_secret_audit_action_check CHECK (action BETWEEN 1 AND 7),
+  CONSTRAINT server_secret_audit_grantee_check CHECK ((action IN (5, 6)) = (grantee_addon_id IS NOT NULL))
+);
+
+CREATE INDEX IF NOT EXISTS server_secret_audit_site_idx ON phis.server_secret_audit (site_id, created_at);
+CREATE INDEX IF NOT EXISTS server_secret_audit_instance_idx ON phis.server_secret_audit (instance_id);
+
+-- 4. The event outbox admits Core's secret-instance.changed.
+ALTER TABLE phis.addon_event_outbox DROP CONSTRAINT addon_event_outbox_subject_check;
+ALTER TABLE phis.addon_event_outbox ADD CONSTRAINT addon_event_outbox_subject_check CHECK (
+    (subject_kind = 'thread' AND thread_id IS NOT NULL AND payment_id IS NULL AND subscription_id IS NULL AND emitter IS NULL AND event NOT IN ('payment.changed', 'entitlement.changed', 'product.changed', 'asset.changed', 'user.registered', 'user.changed', 'secret-instance.changed', 'billing-document.changed') AND event NOT LIKE '@%') OR
+    (subject_kind = 'billing-document' AND thread_id IS NULL AND payment_id IS NULL AND subscription_id IS NULL AND emitter IS NULL AND event = 'billing-document.changed') OR
+    (subject_kind = 'user' AND thread_id IS NULL AND payment_id IS NULL AND subscription_id IS NULL AND emitter IS NULL AND event IN ('user.registered', 'user.changed')) OR
+    (subject_kind = 'secret-instance' AND thread_id IS NULL AND payment_id IS NULL AND subscription_id IS NULL AND emitter IS NULL AND event = 'secret-instance.changed') OR
+    (subject_kind = 'entitlement' AND thread_id IS NULL AND payment_id IS NULL AND subscription_id IS NULL AND emitter IS NULL AND event = 'entitlement.changed') OR
+    (subject_kind = 'asset' AND thread_id IS NULL AND payment_id IS NULL AND subscription_id IS NULL AND emitter IS NULL AND event = 'asset.changed') OR
+    (subject_kind = 'product' AND thread_id IS NULL AND payment_id IS NULL AND subscription_id IS NULL AND emitter IS NULL AND event = 'product.changed') OR
+    (subject_kind = 'payment' AND thread_id IS NULL AND payment_id IS NOT NULL AND subscription_id IS NULL AND emitter IS NULL AND event = 'payment.changed') OR
+    (subject_kind = 'subscription' AND thread_id IS NULL AND payment_id IS NULL AND subscription_id IS NOT NULL AND emitter IS NULL AND event = 'payment.changed') OR
+    (subject_kind = 'emitted' AND thread_id IS NULL AND payment_id IS NULL AND subscription_id IS NULL AND emitter IS NOT NULL AND event LIKE '@%/%:%')
+  );
+```
+
+The secret rows need no schema change for AAD: `phis secret rotate-key` and `reencrypt` convert them.
 
 ### `phis.site_identities`
 
@@ -3325,7 +3522,9 @@ Contract:
 - `kid CHAR(16) NOT NULL` (CHECK lowercase hex) -- first 16 hex digits of SHA-256 over `public_key`
 - `public_key BYTEA NOT NULL` (CHECK `octet_length = 32`) -- the raw Ed25519 public key
 - `key_version SMALLINT NULL`, `ciphertext BYTEA NULL`, `iv BYTEA NULL`, `auth_tag BYTEA NULL` -- the private
-  key (PKCS#8 DER, base64) sealed as a `server_secrets` row is: AES-256-GCM under `secrets.encryptionKey`
+  key (PKCS#8 DER, base64) sealed as a `server_secrets` row is: AES-256-GCM under `secrets.encryptionKey`, with
+  `site-identity-key:<kid>` as additional authenticated data (version 1 without it, until `phis secret reencrypt`
+  moves it)
 - `created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()`
 - `retired_at TIMESTAMPTZ NULL`
 - CHECK `site_identity_keys_private_check`: the current key (`retired_at` NULL) carries all four sealed

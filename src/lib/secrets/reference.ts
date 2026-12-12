@@ -19,6 +19,13 @@ export const PHI_SECRET_REFERENCE_MAX_LENGTH = 512;
  * holds a new key to this rule rather than to a second copy that could drift from it.
  */
 export const PHI_SECRET_SEGMENT_PATTERN = /^[a-z0-9][a-z0-9._-]{0,63}$/;
+
+/**
+ * The name segment: the same alphabet, up to 96 characters. Longer than a Site key because the field rows
+ * of a secret instance are named `i.<uuid32>.<field>` (`phisSecretInstanceFieldName`), 67 characters for a
+ * field name of 32.
+ */
+export const PHI_SECRET_NAME_PATTERN = /^[a-z0-9][a-z0-9._-]{0,95}$/;
 const MODULE_ID_PATTERN = /^@[^/\s:]+\/[^/\s:]+(?:\/[^/\s:]+)*$/;
 
 export type PhiSecretOwner =
@@ -39,6 +46,12 @@ function assertSegment(value: string, label: string) {
   }
 }
 
+function assertName(value: string) {
+  if (!PHI_SECRET_NAME_PATTERN.test(value)) {
+    throw new Error("A secret name must be lowercase alphanumeric with . _ - and at most 96 characters.");
+  }
+}
+
 /**
  * Builds the reference for one secret.
  *
@@ -51,7 +64,7 @@ function assertSegment(value: string, label: string) {
  */
 export function buildPhiSecretReference(identity: PhiSecretIdentity) {
   const name = identity.name.trim().toLowerCase();
-  assertSegment(name, "A secret name");
+  assertName(name);
 
   const parts: string[] = [];
   if (identity.siteKey != null) {
@@ -110,7 +123,7 @@ export function parsePhiSecretReference(value: string): PhiSecretIdentity | null
   }
 
   const name = parts[index];
-  if (name == null || index !== parts.length - 1 || !PHI_SECRET_SEGMENT_PATTERN.test(name)) return null;
+  if (name == null || index !== parts.length - 1 || !PHI_SECRET_NAME_PATTERN.test(name)) return null;
 
   return { owner, siteKey, name };
 }

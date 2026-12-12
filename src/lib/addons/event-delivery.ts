@@ -5,7 +5,8 @@ import type {
   PhisAddonEventContext,
   PhisAddonEventId,
   PhisAddonManifestV1,
-  PhisAddonThreadEventId } from "./contract.ts";
+  PhisAddonThreadEventId,
+  PhisSecretInstanceChangeAction } from "./contract.ts";
 import { buildPhisAddonCapabilities } from "./capabilities.ts";
 import { getPhisAddonInstalledManifest, readPhisAddonServability } from "./installed.ts";
 import { } from "./manifest.ts";
@@ -21,6 +22,12 @@ import { getSiteIdentityById } from "@/db/sites";
 import { logRuntimeEvent } from "@/lib/log";
 import { isPhisUserField } from "@/lib/constants/users";
 
+
+const SECRET_INSTANCE_CHANGE_ACTIONS: readonly PhisSecretInstanceChangeAction[] = ["created", "rotated", "withdrawn", "deleted", "granted", "revoked"];
+
+function isPhisSecretInstanceChangeAction(value: unknown): value is PhisSecretInstanceChangeAction {
+  return typeof value === "string" && (SECRET_INSTANCE_CHANGE_ACTIONS as readonly string[]).includes(value);
+}
 
 /** The moments of a requested period a subscription fact may name (`payment.changed`). */
 const SUBSCRIPTION_MOMENTS = ["requested", "reminder", "due", "grace-ending"] as const;
@@ -125,6 +132,16 @@ async function invokeEventHandler(input: {
         if (!Array.isArray(fields) || !fields.every(isPhisUserField)) throw new Error("Invalid user outbox subject.");
         await timed(input.handler({ ...common, event: input.event, subject: { kind: "user", subject, fields } }));
       }
+    } else if (input.event === "secret-instance.changed") {
+      // Facts only, never a value: the handler reads the instance through `secrets:v1.readInstance`.
+      const { id, secretKind, action, version } = input.row.payload;
+      if (input.row.subjectKind !== "secret-instance" || typeof id !== "string" || typeof secretKind !== "string"
+        || !isPhisSecretInstanceChangeAction(action) || !Number.isInteger(version)) {
+        throw new Error("Invalid secret instance outbox subject.");
+      }
+      await timed(input.handler({ ...common, event: input.event, subject: {
+        kind: "secret-instance", id, secretKind, action, version: version as number,
+      } }));
     } else if (input.row.subjectKind === "emitted") {
       /*
        * What another Add-on said (SERVER_ADDONS.md, Events). The envelope is the row: who emitted it,

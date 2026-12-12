@@ -1,7 +1,7 @@
 import "server-only";
 
 import { getPool } from "@/lib/db";
-import type { PhiSecretEncryptionKey } from "@/lib/secrets/crypto";
+import type { PhiSecretEncryptionKey, PhiSecretKeyring } from "@/lib/secrets/crypto";
 import {
   deletePhisSecretWithDb,
   hasPhisSecretsWithDb,
@@ -18,8 +18,8 @@ export function writePhisSecret(input: {
   return writePhisSecretWithDb(getPool(), input);
 }
 
-export function readPhisSecret(reference: string, key: PhiSecretEncryptionKey) {
-  return readPhisSecretWithDb(getPool(), reference, key);
+export function readPhisSecret(reference: string, keyring: PhiSecretKeyring) {
+  return readPhisSecretWithDb(getPool(), reference, keyring);
 }
 
 export function hasPhisSecrets(references: string[]) {

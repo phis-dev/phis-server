@@ -62,6 +62,7 @@ import {
   readInstalledAddonModules,
   readInstalledAddonPackageName,
   readAddonDesiredState,
+  readAddonDesiredStateForChange,
   readInstalledAddonSettings,
   removeAddon,
   setAddonEnabled,
@@ -229,8 +230,19 @@ import {
 import {
   createPhiSecretEncryptionKey,
   PHI_SECRET_INITIAL_KEY_VERSION,
-  type PhiSecretEncryptionKey,
+  type PhiSecretKeyring,
 } from "../lib/secrets/crypto.ts";
+import { isPhisSecretInstanceFieldName } from "@phis/contracts/addon";
+import {
+  PHIS_SECRET_KEY_USAGE,
+  checkPhisSecretKeys,
+  dropPhisPreviousSecretKeys,
+  reencryptPhisSecrets,
+  requirePhisCliSecretKeyring,
+  rotatePhisSecretKey,
+  runPhisSecretInstanceCommand,
+} from "./secrets.mts";
+import { listPhisSecretInstanceListenersOf } from "../lib/secrets/instances.ts";
 import { buildPhiSecretReference, PHI_SECRET_SEGMENT_PATTERN } from "../lib/secrets/reference.ts";
 import { PHIS_TOKEN_HEADER } from "../lib/constants/http-headers.ts";
 import { PHI_CORE_JOB_OWNER, PhiJobRunFlag, PhiJobStateFlag } from "../lib/constants/jobs.ts";
@@ -576,6 +588,7 @@ ${PHIS_GRANT_USAGE.replace(/^Use:\n/u, "")}
   phis secret check --name <name> [--site <site key>] [--addon <@scope/name>]
   phis secret list  [--site <site key>] [--addon <@scope/name>]
   phis secret del   --name <name> [--site <site key>] [--addon <@scope/name>]
+${PHIS_SECRET_KEY_USAGE}
 
   phis auth restore-preset --site <site key>
   phis auth import-secrets
@@ -1257,7 +1270,7 @@ async function getSiteByKey(siteKeyInput: string): Promise<SiteDeploymentRecord>
  */
 /** A payment Provider's credential, read the way the profile commands and the reprobe after an upgrade read it. */
 function readPaymentSecret(reference: string) {
-  return readPhisSecretWithDb(getPool(), reference, requireSecretEncryptionKey());
+  return readPhisSecretWithDb(getPool(), reference, requireSecretKeyring());
 }
 
 /**
@@ -1302,18 +1315,8 @@ function reportAddonAuthority(result: {
   }
 }
 
-function requireSecretEncryptionKey(): PhiSecretEncryptionKey {
-  const runtime = readPhiRuntimeConfigSync(configRoot);
-  const keyHex = runtime.secrets?.encryptionKey?.trim() ?? "";
-  if (!keyHex) {
-    throw new Error(
-      "Missing secrets.encryptionKey in the runtime configuration. Run `phis secret init-key` first.",
-    );
-  }
-  return {
-    keyHex,
-    version: runtime.secrets?.encryptionKeyVersion ?? PHI_SECRET_INITIAL_KEY_VERSION,
-  };
+function requireSecretKeyring(): PhiSecretKeyring {
+  return requirePhisCliSecretKeyring(readPhiRuntimeConfigSync(configRoot));
 }
 
 /**
@@ -1347,6 +1350,36 @@ async function readSecretValue(flags: FlagMap) {
 }
 
 /**
+ * The installed Add-ons as the server reads them for secret instances: an entry whose manifest this release
+ * cannot read is left out, as the server keeps such an Add-on offline, rather than failing the command.
+ */
+function readSecretInstanceAddons() {
+  const { state, invalid } = readAddonDesiredStateForChange(configRoot);
+  return state.addons.filter((entry) => !invalid.some((broken) => broken.addonId === entry.addonId));
+}
+
+/** The runtime configuration as the key rotation reads and writes it. */
+function secretRuntimeIo() {
+  return {
+    read: () => readPhiRuntimeConfigSync(configRoot),
+    write: (config: Parameters<typeof writePhiRuntimeConfigSync>[0]) => writePhiRuntimeConfigSync(config, configRoot),
+    path: getConfigPaths().runtime,
+  };
+}
+
+/** The fields of a secret instance from standard input; a terminal is refused rather than waited on. */
+async function readSecretInstanceStdin() {
+  if (process.stdin.isTTY) {
+    throw new Error("Provide the fields as a JSON object on standard input, or with --fields-file <path>.");
+  }
+  const chunks: Buffer[] = [];
+  for await (const chunk of process.stdin) {
+    chunks.push(Buffer.from(chunk));
+  }
+  return Buffer.concat(chunks).toString("utf8");
+}
+
+/**
  * `--input '{"...":"..."}'`, `--input @path/to.json` or `--input -` for standard input; absent is null.
  * A file is resolved against the working directory, where the operator wrote it.
  */
@@ -1375,12 +1408,17 @@ async function readCommandInputFlag(flags: FlagMap): Promise<unknown> {
 async function resolveSecretIdentity(flags: FlagMap) {
   const addonId = getOptionalFlag(flags, "addon");
   const siteKey = getOptionalFlag(flags, "site");
+  const name = getRequiredFlag(flags, "name");
+  // The field rows of a secret instance are written with the instance, audited, never one by one.
+  if (isPhisSecretInstanceFieldName(name)) {
+    throw new Error(`A name starting with "i." is a field of a secret instance; use phis secret instance.`);
+  }
   const site = siteKey ? await getSiteByKey(siteKey) : null;
   return {
     reference: buildPhiSecretReference({
       owner: addonId ? { kind: "addon", addonId } : { kind: "core" },
       siteKey: site ? site.key : null,
-      name: getRequiredFlag(flags, "name"),
+      name,
     }),
     siteId: site ? site.id : null,
   };
@@ -2694,8 +2732,8 @@ async function runSiteIdentityCommand(action: string | undefined, flags: FlagMap
   }
   const site = await getSiteByKey(getRequiredFlag(flags, "site"));
   const identity = action === "show"
-    ? await ensurePhisSiteIdentityWithDb(getPool(), site.id, requireSecretEncryptionKey)
-    : await rotatePhisSiteIdentityWithDb(getPool(), site.id, requireSecretEncryptionKey());
+    ? await ensurePhisSiteIdentityWithDb(getPool(), site.id, requireSecretKeyring)
+    : await rotatePhisSiteIdentityWithDb(getPool(), site.id, requireSecretKeyring());
   if (json) {
     printJson({ ok: true, action: `site.identity.${action}`, site: site.key, identity });
     return;
@@ -3404,7 +3442,7 @@ async function main() {
     const result = await importPhiAuthSecrets(
       getPool(),
       secrets,
-      requireSecretEncryptionKey(),
+      requireSecretKeyring().current,
       buildPhiAuthSecretReference,
     );
 
@@ -3465,7 +3503,7 @@ async function main() {
     if (runtime.secrets?.encryptionKey?.trim()) {
       throw new Error(
         "A secret encryption key is already configured. Replacing it would orphan every stored " +
-        "secret; rotation is a separate operation.",
+        "secret; rotate it with `phis secret rotate-key`.",
       );
     }
     writePhiRuntimeConfigSync({
@@ -3496,7 +3534,7 @@ async function main() {
     const record = await writePhisSecretWithDb(getPool(), {
       reference,
       value: await readSecretValue(flags),
-      key: requireSecretEncryptionKey(),
+      key: requireSecretKeyring().current,
       siteId,
     });
     if (json) {
@@ -3527,11 +3565,66 @@ async function main() {
     return;
   }
 
+  if (group === "secret" && command === "check" && getOptionalFlag(flags, "name") === undefined) {
+    // Without --name: where the key rotation stands (`phis secret rotate-key`, `reencrypt`).
+    const result = await checkPhisSecretKeys(getPool(), secretRuntimeIo());
+    if (json) printJson({ ok: result.ok, action: "secret.check", ...result.data });
+    else for (const line of result.lines) console.log(line);
+    if (!result.ok) process.exitCode = 1;
+    return;
+  }
+
+  if (group === "secret" && command === "rotate-key") {
+    const result = rotatePhisSecretKey(secretRuntimeIo());
+    if (json) printJson({ ok: true, action: "secret.rotate-key", ...result.data });
+    else for (const line of result.lines) console.log(line);
+    return;
+  }
+
+  if (group === "secret" && command === "reencrypt") {
+    const batch = getOptionalFlag(flags, "batch");
+    const batchSize = batch === undefined ? undefined : Number(batch);
+    if (batchSize !== undefined && (!Number.isSafeInteger(batchSize) || batchSize < 1)) {
+      throw new Error("--batch must be a positive whole number of rows.");
+    }
+    const result = await reencryptPhisSecrets(getPool(), secretRuntimeIo(), batchSize);
+    if (json) printJson({ ok: result.ok, action: "secret.reencrypt", ...result.data });
+    else for (const line of result.lines) console.log(line);
+    if (!result.ok) process.exitCode = 1;
+    return;
+  }
+
+  if (group === "secret" && command === "drop-previous-keys") {
+    const result = await dropPhisPreviousSecretKeys(getPool(), secretRuntimeIo());
+    if (json) printJson({ ok: true, action: "secret.drop-previous-keys", ...result.data });
+    else for (const line of result.lines) console.log(line);
+    return;
+  }
+
+  if (group === "secret" && command === "instance") {
+    // The command table admits no flag that carries a value: the fields come from --fields-file or standard input.
+    const subcommand = remaining[0];
+    const site = await getSiteByKey(getRequiredFlag(flags, "site"));
+    const addons = readSecretInstanceAddons();
+    const result = await runPhisSecretInstanceCommand({
+      pool: getPool(),
+      site,
+      addons,
+      subcommand,
+      flags,
+      keyring: requireSecretKeyring,
+      stdin: readSecretInstanceStdin,
+    });
+    if (json) printJson({ ok: true, action: `secret.instance.${subcommand}`, ...result.data });
+    else for (const line of result.lines) console.log(line);
+    return;
+  }
+
   if (group === "secret" && command === "check") {
     const { reference } = await resolveSecretIdentity(flags);
     let status: "configured" | "missing" | "unreadable" = "missing";
     try {
-      status = (await readPhisSecretWithDb(getPool(), reference, requireSecretEncryptionKey()))
+      status = (await readPhisSecretWithDb(getPool(), reference, requireSecretKeyring()))
         ? "configured"
         : "missing";
     } catch {
@@ -3675,10 +3768,13 @@ async function main() {
     }
 
     const readMaintenanceSecret = (reference: string) =>
-      readPhisSecretWithDb(getPool(), reference, requireSecretEncryptionKey());
+      readPhisSecretWithDb(getPool(), reference, requireSecretKeyring());
     const reports = await runPhiMaintenance(getPool(), {
       only,
       dryRun,
+      secretInstanceListeners: listPhisSecretInstanceListenersOf(
+        Object.fromEntries(readSecretInstanceAddons().map((entry) => [entry.addonId, { flags: entry.flags, manifest: entry.manifest }])),
+      ),
       recoverPayments: (dryRun) => recoverPhisPayments(configRoot, getPool(), readMaintenanceSecret, dryRun),
       pruneCdnUploads: (dryRun) => prunePhisCdnUploadsForCli(
         { root: configRoot, pool: getPool(), readSecret: readMaintenanceSecret }, { dryRun },
@@ -4052,7 +4148,7 @@ async function main() {
 
   if (group === "cdn") {
     const readStorageSecret = (reference: string) =>
-      readPhisSecretWithDb(getPool(), reference, requireSecretEncryptionKey());
+      readPhisSecretWithDb(getPool(), reference, requireSecretKeyring());
     const result = await runPhisCdnCommand({ root: configRoot, pool: getPool(), readSecret: readStorageSecret }, command, flags);
     if (json) {
       printJson(result);
@@ -4067,7 +4163,7 @@ async function main() {
     // that has to write a bucket rule needs its credential, and there is no reason to reach for the
     // Server to get it.
     const readStorageSecret = (reference: string) =>
-      readPhisSecretWithDb(getPool(), reference, requireSecretEncryptionKey());
+      readPhisSecretWithDb(getPool(), reference, requireSecretKeyring());
     const handlers = {
       list: () => listStorageProfiles(getPool(), flags),
       add: () => addStorageProfile(configRoot, getPool(), flags, readStorageSecret),
@@ -4451,7 +4547,7 @@ async function main() {
     const result = await purgeAddon(configRoot, flags, getMigrationPool());
 
     const readStorageSecret = (reference: string) =>
-      readPhisSecretWithDb(getPool(), reference, requireSecretEncryptionKey());
+      readPhisSecretWithDb(getPool(), reference, requireSecretKeyring());
     const removals = [];
     for (const store of stores) {
       removals.push(await removePhisAddonStorage(store, addonId, (site) =>
@@ -4783,7 +4879,7 @@ async function main() {
         throw new Error(`${id} has no store on ${target.key}.`);
       }
       const readStorageSecret = (reference: string) =>
-        readPhisSecretWithDb(getPool(), reference, requireSecretEncryptionKey());
+        readPhisSecretWithDb(getPool(), reference, requireSecretKeyring());
       const adapter = await resolvePhiStorageObjectAdapter(
         configRoot, store.providerId, store.config, store.secretReference, readStorageSecret,
       );

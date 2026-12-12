@@ -17,6 +17,8 @@ import {
   releaseExpiredPhisUploadSessions,
 } from "@/db/maintenance.mts";
 import { prunePhiJobRuns } from "@/db/job-runs.mts";
+import { purgeUnusedPhisSecretInstancesWithDb } from "@/db/server-secret-instances.mts";
+import { listPhisSecretInstanceListenersOf } from "@/lib/secrets/instances";
 import { deleteExpiredAuthTransactions } from "@/db/site-auth";
 import { deleteExpiredUserSessions } from "@/db/user-sessions";
 import {
@@ -47,7 +49,7 @@ import { isPhiJobStepSubHourly } from "./slots";
  *
  * The housekeeping steps (`queues.prune`, `hook-deliveries.prune`, `upload-sessions.prune`, `cdn-uploads.prune`,
  * `addon-assets.collect`, `support-tickets.close`, `payments.recover`) were `phis maintain` tasks that an
- * operator's timer had to call; `users-access-log.prune` came later and was born both. They run here now, and `phis maintain` stays as the same steps started by
+ * operator's timer had to call; `users-access-log.prune` and `secret-instances.purge` came later and were born both. They run here now, and `phis maintain` stays as the same steps started by
  * hand: job and task call one function (`src/db/maintenance.mts`, `reconcilePhisPayments`), so neither
  * has a window or a bound of its own. Each is bounded per run and looks at the signal where it loops.
  * `addon-storage` is not among them: it lists every store in full and stays in `phis maintain`.
@@ -264,6 +266,19 @@ export const PHI_CORE_JOBS: readonly PhiCoreJob[] = Object.freeze([
     async run(signal: AbortSignal) {
       // Each Site's own schedule (weekly unless set) decides whether this run asks it; nothing of a table changes here.
       await runDuePhisTaxRateSyncs(signal);
+    },
+  },
+  {
+    id: "secret-instances.purge",
+    schedule: { every: "daily", at: "03:50" },
+    summary: "Purges the secret instances nobody bound and nothing read within 7 days of their creation (an abandoned credential form), audited.",
+    async run(signal: AbortSignal) {
+      // The same run as `phis maintain --task secret-instances`; bounded, SKIP LOCKED, safe on two instances.
+      const { siteIds } = await purgeUnusedPhisSecretInstancesWithDb(getPool(), {
+        signal,
+        listeners: listPhisSecretInstanceListenersOf(getPhisAddonInstalledManifest()),
+      });
+      for (const siteId of siteIds) schedulePhisAddonEventDelivery(siteId);
     },
   },
   {

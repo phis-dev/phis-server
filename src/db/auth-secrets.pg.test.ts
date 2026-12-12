@@ -1,4 +1,4 @@
-import { afterAll, beforeAll, describe, expect, it } from "vitest";
+import { afterAll, beforeAll, describe, expect, it, vi } from "vitest";
 
 import { importPhiAuthSecrets, parseLegacyAuthSecretReference } from "./auth-secret-import.mts";
 import { upsertAuthProviderInstallation, upsertSiteAuthMethod } from "@/db/site-auth";
@@ -11,7 +11,7 @@ import {
   writeSiteAuthSecret,
 } from "@/lib/site-auth/secret-store";
 import { isPhiSecretReference } from "@/lib/secrets/reference";
-import { readPhiSecretEncryptionKey } from "@/lib/secrets/resolver";
+import { requirePhiSecretKeyring } from "@/lib/secrets/resolver";
 import {
   closePhiTestPool,
   createPhiTestSite,
@@ -19,6 +19,9 @@ import {
   requirePhiTestDatabase,
   type PhiTestSite,
 } from "../../test/pg/harness";
+
+vi.mock("@/lib/config", async (importOriginal) =>
+  (await import("../../test/pg/secret-keyring")).withPhiTestSecretKeys(await importOriginal<typeof import("@/lib/config")>()));
 
 /**
  * The authentication provider secret, now that it is a row rather than a line in a configuration file.
@@ -125,7 +128,7 @@ describe("authentication provider secrets", () => {
     const result = await importPhiAuthSecrets(
       pool,
       { [legacy]: "imported-secret" },
-      readPhiSecretEncryptionKey(),
+      requirePhiSecretKeyring().current,
       buildSiteAuthSecretReference,
     );
     expect(result.entries).toEqual([
@@ -154,7 +157,7 @@ describe("authentication provider secrets", () => {
     const result = await importPhiAuthSecrets(
       pool,
       { "site:pgtest-absent:auth:google": "x", "not-a-reference": "y" },
-      readPhiSecretEncryptionKey(),
+      requirePhiSecretKeyring().current,
       buildSiteAuthSecretReference,
     );
     expect(result.entries.map((entry) => entry.status).sort()).toEqual([

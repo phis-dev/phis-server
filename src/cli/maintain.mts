@@ -14,6 +14,7 @@ import {
   forgetSettledPhisQueueRows,
   releaseExpiredPhisUploadSessions,
 } from "../db/maintenance.mts";
+import { purgeUnusedPhisSecretInstancesWithDb } from "../db/server-secret-instances.mts";
 
 /**
  * `phis maintain`: the same cleanup the server's clock runs, started by hand, and the steps too heavy
@@ -66,6 +67,8 @@ export type PhiMaintenanceContext = {
   recoverPayments?: (dryRun: boolean) => Promise<{ cleared: number; detail: string }>;
   /** `cdn-uploads.prune`, with each Site's CDN storage opened the CLI's way (`prunePhisCdnUploadsForCli`). */
   pruneCdnUploads?: (dryRun: boolean) => Promise<{ cleared: number; detail: string }>;
+  /** The Add-ons `secret-instance.changed` is written for, read from the desired state; none where absent. */
+  secretInstanceListeners?: readonly string[];
 };
 
 export type PhiMaintenanceTask = {
@@ -182,6 +185,15 @@ export const PHI_MAINTENANCE_TASKS: readonly PhiMaintenanceTask[] = Object.freez
     summary: "Forget the users:v1 access log entries past each Site's retention.",
     run: (pool, { dryRun }) => forgetExpiredPhisUsersAccessLog(pool, { dryRun }),
   },
+  {
+    id: "secret-instances",
+    summary: "Purge the secret instances nobody bound and nothing read within 7 days of their creation.",
+    async run(pool, { dryRun, secretInstanceListeners }) {
+      // The event rows it owes are delivered by the server's `addon-events.deliver`, like every outbox row.
+      const { cleared, detail } = await purgeUnusedPhisSecretInstancesWithDb(pool, { dryRun, listeners: secretInstanceListeners ?? [] });
+      return { cleared, detail };
+    },
+  },
 ]);
 
 /**
@@ -198,6 +210,7 @@ export async function runPhiMaintenance(
     openStore?: PhiMaintenanceStoreOpener;
     recoverPayments?: PhiMaintenanceContext["recoverPayments"];
     pruneCdnUploads?: PhiMaintenanceContext["pruneCdnUploads"];
+    secretInstanceListeners?: PhiMaintenanceContext["secretInstanceListeners"];
   } = {},
 ): Promise<PhiMaintenanceReport[]> {
   const dryRun = options.dryRun === true;
@@ -217,6 +230,7 @@ export async function runPhiMaintenance(
     try {
       const result = await task.run(pool, {
         dryRun, openStore: options.openStore, recoverPayments: options.recoverPayments, pruneCdnUploads: options.pruneCdnUploads,
+        secretInstanceListeners: options.secretInstanceListeners,
       });
       reports.push({ id: task.id, cleared: result.cleared, detail: result.detail, error: null });
     } catch (error) {

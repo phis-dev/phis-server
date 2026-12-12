@@ -27,7 +27,7 @@ import {
  * kept, and handed to no Add-on that did not require it.
  */
 
-const key = { keyHex: randomBytes(32).toString("hex"), version: 1 };
+const key = { current: { keyHex: randomBytes(32).toString("hex"), version: 2 }, previous: [] };
 const readKey = () => key;
 const ADDON = "@pgtest/licensed";
 
@@ -67,7 +67,7 @@ describe("the Site's identity", () => {
          FROM phis.site_identity_keys WHERE site_id = $1`,
       [site.id],
     );
-    expect(rows).toEqual([{ kid: first.kid, key_version: 1, sealed: true }]);
+    expect(rows).toEqual([{ kid: first.kid, key_version: 2, sealed: true }]);
   });
 
   it("signs what node:crypto verifies, for this Add-on and this purpose only", async () => {
@@ -82,7 +82,7 @@ describe("the Site's identity", () => {
     await expect(signWithPhisSiteIdentityWithDb(pool, { siteId: site.id, addonId: ADDON, purpose: "Bad Purpose", payload: "x" }, readKey))
       .rejects.toThrow(/purpose/);
     // Another runtime key cannot open the sealed private key.
-    await expect(signWithPhisSiteIdentityWithDb(pool, { siteId: site.id, ...input }, () => ({ keyHex: randomBytes(32).toString("hex"), version: 1 })))
+    await expect(signWithPhisSiteIdentityWithDb(pool, { siteId: site.id, ...input }, () => ({ current: { keyHex: randomBytes(32).toString("hex"), version: 2 }, previous: [] })))
       .rejects.toThrow();
   });
 

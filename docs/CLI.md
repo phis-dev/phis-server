@@ -1395,13 +1395,27 @@ file. DNS must point here first.
 
 Secrets are stored encrypted in `phis.server_secrets` with `secrets.encryptionKey`. A reference is
 `[site:<site key>:](core|addon:<@scope/name>):<name>`; names are lowercase, `[a-z0-9._-]`, up to
-64 characters.
+96 characters (a Site key up to 64). Every value is sealed with its full reference as additional
+authenticated data, so a ciphertext copied to another row does not decrypt there. Names starting with
+`i.` are the fields of secret instances (below) and are refused by `set`, `check` and `del`.
+
+The runtime configuration holds the current key with its version (`secrets.encryptionKeyVersion`,
+required) and, after a rotation, the replaced keys in `secrets.previousKeys` (`[{ version, encryptionKey }]`),
+which only read. Key version 1 is the format from before release 0.14, sealed without additional
+authenticated data: a row of version 1 is read while its key is held, and nothing is written under version
+1 any more -- until `rotate-key` has run, every write of a secret answers that the rotation is due.
+
+**Backups.** A dump of `phis.*` carries every secret, the secret instances with their grants and audit
+trail (`server_secret_instances`, `server_secret_instance_grants`, `server_secret_audit`) and the Site
+identity keys, all sealed. It is readable only with the runtime configuration's `secrets.encryptionKey` --
+and `secrets.previousKeys` while rows are still below the current version -- so back up `config/` with the
+dump. Site packages and Site exports carry no secret instance.
 
 ### `phis secret init-key`
 
-Writes a new random `secrets.encryptionKey` (version 1) to `phis-runtime.json`. Refuses when a key
-exists, because replacing it makes every stored secret unreadable. Every server instance needs the
-same key.
+Writes a new random `secrets.encryptionKey` (version 2) to `phis-runtime.json`. Refuses when a key
+exists, because replacing it makes every stored secret unreadable; `rotate-key` replaces one. Every
+server instance needs the same key.
 
 ### `phis secret set --name <name> [--site <site key>] [--addon <@scope/name>] [--value <value>]`
 
@@ -1415,8 +1429,73 @@ printf '%s' "$SMTP_PASSWORD" | phis secret set --name smtp-password --site acme
 
 ### `phis secret check --name <name> [--site] [--addon]`
 
-Prints `configured`, `missing` or `unreadable` (stored but not decryptable with the current key)
+Prints `configured`, `missing` or `unreadable` (stored but not decryptable with the keys held)
 without printing the value. Exits `1` for `unreadable`.
+
+### `phis secret check`
+
+Without `--name`: where the key rotation stands. Prints the current key version, the previous versions
+held, and how many sealed values (`server_secrets` rows, Site identity keys) are below the current version,
+per version. Exits `1` while any value is below it, and while the current key is still version 1 (the
+format before additional authenticated data). `--json`: `currentVersion`, `previousVersions`, `below`
+(`[{ place, keyVersion, count }]`), `rotationRequired`.
+
+### `phis secret rotate-key`
+
+Writes a new random current key to `phis-runtime.json` with the version one above every version the file
+names, and moves the replaced key to `secrets.previousKeys`, written as `init-key` writes it (owner-only,
+the owner of the file it replaces). Nothing in the database changes: every value stays readable through
+the previous key. Then restart every instance of the installation with this file (copy it to every host
+first) -- an instance still holding the old file cannot read what is sealed with the new key -- and run
+`reencrypt`. The steps of a rollout are in the release notes of 0.14.
+
+### `phis secret reencrypt [--batch <rows>]`
+
+Moves every value sealed below the current key version -- `server_secrets` rows and the private halves of
+Site identity keys -- to the current key, binding each to its place. Batches of `--batch` rows (200 unless
+given), each its own transaction with its rows locked `FOR UPDATE SKIP LOCKED`, so it runs beside the
+server and twice is once. A value that does not decrypt with the keys held is left as it is and named
+(set it again); a row another writer held is left for the next run. Warns about live instances that
+started before the runtime configuration last changed: they may still hold the old keys. Exits `1` while
+anything is left below the current version.
+
+### `phis secret drop-previous-keys`
+
+Removes `secrets.previousKeys` from `phis-runtime.json` once nothing is sealed below the current version;
+refused otherwise. Copy the file to every host afterwards.
+
+### `phis secret instance list --site <site key> [--addon <@scope/name>] [--kind <kind>]`
+
+Lists the Site's secret instances (SERVER_ADDONS.md, `secrets:v1`, Secret instances): id, owner Add-on,
+kind, label, version, state, and what uses it. Metadata only; `--json` adds the public fields, grants and
+dates.
+
+### `phis secret instance create --site <site key> --addon <@scope/name> --kind <kind> --label <text> [--fields-file <path>]`
+
+Creates an instance of a kind the Add-on's manifest declares, with the Site Admin's authority; the audit
+trail records the host operator (no user). The fields are a JSON object of every field of the kind
+(`{"username": "...", "password": "..."}`), read from `--fields-file` or, without it, from standard input --
+never from the command line. Prints the new instance's id.
+
+```sh
+phis secret instance create --site acme --addon @acme/domains --kind registrar.ionos --label "IONOS main" < ionos.json
+```
+
+### `phis secret instance replace --site <site key> --id <uuid> [--label <text>] [--fields-file <path>]`
+
+Writes the whole set again (an optional field left out or empty is cleared) and raises the version. A
+withdrawn instance is not replaced.
+
+### `phis secret instance withdraw|delete --site <site key> --id <uuid>`
+
+`withdraw` deletes the values and keeps the instance (reads answer `withdrawn`); `delete` removes it, and is
+refused while an Add-on says it uses it (withdraw it instead). The audit trail stays.
+
+### `phis secret instance grant|revoke --site <site key> --id <uuid> --to <@scope/name>`
+
+Grants one instance of a `Shareable` kind to another Add-on enabled on the Site that declares the use in
+`secretUses`, or ends the grant. The event `secret-instance.changed` every write owes is delivered by the
+server's `addon-events.deliver` job.
 
 ### `phis secret list [--site <site key>] [--addon <@scope/name>]`
 
@@ -1653,7 +1732,7 @@ Runs the cleanup tasks by hand, now, in the order below. `--list` prints them.
 
 The server does this on its own: every task except `addon-storage` is also a Core job that the server's
 clock runs (`payments.recover`, `upload-sessions.prune` and `cdn-uploads.prune` hourly; `queues.prune`, `hook-deliveries.prune`,
-`addon-assets.collect` and `support-tickets.close` nightly, see
+`addon-assets.collect`, `support-tickets.close` and `secret-instances.purge` nightly, see
 [SERVER_ADDONS.md](../SERVER_ADDONS.md#maintenance-without-a-timer)). **You need no timer for it.** The
 job and the task call one function, so this command does what the job does -- it is for running a step
 out of turn, for `--dry-run`, and for `addon-storage`, which lists every store in full and so is the one
@@ -1668,6 +1747,7 @@ step left out of the clock. Tasks are bounded and idempotent:
 | `hook-deliveries` | Deletes the records of verified hook deliveries (`phis.addon_hook_deliveries`, used to recognise a retried webhook) older than 30 days, far past any sender's retry window. Up to 1000 rows per statement and 50 statements per run. |
 | `queue-retention` | Deletes settled rows of three queues: `phis.notification_outbox` rows with `sent_at` older than 90 days, `phis.payment_notification_receipts` rows that are `processed` with `processed_at` older than 90 days, and `phis.addon_event_outbox` rows with `delivered_at` older than 30 days. Rows still owed are never deleted, however old; neither are mails dropped without sending or given up after their attempts. Removes up to 1000 rows per statement and 50 statements per table per run (the next run continues), and reports one line with the counts per table. With `--dry-run` it only counts. |
 | `addon-storage` | Lists every Add-on store of every Site and rewrites its byte and object counters from what is really stored, the same as `phis addon storage --recount` for all of them. Costs a full listing per store; stores this process cannot reach are named and skipped. With `--dry-run` it only reports how many stores it would list. |
+| `secret-instances` | Deletes the secret instances that were never bound (`bindInstance`) and never read within 7 days of their creation -- a credential form that was abandoned -- with their sealed values, an audit row each (action 7, no actor) and `secret-instance.changed` (`deleted`) owed to the owner where it listens. At most 100 per statement and 20 statements per run, rows locked `SKIP LOCKED`. The same step as the Core job `secret-instances.purge` (daily 03:50). With `--dry-run` it only counts. |
 | `support-requester-window` | Closes resolved support tickets whose requester did not answer within the window (the ticket type's, else the Site's; `0` switches it off), recording a close event. At most 500 per run, oldest resolution first; tickets locked by another writer are left to the next run. Reads already show such tickets as closed, so this only brings the stored row in line. |
 
 `--task` runs one, `--dry-run` reports without changing anything. A failing task is reported and the

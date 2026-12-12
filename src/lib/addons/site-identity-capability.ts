@@ -3,7 +3,7 @@ import "server-only";
 import type { PhisSiteIdentityCapabilityV1 } from "./contract.ts";
 import { ensurePhisSiteIdentityWithDb, signWithPhisSiteIdentityWithDb } from "@/db/site-identity.mts";
 import { getPool } from "@/lib/db";
-import { readPhiSecretEncryptionKey } from "@/lib/secrets/resolver";
+import { requirePhiSecretKeyring } from "@/lib/secrets/resolver";
 
 export class PhisAddonSiteIdentityError extends Error {
   constructor(message: string) {
@@ -40,14 +40,14 @@ export function buildPhisAddonSiteIdentityCapability(input: {
   return Object.freeze({
     async read() {
       refuseUnverified("read");
-      return ensurePhisSiteIdentityWithDb(getPool(), siteId, readPhiSecretEncryptionKey);
+      return ensurePhisSiteIdentityWithDb(getPool(), siteId, requirePhiSecretKeyring);
     },
     async sign(request) {
       refuseUnverified("sign");
       return signWithPhisSiteIdentityWithDb(
         getPool(),
         { siteId, addonId, purpose: request?.purpose, payload: request?.payload },
-        readPhiSecretEncryptionKey,
+        requirePhiSecretKeyring,
       );
     },
   } satisfies PhisSiteIdentityCapabilityV1);

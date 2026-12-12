@@ -1,13 +1,14 @@
 import { describe, expect, it } from "vitest";
 
 import { fillPhiRuntimeKeys, listMissingPhiRuntimeKeys, PHI_RUNTIME_KEY_NAMES } from "./runtime-keys";
+import { PHI_SECRET_INITIAL_KEY_VERSION } from "./secrets/crypto";
 
 describe("runtime keys", () => {
   it("makes every missing key as 64 hex characters", () => {
     const { config, created } = fillPhiRuntimeKeys({});
     expect(created).toEqual(PHI_RUNTIME_KEY_NAMES);
     expect(listMissingPhiRuntimeKeys(config)).toEqual([]);
-    expect(config.secrets?.encryptionKeyVersion).toBe(1);
+    expect(config.secrets?.encryptionKeyVersion).toBe(PHI_SECRET_INITIAL_KEY_VERSION);
     for (const value of [
       config.api?.internalToken,
       config.auth?.transactionEncryptionKey,

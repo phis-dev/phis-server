@@ -848,6 +848,7 @@ Site, bounded per run, and recorded in the ledger like any other job:
 | `taxes.operations.recover` | asks tax services to settle the tax recordings and reversals whose answer was lost, at most 100 a run, never recording twice | hourly |
 | `taxes.prune` | forgets tax calculations that expired unrecorded and tax id checks nothing refers to after 30 days | daily 03:40 |
 | `taxes.rates.sync` | asks each Site's tax rate sources when its schedule (weekly unless set) falls due, and writes what differs as proposals a person confirms | daily 04:10 |
+| `secret-instances.purge` | deletes the secret instances nobody bound and nothing read within 7 days of their creation (an abandoned credential form), with their sealed rows, an audit row each and `secret-instance.changed` (`deleted`) to the owner; at most 2000 a run | daily 03:50 |
 
 A step that has more to do than one run allows is finished by the next one. The nights are staggered
 and stay clear of `job-runs.prune` at 03:30.
@@ -1225,7 +1226,7 @@ dispatch, by the job runner, and when its service factory is resolved.
 | `@phis/server/groups:v1` | yes -- [`groups:v1`](#groupsv1) | group facts and display names; the Add-on's own groups |
 | `@phis/server/storage:v1` | yes -- [`storage:v1`](#storagev1) | a private object store the Add-on keys itself |
 | `@phis/server/assets:v1` | yes -- [`assets:v1`](#assetsv1) | files in the slots a table declared, in the Add-on's own Space |
-| `@phis/server/secrets:v1` | yes -- [`secrets:v1`](#secretsv1) | reading what the operator set as a secret |
+| `@phis/server/secrets:v1` | yes -- [`secrets:v1`](#secretsv1) | reading what the operator set as a secret, and the secret instances of its kinds or granted to it |
 | `@phis/server/settings:v1` | yes -- [`settings:v1`](#settingsv1) | reading what the operator configured for the Site |
 | `@phis/server/levels:v1` | yes -- [Areas and levels](#areas-and-levels) | the actor's level and duties on the Add-on's ladder |
 | `@phis/server/payments:v1` | yes -- [PAYMENTS.md](./PAYMENTS.md) §4 | checkout, capture, refunds, subscriptions |
@@ -1655,6 +1656,60 @@ one, so an operator who forgot a Site finds out on that Site.
 There is no writer, and there should not be one. An operator sets a secret with `phis secret set`; a
 package that could write its own could plant one, and the store would stop being the operator's record
 of what they configured.
+
+#### Secret instances
+
+Static names fit one credential per Site; a record an Add-on creates at run time -- a registrar profile,
+a mail relay, a payment account -- needs its own. An Add-on declares **kinds** in its manifest
+(`secretKinds`, `PhisAddonSecretKind`: a key, a label, a description of where the operator gets the
+values, one to eight fields, flags) and Core keeps **instances** of them: one set of values of a kind, made
+per Site by an operator in Core's own form (`/api/site/admin/secrets/...`) or with `phis secret instance`.
+The Add-on stores only the instance's id (a UUID) in its own rows and reads the values with
+`readInstance({ kind, id })`. It has no writer here either: the browser posts to Core, Core encrypts, and the
+Add-on's server never sees the request.
+
+- **Fields.** `PhisAddonSecretFieldFlag`: `Optional` (may be left empty), `Multiline` (a PEM key, a JSON key
+  file), `Public` (not a secret: a user name, an account id, a public key prefix, an endpoint -- kept in plain
+  text on the instance, shown and prefilled in the form). A kind needs at least one field that is not
+  `Public`. Names are unique within the kind ignoring case; `maxLength` is UTF-8 bytes, 4096 by default and
+  16384 at most.
+- **Authority.** The Site's Admin creates, replaces, withdraws, deletes and grants every instance. A kind
+  with `PhisAddonSecretKindFlag.ManagerMayManage` lets a Manager on the Add-on's own ladder create, replace
+  and withdraw instances of that kind -- nothing else: never delete, never grant, never see another kind; the
+  manifest must offer the Manager level. The host operator (CLI) holds the Admin's authority. Core decides
+  this in its own functions (`src/db/server-secret-instances.mts`), not in the routes.
+- **Reading.** `readInstance` answers `active` (every field of one `version`, Public ones included, an
+  empty optional one omitted), `withdrawn`, or `missing` -- one answer, after one statement, for an unknown
+  id, another Site, another kind, another Add-on and not granted, so an id is no existence oracle. A kind the
+  manifest declares neither in `secretKinds` nor in `secretUses` throws `invalid`; a value that cannot be
+  decrypted throws `unreadable`, never `missing`. The answer is frozen and nothing is cached: read at the
+  start of each call to the external system. `listInstances({ kind? })` lists metadata (`publicFields`,
+  never a secret). A decrypting read sets `lastReadAt`, at most once a minute.
+- **Binding.** `bindInstance(ref, label)` records what uses the instance (at most 160 characters, shown as
+  "used by"); `releaseInstance(ref)` says nothing does any more. Both are allowed for any instance the
+  caller can read, and change a label, not authority. An instance that was never bound and never read is
+  purged 7 days after its creation by the Core job `secret-instances.purge` (an abandoned form), audited.
+- **Changing it.** A replace writes the whole set and raises `version` in one transaction, so a reader never
+  sees a user name of one version beside a password of another; an optional field left empty is cleared. A
+  withdraw deletes the values and keeps the row (`withdrawn`); a withdrawn instance is not replaced, a new
+  one is made. A delete is refused while the instance is bound (`conflict`): withdraw it instead.
+- **Sharing.** A kind with `PhisAddonSecretKindFlag.Shareable` may be granted: another Add-on declares the
+  use (`secretUses: [{ from, kind }]`) and the Site's Admin grants one instance to it
+  (`server_secret_instance_grants`). The grantee then reads exactly that instance; a revoked grant reads
+  `missing`. Whether the owner is installed and its kind `Shareable` is checked when granting, so install
+  order is free. No wildcard and no Site-wide grant.
+- **Refusals.** `PhisSecretInstanceError` (`isPhisSecretInstanceError`) with `code` `invalid`, `forbidden`,
+  `unreadable`, `not_found` or `conflict` and a fixed message: it carries an id, a kind, a version or a
+  field's name, never a value or what was typed.
+- **Event.** `secret-instance.changed` (`PhisSecretInstanceChangedEventFacts`: the id, `secretKind`,
+  `action` -- `created`, `rotated`, `withdrawn`, `deleted`, `granted`, `revoked` -- and `version`) reaches
+  the owner and, for a grant or its revocation, the grantee, where they require `secrets:v1` and declare a
+  handler. Facts only; the handler reads through `readInstance`. Nothing needs the event for correctness.
+- **Storage.** Each secret field is a `phis.server_secrets` row named `i.<uuid32>.<field>`
+  (`phisSecretInstanceFieldName`) under the owner and the Site, so cascades, backups and key rotation are
+  those of every secret; a `secrets` name starting with `i.` is refused at install. Metadata, grants and the
+  audit trail are `server_secret_instances`, `server_secret_instance_grants` and `server_secret_audit`
+  (DB.md). Site packages and Site exports carry no instance: a cloned Site's ids read `missing`.
 
 ### `groups:v1`
 
@@ -3445,8 +3500,22 @@ and impossible to add afterwards, because by then there is ciphertext whose key 
 
 The root key is the one secret that stays out of the database, held in each instance's runtime
 configuration. It is the only material a new host needs before it can serve, and it changes far less
-often than what it protects. It is `secrets.encryptionKey` in the runtime configuration, created with
-`phis secret init-key`.
+often than what it protects. It is `secrets.encryptionKey` with `secrets.encryptionKeyVersion` in the
+runtime configuration, created with `phis secret init-key` (version 2 on a new installation).
+
+Every value is sealed with its place as additional authenticated data -- a `server_secrets` row with its
+full reference, a Site identity key with its key id -- so a ciphertext copied to another row, by anyone
+with write access to the database, does not decrypt there. Version 1 is the format before release 0.14,
+sealed without it: such a row is read without AAD while its key is held, and nothing is sealed under version
+1 any more (a write answers "run `phis secret rotate-key`").
+
+Rotation is three steps, because every instance has to hold the new configuration before anything is
+sealed with it: `phis secret rotate-key` writes a new current key and keeps the replaced one in
+`secrets.previousKeys`, which only read; after every instance was restarted with that file,
+`phis secret reencrypt` moves every value below the current version to it in batches (`FOR UPDATE SKIP
+LOCKED`, safe to run twice and beside the server); once `phis secret check` reports nothing below the
+current version, `phis secret drop-previous-keys` forgets the old keys. The 0.14 rollout runs this once on
+every installation, which converts every row to the bound format.
 
 A secret row records the Add-on and, where applicable, the Site it belongs to, so removing either takes
 its secrets with it and an uninstall leaves nothing readable behind. Resolution is server-only and

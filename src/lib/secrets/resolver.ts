@@ -2,10 +2,7 @@ import "server-only";
 
 import { getPhisConfigSync } from "@/lib/config";
 import { readPhisSecret } from "@/db/server-secrets";
-import {
-  PHI_SECRET_INITIAL_KEY_VERSION,
-  type PhiSecretEncryptionKey,
-} from "@/lib/secrets/crypto";
+import { readPhiSecretKeyring, type PhiSecretKeyring } from "@/lib/secrets/crypto";
 import {
   canPhiSecretOwnerResolve,
   parsePhiSecretReference,
@@ -42,16 +39,16 @@ export class PhiMissingSecretEncryptionKeyError extends Error {
   }
 }
 
-export function readPhiSecretEncryptionKey(): PhiSecretEncryptionKey {
-  const config = getPhisConfigSync().secrets;
-  const keyHex = config?.encryptionKey?.trim() ?? "";
-  if (!keyHex) {
+/**
+ * The root keys this instance holds: the current one, which seals, and the ones a rotation replaced,
+ * which only read until `phis secret reencrypt` has moved their rows.
+ */
+export function requirePhiSecretKeyring(): PhiSecretKeyring {
+  const keyring = readPhiSecretKeyring(getPhisConfigSync().secrets);
+  if (!keyring) {
     throw new PhiMissingSecretEncryptionKeyError();
   }
-  return {
-    keyHex,
-    version: config?.encryptionKeyVersion ?? PHI_SECRET_INITIAL_KEY_VERSION,
-  };
+  return keyring;
 }
 
 /**
@@ -62,7 +59,7 @@ export function readPhiSecretEncryptionKey(): PhiSecretEncryptionKey {
  */
 export function isPhiSecretStoreReadable() {
   try {
-    readPhiSecretEncryptionKey();
+    requirePhiSecretKeyring();
     return true;
   } catch {
     return false;
@@ -71,7 +68,7 @@ export function isPhiSecretStoreReadable() {
 
 const databaseBackend: PhiSecretBackend = {
   id: PHI_SECRET_DATABASE_BACKEND_ID,
-  resolve: (reference) => readPhisSecret(reference, readPhiSecretEncryptionKey()),
+  resolve: (reference) => readPhisSecret(reference, requirePhiSecretKeyring()),
 };
 
 /*

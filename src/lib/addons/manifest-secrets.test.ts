@@ -59,3 +59,24 @@ describe("observing payments in a manifest", () => {
     expect(issuesOf({ payments: true }, payments).join()).toMatch(/payments must be an object/u);
   });
 });
+
+describe("secret kinds and uses in a manifest", () => {
+  const secrets = [PHIS_CORE_CAPABILITIES.secrets];
+  const kind = (over: Record<string, unknown> = {}) => ({
+    key: "registrar.ionos", label: "IONOS", description: "From the IONOS developer portal.",
+    fields: [{ name: "apiKey", label: "API key", flags: 0 }], flags: 0, ...over,
+  });
+
+  it("admits kinds and uses with secrets:v1, as install and upgrade read them", () => {
+    expect(issuesOf({ secretKinds: [kind()], secretUses: [{ from: "@acme/domains", kind: "registrar.ionos" }] }, secrets)).toEqual([]);
+  });
+
+  it("refuses them without secrets:v1, a malformed kind, ManagerMayManage without the Manager level, and an i. secret name", () => {
+    expect(issuesOf({ secretKinds: [kind()] }).join()).toMatch(/requires @phis\/server\/secrets:v1/u);
+    expect(issuesOf({ secretKinds: [kind({ key: "Bad Key" })] }, secrets).join()).toMatch(/key must match/u);
+    expect(issuesOf({ secretKinds: [kind({ fields: [{ name: "id", label: "Id", flags: 4 }] })] }, secrets).join()).toMatch(/not Public/u);
+    expect(issuesOf({ secretKinds: [kind({ flags: 1 })] }, secrets).join()).toMatch(/ManagerMayManage needs the Manager level/u);
+    expect(issuesOf({ secrets: [secret({ name: "i.something" })] }, secrets).join()).toMatch(/may not start with "i\."/u);
+    expect(issuesOf({ secretUses: [{ from: "@acme/github", kind: "x.y" }] }, secrets).join()).toMatch(/from is this Add-on/u);
+  });
+});
