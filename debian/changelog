@@ -1,3 +1,30 @@
+phis (0.14.0-1) unstable; urgency=medium
+
+  * Requires @phis/contracts 0.14. Add-on manifests are checked against it:
+    an Add-on with levels describes each level and states sourceLocale.
+  * Add-ons get the requesting client through requestContext (client.ip,
+    userAgent, platform, languages, flags); clientIp is gone. Client headers
+    are filtered from context.headers. Admin lists who asks for what.
+  * Grants carry a translated description per offered level.
+  * Site addresses carry an optional email and phone. Add-ons may share an
+    address a person submitted (users:v1 shareAddress/endAddressShare),
+    readable by staff of the declared ladder level and logged.
+  * Operator-managed secret instances for Add-ons: manifest secretKinds,
+    write-only admin routes under /api/site/admin/secrets, grants between
+    Add-ons, audit, purge of unused instances, phis secret instance.
+  * Every secret is sealed with its place (AAD). New commands phis secret
+    rotate-key, reencrypt and drop-previous-keys; until the key is rotated
+    to version 2, secret writes are refused (see the 0.14 rollout notes).
+  * Schema for paid downloads (private CDN files, requirements, grants);
+    cdn:v1 grantCounts.
+  * phis api nginx|tls sets up a Site's API host; translation.cdnBaseUrl is
+    now translation.mirrorBaseUrl (default https://api.phis.dev).
+  * Package media stay bound on release; sync repairs orphaned bindings and
+    runs on update and module add; installed package media cannot be
+    deleted by hand.
+
+ -- Marius Schumacher <marius.schumacher@phisys.com>  Sat, 12 Dec 2026 17:11:06 +0000
+
 phis (0.13.2-1) unstable; urgency=medium
 
   * The second-factor policy names its audience, staff (accounts with a Core
