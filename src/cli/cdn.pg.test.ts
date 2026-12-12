@@ -93,7 +93,7 @@ describe.skipIf(!configured)("phis cdn", () => {
 
   it("publishes a file once, records it, and offers it through cdn:v1", async () => {
     await cdn("attach", { profile: "cdn", "public-base-url": "https://cdn.example.invalid" });
-    const capability = buildPhisAddonCdnCapability({ siteId: site.id });
+    const capability = buildPhisAddonCdnCapability({ siteId: site.id, addonId: "@pgtest/cdn-reader", readsPrivate: false });
     expect(await capability.configured()).toBe(true);
     expect(await capability.files()).toEqual([]);
 
@@ -140,7 +140,7 @@ describe.skipIf(!configured)("phis cdn", () => {
     await cdn("attach", { profile: "cdn", "public-base-url": "https://cdn.example.invalid" });
     await cdn("publish", { name: "a", version: "1", file: file("a.zip", Buffer.from("a")) });
     await cdn("publish", { name: "b", version: "1", file: file("b.zip", Buffer.from("b")) });
-    const capability = buildPhisAddonCdnCapability({ siteId: site.id });
+    const capability = buildPhisAddonCdnCapability({ siteId: site.id, addonId: "@pgtest/cdn-reader", readsPrivate: false });
 
     await expect(cdn("detach")).rejects.toThrow(/still offers/u);
     await cdn("withdraw", { key: "a/1/a.zip" });
@@ -195,7 +195,7 @@ describe.skipIf(!configured)("phis cdn", () => {
   });
 
   it("answers empty on a Site without a CDN", async () => {
-    const capability = buildPhisAddonCdnCapability({ siteId: site.id });
+    const capability = buildPhisAddonCdnCapability({ siteId: site.id, addonId: "@pgtest/cdn-reader", readsPrivate: false });
     expect(await capability.configured()).toBe(false);
     expect(await capability.files()).toEqual([]);
     expect(await capability.file("a/1/a.zip")).toBeNull();

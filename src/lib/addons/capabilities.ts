@@ -456,7 +456,7 @@ export function buildPhisAddonCapabilities(input: {
   }
   if (required.includes(PHIS_CORE_CAPABILITIES.cdn)) {
     // Read-only and the Site's own; nothing in it depends on who is asking.
-    capabilities.cdn = buildPhisAddonCdnCapability({ siteId });
+    capabilities.cdn = buildPhisAddonCdnCapability({ siteId, addonId: input.manifest.addonId, readsPrivate: input.manifest.cdn?.private !== undefined });
   }
   if (required.includes(PHIS_CORE_CAPABILITIES.media)) {
     // Bound to the Site and to the Add-on, whose own Add-on Space is in reach beside the Site's.

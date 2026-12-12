@@ -178,7 +178,7 @@ describe.skipIf(!configured)("cdn-publish:v1 and the CDN pipeline", () => {
 
     const other = await importPhisCdnFile(pool, target, { ...asked, sha256: "b".repeat(64) }, caller());
     expect(other).toMatchObject({ ok: false, refusal: "key-taken" });
-    expect(await buildPhisAddonCdnCapability({ siteId: site.id }).file(asked.name + "/0.8.1-1/phis_0.8.1-1_amd64.deb"))
+    expect(await buildPhisAddonCdnCapability({ siteId: site.id, addonId: "@pgtest/cdn-reader", readsPrivate: false }).file(asked.name + "/0.8.1-1/phis_0.8.1-1_amd64.deb"))
       .toMatchObject({ storage: "cdn", os: 1, arch: 1 });
   });
 
@@ -300,7 +300,7 @@ describe.skipIf(!configured)("cdn-publish:v1 and the CDN pipeline", () => {
     await expect(linkPhisCdnFile(pool, target, { ...link, sha256: null as unknown as string }, caller())).rejects.toThrow(/sha256/u);
     expect(storage.objects.size).toBe(0);
     expect(await readPhiTestSpaceBytes(site.siteSpaceId)).toEqual({ used: 0, reserved: 0 });
-    const offered = await buildPhisAddonCdnCapability({ siteId: site.id }).files({ name: "phis" });
+    const offered = await buildPhisAddonCdnCapability({ siteId: site.id, addonId: "@pgtest/cdn-reader", readsPrivate: false }).files({ name: "phis" });
     expect(offered.map((file) => [file.key, file.storage])).toEqual([["phis/0.8.1/phis_0.8.1_arm64.deb", "link"]]);
 
     const body = Buffer.from("copy");
@@ -324,7 +324,7 @@ describe.skipIf(!configured)("cdn-publish:v1 and the CDN pipeline", () => {
       .toMatchObject({ ok: true, flags: PhisCdnPublishResultFlags.Already, file: { url: moved.url, sha256: link.sha256, sizeBytes: 1234 } });
     expect(moves).toEqual([{ key: "phis/0.8.2/phis_0.8.2_amd64.deb", from: link.url, to: moved.url }]);
     // What cdn:v1 answers -- and the counting route redirects to -- is the new address.
-    expect(await buildPhisAddonCdnCapability({ siteId: site.id }).file("phis/0.8.2/phis_0.8.2_amd64.deb"))
+    expect(await buildPhisAddonCdnCapability({ siteId: site.id, addonId: "@pgtest/cdn-reader", readsPrivate: false }).file("phis/0.8.2/phis_0.8.2_amd64.deb"))
       .toMatchObject({ storage: "link", url: moved.url });
     // Asking again with the address it has now changes nothing.
     expect(await linkPhisCdnFile(pool, target, moved, moving)).toMatchObject({ ok: true, flags: PhisCdnPublishResultFlags.Already });
@@ -381,7 +381,7 @@ describe.skipIf(!configured)("cdn-publish:v1 and the CDN pipeline", () => {
     // Withdrawn, even the same bytes find the key taken.
     expect(await withdrawSiteCdnFile(pool, site.id, "phivision-models/7/manifest.json")).toBe(true);
     expect(await putPhisCdnFile(pool, target, put, caller())).toMatchObject({ ok: false, refusal: "key-taken" });
-    expect(await buildPhisAddonCdnCapability({ siteId: site.id }).file("phivision-models/7/manifest.json")).toBeNull();
+    expect(await buildPhisAddonCdnCapability({ siteId: site.id, addonId: "@pgtest/cdn-reader", readsPrivate: false }).file("phivision-models/7/manifest.json")).toBeNull();
   });
 
   it("refuses a put by the rules of an import, and past 16 MiB or the Site's largest object", async () => {

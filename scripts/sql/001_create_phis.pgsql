@@ -468,11 +468,24 @@ CREATE TABLE IF NOT EXISTS phis.site_cdns (
   flags INT NOT NULL DEFAULT 0,
   created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
   updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+  -- Paid downloads: the Storage Profile of the private bucket that holds Private files (a second Cdn
+  -- Profile, never the public one) and the reference of the secret the CDN host checks minted addresses
+  -- with (a `phis.server_secrets` reference, never the value). Both or neither: `phis cdn attach
+  -- --private-profile` sets the two together.
+  private_storage_profile_id INT NULL,
+  signing_secret_reference VARCHAR(512) NULL,
   -- NO ACTION, not RESTRICT: removing the Site removes both in one statement, and only removing the
   -- Profile on its own is refused.
   CONSTRAINT site_cdns_profile_fk FOREIGN KEY (storage_profile_id, site_id)
     REFERENCES phis.media_storage_profiles(id, site_id),
-  CONSTRAINT site_cdns_public_base_url_check CHECK (public_base_url ~ '^https://[^/?#]+(/[^?#]*[^/?#])?$')
+  CONSTRAINT site_cdns_private_profile_fk FOREIGN KEY (private_storage_profile_id, site_id)
+    REFERENCES phis.media_storage_profiles(id, site_id),
+  CONSTRAINT site_cdns_public_base_url_check CHECK (public_base_url ~ '^https://[^/?#]+(/[^?#]*[^/?#])?$'),
+  CONSTRAINT site_cdns_private_check CHECK (
+    (private_storage_profile_id IS NULL AND signing_secret_reference IS NULL) OR
+    (private_storage_profile_id IS NOT NULL AND signing_secret_reference IS NOT NULL
+      AND private_storage_profile_id <> storage_profile_id)
+  )
 );
 
 CREATE TABLE IF NOT EXISTS phis.site_cdn_files (
@@ -495,9 +508,12 @@ CREATE TABLE IF NOT EXISTS phis.site_cdn_files (
 
 CREATE INDEX IF NOT EXISTS site_cdn_files_name_idx ON phis.site_cdn_files (site_id, name, published_at DESC);
 
--- `flags`: the state in bits 0-7 (Withdrawn 1, Deleted 2, Linked 4), the operating systems in bits 8-15
--- and the architectures in bits 16-23 (`PhisCdnFileOs`/`PhisCdnFileArch` shifted, src/lib/cdn-core.ts).
--- A Linked row's bytes are not in the bucket: Core records the entry, its source keeps the file.
+-- `flags`: the state in bits 0-7 (Withdrawn 1, Deleted 2, Linked 4, Private 8), the operating systems in
+-- bits 8-15 and the architectures in bits 16-23 (`PhisCdnFileOs`/`PhisCdnFileArch` shifted,
+-- src/lib/cdn-core.ts). A Linked row's bytes are not in the bucket: Core records the entry, its source
+-- keeps the file. A Private row's bytes are in the private bucket (`site_cdns.private_storage_profile_id`),
+-- it has at least one row in `site_cdn_file_requirements`, and only a minted address reaches it; the
+-- contract's `PhisCdnFileFlag.Private` is mapped to this bit at the edge. A Private row is never Linked.
 
 -- Where a catalogued file came from. One row per file, written in the statement that writes the file.
 -- origin: 1 the operator's CLI (publish, check --adopt), 2 a Maintainer's upload, 3 an Add-on.
@@ -514,6 +530,33 @@ CREATE TABLE IF NOT EXISTS phis.site_cdn_file_origins (
     (origin = 3 AND addon_id IS NOT NULL AND actor_user_id IS NULL)
   )
 );
+
+-- What a Private file requires is `phis.site_cdn_file_requirements`, created after `phis.products`.
+
+-- One row per address Core minted for a Private file (`cdn-deliver:v1`): Core's own count of who was
+-- handed which file. `subject` is the entitlement subject the address was minted for, `addon_id` the
+-- Add-on whose route asked, `nonce` the value the address carries and the CDN host logs (no address and no
+-- signature is stored). flags: 1 = Resume, a continuation of a transfer already started, logged and not
+-- counted (`PhisCdnMintFlag.Resume`). No foreign key on the subject or the Add-on: the record outlives both.
+CREATE TABLE IF NOT EXISTS phis.site_cdn_grants (
+  id BIGSERIAL PRIMARY KEY,
+  site_id SMALLINT NOT NULL REFERENCES phis.site_cdns(site_id) ON DELETE CASCADE,
+  file_id BIGINT NOT NULL REFERENCES phis.site_cdn_files(id) ON DELETE CASCADE,
+  subject VARCHAR(64) NOT NULL,
+  addon_id VARCHAR(255) NULL,
+  nonce CHAR(16) NOT NULL,
+  flags SMALLINT NOT NULL DEFAULT 0,
+  minted_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+  expires_at TIMESTAMPTZ NOT NULL,
+  CONSTRAINT site_cdn_grants_nonce_unique UNIQUE (site_id, nonce),
+  CONSTRAINT site_cdn_grants_nonce_check CHECK (nonce ~ '^[A-Za-z0-9_-]{16}$'),
+  CONSTRAINT site_cdn_grants_flags_check CHECK (flags BETWEEN 0 AND 1),
+  CONSTRAINT site_cdn_grants_expiry_check CHECK (expires_at > minted_at)
+);
+
+-- `grantCounts` and `phis cdn grants` per file, newest first; the retention prune walks minted_at.
+CREATE INDEX IF NOT EXISTS site_cdn_grants_file_idx ON phis.site_cdn_grants (site_id, file_id, minted_at DESC);
+CREATE INDEX IF NOT EXISTS site_cdn_grants_minted_idx ON phis.site_cdn_grants (minted_at);
 
 -- An upload into the CDN that is not finished: a Maintainer's from the CDN page (origin 2) and an
 -- Add-on's import or put (origin 3, source_url null for a put) alike. The CLI keeps its own resume state beside the stage.
@@ -3470,6 +3513,20 @@ CREATE TABLE IF NOT EXISTS phis.products (
     REFERENCES phis.media_assets (id, site_id)
     ON DELETE SET NULL (icon_asset_id)
 );
+
+-- What a Private file of the CDN requires (`phis.site_cdn_files`, flags Private): the products one of
+-- which a person must hold (any-of), 1 to `PHIS_CDN_REQUIRES_MAX` rows per Private file, none for a public
+-- one, products of the file's own Site -- the publish pipeline keeps that,
+-- since a CHECK cannot count rows. NO ACTION towards the product: a product a gated file requires is not
+-- removed from under it, and removing the Site removes both in one statement.
+CREATE TABLE IF NOT EXISTS phis.site_cdn_file_requirements (
+  file_id BIGINT NOT NULL REFERENCES phis.site_cdn_files(id) ON DELETE CASCADE,
+  product_id INT NOT NULL REFERENCES phis.products(id),
+  PRIMARY KEY (file_id, product_id)
+);
+
+CREATE INDEX IF NOT EXISTS site_cdn_file_requirements_product_idx ON phis.site_cdn_file_requirements (product_id);
+
 
 -- The operator's list asks by supplier and by publisher.
 CREATE INDEX IF NOT EXISTS products_publisher_idx

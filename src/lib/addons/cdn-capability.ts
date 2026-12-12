@@ -1,7 +1,7 @@
 import "server-only";
 
-import { PHIS_CDN_FILES_PAGE_MAX, type PhisCdnCapabilityV1, type PhisCdnFileV1 } from "./contract.ts";
-import { listSiteCdnFiles, listSiteCdnFilesPage, readSiteCdn, readSiteCdnFile, type SiteCdnFilesPagePosition } from "@/db/site-cdn.mts";
+import { PHIS_CDN_FILES_PAGE_MAX, type PhisCdnCapabilityV1, type PhisCdnErrorCode, type PhisCdnFileV1 } from "./contract.ts";
+import { countSiteCdnGrants, listSiteCdnFiles, listSiteCdnFilesPage, readSiteCdn, readSiteCdnFile, type SiteCdnFilesPagePosition } from "@/db/site-cdn.mts";
 import { getPool } from "@/lib/db";
 import { PHIS_CDN_LIST_LIMIT, presentPhisCdnFile } from "@/lib/cdn-core";
 
@@ -13,8 +13,10 @@ import { PHIS_CDN_LIST_LIMIT, presentPhisCdnFile } from "@/lib/cdn-core";
  * them apart, and a link's `url` is its source's address. Writing is `cdn-publish:v1`, a capability of its
  * own (`cdn-publish-capability.ts`), so reading the catalogue is not publishing under the Site's name.
  *
- * Everything it lists is public: Core sets `PhisCdnFileFlag.Private` on no file (the bit is reserved for a
- * later, opt-in tier of gated files), so every file answers `flags: 0`.
+ * Everything it lists is public: the publish pipeline sets `PhisCdnFileFlag.Private` on no file yet (the
+ * schema holds the bit and the requirements from release 0.14 on; minting follows as a patch), so every
+ * file answers `flags: 0`. `grantCounts` reads Core's own count of mints in `site_cdn_grants`, and needs
+ * the manifest's `cdn.private`.
  */
 
 /** `filesPage`'s default page; `PHIS_CDN_FILES_PAGE_MAX` is its ceiling and `files`'. */
@@ -38,7 +40,26 @@ function decodeCursor(value: unknown): SiteCdnFilesPagePosition | null {
   } catch { /* refused below */ }
   throw new PhisCdnCursorError("cursor is the one a page answered.");
 }
-export function buildPhisAddonCdnCapability(input: { siteId: number }): PhisCdnCapabilityV1 {
+/** The most keys one `grantCounts` names. */
+const GRANT_COUNT_KEYS_MAX = PHIS_CDN_FILES_PAGE_MAX;
+
+/** A refusal of `cdn:v1` (`PhisCdnError`), read by its `name` and `code`. */
+function cdnError(code: PhisCdnErrorCode, message: string) {
+  return Object.assign(new Error(message), { name: "PhisCdnError" as const, code });
+}
+
+function readInstant(value: unknown, what: string): Date {
+  const parsed = typeof value === "string" && value.length <= 64 ? new Date(value) : null;
+  if (!parsed || Number.isNaN(parsed.getTime())) throw cdnError("invalid_input", `${what} must be an ISO instant.`);
+  return parsed;
+}
+
+export function buildPhisAddonCdnCapability(input: {
+  siteId: number;
+  addonId: string;
+  /** The manifest declares `cdn.private`: it may read Private files and their grant counts. */
+  readsPrivate: boolean;
+}): PhisCdnCapabilityV1 {
   const { siteId } = input;
 
   return Object.freeze({
@@ -75,6 +96,24 @@ export function buildPhisAddonCdnCapability(input: { siteId: number }): PhisCdnC
       const limit = Math.min(Math.max(1, asked), PHIS_CDN_FILES_PAGE_MAX);
       const page = await listSiteCdnFilesPage(pool, siteId, { name, limit, after });
       return { files: page.rows.map((row) => presentPhisCdnFile(row, cdn.publicBaseUrl)), cursor: encodeCursor(page.next) };
+    },
+
+    async grantCounts(query) {
+      if (!input.readsPrivate) {
+        throw cdnError("forbidden", `${input.addonId} reads grant counts without declaring cdn.private in its manifest.`);
+      }
+      const since = readInstant(query?.since, "since");
+      const until = query?.until === undefined ? new Date() : readInstant(query.until, "until");
+      let keys: string[] | null = null;
+      if (query?.keys !== undefined) {
+        if (!Array.isArray(query.keys) || query.keys.length > GRANT_COUNT_KEYS_MAX
+          || query.keys.some((key) => typeof key !== "string" || key.length === 0 || key.length > 620)) {
+          throw cdnError("invalid_input", `keys must be a list of at most ${GRANT_COUNT_KEYS_MAX} file keys.`);
+        }
+        keys = [...query.keys];
+      }
+      if (until.getTime() <= since.getTime() || (keys !== null && keys.length === 0)) return [];
+      return countSiteCdnGrants(getPool(), { siteId, keys, since, until });
     },
   } satisfies PhisCdnCapabilityV1);
 }

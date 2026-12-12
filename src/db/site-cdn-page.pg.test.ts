@@ -55,7 +55,7 @@ describe("the CDN catalogue a page at a time", () => {
   });
 
   it("walks every offered file once, in the order files() lists them, whatever the page size", async () => {
-    const cdn = buildPhisAddonCdnCapability({ siteId: site.id });
+    const cdn = buildPhisAddonCdnCapability({ siteId: site.id, addonId: "@pgtest/cdn-reader", readsPrivate: false });
     expect((await cdn.files()).map((file) => file.key)).toEqual(expected);
     for (const limit of [1, 2, 4, 500]) {
       const keys: string[] = [];
@@ -72,13 +72,13 @@ describe("the CDN catalogue a page at a time", () => {
   });
 
   it("narrows to one name, defaults to a page of 100, and refuses a cursor it did not answer", async () => {
-    const cdn = buildPhisAddonCdnCapability({ siteId: site.id });
+    const cdn = buildPhisAddonCdnCapability({ siteId: site.id, addonId: "@pgtest/cdn-reader", readsPrivate: false });
     const first = await cdn.filesPage({ name: "beta", limit: 3 });
     expect(first.files.map((file) => file.key)).toEqual(["beta/2.0/a.zip", "beta/2.0/b.zip", "beta/2.0/c.zip"]);
     const rest = await cdn.filesPage({ name: "beta", limit: 3, cursor: first.cursor });
     expect(rest).toMatchObject({ files: [{ key: "beta/1.0/a.zip" }], cursor: null });
     expect((await cdn.filesPage()).files).toHaveLength(expected.length);
     await expect(cdn.filesPage({ cursor: "not-a-cursor" })).rejects.toThrow(/cursor/u);
-    expect(await buildPhisAddonCdnCapability({ siteId: 32_000 }).filesPage()).toEqual({ files: [], cursor: null });
+    expect(await buildPhisAddonCdnCapability({ siteId: 32_000, addonId: "@pgtest/cdn-reader", readsPrivate: false }).filesPage()).toEqual({ files: [], cursor: null });
   });
 });

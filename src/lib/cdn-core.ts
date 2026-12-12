@@ -46,6 +46,13 @@ export const PhisCdnFileFlags = {
    * `site_cdn_file_origins.source_url` is where a visitor is sent (`storage: "link"`).
    */
   Linked: 1 << 2,
+  /**
+   * A gated file (`PhisCdnFileFlag.Private` on the wire, mapped at the edge as the platform bits are): its
+   * bytes are in the Site's private bucket, `site_cdn_file_requirements` holds its `requires`, and only a
+   * minted address reaches it (`cdn-deliver:v1`). The schema holds it from release 0.14 on; the publish
+   * pipeline sets it once the paid-downloads implementation ships, and until then no row carries it.
+   */
+  Private: 1 << 3,
 } as const;
 
 /** The state bits, bits 0-7; what lies above them is the platform. */

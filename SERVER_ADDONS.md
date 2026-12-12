@@ -2536,9 +2536,14 @@ offer CDN files wherever the operator set one up. A withdrawn file is not listed
 is ordered by name, newest first within a name, and capped at 500, cut without saying so; `filesPage` reads
 the same order a page at a time (`limit` 100 by default, at most `PHIS_CDN_FILES_PAGE_MAX` 500) and answers
 `{ files, cursor }`, the cursor opaque and `null` on the last page, so a public listing passes it on rather
-than stopping at one page. Everything `cdn:v1` lists is public at its `url`: `PhisCdnFileFlag.Private` is
-reserved for a later, opt-in tier of gated files, Core sets it on no file and every file answers `flags: 0`;
-a listing an Add-on hands to the public skips a `Private` file whatever it was given. Writing is not `cdn:v1`'s: it is
+than stopping at one page. Everything `cdn:v1` lists is public at its `url`: `PhisCdnFileFlag.Private` (paid
+downloads) has its schema from release 0.14 -- the private bucket on `site_cdns`, `site_cdn_file_requirements`,
+`site_cdn_grants` -- but the publish pipeline sets it on no file until the minting (`cdn-deliver:v1`) ships, so
+every file answers `flags: 0`; a listing an Add-on hands to the public skips a `Private` file whatever it was
+given. `grantCounts({ keys?, since, until? })` answers Core's own count of addresses minted per Private file in
+`[since, until)` -- mints without `PhisCdnMintFlag.Resume` as `grants`, their distinct subjects as `subjects`,
+files without a grant left out -- and needs the manifest's `cdn.private` (`PhisCdnError` `forbidden` without
+it); until minting ships it truly finds nothing. Writing is not `cdn:v1`'s: it is
 [`cdn-publish:v1`](#cdn-publishv1), so being able to read the catalogue is not being able to publish under
 the Site's name. What a CDN is and how it is run is [GROUPS_AND_STORAGE.md](./GROUPS_AND_STORAGE.md#a-sites-cdn).
 

@@ -1,6 +1,6 @@
 import type { Pool, PoolClient } from "pg";
 
-import { PhisCdnFileOrigin } from "@phis/contracts/addon";
+import { PhisCdnFileOrigin, PhisCdnMintFlag } from "@phis/contracts/addon";
 
 import {
   PHIS_CDN_LIST_LIMIT,
@@ -606,4 +606,33 @@ export async function countSiteCdnUploadMaintenance(db: Queryable, lapseMs: numb
 export async function readSiteKey(db: Queryable, siteId: number): Promise<string | null> {
   const { rows } = await db.query<{ key: string }>(`SELECT key FROM phis.sites WHERE id = $1`, [siteId]);
   return rows[0]?.key ?? null;
+}
+
+/**
+ * Core's count of minted addresses per Private file of a Site in `[since, until)` (`cdn:v1.grantCounts`):
+ * `grants` the mints without the Resume bit, `subjects` the distinct subjects among them. Only files that
+ * are Private and have such a mint in the window are answered; `keys` narrows to those keys.
+ */
+export async function countSiteCdnGrants(db: Queryable, input: {
+  siteId: number;
+  keys: readonly string[] | null;
+  since: Date;
+  until: Date;
+}): Promise<{ key: string; grants: number; subjects: number }[]> {
+  const { rows } = await db.query<{ key: string; grants: string; subjects: string }>(
+    `SELECT f.object_key AS key,
+            COUNT(*)::text AS grants,
+            COUNT(DISTINCT g.subject)::text AS subjects
+       FROM phis.site_cdn_grants g
+       JOIN phis.site_cdn_files f ON f.id = g.file_id AND f.site_id = g.site_id
+      WHERE g.site_id = $1
+        AND g.minted_at >= $2 AND g.minted_at < $3
+        AND (g.flags & ${PhisCdnMintFlag.Resume}) = 0
+        AND (f.flags & ${PhisCdnFileFlags.Private}) <> 0
+        AND ($4::text[] IS NULL OR f.object_key = ANY($4::text[]))
+      GROUP BY f.object_key
+      ORDER BY f.object_key`,
+    [input.siteId, input.since, input.until, input.keys ? [...input.keys] : null],
+  );
+  return rows.map((row) => ({ key: row.key, grants: Number(row.grants), subjects: Number(row.subjects) }));
 }
