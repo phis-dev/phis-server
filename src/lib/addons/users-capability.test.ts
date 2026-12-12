@@ -160,6 +160,10 @@ describe("users capability", () => {
     await expect(write({ ...ADDRESS, city: undefined })).rejects.toThrow(/address\.city is missing/u);
     await expect(write({ ...ADDRESS, line1: "a\nb" })).rejects.toThrow(/no line of text/u);
     await expect(write({ ...ADDRESS, postalCode: "1".repeat(33) })).rejects.toThrow(/longer than 32/u);
+    await expect(write({ ...ADDRESS, email: "no-at-sign" })).rejects.toThrow(/address\.email is no e-mail/u);
+    await expect(write({ ...ADDRESS, email: `${"a".repeat(250)}@b.cc` })).rejects.toThrow(/longer than 254/u);
+    await expect(write({ ...ADDRESS, phone: "1".repeat(65) })).rejects.toThrow(/longer than 64/u);
+    await expect(write({ ...ADDRESS, phone: "+41\n1" })).rejects.toThrow(/no line of text/u);
     await expect(write(ADDRESS, 0)).rejects.toThrow(/neither a billing nor a shipping/u);
     await expect(write(ADDRESS, PhisSiteAddressFlags.Superseded | 1)).rejects.toThrow(/Core keeps the rest/u);
     await expect(write(ADDRESS, PhisSiteAddressFlags.DefaultShipping | PhisSiteAddressFlags.Billing)).rejects.toThrow(/default was given for a purpose/u);

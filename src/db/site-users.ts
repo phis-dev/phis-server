@@ -123,13 +123,15 @@ type AddressRow = {
   city: string;
   region: string | null;
   country: string;
+  email: string | null;
+  phone: string | null;
   replaces_id: number | null;
   created_at: Date;
 };
 
 /** The columns of an answered address, its subject joined from the person's subject on the Site. */
 const ADDRESS_COLUMNS = `a.id, a.user_id, s.reference AS subject, a.flags, a.company_name, a.name, a.line1, a.line2,
-  a.postal_code, a.city, a.region, a.country, a.replaces_id, a.created_at`;
+  a.postal_code, a.city, a.region, a.country, a.email, a.phone, a.replaces_id, a.created_at`;
 const ADDRESS_SUBJECT_JOIN = `LEFT JOIN phis.entitlement_subjects s ON s.site_id = a.site_id AND s.user_id = a.user_id`;
 
 function mapAddress(row: AddressRow): PhisSiteAddress & { userId: number | null } {
@@ -147,6 +149,8 @@ function mapAddress(row: AddressRow): PhisSiteAddress & { userId: number | null 
     city: row.city,
     region: row.region,
     country: row.country,
+    email: row.email,
+    phone: row.phone,
     replacesId: row.replaces_id,
     createdAt: row.created_at.toISOString(),
   };
@@ -228,7 +232,8 @@ export async function readPhisSiteAddressesByIds(input: {
 const ADDRESS_EQUAL_SQL = `a.name = $3 AND a.line1 = $4 AND a.city = $5 AND a.country = $6
   AND a.company_name IS NOT DISTINCT FROM $7 AND a.line2 IS NOT DISTINCT FROM $8
   AND a.postal_code IS NOT DISTINCT FROM $9 AND a.region IS NOT DISTINCT FROM $10
-  AND (a.flags & ${PhisSiteAddressFlags.PaperDocuments}) = ($11::int & ${PhisSiteAddressFlags.PaperDocuments})`;
+  AND a.email IS NOT DISTINCT FROM $11 AND a.phone IS NOT DISTINCT FROM $12
+  AND (a.flags & ${PhisSiteAddressFlags.PaperDocuments}) = ($13::int & ${PhisSiteAddressFlags.PaperDocuments})`;
 
 /**
  * Writes an address into the Site's book (`users:v1` `createAddress`); the caller has checked who may
@@ -263,17 +268,19 @@ export async function createPhisSiteAddress(input: {
     address.line2,
     address.postalCode,
     address.region,
+    address.email,
+    address.phone,
   ];
   const result = await withTransaction(async (client) => {
     if (userId == null) {
       const { rows } = await client.query<AddressRow>(
         `WITH written AS (
-           INSERT INTO phis.site_addresses (site_id, user_id, flags, name, line1, city, country, company_name, line2, postal_code, region)
-           VALUES ($1, $2::int, $11, $3, $4, $5, $6, $7, $8, $9, $10)
+           INSERT INTO phis.site_addresses (site_id, user_id, flags, name, line1, city, country, company_name, line2, postal_code, region, email, phone)
+           VALUES ($1, $2::int, $13, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12)
            RETURNING *
          )
          SELECT a.id, a.user_id, NULL::text AS subject, a.flags, a.company_name, a.name, a.line1, a.line2,
-                a.postal_code, a.city, a.region, a.country, a.replaces_id, a.created_at
+                a.postal_code, a.city, a.region, a.country, a.email, a.phone, a.replaces_id, a.created_at
          FROM written a`,
         [...params, answeredFlags],
       );
@@ -336,8 +343,8 @@ export async function createPhisSiteAddress(input: {
       )
       : await client.query<AddressRow>(
         `WITH written AS (
-           INSERT INTO phis.site_addresses (site_id, user_id, flags, name, line1, city, country, company_name, line2, postal_code, region, replaces_id)
-           VALUES ($1, $2, $11, $3, $4, $5, $6, $7, $8, $9, $10, $12)
+           INSERT INTO phis.site_addresses (site_id, user_id, flags, name, line1, city, country, company_name, line2, postal_code, region, email, phone, replaces_id)
+           VALUES ($1, $2, $13, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $14)
            RETURNING *
          )
          SELECT ${ADDRESS_COLUMNS} FROM written a ${ADDRESS_SUBJECT_JOIN}`,

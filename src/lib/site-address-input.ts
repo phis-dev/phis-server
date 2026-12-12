@@ -19,7 +19,11 @@ const ADDRESS_TEXT_LIMITS = {
   postalCode: 32,
   city: 128,
   region: 128,
+  email: 254,
+  phone: 64,
 } as const;
+/** The simple shape the Core already asks of an address: something, an at sign, something, a dot, something. */
+const EMAIL_SHAPE = /^[^\s@]+@[^\s@]+\.[^\s@]+$/u;
 const CONTROL_CHARACTERS = /[\u0000-\u001f\u007f]/u;
 
 /** The text of an address as Core stores it: trimmed, empty optional parts as null, held to the columns. */
@@ -47,6 +51,10 @@ export function readPhisSiteAddressInput(value: unknown): PhisSiteAddressInput {
     }
     return trimmed;
   };
+  const email = text("email", false);
+  if (email !== null && !EMAIL_SHAPE.test(email)) {
+    throw new PhisSiteAddressInputError("address.email is no e-mail address.");
+  }
   const country = typeof record.country === "string" ? record.country.trim().toUpperCase() : "";
   if (!/^[A-Z]{2}$/u.test(country)) {
     throw new PhisSiteAddressInputError("address.country is no ISO 3166-1 alpha-2 code.");
@@ -60,6 +68,8 @@ export function readPhisSiteAddressInput(value: unknown): PhisSiteAddressInput {
     city: text("city", true)!,
     region: text("region", false),
     country,
+    email,
+    phone: text("phone", false),
   };
 }
 

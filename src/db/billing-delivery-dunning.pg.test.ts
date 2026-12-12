@@ -91,7 +91,7 @@ describe("billing documents Core delivers, reminds of, and previews", () => {
   const read = async (id: string) => (await readPhisBillingDocument(await requirePhiTestDatabase(), site.id, id))!;
   const refusal = async (work: Promise<unknown>) => { try { await work; } catch (error) { return error instanceof PhisBillingError ? error.code : String(error); } return "accepted"; };
   const address = async (flags: number, owner: number | null = userId) => createPhisSiteAddress({ siteId: site.id, userId: owner,
-    address: { companyName: null, name: "Ada Muster", line1: "Seestrasse 5", line2: null, postalCode: "8002", city: "Zürich", region: null, country: "CH" },
+    address: { companyName: null, name: "Ada Muster", line1: "Seestrasse 5", line2: null, postalCode: "8002", city: "Zürich", region: null, country: "CH", email: null, phone: null },
     flags, replaces: null, handedOut: true });
   const mails = async (documentId: string) => (await (await requirePhiTestDatabase()).query<{ occasion: string; recipient_user_id: number; locale: string }>(
     "SELECT occasion, recipient_user_id, locale FROM phis.notification_outbox WHERE site_id = $1 AND params->>'documentId' = $2", [site.id, documentId])).rows;

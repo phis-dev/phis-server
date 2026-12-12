@@ -2066,6 +2066,7 @@ Contract:
 - `flags INT NOT NULL DEFAULT 0`
 - `company_name VARCHAR(256) NULL`, `name VARCHAR(256) NOT NULL`, `line1 VARCHAR(256) NOT NULL`, `line2 VARCHAR(256) NULL`
 - `postal_code VARCHAR(32) NULL`, `city VARCHAR(128) NOT NULL`, `region VARCHAR(128) NULL`, `country CHAR(2) NOT NULL` (`CHECK (country ~ '^[A-Z]{2}$')`)
+- `email VARCHAR(254) NULL`, `phone VARCHAR(64) NULL` -- the addressee's own contact where it differs from the account's (domain holder, delivery contact); `phone` as typed, as wide as the profile's. Part of the immutable version: a change is a new version. Added 2026-12-12 before v1 in place; existing databases receive `ALTER TABLE phis.site_addresses ADD COLUMN IF NOT EXISTS email VARCHAR(254) NULL, ADD COLUMN IF NOT EXISTS phone VARCHAR(64) NULL` by hand (prepared as `/var/tmp/core-0.14/sql/site-addresses-contact.sql`; the development database `phi_server_dev` received it so).
 - `replaces_id INT NULL REFERENCES phis.site_addresses(id) ON DELETE SET NULL`
 - `created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()`
 - `CHECK ((flags & 3) <> 0)` (`site_addresses_purpose_check`): every address is for billing, shipping or both

@@ -53,7 +53,7 @@ import { PHIS_SITE_ADDRESS_FLAG_HANDED_OUT, PhisUsersAccessRoad } from "@/lib/co
 const READER = "@pgtest/users-reader";
 const DEAF = "@pgtest/users-deaf";
 const ALL: PhisUserField[] = ["name", "email", "phone", "address"];
-const HOME = { companyName: null, name: "Ada Lovelace", line1: "12 St James's Square", line2: null, postalCode: "SW1Y 4JH", city: "London", region: null, country: "GB" };
+const HOME = { companyName: null, name: "Ada Lovelace", line1: "12 St James's Square", line2: null, postalCode: "SW1Y 4JH", city: "London", region: null, country: "GB", email: null, phone: null };
 
 describe.skipIf(process.env.PHIS_PG_TEST !== "1")("users:v1", () => {
   let site: PhiTestSite;
@@ -227,6 +227,24 @@ describe.skipIf(process.env.PHIS_PG_TEST !== "1")("users:v1", () => {
       ]);
       expect(left.id).toBe(right.id);
       expect((await rowOf(left.id))!.flags & PHIS_SITE_ADDRESS_FLAG_HANDED_OUT).not.toBe(0);
+    });
+
+    it("keeps the addressee's e-mail and telephone, and a change of either is a new version", async () => {
+      const person = await createPhiTestUser(site);
+      const pool = await requirePhiTestDatabase();
+      const own = await ensureEntitlementSubject(pool, site.id, person);
+      const asPerson = capability(person);
+      const first = await asPerson.createAddress({ subject: own, address: { ...HOME, email: "holder@example.com", phone: "+44 20 7946 0000" }, flags: 1 });
+      expect(first).toMatchObject({ email: "holder@example.com", phone: "+44 20 7946 0000" });
+      const same = await asPerson.createAddress({ subject: own, address: { ...HOME, email: "holder@example.com", phone: "+44 20 7946 0000" }, flags: 1 });
+      expect(same.id).toBe(first.id);
+      const changed = await asPerson.createAddress({ subject: own, address: { ...HOME, email: "other@example.com", phone: "+44 20 7946 0000" }, flags: 1, replaces: first.id });
+      expect(changed.id).not.toBe(first.id);
+      expect(changed).toMatchObject({ email: "other@example.com", replacesId: first.id });
+      expect(((await rowOf(first.id))!.flags & PhisSiteAddressFlags.Superseded)).not.toBe(0);
+      const plain = await asPerson.createAddress({ subject: own, address: HOME, flags: 1 });
+      expect(plain).toMatchObject({ email: null, phone: null });
+      expect(plain.id).not.toBe(first.id);
     });
 
     it("supersedes the version a change follows, owes user.changed for it, and keeps it for addresses by id", async () => {

@@ -3678,6 +3678,9 @@ CREATE TABLE IF NOT EXISTS phis.site_addresses (
   city VARCHAR(128) NOT NULL,
   region VARCHAR(128) NULL,
   country CHAR(2) NOT NULL,
+  -- The addressee's own contact where it differs from the account's (domain holder, delivery contact).
+  email VARCHAR(254) NULL,
+  phone VARCHAR(64) NULL,
   replaces_id INT NULL REFERENCES phis.site_addresses(id) ON DELETE SET NULL,
   created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
   CONSTRAINT site_addresses_country_check CHECK (country ~ '^[A-Z]{2}$'),
