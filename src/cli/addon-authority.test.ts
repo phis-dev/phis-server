@@ -24,6 +24,8 @@ function manifest(packageVersion: string, queries: unknown[]) {
     packageName: ADDON,
     packageVersion,
     levels: 15,
+    sourceLocale: "en",
+    levelDescriptions: { member: "Read.", author: "Add.", editor: "Change.", manager: "Manage." },
     serverAbi: "^1",
     capabilities: [],
     serviceProviders: [],

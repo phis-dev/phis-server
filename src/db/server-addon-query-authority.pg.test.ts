@@ -97,6 +97,8 @@ const manifest = {
   packageName: ADDON,
   // Member, Author and Editor: the queries below ask for Editor.
   levels: 1 | 2 | 4,
+  sourceLocale: "en",
+  levelDescriptions: { member: "Read.", author: "Add.", editor: "Change." },
   packageVersion: "0.1.0",
   serverAbi: "^1",
   capabilities: [],

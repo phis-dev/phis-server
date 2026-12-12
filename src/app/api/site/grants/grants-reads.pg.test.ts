@@ -25,7 +25,7 @@ vi.mock("@/lib/addons/installed", () => ({
     "@pgtest/grant-reads": {
       flags: 1,
       // Member, Editor and Manager: no Author.
-      manifest: { addonId: "@pgtest/grant-reads", name: "Grant reads", packageName: "@pgtest/grant-reads", sourceLocale: "en", levels: 1 | 4 | 8, duties: [{ bit: 0, label: "Admit vendors", description: "May admit a vendor." }] },
+      manifest: { addonId: "@pgtest/grant-reads", name: "Grant reads", packageName: "@pgtest/grant-reads", sourceLocale: "en", levels: 1 | 4 | 8, levelDescriptions: { member: "Reads vendors.", editor: "Edits vendors.", manager: "Runs vendors." }, duties: [{ bit: 0, label: "Admit vendors", description: "May admit a vendor." }] },
     },
     // No levels: no ladder.
     "@pgtest/grant-plain": { flags: 1, manifest: { addonId: "@pgtest/grant-plain", packageName: "@pgtest/grant-plain" } },
@@ -51,7 +51,7 @@ vi.mock("@/lib/guards/site-admin-api", async () => {
 
 import { writePhiLadderGrant, writePhiTeamGrants } from "@/db/ladder-grants.mts";
 import { getEffectiveUserSiteAuthorization } from "@/db/user-site-memberships";
-import { PHI_CORE_ACCOUNTING_LADDER } from "@/lib/authorization";
+import { PHI_CORE_ACCOUNTING_LADDER, PHI_CORE_LADDER_LEVEL_DESCRIPTIONS } from "@/lib/authorization";
 import { GET as ladders } from "./route";
 import { GET as holders } from "./holders/route";
 import { GET as standing } from "./standing/route";
@@ -110,9 +110,15 @@ describe.skipIf(!configured)("the grant pages' reads", () => {
     const plain = await read(ladders, "");
     const addonLadder = (body: { ladders: { ladder: string; duties: unknown[] }[] }) => body.ladders.find((entry) => entry.ladder === LADDER)!;
     expect(addonLadder(plain.body).duties[0]).toMatchObject({ bit: 0, label: "Admit vendors" });
+    expect((addonLadder(plain.body) as unknown as { levelDescriptions: unknown }).levelDescriptions)
+      .toEqual({ member: "Reads vendors.", editor: "Edits vendors.", manager: "Runs vendors." });
     state.asked = [];
     const german = await read(ladders, "?locale=de");
     expect(addonLadder(german.body).duties[0]).toMatchObject({ label: "[de] Admit vendors", description: "[de] May admit a vendor." });
+    expect((addonLadder(german.body) as unknown as { levelDescriptions: unknown }).levelDescriptions)
+      .toEqual({ member: "[de] Reads vendors.", editor: "[de] Edits vendors.", manager: "[de] Runs vendors." });
+    // The level descriptions travel in the same batch as the duty texts: one request per ladder.
+    expect(state.asked.filter((input) => input.ctx === `${LADDER} duty`)).toHaveLength(1);
     expect(state.asked).toContainEqual(expect.objectContaining({ locale: "de", sourceLocale: "en", ctx: `${LADDER} duty` }));
     expect((await read(ladders, "?locale=xx-nonsense")).status).toBe(400);
   });
@@ -122,7 +128,7 @@ describe.skipIf(!configured)("the grant pages' reads", () => {
     const { body } = await read(ladders, "");
     expect(body.ladders.map((entry: { ladder: string }) => entry.ladder)).toEqual([PHI_CORE_ACCOUNTING_LADDER, LADDER]);
     expect(body.ladders[0]).toEqual({
-      ladder: PHI_CORE_ACCOUNTING_LADDER, label: "Accounting", sourceLocale: null, levels: 1 | 8, duties: [], grantableLevelMax: 0,
+      ladder: PHI_CORE_ACCOUNTING_LADDER, label: "Accounting", sourceLocale: null, levels: 1 | 8, levelDescriptions: PHI_CORE_LADDER_LEVEL_DESCRIPTIONS[PHI_CORE_ACCOUNTING_LADDER], duties: [], grantableLevelMax: 0,
     });
     // The Add-on without levels has no ladder and is not listed.
     expect(body.ladders[1]).toMatchObject({ ladder: LADDER, label: "Grant reads", levels: 13 });

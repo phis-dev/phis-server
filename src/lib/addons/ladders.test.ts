@@ -6,7 +6,7 @@ import type { PhiTeamGrants } from "@phis/contracts/levels";
 vi.mock("server-only", () => ({}));
 vi.mock("./installed.ts", () => ({
   getPhisAddonInstalledManifest: () => ({
-    "@acme/shop": { flags: 1, manifest: { addonId: "@acme/shop", name: "Shop", packageName: "@acme/shop", sourceLocale: "en", levels: 15, duties: [{ bit: 0, label: "Invoices", description: "x" }] } },
+    "@acme/shop": { flags: 1, manifest: { addonId: "@acme/shop", name: "Shop", packageName: "@acme/shop", sourceLocale: "en", levels: 15, levelDescriptions: { member: "Read shop data.", manager: "Run the shop." }, duties: [{ bit: 0, label: "Invoices", description: "x" }] } },
     "@acme/off": { flags: 0, manifest: { addonId: "@acme/off", levels: 15 } },
     "@acme/away": { flags: 1, manifest: { addonId: "@acme/away", name: "Away", levels: 15 } },
     // Member and Editor only.
@@ -25,7 +25,7 @@ import {
   projectPhiViewerLevelClaims,
 } from "./ladders.ts";
 import { buildPhisAddonLevelsCapability, type PhisActingSubject } from "./levels-capability.ts";
-import { canPhiManageAccounting, PHI_CORE_ACCOUNTING_LADDER } from "@/lib/authorization";
+import { canPhiManageAccounting, PHI_CORE_ACCOUNTING_LADDER, PHI_CORE_LADDER_LEVEL_DESCRIPTIONS } from "@/lib/authorization";
 
 const SHOP = "@acme/shop" as PhiLadderKey;
 const ACCOUNTING = PHI_CORE_ACCOUNTING_LADDER;
@@ -48,7 +48,9 @@ describe("the ladders that count on a Site", () => {
   it("are Core's own, then the enabled Add-ons available on the Site, with their declared duty bits", () => {
     expect([...ladders.keys()]).toEqual([ACCOUNTING, SHOP]);
     expect(ladders.get(SHOP)!.dutyMask).toBe(1);
-    expect(ladders.get(ACCOUNTING)).toEqual({ ladder: ACCOUNTING, label: "Accounting", duties: [], dutyMask: 0, levels: 1 | 8, sourceLocale: null });
+    expect(ladders.get(ACCOUNTING)).toEqual({ ladder: ACCOUNTING, label: "Accounting", duties: [], dutyMask: 0, levels: 1 | 8, sourceLocale: null, levelDescriptions: PHI_CORE_LADDER_LEVEL_DESCRIPTIONS[ACCOUNTING] });
+    expect(Object.keys(PHI_CORE_LADDER_LEVEL_DESCRIPTIONS[ACCOUNTING])).toEqual(["member", "manager"]);
+    expect(ladders.get(SHOP)!.levelDescriptions).toEqual({ member: "Read shop data.", manager: "Run the shop." });
     expect(ladders.get(SHOP)!.levels).toBe(15);
     // An Add-on's ladder is called by its manifest name, else by its id.
     expect(ladders.get(SHOP)!.label).toBe("Shop");

@@ -2802,7 +2802,9 @@ PhisLadderLevels.Manager`. Without `levels` the Add-on has **no ladder**: it sta
 `duties` (the manifest is refused otherwise) and does not appear where levels are granted. A condition asking
 for a level the ladder does not offer is refused; Core grants only offered levels, and a grant of a level the
 ladder stopped offering counts as the highest offered one below it (AUTHORIZATION.md, "Offered levels").
-Duties are at most five, fixed bits 0 to 4,
+The manifest also states `levelDescriptions` (a non-empty sentence per offered level, keyed by level name, exactly
+the offered levels) and, with `levels`, the `sourceLocale` they are written in; `GET /api/site/grants` answers
+them translated. Duties are at most five, fixed bits 0 to 4,
 declared in the manifest with a label and description in the Add-on's `sourceLocale` (required with duties),
 which the Site translates:
 

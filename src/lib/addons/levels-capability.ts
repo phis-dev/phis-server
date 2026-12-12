@@ -142,7 +142,7 @@ export function buildPhisAddonLevelsCapability(input: {
  * nothing, so nobody holds a level on it.
  */
 export function phisOwnLadderOf(
-  manifest: Pick<PhisAddonManifestV1, "addonId" | "packageName" | "duties" | "levels" | "sourceLocale">,
+  manifest: Pick<PhisAddonManifestV1, "addonId" | "packageName" | "duties" | "levels" | "levelDescriptions" | "sourceLocale">,
 ): PhiCountingLadder {
   const duties = manifest.duties ?? [];
   return {
@@ -151,6 +151,7 @@ export function phisOwnLadderOf(
     duties,
     dutyMask: duties.reduce((mask, duty) => mask | (1 << duty.bit), 0),
     levels: readPhisAddonLevels(manifest.levels).levels,
+    levelDescriptions: manifest.levelDescriptions ?? {},
     sourceLocale: manifest.sourceLocale ?? null,
   };
 }

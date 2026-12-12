@@ -444,9 +444,9 @@ The routes answer refusals as `403 { error }` (`self`, `not_permitted`, `level_t
 level; a Team's answer adds `ladder`), `not_staff` (the person is not Staff), `role_required` (the person lacks a
 Core ladder's Area role; a Team's answer adds `ladder`) -- never with what would have been needed. These are
 asked only once the caller may grant at all, in that order. Reads:
-`GET /api/site/grants` (the counting ladders, each with its `label`, the levels it offers (`levels`), its duties
+`GET /api/site/grants` (the counting ladders, each with its `label`, the levels it offers (`levels`), its `levelDescriptions` (a sentence per offered level), its duties
 and what the caller may grant;
-`?locale=` translates the duties' label and description from the Add-on's `sourceLocale` through the catalogue,
+`?locale=` translates the level descriptions and the duties' label and description from the Add-on's `sourceLocale` through the catalogue,
 and Core's ladder labels from English), `GET /api/site/grants/holders?ladder=` (the ladder with its `label`, the
 same `?locale=` and its `levels`, and each row with `self` for the caller's own and `inactive` with
 `inactiveReason` for a holder whose grants do not count as granted: `"staff"` not Staff, `"role"` without a

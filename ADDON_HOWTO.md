@@ -606,6 +606,7 @@ import {
   type PhisAddonQueryCatalog,
   type PhisAddonSchemaDescriptor,
 } from "@phis/contracts/addon";
+import { PhisLadderLevels } from "@phis/contracts/levels";
 
 export const NOTES_ADDON_ID = "@acme/notes";
 export const NOTES_SETTING_FEED_URL = "feed-url";
@@ -700,6 +701,15 @@ export const phisAddonManifest = {
   addonId: NOTES_ADDON_ID,
   packageName: "@acme/notes", // keep in step with package.json
   packageVersion: "1.0.0",    // keep in step with package.json
+  // The language the texts below are written in; required with `levels`.
+  sourceLocale: "en",
+  // The levels the Add-on asks for and what each lets a person do, in `sourceLocale`.
+  levels: PhisLadderLevels.Member | PhisLadderLevels.Editor | PhisLadderLevels.Manager,
+  levelDescriptions: {
+    member: "Can read the notes.",
+    editor: "Can add and change notes.",
+    manager: "Can also run the feed import and hand out access.",
+  },
   serverAbi: `^${PHIS_ADDON_ABI_VERSION}`,
   capabilities: [],
   serviceProviders: [],
@@ -748,7 +758,7 @@ export const phisAddonManifest = {
     flags: PhisAddonSecretFlag.Required,
   }],
   // No `duties` here: Member, Author, Editor and Manager are all this Add-on needs. An Add-on that declares
-  // duties (up to five, bits 0 to 4) also states its `sourceLocale`.
+  // `levels` also states its `sourceLocale` and a `levelDescriptions` text for each level it offers.
   schema: NOTES_SCHEMA,
   queries: NOTES_QUERIES,
   migrationVersion: NOTES_SCHEMA.version,
@@ -768,6 +778,10 @@ What each part is for:
   (every Core role does, Staff included), and they must hold Editor on `@acme/notes`. A level never opens an
   Area and an Area never stands in for a level; reading needs at least Member. The Admin holds every level of
   every ladder, a Maintainer does not. A route in `public` or `app` states no `requires`.
+- `levelDescriptions` says in one plain sentence per offered level what that level can do in this Add-on --
+  `{ member: "Reads notes.", author: ..., editor: ..., manager: ... }`, exactly the levels `levels` offers, Member
+  included, in the `sourceLocale`. It is the text beside the level where Teams and people are granted it, so
+  describe what the routes and commands ask of that level, not the level in general.
 - A duty is for what does not fit the ladder: `duties: [{ bit: 0, label, description }]`, at most five, in the
   Add-on's `sourceLocale`, which the Site translates. A condition names it as `{ ladder, duty: 0 }`; a
   Manager holds every duty. The bit is the duty's identity: never reuse one.

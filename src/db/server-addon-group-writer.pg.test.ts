@@ -39,6 +39,8 @@ function manifestWith(groupWriter: unknown): PhisAddonManifestV1 {
     packageName: ADDON,
     // Every level: the writer's policy asks for Manager.
     levels: 15,
+    sourceLocale: "en",
+    levelDescriptions: { member: "Read.", author: "Add.", editor: "Change.", manager: "Manage." },
     packageVersion: "0.1.0",
     serverAbi: "1",
     capabilities: [],

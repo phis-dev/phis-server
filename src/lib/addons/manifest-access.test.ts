@@ -20,6 +20,8 @@ function manifest(extra: Record<string, unknown> = {}) {
     packageVersion: "1.0.0",
     // Every level: the cases here ask for any of them.
     levels: 15,
+    sourceLocale: "en",
+    levelDescriptions: { member: "Read.", author: "Add.", editor: "Change.", manager: "Manage." },
     serverAbi: "^1",
     capabilities: [],
     serviceProviders: [],
@@ -51,7 +53,7 @@ describe("an Add-on's access declarations", () => {
 
   it("has no ladder without levels: no duties and no condition on it, and a level only where it is offered", () => {
     const staff = route({ auth: "site-user", area: "intra", requires: [{ ladder: ADDON, minLevel: "editor" }] });
-    expect(validatePhisAddonManifest(manifest({ levels: undefined })).issues).toEqual([]);
+    expect(validatePhisAddonManifest(manifest({ levels: undefined, levelDescriptions: undefined })).issues).toEqual([]);
     expect(issues({ levels: undefined, apiRoutes: [staff] })).toMatch(/is not one this declaration may name/u);
     expect(issues({ levels: undefined, sourceLocale: "en", duties: [{ bit: 0, label: "A", description: "B" }] }))
       .toMatch(/duties: a ladder's duties need its levels/u);
@@ -59,10 +61,21 @@ describe("an Add-on's access declarations", () => {
     expect(issues({ levels: 8 })).toMatch(/levels: must include Member/u);
   });
 
+  it("describes exactly the offered levels, in the source language", () => {
+    const member = { member: "Read.", manager: "Manage." };
+    expect(issues({ levels: 1 | 8, levelDescriptions: member })).toBe("");
+    expect(issues({ levels: 1 | 8 })).toMatch(/levelDescriptions\.author: the ladder does not offer author/u);
+    expect(issues({ levelDescriptions: undefined })).toMatch(/levelDescriptions: required where the manifest declares levels/u);
+    expect(issues({ levels: 1 | 8, levelDescriptions: { member: "Read." } })).toMatch(/levelDescriptions\.manager: must be a non-empty text/u);
+    expect(issues({ levels: 1 | 8, levelDescriptions: { ...member, owner: "x" } })).toMatch(/unknown level "owner"/u);
+    expect(issues({ levels: undefined, levelDescriptions: member })).toMatch(/levelDescriptions: a ladder's level descriptions need its levels/u);
+    expect(issues({ sourceLocale: undefined })).toMatch(/sourceLocale: required where the manifest declares levels/u);
+  });
+
   it("accepts duties with a source language, and refuses them without one, on a bit used twice, or above 4", () => {
     const duties = [{ bit: 0, label: "Admit vendors", description: "Creates a vendor's company group." }];
     expect(issues({ duties, sourceLocale: "en" })).toBe("");
-    expect(issues({ duties })).toMatch(/sourceLocale: required/u);
+    expect(issues({ duties, sourceLocale: undefined })).toMatch(/sourceLocale: required/u);
     expect(issues({ sourceLocale: "en", duties: [...duties, { bit: 0, label: "Other", description: "x" }] }))
       .toMatch(/bit 0 is already another duty's/u);
     expect(issues({ sourceLocale: "en", duties: [{ bit: 5, label: "Five", description: "x" }] }))

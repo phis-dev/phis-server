@@ -39,7 +39,7 @@ import {
   type PhiViewerAccessPolicy,
 } from "@phis/contracts/access";
 import type { PhiAccessSubject } from "@phis/contracts/access";
-import { PhisLadderLevels } from "@phis/contracts/levels";
+import { PhisLadderLevels, type PhisAddonLevelDescriptions } from "@phis/contracts/levels";
 
 /** phi-server's viewer is the shared subject; the name is kept because the call sites use it. */
 export type PhiAuthorizationViewer = PhiAccessSubject;
@@ -160,6 +160,18 @@ export const PHI_CORE_LADDER_ROLES: Readonly<Record<(typeof PHI_CORE_LADDERS)[nu
  */
 export const PHI_CORE_LADDER_LEVELS: Readonly<Record<(typeof PHI_CORE_LADDERS)[number], number>> = {
   [PHI_CORE_ACCOUNTING_LADDER]: PhisLadderLevels.Member | PhisLadderLevels.Manager,
+};
+
+/**
+ * What each level of Core's ladders lets a person do, one English sentence per offered level -- source texts like
+ * `PHI_CORE_LADDER_LABELS`, answered in the reader's language where a grants read is asked with `?locale=`. Exactly
+ * the levels `PHI_CORE_LADDER_LEVELS` offers, as an Add-on's `levelDescriptions` hold exactly its `levels`.
+ */
+export const PHI_CORE_LADDER_LEVEL_DESCRIPTIONS: Readonly<Record<(typeof PHI_CORE_LADDERS)[number], PhisAddonLevelDescriptions>> = {
+  [PHI_CORE_ACCOUNTING_LADDER]: {
+    member: "Can read the Site's accounting settings: tax rates, billing settings and number series.",
+    manager: "Can change the Site's accounting settings: tax rates, rate sources, tax registrations, billing settings and number series.",
+  },
 };
 
 /** The role flags a ladder needs of whoever is granted a level on it (`PHI_CORE_LADDER_ROLES`); 0: none. */

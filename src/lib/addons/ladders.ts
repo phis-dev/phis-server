@@ -25,12 +25,13 @@ import {
   type PhiTeamGrants,
   type PhiUserStanding,
   type PhisAddonDutyDescriptor,
+  type PhisAddonLevelDescriptions,
   type PhisKnownLadders,
 } from "@phis/contracts/levels";
 import { PhiGroupMembershipFlags, readPhiGroupMembershipLevel, type PhiGroupMembershipFlagValue } from "@phis/contracts/site-groups";
 
 import type { PhiLadderStandingRow, PhiTeamCoreRoleRow } from "@/db/ladder-grants.mts";
-import { PHI_CORE_LADDER_LABELS, PHI_CORE_LADDER_LEVELS, PHI_CORE_LADDERS, holdsPhiLadderRequiredRole } from "@/lib/authorization";
+import { PHI_CORE_LADDER_LABELS, PHI_CORE_LADDER_LEVEL_DESCRIPTIONS, PHI_CORE_LADDER_LEVELS, PHI_CORE_LADDERS, holdsPhiLadderRequiredRole } from "@/lib/authorization";
 import { getPhisAddonInstalledManifest } from "./installed.ts";
 
 /**
@@ -61,6 +62,8 @@ export type PhiCountingLadder = {
   dutyMask: number;
   /** The levels it offers, `PhisLadderLevels` flags with Member among them: a grant counts as the highest of them not above it. */
   levels: number;
+  /** What each offered level lets a person do, in `sourceLocale` (English for Core's ladders). */
+  levelDescriptions: PhisAddonLevelDescriptions;
   sourceLocale: string | null;
 };
 
@@ -69,7 +72,8 @@ export function listPhiCountingLadders(availableProviderIds: ReadonlySet<string>
   const ladders = new Map<string, PhiCountingLadder>();
   for (const ladder of PHI_CORE_LADDERS) {
     ladders.set(ladder, {
-      ladder, label: PHI_CORE_LADDER_LABELS[ladder], duties: [], dutyMask: 0, levels: PHI_CORE_LADDER_LEVELS[ladder], sourceLocale: null,
+      ladder, label: PHI_CORE_LADDER_LABELS[ladder], duties: [], dutyMask: 0, levels: PHI_CORE_LADDER_LEVELS[ladder],
+      levelDescriptions: PHI_CORE_LADDER_LEVEL_DESCRIPTIONS[ladder], sourceLocale: null,
     });
   }
   for (const [addonId, entry] of Object.entries(getPhisAddonInstalledManifest())) {
@@ -83,6 +87,7 @@ export function listPhiCountingLadders(availableProviderIds: ReadonlySet<string>
       duties,
       dutyMask: duties.reduce((mask, duty) => mask | (1 << duty.bit), 0),
       levels,
+      levelDescriptions: entry.manifest.levelDescriptions ?? {},
       sourceLocale: entry.manifest.sourceLocale ?? null,
     });
   }

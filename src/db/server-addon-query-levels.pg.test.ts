@@ -69,6 +69,7 @@ const manifest = {
   packageName: ADDON,
   // Member, Author and Editor: the levels the queries below ask for.
   levels: 1 | 2 | 4,
+  levelDescriptions: { member: "Read.", author: "Add.", editor: "Change." },
   packageVersion: "0.1.0",
   serverAbi: "1",
   capabilities: [],
