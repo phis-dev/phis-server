@@ -95,7 +95,9 @@ by the layer that knows packages.
 
 `source_checksum` is the SHA-256 of the package file the Asset was last written from.
 `flags` carries `Bound`: an operator pointed the name at an Asset or folder by hand, and the import then
-leaves the row alone. A flag and not a "bound by" user column, because the CLI binds without an acting
+leaves the row alone while its target exists. When deletion sets the target id to `NULL`, the binding is
+orphaned: the next import restores the package file or folder, clears `Bound`, and reports `repaired`.
+A flag and not a "bound by" user column, because the CLI binds without an acting
 user and an empty column would read as "not bound"; who did it can be added when an admin page binds. `media_assets` and `media_folders` gain no column. An imported Asset carries
 `meta.source = "module"` with the package and key, as provenance for a reader -- nothing looks it up.
 
@@ -118,7 +120,8 @@ twice. For every declared folder, then every file:
    `source_checksum`, see section 9, point 2.
 2. Row absent, or its Asset (folder) is gone: create the folder by name in the Site Space, or write the
    file into the Site Space's Storage Profile -- Local or S3, through the Provider, as an upload's
-   finalize does -- create the Asset in its folder with `alt`, record the id.
+   finalize does -- create the Asset in its folder with `alt`, record the id. A missing target also ends
+   a hand binding: clear `Bound` and report `repaired` for its existing row.
 3. A row whose key the package no longer declares: left alone, and listed by `phis module media list`.
 
 It is idempotent, writes nothing when nothing is missing, and never deletes an Asset. Removing the
@@ -172,7 +175,12 @@ An admin page for it is a later step.
    equals `source_checksum`); an Asset somebody changed is left. Where Core cannot replace an Asset's
    content under its id, following means a new Asset and the row moved to it; a stored Page keeps the old
    picture.
-3. **A deleted Asset or folder is written again on the next `sync`.**
+3. **A deleted Asset or folder is written again on the next `sync`.** Manual Media library deletion
+   remains allowed under its existing checks. This includes hand-bound targets: their missing target
+   ends the binding, and `sync` clears `Bound` and restores the package file or folder (`repaired`).
+   Automatic Add-on `media-release:v1` keeps every Asset referenced by a Module media name of the same
+   Site, including hand bindings. This additional check runs under the Asset lock in the release
+   transaction and does not change the manual deletion guard or dialog.
 4. **An existing Site binds by hand**: where the pictures already lie in the library as uploads
    (dev.phisys.com), the names are bound to those Assets once by `bind`, so nothing lies there twice.
 

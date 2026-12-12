@@ -34,6 +34,10 @@ import {
 } from "../../test/pg/harness";
 import { SITE_FLAG_ACTIVE } from "@/lib/site-flags";
 import { PhiMediaFolderFlags, PhisSiteModuleMediaFlag } from "@/lib/constants/media";
+import { getMediaAssetBySiteAndId } from "@/db/media";
+import { buildPhisAddonMediaReleaseCapability } from "@/lib/addons/media-release-capability";
+import { deleteStoredPhiMediaAsset } from "@/lib/media-asset-delete";
+import { collectMediaAssetDeleteReferences } from "@/lib/media-delete-guard";
 import {
   bindModuleMedia,
   importModuleMediaFile,
@@ -110,6 +114,24 @@ describe("Module media import against PostgreSQL", () => {
       expect(await importModuleMediaFolder(ref(site), { packageName: PKG, key: "orphan", name: "O", parentKey: "nowhere" }))
         .toMatchObject({ status: "refused", reason: "parent_missing" });
     });
+
+    it("repairs an orphan hand-bound folder and clears Bound", async () => {
+      const [mine] = await sql<{ id: number }>(
+        `INSERT INTO phis.media_folders (site_id, space_id, name) VALUES ($1, $2, 'Deleted binding') RETURNING id`,
+        [site.id, site.siteSpaceId],
+      );
+      await bindModuleMedia(ref(site), { packageName: PKG, key: "orphan-folder", folder: mine!.id });
+      await sql(`DELETE FROM phis.media_folders WHERE id = $1`, [mine!.id]);
+      expect(await sql(`SELECT folder_id, flags FROM phis.site_module_media_folders WHERE site_id = $1 AND key = 'orphan-folder'`, [site.id]))
+        .toEqual([{ folder_id: null, flags: PhisSiteModuleMediaFlag.Bound }]);
+      const repaired = await importModuleMediaFolder(ref(site), { packageName: PKG, key: "orphan-folder", name: "Package folder", parentKey: null });
+      expect(repaired.status).toBe("repaired");
+      expect(repaired.folderId).not.toBe(mine!.id);
+      expect(await sql(`SELECT folder_id, flags FROM phis.site_module_media_folders WHERE site_id = $1 AND key = 'orphan-folder'`, [site.id]))
+        .toEqual([{ folder_id: repaired.folderId, flags: 0 }]);
+      expect(await importModuleMediaFolder(ref(site), { packageName: PKG, key: "orphan-folder", name: "Package folder", parentKey: null }))
+        .toMatchObject({ status: "unchanged", folderId: repaired.folderId });
+    });
   });
 
   describe("files", () => {
@@ -174,18 +196,45 @@ describe("Module media import against PostgreSQL", () => {
       expect(await assetCount()).toBe(count);
     });
 
-    it("never touches a row bound by hand, whether its target is there or not", async () => {
+    it("leaves a live hand binding alone", async () => {
       const [mine] = await sql<{ id: number }>(
         `INSERT INTO phis.media_assets (site_id, space_id, storage_profile_id, storage_key, original_name, content_type)
          VALUES ($1, $2, $3, 'pgtest/mine', 'mine.png', 'image/png') RETURNING id`, [site.id, site.siteSpaceId, site.storageProfileId]);
       expect(await bindModuleMedia(ref(site), { packageName: PKG, key: "bound", asset: mine!.id })).toEqual({ ok: true, action: "bound", kind: "file" });
       const count = await assetCount();
       expect(await importModuleMediaFile(ref(site), file("bound", png))).toMatchObject({ status: "bound-left", assetId: mine!.id });
-      await sql(`DELETE FROM phis.media_assets WHERE id = $1`, [mine!.id]);
-      expect(await importModuleMediaFile(ref(site), file("bound", png))).toMatchObject({ status: "bound-left" });
-      expect(await assetCount()).toBe(count - 1);
+      expect(await assetCount()).toBe(count);
       const [row] = await sql(`SELECT asset_id, flags FROM phis.site_module_media WHERE site_id = $1 AND key = 'bound'`, [site.id]);
-      expect(row).toEqual({ asset_id: null, flags: PhisSiteModuleMediaFlag.Bound });
+      expect(row).toEqual({ asset_id: mine!.id, flags: PhisSiteModuleMediaFlag.Bound });
+    });
+
+    it.each([false, true])("keeps a package Asset during automatic release (hand binding: %s), permits manual deletion and repairs it", async (bound) => {
+      const key = bound ? "release-bound" : "release-package";
+      const original = await importModuleMediaFile(ref(site), file(key, png));
+      if (bound) await bindModuleMedia(ref(site), { packageName: PKG, key, asset: original.assetId! });
+      const asset = (await getMediaAssetBySiteAndId(site.id, original.assetId!))!;
+      const capability = buildPhisAddonMediaReleaseCapability({
+        addonId: "@pgtest/pictures", siteId: site.id, siteKey: site.key, actorUserId: null,
+      });
+      const usedBefore = await readPhiTestSpaceBytes(site.siteSpaceId);
+      expect(await capability.release({ ids: [asset.id] })).toEqual([{ id: asset.id, released: "kept" }]);
+      expect(await getMediaAssetBySiteAndId(site.id, asset.id)).not.toBeNull();
+      expect(stored.has(asset.storageKey)).toBe(true);
+      expect(await readPhiTestSpaceBytes(site.siteSpaceId)).toEqual(usedBefore);
+
+      // Package names do not add a refusal to the manual Media library delete guard.
+      expect(await collectMediaAssetDeleteReferences(site.id, asset)).toEqual([]);
+      expect(await deleteStoredPhiMediaAsset(asset, site.key)).toBe(true);
+      expect(await sql(`SELECT asset_id, flags FROM phis.site_module_media WHERE site_id = $1 AND key = $2`, [site.id, key]))
+        .toEqual([{ asset_id: null, flags: bound ? PhisSiteModuleMediaFlag.Bound : 0 }]);
+      expect(stored.has(asset.storageKey)).toBe(false);
+
+      const repaired = await importModuleMediaFile(ref(site), file(key, png));
+      expect(repaired.status).toBe("repaired");
+      expect(repaired.assetId).not.toBe(asset.id);
+      expect(await sql(`SELECT asset_id, flags FROM phis.site_module_media WHERE site_id = $1 AND key = $2`, [site.id, key]))
+        .toEqual([{ asset_id: repaired.assetId, flags: 0 }]);
+      expect(await importModuleMediaFile(ref(site), file(key, png))).toMatchObject({ status: "unchanged", assetId: repaired.assetId });
     });
 
     it("refuses with a reason, and books nothing", async () => {
@@ -316,7 +365,7 @@ describe("Module media import against PostgreSQL", () => {
       const [icon] = await sql<{ asset_id: number }>(`SELECT asset_id FROM phis.site_module_media WHERE site_id = $1 AND key = 'icon'`, [site.id]);
       expect(body.assets[PKG]!.icon).toBe(icon!.asset_id);
       expect(typeof body.folders[PKG]!.root).toBe("number");
-      expect(Object.keys(body.assets[PKG]!)).not.toContain("bound"); // its Asset was deleted above
+      expect(typeof body.assets[PKG]!.bound).toBe("number");
       expect(Object.values(body)).toEqual(expect.arrayContaining([expect.any(Object)]));
       expect(JSON.stringify(body)).not.toMatch(/checksum|storage|alt/);
 

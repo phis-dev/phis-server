@@ -90,6 +90,15 @@ export async function listSiteModuleMediaFiles(db: DbQueryable, siteId: number) 
   return rows.map(mapFile);
 }
 
+/** Automatic Add-on release keeps every Asset a Module name of the same Site still resolves to. */
+export async function siteModuleMediaReferencesAsset(db: DbQueryable, siteId: number, assetId: number) {
+  const { rows } = await db.query<{ referenced: boolean }>(
+    `SELECT EXISTS (SELECT 1 FROM phis.site_module_media WHERE site_id = $1 AND asset_id = $2) AS referenced`,
+    [siteId, assetId],
+  );
+  return rows[0]!.referenced;
+}
+
 export async function listSiteModuleMediaFolders(db: DbQueryable, siteId: number) {
   const { rows } = await db.query(
     `SELECT package_name, key, folder_id, flags, updated_at FROM phis.site_module_media_folders

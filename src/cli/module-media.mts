@@ -165,7 +165,7 @@ export type ModuleMediaSyncReport = {
  * Posts what the Site's packages declare and Core does not hold yet.
  *
  * The mapping is read first, so a file Core already holds, written from these same bytes, is not uploaded
- * again on every `phis update`. A row bound by hand is not sent either. Core applies every rule itself and
+ * again on every `phis update`. A row bound by hand to a target is not sent either. Core applies every rule itself and
  * would answer the same; this only keeps the traffic to what can change something. Folders go first,
  * parents before children, then files.
  *
@@ -192,8 +192,8 @@ export async function syncModuleMedia(input: {
   for (const entry of declaring) {
     for (const folder of orderPhisModuleMediaFolders(entry.manifest!.folders)) {
       const row = folderRows.get(rowKey(entry.packageName, folder.key));
-      if (row?.bound) {
-        items.push({ kind: "folder", packageName: entry.packageName, key: folder.key, status: "bound-left", ...(row.folderId !== null ? { folderId: row.folderId } : {}) });
+      if (row?.bound && row.folderId !== null) {
+        items.push({ kind: "folder", packageName: entry.packageName, key: folder.key, status: "bound-left", folderId: row.folderId });
         continue;
       }
       if (row && row.folderId !== null) {
@@ -212,8 +212,8 @@ export async function syncModuleMedia(input: {
     for (const file of entry.files) {
       const key = file.declaration.key;
       const row = fileRows.get(rowKey(entry.packageName, key));
-      if (row?.bound) {
-        items.push({ kind: "file", packageName: entry.packageName, key, status: "bound-left", ...(row.assetId !== null ? { assetId: row.assetId } : {}) });
+      if (row?.bound && row.assetId !== null) {
+        items.push({ kind: "file", packageName: entry.packageName, key, status: "bound-left", assetId: row.assetId });
         continue;
       }
       if (row && row.assetId !== null && row.sourceChecksum === file.sha256) {

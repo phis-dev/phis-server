@@ -174,6 +174,19 @@ describe("sync talks to Core over HTTP only", () => {
     expect(seen.map((entry) => entry.url)).toEqual(["/api/v1/module-media", "/api/v1/module-media/file"]);
   });
 
+  it("posts orphan hand bindings for folders and files so Core can repair them", async () => {
+    mapping = {
+      folders: [{ packageName: PKG, key: "root", folderId: null, bound: true }],
+      files: [{ packageName: PKG, key: "icon", assetId: null, sourceChecksum: null, bound: true }],
+    };
+    await syncModuleMedia({ siteKey: "acme", siteRoot: root, packageNames: [PKG] });
+    expect(seen.map((entry) => `${entry.method} ${entry.url}`)).toEqual([
+      "GET /api/v1/module-media",
+      "POST /api/v1/module-media/folder",
+      "POST /api/v1/module-media/file",
+    ]);
+  });
+
   it("returns a refusal in the report for the caller to fail on", async () => {
     answers = () => ({ result: { kind: "file", packageName: PKG, key: "icon", status: "refused", reason: "unsafe_svg_upload", detail: "no" } });
     const report = await syncModuleMedia({ siteKey: "acme", siteRoot: root, packageNames: [PKG] });

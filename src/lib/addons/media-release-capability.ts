@@ -9,6 +9,7 @@ import {
 import { lockSiteSpaceMediaAssetForRelease, pruneEmptyMediaFolderBranch } from "@/db/media";
 import { discardPhiMediaAssets, type PhiMediaDiscardResult } from "@/db/media-discard";
 import { clearSiteConfigCache } from "@/db/site-config";
+import { siteModuleMediaReferencesAsset } from "@/db/site-module-media";
 import { countThreadAttachmentsForAsset } from "@/db/threads";
 import { withTransaction } from "@/lib/db";
 import { logRuntimeEvent } from "@/lib/log";
@@ -20,9 +21,9 @@ import { collectMediaAssetDeleteReferences } from "@/lib/media-delete-guard";
  * media-release:v1).
  *
  * Core deletes an Asset only where nothing references it -- the same references the Media library's delete
- * refuses on, the caller's own `core.mediaAsset` columns included, and a message's attachment -- and never
- * one in a locked Folder. The caller clears its own rows first; an Asset it still names is kept. Kept is
- * an answer, not an error, and says nothing about what holds the Asset.
+ * refuses on, the caller's own `core.mediaAsset` columns included, a Module media name, and a message's
+ * attachment -- and never one in a locked Folder. The caller clears its own rows first; an Asset it
+ * still names is kept. Kept is an answer, not an error, and says nothing about what holds the Asset.
  *
  * One transaction per Asset: the row lock, the count and the delete. The store is touched after the
  * commit, through the discard notes, exactly as the Media library's delete does it.
@@ -43,6 +44,7 @@ async function releaseOne(siteId: number, assetId: number): Promise<Released> {
       const locked = await lockSiteSpaceMediaAssetForRelease(client, siteId, assetId);
       if (!locked) return { outcome: "not-found" };
       if (locked.folderLocked) return { outcome: "kept" };
+      if (await siteModuleMediaReferencesAsset(client, siteId, assetId)) return { outcome: "kept" };
       if ((await collectMediaAssetDeleteReferences(siteId, locked.asset, client)).length > 0) return { outcome: "kept" };
       // Read on the pool: what is committed is all there is, since a new attachment waits for the lock.
       if (await countThreadAttachmentsForAsset(siteId, assetId) > 0) return { outcome: "kept" };

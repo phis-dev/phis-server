@@ -4,6 +4,7 @@ const state = vi.hoisted(() => ({
   steps: [] as string[],
   lock: vi.fn(),
   references: vi.fn(),
+  moduleReferences: vi.fn(),
   attachments: vi.fn(),
   discard: vi.fn(),
   drain: vi.fn(),
@@ -33,6 +34,9 @@ vi.mock("@/db/media-discard", () => ({
   discardPhiMediaAssets: (...args: unknown[]) => { state.steps.push("discard"); return state.discard(...args); },
 }));
 vi.mock("@/db/site-config", () => ({ clearSiteConfigCache: (...args: unknown[]) => state.clearCache(...args) }));
+vi.mock("@/db/site-module-media", () => ({
+  siteModuleMediaReferencesAsset: (...args: unknown[]) => { state.steps.push("module-count"); return state.moduleReferences(...args); },
+}));
 vi.mock("@/db/threads", () => ({ countThreadAttachmentsForAsset: (...args: unknown[]) => state.attachments(...args) }));
 vi.mock("@/lib/log", () => ({ logRuntimeEvent: (...args: unknown[]) => state.log(...args) }));
 vi.mock("@/lib/media-asset-delete", () => ({
@@ -60,9 +64,10 @@ const reference = (scope: string) => ({ scope, fieldPath: "x", addon: scope === 
 
 beforeEach(() => {
   state.steps = [];
-  for (const mock of [state.lock, state.references, state.attachments, state.discard, state.drain, state.prune, state.clearCache, state.log]) mock.mockReset();
+  for (const mock of [state.lock, state.references, state.moduleReferences, state.attachments, state.discard, state.drain, state.prune, state.clearCache, state.log]) mock.mockReset();
   state.lock.mockResolvedValue(locked());
   state.references.mockResolvedValue([]);
+  state.moduleReferences.mockResolvedValue(false);
   state.attachments.mockResolvedValue(0);
   state.discard.mockResolvedValue({ assetIds: [9], objects });
   state.drain.mockResolvedValue(1);
@@ -71,7 +76,7 @@ beforeEach(() => {
 describe("media-release capability", () => {
   it("deletes an Asset nothing references, inside one transaction holding its lock, and the object after the commit", async () => {
     await expect(capability().release({ ids: [9] })).resolves.toEqual([{ id: 9, released: "deleted" }]);
-    expect(state.steps).toEqual(["begin", "lock", "count", "discard", "commit", "drain"]);
+    expect(state.steps).toEqual(["begin", "lock", "module-count", "count", "discard", "commit", "drain"]);
     expect(state.lock).toHaveBeenCalledWith(client, 7, 9);
     // The count runs on the transaction's own client, so it holds until the delete commits.
     expect(state.references).toHaveBeenCalledWith(7, expect.objectContaining({ id: 9, siteId: 7 }), client);
@@ -79,6 +84,16 @@ describe("media-release capability", () => {
     expect(state.drain).toHaveBeenCalledWith({ siteId: 7, siteKey: "example", objects });
     expect(state.prune).toHaveBeenCalledWith(7, 1, 40);
     expect(state.clearCache).toHaveBeenCalledWith(7);
+  });
+
+  it("keeps an Asset a Module media name still resolves to, under the Asset lock", async () => {
+    state.moduleReferences.mockResolvedValue(true);
+    await expect(capability().release({ ids: [9] })).resolves.toEqual([{ id: 9, released: "kept" }]);
+    expect(state.moduleReferences).toHaveBeenCalledWith(client, 7, 9);
+    expect(state.steps).toEqual(["begin", "lock", "module-count", "commit"]);
+    expect(state.discard).not.toHaveBeenCalled();
+    expect(state.drain).not.toHaveBeenCalled();
+    expect(state.clearCache).not.toHaveBeenCalled();
   });
 
   it.each(["page", "navigation", "content", "area", "theme", "product", "addon"])(

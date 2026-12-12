@@ -38,7 +38,7 @@ import {
  * One item per call, under the Site's lock, and every call answers what it did: the CLI decides what to
  * send, Core decides what happens. The rules, in the order they are applied:
  *
- * - a row with `Bound` is left alone, whatever it points at;
+ * - a row with `Bound` and a target is left alone; a missing target ends the binding and is repaired;
  * - a row whose target is there stands. For a file the received bytes are compared with the digest the
  *   row recorded; a changed file follows the package only while the Asset still carries that digest, that
  *   is while nobody changed it;
@@ -90,8 +90,8 @@ export async function importModuleMediaFolder(site: Site, input: PhisModuleMedia
 
   return withSiteModuleMediaLock(site.id, async (db) => {
     const row = await getSiteModuleMediaFolder(db, site.id, packageName, key);
-    if (row && isSiteModuleMediaBound(row)) {
-      return { kind: "folder", packageName, key, status: "bound-left", ...(row.folderId !== null ? { folderId: row.folderId } : {}) };
+    if (row?.folderId != null && isSiteModuleMediaBound(row)) {
+      return { kind: "folder", packageName, key, status: "bound-left", folderId: row.folderId };
     }
     if (row?.folderId != null) {
       return { kind: "folder", packageName, key, status: "unchanged", folderId: row.folderId };
@@ -151,8 +151,8 @@ export async function importModuleMediaFile(site: Site, input: PhisModuleMediaFi
   try {
   return await withSiteModuleMediaLock(site.id, async (db): Promise<PhisModuleMediaOutcome> => {
     const row = await getSiteModuleMediaFile(db, site.id, packageName, key);
-    if (row && isSiteModuleMediaBound(row)) {
-      return { kind: "file", packageName, key, status: "bound-left", ...(row.assetId !== null ? { assetId: row.assetId } : {}) };
+    if (row?.assetId != null && isSiteModuleMediaBound(row)) {
+      return { kind: "file", packageName, key, status: "bound-left", assetId: row.assetId };
     }
 
     let replacing: number | null = null;

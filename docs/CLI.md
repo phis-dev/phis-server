@@ -851,13 +851,14 @@ without a row or whose Asset or Folder is gone, and a file whose SHA-256 differs
 recorded. Core applies the rules itself and answers per item `unchanged`, `created`, `repaired`,
 `replaced`, `bound-left` or `refused` (with the reason):
 
-- a row with `Bound` (see `bind`) is left alone;
+- a row with `Bound` (see `bind`) and an existing target is left alone (`bound-left`);
 - a row whose target is there stands; a changed file follows the package only while the Asset still carries
   the digest the import wrote. Core cannot replace an Asset's content under its id, so a changed file is a
   new Asset, the name moved to it, and the old Asset left in the library (`replaced`; a stored Page keeps the
   old picture);
-- a missing target is made again, so the step repairs a restore that lost files. An existing Folder of the
-  same name under the same parent is bound instead of duplicated;
+- a missing target is made again (`repaired`), including a hand binding whose target was deleted: Core
+  clears `Bound` and restores the package file or folder. An existing Folder of the same name under the
+  same parent is used instead of duplicated;
 - a file is written into the Storage Profile the Site Space writes new uploads to, with an upload's content
   checks (what the bytes are, SVG rules, image size) and quota, under a lock per Site.
 
@@ -873,9 +874,15 @@ file`, `hand binding`, `missing` or `no longer declared`. Exits `1` when a decla
 
 Points a declared name at an Asset (`--asset`) or Folder (`--folder`) of the Site Space of the Site, for
 example the pictures that already lie in the library as uploads. Core validates the target; the name must be
-one the package declares. It sets `Bound`, so `sync` leaves the name alone and the Site follows the binding.
+one the package declares. It sets `Bound`, so `sync` leaves the name alone while its target exists and the
+Site follows the binding. Deleting the target ends the binding; the next `sync` restores the package file
+or folder and clears `Bound`.
 `--reset` ends a binding by removing its row, so the next `sync` writes the package's file again; it refuses a
 name that is not bound.
+
+Automatic Add-on `media-release:v1` keeps Assets referenced by any Module media name of the same Site,
+including hand bindings. Manual Media library deletion remains allowed under its existing checks; a
+deleted target is restored from the package on the next `sync`.
 
 ### `phis module products sync|list`
 
