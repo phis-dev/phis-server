@@ -87,15 +87,10 @@ jobs:
           printf 'allowBuilds:\n  argon2: true\n  esbuild: true\n  sharp: true\n  unrs-resolver: true\nminimumReleaseAgeExclude:\n  - "@phis/*"\n' > pnpm-workspace.yaml
           pnpm install --no-frozen-lockfile
 
-      - run: pnpm typecheck
-      - run: pnpm lint
-      - run: pnpm test
-
-      # The three checks that hold a source change to what it claims: the generated API reference, the
-      # boundary that keeps SQL out of the app, and the authentication configuration keys.
-      - run: pnpm docs:api:check
-      - run: pnpm db:boundary
-      - run: pnpm auth:config-keys
+      # The same script runs before every tag (package.json check:release), so the tag and CI cannot
+      # disagree: typecheck, lint, test, then the three checks that hold a source change to what it claims
+      # (the generated API reference, the boundary that keeps SQL out of the app, the auth config keys).
+      - run: pnpm check:release
 
   build:
     needs: check

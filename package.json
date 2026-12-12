@@ -40,6 +40,7 @@
     "db:boundary": "node scripts/validate-db-sql-boundary.mjs",
     "docs:api": "node scripts/generate-api-reference.mjs",
     "docs:api:check": "node scripts/generate-api-reference.mjs --check",
+    "check:release": "pnpm typecheck && pnpm lint && pnpm test && pnpm docs:api:check && pnpm db:boundary && pnpm auth:config-keys",
     "licenses:check": "pnpm phis licenses check",
     "start": "next start",
     "lint": "eslint",
