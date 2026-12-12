@@ -23,6 +23,7 @@ import {
 } from "./contract.ts";
 import { isPhiRecord } from "../helpers/record.ts";
 import { PhiMediaKind } from "@phis/contracts/media";
+import { PHIS_CLIENT_FIELDS } from "@phis/contracts/addon";
 import { PHIS_USER_FIELDS } from "@phis/contracts/users";
 import { normalizePhisProductDraft } from "./product-draft.ts";
 import { resolvePhiLocaleCapability } from "../locale.ts";
@@ -987,6 +988,23 @@ export function validatePhisAddonManifest(
       for (const field of readFields(value.users.background, "users.background", false)) {
         if (!fields.includes(field)) issues.push(`users.background names ${field}, which users.fields does not list.`);
       }
+    }
+  }
+
+  /*
+   * What the Add-on learns about the client of a request (`context.client`): known fields, each once. The
+   * list is part of the manifest and so of its digest, and the Site's admin sees it.
+   */
+  if (value.requestContext !== undefined) {
+    if (!Array.isArray(value.requestContext)) {
+      issues.push(`requestContext must be an array of ${PHIS_CLIENT_FIELDS.join(", ")} when it is stated at all.`);
+    } else {
+      for (const [index, entry] of value.requestContext.entries()) {
+        if (typeof entry !== "string" || !(PHIS_CLIENT_FIELDS as readonly string[]).includes(entry)) {
+          issues.push(`requestContext[${index}] must be one of ${PHIS_CLIENT_FIELDS.join(", ")}.`);
+        }
+      }
+      assertUnique(value.requestContext.filter((entry): entry is string => typeof entry === "string"), "requestContext", issues);
     }
   }
 

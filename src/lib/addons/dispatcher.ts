@@ -32,7 +32,7 @@ import { resolvePhiSiteSourceLocale } from "@/lib/config-core";
 import { resolveRequestLocale } from "@/lib/locale";
 import { getOperatorSessionFromRequest } from "@/lib/operator-auth";
 import { checkRateLimit, getClientIp } from "@/lib/rate-limit";
-import { readPhiClientIp } from "@/lib/helpers/request";
+import { readPhisAddonClient, withoutPhisClientHeaders } from "@/lib/addons/client-context";
 import { requireSiteFromRequest } from "@/lib/site-context";
 
 const DEFAULT_API_BODY_LIMIT_BYTES = 1024 * 1024;
@@ -649,7 +649,7 @@ async function dispatchAddonRequest(
         requestId,
         method: request.method as PhisAddonRequestContext["method"],
         url: request.url,
-        headers: new Headers(request.headers),
+        headers: withoutPhisClientHeaders(request.headers),
         body: bodyResult.body,
         path,
         pathParams: match.pathParams,
@@ -666,12 +666,13 @@ async function dispatchAddonRequest(
         // The reader's language, as Core's own reads resolve it, for what the handler answers in it.
         locale: resolveRequestLocale(request.headers),
         /*
-         * The visitor's address as Core reads it for rate limits and sessions (`readPhiClientIp`): the
-         * forwarding header counted from the right through the trusted proxy hops (`TRUST_PROXY`), never
-         * its first entry, which a visitor writes. A hook has no visitor behind it -- a provider's server
-         * delivers it -- so it is told none.
+         * The client as Core verified it, limited to what the manifest asked for (`requestContext`): the
+         * address counted from the right through the trusted proxies (`readPhiClientIp`), never a header the
+         * visitor writes. A hook gets it as well -- the Site's door puts a browser behind one, as a download
+         * does -- and where a provider's server delivers it, the data is that server's. The headers above
+         * went without the ones that speak of the client; this is the way to them.
          */
-        clientIp: kind === "api" ? readPhiClientIp(request) : null,
+        client: readPhisAddonClient(request, entry.manifest.requestContext ?? []),
         // Built here, per request, so the Site and actor above are the ones closed over. A capability
         // hoisted out of the request would be a capability someone could reach with another's identity.
         capabilities: buildPhisAddonCapabilities({
@@ -685,7 +686,7 @@ async function dispatchAddonRequest(
           paymentAuthority: kind === "hook" ? { kind: "hook" } : {
             kind: "request", operator: identity.actor?.kind === "operator", actorUserId: identity.actor?.kind === "user" ? identity.actor.id : null,
           },
-          paymentHook: kind === "hook" ? { method: request.method, headers: Object.fromEntries(request.headers.entries()), body: bodyResult.body } : undefined,
+          paymentHook: kind === "hook" ? { method: request.method, headers: Object.fromEntries(withoutPhisClientHeaders(request.headers).entries()), body: bodyResult.body } : undefined,
           unauthenticated: identity.actor === null,
         }),
         signal: request.signal,

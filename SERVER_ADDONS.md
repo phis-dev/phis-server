@@ -638,12 +638,8 @@ An Add-on handler receives one argument, `PhisAddonRequestContext` from `@phis/c
   Site sends for the page it draws, else `Accept-Language`, else `en` -- a locale key; `null` where no reader
   stands behind the request (an Add-on that runs a route for a command, which writes and reads the texts as
   written). What a handler hands `products:v1` and `translations:v1` to answer a reader in their language
-- `clientIp`: the visitor's address as Core reads it for its own rate limits and sessions
-  (`readPhiClientIp`): `X-Forwarded-For` counted from the right through the trusted proxy hops
-  (`TRUST_PROXY`, default one), never its first entry, which a visitor writes; `null` on a hook (a provider's
-  server delivers it), where no proxy is trusted, and where the chain is shorter than the hops claimed. For
-  what depends on where a visitor is -- a Shop's market, the IP country a tax calculation keeps as evidence --
-  so an Add-on never reads forwarding headers itself. Looked up per request, never stored by Core
+- `client`: the client of the request as Core verified it, limited to what the manifest asked for in
+  `requestContext` (see "Request context" below); `null` where Core verified no client address
 - `capabilities`: the Core capabilities the manifest declared, bound to this Site and actor (section 13)
 - `signal`: an `AbortSignal` that fires when the caller aborts or the declared `timeoutMs` elapses; a
   timed-out request answers 504, and the handler is not cancelled
@@ -989,6 +985,36 @@ transactional persistence and owner-directed recipient routing accompany its adm
 see [PAYMENTS_STRIPE.md](./PAYMENTS_STRIPE.md#6-event-contract-extension). Current thread persistence
 and enqueue functions are explicitly typed with `PhisAddonThreadEventId`, preventing payment facts
 from being inserted into a thread row.
+
+### Request context
+
+An Add-on learns about the client of a request only what its manifest asks for:
+`requestContext?: readonly PhisClientField[]`, a list of `ip`, `userAgent`, `platform`, `languages`, each at
+most once (`validatePhisAddonManifest` refuses an unknown field and a duplicate, and the list is part of the
+manifest digest). Core fills `context.client` (`PhisAddonClient`) for routes and hooks alike; a field not asked
+for is `null` (`languages`: empty).
+
+| Field | Where it comes from |
+| --- | --- |
+| `ip` | `readPhiClientIp`: `X-Forwarded-For` counted from the right through the trusted proxy hops (`TRUST_PROXY`, see the [README](./README.md)), never its first entry, which a visitor writes; `X-Real-IP` only where there is no list |
+| `userAgent` | `User-Agent`, cut at 512 characters (as `user_sessions.user_agent`) |
+| `platform` | `Sec-CH-UA-Platform` (Chromium over HTTPS; `"macOS"` is `macos`, `"Chrome OS"` and `"Chromium OS"` are `chromeos`, `"Unknown"` is `other`), else the operating system the User-Agent names; one of `android`, `chromeos`, `ios`, `linux`, `macos`, `windows`, `other` |
+| `languages` | `Accept-Language` in order of preference, `q` above 0, `*` left out, at most 8, spelled as BCP 47 (`de-CH`), region kept; `locale` stays the resolved Site language |
+| `flags` | `PhisClientFlag.GlobalPrivacyControl` for `Sec-GPC: 1`, always, whatever the manifest asks (it protects the visitor); `Mobile` for `Sec-CH-UA-Mobile: ?1` or "Mobi" in the User-Agent, only with `platform` asked for |
+
+`client` is `null` where Core has no verified client address: a command, `TRUST_PROXY=0`, a forwarding chain
+shorter than the hops claimed, and a Site rendering a page, which calls Core with its own User-Agent and no
+forwarding header. Without a verified address the other headers are not a visitor's, so none of them is handed on.
+A hook that a provider's server delivers directly carries that server's data.
+
+Core removes the headers that speak of the client from `context.headers` and from the payment hook's headers:
+`user-agent`, `accept-language`, `sec-ch-ua*`, `referer`, `dnt`, `sec-gpc`, `cookie`, `forwarded`,
+`x-forwarded-*` and `x-real-ip`. Signatures (`stripe-signature`, `x-github-*`), `Sec-Fetch-*` and `Origin` stay.
+An Add-on that read one of them reads `context.client` instead and states the field.
+
+Nothing of it is stored by Core. The Site's admin sees which active Add-on asks for which fields at
+`GET /api/site/admin/addons/client-context` (`{ addons: [{ addonId, name, fields }] }`, Site admin only), and
+`phis addon check` prints `requestContext`; the Site's privacy notice should name them and what they are used for.
 
 ## 11. Deployment and Site activation
 

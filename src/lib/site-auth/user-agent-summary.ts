@@ -36,6 +36,11 @@ function readBrowser(ua: string) {
   return BROWSERS.find(([pattern]) => pattern.test(ua))?.[1] ?? null;
 }
 
+/** The operating system a User-Agent names, as `summarizeUserAgent` words it, or null. */
+export function readUserAgentOperatingSystem(userAgent: string | null | undefined) {
+  return readOperatingSystem(userAgent ?? "");
+}
+
 function readOperatingSystem(ua: string) {
   return OPERATING_SYSTEMS.find(([pattern]) => pattern.test(ua))?.[1] ?? null;
 }

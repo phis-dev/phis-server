@@ -12,19 +12,20 @@ vi.mock("server-only", () => ({}));
 
 const state = vi.hoisted(() => ({
   site: null as null | Record<string, unknown>,
-  seen: [] as Array<{ kind: string; site: unknown; clientIp?: unknown }>,
+  seen: [] as Array<{ kind: string; site: unknown; client?: unknown; headers?: Headers }>,
 }));
 const entry = vi.hoisted(() => {
   const manifest = {
     addonId: "@acme/days",
     requiredCoreCapabilities: [],
+    requestContext: ["ip", "userAgent", "platform", "languages"],
     apiRoutes: [{ id: "day", method: "GET", path: "day", handler: "day", auth: "internal", siteScoped: true }],
     hooks: [{ id: "ping", method: "POST", path: "ping", handler: "ping", bodyLimitBytes: 1024, rateLimitClass: "hook", timeoutMs: 5_000, siteScoped: true }],
     jobs: [],
     commands: [{ id: "day.show", handler: "showDay", description: "Shows the Site's day.", area: "app" }],
   };
-  const respond = (kind: string) => (context: { site: unknown; clientIp: unknown }) => {
-    state.seen.push({ kind, site: context.site, clientIp: context.clientIp });
+  const respond = (kind: string) => (context: { site: unknown; client: unknown; headers: Headers }) => {
+    state.seen.push({ kind, site: context.site, client: context.client, headers: context.headers });
     return Response.json({ ok: true });
   };
   const phisAddon = {
@@ -53,6 +54,8 @@ vi.mock("@/lib/addons/levels-capability", () => ({
 vi.mock("@/lib/api-v1-guard", () => ({ guardApiV1: async () => null }));
 vi.mock("@/lib/rate-limit", () => ({ checkRateLimit: async () => null, getClientIp: () => "127.0.0.1" }));
 vi.mock("@/lib/site-context", () => ({ requireSiteFromRequest: async () => state.site }));
+
+import { PhisClientFlag } from "@phis/contracts/addon";
 
 import { dispatchPhisAddonRequest } from "./dispatcher";
 import { runPhisAddonCommand } from "./commands";
@@ -104,29 +107,61 @@ describe("the Site's zone on a request, a hook and a command", () => {
   });
 });
 
-describe("the visitor's address on a request, and none on a hook", () => {
+describe("the client on a request and a hook", () => {
   beforeEach(() => {
     state.seen.length = 0;
     state.site = { id: 3, key: "days", name: "Days", sourceLocale: "en", defaultLocale: "en", flags: 1, publicBaseUrl: "https://days.example", timeZone: "UTC" };
   });
   afterEach(() => { vi.unstubAllEnvs(); });
 
-  it("reads the forwarding header from the right through the trusted hops, never its first entry", async () => {
+  const visitor = {
+    "x-phis-site-key": "days",
+    "x-forwarded-for": "6.6.6.6, 203.0.113.9",
+    "user-agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) Chrome/120.0",
+    "accept-language": "de-ch, en;q=0.5",
+    "sec-gpc": "1",
+    cookie: "session=secret",
+    referer: "https://days.example/page",
+    "stripe-signature": "t=1,v1=abc",
+  };
+
+  it("hands routes and hooks the client counted from the right through the trusted hops, never the first entry", async () => {
     vi.stubEnv("TRUST_PROXY", "1");
-    const headers = { "x-phis-site-key": "days", "x-forwarded-for": "6.6.6.6, 203.0.113.9" };
-    await dispatchPhisAddonRequest(new NextRequest("http://localhost/api/addons/acme/days/day", { method: "GET", headers }), "api",
+    await dispatchPhisAddonRequest(new NextRequest("http://localhost/api/addons/acme/days/day", { method: "GET", headers: visitor }), "api",
       { scope: "acme", name: "days", path: ["day"] });
-    expect(state.seen.at(-1)).toMatchObject({ kind: "request", clientIp: "203.0.113.9" });
-    // A provider's server delivers a hook: there is no visitor to name.
-    await dispatchPhisAddonRequest(new NextRequest("http://localhost/api/hooks/acme/days/ping", { method: "POST", headers, body: "{}" }), "hook",
+    const expected = {
+      ip: "203.0.113.9",
+      userAgent: visitor["user-agent"],
+      platform: "windows",
+      languages: ["de-CH", "en"],
+      flags: PhisClientFlag.GlobalPrivacyControl,
+    };
+    expect(state.seen.at(-1)).toMatchObject({ kind: "request", client: expected });
+    await dispatchPhisAddonRequest(new NextRequest("http://localhost/api/hooks/acme/days/ping", { method: "POST", headers: visitor, body: "{}" }), "hook",
       { scope: "acme", name: "days", path: ["ping"] });
-    expect(state.seen.at(-1)).toMatchObject({ kind: "hook", clientIp: null });
+    expect(state.seen.at(-1)).toMatchObject({ kind: "hook", client: expected });
   });
 
-  it("names nobody where no proxy is trusted", async () => {
+  it("withholds the headers that speak of the client and keeps the others", async () => {
+    vi.stubEnv("TRUST_PROXY", "1");
+    await dispatchPhisAddonRequest(new NextRequest("http://localhost/api/hooks/acme/days/ping", { method: "POST", headers: visitor, body: "{}" }), "hook",
+      { scope: "acme", name: "days", path: ["ping"] });
+    const headers = state.seen.at(-1)!.headers!;
+    for (const name of ["user-agent", "accept-language", "sec-gpc", "cookie", "referer", "x-forwarded-for"]) {
+      expect(headers.has(name)).toBe(false);
+    }
+    expect(headers.get("stripe-signature")).toBe("t=1,v1=abc");
+  });
+
+  it("has no client where no proxy is trusted or the request names no address", async () => {
     vi.stubEnv("TRUST_PROXY", "0");
+    await dispatchPhisAddonRequest(new NextRequest("http://localhost/api/addons/acme/days/day", { method: "GET", headers: visitor }), "api",
+      { scope: "acme", name: "days", path: ["day"] });
+    expect(state.seen.at(-1)).toMatchObject({ kind: "request", client: null });
+    // A Site rendering a page calls Core with its own User-Agent and no forwarding header.
+    vi.stubEnv("TRUST_PROXY", "1");
     await dispatchPhisAddonRequest(new NextRequest("http://localhost/api/addons/acme/days/day", { method: "GET",
-      headers: { "x-phis-site-key": "days", "x-forwarded-for": "203.0.113.9" } }), "api", { scope: "acme", name: "days", path: ["day"] });
-    expect(state.seen.at(-1)).toMatchObject({ kind: "request", clientIp: null });
+      headers: { "x-phis-site-key": "days", "user-agent": "Next.js Site" } }), "api", { scope: "acme", name: "days", path: ["day"] });
+    expect(state.seen.at(-1)).toMatchObject({ kind: "request", client: null });
   });
 });

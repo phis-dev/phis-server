@@ -2,7 +2,7 @@ import { describe, expect, it } from "vitest";
 
 import { PHIS_CORE_CAPABILITIES } from "@phis/contracts/addon";
 
-import { validatePhisAddonManifest } from "./manifest.ts";
+import { digestPhisAddonManifest, validatePhisAddonManifest } from "./manifest.ts";
 
 /** What an Add-on reads of a person through users:v1, which Core holds every road to. */
 
@@ -56,5 +56,26 @@ describe("users in a manifest", () => {
   it("keeps the background a part of the fields", () => {
     expect(issuesOf({ fields: ["name"], background: ["name", "address"] }))
       .toEqual(["users.background names address, which users.fields does not list."]);
+  });
+});
+
+describe("requestContext in a manifest", () => {
+  const issuesOfContext = (requestContext: unknown) => validatePhisAddonManifest(manifest({ requestContext }, [])).issues;
+
+  it("admits the known fields, once each, or none", () => {
+    expect(issuesOfContext(["ip", "userAgent", "platform", "languages"])).toEqual([]);
+    expect(issuesOfContext([])).toEqual([]);
+  });
+
+  it("refuses an unknown field, a duplicate and a non-array", () => {
+    expect(issuesOfContext(["ip", "cookie"])).toEqual(["requestContext[1] must be one of ip, userAgent, platform, languages."]);
+    expect(issuesOfContext(["ip", "ip"])).toEqual(['requestContext contains duplicate "ip".']);
+    expect(issuesOfContext("ip")).toEqual(["requestContext must be an array of ip, userAgent, platform, languages when it is stated at all."]);
+  });
+
+  it("changes the manifest digest", () => {
+    const without = validatePhisAddonManifest(manifest({}, []));
+    const withContext = validatePhisAddonManifest(manifest({ requestContext: ["ip"] }, []));
+    expect(digestPhisAddonManifest(withContext.manifest!)).not.toBe(digestPhisAddonManifest(without.manifest!));
   });
 });

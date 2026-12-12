@@ -142,7 +142,7 @@ from `phis site config systemd`: the reverse proxy is the intended entry point, 
 number is that many. The client address is counted from the right of `X-Forwarded-For`, skipping our own
 hops; with no trusted proxy nothing is read from the headers. `readPhiClientIp`
 (`src/lib/helpers/request.ts`) answers it for the rate limit, the address recorded at login, and the form
-abuse log.
+abuse log, and for the client an Add-on may ask for (SERVER_ADDONS.md, "Request context").
 
 - Behind the shipped nginx profile: `true`.
 - Behind a CDN in front of that nginx: `2`.

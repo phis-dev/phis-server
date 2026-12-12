@@ -424,6 +424,8 @@ export async function checkAddons(root: string) {
       serviceProviders: manifest.serviceProviders.map(
         (provider) => `${provider.serviceKind}:${provider.providerKey}`,
       ),
+      // What the Add-on learns about the client of a request; the Site's admin sees the same list.
+      requestContext: manifest.requestContext ?? [],
     })),
   };
 }

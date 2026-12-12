@@ -129,6 +129,12 @@ describe("queries that run with the Add-on's own authority, as the operator is t
     expect(parsed.warnings?.map((warning) => warning.query)).toEqual(["retire"]);
   });
 
+  it("names what the Add-on asks to learn of a request's client at check", async () => {
+    const root = await phiRoot();
+    await installAddon(root, new Map([["artifact", await artifact(root, { ...manifest("1.0.0", [refill]), requestContext: ["userAgent"] })]]));
+    expect((await checkAddons(root)).addons.map((addon) => addon.requestContext)).toEqual([["userAgent"]]);
+  });
+
   it("says the whole list for the new build at upgrade, and nothing where there is nothing", async () => {
     const root = await phiRoot();
     await installAddon(root, new Map([["artifact", await artifact(root, manifest("1.0.0", [refill]))]]));
