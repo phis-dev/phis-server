@@ -14,6 +14,7 @@ import {
   PHIS_SITE_ADDRESS_DEFAULT_FLAGS,
   PHIS_SITE_ADDRESS_FLAG_HANDED_OUT,
   PHIS_SITE_ADDRESS_RETIRED_FLAGS,
+  PHIS_SITE_ADDRESS_VERSIONED_FLAGS,
   type PhisUsersAccessOperationValue,
   type PhisUsersAccessRoadValue,
 } from "@/lib/constants/users";
@@ -226,14 +227,14 @@ export async function readPhisSiteAddressesByIds(input: {
 
 /**
  * Text compared as Core stores it: trimmed, and empty as null where the field may be empty. The person's wish
- * for billing documents on paper is part of what an entry says (`$11`, the flags asked for): an entry that
+ * for billing documents on paper and the contact purpose are part of what an entry says (`$13`, the flags asked for): an entry that
  * differs only in it is another version, never the same one.
  */
 const ADDRESS_EQUAL_SQL = `a.name = $3 AND a.line1 = $4 AND a.city = $5 AND a.country = $6
   AND a.company_name IS NOT DISTINCT FROM $7 AND a.line2 IS NOT DISTINCT FROM $8
   AND a.postal_code IS NOT DISTINCT FROM $9 AND a.region IS NOT DISTINCT FROM $10
   AND a.email IS NOT DISTINCT FROM $11 AND a.phone IS NOT DISTINCT FROM $12
-  AND (a.flags & ${PhisSiteAddressFlags.PaperDocuments}) = ($13::int & ${PhisSiteAddressFlags.PaperDocuments})`;
+  AND (a.flags & ${PHIS_SITE_ADDRESS_VERSIONED_FLAGS}) = ($13::int & ${PHIS_SITE_ADDRESS_VERSIONED_FLAGS})`;
 
 /**
  * Writes an address into the Site's book (`users:v1` `createAddress`); the caller has checked who may
