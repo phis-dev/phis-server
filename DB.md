@@ -1678,6 +1678,35 @@ Contract:
 - Both composite keys carry `site_id`, so a member without a matching Site membership, or a cross-Site
   membership, is unrepresentable.
 - Changing a user's effective membership increments that user's `user_site_memberships.authorization_revision`.
+- `source_connection_key` `'local'` is a write of the Site's group administration or of an Add-on's
+  `groups:v1` writer; `'nested'` is reserved for Core: a row an edge in `site_group_edges` implies, with
+  `source_binding_or_assertion_key` `group:<member group id>`, `source_provider_id` the provider of the row it
+  was derived from, `membership_flags` the edge's level and `valid_until` the latest of the rows it was
+  derived from (NULL when any is NULL). Core rewrites these rows whenever a membership, an edge or a
+  retirement changes; nothing else writes them.
+
+### `phis.site_group_edges`
+
+- `id SERIAL PRIMARY KEY`
+- `site_id SMALLINT NOT NULL`
+- `group_id INT NOT NULL` (A, the group that gains members)
+- `member_group_id INT NOT NULL` (B, the member group)
+- `provider_id VARCHAR(255) NOT NULL` (CHECK: namespaced id; Core or the Add-on owning both groups)
+- `membership_flags SMALLINT NOT NULL` (CHECK `IN (1, 3, 7)`: Member, Author, Editor)
+- `created_by_user_id INT NULL REFERENCES phis.user_accounts(id) ON DELETE SET NULL`
+- `created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()`
+- `updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()`
+- `FOREIGN KEY (group_id, site_id)` and `FOREIGN KEY (member_group_id, site_id)` to `site_groups (id, site_id)`, both cascading
+- `CHECK (group_id <> member_group_id)`, `UNIQUE (site_id, group_id, member_group_id)`
+- index on `(site_id, member_group_id)`
+
+Contract:
+- One row reads "B is a member of A": every member of B holds the edge's level in A. The graph is directed,
+  acyclic, at most three edges deep, a group a member of at most eight groups, and a group has at most
+  10 000 member groups; Core checks all four at the write, under an advisory lock on the Site's nesting.
+- Effective membership stays flat: the rows an edge implies are written into `site_group_members`
+  (`'nested'`), and no read path walks this table. A retired group relays nothing, and its edges stay.
+- The contract is [GROUPS_AND_STORAGE.md](./GROUPS_AND_STORAGE.md#nested-groups).
 
 ### `phis.directory_connections`, `phis.directory_user_bindings`, `phis.directory_group_bindings`
 

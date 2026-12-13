@@ -130,8 +130,8 @@ before 0.12. A Team's Manager also invites people by address ([AUTHORIZATION.md]
 
 ### Groups are flat, deliberately
 
-A group has members; it has no parent and no children. Nesting exists in Directories and is resolved
-before Core sees it: a Provider or the reconciliation service flattens it under explicit depth,
+Effective membership is flat: a group's effective members are rows, and the read path never walks a
+graph. Directories resolve their own nesting before Core sees it: a Provider or the reconciliation service flattens it under explicit depth,
 entry-count, cycle, and timeout limits, and Core stores the resulting effective assertions. Provenance
 survives that flattening -- `source_binding_or_assertion_key` names the group a membership actually came
 from, so "member through Dev-Team-Zurich" stays answerable while the stored row hangs on the outer group.
@@ -155,9 +155,60 @@ what would be expensive:
 - the effective membership stays flat and materialized whoever resolves it, so the read path is
   unaffected either way.
 
-Core stores no group edges until a case needs them -- local nesting, or a connector that should hand
-over edges instead of finished memberships. An edge table nobody writes to only ages against the code
-that will eventually need it.
+That shape is now built for local nesting (below); Directory-provided edges are still out.
+
+### Nested groups
+
+Since 0.14.x (owner, 2026-12-13) a group may be a member of another: `site_group_edges` holds one row per
+edge, `groupId` (A, the group that gains members) and `memberGroupId` (B). Every member of B holds the
+edge's level in A -- Member, Author or Editor, never Manager, and never the member's own level in B. A
+policy on A's key therefore reaches the members of every group nested into it, and a group made later needs
+only its own edge, not a policy edit. Nothing is called a parent.
+
+**Who writes which edge.**
+
+```text
+writer                         A (gains members)                         B (member group)
+Maintainer | Admin             a Core group in service, no Team          any group in service, any provider and
+(/api/site/groups/nesting)                                               kind (a Team too)
+an Add-on (groups:v1 nest)     its own group in service: a runtime       its own group in service
+                               group, or a declared group stating
+                               `nest`, at most at `nest.maxLevel`
+```
+
+A Team is never A: a Team's rights reach its direct members only, and its ladder grants count only rows of
+its own provider. Nobody writes an edge into an Add-on's group but that Add-on, and a group's Manager writes
+none -- they would reach people outside their `contacts`. An edge is kept by the provider that wrote it; an
+Add-on's edges are listed in administration and not editable there.
+
+**Limits**, checked at the write under an exclusive advisory lock per Site (409s on the route): no cycle
+(`nesting_cycle`), at most three edges on any chain through the new edge (`nesting_too_deep`), a group a member
+of at most eight groups and a group with at most 10 000 member groups (`nesting_fan_out`). A retired group, a
+Team as A, or an A that is not Core's answer `nesting_refused`.
+
+**Materialized.** What an edge implies is written into `site_group_members` as rows of their own:
+`source_connection_key` `'nested'` (reserved for Core), binding `group:<B>`, `membership_flags` the edge's level,
+`valid_until` the latest of the rows it came from (NULL when any is NULL, so expiry needs no recompute), and
+`source_provider_id` the provider of the row it came from -- B's own provider for a direct row, and further up
+a chain the provider the membership started at. So an Add-on that goes away drops every row its groups
+relayed, however far up a Core group sits, through the provider filter every claim read already applies.
+Core rewrites a person's derived rows on the write path (`recomputePhiNestedMemberships`): when one of their
+memberships is set or removed, when an edge is written, rewritten or removed (everybody B reaches), and when a
+group is retired or put back (everybody it reaches). It walks upward from the person's valid direct rows,
+only through groups in service, so a retired group relays nothing and takes nothing relayed; its edges stay
+and come back with it. Whoever's rows changed has their `authorization_revision` moved. Every membership and
+retirement write takes the nesting lock shared, so a recompute sees one graph; the people's Site
+memberships are locked in id order, so two writes for one person serialize. Removing somebody's direct row in
+A leaves the rows they hold in A through B.
+
+**Reach, not acquaintance.** An edge grants reach -- claims, an Add-on's rows at the edge's level, the group's
+Space, threads the group takes part in. It never makes anybody a colleague. The "who may see whom" readers
+count direct rows only, on both sides: the roster a member reads (`GET /api/site/groups?groupId=` lists the
+direct members, and only to somebody who is in the group directly), `?scope=mine` (the groups one is in
+directly), `groups:v1` `members` and `user`, the candidates' `contacts` scope and the `member` marker, and the
+staff selection and author disclosure in threads. Administration -- Maintainer, Admin, the group's Manager,
+and whoever its members are delegated to -- reads every row, a derived one with `via: { groupId, name }`, the
+immediate member group; the nesting route explains a longer path. A group's `memberCount` counts people.
 
 ### Groups an Add-on brings
 
@@ -551,6 +602,18 @@ A Manager admits existing Site users only. Every member needs a matching `user_s
 Team's Manager admits Staff accounts only; somebody who is not Staff yet reaches a Team by invitation, whose
 acceptance becomes a request the Site's Maintainer or Admin decides ([AUTHORIZATION.md](./AUTHORIZATION.md),
 "Team invitations").
+
+**Who writes an Add-on group's members.** The Site's group administration writes the members of a group
+when the group is Core's own, when it is a group an Add-on's manifest declares (`groups` -- the Site's to fill,
+as it always said), or when it is one of the groups an Add-on makes at runtime and the manifest says
+`groupWriter.members: "site"` -- and for an Add-on's group only while the Add-on is available on the Site
+(owner, 2026-12-13). There, besides Maintainer, Admin and the group's Manager, whoever meets the manifest's
+`groupWriter.requires` (a Shop Manager for the Shop's groups) administers the members, at any level, as the
+Add-on's writer could; members only -- the name, the flags and retirement are not delegated, and their
+candidate search is the `contacts` scope. A delegated write carries the group's own provider and connection
+`'local'`, the very row `addMember` wrote, so nothing written before needs moving. With `members: "site"` the
+Add-on's `addMember` and `removeMember` refuse: one membership has one writer. Every other group of an Add-on
+is read here, `can.members` is false and a write answers `409 membership_refused` naming its provider.
 
 An Add-on's own Company group (a vendor firm the Marketplace made) is administered through `groups:v1`
 under the manifest's `groupWriter.requires`, and additionally by that group's Manager: a vendor's contact

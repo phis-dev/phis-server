@@ -8,6 +8,12 @@ import { readAvailablePhisProviderIds } from "@/lib/addons/capability-snapshot";
 import type { PhiGroupProviderId, PhiViewerGroupClaim } from "@/lib/authorization";
 import { userDisplayNameSql } from "@/db/user-profiles";
 import { bumpPhiAuthorizationRevision, listPhiTeamMemberUserIds } from "@/db/ladder-grants.mts";
+import {
+  PHI_NESTED_CONNECTION_KEY,
+  lockPhiGroupNesting,
+  recomputePhiNestedMemberships,
+  refreshPhiNestingForGroups,
+} from "@/db/site-group-nesting.mts";
 import { getPool, withTransaction, withTransactionOn } from "@/lib/db";
 import {
   PHI_CORE_GROUP_PROVIDER_ID,
@@ -71,6 +77,8 @@ export type SiteGroupListFilter = {
   includeRetired?: boolean;
   /** Only the groups with these identities -- the claims of one actor, for "the groups I am in". */
   identities?: readonly { providerId: string; key: string }[];
+  /** Only these groups, by id -- the ones an actor is in directly (`listDirectSiteGroupIdsForUser`). */
+  groupIds?: readonly number[];
 };
 
 /*
@@ -81,12 +89,14 @@ function siteGroupListWhere(siteId: number, filter: SiteGroupListFilter | undefi
   const identities = filter?.identities;
   return {
     where: `g.site_id = $1 AND ($2 OR g.retired_at IS NULL)
-       AND ($3::text[] IS NULL OR (g.provider_id, g.key) IN (SELECT * FROM unnest($3::text[], $4::text[])))`,
+       AND ($3::text[] IS NULL OR (g.provider_id, g.key) IN (SELECT * FROM unnest($3::text[], $4::text[])))
+       AND ($5::int[] IS NULL OR g.id = ANY($5::int[]))`,
     params: [
       siteId,
       filter?.includeRetired === true,
       identities ? identities.map((identity) => identity.providerId) : null,
       identities ? identities.map((identity) => identity.key) : null,
+      filter?.groupIds ? [...filter.groupIds] : null,
     ] as unknown[],
   };
 }
@@ -109,12 +119,13 @@ export async function listSiteGroups(
   if (page) params.push(page.pageSize, (page.page - 1) * page.pageSize);
   const { rows } = await getPool().query<SiteGroupRow & { member_count: number | string }>(
     `SELECT g.id, g.site_id, g.provider_id, g.key, g.name, g.kind, g.flags, g.retired_at,
-            (SELECT COUNT(*) FROM phis.site_group_members m
+            -- People, not rows: one person may hold several rows (a direct one, one per nested group).
+            (SELECT COUNT(DISTINCT m.user_id) FROM phis.site_group_members m
               WHERE m.group_id = g.id AND m.site_id = g.site_id) AS member_count
      FROM phis.site_groups g
      WHERE ${where}
      ORDER BY g.retired_at IS NOT NULL, LOWER(g.name), g.id
-     ${page ? "LIMIT $5 OFFSET $6" : ""}`,
+     ${page ? "LIMIT $6 OFFSET $7" : ""}`,
     params,
   );
   return rows.map((row) => ({ ...mapGroup(row), memberCount: Number(row.member_count) }));
@@ -165,7 +176,30 @@ export type SiteGroupMemberRecord = {
   sourceConnectionKey: string;
   validUntil: string | null;
   createdAt: string;
+  /**
+   * Where a row an edge implies (`sourceConnectionKey` `'nested'`) came from: the member group it was
+   * derived through, the immediate one -- administration walks the edges to explain a longer path. Null for
+   * a direct row.
+   */
+  via: { groupId: number; name: string } | null;
 };
+
+/**
+ * Whether a membership row is direct -- written by somebody, not implied by an edge. The "who may see whom"
+ * readers count only these on both sides: an edge grants reach, never acquaintance (owner, 2026-12-13).
+ */
+export function phiDirectGroupMemberSql(memberRef: string) {
+  return `${memberRef}.source_connection_key <> '${PHI_NESTED_CONNECTION_KEY}'`;
+}
+
+/** The member group a `'nested'` row names in its binding (`group:<id>`), joined for its name. */
+function viaJoinSql(memberRef: string) {
+  return `LEFT JOIN phis.site_groups via
+       ON ${memberRef}.source_connection_key = '${PHI_NESTED_CONNECTION_KEY}'
+      AND via.site_id = ${memberRef}.site_id
+      AND via.id = CASE WHEN ${memberRef}.source_binding_or_assertion_key ~ '^group:[0-9]+$'
+                        THEN SUBSTRING(${memberRef}.source_binding_or_assertion_key FROM 7)::int END`;
+}
 
 /**
  * The members of one group, as administration needs to see them.
@@ -196,7 +230,12 @@ export function projectSiteGroupMemberForMember(
 export async function listSiteGroupMembers(
   siteId: number,
   groupId: number,
-  options?: { page?: SiteGroupListPage },
+  /**
+   * `direct`: only rows somebody wrote, none an edge implies -- what a member sees of the others, and what
+   * `groups:v1` `members` answers. Administration reads every row, with `via` saying where a derived one
+   * came from.
+   */
+  options?: { page?: SiteGroupListPage; direct?: boolean },
 ) {
   const page = options?.page;
   const { rows } = await getPool().query<{
@@ -204,14 +243,17 @@ export async function listSiteGroupMembers(
     company_name: string | null;
     membership_flags: number; source_provider_id: string; source_connection_key: string;
     valid_until: Date | string | null; created_at: Date | string;
+    via_group_id: number | null; via_name: string | null;
   }>(
     `SELECT m.user_id,
             ${userDisplayNameSql("up")} AS display_name,
             email.email_normalized,
             up.company_name,
             m.membership_flags, m.source_provider_id, m.source_connection_key,
-            m.valid_until, m.created_at
+            m.valid_until, m.created_at,
+            via.id AS via_group_id, via.name AS via_name
      FROM phis.site_group_members m
+     ${viaJoinSql("m")}
      LEFT JOIN phis.user_profiles up ON up.user_id = m.user_id
      LEFT JOIN LATERAL (
        SELECT candidate.email_normalized
@@ -221,6 +263,7 @@ export async function listSiteGroupMembers(
        LIMIT 1
      ) email ON TRUE
      WHERE m.site_id = $1 AND m.group_id = $2
+       ${options?.direct === true ? `AND ${phiDirectGroupMemberSql("m")}` : ""}
      ORDER BY m.membership_flags DESC,
               LOWER(COALESCE(${userDisplayNameSql("up")}, '')),
               m.user_id
@@ -237,6 +280,7 @@ export async function listSiteGroupMembers(
     sourceConnectionKey: row.source_connection_key,
     validUntil: row.valid_until == null ? null : new Date(row.valid_until).toISOString(),
     createdAt: new Date(row.created_at).toISOString(),
+    via: row.via_group_id == null ? null : { groupId: row.via_group_id, name: row.via_name ?? `#${row.via_group_id}` },
   }));
 }
 
@@ -273,6 +317,8 @@ export async function findFirstSharedSiteGroupMember(
      FROM UNNEST($2::int[]) WITH ORDINALITY AS wanted(group_id, position)
      JOIN phis.site_group_members m
        ON m.site_id = $1 AND m.group_id = wanted.group_id AND m.user_id = $3
+      -- A colleague is somebody in the group directly; an edge grants reach, not acquaintance.
+      AND ${phiDirectGroupMemberSql("m")}
      LEFT JOIN phis.user_profiles up ON up.user_id = m.user_id
      LEFT JOIN LATERAL (
        SELECT candidate.email_normalized
@@ -301,17 +347,37 @@ export async function findFirstSharedSiteGroupMember(
       sourceConnectionKey: row.source_connection_key,
       validUntil: row.valid_until == null ? null : new Date(row.valid_until).toISOString(),
       createdAt: new Date(row.created_at).toISOString(),
+      via: null,
     },
   };
 }
 
-/** How many members a group has, for a list that shows one page of them. */
-export async function countSiteGroupMembers(siteId: number, groupId: number) {
+/** How many membership rows the same list has (`direct` as there), for a list that shows one page of them. */
+export async function countSiteGroupMembers(siteId: number, groupId: number, options?: { direct?: boolean }) {
   const { rows } = await getPool().query<{ total: number | string }>(
-    `SELECT COUNT(*) AS total FROM phis.site_group_members WHERE site_id = $1 AND group_id = $2`,
+    `SELECT COUNT(*) AS total FROM phis.site_group_members m WHERE m.site_id = $1 AND m.group_id = $2
+       ${options?.direct === true ? `AND ${phiDirectGroupMemberSql("m")}` : ""}`,
     [siteId, groupId],
   );
   return Number(rows[0]?.total ?? 0);
+}
+
+/**
+ * The groups in service in which this person holds a valid direct row -- the groups they are *in*, as
+ * colleagues count it, as opposed to every group whose claim they hold (`listSiteGroupsForUser`), which an
+ * edge also gives.
+ */
+export async function listDirectSiteGroupIdsForUser(siteId: number, userId: number): Promise<ReadonlySet<number>> {
+  const { rows } = await getPool().query<{ group_id: number }>(
+    `SELECT DISTINCT m.group_id
+     FROM phis.site_group_members m
+     JOIN phis.site_groups g ON g.id = m.group_id AND g.site_id = m.site_id
+     WHERE m.site_id = $1 AND m.user_id = $2 AND ${phiDirectGroupMemberSql("m")}
+       AND g.retired_at IS NULL
+       AND (m.valid_until IS NULL OR m.valid_until > NOW())`,
+    [siteId, userId],
+  );
+  return new Set(rows.map((row) => row.group_id));
 }
 
 /**
@@ -513,6 +579,8 @@ export async function setLocalSiteGroupMembership(input: {
   const flags = normalizePhiGroupMembershipFlags(input.membershipFlags);
   // Inside the caller's transaction where one is given (an accepted invitation joins with its claim).
   return withTransactionOn(db, async (client) => {
+    // Shared: an edge write takes it exclusively, so the recompute below sees one graph.
+    await lockPhiGroupNesting(client, input.siteId, "shared");
     const before = await readEffectiveGroupFlagsWithDb(client, input.siteId, input.userId);
     const bindingKey = `local:${input.groupId}:${input.userId}`;
     const result = await client.query(
@@ -539,6 +607,8 @@ export async function setLocalSiteGroupMembership(input: {
         "Local group not found, retired, or the person is not a member of this Site.",
       );
     }
+    // What the person's groups relay through edges follows; the claim comparison below bumps for both.
+    await recomputePhiNestedMemberships(client, input.siteId, [input.userId], { bump: false });
     const after = await readEffectiveGroupFlagsWithDb(client, input.siteId, input.userId);
     if (JSON.stringify(before) !== JSON.stringify(after)) {
       // A Team's Core roles come and go with its membership, and a factor policy scoped to them may reach
@@ -556,16 +626,20 @@ export async function removeLocalSiteGroupMembership(input: {
   providerId?: string;
 }): Promise<SiteGroupMembershipWriteResult> {
   return withTransaction(async (client) => {
+    await lockPhiGroupNesting(client, input.siteId, "shared");
     const before = await readEffectiveGroupFlagsWithDb(client, input.siteId, input.userId);
     await client.query(
       `DELETE FROM phis.site_group_members m USING phis.site_groups g
        WHERE m.group_id = g.id AND g.site_id = $1 AND g.id = $2 AND m.user_id = $3
-         AND m.source_provider_id = $4`,
+         -- What a local write wrote, and nothing a Directory or another connection asserts.
+         AND m.source_provider_id = $4 AND m.source_connection_key = 'local'`,
       [
         input.siteId, input.groupId, input.userId,
         input.providerId ?? PHI_CORE_GROUP_PROVIDER_ID,
       ],
     );
+    // Rows the person holds in this group through an edge stay: they follow the member group, not this write.
+    await recomputePhiNestedMemberships(client, input.siteId, [input.userId], { bump: false });
     const after = await readEffectiveGroupFlagsWithDb(client, input.siteId, input.userId);
     if (JSON.stringify(before) !== JSON.stringify(after)) {
       // A Team's Core roles come and go with its membership, and a factor policy scoped to them may reach
@@ -597,6 +671,7 @@ export async function setSiteGroupRetirement(input: {
   retired: boolean;
 }) {
   return withTransaction(async (client) => {
+    await lockPhiGroupNesting(client, input.siteId, "shared");
     const { rows } = await client.query<SiteGroupRow>(
       `UPDATE phis.site_groups
        SET retired_at = CASE WHEN $3 THEN NOW() ELSE NULL END, updated_at = NOW()
@@ -614,6 +689,11 @@ export async function setSiteGroupRetirement(input: {
       userIds: await listPhiTeamMemberUserIds(client, input.siteId, input.groupId),
       sessions: true,
     });
+    /*
+     * A retired group relays nothing and takes nothing relayed, and one put back in service does both again:
+     * the derived rows of everybody it reaches are rewritten, and whoever's changed is bumped.
+     */
+    await refreshPhiNestingForGroups(client, input.siteId, [input.groupId]);
     return mapGroup(rows[0]!);
   });
 }

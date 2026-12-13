@@ -62,6 +62,7 @@ import {
   supportTicketReachSql,
   SUPPORT_WORKING_QUEUE_LEVEL,
 } from "@/lib/support-reach";
+import { PHI_NESTED_CONNECTION_KEY } from "@/db/site-group-nesting.mts";
 
 type DbQueryable = Pick<PoolClient, "query">;
 
@@ -414,6 +415,9 @@ async function assertUsersReachable(
      WHERE mine.site_id = $1
        AND mine.user_id = $2
        AND theirs.user_id = ANY($3::int[])
+       -- Sharing a group means being in it directly on both sides: an edge grants reach, not acquaintance.
+       AND mine.source_connection_key <> '${PHI_NESTED_CONNECTION_KEY}'
+       AND theirs.source_connection_key <> '${PHI_NESTED_CONNECTION_KEY}'
        AND (mine.valid_until IS NULL OR mine.valid_until > NOW())
        AND (theirs.valid_until IS NULL OR theirs.valid_until > NOW())`,
     [siteId, actorId, userIds],
@@ -1948,6 +1952,8 @@ export async function listThreadCandidates(siteId: number, userId: number) {
      LEFT JOIN phis.site_group_members member
        ON member.user_id = account.id
       AND member.site_id = claim.site_id
+      -- Colleagues are direct members on both sides (owner, 2026-12-13).
+      AND member.source_connection_key <> '${PHI_NESTED_CONNECTION_KEY}'
       AND (member.valid_until IS NULL OR member.valid_until > NOW())
      LEFT JOIN phis.site_groups grp
        ON grp.id = member.group_id
@@ -1966,6 +1972,7 @@ export async function listThreadCandidates(siteId: number, userId: number) {
              AND shared.user_id = $2
              AND shared.site_id = claim.site_id
              AND shared_group.retired_at IS NULL
+             AND shared.source_connection_key <> '${PHI_NESTED_CONNECTION_KEY}'
              AND (shared.valid_until IS NULL OR shared.valid_until > NOW())
          )
        )

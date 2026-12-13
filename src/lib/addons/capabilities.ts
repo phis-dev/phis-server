@@ -564,7 +564,7 @@ export function buildPhisAddonCapabilities(input: {
       siteId,
       actorUserId: input.actorUserId,
       groupWriter: input.manifest.groupWriter ?? null,
-      declaredGroupKeys: (input.manifest.groups ?? []).map((group) => group.key),
+      declaredGroups: input.manifest.groups ?? [],
       meets,
     });
   }

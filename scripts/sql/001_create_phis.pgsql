@@ -238,6 +238,45 @@ CREATE INDEX IF NOT EXISTS site_group_members_site_user_idx
 CREATE INDEX IF NOT EXISTS site_group_members_effective_idx
   ON phis.site_group_members (site_id, group_id, user_id, valid_until);
 
+-- One group nested into another: every member of `member_group_id` (B) is a member of `group_id` (A) at
+-- `membership_flags`, the edge's own level and never the member's level in B -- at most Editor, because an
+-- edge hands out reach and never the Manager level that administers people. The relation is directed and
+-- works upward; nothing here is called a parent. Effective membership stays flat: Core writes what an edge
+-- implies into `site_group_members` as rows of its own (`source_connection_key` 'nested', binding
+-- `group:<B>`) whenever a membership, an edge or a retirement changes, and the read path never walks this
+-- table. `provider_id` is who wrote the edge: Core, or the Add-on that owns both groups. Edges outlive
+-- retirement as memberships do, so a group put back in service brings its nesting back.
+-- See GROUPS_AND_STORAGE.md, "Nested groups" (owner, 2026-12-13).
+CREATE TABLE IF NOT EXISTS phis.site_group_edges (
+  id SERIAL PRIMARY KEY,
+  site_id SMALLINT NOT NULL,
+  group_id INT NOT NULL,
+  member_group_id INT NOT NULL,
+  provider_id VARCHAR(255) NOT NULL,
+  membership_flags SMALLINT NOT NULL,
+  created_by_user_id INT NULL REFERENCES phis.user_accounts(id) ON DELETE SET NULL,
+  created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+  updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+  CONSTRAINT site_group_edges_group_site_fk
+    FOREIGN KEY (group_id, site_id)
+    REFERENCES phis.site_groups (id, site_id)
+    ON DELETE CASCADE,
+  CONSTRAINT site_group_edges_member_group_site_fk
+    FOREIGN KEY (member_group_id, site_id)
+    REFERENCES phis.site_groups (id, site_id)
+    ON DELETE CASCADE,
+  CONSTRAINT site_group_edges_provider_id_check
+    CHECK (provider_id ~ '^@[^/]+/[^/]+(?:/[^/]+)*$'),
+  -- Member, Author, Editor: never Manager.
+  CONSTRAINT site_group_edges_flags_check CHECK (membership_flags IN (1, 3, 7)),
+  CONSTRAINT site_group_edges_not_self_check CHECK (group_id <> member_group_id),
+  CONSTRAINT site_group_edges_unique UNIQUE (site_id, group_id, member_group_id)
+);
+
+-- The upward walk: which groups a group is a member of.
+CREATE INDEX IF NOT EXISTS site_group_edges_member_idx
+  ON phis.site_group_edges (site_id, member_group_id);
+
 -- What one person holds on one ladder of one Site: a level (Member 1, Author 3, Editor 7, Manager 15) and
 -- duty bits beside it (`PhiLadderGrant`, AUTHORIZATION.md, "Levels and duties").
 --

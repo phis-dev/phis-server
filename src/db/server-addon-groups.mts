@@ -2,6 +2,7 @@ import type { Pool, PoolClient } from "pg";
 
 import { phiSiteGroupInitialFlags } from "../lib/constants/site-groups.ts";
 import type { PhisAddonGroupDescriptor } from "../lib/addons/contract.ts";
+import { refreshPhiNestingForGroups, withPhiNestingTransaction } from "./site-group-nesting.mts";
 
 /**
  * The groups an Add-on declared, on one Site.
@@ -26,6 +27,23 @@ export type PhisAddonGroupAction = {
 };
 
 export async function ensurePhisAddonSiteGroups(
+  db: Queryable,
+  input: { addonId: string; siteId: number; declared: PhisAddonGroupDescriptor[] },
+): Promise<PhisAddonGroupAction[]> {
+  /*
+   * One transaction, because a group that comes back from retirement relays its members through its edges
+   * again and gives its members their claim back: their derived rows and revisions move with it, or not at
+   * all.
+   */
+  return withPhiNestingTransaction(db, async (client) => {
+    const actions = await upsertPhisAddonSiteGroups(client, input);
+    const restored = actions.filter((action) => action.action === "restored").map((action) => action.groupId);
+    await refreshPhiNestingForGroups(client, input.siteId, restored, { bumpAll: true });
+    return actions;
+  });
+}
+
+async function upsertPhisAddonSiteGroups(
   db: Queryable,
   input: { addonId: string; siteId: number; declared: PhisAddonGroupDescriptor[] },
 ): Promise<PhisAddonGroupAction[]> {
@@ -89,18 +107,27 @@ export async function createPhisAddonSiteGroup(
   return action!;
 }
 
-/** Retires one of an Add-on's own groups. Not deleting: a key that came back would inherit policies. */
+/**
+ * Retires one of an Add-on's own groups. Not deleting: a key that came back would inherit policies.
+ *
+ * Its members lose its claim and it stops relaying through its edges, so their derived rows are rewritten
+ * and their revisions move in the same transaction -- the Add-on paths bumped nobody before (owner,
+ * 2026-12-13). The edges stay: retiring does not unnest, and the group brings its nesting back with it.
+ */
 export async function retirePhisAddonSiteGroup(
   db: Queryable,
   input: { addonId: string; siteId: number; groupId: number },
 ) {
-  const { rows } = await db.query<{ id: number }>(
-    `UPDATE phis.site_groups SET retired_at = NOW(), updated_at = NOW()
-      WHERE provider_id = $1 AND site_id = $2 AND id = $3 AND retired_at IS NULL
-     RETURNING id`,
-    [input.addonId, input.siteId, input.groupId],
-  );
-  return rows.length > 0;
+  return withPhiNestingTransaction(db, async (client) => {
+    const { rows } = await client.query<{ id: number }>(
+      `UPDATE phis.site_groups SET retired_at = NOW(), updated_at = NOW()
+        WHERE provider_id = $1 AND site_id = $2 AND id = $3 AND retired_at IS NULL
+       RETURNING id`,
+      [input.addonId, input.siteId, input.groupId],
+    );
+    await refreshPhiNestingForGroups(client, input.siteId, rows.map((row) => row.id), { bumpAll: true });
+    return rows.length > 0;
+  });
 }
 
 /** Whether a group is this Add-on's to administer at all. Every writer asks before it writes. */
@@ -121,17 +148,31 @@ export async function retirePhisAddonSiteGroups(
   db: Queryable,
   input: { addonId: string; siteId?: number },
 ): Promise<PhisAddonGroupAction[]> {
-  const { rows } = await db.query<{ id: number; key: string }>(
+  // As one group: the members' derived rows and revisions move with the retirement.
+  return withPhiNestingTransaction(db, async (client) => {
+    const actions = await retireAllPhisAddonSiteGroups(client, input);
+    const bySite = new Map<number, number[]>();
+    for (const action of actions) bySite.set(action.siteId, [...bySite.get(action.siteId) ?? [], action.groupId]);
+    for (const [siteId, groupIds] of bySite) await refreshPhiNestingForGroups(client, siteId, groupIds, { bumpAll: true });
+    return actions.map(({ key, groupId, action }) => ({ key, groupId, action }));
+  });
+}
+
+async function retireAllPhisAddonSiteGroups(
+  db: Queryable,
+  input: { addonId: string; siteId?: number },
+) {
+  const { rows } = await db.query<{ id: number; key: string; site_id: number }>(
     input.siteId === undefined
       ? `UPDATE phis.site_groups SET retired_at = NOW(), updated_at = NOW()
           WHERE provider_id = $1 AND retired_at IS NULL
-         RETURNING id, key`
+         RETURNING id, key, site_id`
       : `UPDATE phis.site_groups SET retired_at = NOW(), updated_at = NOW()
           WHERE provider_id = $1 AND site_id = $2 AND retired_at IS NULL
-         RETURNING id, key`,
+         RETURNING id, key, site_id`,
     input.siteId === undefined ? [input.addonId] : [input.addonId, input.siteId],
   );
-  return rows.map((row) => ({ key: row.key, groupId: row.id, action: "retired" as const }));
+  return rows.map((row) => ({ key: row.key, groupId: row.id, siteId: row.site_id, action: "retired" as const }));
 }
 
 /** What one Add-on's groups are on one Site, for the capability that hands ids to a handler. */

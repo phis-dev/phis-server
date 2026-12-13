@@ -1739,11 +1739,21 @@ asked separately.
 method: it is what stops a row's owner id from becoming a lookup into a Site's whole user table. An
 Add-on renders "listed by" and learns nothing else.
 
+Sharing a group means being in it **directly** on both sides. A member through a nested group
+([GROUPS_AND_STORAGE.md](./GROUPS_AND_STORAGE.md#nested-groups)) reaches the group -- its claim, its rows,
+`myGroups()` lists it -- but `members` and `user` never name them and never answer them about others: an
+edge grants reach, not acquaintance (owner, 2026-12-13). `groups:v1` gains no roster from nesting.
+
 #### Groups an Add-on declares
 
 An Add-on may declare the groups it needs in its manifest's `groups`, by key and name, and Core creates
 them on every Site that asks for the Add-on. Who is in a declared group stays with whoever administers
-the Site: without a `groupWriter`, `groups:v1` only reads, so a package cannot hand out standing.
+the Site: `groups:v1` never writes one's members, so a package cannot hand out standing. The Site's group
+administration fills them as it fills Core's own -- Maintainer and Admin, the group's Manager, and where
+the manifest declares a `groupWriter`, whoever meets its `requires` (owner, 2026-12-13). A declared group
+stating `nest: { maxLevel }` (`"member"`, `"author"` or `"editor"`; a Company or a Project) also takes the
+Add-on's own groups as members through `nest`, at most at that level: the Shop collects every customer firm
+under one `customers` group, and a policy on that key reaches them all.
 
 The group lives in `phis.site_groups` beside Core's own, told apart by `provider_id`. That is what makes
 it work everywhere without a second mechanism -- the ladder, the membership projection and the Site's
@@ -1762,14 +1772,32 @@ way, and a re-enabled Add-on finds its members still there.
 The `groups` list in a manifest is for the groups a Site always has -- known when the manifest was
 written, created per Site when the Site asks for the Add-on; each states its `kind` (Company 2 or Project 3;
 an Add-on declares no Team). `groupWriter: { requires }` is for the other kind: one per vendor, per tenant,
-whose number and names nobody knew in advance. It adds four methods to `groups:v1`:
+whose number and names nobody knew in advance. It adds these methods to `groups:v1`:
 
 ```text
-create({ key, name, kind })              -> the group, made or already there (kind Company or Project)
-addMember({ groupId, userId, level })    -> boolean
-removeMember({ groupId, userId })        -> boolean
-retire({ groupId })                      -> boolean
+create({ key, name, kind })                    -> the group, made or already there (kind Company or Project)
+addMember({ groupId, userId, level })          -> boolean
+removeMember({ groupId, userId })              -> boolean
+retire({ groupId })                            -> boolean
+nest({ groupId, memberGroupId, level })        -> boolean  (level member | author | editor; an upsert)
+unnest({ groupId, memberGroupId })             -> boolean  (false where there was no edge)
+nesting()                                      -> [{ groupId, memberGroupId, level }], retired groups' included
 ```
+
+`groupWriter.members` says who writes the members of the groups the writer makes: `"addon"` (absent means
+it) through `addMember`/`removeMember`, or `"site"`: the Site's group administration, exactly as for a
+declared group, and then `addMember` and `removeMember` refuse -- one membership, one writer. The Add-on keeps
+`create`, `retire`, `nest` and `unnest`; with `"site"` it cannot choose the people it nests either (owner,
+2026-12-13).
+
+`nest` makes one of the Add-on's groups a member of another: every member of `memberGroupId` holds `level` in
+`groupId`, written by Core as rows of their own and rewritten whenever a membership, an edge or a retirement
+changes. Both groups are the Add-on's own and in service; into a declared group only where it states `nest`,
+up to its `maxLevel`. Refused with the graph's reason (`nesting_cycle`, `nesting_too_deep`, `nesting_fan_out`,
+`nesting_refused`) where an edge would close a cycle, make a chain longer than three edges, make a group a
+member of more than eight groups or give one more than 10 000 member groups. `retire` does not unnest: a
+retired group relays nothing, and its edges come back with it. See
+[GROUPS_AND_STORAGE.md](./GROUPS_AND_STORAGE.md#nested-groups).
 
 It is a **declaration** rather than a capability an Add-on simply has: the manifest is covered by a digest
 the running code cannot rewrite, so the author states who may cause a group and Core decides whether the
@@ -1796,7 +1824,8 @@ them.
 
 The groups the manifest declares are not the writer's. They are the ones a Site always has and its
 administrators fill, and the writer's `requires` may sit well below them: `create` refuses a declared
-key, and `addMember`, `removeMember` and `retire` refuse a declared group.
+key, and `addMember`, `removeMember` and `retire` refuse a declared group; `nest` takes one as `groupId` only
+where it states `nest`.
 
 Nothing else changes: it is `phis.site_groups` with a different provider, so the ladder, the membership
 projection and the Site's group administration all keep reading one table. Core already filters group

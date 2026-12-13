@@ -1,12 +1,23 @@
 import "server-only";
 
 import type {
+  PhisAddonGroupDescriptor,
   PhisAddonGroupWriterDescriptor,
+  PhisGroupEdgeLevel,
   PhisGroupsCapabilityV1,
   PhisUserProjection,
 } from "./contract.ts";
+import { PHIS_GROUP_EDGE_LEVELS } from "@phis/contracts/addon";
+import {
+  listPhiGroupEdges,
+  PhiGroupNestingError,
+  readPhiGroupEdgeFlags,
+  removePhiGroupEdge,
+  writePhiGroupEdge,
+} from "@/db/site-group-nesting.mts";
 import {
   findFirstSharedSiteGroupMember,
+  listDirectSiteGroupIdsForUser,
   listSiteGroupMembers,
   listSiteGroupsForUser,
   getSiteGroupById,
@@ -67,13 +78,20 @@ export function buildPhisAddonGroupsCapability(input: {
   actorUserId: number | null;
   /** Absent where the manifest declares no writer, and then every write below is refused. */
   groupWriter?: PhisAddonGroupWriterDescriptor | null;
-  /** The keys of the groups the manifest declares, which the writer leaves alone. */
-  declaredGroupKeys?: readonly string[];
+  /**
+   * The groups the manifest declares, which the writer leaves alone -- except that one stating `nest` takes
+   * the Add-on's own groups as members, up to its `maxLevel`.
+   */
+  declaredGroups?: readonly Pick<PhisAddonGroupDescriptor, "key" | "nest">[];
   /** Whether the actor meets a requirement on the Add-on's ladder (`groupWriter.requires` asks it). */
   meets: (requirement: PhisLevelRequirement) => Promise<boolean>;
 }): PhisGroupsCapabilityV1 {
   const { addonId, siteId, actorUserId } = input;
-  const declaredKeys = new Set(input.declaredGroupKeys ?? []);
+  const declaredKeys = new Set((input.declaredGroups ?? []).map((group) => group.key));
+  const declaredNest = new Map((input.declaredGroups ?? []).flatMap((group) =>
+    group.nest ? [[group.key, group.nest.maxLevel] as const] : []));
+  // Whether the manifest hands its groups' members to the Site (`groupWriter.members: "site"`).
+  const membersBySite = input.groupWriter?.members === "site";
 
   /**
    * Whether this caller may write groups at all.
@@ -122,8 +140,19 @@ export function buildPhisAddonGroupsCapability(input: {
     return actorUserId == null ? [] : listSiteGroupsForUser(siteId, actorUserId);
   }
 
+  /**
+   * The groups the actor is in directly, for the answers about other people. An edge grants reach, never
+   * acquaintance: somebody who is in `customers` through their firm's group is nobody's colleague there, so
+   * `members` and `user` never walk it (owner, 2026-12-13). `myGroups` keeps every claim, as reach.
+   */
+  async function actorDirectGroups() {
+    if (actorUserId == null) return [];
+    const [groups, direct] = await Promise.all([actorGroups(), listDirectSiteGroupIdsForUser(siteId, actorUserId)]);
+    return groups.filter((group) => direct.has(group.id));
+  }
+
   async function memberOf(groupId: number) {
-    return (await actorGroups()).some(
+    return (await actorDirectGroups()).some(
       (group) =>
         group.id === groupId &&
         (group.membershipFlags & PhiGroupMembershipFlags.Member) === PhiGroupMembershipFlags.Member,
@@ -147,6 +176,17 @@ export function buildPhisAddonGroupsCapability(input: {
 
   /** The writer's policy, or failing it the Company Manager's narrower authority over their own group. */
   async function requireMemberWriter(groupId: number, input: { userId: number; nextFlags?: number }) {
+    if (membersBySite) {
+      /*
+       * The manifest handed these members to the Site's group administration: one membership, one writer.
+       * The Add-on keeps making and retiring its groups; who is in them is written where the Site writes
+       * its own (`PUT /api/site/groups`), by Maintainer and Admin, the group's Manager, and whoever meets
+       * `groupWriter.requires` (owner, 2026-12-13).
+       */
+      throw new PhisAddonGroupWriteError(
+        `${addonId} states groupWriter.members "site": its groups' members are written in the Site's group administration.`,
+      );
+    }
     try {
       await requireWriter();
     } catch (refusal) {
@@ -180,7 +220,7 @@ export function buildPhisAddonGroupsCapability(input: {
       if (!group) {
         return [];
       }
-      const members = await listSiteGroupMembers(siteId, groupId);
+      const members = await listSiteGroupMembers(siteId, groupId, { direct: true });
       return members.map((member) => project(member, group.flags));
     },
 
@@ -193,7 +233,7 @@ export function buildPhisAddonGroupsCapability(input: {
        * generous would let a person's company leak out of the one group that discloses it -- so the
        * groups go to the database in the actor's order, and the first that holds the person answers.
        */
-      const groups = await actorGroups();
+      const groups = await actorDirectGroups();
       const shared = await findFirstSharedSiteGroupMember(siteId, groups.map((group) => group.id), userId);
       if (!shared) {
         return null;
@@ -250,6 +290,59 @@ export function buildPhisAddonGroupsCapability(input: {
       await requireWriter();
       await requireOwnGroup(groupId);
       return await retirePhisAddonSiteGroup(getPool(), { addonId, siteId, groupId });
+    },
+
+    async nest({ groupId, memberGroupId, level }) {
+      const flags = (PHIS_GROUP_EDGE_LEVELS as readonly unknown[]).includes(level)
+        ? readPhiGroupEdgeFlags(phiGroupLevelFlags(level))
+        : null;
+      if (flags === null) {
+        throw new PhisAddonGroupWriteError(`"${String(level)}" is no edge level; an edge carries member, author or editor.`);
+      }
+      await requireWriter();
+      // Both groups this Add-on's and in service; ownership bounds every Add-on write, an edge's too.
+      const key = await readPhisAddonSiteGroupKey(getPool(), { addonId, siteId, groupId });
+      const memberKey = await readPhisAddonSiteGroupKey(getPool(), { addonId, siteId, groupId: memberGroupId });
+      if (key == null || memberKey == null) {
+        throw new PhisAddonGroupWriteError(`Both groups have to be ${addonId}'s own and in service.`);
+      }
+      if (declaredKeys.has(key)) {
+        /*
+         * A declared group is the Site's to fill, and nesting is a way of filling one: only where the
+         * manifest says this group takes member groups, and no higher than it says.
+         */
+        const maxLevel = declaredNest.get(key);
+        if (!maxLevel) {
+          throw new PhisAddonGroupWriteError(`Group "${key}" is declared without nest, so it takes no member groups.`);
+        }
+        if (PHIS_GROUP_EDGE_LEVELS.indexOf(level) > PHIS_GROUP_EDGE_LEVELS.indexOf(maxLevel)) {
+          throw new PhisAddonGroupWriteError(`Group "${key}" takes member groups at most at ${maxLevel}.`);
+        }
+      }
+      try {
+        await writePhiGroupEdge(getPool(), {
+          siteId, groupId, memberGroupId, membershipFlags: flags, providerId: addonId, createdByUserId: actorUserId,
+        });
+      } catch (error) {
+        if (error instanceof PhiGroupNestingError) throw new PhisAddonGroupWriteError(`${error.code}: ${error.message}`);
+        throw error;
+      }
+      return true;
+    },
+
+    async unnest({ groupId, memberGroupId }) {
+      await requireWriter();
+      // Only an edge this Add-on wrote, which links only its own groups.
+      return removePhiGroupEdge(getPool(), { siteId, groupId, memberGroupId, providerId: addonId });
+    },
+
+    async nesting() {
+      return (await listPhiGroupEdges(getPool(), siteId, { providerId: addonId })).flatMap((edge) => {
+        const level = phiGroupLevelOf(edge.membershipFlags);
+        return level && level !== "manager"
+          ? [{ groupId: edge.groupId, memberGroupId: edge.memberGroupId, level: level as PhisGroupEdgeLevel }]
+          : [];
+      });
     },
   } satisfies PhisGroupsCapabilityV1);
 }

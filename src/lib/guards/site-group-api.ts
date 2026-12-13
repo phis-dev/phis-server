@@ -5,6 +5,7 @@ import { NextRequest, NextResponse } from "next/server";
 import { PhiSiteGroupKind, readPhiSiteGroupKind } from "@phis/contracts/site-groups";
 
 import { isPhiSiteStaff } from "@/db/ladder-grants.mts";
+import { meetsPhiSiteGroupDelegation, readPhiSiteGroupAdministration } from "@/lib/addons/group-administration";
 import {
   createLocalSiteGroup,
   getSiteGroupById,
@@ -44,6 +45,22 @@ export type SiteGroupApiAuthority = {
   ownFlags: number;
   /** The group's kind (`PhiSiteGroupKind`); null where no such group exists on the Site. */
   kind: number | null;
+  /** The group's provider, whose id a membership written here carries; null where there is no group. */
+  providerId: string | null;
+  /**
+   * Whether the Site's group administration writes this group's members (`readPhiSiteGroupAdministration`):
+   * Core's own groups, an Add-on's declared groups, and its runtime groups where the manifest says
+   * `groupWriter.members: "site"` -- while the Add-on is available (owner, 2026-12-13).
+   */
+  administeredHere: boolean;
+  /** Where it is not: what the 409 says about where the members are written. */
+  membersWrittenElsewhere: string | null;
+  /**
+   * Whether the actor administers this group's members by delegation: an Add-on's group administered
+   * here, and the actor meets the manifest's `groupWriter.requires` (a Shop Manager for the Shop's groups).
+   * Members only -- the name, the flags and retirement stay with the group's Manager and the Site.
+   */
+  delegated: boolean;
 };
 
 export type SiteGroupApiContext = SiteAdminApiContext & { authority: SiteGroupApiAuthority };
@@ -93,7 +110,10 @@ export async function requireSiteGroupManagerAnywhereApiContext(
   return {
     context: {
       ...context,
-      authority: { siteWide, admin, membershipFlags: PhiGroupMembershipFlags.Manager, ownFlags: 0, kind: null },
+      authority: {
+        siteWide, admin, membershipFlags: PhiGroupMembershipFlags.Manager, ownFlags: 0, kind: null,
+        providerId: null, administeredHere: false, membersWrittenElsewhere: null, delegated: false,
+      },
     },
     error: null,
   };
@@ -146,7 +166,17 @@ async function authorizeSiteGroupRequest(
       context.siteRole?.groupClaims,
     )
     : 0;
-  const membershipFlags = siteWide ? PhiGroupMembershipFlags.Manager : ownFlags;
+  const administration = group
+    ? await readPhiSiteGroupAdministration(context.site!.id, group)
+    : { administeredHere: false, delegatedTo: null, refusal: null };
+  /*
+   * Asked only where it can matter -- an Add-on's group the Site administers, for somebody the Site's role
+   * does not already admit -- because it reads the actor's standing on the Add-on's ladder.
+   */
+  const delegated = !siteWide && administration.delegatedTo !== null
+    && await meetsPhiSiteGroupDelegation(context.site!.id, context.session!.userId, administration);
+  // A delegated administrator reads the group as its administration does, as Maintainer and Admin do.
+  const membershipFlags = siteWide || delegated ? PhiGroupMembershipFlags.Manager : ownFlags;
 
   if (!siteWide && (membershipFlags & requiredLevel) !== requiredLevel) {
     return {
@@ -163,7 +193,16 @@ async function authorizeSiteGroupRequest(
   }
 
   return {
-    context: { ...context, authority: { siteWide, admin, membershipFlags, ownFlags, kind: group?.kind ?? null } },
+    context: {
+      ...context,
+      authority: {
+        siteWide, admin, membershipFlags, ownFlags, kind: group?.kind ?? null,
+        providerId: group?.providerId ?? null,
+        administeredHere: administration.administeredHere,
+        membersWrittenElsewhere: administration.refusal,
+        delegated,
+      },
+    },
     error: null,
   };
 }
@@ -199,6 +238,9 @@ const refuse = (error: string, message: string): SiteGroupDecision => ({ allowed
  * enters a Team through the Admin or an approved invitation. A Maintainer administers no Team's members.
  *
  * A Company or a Project: Maintainer and Admin write any level, the group's Manager anything below Manager.
+ * Where an Add-on's group is delegated to the people who meet its `groupWriter.requires`, they write any
+ * level too, as the Add-on's writer could (`addMember` took every level) -- an Add-on makes no Team, so the
+ * Team rules above never meet a delegated group.
  */
 export function decideSiteGroupMembershipWrite(
   authority: SiteGroupApiAuthority,
@@ -223,14 +265,17 @@ export function decideSiteGroupMembershipWrite(
     }
     return { allowed: true };
   }
-  if (!canWriteSiteGroupMembership(authority, input)) {
+  if (!canWriteSiteGroupMembership({ ...authority, siteWide: authority.siteWide || authority.delegated }, input)) {
     return refuse("manager_level_forbidden", "Only a maintainer or admin may grant or revoke the Manager level.");
   }
   return { allowed: true };
 }
 
 export type SiteGroupAbilities = {
-  /** Add, change and remove members (`PUT`/`DELETE`). */
+  /**
+   * Add, change and remove members (`PUT`/`DELETE`): only where the Site's administration writes them
+   * (`administeredHere`), so the interface never offers a control the route then refuses.
+   */
   members: boolean;
   /** Invite by e-mail address (Teams only). */
   invite: boolean;
@@ -239,6 +284,12 @@ export type SiteGroupAbilities = {
   reactivate: boolean;
   /** The display and conversation flags. */
   flags: boolean;
+  /**
+   * Nest other groups into this one (`/api/site/groups/nesting`): Maintainer and Admin, into one of Core's
+   * own groups in service that is no Team -- a Team's rights reach its direct members only. The member group
+   * may be any group in service, an Add-on's included (owner, 2026-12-13).
+   */
+  nest: boolean;
 };
 
 /**
@@ -255,22 +306,25 @@ export function siteGroupAbilities(
   if (authority.kind === PhiSiteGroupKind.Team) {
     const runs = authority.admin || manager;
     return {
-      members: runs,
+      members: runs && authority.administeredHere,
       invite: runs && !group.retired,
       rename: authority.siteWide && group.local,
       retire: authority.siteWide && group.local && !group.retired,
       reactivate: group.local && group.retired && (authority.admin || (authority.siteWide && !group.carriesGrants)),
       flags: runs,
+      nest: false,
     };
   }
   const runs = authority.siteWide || manager;
   return {
-    members: runs,
+    // Delegation reaches the members and nothing else: the name, flags and retirement are not the Add-on's.
+    members: (runs || authority.delegated) && authority.administeredHere,
     invite: false,
     rename: runs && group.local,
     retire: runs && group.local && !group.retired,
     reactivate: authority.siteWide && group.local && group.retired,
     flags: runs,
+    nest: authority.siteWide && group.local && !group.retired,
   };
 }
 
@@ -280,7 +334,9 @@ export function siteGroupAbilities(
  * - `all`: every member of the Site -- Maintainer and Admin for a Company or Project, the Admin for a Team.
  * - `staff`: Staff accounts only -- a Team's Manager, who admits nobody else.
  * - `contacts`: a Company's or Project's Manager, who does not walk the Site's members: people who already
- *   share a group with them, and the member whose e-mail address is the query exactly.
+ *   share a group with them, and the member whose e-mail address is the query exactly. The same for somebody
+ *   an Add-on's group is delegated to (`delegated`): a Shop Manager names a customer by address, they do
+ *   not walk the Site's customers.
  * - null: nobody -- a Maintainer has no members to add to a Team.
  */
 export function siteGroupCandidateScope(authority: SiteGroupApiAuthority): "all" | "staff" | "contacts" | null {
@@ -290,7 +346,7 @@ export function siteGroupCandidateScope(authority: SiteGroupApiAuthority): "all"
     return manager ? "staff" : null;
   }
   if (authority.siteWide) return "all";
-  return manager ? "contacts" : null;
+  return manager || authority.delegated ? "contacts" : null;
 }
 
 /**
@@ -315,14 +371,25 @@ export function siteGroupRefusal(decision: Extract<SiteGroupDecision, { allowed:
 
 /**
  * The membership write a guarded request asks for, decided: null where it may go ahead, else the refusal to
- * answer with. Reads the target's current level, and for a Team Manager admitting somebody new whether that
- * person is Staff. Shared by `/api/site/groups` and `/api/v1/groups/{id}/members/{userId}`.
+ * answer with. A group whose members the Site does not write (`administeredHere`) answers 409
+ * `membership_refused`, naming where they are written. Otherwise reads the target's current level, and for a
+ * Team Manager admitting somebody new whether that person is Staff. Shared by `/api/site/groups` and
+ * `/api/v1/groups/{id}/members/{userId}`.
  */
 export async function authorizeSiteGroupMembershipWrite(
   context: SiteGroupApiContext,
   input: { groupId: number; targetUserId: number; next?: number },
 ): Promise<{ refusal: NextResponse | null; current: number }> {
   const siteId = context.site!.id;
+  if (!context.authority.administeredHere) {
+    return {
+      refusal: NextResponse.json({
+        error: "membership_refused",
+        message: context.authority.membersWrittenElsewhere ?? "This group's members are not written here.",
+      }, { status: 409 }),
+      current: 0,
+    };
+  }
   const current = await readEffectiveGroupMembershipFlags(siteId, input.groupId, input.targetUserId);
   const asksStaff = context.authority.kind === PhiSiteGroupKind.Team && input.next !== undefined && current === 0
     && !context.authority.admin && input.targetUserId !== context.session!.userId;
@@ -346,7 +413,8 @@ export async function requireSiteGroupRemovalApiContext(request: NextRequest, gr
   const leaving = member.context.authority.kind === PhiSiteGroupKind.Team
     && member.context.session!.userId === targetUserId
     && member.context.authority.ownFlags !== 0;
-  if (leaving || member.context.authority.siteWide || isManager(member.context.authority.ownFlags)) return member;
+  if (leaving || member.context.authority.siteWide || member.context.authority.delegated
+    || isManager(member.context.authority.ownFlags)) return member;
   return {
     context: null,
     error: NextResponse.json({ error: "Group manager, maintainer, or admin authority required." }, { status: 403 }),

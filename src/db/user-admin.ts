@@ -13,6 +13,7 @@ import { holdsPhiLadderRequiredRole, PHI_CORE_ROLE_PROVIDER_ID, readPhiLadderReq
 import { PhiBaseRole } from "@/lib/constants/phi-base-roles";
 import { phiEffectiveCoreRoleFlagsSql, phiLadderStandingRowsSql } from "@/db/ladder-grants.mts";
 import { phiEffectiveOriginLevel, type PhiCountingLadder } from "@/lib/addons/ladders";
+import { PHI_NESTED_CONNECTION_KEY } from "@/db/site-group-nesting.mts";
 
 /**
  * `staff`: holds at least one Core role, their own or a Team's (effective flags not 0); `customer`: holds
@@ -469,6 +470,8 @@ export async function searchSiteGroupMemberCandidates(input: {
             EXISTS (
               SELECT 1 FROM phis.site_group_members m
               WHERE m.site_id = usm.site_id AND m.user_id = ua.id AND m.group_id = $5
+                -- In the group directly: naming somebody here writes their direct row.
+                AND m.source_connection_key <> '${PHI_NESTED_CONNECTION_KEY}'
                 AND (m.valid_until IS NULL OR m.valid_until > NOW())
             ) AS member
      FROM phis.user_site_memberships usm
@@ -498,7 +501,8 @@ export async function searchSiteGroupMemberCandidates(input: {
              SELECT 1 FROM phis.user_emails exact
              WHERE exact.user_id = ua.id AND exact.email_normalized = LOWER($2)
            ))
-           -- People who share a group in service with the searcher.
+           -- People who share a group in service with the searcher, both directly: an edge grants reach,
+           -- never acquaintance (owner, 2026-12-13).
            OR (EXISTS (
              SELECT 1
              FROM phis.site_group_members theirs
@@ -507,6 +511,8 @@ export async function searchSiteGroupMemberCandidates(input: {
              JOIN phis.site_groups shared ON shared.id = theirs.group_id AND shared.site_id = theirs.site_id
              WHERE theirs.site_id = usm.site_id AND theirs.user_id = ua.id
                AND shared.retired_at IS NULL
+               AND theirs.source_connection_key <> '${PHI_NESTED_CONNECTION_KEY}'
+               AND mine.source_connection_key <> '${PHI_NESTED_CONNECTION_KEY}'
                AND (theirs.valid_until IS NULL OR theirs.valid_until > NOW())
                AND (mine.valid_until IS NULL OR mine.valid_until > NOW())
            ) AND ($2 = ''

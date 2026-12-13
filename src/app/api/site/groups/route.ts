@@ -5,6 +5,7 @@ import {
   countSiteGroupMembers,
   countSiteGroups,
   getSiteGroupById,
+  listDirectSiteGroupIdsForUser,
   listSiteGroupMembers,
   listSiteGroups,
   projectSiteGroupMemberForMember,
@@ -16,6 +17,7 @@ import {
   SiteGroupMembershipRefusedError,
 } from "@/db/site-groups";
 import { phiTeamCarriesGrants } from "@/db/ladder-grants.mts";
+import { readPhiSiteGroupsAdministeredHere } from "@/lib/addons/group-administration";
 import { listGroupMediaSpaces } from "@/db/media-spaces";
 import { readMediaStorageProfileKeys } from "@/db/media-storage-settings";
 import {
@@ -78,6 +80,15 @@ async function readAbilities(context: SiteGroupApiContext, group: { id: number; 
   });
 }
 
+/**
+ * One group with its members, `?groupId=`: `{ group: { id, key, name, kind, flags, manages, retired, can }, members,
+ * total }`, `can` as `siteGroupAbilities` (`members`, `invite`, `rename`, `retire`, `reactivate`, `flags`, `nest`);
+ * one member row per membership row with `via` (the member group a nested row came through, else null) and
+ * `editable` (written here, and the group's members are the Site's to write). Administration reads every row; a
+ * colleague the direct rows, and only of a group they are in directly. Without `groupId`, the groups:
+ * `?scope=mine` those the actor is in directly, `?scope=site` (Maintainer, Admin) all of them: `{ rows, total }`,
+ * `memberCount` counting people.
+ */
 export async function GET(request: NextRequest) {
   const groupId = parseStrictPositiveInt(request.nextUrl.searchParams.get("groupId"));
   if (groupId != null) {
@@ -87,13 +98,33 @@ export async function GET(request: NextRequest) {
     const group = await getSiteGroupById(siteId, groupId);
     if (!group) return NextResponse.json({ error: "group_not_found" }, { status: 404 });
     const page = readPage(request.nextUrl.searchParams);
-    const [members, total] = await Promise.all([
-      listSiteGroupMembers(siteId, groupId, { page }),
-      page ? countSiteGroupMembers(siteId, groupId) : null,
-    ]);
     const can = await readAbilities(guarded.context!, group);
     // Maintainer and Admin read every group as its administration does, a Team's too.
     const seesAll = guarded.context!.authority.siteWide || can.members;
+    /*
+     * A colleague reads the direct members only, and only as one: an edge grants reach, never
+     * acquaintance, so somebody in this group through a member group sees nobody here, and nobody sees
+     * them (owner, 2026-12-13). Administration reads every row, a derived one with `via`.
+     */
+    const colleague = !seesAll;
+    const listed = !colleague
+      || (await listDirectSiteGroupIdsForUser(siteId, guarded.context!.session!.userId)).has(groupId);
+    const [members, total] = listed
+      ? await Promise.all([
+        listSiteGroupMembers(siteId, groupId, { page, direct: colleague }),
+        page ? countSiteGroupMembers(siteId, groupId, { direct: colleague }) : null,
+      ])
+      : [[], 0];
+    /*
+     * Which rows the Site's administration may change: one written here (`local`), carrying the group's own
+     * provider, in a group whose members the Site writes (`administeredHere`) -- Core's own groups, an
+     * Add-on's declared ones, and its runtime ones where the manifest says `groupWriter.members: "site"`.
+     * The interface reads this rather than comparing a provider id of its own (owner, 2026-12-13).
+     */
+    const editable = (member: { sourceProviderId: string; sourceConnectionKey: string }) =>
+      guarded.context!.authority.administeredHere
+      && member.sourceConnectionKey === "local"
+      && member.sourceProviderId === group.providerId;
     return NextResponse.json({
       /*
        * `can` says what this actor may do here, by the group's kind, so the interface does not have to
@@ -105,9 +136,10 @@ export async function GET(request: NextRequest) {
         retired: group.retiredAt != null, can,
       },
       // A Manager administers their group here, so they see the row as administration does.
-      members: seesAll
+      members: (seesAll
         ? members
-        : members.map((member) => projectSiteGroupMemberForMember(member, group.flags)),
+        : members.map((member) => projectSiteGroupMemberForMember(member, group.flags)))
+        .map((member) => ({ ...member, editable: editable(member) })),
       total: total ?? members.length,
     });
   }
@@ -145,7 +177,17 @@ export async function GET(request: NextRequest) {
    * contain one either way, because a retired group grants no membership.
    */
   const includeRetired = scope === "site" && request.nextUrl.searchParams.get("includeRetired") === "1";
-  const filter = scope === "site" ? { includeRetired } : { identities: claims };
+  /*
+   * "Mine" is the groups the actor is in directly. A claim an edge gives is reach -- it still counts in
+   * every decision, and `membershipFlags` below still says it for a group listed in the Site scope -- but a
+   * group one only reaches through a member group is not one of one's groups (owner, 2026-12-13).
+   */
+  const direct = scope === "mine"
+    ? await listDirectSiteGroupIdsForUser(siteId, guarded.context!.session!.userId)
+    : null;
+  const filter = scope === "site"
+    ? { includeRetired }
+    : { identities: claims, groupIds: [...direct!] };
   const page = readPage(request.nextUrl.searchParams);
   const [source, total] = await Promise.all([
     listSiteGroups(siteId, { ...filter, page }),
@@ -157,6 +199,8 @@ export async function GET(request: NextRequest) {
    * none -- reading must not be what creates it.
    */
   const spaces = await listGroupMediaSpaces(siteId, source.map((group) => group.id));
+  // Whose members the Site writes, so `manages` never offers what the membership routes refuse.
+  const administeredHere = await readPhiSiteGroupsAdministeredHere(siteId, source);
   /*
    * Where each Space writes new files, by the Profile's key -- for administration only: which buckets the
    * operator set up is not something a member of a group needs to know. A group without a Space has
@@ -181,9 +225,10 @@ export async function GET(request: NextRequest) {
       membershipFlags: membershipFlags === 0 ? null : membershipFlags,
       canContribute:
         (membershipFlags & PhiGroupMembershipFlags.Author) === PhiGroupMembershipFlags.Author,
-      // Whether the actor administers the members, by kind: a Team's are the Admin's and its Manager's.
-      manages: (group.kind === PhiSiteGroupKind.Team ? admin : siteWide) ||
-        (membershipFlags & PhiGroupMembershipFlags.Manager) === PhiGroupMembershipFlags.Manager,
+      // Whether the actor administers the members, by kind: a Team's are the Admin's and its Manager's; and
+      // only where the Site writes them at all (`administeredHere`).
+      manages: administeredHere.has(group.id) && ((group.kind === PhiSiteGroupKind.Team ? admin : siteWide) ||
+        (membershipFlags & PhiGroupMembershipFlags.Manager) === PhiGroupMembershipFlags.Manager),
       memberCount: group.memberCount,
       showMemberCompany: (group.flags & PhiSiteGroupFlags.ShowMemberCompany) !== 0,
       // What this group may do with conversations. Availability of the kind is the Site's, declared by
@@ -358,7 +403,9 @@ export async function PATCH(request: NextRequest) {
 /**
  * Sets one person's level in a group. Who may write which level is the group's kind's question
  * (`decideSiteGroupMembershipWrite`): a Team's members are the Admin's and its Manager's, who admits Staff
- * accounts only, and nobody adds or changes themselves in a Team.
+ * accounts only, and nobody adds or changes themselves in a Team. An Add-on's declared group, and its runtime
+ * group where the manifest says `groupWriter.members: "site"`, take members here too -- also from whoever
+ * meets its `groupWriter.requires` --; any other group of an Add-on answers `409 membership_refused`.
  */
 export async function PUT(request: NextRequest) {
   const body = await request.json().catch(() => null) as {
@@ -389,7 +436,10 @@ export async function PUT(request: NextRequest) {
   if (refusal) return refusal;
   try {
     return NextResponse.json({
-      membership: await setLocalSiteGroupMembership({ siteId, groupId, userId, membershipFlags: next }),
+      // The group's own provider: a delegated write is the row the Add-on's writer would have written.
+      membership: await setLocalSiteGroupMembership({
+        siteId, groupId, userId, membershipFlags: next, providerId: guarded.context!.authority.providerId!,
+      }),
     });
   } catch (error) {
     if (error instanceof SiteGroupMembershipRefusedError) {
@@ -412,6 +462,8 @@ export async function DELETE(request: NextRequest) {
   const { refusal } = await authorizeSiteGroupMembershipWrite(guarded.context!, { groupId, targetUserId: userId });
   if (refusal) return refusal;
   return NextResponse.json({
-    membership: await removeLocalSiteGroupMembership({ siteId, groupId, userId }),
+    membership: await removeLocalSiteGroupMembership({
+      siteId, groupId, userId, providerId: guarded.context!.authority.providerId!,
+    }),
   });
 }

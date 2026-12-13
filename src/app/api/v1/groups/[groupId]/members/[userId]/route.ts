@@ -45,6 +45,7 @@ export async function PUT(
       groupId,
       userId,
       membershipFlags: next,
+      providerId: guarded.context!.authority.providerId!,
     });
     return NextResponse.json({ membership });
   } catch (error) {
@@ -71,6 +72,8 @@ export async function DELETE(
   // Removing a Manager is a demotion, so it is closed to a Manager for the same reason granting is.
   const { refusal } = await authorizeSiteGroupMembershipWrite(guarded.context!, { groupId, targetUserId: userId });
   if (refusal) return refusal;
-  const membership = await removeLocalSiteGroupMembership({ siteId, groupId, userId });
+  const membership = await removeLocalSiteGroupMembership({
+    siteId, groupId, userId, providerId: guarded.context!.authority.providerId!,
+  });
   return NextResponse.json({ membership });
 }

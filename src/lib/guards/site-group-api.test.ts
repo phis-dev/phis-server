@@ -77,6 +77,7 @@ describe("what one member sees of another", () => {
     sourceConnectionKey: "local",
     validUntil: null,
     createdAt: "2026-08-24T00:00:00.000Z",
+    via: null,
   };
 
   it("never hands a colleague an address", () => {
@@ -120,14 +121,21 @@ describe("group display flags", () => {
 
 const { Member, Author, Editor, Manager } = PhiGroupMembershipFlags;
 
-function authority(kind: number, roles: { admin?: boolean; maintainer?: boolean; own?: number }): SiteGroupApiAuthority {
+function authority(
+  kind: number,
+  roles: { admin?: boolean; maintainer?: boolean; own?: number; delegated?: boolean; elsewhere?: boolean },
+): SiteGroupApiAuthority {
   const siteWide = roles.admin === true || roles.maintainer === true;
   return {
     siteWide,
     admin: roles.admin === true,
-    membershipFlags: siteWide ? Manager : roles.own ?? 0,
+    membershipFlags: siteWide || roles.delegated === true ? Manager : roles.own ?? 0,
     ownFlags: roles.own ?? 0,
     kind,
+    providerId: roles.elsewhere === true || roles.delegated === true ? "@pgtest/shop" : "@phis/server/core",
+    administeredHere: roles.elsewhere !== true,
+    membersWrittenElsewhere: roles.elsewhere === true ? "written by @pgtest/shop" : null,
+    delegated: roles.delegated === true,
   };
 }
 
@@ -194,18 +202,27 @@ describe("a Company's or Project's members (decideSiteGroupMembershipWrite)", ()
   }
 });
 
+describe("an Add-on's group delegated to the Site (decideSiteGroupMembershipWrite)", () => {
+  it("lets somebody meeting groupWriter.requires write any level, as the Add-on's writer could", () => {
+    for (const kind of [PhiSiteGroupKind.Company, PhiSiteGroupKind.Project]) {
+      expect(refusal(write(authority(kind, { delegated: true }), { next: Manager }))).toBeNull();
+      expect(refusal(write(authority(kind, { delegated: true }), { current: Manager }))).toBeNull();
+    }
+  });
+});
+
 describe("what an actor may do with a group (siteGroupAbilities)", () => {
   const live = { local: true, retired: false, carriesGrants: false };
 
   it("lets a Maintainer create, rename and retire a Team, and nothing else", () => {
     expect(siteGroupAbilities(authority(PhiSiteGroupKind.Team, { maintainer: true }), live)).toEqual({
-      members: false, invite: false, rename: true, retire: true, reactivate: false, flags: false,
+      members: false, invite: false, rename: true, retire: true, reactivate: false, flags: false, nest: false,
     });
   });
 
   it("lets the Team Manager run members, invitations and settings, not the name or retirement", () => {
     expect(siteGroupAbilities(authority(PhiSiteGroupKind.Team, { own: Manager }), live)).toEqual({
-      members: true, invite: true, rename: false, retire: false, reactivate: false, flags: true,
+      members: true, invite: true, rename: false, retire: false, reactivate: false, flags: true, nest: false,
     });
   });
 
@@ -221,6 +238,43 @@ describe("what an actor may do with a group (siteGroupAbilities)", () => {
     const manager = siteGroupAbilities(authority(PhiSiteGroupKind.Project, { own: Manager }), live);
     expect(manager).toMatchObject({ members: true, invite: false, rename: true, retire: true, reactivate: false });
     expect(siteGroupAbilities(authority(PhiSiteGroupKind.Company, { own: Manager }), { ...live, local: false }).rename).toBe(false);
+  });
+});
+
+describe("members only where the Site writes them (siteGroupAbilities, owner 2026-12-13)", () => {
+  const addonGroup = { local: false, retired: false, carriesGrants: false };
+
+  it("offers no member control for a group whose members its Add-on writes, not even to the Admin", () => {
+    for (const roles of [{ admin: true }, { maintainer: true }, { own: Manager }]) {
+      expect(siteGroupAbilities(authority(PhiSiteGroupKind.Company, { ...roles, elsewhere: true }), addonGroup).members).toBe(false);
+    }
+  });
+
+  it("offers the members of a delegated group to Maintainer, Admin, its Manager and the delegate", () => {
+    for (const roles of [{ admin: true }, { maintainer: true }, { own: Manager }, { delegated: true }]) {
+      expect(siteGroupAbilities(authority(PhiSiteGroupKind.Company, roles), addonGroup).members).toBe(true);
+    }
+  });
+
+  it("gives the delegate the members and nothing else of the group", () => {
+    expect(siteGroupAbilities(authority(PhiSiteGroupKind.Company, { delegated: true }), addonGroup)).toEqual({
+      members: true, invite: false, rename: false, retire: false, reactivate: false, flags: false, nest: false,
+    });
+  });
+
+  it("lets Maintainer and Admin nest groups into Core's own Companies and Projects in service, nobody else", () => {
+    const core = { local: true, retired: false, carriesGrants: false };
+    for (const kind of [PhiSiteGroupKind.Company, PhiSiteGroupKind.Project]) {
+      expect(siteGroupAbilities(authority(kind, { maintainer: true }), core).nest).toBe(true);
+      expect(siteGroupAbilities(authority(kind, { admin: true }), { ...core, retired: true }).nest).toBe(false);
+      expect(siteGroupAbilities(authority(kind, { own: Manager }), core).nest).toBe(false);
+      expect(siteGroupAbilities(authority(kind, { admin: true }), addonGroup).nest).toBe(false);
+    }
+    expect(siteGroupAbilities(authority(PhiSiteGroupKind.Team, { admin: true }), core).nest).toBe(false);
+  });
+
+  it("finds a delegate's candidates as a Manager's: contacts and an exact address", () => {
+    expect(siteGroupCandidateScope(authority(PhiSiteGroupKind.Company, { delegated: true }))).toBe("contacts");
   });
 });
 

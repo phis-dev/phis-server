@@ -51,6 +51,15 @@ Group keys are provider-local and immutable after publication. Membership levels
 operations server-side; the shared access policy tests only effective membership in one of the declared
 groups.
 
+A group claim is effective membership, and that includes membership through a nested group (0.14.x, owner
+2026-12-13; [GROUPS_AND_STORAGE.md](./GROUPS_AND_STORAGE.md#nested-groups)): an edge "B is a member of A"
+gives every member of B a claim on A at the edge's level, at most Editor and never Manager. Core materializes
+it as membership rows on the write path, so the claim is read exactly as before and no stored policy changes;
+a `groups` policy on A reaches everybody nested into it. A retired group grants and relays nothing, and a
+row relayed from an Add-on's group drops with that Add-on through the same provider filter. No Team gains
+members through an edge, so no Core role, ladder grant or factor policy moves with nesting. A claim through
+an edge is reach, not acquaintance: the readers of who may see whom count direct memberships only.
+
 **Level claim.** What a person holds on one ladder (0.12). An Add-on has one ladder, keyed by its id; Core
 keeps ladders of its own under `@phis/server/core:<qualifier>` -- so far `@phis/server/core:accounting`
 (section 5):
