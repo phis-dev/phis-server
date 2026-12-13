@@ -1,3 +1,20 @@
+phis (0.14.3-1) unstable; urgency=medium
+
+  * Groups nest: a group can be a member of another (site_group_edges, new
+    table, CREATE only); memberships through member groups are derived and
+    stored on write; /api/site/groups/nesting adds and removes edges. Member
+    rows say through which group (via) and whether they are editable; a
+    group says whether it may nest (can.nest).
+  * Add-on groups may leave their members to the Site (groupWriter.members
+    "site", contracts 0.14.1): the Site's administrators then add and remove
+    them. For Add-on-written groups can.members/manages are false;
+    memberCount counts distinct people; colleagues see direct rows only.
+  * Includes 0.14.2, whose release run was cancelled: a verified Add-on hook
+    delivery whose handler fails gives its delivery ID back for redelivery.
+  * Needs `phis schema apply` for site_group_edges.
+
+ -- Marius Schumacher <marius.schumacher@phisys.com>  Sun, 13 Dec 2026 20:00:00 +0000
+
 phis (0.14.2-1) unstable; urgency=medium
 
   * A verified Add-on hook delivery whose handler fails (an exception, an
