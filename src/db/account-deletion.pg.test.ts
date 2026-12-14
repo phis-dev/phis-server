@@ -3,8 +3,8 @@ import { randomUUID } from "node:crypto";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
 import type { Pool, PoolClient } from "pg";
 
-import { PhisSupportQueueFlag, PhisSupportTicketStatus } from "@phis/contracts/support";
-import { PhisSiteThreadKindFlag } from "@phis/contracts/threads";
+import { PhisSupportQueueFlag, PhisSupportTicketEventFlag, PhisSupportTicketStatus } from "@phis/contracts/support";
+import { PhisSiteThreadKindFlag, PhisThreadMessageFlag } from "@phis/contracts/threads";
 import { PhisSiteAddressFlags } from "@phis/contracts/users";
 
 import {
@@ -23,6 +23,8 @@ import { PhisMediaSpaceKind } from "@/lib/constants/media-space-kinds";
 import { SUPPORT_TICKET_EVENT_CLOSED } from "@/lib/constants/support";
 import { deletePhisAccount, PhisAccountDeletionRefused } from "./account-deletion.mts";
 import { ensureEntitlementSubject } from "./entitlements.mts";
+import { listSupportTicketEvents } from "./support-ticket-events";
+import { getThreadDetail } from "./threads";
 import { prunePhisSiteAddresses } from "./maintenance.mts";
 import { SiteContentPrivateAssetError, saveSiteWidgetContent } from "./site-widget-content";
 import { createSupportTicket } from "./support";
@@ -242,6 +244,49 @@ describe.skipIf(process.env.PHIS_PG_TEST !== "1")("account deletion", () => {
     expect(result!.eventSiteIds).toEqual([site.id]);
   });
 
+  it("marks the messages and ticket events of a deleted account, and only those: the system's stay the system's", async () => {
+    const ada = await createPhiTestUser(site);
+    const bob = await createPhiTestUser(site);
+    const customer = await createPhiTestUser(site);
+    const theirs = await ticket(site, customer, "Marked");
+    const insertMessage = async (kind: number, author: number | null) => (await pool.query<{ id: number }>(
+      `INSERT INTO phis.thread_messages (thread_id, author_kind, author_user_id, body_text) VALUES ($1, $2, $3, 'Hello') RETURNING id`,
+      [theirs.threadId, kind, author])).rows[0]!.id;
+    const byAda = await insertMessage(0, ada);
+    const byBob = await insertMessage(0, bob);
+    const bySystem = await insertMessage(2, null);
+    const insertEvent = async (actor: number | null) => (await pool.query<{ id: number }>(
+      `INSERT INTO phis.support_ticket_events (ticket_id, event_type, created_by_user_id) VALUES ($1, $2, $3) RETURNING id`,
+      [theirs.id, SUPPORT_TICKET_EVENT_CLOSED, actor])).rows[0]!.id;
+    const adaEvent = await insertEvent(ada);
+    const bobEvent = await insertEvent(bob);
+    const systemEvent = await insertEvent(null);
+
+    await remove(ada, null);
+
+    const { rows: messages } = await pool.query<{ id: number; flags: number; author_user_id: number | null }>(
+      `SELECT id, flags, author_user_id FROM phis.thread_messages WHERE id = ANY($1::int[])`, [[byAda, byBob, bySystem]]);
+    const flagOf = (id: number) => messages.find((row) => row.id === id)!.flags & PhisThreadMessageFlag.AuthorRemoved;
+    expect(messages.find((row) => row.id === byAda)!.author_user_id).toBeNull();
+    expect(flagOf(byAda)).toBe(PhisThreadMessageFlag.AuthorRemoved);
+    expect(flagOf(byBob)).toBe(0);
+    expect(flagOf(bySystem)).toBe(0);
+    // What a reader is handed: the marker on the person's message, none on the system's.
+    const detail = await getThreadDetail(site.id, { kind: "user", userId: customer }, theirs.threadId);
+    const read = new Map(detail!.messages.map((message) => [message.id, message]));
+    expect(read.get(byAda)).toMatchObject({ author: { kind: "user", user: { userId: 0, displayName: null } } });
+    expect(read.get(byAda)!.flags & PhisThreadMessageFlag.AuthorRemoved).toBe(PhisThreadMessageFlag.AuthorRemoved);
+    expect(read.get(bySystem)).toMatchObject({ author: { kind: "system" } });
+    expect(read.get(bySystem)!.flags & PhisThreadMessageFlag.AuthorRemoved).toBe(0);
+    expect(read.get(byBob)!.flags & PhisThreadMessageFlag.AuthorRemoved).toBe(0);
+
+    const events = new Map((await listSupportTicketEvents(site.id, theirs.id))!.map((event) => [event.id, event]));
+    expect(events.get(adaEvent)).toMatchObject({ actor: null, flags: PhisSupportTicketEventFlag.ActorRemoved });
+    expect(events.get(bobEvent)).toMatchObject({ flags: 0 });
+    expect(events.get(bobEvent)!.actor).not.toBeNull();
+    expect(events.get(systemEvent)).toMatchObject({ actor: null, flags: 0 });
+  });
+
   it("removes a shared account from one Site only, with the same steps there, in a fixed number of statements", async () => {
     const ada = await createPhiTestUser(site);
     await pool.query(`INSERT INTO phis.user_site_memberships (user_id, site_id) VALUES ($1, $2)`, [ada, other.id]);
@@ -266,10 +311,10 @@ describe.skipIf(process.env.PHIS_PG_TEST !== "1")("account deletion", () => {
       `SELECT site_id, payload FROM phis.addon_event_outbox WHERE event = 'user.removed' AND payload->>'subject' = ANY($1::text[])`, [[reference, elsewhere]]);
     expect(told).toEqual([{ site_id: site.id, payload: { subject: reference, scope: "site" } }]);
 
-    // The account's deletion counts the same however many Sites and rows: 14 statements.
+    // The account's deletion counts the same however many Sites and rows: 16 statements.
     const rest = countingPool();
     expect(await remove(ada, null, rest.pool)).toMatchObject({ accountDeleted: true, siteIds: [other.id] });
-    expect(rest.counted.statements).toBe(14);
+    expect(rest.counted.statements).toBe(16);
   });
 
   it("refuses while a subscription runs or an invoice is open, and changes nothing", async () => {

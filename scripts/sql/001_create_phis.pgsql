@@ -1719,7 +1719,9 @@ CREATE TABLE IF NOT EXISTS phis.thread_messages (
   -- while the message stays written in what it was written in. Its case is filtering and routing, which
   -- reading cannot do -- nothing that comes into being while somebody reads fits a WHERE clause.
   source_lang VARCHAR(8) NULL,
-  -- 1 = internal, 2 = confidential, 4 = edited, 8 = redacted, 16 = imported, 32 = lang_detected.
+  -- 1 = internal, 2 = confidential, 4 = edited, 8 = redacted, 16 = imported, 32 = lang_detected,
+  -- 64 = author_removed (the author's account was deleted: set with `author_user_id` going NULL, so a
+  -- message of a person who is gone is told from one of the system).
   -- `internal` is who may read it; `confidential` is where it may go, which is nowhere outside Core;
   -- `lang_detected` says source_lang was recognised by a translator rather than declared by a deliverer.
   flags INT NOT NULL DEFAULT 0,
@@ -1936,6 +1938,8 @@ CREATE TABLE IF NOT EXISTS phis.support_ticket_events (
   id SERIAL PRIMARY KEY,
   ticket_id INT NOT NULL REFERENCES phis.support_tickets(id) ON DELETE CASCADE,
   event_type SMALLINT NOT NULL,
+  -- 1 = actor_removed (the actor's account was deleted: set with `created_by_user_id` going NULL, so an
+  -- entry of a person who is gone is told from one Core wrote itself).
   flags INT NOT NULL DEFAULT 0,
   payload JSONB NOT NULL DEFAULT '{}'::jsonb,
   created_by_user_id INT NULL REFERENCES phis.user_accounts(id) ON DELETE SET NULL,

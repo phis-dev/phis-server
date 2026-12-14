@@ -61,8 +61,10 @@ export type SupportTicketEventRecord = {
   id: number;
   kind: SupportTicketEventKind;
   at: string;
-  /** Who did it; `null` where the server did, as when a requester window runs out. */
+  /** Who did it; `null` where the server did, as when a requester window runs out, or the person's account is gone. */
   actor: SupportTicketEventPerson | null;
+  /** `PhisSupportTicketEventFlag`: `ActorRemoved` says a null actor was a person whose account was deleted. */
+  flags: number;
   fromStatus?: number;
   toStatus?: number;
   fromAssignee?: SupportTicketEventPerson | null;
@@ -80,6 +82,7 @@ export const SUPPORT_TICKET_EVENTS_LIMIT = 200;
 type SupportTicketEventRow = {
   id: number;
   event_type: number;
+  flags: number;
   payload: Record<string, unknown> | null;
   created_at: Date | string;
   actor_user_id: number | null;
@@ -146,6 +149,7 @@ function mapEvent(row: SupportTicketEventRow): SupportTicketEventRecord | null {
     kind,
     at: row.created_at instanceof Date ? row.created_at.toISOString() : new Date(row.created_at).toISOString(),
     actor: readPerson(row.actor_user_id, row.actor_user_name, row.actor_user_email),
+    flags: row.flags,
     ...(fromStatus != null ? { fromStatus } : {}),
     ...(toStatus != null ? { toStatus } : {}),
     ...(hasAssignees
@@ -184,6 +188,7 @@ export async function listSupportTicketEvents(siteId: number, ticketId: number):
      FROM (
        SELECT event.id,
               event.event_type,
+              event.flags,
               event.payload,
               event.created_at,
               ${actor.columns},

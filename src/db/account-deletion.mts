@@ -1,7 +1,8 @@
 import type { Pool } from "pg";
 
 import { PhisBillingDocumentFlag } from "@phis/contracts/billing";
-import { PhisSupportTicketStatus } from "@phis/contracts/support";
+import { PhisSupportTicketEventFlag, PhisSupportTicketStatus } from "@phis/contracts/support";
+import { PhisThreadMessageFlag } from "@phis/contracts/threads";
 import { PhisSiteAddressFlags } from "@phis/contracts/users";
 
 import { withPoolTransaction } from "../lib/db-transaction.ts";
@@ -34,10 +35,14 @@ import { PHIS_SITE_ADDRESS_DEFAULT_FLAGS } from "../lib/constants/users.ts";
  * - Their addresses are deleted, except those a billing document within its retention or an Add-on's share
  *   still names: those become `Removed`, without defaults, until the Core job `addresses.prune` finds
  *   nothing naming them any more.
+ * - On the account's deletion, the messages they wrote in conversations and the ticket events they caused are
+ *   marked (`AuthorRemoved`, `ActorRemoved`) before the deletion clears the author: a cleared author alone
+ *   cannot tell "a person whose account is gone" from "nobody" (`system`), and a reader names the one
+ *   "Deleted account". Site removals leave the account, and so its name, alone.
  * - `user.removed` is owed, on every Site where the person has a subject, to the listeners named.
  *
  * Every step is one statement over all the Sites concerned, so the count does not grow with the number of
- * Sites, files, tickets, documents or addresses: 12 statements for a Site removal, 14 for an account.
+ * Sites, files, tickets, documents or addresses: 12 statements for a Site removal, 16 for an account.
  *
  * Free of `server-only`: `phis user delete` runs it too. The caller removes the noted objects from storage
  * after the commit (the server does at once; from the command line the serving instance does as it next
@@ -268,7 +273,22 @@ export async function deletePhisAccount(pool: Pool, input: {
     );
 
     if (account) {
-      // 8. What the person left outside any membership: registrations and invitations under their addresses.
+      /*
+       * 8. What the person wrote is marked while the author still names them: the delete below clears the
+       * author (`ON DELETE SET NULL`), after which the marker is all that tells their words from a
+       * system's. Across all Sites, since the account goes from all of them.
+       */
+      await client.query(
+        `UPDATE phis.thread_messages SET flags = flags | ${PhisThreadMessageFlag.AuthorRemoved}
+          WHERE author_user_id = $1 AND author_kind = 0`,
+        [userId],
+      );
+      await client.query(
+        `UPDATE phis.support_ticket_events SET flags = flags | ${PhisSupportTicketEventFlag.ActorRemoved}
+          WHERE created_by_user_id = $1`,
+        [userId],
+      );
+      // 9. What the person left outside any membership: registrations and invitations under their addresses.
       await client.query(
         `DELETE FROM phis.registration_intents
           WHERE user_id = $1 OR email IN (SELECT email_normalized FROM phis.user_emails WHERE user_id = $1)`,
@@ -279,7 +299,7 @@ export async function deletePhisAccount(pool: Pool, input: {
           WHERE accepted_user_id = $1 OR email_normalized IN (SELECT email_normalized FROM phis.user_emails WHERE user_id = $1)`,
         [userId],
       );
-      // 9. The account; its cascade takes sign-in data, the profile, memberships, sessions and subjects.
+      // 10. The account; its cascade takes sign-in data, the profile, memberships, sessions and subjects.
       await client.query(`DELETE FROM phis.user_accounts WHERE id = $1`, [userId]);
     } else {
       // 8. The membership; its cascade takes roles, groups, factors, sessions and notifications on the Site.
