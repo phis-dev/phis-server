@@ -46,7 +46,7 @@ const SUPPORT_ATTACHMENTS_FOLDER = "Support attachments";
  * - `user.removed` is owed, on every Site where the person has a subject, to the listeners named.
  *
  * Every step is one statement over all the Sites concerned, so the count does not grow with the number of
- * Sites, files, tickets, documents or addresses: 12 statements for a Site removal, 16 for an account.
+ * Sites, files, tickets, documents or addresses: 13 statements for a Site removal, 16 for an account.
  *
  * Free of `server-only`: `phis user delete` runs it too. The caller removes the noted objects from storage
  * after the commit (the server does at once; from the command line the serving instance does as it next
@@ -342,7 +342,17 @@ export async function deletePhisAccount(pool: Pool, input: {
       // 10. The account; its cascade takes sign-in data, the profile, memberships, sessions and subjects.
       await client.query(`DELETE FROM phis.user_accounts WHERE id = $1`, [userId]);
     } else {
-      // 8. The membership; its cascade takes roles, groups, factors, sessions and notifications on the Site.
+      /*
+       * 8. The person's standing on this Site ends, and the account's other Sites keep theirs: their subject
+       * here goes, and its cascade takes their entitlements (a running subscription was refused above, and
+       * `user.removed` with `scope: "site"` is owed for the subject, so an Add-on ends what it issued for
+       * it). A subject belongs to the account, not to the membership, so the membership's cascade does
+       * not reach it; the account's deletion does, which is what this does for one Site.
+       * Documents already let go of it (detached above); no `entitlement.changed`, as the account's
+       * deletion emits none either.
+       */
+      await client.query(`DELETE FROM phis.entitlement_subjects WHERE user_id = $1 AND site_id = $2`, [userId, input.siteId]);
+      // 9. The membership; its cascade takes roles, groups, factors, sessions and notifications on the Site.
       await client.query(`DELETE FROM phis.user_site_memberships WHERE user_id = $1 AND site_id = $2`, [userId, input.siteId]);
     }
 

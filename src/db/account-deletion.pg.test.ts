@@ -312,13 +312,24 @@ describe.skipIf(process.env.PHIS_PG_TEST !== "1")("account deletion", () => {
     for (let index = 0; index < 5; index += 1) await createPhiTestAsset(site, `removal/many-${ada}-${index}`, { spaceId: here });
     for (let index = 0; index < 3; index += 1) await address(site, ada);
     const kept = await address(other, ada);
+    for (const [target, subject] of [[site, reference], [other, elsewhere]] as const) {
+      await pool.query(
+        `INSERT INTO phis.entitlements (site_id, subject_id, product, source, reference)
+         SELECT $1, id, '@pgtest/removal-seller:licence', '@pgtest/removal-seller', 'order-1' FROM phis.entitlement_subjects WHERE reference = $2`,
+        [target.id, subject]);
+    }
 
     const counting = countingPool();
     const result = await remove(ada, site.id, counting.pool);
 
     expect(result).toMatchObject({ accountDeleted: false, siteIds: [site.id], remainingSiteIds: [other.id], addressesDeleted: 3 });
-    expect(counting.counted.statements).toBe(12);
+    expect(counting.counted.statements).toBe(13);
     expect((await pool.query(`SELECT site_id FROM phis.user_site_memberships WHERE user_id = $1`, [ada])).rows).toEqual([{ site_id: other.id }]);
+    // Their standing on this Site ends -- subject and entitlements -- and the other Site keeps everything.
+    expect((await pool.query(`SELECT 1 FROM phis.entitlement_subjects WHERE reference = $1`, [reference])).rowCount).toBe(0);
+    expect((await pool.query(`SELECT 1 FROM phis.entitlements WHERE site_id = $1 AND source = '@pgtest/removal-seller'`, [site.id])).rowCount).toBe(0);
+    expect((await pool.query(`SELECT 1 FROM phis.entitlement_subjects WHERE reference = $1`, [elsewhere])).rowCount).toBe(1);
+    expect((await pool.query(`SELECT 1 FROM phis.entitlements WHERE site_id = $1 AND source = '@pgtest/removal-seller'`, [other.id])).rowCount).toBe(1);
     expect((await pool.query(`SELECT 1 FROM phis.media_spaces WHERE id = $1`, [here])).rowCount).toBe(0);
     expect((await pool.query(`SELECT 1 FROM phis.media_spaces WHERE id = $1`, [there])).rowCount).toBe(1);
     expect((await pool.query(`SELECT 1 FROM phis.site_addresses WHERE id = $1 AND flags = $2`, [kept, PhisSiteAddressFlags.Billing])).rowCount).toBe(1);
