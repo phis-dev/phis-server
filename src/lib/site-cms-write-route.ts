@@ -26,7 +26,7 @@ import {
   type SitePageScopeAddress,
 } from "@/db/site-pages";
 import { SiteCmsDraftConflictError } from "@/db/site-revision-scopes";
-import { SiteContentConflictError } from "@/db/site-widget-content";
+import { SiteContentConflictError, SiteContentPrivateAssetError } from "@/db/site-widget-content";
 import { resolvePhisCmsAreaKey, resolvePhisCmsAreaMask } from "@/lib/constants/cms-areas";
 import { PhiCmsAuditEvent } from "@/lib/constants/phi-cms";
 import {
@@ -331,7 +331,7 @@ async function writeSiteCmsPage(request: NextRequest, mode: "save" | "create") {
         error: message,
         details: detail ? [detail] : [],
       },
-      { status: isSiteCmsWriteConflict(error) ? 409 : 500 },
+      { status: isSiteCmsWriteConflict(error) ? 409 : error instanceof SiteContentPrivateAssetError ? 400 : 500 },
     );
   }
 }

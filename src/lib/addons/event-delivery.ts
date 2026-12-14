@@ -132,6 +132,13 @@ async function invokeEventHandler(input: {
         if (!Array.isArray(fields) || !fields.every(isPhisUserField)) throw new Error("Invalid user outbox subject.");
         await timed(input.handler({ ...common, event: input.event, subject: { kind: "user", subject, fields } }));
       }
+    } else if (input.event === "user.removed") {
+      // Facts only: the subject and whether the account or only this Site's membership went.
+      const { subject, scope } = input.row.payload;
+      if (input.row.subjectKind !== "user" || typeof subject !== "string" || (scope !== "account" && scope !== "site")) {
+        throw new Error("Invalid user outbox subject.");
+      }
+      await timed(input.handler({ ...common, event: input.event, subject: { kind: "user", subject, scope } }));
     } else if (input.event === "secret-instance.changed") {
       // Facts only, never a value: the handler reads the instance through `secrets:v1.readInstance`.
       const { id, secretKind, action, version } = input.row.payload;

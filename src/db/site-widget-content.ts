@@ -22,6 +22,7 @@ import {
   PhiCmsReferenceSourceKind,
   replaceSiteCmsReferencesWithDb,
 } from "@/db/site-cms-references";
+import { PhisMediaSpaceKind } from "@/lib/constants/media-space-kinds";
 import { getPool, withTransaction } from "@/lib/db";
 import {
   collectRevisionWidgetInstanceIds,
@@ -62,6 +63,21 @@ export const SITE_WIDGET_CONTENT_TYPES: readonly number[] = Object.values(SITE_W
 
 export function isSiteWidgetContentStorage(value: unknown): value is SiteWidgetContentStorage {
   return typeof value === "string" && Object.hasOwn(SITE_WIDGET_CONTENT_TYPE_BY_STORAGE, value);
+}
+
+/**
+ * Content that would show a file of somebody's private Space (a User Space): refused, because what a Site
+ * shows must never depend on one person's account, which is deleted whole with its files. Nothing was
+ * written; the writer picks a file of the Site's library instead.
+ */
+export class SiteContentPrivateAssetError extends Error {
+  readonly assetId: number;
+
+  constructor(assetId: number) {
+    super(`Media asset ${assetId} lies in a personal Space; content can only show files of the Site's library.`);
+    this.name = "SiteContentPrivateAssetError";
+    this.assetId = assetId;
+  }
 }
 
 /**
@@ -230,6 +246,18 @@ export async function writeSiteWidgetContentWithClient(
 ): Promise<SiteWidgetContentWriteResult> {
   const type = SITE_WIDGET_CONTENT_TYPE_BY_STORAGE[input.storage];
   const value = normalizeSiteWidgetContentValue(input.storage, input.value);
+  if (input.storage === "asset") {
+    // Asked in the writing transaction, so a file moved meanwhile cannot slip in under the check.
+    const { rowCount } = await client.query(
+      `SELECT 1 FROM phis.media_assets a
+         JOIN phis.media_spaces s ON s.id = a.space_id AND s.site_id = a.site_id
+        WHERE a.site_id = $1 AND a.id = $2 AND s.kind = ${PhisMediaSpaceKind.User}`,
+      [input.siteId, value],
+    );
+    if ((rowCount ?? 0) > 0) {
+      throw new SiteContentPrivateAssetError(value as number);
+    }
+  }
   const existing = (await readSiteWidgetContentRowsWithDb(client, input.siteId, [input.instanceId], {
     forUpdate: true,
   })).get(input.instanceId);

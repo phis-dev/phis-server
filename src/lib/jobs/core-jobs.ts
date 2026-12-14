@@ -14,11 +14,13 @@ import {
   forgetSettledPhisHookDeliveries,
   forgetExpiredPhisUsersAccessLog,
   forgetSettledPhisQueueRows,
+  prunePhisSiteAddresses,
   releaseExpiredPhisUploadSessions,
 } from "@/db/maintenance.mts";
 import { prunePhiJobRuns } from "@/db/job-runs.mts";
 import { purgeUnusedPhisSecretInstancesWithDb } from "@/db/server-secret-instances.mts";
 import { listPhisSecretInstanceListenersOf } from "@/lib/secrets/instances";
+import { deleteStaleRegistrationIntents } from "@/db/registration-intents";
 import { deleteExpiredAuthTransactions } from "@/db/site-auth";
 import { deleteExpiredUserSessions } from "@/db/user-sessions";
 import {
@@ -49,7 +51,7 @@ import { isPhiJobStepSubHourly } from "./slots";
  *
  * The housekeeping steps (`queues.prune`, `hook-deliveries.prune`, `upload-sessions.prune`, `cdn-uploads.prune`,
  * `addon-assets.collect`, `support-tickets.close`, `payments.recover`) were `phis maintain` tasks that an
- * operator's timer had to call; `users-access-log.prune` and `secret-instances.purge` came later and were born both. They run here now, and `phis maintain` stays as the same steps started by
+ * operator's timer had to call; `users-access-log.prune`, `secret-instances.purge` and `addresses.prune` came later and were born both. They run here now, and `phis maintain` stays as the same steps started by
  * hand: job and task call one function (`src/db/maintenance.mts`, `reconcilePhisPayments`), so neither
  * has a window or a bound of its own. Each is bounded per run and looks at the signal where it loops.
  * `addon-storage` is not among them: it lists every store in full and stays in `phis maintain`.
@@ -165,7 +167,7 @@ export const PHI_CORE_JOBS: readonly PhiCoreJob[] = Object.freeze([
   {
     id: "auth.prune",
     schedule: { every: "hourly" },
-    summary: "Drops expired sessions and finished sign-in transactions.",
+    summary: "Drops expired sessions, finished sign-in transactions and registrations whose link ran out a week ago.",
     async run() {
       /*
        * This used to run inside every sign-in and every provider start, a housekeeping delete on the
@@ -173,6 +175,7 @@ export const PHI_CORE_JOBS: readonly PhiCoreJob[] = Object.freeze([
        */
       await deleteExpiredUserSessions();
       await deleteExpiredAuthTransactions();
+      await deleteStaleRegistrationIntents();
     },
   },
   {
@@ -241,6 +244,15 @@ export const PHI_CORE_JOBS: readonly PhiCoreJob[] = Object.freeze([
     async run() {
       // At most 500 tickets a run, oldest resolution first.
       await closePhisSupportTicketsPastRequesterWindow(getPool());
+    },
+  },
+  {
+    id: "addresses.prune",
+    schedule: { every: "daily", at: "03:35" },
+    summary: "Deletes the removed addresses and the guests' addresses older than 30 days that no retained billing document and no Add-on share names.",
+    async run() {
+      // At most 1000 addresses a run; the rest is the next day's.
+      await prunePhisSiteAddresses(getPool());
     },
   },
   {

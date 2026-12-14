@@ -16,7 +16,7 @@ import {
   enqueuePhisBillingDocumentChanged, findPhisBillingDocumentByIdempotency, findPhisBillingSettlementByKey, findPhisBillingSubjectId, findPhisBillingSubjectOfUser,
   findPhisProviderBillingDocument, insertPhisBillingSettlement, isPhisBillingSaleLinkOf, listPendingPhisProviderBillingDocumentIds,
   insertPhisBillingDocument, listExpiredPhisBillingDocuments, listPhisBillingDocuments, listStalePendingPhisBillingDocuments,
-  deletePhisBillingDocument, detachPhisBillingDocumentsOfSubject, readOpenPhisBillingSeriesByKey, readPhisBillingDocument, readPhisBillingRetentionYears,
+  deletePhisBillingDocument, readOpenPhisBillingSeriesByKey, readPhisBillingDocument, readPhisBillingRetentionYears,
   readPhisBillingSourceKinds, sumPhisBillingCredits, takePhisBillingSerial, writePhisBillingDocument, type PhisBillingDocumentFilter, type PhisStoredBillingDocument,
   type PhisStoredBillingSeries, type PhisStoredBillingSettlement,
   enqueuePhisBillingRenderTask, finishPhisBillingRenderTask, readPhisBillingRenderer, skipPhisBillingRenderTask, type PhisBillingRenderTask,
@@ -1042,19 +1042,6 @@ export async function removeExpiredPhisBillingDocuments(limit = 200): Promise<nu
     removed += 1;
   }
   return removed;
-}
-
-/**
- * A person's deletion request within the retention: their documents on the Site are detached -- listed in
- * nobody's own space, reached by Admin and Accountant through the sale's reference. In the caller's transaction.
- */
-export async function detachPhisBillingDocumentsOfUser(db: Db, siteId: number, userId: number, listeners: () => readonly string[]) {
-  const subjectId = await findPhisBillingSubjectOfUser(db, siteId, userId);
-  if (subjectId === null) return 0;
-  const changed = await detachPhisBillingDocumentsOfSubject(db, siteId, subjectId);
-  const actor: PhisBillingActor = { siteId, addonId: null, actorUserId: null, billingStaff: async () => false, listeners };
-  for (const document of changed) await owe(db, actor, document);
-  return changed.length;
 }
 
 /** Staff's retry of a document whose fetching was given up: it is `pending` again and its task starts over. */

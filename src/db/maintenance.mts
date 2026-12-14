@@ -1,6 +1,7 @@
 import type { Pool } from "pg";
 
 import { PhisSupportTicketStatus } from "@phis/contracts/support";
+import { PhisSiteAddressFlags } from "@phis/contracts/users";
 import { PhisMediaSpaceKind } from "../lib/constants/media-space-kinds.ts";
 import { SUPPORT_TICKET_EVENT_CLOSED } from "../lib/constants/support.ts";
 import { sweepPhisAddonAssets } from "./server-addon-asset-sweep.mts";
@@ -332,6 +333,46 @@ export async function closePhisSupportTicketsPastRequesterWindow(
     detail: count === 0
       ? "No resolved ticket was past its window."
       : `${count} ticket(s) closed${count === 500 ? "; more may be due, run again" : ""}.`,
+  };
+}
+
+/**
+ * Addresses nothing needs any more (`addresses.prune`; privacy design 2026-12-14, E4 and E4b): a `Removed`
+ * one -- the person took it off their account, or the person was removed from the Site -- and a guest's
+ * that is older than 30 days, once neither a billing document within its retention nor an Add-on's share
+ * names it. A `Removed` address therefore lives exactly as long as the longest-kept document that points
+ * at it, and a share holds it until the Add-on ends the share. Add-ons keep their own copy of an address a
+ * record needs (an order's, an invoice's `content.buyer`).
+ *
+ * One statement, at most 1000 addresses a run, `SKIP LOCKED`; the next day's run takes the rest.
+ */
+export async function prunePhisSiteAddresses(
+  pool: Pool,
+  { dryRun = false }: PhiMaintenanceStepOptions = {},
+): Promise<PhiMaintenanceOutcome> {
+  const due = `
+    SELECT a.id
+      FROM phis.site_addresses a
+     WHERE ((a.flags & ${PhisSiteAddressFlags.Removed}) <> 0
+            OR (a.user_id IS NULL AND a.created_at < NOW() - INTERVAL '30 days'))
+       AND NOT EXISTS (SELECT 1 FROM phis.billing_documents d WHERE d.buyer_address_id = a.id AND d.retain_until > NOW())
+       AND NOT EXISTS (SELECT 1 FROM phis.addon_address_shares share WHERE share.address_id = a.id)
+     ORDER BY a.id
+     LIMIT ${PHI_MAINTENANCE_BATCH_ROWS}`;
+  if (dryRun) {
+    const { rows } = await pool.query<{ count: number }>(`SELECT COUNT(*)::int AS count FROM (${due}) due`);
+    const count = rows[0]?.count ?? 0;
+    return { cleared: 0, detail: `Would delete ${count} address(es) nothing names any more.` };
+  }
+  const { rowCount } = await pool.query(
+    `DELETE FROM phis.site_addresses WHERE id IN (${due} FOR UPDATE OF a SKIP LOCKED)`,
+  );
+  const count = rowCount ?? 0;
+  return {
+    cleared: count,
+    detail: count === 0
+      ? "No address was due."
+      : `${count} address(es) deleted${count === PHI_MAINTENANCE_BATCH_ROWS ? "; more may be due, run again" : ""}.`,
   };
 }
 

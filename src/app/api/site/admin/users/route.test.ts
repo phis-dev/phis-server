@@ -13,8 +13,7 @@ const mocks = vi.hoisted(() => ({
   updateProfileFields: vi.fn(),
   updatePasswordHash: vi.fn(),
   updateFlags: vi.fn(),
-  deleteAccount: vi.fn(),
-  removeMembership: vi.fn(),
+  removePerson: vi.fn(),
   getProfile: vi.fn(),
   upsertProfile: vi.fn(),
   getMembership: vi.fn(),
@@ -34,15 +33,19 @@ vi.mock("@/lib/guards/site-admin-api", () => ({
   requireSiteMaintainerApiContext: mocks.maintainerGuard,
 }));
 vi.mock("@/db/user-accounts", () => ({
-  deleteUserAccount: mocks.deleteAccount,
   ensureUserAccount: mocks.ensureAccount,
   getUserAccountByEmail: mocks.getByEmail,
   getUserAccountById: mocks.getById,
-  removeUserAccountSiteMembership: mocks.removeMembership,
   updateUserAccountFlags: mocks.updateFlags,
   updateUserAccountPasswordHash: mocks.updatePasswordHash,
   updateUserAccountProfileFields: mocks.updateProfileFields,
 }));
+vi.mock("@/lib/account-deletion", () => {
+  class PhisAccountDeletionRefused extends Error {
+    constructor(readonly code: string) { super(`refused: ${code}`); }
+  }
+  return { PhisAccountDeletionRefused, removePhisPerson: mocks.removePerson };
+});
 vi.mock("@/db/ladder-grants.mts", () => ({
   readPhiTeamCoreRoleRows: mocks.teamRoles,
   readPhiLadderStandingRows: mocks.ladderRows,
@@ -319,13 +322,24 @@ describe("PATCH /api/site/admin/users { staff }", () => {
 });
 
 describe("DELETE /api/site/admin/users", () => {
-  it("removes only the membership of a shared account", async () => {
+  it("removes the person through the one procedure and answers what it did", async () => {
     mocks.getById.mockResolvedValue(account([2, 7]));
+    mocks.removePerson.mockResolvedValue({ accountDeleted: false, remainingSiteIds: [2] });
     const response = await DELETE(request("DELETE", undefined, "?userId=41"));
 
     expect(response.status).toBe(200);
-    expect(mocks.removeMembership).toHaveBeenCalledWith(41, 7);
-    expect(mocks.deleteAccount).not.toHaveBeenCalled();
+    expect(mocks.removePerson).toHaveBeenCalledWith({ userId: 41, siteId: 7 });
+    expect(await response.json()).toMatchObject({ userId: 41, siteId: 7, deleted: true, hardDeleted: false, remainingSiteIds: [2] });
+  });
+
+  it("answers 409 with the code and its sentence while the person still has a running subscription", async () => {
+    const { PhisAccountDeletionRefused } = await import("@/lib/account-deletion");
+    mocks.getById.mockResolvedValue(account([7]));
+    mocks.removePerson.mockRejectedValue(new PhisAccountDeletionRefused("account_has_running_subscriptions"));
+    const response = await DELETE(request("DELETE", undefined, "?userId=41"));
+
+    expect(response.status).toBe(409);
+    expect(await response.json()).toEqual({ code: "account_has_running_subscriptions", error: "refused: account_has_running_subscriptions" });
   });
 });
 

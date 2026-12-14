@@ -1010,6 +1010,12 @@ async function readSupportExportRule(
   return (row: ThreadMessageRow) => {
     if (row.author_provider_id === providerId) return true;
     if (!external) return false;
+    /*
+     * A person's message whose author is gone (their account was deleted): whether they consented went
+     * with their participation, so it is withheld like a silent requester's. What a system or an
+     * integration wrote has no author user and is not a person's.
+     */
+    if (row.author_kind === PHIS_THREAD_AUTHOR_KIND_USER && row.author_user_id == null) return false;
     return row.author_user_id == null || !silentRequesters.has(row.author_user_id);
   };
 }

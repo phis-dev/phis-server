@@ -3,12 +3,11 @@ import { randomBytes } from "node:crypto";
 import { NextRequest, NextResponse } from "next/server";
 
 import {
-  deleteUserAccount,
   ensureUserAccount,
   getUserAccountByEmail,
   getUserAccountById,
-  removeUserAccountSiteMembership,
 } from "@/db/user-accounts";
+import { PhisAccountDeletionRefused, removePhisPerson } from "@/lib/account-deletion";
 import {
   readPhiLadderStandingRows,
   readPhiTeamCoreRoleRows,
@@ -753,19 +752,29 @@ export async function DELETE(request: NextRequest) {
     return NextResponse.json({ error: "User not found." }, { status: 404 });
   }
 
-  const hardDelete = isAccountOwnedBySite(target, site.id);
-
-  if (hardDelete) {
-    await deleteUserAccount(target.id);
-  } else {
-    await removeUserAccountSiteMembership(target.id, site.id);
+  /*
+   * One procedure for both (`removePhisPerson`): an account this Site owns alone is deleted, a shared one
+   * loses this Site, and either way the Site keeps nothing of the person but what a retention requires.
+   * Refused with 409 while a subscription still runs or an invoice is still open; nothing changes then.
+   */
+  let removed: Awaited<ReturnType<typeof removePhisPerson>>;
+  try {
+    removed = await removePhisPerson({ userId: target.id, siteId: site.id });
+  } catch (removalError) {
+    if (removalError instanceof PhisAccountDeletionRefused) {
+      return NextResponse.json({ code: removalError.code, error: removalError.message }, { status: 409 });
+    }
+    throw removalError;
+  }
+  if (!removed) {
+    return NextResponse.json({ error: "User not found." }, { status: 404 });
   }
 
   return NextResponse.json({
     userId: target.id,
     siteId: site.id,
     deleted: true,
-    hardDeleted: hardDelete,
-    remainingSiteIds: hardDelete ? [] : target.siteIds.filter((siteId) => siteId !== site.id),
+    hardDeleted: removed.accountDeleted,
+    remainingSiteIds: removed.remainingSiteIds,
   });
 }

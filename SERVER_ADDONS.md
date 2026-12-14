@@ -859,6 +859,7 @@ Site, bounded per run, and recorded in the ledger like any other job:
 | `taxes.operations.recover` | asks tax services to settle the tax recordings and reversals whose answer was lost, at most 100 a run, never recording twice | hourly |
 | `taxes.prune` | forgets tax calculations that expired unrecorded and tax id checks nothing refers to after 30 days | daily 03:40 |
 | `taxes.rates.sync` | asks each Site's tax rate sources when its schedule (weekly unless set) falls due, and writes what differs as proposals a person confirms | daily 04:10 |
+| `addresses.prune` | deletes the `Removed` addresses and the guests' addresses older than 30 days that no billing document within its retention and no Add-on share names; at most 1000 a run | daily 03:35 |
 | `secret-instances.purge` | deletes the secret instances nobody bound and nothing read within 7 days of their creation (an abandoned credential form), with their sealed rows, an audit row each and `secret-instance.changed` (`deleted`) to the owner; at most 2000 a run | daily 03:50 |
 
 A step that has more to do than one run allows is finished by the next one. The nights are staggered
@@ -987,6 +988,15 @@ subject, fields }` with the groups of fields that changed and never a value. The
 of the Site that requires `users:v1` and declares a handler for them -- an Add-on that may not read people
 hears nothing of them -- and the handler reads what it may through [`users:v1`](#usersv1), which for a
 handler is the background road.
+
+`user.removed` carries `{ kind: "user", subject, scope }`: the person is gone from the Site, `scope` `account`
+where their account was deleted, `site` where only their membership of this Site ended. It reaches every
+enabled Add-on of the Site that declares a handler for it and requires `users:v1` **or** `entitlements:v1`
+(an Add-on that knows people only by subject, a licence, has to hear it too), once per subject and Add-on
+(`dedupe_key`). It is written only where the person had a subject on the Site, in the transaction that
+removed them, after Core removed what it keeps of them there (DB.md; `deletePhisAccount`). The handler
+removes what the Add-on holds of the subject, keeps only what a retention requires, and is idempotent;
+`users:v1` answers the subject alone from then on.
 
 **Payment events:** `PhisAddonEventContext` also describes
 `payment.changed` with a `kind: "payment"` subject containing payment/reference/version and nullable
@@ -2510,8 +2520,9 @@ granted again.
 **The user events** are written with the change into the outbox (DB.md, `phis.addon_event_outbox`):
 `user.registered` when a person becomes a member of the Site, `user.changed` with `name`, `email` or
 `phone` on every Site the person is a member of when their names, primary e-mail address or numbers
-change, and with `address` on the Site when their current address there is replaced or removed. See
-[Events](#events).
+change, and with `address` on the Site when their current address there is replaced or removed;
+`user.removed` when the person is removed from the Site or their account is deleted, also to Add-ons that
+require only `entitlements:v1`. See [Events](#events).
 
 ### `translations:v1`
 

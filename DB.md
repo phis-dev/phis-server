@@ -1135,6 +1135,9 @@ Contract:
 - `meta JSONB NULL`
 - `created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()`
 - `updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()`
+- Retention: the hourly Core job `auth.prune` deletes registrations that were never consumed a week after their
+  link ran out (`verification_token_expires_at < NOW() - 7 days`, at most 1000 a run); deleting an account
+  deletes every registration of its user or under one of its addresses (`deletePhisAccount`).
 
 Contract:
 - `registration_intents.flags` holds the intent's yes/no answers as bits rather than standalone boolean columns. No bit is assigned: the newsletter opt-in it carried into the membership is gone (owner, 2026-11-24).
@@ -2134,11 +2137,12 @@ Contract:
 - unique indexes `site_addresses_default_billing_unique` and `site_addresses_default_shipping_unique` on `(site_id, user_id)` where `user_id IS NOT NULL` and the flag `4` resp. `8` is set
 
 Contract:
-- The Site's address book of `users:v1` (SERVER_ADDONS.md): per Site, so a person who gives two Sites two addresses has each Site see its own. A guest's address (a checkout without an account) is a row with `user_id IS NULL`; deleting an account keeps its rows as a guest's would be, for the records pointing at them.
+- The Site's address book of `users:v1` (SERVER_ADDONS.md): per Site, so a person who gives two Sites two addresses has each Site see its own. A guest's address (a checkout without an account) is a row with `user_id IS NULL`. Removing a person from the Site -- their account deleted or their membership ended (`deletePhisAccount`) -- deletes each of their addresses there unless a billing document within its retention (`buyer_address_id`) or an Add-on's share names it; such a row is kept `Removed`, without its defaults (and without `user_id` once the account is gone).
 - `flags`: the low bits are the contract's `PhisSiteAddressFlags` -- `1 = Billing`, `2 = Shipping`, `4 = DefaultBilling`, `8 = DefaultShipping`, `16 = Superseded`, `32 = Removed`, `64 = PaperDocuments` (the person's wish for billing documents on paper; contracts 0.11.1) -- and the only ones ever answered. `65536 = handed out` is Core's own (`PHIS_SITE_ADDRESS_FLAG_HANDED_OUT`): set, in the statement that reads it, on every address answered to an Add-on (`createAddress`, `addresses`, `describe`).
 - An entry's text never changes. A change is a new row with `replaces_id` naming the version it follows, which gets `Superseded` and gives up its defaults; a person's current addresses are those with neither `Superseded` nor `Removed`. The partial unique indexes make one default of each kind per person and Site; a default asked for moves from the row that held it.
 - `createPhisSiteAddress` takes an advisory lock per person and Site: an address equal in every part (trimmed text, empty optional parts as `NULL`, and the `PaperDocuments` bit: an entry differing only in it is another version) to one of the person's current ones is that one, given the purposes and defaults asked for besides, rather than a second row. A guest's address is always a new row and replaces nothing.
-- The person reads and writes their own through `/api/site/account/addresses`, which marks nothing handed out. Removing (`removePhisSiteAddress`, `DELETE /api/site/account/addresses/{id}`, answering `deleted` or `removed` for the address named) takes the address and the versions it followed: a row never handed out is deleted, a handed-out one is kept with `Removed` and without its defaults, because Core cannot see whether an Add-on's record points at it and the handed-out bit is the rule that stands in for that. Purging `Removed` rows once their records' retention ended is open (TODOS.md).
+- The person reads and writes their own through `/api/site/account/addresses`, which marks nothing handed out. Removing (`removePhisSiteAddress`, `DELETE /api/site/account/addresses/{id}`, answering `deleted` or `removed` for the address named) takes the address and the versions it followed: a row never handed out is deleted, a handed-out one is kept with `Removed` and without its defaults, because Core cannot see whether an Add-on's record points at it and the handed-out bit is the rule that stands in for that.
+- Retention: the Core job `addresses.prune` (daily 03:35; by hand `phis maintain`, `addresses`) deletes every `Removed` row, and every guest's row older than 30 days, that no billing document within its retention and no `addon_address_shares` row names; one statement of at most 1000 rows a run, `SKIP LOCKED`. An Add-on keeps its own copy of an address a record needs.
 - A replace or a removal of a person's current address owes their `user.changed` with `address` on the Site.
 
 ### `phis.addon_users_grants`
@@ -3192,13 +3196,14 @@ the capture, a refund (also a refund that failed and came back), a dispute.
 - partial unique index `addon_event_outbox_dedupe_unique` on `(site_id, addon_id, event, dedupe_key)
   WHERE dedupe_key IS NOT NULL`
 - `addon_event_outbox_subject_check`: a thread subject has exactly `thread_id`, a bare thread event and
-  no emitter and is none of `payment.changed`, `entitlement.changed`, `product.changed`, `asset.changed`, `user.registered` and `user.changed`; a payment subject has exactly `payment_id`, `payment.changed` and no emitter; an emitted
+  no emitter and is none of `payment.changed`, `entitlement.changed`, `product.changed`, `asset.changed`, `user.registered`, `user.changed` and `user.removed`; a payment subject has exactly `payment_id`, `payment.changed` and no emitter; an emitted
   subject has an `emitter`, an event of the shape `@scope/name:event`, and neither thread nor payment;
   an entitlement subject has no thread, payment, subscription or emitter, the event `entitlement.changed`, and
   `payload = { subject, product }` (a redelivery adds `redelivery`, below); a product subject has the same absences, the event `product.changed`, and
   `payload = { productId }`; an asset subject has the same absences, the event `asset.changed`, and
   `payload = { table, ownerId, slot }`; a user subject has the same absences, the event `user.registered`
-  with `payload = { subject }` or `user.changed` with `payload = { subject, fields }`; a secret-instance
+  with `payload = { subject }`, `user.changed` with `payload = { subject, fields }`, or `user.removed` with
+  `payload = { subject, scope }` and `dedupe_key = 'user.removed:' || subject`; a secret-instance
   subject has the same absences and the event `secret-instance.changed`, which no thread subject carries.
 
 Secret instance events (SERVER_ADDONS.md, `secrets:v1`; `enqueuePhisSecretInstanceEvent`,
@@ -3749,8 +3754,10 @@ routes and `phis billing`. Kinds are stored as bits wherever a set of them is: 1
   `addon`) and `source_addon_id`; `consumer_addon_id` and `reference` (the sale's: an order or subscription
   number).
 - `subject_id INT NULL REFERENCES phis.entitlement_subjects ON DELETE SET NULL`: whose it is; NULL for a
-  guest's and once detached. `deleteUserAccount` detaches in its own transaction (`flags | 4`, subject NULL)
-  before the account and its subjects go.
+  guest's and once detached. Removing a person (`deletePhisAccount`, `src/db/account-deletion.mts`) detaches
+  their documents on each Site concerned in its own transaction (`flags | 4`, subject NULL, `version + 1`) and
+  writes `billing-document.changed` for each to its source and seller where they listen, in one statement,
+  before the membership or the account and its subjects go.
 - `payment_id`, `refund_id`, `subscription_id`, `period_index` (the links), `corrects_id` (a credit note's or
   reminder's invoice; `ON DELETE RESTRICT`).
 - `tax_transaction_id UUID NULL REFERENCES phis.tax_transactions ON DELETE RESTRICT`: the recorded tax the
@@ -3787,6 +3794,11 @@ routes and `phis billing`. Kinds are stored as bits wherever a set of them is: 1
   `buyer_address_id INT NULL REFERENCES phis.site_addresses ON DELETE SET NULL` (the entry whose
   `PaperDocuments` wish decided the delivery; never answered). Added 2026-12-07 (contracts 0.11.1); an existing
   database adds them by hand (`01-billing-delivery-dunning-0.11.1.sql`), documents issued before keep `NULL`.
+- partial index `billing_documents_buyer_address_idx` on `(buyer_address_id) WHERE buyer_address_id IS NOT NULL`:
+  whether a document within its retention still names an address (a person's removal, `addresses.prune`).
+  Added 2026-12-14 before v1; an existing database receives it, with the widened
+  `addon_event_outbox_subject_check` (`user.removed`), by hand (prepared as
+  `/var/tmp/core-privacy-deletion/schema-hand-step.sql`; `phi_server_dev` received it so).
 - Immutable once issued: only the file (once), `status`, `payment_state`, `credited_minor`, the write-off,
   `flags`, `subject_id` (on detach), the delivery (until `delivered_at`) and `version` are written after the insert.
 - Indexes: the person's list (`site_id, subject_id, issued_at DESC, id DESC` where a subject), the Site's

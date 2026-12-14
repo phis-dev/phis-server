@@ -5,7 +5,7 @@ import type { PoolClient } from "pg";
 import type { PhisUserField } from "@phis/contracts/users";
 
 import { enqueuePhisUserEvent } from "@/db/user-events.mts";
-import { listUserListenersOf } from "./commerce-listeners.ts";
+import { listUserListenersOf, listUserRemovedListenersOf } from "./commerce-listeners.ts";
 import { schedulePhisAddonEventDelivery } from "./event-trigger.ts";
 import { getPhisAddonInstalledManifest } from "./installed.ts";
 
@@ -18,6 +18,10 @@ import { getPhisAddonInstalledManifest } from "./installed.ts";
 /** The enabled Add-ons that require `users:v1` and declare a handler for the event. */
 export const listPhisUserListeners = (event: "user.registered" | "user.changed"): string[] =>
   listUserListenersOf(getPhisAddonInstalledManifest(), event);
+
+/** The enabled Add-ons that declare a handler for `user.removed` and require `users:v1` or `entitlements:v1`. */
+export const listPhisUserRemovedListeners = (): string[] =>
+  listUserRemovedListenersOf(getPhisAddonInstalledManifest());
 
 /** Owes the event to its listeners; answers the Sites a row was written for. */
 export async function announcePhisUserEvent(

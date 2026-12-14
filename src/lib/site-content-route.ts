@@ -8,6 +8,7 @@ import {
   readSiteWidgetContentRowsWithDb,
   saveSiteWidgetContent,
   SiteContentConflictError,
+  SiteContentPrivateAssetError,
   submitSiteWidgetContent,
   withdrawSiteWidgetContent,
   withdrawSiteWidgetContentSubmission,
@@ -199,6 +200,9 @@ export async function handleSiteEditorContentWrite(request: NextRequest) {
     });
     return NextResponse.json(result);
   } catch (writeError) {
+    if (writeError instanceof SiteContentPrivateAssetError) {
+      return NextResponse.json({ error: writeError.message }, { status: 400 });
+    }
     if (writeError instanceof SiteContentConflictError) {
       return NextResponse.json(
         {

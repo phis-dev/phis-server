@@ -3459,9 +3459,9 @@ CREATE TABLE IF NOT EXISTS phis.addon_event_outbox (
   CONSTRAINT addon_event_outbox_event_check CHECK (event <> ''),
   CONSTRAINT addon_event_outbox_hop_check CHECK (hop >= 0),
   CONSTRAINT addon_event_outbox_subject_check CHECK (
-    (subject_kind = 'thread' AND thread_id IS NOT NULL AND payment_id IS NULL AND subscription_id IS NULL AND emitter IS NULL AND event NOT IN ('payment.changed', 'entitlement.changed', 'product.changed', 'asset.changed', 'user.registered', 'user.changed', 'secret-instance.changed', 'billing-document.changed') AND event NOT LIKE '@%') OR
+    (subject_kind = 'thread' AND thread_id IS NOT NULL AND payment_id IS NULL AND subscription_id IS NULL AND emitter IS NULL AND event NOT IN ('payment.changed', 'entitlement.changed', 'product.changed', 'asset.changed', 'user.registered', 'user.changed', 'user.removed', 'secret-instance.changed', 'billing-document.changed') AND event NOT LIKE '@%') OR
     (subject_kind = 'billing-document' AND thread_id IS NULL AND payment_id IS NULL AND subscription_id IS NULL AND emitter IS NULL AND event = 'billing-document.changed') OR
-    (subject_kind = 'user' AND thread_id IS NULL AND payment_id IS NULL AND subscription_id IS NULL AND emitter IS NULL AND event IN ('user.registered', 'user.changed')) OR
+    (subject_kind = 'user' AND thread_id IS NULL AND payment_id IS NULL AND subscription_id IS NULL AND emitter IS NULL AND event IN ('user.registered', 'user.changed', 'user.removed')) OR
     (subject_kind = 'secret-instance' AND thread_id IS NULL AND payment_id IS NULL AND subscription_id IS NULL AND emitter IS NULL AND event = 'secret-instance.changed') OR
     (subject_kind = 'entitlement' AND thread_id IS NULL AND payment_id IS NULL AND subscription_id IS NULL AND emitter IS NULL AND event = 'entitlement.changed') OR
     (subject_kind = 'asset' AND thread_id IS NULL AND payment_id IS NULL AND subscription_id IS NULL AND emitter IS NULL AND event = 'asset.changed') OR
@@ -4405,6 +4405,9 @@ CREATE INDEX IF NOT EXISTS billing_documents_payment_idx ON phis.billing_documen
 CREATE INDEX IF NOT EXISTS billing_documents_corrects_idx ON phis.billing_documents (corrects_id) WHERE corrects_id IS NOT NULL;
 CREATE INDEX IF NOT EXISTS billing_documents_pending_idx ON phis.billing_documents (created_at) WHERE status = 'pending';
 CREATE INDEX IF NOT EXISTS billing_documents_retain_idx ON phis.billing_documents (retain_until);
+-- Whether a document still names an address (`addresses.prune`, and a person's removal): such an address is kept.
+CREATE INDEX IF NOT EXISTS billing_documents_buyer_address_idx
+  ON phis.billing_documents (buyer_address_id) WHERE buyer_address_id IS NOT NULL;
 CREATE INDEX IF NOT EXISTS billing_documents_due_idx ON phis.billing_documents (site_id, due_at) WHERE due_at IS NOT NULL;
 CREATE INDEX IF NOT EXISTS billing_documents_number_idx ON phis.billing_documents (site_id, number) WHERE number IS NOT NULL;
 -- The invoice of a subscription's period (`payments:v1` `period.documentId`, `findPhisBillingPeriodInvoice`).

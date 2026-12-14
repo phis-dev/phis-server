@@ -169,7 +169,8 @@ import { PHIS_TAX_USAGE, runPhisTaxCommand } from "./taxes.mts";
 import { PHIS_GRANT_USAGE, runPhisGrantCommand } from "./grants.mts";
 import { setPhisBillingRetentionYears, setPhisBillingStorageQuota } from "../db/billing.mts";
 import { runPhisAddonUsersCommand } from "./users.mts";
-import { listUserListenersOf } from "../lib/addons/commerce-listeners.ts";
+import { listBillingListenersOf, listUserListenersOf, listUserRemovedListenersOf } from "../lib/addons/commerce-listeners.ts";
+import { PhisAccountDeletionRefused, deletePhisAccount } from "../db/account-deletion.mts";
 import { PHIS_USERS_ACCESS_LOG_MAX_DAYS } from "../lib/constants/users.ts";
 import { runPhisProductCommand } from "./products.mts";
 import { reconcileProductSupplyAfterChange, syncAddonProductsAtSite } from "./product-sync.mts";
@@ -469,6 +470,7 @@ Usage:
   phis site admin --site <site key> --list
   phis site admin --site <site key> --email <email> --revoke
   phis site user --site <site key> --email <email> --password <pw> [--overwrite]
+  phis user delete --user <user id> [--site <site key>]   deletes the account on every Site, or removes the person from one
   phis site check --key|-k <site key> [--url <base url>]
   phis site config set source --key|-k <site key> [--source-host <host> --source-port <port> --source-path <path>]
   phis site config add --key|-k <site key> --instance-host <host> [--instance-port <port>] --instance-path <path>
@@ -2844,6 +2846,57 @@ async function addSuperUser(flags: FlagMap, json: boolean) {
  * at the first. What it does refuse is touching an existing account's password, because that credential
  * is not the Site's -- see `siteUserPassword`.
  */
+/**
+ * `phis user delete`: the operator's road to the procedure the Site Admin's users page takes
+ * (`deletePhisAccount`), for an account shared by several Sites, which no Site's admin governs whole.
+ * Without `--site` the account goes on every Site; with it, the person leaves that Site, which is the
+ * account's deletion where it is their only one. Refused, with nothing changed, while a subscription still
+ * runs or an invoice is still open.
+ *
+ * What waits for the commit is left to the serving instance: the events it owes are delivered by
+ * `addon-events.deliver`, and the private files it wrote down are removed from storage as the instance next
+ * deletes something on the Site -- this process cannot build the Media storage service.
+ */
+async function deleteUser(flags: FlagMap, json: boolean) {
+  const userId = Number(getRequiredFlag(flags, "user"));
+  if (!Number.isSafeInteger(userId) || userId < 1) {
+    throw new Error("--user is a user id.");
+  }
+  const siteKey = getOptionalFlag(flags, "site");
+  const site = typeof siteKey === "string" && siteKey ? await getSiteByKey(siteKey) : null;
+  const entries = Object.fromEntries(readAddonDesiredState(configRoot).addons
+    .map((entry) => [entry.addonId, { flags: entry.flags, manifest: entry.manifest }]));
+  let result: Awaited<ReturnType<typeof deletePhisAccount>>;
+  try {
+    result = await deletePhisAccount(getPool(), {
+      userId,
+      siteId: site?.id ?? null,
+      userRemovedListeners: listUserRemovedListenersOf(entries),
+      billingListeners: listBillingListenersOf(entries),
+    });
+  } catch (error) {
+    if (error instanceof PhisAccountDeletionRefused) {
+      throw new Error(`${error.code}: ${error.message}`);
+    }
+    throw error;
+  }
+  if (!result) {
+    throw new Error(site ? `User #${userId} is no member of ${site.key}.` : `No user #${userId}.`);
+  }
+  if (json) {
+    printJson({ ok: true, action: "user.delete", ...result, objects: result.objects.length });
+    return;
+  }
+  console.log(result.accountDeleted
+    ? `Deleted the account #${userId}${result.siteIds.length > 0 ? ` on site(s) ${result.siteIds.join(", ")}` : ""}.`
+    : `Removed user #${userId} from ${site!.key}; the account stays on site(s) ${result.remainingSiteIds.join(", ")}.`);
+  console.log(`  ${result.ticketsClosed} ticket(s) closed, ${result.documentsDetached} billing document(s) detached, ` +
+    `${result.addressesDeleted} address(es) deleted, ${result.addressesKept} kept as Removed for retained documents or shares.`);
+  if (result.objects.length > 0) {
+    console.log(`  ${result.objects.length} Media object(s) noted for removal; the serving instance clears them as it deletes.`);
+  }
+}
+
 async function grantSiteAdmin(flags: FlagMap, json: boolean) {
   const site = await getSiteByKey(getRequiredFlag(flags, "site"));
 
@@ -3368,6 +3421,11 @@ async function main() {
 
   if (group === "site" && command === "admin") {
     await grantSiteAdmin(flags, json);
+    return;
+  }
+
+  if (group === "user" && command === "delete") {
+    await deleteUser(flags, json);
     return;
   }
 

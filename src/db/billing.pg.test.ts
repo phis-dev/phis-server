@@ -6,7 +6,7 @@ import { PhisBillingDocumentFlag, PhisBillingNumberSeriesFlag, type PhisBillingD
 import { PhisPaymentDocumentFeatureFlag, type PhisPaymentProviderDocument, type PhisPaymentProviderV1 } from "@phis/contracts/payments";
 
 import {
-  attachPhisBillingFile, closePhisBillingSeriesById, createPhisBillingSeries, detachPhisBillingDocumentsOfUser, editPhisBillingSeries,
+  attachPhisBillingFile, closePhisBillingSeriesById, createPhisBillingSeries, editPhisBillingSeries,
   failPhisProviderDocuments, getPhisBillingDocumentFor, issuePhisBillingDocument, listPhisBillingDocumentsFor, listPhisBillingSeriesRecords,
   openPhisBillingDocument, phisProviderDocumentCollector, previewPhisBillingSeries, readPhisBillingDocumentFile, recordPhisBillingSettlement,
   removeExpiredPhisBillingDocuments, retryPhisProviderDocument, verifyPhisBillingOpen, voidIncompletePhisBillingDocuments, voidPhisBillingDocument,
@@ -23,7 +23,7 @@ import {
 import { ensureEntitlementSubject } from "./entitlements.mts";
 import { readPhisPayment, readPhisPaymentProfile } from "./payments.mts";
 import { syncPhisPaymentSubscriptionPeriodDocument } from "./payment-subscriptions.mts";
-import { deleteUserAccount } from "./user-accounts";
+import { deletePhisAccount } from "./account-deletion.mts";
 import { closePhiTestPool, createPhiTestSite, createPhiTestUser, dropPhiTestSites, requirePhiTestDatabase, type PhiTestSite } from "../../test/pg/harness";
 import { billingContent, billingPayment } from "../../test/billing-fixtures";
 
@@ -497,20 +497,22 @@ describe("billing:v1 documents and number series", () => {
   });
 
   describe("detaching and retention", () => {
-    it("detaches a person's documents when they are deleted, and on request", async () => {
+    it("detaches a person's documents when they are deleted, and owes billing-document.changed for each", async () => {
       const pool = await requirePhiTestDatabase();
       const theirs = await issue({ kind: "confirmation", series: undefined, file: "none", subject: leavingSubject });
-      await deleteUserAccount(leaving);
+      await deletePhisAccount(pool, { userId: leaving, siteId: null, userRemovedListeners: [], billingListeners: listeners() });
       const detached = await readPhisBillingDocument(pool, site.id, theirs.id);
       expect(detached!.subjectId).toBeNull();
       expect(detached!.record.subject).toBeNull();
       expect(detached!.record.flags & PhisBillingDocumentFlag.Detached).toBeTruthy();
-      const mine = await issue({ kind: "confirmation", series: undefined, file: "none" });
-      const client = await pool.connect();
-      try { expect(await detachPhisBillingDocumentsOfUser(client, site.id, owner, listeners)).toBeGreaterThan(0); } finally { client.release(); }
-      expect((await listPhisBillingDocumentsFor(personActor(owner), { subject: ownerSubject })).documents.some(document => document.id === mine.id)).toBe(false);
-      expect(await getPhisBillingDocumentFor(personActor(owner), mine.id)).toBeNull();
-      expect((await getPhisBillingDocumentFor(personActor(stranger, true), mine.id))!.flags & PhisBillingDocumentFlag.Detached).toBeTruthy();
+      expect(detached!.record.version).toBe(theirs.version + 1);
+      expect((await getPhisBillingDocumentFor(personActor(stranger, true), theirs.id))!.flags & PhisBillingDocumentFlag.Detached).toBeTruthy();
+      const { rows } = await pool.query<{ addon_id: string; payload: { documentId: string; version: number } }>(
+        `SELECT addon_id, payload FROM phis.addon_event_outbox
+          WHERE site_id = $1 AND event = 'billing-document.changed' AND payload->>'documentId' = $2 AND (payload->>'version')::int = $3
+          ORDER BY addon_id`,
+        [site.id, theirs.id, theirs.version + 1]);
+      expect(rows.map(row => row.addon_id)).toEqual([ISSUER, SELLER]);
     });
 
     it("removes a document whose retention has ended, but not an invoice a kept credit note refers to", async () => {

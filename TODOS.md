@@ -420,12 +420,6 @@ front of is infrastructure work, and belongs with
 
 ## Server Add-ons
 
-- **Purging removed and orphaned addresses (`phis.site_addresses`).** An address the person removed after it
-  was handed to an Add-on stays as `Removed` for the records that may point at it, and the addresses of a
-  deleted account stay without a person. Neither is purged yet: it needs the records' retention (an
-  invoice's legal period), which Core does not know, so either a per-Site retention for removed addresses
-  or a capability by which an Add-on releases the addresses it no longer needs.
-
 - **`users:v1` phone search across spellings.** The member picker matches a telephone number as a substring
   of the stored digits with the query's leading zeros dropped, so `079 555 01 02` finds `+41 79 555 01 02`
   and the national spelling, but `+41 79 555 01 02` does not find `079 555 01 02`: the digits do not say

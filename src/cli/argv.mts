@@ -94,6 +94,7 @@ export const PHIS_COMMAND_FLAGS: Record<string, FlagSpec> = {
   "site locale add": { key: S, locale: S },
   "site admin": { site: S, email: S, password: S, "first-name": S, "last-name": S, list: B, revoke: B },
   "site user": { site: S, email: S, password: S, overwrite: B },
+  "user delete": { user: S, site: S },
   "site check": { key: S, url: S },
   "site config set source": { key: S, "source-host": S, "source-port": S, "source-path": S },
   "site config add": { key: S, "instance-host": S, "instance-port": S, "instance-path": S },

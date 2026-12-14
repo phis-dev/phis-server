@@ -20,6 +20,7 @@ import {
 import { withPoolTransaction } from "../lib/db-transaction.ts";
 import { digestPhisAddonManifest } from "../lib/addons/manifest.ts";
 import { PHIS_ADDON_FLAG_GLOBALLY_ENABLED, PHI_SITE_SERVER_ADDON_FLAG_REQUESTED_ENABLED } from "../lib/constants/server-addons.ts";
+import { PhisMediaSpaceKind } from "../lib/constants/media-space-kinds.ts";
 import { loadInstalledAddonRuntime, readAddonDesiredState } from "./addons.mts";
 
 type Flags = Map<string, string | boolean>;
@@ -141,9 +142,14 @@ async function readLogoAsset(pool: Pool, siteId: number, value: string): Promise
   if (value === "none") return null;
   const id = Number(value);
   if (!Number.isSafeInteger(id) || id < 1) throw new Error("--logo-asset is an Asset id or none.");
-  const asset = (await pool.query<{ content_type: string; bytes: string | null }>("SELECT content_type, bytes::text FROM phis.media_assets WHERE site_id = $1 AND id = $2",
+  const asset = (await pool.query<{ content_type: string; bytes: string | null; space_kind: number }>(
+    `SELECT a.content_type, a.bytes::text, s.kind AS space_kind FROM phis.media_assets a
+       JOIN phis.media_spaces s ON s.id = a.space_id AND s.site_id = a.site_id
+      WHERE a.site_id = $1 AND a.id = $2`,
     [siteId, id])).rows[0];
   if (!asset) throw new Error(`Asset ${id} is not in this Site's Media library.`);
+  // A person's own files go with their account; what every document prints never comes from one.
+  if (asset.space_kind === PhisMediaSpaceKind.User) throw new Error(`Asset ${id} lies in a personal Space; the logo is a file of the Site's library.`);
   const gap = phisBillingRenderLogoGap({ contentType: asset.content_type, bytes: asset.bytes === null ? null : Number(asset.bytes) });
   if (gap) throw new Error(gap);
   return id;

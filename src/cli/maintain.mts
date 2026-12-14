@@ -12,6 +12,7 @@ import {
   forgetExpiredPhisUsersAccessLog,
   forgetSettledPhisHookDeliveries,
   forgetSettledPhisQueueRows,
+  prunePhisSiteAddresses,
   releaseExpiredPhisUploadSessions,
 } from "../db/maintenance.mts";
 import { purgeUnusedPhisSecretInstancesWithDb } from "../db/server-secret-instances.mts";
@@ -184,6 +185,11 @@ export const PHI_MAINTENANCE_TASKS: readonly PhiMaintenanceTask[] = Object.freez
     id: "users-access-log",
     summary: "Forget the users:v1 access log entries past each Site's retention.",
     run: (pool, { dryRun }) => forgetExpiredPhisUsersAccessLog(pool, { dryRun }),
+  },
+  {
+    id: "addresses",
+    summary: "Delete removed addresses and guests' addresses older than 30 days that no retained document and no share names.",
+    run: (pool, { dryRun }) => prunePhisSiteAddresses(pool, { dryRun }),
   },
   {
     id: "secret-instances",

@@ -36,3 +36,13 @@ export const listProductListenersOf = (entries: PhisInstalledManifestEntries) =>
 export const listUserListenersOf = (entries: PhisInstalledManifestEntries, event: "user.registered" | "user.changed") =>
   listenersOf(entries, event).filter((addonId) =>
     entries[addonId]!.manifest.requiredCoreCapabilities.includes(PHIS_CORE_CAPABILITIES.users));
+
+/**
+ * The enabled Add-ons that declare a handler for `user.removed` and require `users:v1` or `entitlements:v1`:
+ * an Add-on that knows people only by their subject -- a licence -- has to hear that the person is gone too.
+ */
+export const listUserRemovedListenersOf = (entries: PhisInstalledManifestEntries) =>
+  listenersOf(entries, PHIS_ADDON_EVENTS.userRemoved).filter((addonId) => {
+    const required = entries[addonId]!.manifest.requiredCoreCapabilities;
+    return required.includes(PHIS_CORE_CAPABILITIES.users) || required.includes(PHIS_CORE_CAPABILITIES.entitlements);
+  });

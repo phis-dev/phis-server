@@ -528,6 +528,19 @@ Sets the password of an existing account that is a member of the Site. Refuses w
 already has a password unless `--overwrite` is given. The credential belongs to the account, not to
 the Site, so it opens every Site the account is a member of; the command prints how many.
 
+### `phis user delete --user <user id> [--site <site key>]`
+
+Deletes a person's account on every Site it belongs to, or with `--site` removes the person from that one
+Site -- the account's deletion where it is their only Site. The same procedure as deleting a user on a Site's
+Users page, for an account several Sites share, which no Site's admin governs whole. On each Site concerned:
+the person's private Media Space goes with its files (noted for removal; the serving instance removes them
+from storage as it next deletes something there), their support tickets lose requester and e-mail address and
+are closed where open, their billing documents are detached and kept, their addresses are deleted unless a
+billing document within its retention or an Add-on's share names them (then kept as `Removed` until the Core
+job `addresses.prune` finds nothing naming them), and `user.removed` is owed to the Add-ons that listen, which
+`addon-events.deliver` delivers. Refused with nothing changed (`account_has_running_subscriptions`,
+`account_has_open_invoices`) while a subscription of the person still runs or an invoice is still open.
+
 ### `phis site check --key <site key> [--url <base url>]`
 
 Asks a running Site which of its Modules are deactivated because a server capability is missing:
@@ -1746,7 +1759,7 @@ Runs the cleanup tasks by hand, now, in the order below. `--list` prints them.
 
 The server does this on its own: every task except `addon-storage` is also a Core job that the server's
 clock runs (`payments.recover`, `upload-sessions.prune` and `cdn-uploads.prune` hourly; `queues.prune`, `hook-deliveries.prune`,
-`addon-assets.collect`, `support-tickets.close` and `secret-instances.purge` nightly, see
+`addon-assets.collect`, `support-tickets.close`, `addresses.prune` and `secret-instances.purge` nightly, see
 [SERVER_ADDONS.md](../SERVER_ADDONS.md#maintenance-without-a-timer)). **You need no timer for it.** The
 job and the task call one function, so this command does what the job does -- it is for running a step
 out of turn, for `--dry-run`, and for `addon-storage`, which lists every store in full and so is the one
@@ -1761,6 +1774,7 @@ step left out of the clock. Tasks are bounded and idempotent:
 | `hook-deliveries` | Deletes the records of verified hook deliveries (`phis.addon_hook_deliveries`, used to recognise a retried webhook) older than 30 days, far past any sender's retry window. Up to 1000 rows per statement and 50 statements per run. |
 | `queue-retention` | Deletes settled rows of three queues: `phis.notification_outbox` rows with `sent_at` older than 90 days, `phis.payment_notification_receipts` rows that are `processed` with `processed_at` older than 90 days, and `phis.addon_event_outbox` rows with `delivered_at` older than 30 days. Rows still owed are never deleted, however old; neither are mails dropped without sending or given up after their attempts. Removes up to 1000 rows per statement and 50 statements per table per run (the next run continues), and reports one line with the counts per table. With `--dry-run` it only counts. |
 | `addon-storage` | Lists every Add-on store of every Site and rewrites its byte and object counters from what is really stored, the same as `phis addon storage --recount` for all of them. Costs a full listing per store; stores this process cannot reach are named and skipped. With `--dry-run` it only reports how many stores it would list. |
+| `addresses` | Deletes the `Removed` addresses and the guests' addresses older than 30 days that no billing document within its retention and no Add-on share names. At most 1000 per run, rows locked `SKIP LOCKED`. The same step as the Core job `addresses.prune` (daily 03:35). With `--dry-run` it only counts. |
 | `secret-instances` | Deletes the secret instances that were never bound (`bindInstance`) and never read within 7 days of their creation -- a credential form that was abandoned -- with their sealed values, an audit row each (action 7, no actor) and `secret-instance.changed` (`deleted`) owed to the owner where it listens. At most 100 per statement and 20 statements per run, rows locked `SKIP LOCKED`. The same step as the Core job `secret-instances.purge` (daily 03:50). With `--dry-run` it only counts. |
 | `support-requester-window` | Closes resolved support tickets whose requester did not answer within the window (the ticket type's, else the Site's; `0` switches it off), recording a close event. At most 500 per run, oldest resolution first; tickets locked by another writer are left to the next run. Reads already show such tickets as closed, so this only brings the stored row in line. |
 

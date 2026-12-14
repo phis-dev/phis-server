@@ -430,3 +430,23 @@ export async function searchLatestRegistrationIntentProfiles(siteId: number, que
       }) satisfies RegistrationIntentProfileSearchRecord,
   );
 }
+
+/**
+ * Registrations nobody completed, a week after their link ran out (privacy design 2026-12-14, E17): the
+ * address, the names and the sealed password of a person who never became a member are kept no longer
+ * than it takes to tell them the link expired. A consumed registration stays, with its personal fields
+ * already given up, as the history of the account it made. Bounded; the hourly `auth.prune` goes on.
+ */
+export async function deleteStaleRegistrationIntents(limit = 1000) {
+  const { rowCount } = await getPool().query(
+    `DELETE FROM phis.registration_intents
+      WHERE id IN (
+        SELECT id FROM phis.registration_intents
+         WHERE status <> $1 AND verification_token_expires_at < NOW() - INTERVAL '7 days'
+         ORDER BY id
+         LIMIT $2
+           FOR UPDATE SKIP LOCKED)`,
+    [REGISTRATION_INTENT_STATUS_CONSUMED, limit],
+  );
+  return rowCount ?? 0;
+}

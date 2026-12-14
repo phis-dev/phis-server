@@ -427,18 +427,6 @@ export async function deletePhisBillingDocument(db: Db, id: string) {
   await db.query("DELETE FROM phis.billing_documents WHERE id = $1", [id]);
 }
 
-/**
- * Detaches a person's documents on a Site (`Detached`, subject gone): what their deletion request does
- * within the retention. Answers the documents that changed, for their event.
- */
-export async function detachPhisBillingDocumentsOfSubject(db: Db, siteId: number, subjectId: number): Promise<PhisStoredBillingDocument[]> {
-  const { rows } = await db.query<{ id: string }>(`UPDATE phis.billing_documents SET subject_id = NULL, flags = flags | 4, version = version + 1, updated_at = NOW()
-    WHERE site_id = $1 AND subject_id = $2 RETURNING id::text`, [siteId, subjectId]);
-  const changed: PhisStoredBillingDocument[] = [];
-  for (const row of rows) changed.push((await readPhisBillingDocument(db, siteId, row.id))!);
-  return changed;
-}
-
 /** The person behind an entitlement subject of a Site, for the subject a document names. */
 export async function findPhisBillingSubjectId(db: Db, siteId: number, subject: string): Promise<number | null> {
   const { rows } = await db.query<{ id: number }>("SELECT id FROM phis.entitlement_subjects WHERE site_id = $1 AND reference = $2", [siteId, subject]);

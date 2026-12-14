@@ -27,8 +27,14 @@ vi.mock("@/db/site-widget-content", async () => {
       this.currentVersionId = currentVersionId;
     }
   }
+  class SiteContentPrivateAssetError extends Error {
+    constructor(readonly assetId: number) {
+      super(`Media asset ${assetId} lies in a personal Space.`);
+    }
+  }
   return {
     SiteContentConflictError,
+    SiteContentPrivateAssetError,
     isSiteWidgetContentStorage: (value: unknown) => ["text", "html", "markdown", "asset"].includes(value as string),
     saveSiteWidgetContent: mocks.save,
     publishSiteWidgetContent: mocks.publish,
@@ -39,7 +45,7 @@ vi.mock("@/db/site-widget-content", async () => {
   };
 });
 
-import { SiteContentConflictError } from "@/db/site-widget-content";
+import { SiteContentConflictError, SiteContentPrivateAssetError } from "@/db/site-widget-content";
 import {
   handleSiteEditorContentPublish,
   handleSiteEditorContentWrite,
@@ -82,6 +88,15 @@ describe("Widget content routes", () => {
       referenceAreaId: 1,
       createdByUserId: 7,
     }));
+  });
+
+  it("answers 400 with the sentence for a file of a private Space", async () => {
+    mocks.save.mockRejectedValue(new SiteContentPrivateAssetError(9));
+    const response = await handleSiteEditorContentWrite(request("PUT", "/api/site/editor/content", {
+      instanceId: INSTANCE_ID, storage: "text", value: "x", baseVersionId: null,
+    }));
+    expect(response.status).toBe(400);
+    expect(await response.json()).toEqual({ error: "Media asset 9 lies in a personal Space." });
   });
 
   it("answers 409 with the current version when somebody saved in between", async () => {

@@ -28,6 +28,7 @@ import {
   setSupportForwardingTargetSourceForTests,
   SupportForwardError,
 } from "../lib/support-forwarding";
+import { deletePhisAccount } from "./account-deletion.mts";
 import { createSupportTicket, getSupportTicketDetail, updateSupportTicketTask } from "./support";
 import { addThreadMessage, getThreadDetail } from "./threads";
 import {
@@ -302,6 +303,22 @@ describe("support forwarding", () => {
       message: "We are on it.",
     });
     const asProvider = await getThreadDetail(silentSite.id, { kind: "provider", providerId: PROVIDER_ID }, silent.ticket.threadId);
+    expect(asProvider?.messages.map((message) => message.bodyText)).toEqual([null, "We are on it."]);
+  });
+
+  it("keeps withholding a requester's words once their account is deleted", async () => {
+    const pool = await requirePhiTestDatabase();
+    const site = await createPhiTestSite("forward-removed");
+    const external = { flags: PhisSupportTicketTypeFlag.External, closePolicy: PhisSupportClosePolicy.Confirm };
+    useTargets([{ providerKey: "issues", usable: true, label: "Tracker" }]);
+    const { ticket, requester, supporter } = await openTicket(site, external, false);
+    await forwardSupportTicket({ site, ticketId: ticket.id, target: "issues#acme/app", title: null, actorUserId: supporter });
+    await addThreadMessage({
+      siteId: site.id, threadId: ticket.threadId, reader: { kind: "user", userId: supporter }, message: "We are on it.",
+    });
+    // Their participation, and with it the missing consent, goes with the account; the message stays, authorless.
+    await deletePhisAccount(pool, { userId: requester, siteId: null, userRemovedListeners: [], billingListeners: [] });
+    const asProvider = await getThreadDetail(site.id, { kind: "provider", providerId: PROVIDER_ID }, ticket.threadId);
     expect(asProvider?.messages.map((message) => message.bodyText)).toEqual([null, "We are on it."]);
   });
 
