@@ -128,12 +128,16 @@ describe("retention", () => {
       await finishPhiJobRun(pool, { run: { ...key, id: claim.run.id, slotAt: claim.run.slotAt }, instanceId: "a", error });
       await pool.query(`UPDATE phis.job_runs SET finished_at = NOW() - $2::interval WHERE id = $1::bigint`, [claim.run.id, age]);
     }
-    const dropped = await prunePhiJobRuns(pool, {
+    const ownRows = async () =>
+      (await pool.query(`SELECT COUNT(*)::int AS n FROM phis.job_runs WHERE owner = $1 AND job_id = $2`, [OWNER, "prune"])).rows[0].n as number;
+    const before = await ownRows();
+    // The prune is global: on a shared database it also counts other owners' rows, so only this test's rows are compared.
+    await prunePhiJobRuns(pool, {
       subHourlyOwnerJobs: [{ owner: OWNER, jobId: "prune" }],
       subHourlyMs: 24 * 60 * 60_000,
       allMs: 30 * 24 * 60 * 60_000,
     });
-    expect(dropped).toBe(2);
+    expect(before - (await ownRows())).toBe(2);
     const left = await listPhiJobRuns(pool, { owner: OWNER, jobId: "prune" });
     expect(left.map((run) => run.error)).toEqual([null, "failed"]);
     expect((await listPhiJobStates(pool, { owner: OWNER })).some((state) => state.jobId === "prune")).toBe(true);
