@@ -11,6 +11,9 @@ import { PHI_SITE_SERVER_ADDON_FLAG_REQUESTED_ENABLED } from "../lib/constants/s
 import { SUPPORT_TICKET_EVENT_CLOSED } from "../lib/constants/support.ts";
 import { PHIS_SITE_ADDRESS_DEFAULT_FLAGS } from "../lib/constants/users.ts";
 
+/** The folder of a Site's Space that holds the attachments of its conversations after their author is gone. */
+const SUPPORT_ATTACHMENTS_FOLDER = "Support attachments";
+
 /**
  * Removing a person: from one Site, or their whole account (design 2026-12-14, privacy deletion).
  *
@@ -26,9 +29,10 @@ import { PHIS_SITE_ADDRESS_DEFAULT_FLAGS } from "../lib/constants/users.ts";
  * - Refused, with nothing changed, while a subscription of the person still runs or an invoice of theirs is
  *   still open (`PhisAccountDeletionRefused`): staff ends the one or settles or writes off the other first.
  * - The person's private Spaces (kind 2) go whole, storage included: every object -- Assets, their variants
- *   and cuts, staged uploads -- is written down in `media_discarded_objects` in this transaction, the links
- *   of their files to thread messages go, and then the Spaces. Nothing is moved: a private Space holds
- *   personal files only, since content refuses to point into one.
+ *   and cuts, staged uploads -- is written down in `media_discarded_objects` in this transaction, and then the
+ *   Spaces. The one thing that moves out first is an attachment linked to a thread message: it stays with its
+ *   ticket, in the Site's Space under `Support attachments`, owned by the Site (owner 2026-12-14). Content
+ *   refuses to point into a private Space, so nothing else needs to move.
  * - Their Support tickets lose the requester and the requester's e-mail address and are closed where open;
  *   what was written stays until ticket retention.
  * - Their billing documents are detached (`Detached`, subject gone) and announced as changed, set-based.
@@ -130,13 +134,51 @@ export async function deletePhisAccount(pool: Pool, input: {
     if (blocked?.open) throw new PhisAccountDeletionRefused("account_has_open_invoices");
 
     /*
-     * 3. The private Spaces, storage included. Every object is written down first, while rows still name
-     * it: the Assets, their variants and font cuts, and staged uploads, as the Add-on purge notes an Add-on
-     * Space's (`server-addon-migrate.mts`). `DISTINCT ON` because a finished upload keeps its staging key
-     * as the Asset's key. Then the links to thread messages go -- the person's own ticket attachments and
-     * anything else they attached -- which would otherwise refuse the Assets at commit, and then the Spaces,
-     * whose cascade takes folders, Assets, variants, cuts, the avatar and the upload sessions.
+     * 3. The private Spaces, storage included -- except what a conversation holds. An attachment linked to a
+     * thread message stays with its ticket, whether the person was its requester or staff (owner decision
+     * 2026-12-14): it moves into the Site's Space, into the folder `Support attachments` (made where
+     * missing), with the Site as its owner (`owner_user_id` NULL). The link and the delivery rules stay, so
+     * whoever may read the ticket still reads its files; the ticket retention job deletes them with it.
+     * Nothing else moves.
+     *
+     * Then every object left in the private Spaces is written down, while rows still name it: the Assets,
+     * their variants and font cuts, and staged uploads, as the Add-on purge notes an Add-on Space's
+     * (`server-addon-migrate.mts`). A moved Asset is no longer in a private Space, so it is not written
+     * down; the staged upload that produced it is not either, as a finished upload keeps its staging key as
+     * the Asset's key (`DISTINCT ON` for the same reason). Then the Spaces go, whose cascade takes folders,
+     * Assets, variants, cuts, the avatar and the upload sessions.
      */
+    await client.query(
+      `WITH spaces AS (
+         SELECT id, site_id FROM phis.media_spaces
+          WHERE kind = ${PhisMediaSpaceKind.User} AND user_id = $1 AND site_id = ANY($2::smallint[])
+       ), sites AS (
+         SELECT id, site_id FROM phis.media_spaces
+          WHERE kind = ${PhisMediaSpaceKind.Site} AND site_id = ANY($2::smallint[])
+       ), made AS (
+         INSERT INTO phis.media_folders (site_id, space_id, name)
+         SELECT site_id, id, '${SUPPORT_ATTACHMENTS_FOLDER}' FROM sites
+         WHERE EXISTS (
+           SELECT 1 FROM phis.thread_message_assets link
+             JOIN phis.media_assets a ON a.id = link.asset_id
+             JOIN spaces s ON s.id = a.space_id AND s.site_id = a.site_id
+          WHERE a.site_id = sites.site_id
+         )
+         ON CONFLICT DO NOTHING
+         RETURNING id, site_id, space_id
+       ), target AS (
+         SELECT id, site_id, space_id FROM made
+         UNION ALL
+         SELECT f.id, f.site_id, f.space_id FROM phis.media_folders f JOIN sites ON sites.id = f.space_id AND sites.site_id = f.site_id
+          WHERE f.parent_id IS NULL AND LOWER(f.name) = LOWER('${SUPPORT_ATTACHMENTS_FOLDER}')
+       )
+       UPDATE phis.media_assets a
+          SET space_id = target.space_id, folder_id = target.id, owner_user_id = NULL, updated_at = NOW()
+         FROM spaces s, target
+        WHERE a.space_id = s.id AND a.site_id = s.site_id AND target.site_id = a.site_id
+          AND EXISTS (SELECT 1 FROM phis.thread_message_assets link WHERE link.asset_id = a.id)`,
+      [userId, siteIds],
+    );
     const { rows: noted } = await client.query<{ id: string; site_id: number; storage_profile_id: number; storage_key: string }>(
       `WITH spaces AS (
          SELECT id, site_id FROM phis.media_spaces
@@ -157,18 +199,16 @@ export async function deletePhisAccount(pool: Pool, input: {
          UNION ALL
          SELECT u.site_id, u.storage_profile_id, u.staging_storage_key AS storage_key
            FROM phis.media_upload_sessions u JOIN spaces s ON s.id = u.space_id AND s.site_id = u.site_id
+          WHERE NOT EXISTS (
+            SELECT 1 FROM phis.media_assets kept
+             WHERE kept.storage_profile_id = u.storage_profile_id AND kept.storage_key = u.staging_storage_key
+               AND kept.space_id NOT IN (SELECT id FROM spaces)
+          )
        )
        INSERT INTO phis.media_discarded_objects (site_id, storage_profile_id, storage_key)
        SELECT DISTINCT ON (storage_profile_id, storage_key) site_id, storage_profile_id, storage_key FROM objects
        ON CONFLICT (storage_profile_id, storage_key) DO UPDATE SET discarded_at = NOW()
        RETURNING id, site_id, storage_profile_id, storage_key`,
-      [userId, siteIds],
-    );
-    await client.query(
-      `DELETE FROM phis.thread_message_assets link
-        USING phis.media_assets a, phis.media_spaces s
-        WHERE link.asset_id = a.id AND s.id = a.space_id AND s.site_id = a.site_id
-          AND s.kind = ${PhisMediaSpaceKind.User} AND s.user_id = $1 AND s.site_id = ANY($2::smallint[])`,
       [userId, siteIds],
     );
     await client.query(

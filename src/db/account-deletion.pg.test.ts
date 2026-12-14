@@ -157,7 +157,7 @@ describe.skipIf(process.env.PHIS_PG_TEST !== "1")("account deletion", () => {
     await closePhiTestPool();
   });
 
-  it("deletes a person with a ticket attachment: the private Space goes whole, its objects are noted, nothing is moved", async () => {
+  it("deletes a person with a ticket attachment: the private Space goes whole, its objects are noted, the attachments stay with the ticket", async () => {
     const ada = await createPhiTestUser(site);
     const staff = await createPhiTestUser(site);
     const customer = await createPhiTestUser(site);
@@ -172,6 +172,7 @@ describe.skipIf(process.env.PHIS_PG_TEST !== "1")("account deletion", () => {
     const theirs = await ticket(site, customer, "Not Ada's");
     await pool.query(`INSERT INTO phis.thread_message_assets (message_id, asset_id) VALUES ($1, $2), ($3, $4)`,
       [own.messageId, attachment, theirs.messageId, sentAsStaff]);
+    const loose = await createPhiTestAsset(site, `removal/loose-${ada}`, { spaceId: space });
     const kept = await createPhiTestAsset(site, `removal/site-${ada}`);
     const staffSpace = await privateSpace(site, staff);
 
@@ -180,21 +181,35 @@ describe.skipIf(process.env.PHIS_PG_TEST !== "1")("account deletion", () => {
     expect(result).toMatchObject({ userId: ada, accountDeleted: true, siteIds: [site.id], remainingSiteIds: [], ticketsClosed: 1 });
     expect((await pool.query(`SELECT 1 FROM phis.user_accounts WHERE id = $1`, [ada])).rowCount).toBe(0);
     expect((await pool.query(`SELECT 1 FROM phis.media_spaces WHERE id = $1`, [space])).rowCount).toBe(0);
-    expect((await pool.query(`SELECT 1 FROM phis.media_assets WHERE id = ANY($1::int[])`, [[attachment, sentAsStaff, avatar]])).rowCount).toBe(0);
-    // Nothing moved into the Site's library, and nobody else's Space or file was touched.
-    expect((await pool.query(`SELECT 1 FROM phis.media_assets WHERE space_id = $1 AND storage_key LIKE $2`, [site.siteSpaceId, `removal/%-${ada}`])).rowCount).toBe(1);
+    // The other private files are gone, the avatar and one nobody attached.
+    expect((await pool.query(`SELECT 1 FROM phis.media_assets WHERE id = ANY($1::int[])`, [[avatar, loose]])).rowCount).toBe(0);
+    // The ticket's attachments, the requester's and the staff member's, stay: in the Site's Space under
+    // "Support attachments", owned by the Site, and still linked to their messages.
+    const { rows: stayed } = await pool.query<{ id: number; space_id: number; owner_user_id: number | null; folder: string }>(
+      `SELECT a.id, a.space_id, a.owner_user_id, f.name AS folder FROM phis.media_assets a
+         JOIN phis.media_folders f ON f.id = a.folder_id AND f.space_id = a.space_id
+        WHERE a.id = ANY($1::int[]) ORDER BY a.id`, [[attachment, sentAsStaff]]);
+    expect(stayed).toEqual([attachment, sentAsStaff].sort((x, y) => x - y)
+      .map((id) => ({ id, space_id: site.siteSpaceId, owner_user_id: null, folder: "Support attachments" })));
+    expect((await pool.query(`SELECT 1 FROM phis.media_folders WHERE space_id = $1 AND LOWER(name) = 'support attachments'`, [site.siteSpaceId])).rowCount).toBe(1);
+    // Nothing else moved into the Site's library, and nobody else's Space or file was touched.
+    expect((await pool.query(`SELECT 1 FROM phis.media_assets WHERE space_id = $1 AND storage_key LIKE $2`, [site.siteSpaceId, `removal/%-${ada}`])).rowCount).toBe(3);
     expect((await pool.query(`SELECT 1 FROM phis.media_assets WHERE id = $1`, [kept])).rowCount).toBe(1);
     expect((await pool.query(`SELECT 1 FROM phis.media_spaces WHERE id = $1`, [staffSpace])).rowCount).toBe(1);
     // Every object is written down for the store, in the same commit.
     const { rows: notes } = await pool.query<{ storage_key: string }>(
       `SELECT storage_key FROM phis.media_discarded_objects WHERE site_id = $1 AND storage_key LIKE $2 ORDER BY storage_key`,
       [site.id, `removal/%-${ada}%`]);
-    expect(notes.map((row) => row.storage_key)).toEqual(expect.arrayContaining(
-      [`removal/attachment-${ada}`, `removal/avatar-${ada}`, `removal/staff-${ada}`]));
+    expect(notes.map((row) => row.storage_key)).toEqual(expect.arrayContaining([`removal/avatar-${ada}`, `removal/loose-${ada}`]));
+    // What a ticket keeps is not written down for the store.
+    expect(notes.map((row) => row.storage_key)).not.toEqual(expect.arrayContaining([`removal/attachment-${ada}`]));
+    expect(notes.map((row) => row.storage_key)).not.toEqual(expect.arrayContaining([`removal/staff-${ada}`]));
     expect(result!.objects.map((object) => object.storageKey)).toEqual(expect.arrayContaining(notes.map((row) => row.storage_key)));
-    // The messages stay; only the links to the private files went.
+    // The messages and their links stay: the ticket still lists its attachments.
     expect((await pool.query(`SELECT 1 FROM phis.thread_messages WHERE id = ANY($1::int[])`, [[own.messageId, theirs.messageId]])).rowCount).toBe(2);
-    expect((await pool.query(`SELECT 1 FROM phis.thread_message_assets WHERE message_id = ANY($1::int[])`, [[own.messageId, theirs.messageId]])).rowCount).toBe(0);
+    expect((await pool.query(`SELECT 1 FROM phis.thread_message_assets WHERE message_id = ANY($1::int[])`, [[own.messageId, theirs.messageId]])).rowCount).toBe(2);
+    const detail = await getThreadDetail(site.id, { kind: "user", userId: customer }, theirs.threadId);
+    expect(detail!.messages.flatMap((message) => message.assets.map((asset) => asset.assetId))).toEqual([sentAsStaff]);
     // Their ticket: no requester, no e-mail, closed with the reason; the other person's ticket is as it was.
     const { rows: [closed] } = await pool.query<{ requester_user_id: number | null; requester_email: string | null; status: number; closed_at: Date | null }>(
       `SELECT requester_user_id, requester_email, status, closed_at FROM phis.support_tickets WHERE id = $1`, [own.id]);
