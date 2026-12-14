@@ -38,6 +38,11 @@ import {
   phisAddonUnindexedSearches,
 } from "../lib/addons/query-descriptor.ts";
 import { ensurePhisAddonSiteGroups } from "../db/server-addon-groups.mts";
+import {
+  readPhisAddonConfigurationStates,
+  refreshPhisAddonConfigurationStatuses,
+  type PhisAddonConfigurationState,
+} from "../db/server-addon-settings.mts";
 import { reconcileProductSupplyAfterChange, syncAddonProductsAtSite } from "./product-sync.mts";
 import {
   isPhiSiteMember,
@@ -644,6 +649,36 @@ export async function upgradeAddon(root: string, flags: FlagMap) {
   };
 }
 
+/**
+ * What the installed manifests make of each Site's stored configuration status, without writing.
+ *
+ * Only Sites that are not ready, or would change, are returned: after an upgrade this is the list of
+ * Sites whose Add-on stops running at the next reconcile, with the settings that stop it.
+ */
+export async function previewAddonConfiguration(root: string, pool: Pool, addonId?: string) {
+  const out: Array<PhisAddonConfigurationState & { addonId: string }> = [];
+  for (const { addonId: id, manifest } of readAddonDesiredState(root).addons) {
+    if (addonId && id !== addonId) continue;
+    const states = await readPhisAddonConfigurationStates(pool, { addonId: id, declared: manifest.settings ?? [] });
+    out.push(...states
+      .filter((state) => state.stored !== "ready" || state.current !== "ready")
+      .map((state) => ({ addonId: id, ...state })));
+  }
+  return out;
+}
+
+/** One line per Site, plainly: what the Add-on does there once the status is current. */
+export function describeAddonConfigurationState(state: PhisAddonConfigurationState & { addonId: string }, siteKeys: Map<number, string>) {
+  const site = siteKeys.get(state.siteId) ?? `#${state.siteId}`;
+  const names = state.missing.join(", ");
+  if (state.current === "ready") {
+    return `${state.addonId} on ${site}: configuration is ${state.stored}, settings are complete (reconcile makes it ready).`;
+  }
+  return `${state.addonId} on ${site}: configuration ${state.stored === state.current ? "is" : `is ${state.stored} and becomes`} ${state.current}; ` +
+    `missing settings: ${names}. Core turns the Add-on's module off on ${site} until they are set: ` +
+    `run phis addon config --site ${site} --addon ${state.addonId}.`;
+}
+
 /** Removes every installed version of an Add-on, then any directory that leaves empty behind it. */
 function pruneEmptyInstallDirectories(installRoot: string, versionDirectory: string) {
   let current = path.dirname(versionDirectory);
@@ -771,6 +806,21 @@ export async function reconcileAddons(
   await reconcilePhisAddons(pool, releaseBuildId, loaded);
 
   /*
+   * The stored configuration status was derived against the manifest that was registered before. A
+   * release that declares a new mandatory setting makes it stale, and a stale "ready" is worse than an
+   * honest "missing": the next `addon config` would flip it with nobody told. Recomputed here, against
+   * the manifest just registered, and reported.
+   */
+  const configuration: Array<PhisAddonConfigurationState & { addonId: string }> = [];
+  for (const { desired, manifest } of loaded) {
+    const changes = await refreshPhisAddonConfigurationStatuses(pool, {
+      addonId: desired.addonId,
+      declared: manifest.settings ?? [],
+    });
+    configuration.push(...changes.map((change) => ({ addonId: desired.addonId, ...change })));
+  }
+
+  /*
    * Groups are caught up here as well as at the Site that asks for the Add-on, because a release can
    * bring a group its predecessor did not declare -- and the Sites that already run it would otherwise
    * never get one. Nothing is retired here: a group the manifest stopped declaring may still hold the
@@ -847,6 +897,7 @@ export async function reconcileAddons(
     action: "addon.reconcile",
     releaseBuildId,
     addons: loaded.map(({ desired }) => desired),
+    configuration,
     groups,
     products,
     productSupply,

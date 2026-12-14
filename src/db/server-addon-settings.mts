@@ -1,6 +1,7 @@
 import type { Pool, PoolClient } from "pg";
 
 import type { PhisAddonSettingDescriptor } from "../lib/addons/contract.ts";
+import { PHI_SITE_SERVER_ADDON_FLAG_REQUESTED_ENABLED } from "../lib/constants/server-addons.ts";
 import { resolvePhisAddonConfigurationStatus } from "./server-addon-sites.mts";
 
 /**
@@ -79,6 +80,76 @@ export async function writePhisAddonSetting(
     );
   }
   return true;
+}
+
+export type PhisAddonConfigurationState = {
+  siteId: number;
+  /** The status stored. */
+  stored: string;
+  /** What the declared settings amount to now. */
+  current: string;
+  /** The declared settings that have neither a stored value nor a default. */
+  missing: string[];
+};
+
+/**
+ * What every Site that asked for the Add-on has stored, beside what `declared` makes of its settings.
+ *
+ * A read; `refreshPhisAddonConfigurationStatuses` writes. `phis addon check` and the preview at upgrade
+ * use this to say what a release would do before it is reconciled.
+ */
+export async function readPhisAddonConfigurationStates(
+  db: Queryable,
+  input: { addonId: string; declared: ReadonlyArray<PhisAddonSettingDescriptor> },
+): Promise<PhisAddonConfigurationState[]> {
+  const { rows } = await db.query<{
+    site_id: number;
+    configuration_status: string;
+    configuration_json: Record<string, unknown> | null;
+  }>(
+    `SELECT site_id, configuration_status, configuration_json
+       FROM phis.site_server_addons
+      WHERE addon_id = $1 AND (flags & $2) <> 0
+      ORDER BY site_id`,
+    [input.addonId, PHI_SITE_SERVER_ADDON_FLAG_REQUESTED_ENABLED],
+  );
+  return rows.map((row) => {
+    const stored = row.configuration_json ?? {};
+    return {
+      siteId: row.site_id,
+      stored: row.configuration_status,
+      current: resolvePhisAddonConfigurationStatus(input.declared, stored),
+      missing: input.declared
+        .filter((setting) => !(setting.name in stored) && setting.default === undefined)
+        .map((setting) => setting.name),
+    };
+  });
+}
+
+/**
+ * Re-derives the configuration status of every Site that asked for the Add-on, against `declared`.
+ *
+ * A release can declare a setting its predecessor did not. The stored status was derived against the
+ * old declaration, so it keeps saying "ready" until something else writes it -- and the next write
+ * (a `phis addon config`) then flips the Site to "missing" with no warning, which switches the Add-on's
+ * Module off. Reconcile calls this with the new manifest so the status is current the moment the new
+ * release is registered. Only Sites whose status changed are returned.
+ */
+export async function refreshPhisAddonConfigurationStatuses(
+  db: Queryable,
+  input: { addonId: string; declared: ReadonlyArray<PhisAddonSettingDescriptor> },
+): Promise<Array<PhisAddonConfigurationState>> {
+  const changed = (await readPhisAddonConfigurationStates(db, input)).filter(
+    (state) => state.current !== state.stored,
+  );
+  for (const state of changed) {
+    await db.query(
+      `UPDATE phis.site_server_addons SET configuration_status = $3, updated_at = NOW()
+        WHERE addon_id = $1 AND site_id = $2`,
+      [input.addonId, state.siteId, state.current],
+    );
+  }
+  return changed;
 }
 
 /**

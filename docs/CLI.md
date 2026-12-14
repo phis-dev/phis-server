@@ -990,12 +990,16 @@ An absent `config/phis-addons.json` reads as no Add-ons installed; the first `ad
 ### `phis addon list`
 
 Lists installed Add-ons (`addonId`, `enabled`, `package@version`). Entries that no longer validate
-against this release are listed first; exits `1` when there are any. Files only.
+against this release are listed first; exits `1` when there are any. Then lists each Site that asked for
+an Add-on whose configuration is not `ready` (or would change), with the missing settings (`configuration`
+in `--json`); that part reads the database.
 
 ### `phis addon check`
 
 Verifies every entry: manifest digest, artifact present and matching its digest, no two Add-ons
-claiming the same service provider. Reports search queries without a text index. Exits `1` when an
+claiming the same service provider. Reports search queries without a text index, and each Site whose
+stored configuration status is not `ready` or differs from what the installed manifest makes of it,
+naming the missing settings. Exits `1` when an
 entry does not validate and prints the way out (`upgrade` or `remove`). Once every entry validates, it
 also reports the required secrets (`secrets`, `PhisAddonSecretFlag.Required`) that are not set -- an
 `addon` secret once, a `site` secret per Site the Add-on is enabled for (JSON `missingSecrets`); that part
@@ -1015,6 +1019,13 @@ identical artifact, and a changed package name unless `--repackage`. Until the n
 (and `migrate`, when the schema version rose) the Add-on answers `503`. Rolling back is `upgrade`
 with the older artifact.
 
+The command also reads, without writing, what the new manifest makes of each Site's stored
+configuration status. A setting the release declares with neither a stored value nor a default turns a
+`ready` Site `missing`; the output then names that Site and the missing settings (`WARNING`), and `--json`
+carries them as `configuration`. The status itself is written by `phis addon reconcile`, in the same step
+that registers the new manifest. Core switches the Add-on's module off on a Site whose status is not
+`ready`, so set the values (`phis addon config`) before the release goes live.
+
 ### `phis addon migrate [--addon <@scope/name>]`
 
 Derives and applies the schema of one Add-on, or of all installed Add-ons, with
@@ -1032,7 +1043,10 @@ on the Sites that requested it (`available` or `disabled`), and creates groups a
 Sites that have the Add-on enabled. Groups are never retired here. It also registers the products a manifest
 declares on those Sites, withdraws those a manifest stopped declaring, and brings the products in step with
 whether their supplier runs: an Add-on that is disabled or removed has its active products withdrawn, one
-switched on again gets exactly those back ([`phis product`](#products)). Needs the database.
+switched on again gets exactly those back ([`phis product`](#products)). It also re-derives the
+configuration status of every Site that requested the Add-on against the manifest just registered, and
+reports each Site whose status changed (`configuration` in `--json`), naming the missing settings.
+Needs the database.
 
 ### `phis addon remove --addon <@scope/name>`
 

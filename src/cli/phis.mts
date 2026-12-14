@@ -63,6 +63,8 @@ import {
   readInstalledAddonPackageName,
   readAddonDesiredState,
   readAddonDesiredStateForChange,
+  describeAddonConfigurationState,
+  previewAddonConfiguration,
   readInstalledAddonSettings,
   removeAddon,
   setAddonEnabled,
@@ -502,6 +504,8 @@ Usage:
   phis addon check
   phis addon install --artifact <path to addon.mjs>
   phis addon upgrade --addon <@scope/name> --artifact <path to addon.mjs> [--repackage]
+      (also previews each Site's configuration against the new manifest; a mandatory setting the
+       release adds is named, and \`addon reconcile\` then writes the status)
   phis addon migrate [--addon <@scope/name>]
   phis addon enable  --addon <@scope/name>
   phis addon disable --addon <@scope/name>
@@ -3093,6 +3097,25 @@ function enforceInstanceVersion(root: string) {
   }
 }
 
+/**
+ * Says plainly which Sites an Add-on's configuration leaves not ready, and which settings are missing.
+ * `applied` is reconcile, where the status has just been written; otherwise it is a preview.
+ */
+async function reportAddonConfiguration(
+  states: Array<Parameters<typeof describeAddonConfigurationState>[0]>,
+  applied = false,
+) {
+  if (states.length === 0) return;
+  const siteKeys = new Map((await listPhiCliSites(getPool())).map((entry) => [entry.id, entry.key]));
+  for (const state of states) {
+    if (state.current === "ready" && !applied && state.stored === "ready") continue;
+    console.log(
+      `${state.current === "ready" ? "  note" : "  WARNING"}: ` +
+      `${applied ? describeAddonConfigurationState(state, siteKeys).replace(" becomes ", " became ") : describeAddonConfigurationState(state, siteKeys)}`,
+    );
+  }
+}
+
 async function main() {
   const args = process.argv.slice(2);
 
@@ -4288,7 +4311,10 @@ async function main() {
   }
 
   if (group === "addon" && command === "list") {
-    const result = listAddons(configRoot);
+    const listed = listAddons(configRoot);
+    // Per Site that asked for an Add-on and is not ready, with the settings still missing.
+    const configuration = await previewAddonConfiguration(configRoot, getPool());
+    const result = { ...listed, configuration };
     if (json) {
       printJson(result);
       if (!result.ok) process.exitCode = 1;
@@ -4311,6 +4337,7 @@ async function main() {
           `${addon.addonId}  enabled=${(addon.flags & PhisAddonInstallationFlag.Enabled) !== 0 ? "true" : "false"}  package=${addon.packageName}@${addon.packageVersion}`,
         );
       }
+      await reportAddonConfiguration(configuration);
     }
     return;
   }
@@ -4331,11 +4358,13 @@ async function main() {
         for (const secret of await findPhisAddonMissingSecrets(getPool(), manifest, enabledOn)) missingSecrets.push({ addonId: manifest.addonId, ...secret });
       }
     }
-    const result = checked.ok ? { ...checked, missingSecrets } : checked;
+    const configuration = checked.ok ? await previewAddonConfiguration(configRoot, getPool()) : [];
+    const result = checked.ok ? { ...checked, missingSecrets, configuration } : checked;
     if (json) {
       printJson(result);
     } else if (result.ok) {
       console.log(`Validated ${result.addons.length} server Add-on(s).`);
+      await reportAddonConfiguration(configuration);
       for (const secret of missingSecrets) {
         console.log(`  ${secret.addonId}: required ${secret.scope} secret ${secret.name} is not set${secret.siteKey ? ` for ${secret.siteKey}` : ""} (${secret.description}).`);
       }
@@ -4378,7 +4407,14 @@ async function main() {
   }
 
   if (group === "addon" && command === "upgrade") {
-    const result = await upgradeAddon(configRoot, flags);
+    const upgraded = await upgradeAddon(configRoot, flags);
+    /*
+     * What the new manifest makes of each Site's stored configuration, read now and written at
+     * `addon reconcile`. A mandatory setting the release adds turns a ready Site "missing", and Core then
+     * switches the Add-on's module off there; this is where the operator hears of it, before that happens.
+     */
+    const configuration = await previewAddonConfiguration(configRoot, getPool(), upgraded.addonId);
+    const result = { ...upgraded, configuration };
     if (json) {
       printJson(result);
     } else {
@@ -4391,6 +4427,7 @@ async function main() {
       if (result.previousArtifactKept) {
         console.log(`Kept ${result.previousArtifactKept} for a rollback.`);
       }
+      await reportAddonConfiguration(configuration);
       reportAddonAuthority(result);
     }
     return;
@@ -5156,6 +5193,7 @@ async function main() {
       console.log(
         `Reconciled release ${result.releaseBuildId} with ${result.addons.length} server Add-on(s).`,
       );
+      await reportAddonConfiguration(result.configuration, true);
       reportPaymentReprobe(paymentFeatures);
     }
     return;

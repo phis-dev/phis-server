@@ -1103,6 +1103,12 @@ or a default the manifest states, and an Add-on that declares nothing configurab
 Site asks for it. It is re-derived after every change, because clearing a setting can take a Site back
 out of readiness and a status that only ever moves one way is one that lies.
 
+A new release can add a mandatory setting (no default). The status stored for it is then stale, so
+`phis addon reconcile` re-derives it for every Site that requested the Add-on against the manifest it
+just registered and reports each change; `phis addon upgrade`, `check` and `list` show beforehand which
+Sites would become `missing` and which settings are unanswered. A Site that is not `ready` is
+`misconfigured` in the capability snapshot, and its Modules deactivate until the values are set.
+
 ### The Module half comes first
 
 A manifest may name the Modules its package's other half contributes, and that is the one thing Core
