@@ -488,6 +488,119 @@ There is no confirmation.
 Adds a locale to the Site's available locales. The locale must be in
 `translation.supportedLocales`.
 
+### Site export and import
+
+```bash
+phis site export --site <site key> --out <file.json> [--parts <part,...>] --api-base-url <Core URL>
+phis site import --site <site key> --file <file.json> [--parts <part,...>] [--dry-run] [--publish] [--force] --api-base-url <Core URL>
+```
+
+A Site's published Builder state as one file, and the way back onto the same Site or another one --
+on this installation or another. Both are carried out by Core (the Builder's save and publish run in
+the server process), so both need `--api-base-url` and `api.internalToken`; the CLI reads and writes the
+file and states the Site's Module packages from `config/phis-modules.json`.
+
+**Parts.** `settings`, `theme`, `modules`, `structure`, `pages`, `navigation`, `translations`. Without
+`--parts` an export holds every part but `settings`; an import applies every part the file holds.
+`--parts` narrows either; an import naming a part the file lacks is refused.
+
+| Part | What it holds |
+|---|---|
+| `settings` | Name, support address, time zone, default and available locales. Never the hostname, the public URL, the sender address derived from them or a secret. Only with `--parts settings`. Written at once; locales are only added. |
+| `theme` | Every stored Theme (`site_theme_scopes`), published revision: label and Theme. |
+| `modules` | Per Area, the published Module selection (`{ modules }` of the Modules revision). |
+| `structure` | Per Area, the published structure revision (the shell tree) and the content bound to its Widgets. |
+| `pages` | Every published, not deleted Page the Site stored: its own Pages by path, Module Page overrides by Module and preset; tree, bound content, title and description in the source language. |
+| `navigation` | Every Navigation's published overlay (custom items, overrides, hidden items). |
+| `translations` | The Site's own translation store (`tr_site_msg`/`tr_site_lang`): every message with its answers per locale. Never the global store. |
+
+**The file.** Deterministic JSON: keys sorted at every depth, sets sorted by identity, no time stamp, so
+two exports of one state are the same bytes and a diff of two files is a diff of two states. It names no
+Site id and no path on disk. Its outline:
+
+```json
+{
+  "format": "phis-site-transfer",
+  "version": 1,
+  "origin": "sha256:…",
+  "sourceLocale": "en",
+  "modulePackages": { "fingerprint": "sha256:…", "packages": [{ "name": "@phis/shop", "spec": "^0.15.0" }] },
+  "references": {
+    "assets": { "<asset id>": { "space": "site", "folder": "Brand", "name": "logo.svg", "checksum": "sha256:…" } },
+    "pages": { "<page scope id>": { "area": "public", "path": "/contact" } }
+  },
+  "parts": {
+    "theme": { "version": 1, "themes": { "default": { "label": "default", "theme": {} } } },
+    "modules": { "version": 1, "areas": { "public": { "config": { "modules": {} } } } },
+    "structure": { "version": 1, "areas": { "app": { "tree": {}, "content": {} } } },
+    "pages": { "version": 1, "pages": [{ "area": "public", "path": "/about", "ownerModuleId": null, "presetKey": null,
+      "meta": { "title": "About", "description": null }, "tree": {}, "content": {} }] },
+    "navigation": { "version": 1, "menus": { "public:header": { "overlay": {} } } },
+    "translations": { "version": 1, "entries": [{ "ctx": "", "msg": "Hello", "translations": { "de": "Hallo" } }] },
+    "settings": { "version": 1, "name": "…", "supportEmail": "…", "timeZone": "UTC", "defaultLocale": "en", "availableLocales": ["en"] }
+  }
+}
+```
+
+Every part carries its own `version`; a reader refuses a version it does not know. `content` maps a bound
+Widget's instance id to `{ storage, value, published }`: the published text (or Asset id), else the
+current one with `published: false`. Asset and Page ids stay in the trees as the source had them and are
+listed once in `references`; `origin` is an opaque mark of the source Site, not its id.
+
+**Import.** Three steps, the same with and without `--dry-run`: Core reads the target, plans, and --
+unless it is a dry run -- applies.
+
+- **References are mapped by what identifies them anywhere.** An Asset by Space (`site`, `group:<key>`,
+  `addon:<id>`), folder path and file name, the checksum deciding between two of one name; a Site Page by
+  Area and path, or by being one the file brings. Module Pages are named by a derived id that is the same
+  everywhere. Copy the Media first (`phis media import`); the Media files themselves are not in the file.
+- **Node ids.** Into the Site the file came from (`origin`), every id keeps its value, so a restore
+  leaves content bound where it was. Anywhere else, the tree's own node ids are minted anew under the
+  target's Working Draft and every mention of them moves along (DB.md, CMS node identity); where a scope
+  has no Draft to mint under, an empty one is saved first.
+- **Written as the Builder writes.** Every tree passes the Builder's validation and is stored by the
+  Builder's save, as a Working Draft; the published revision stays live. `--publish` then publishes each
+  written scope, and the bound content that was published on the source, through the Builder's publish.
+  Settings and translations have no Draft and are written at once; translations are only added or
+  updated, never deleted. Scopes are written one after the other, each in its own transaction; a
+  failure stops the import and names the scope, and what was written before stays a Draft. An import
+  deletes nothing the file does not hold.
+- **Refused, with nothing written** (the plan's `blockers`):
+  - a Module the trees run whose package the target is not built with (`missingModules`, named);
+  - a reference with no counterpart, or two (`unresolved`, with where it was);
+  - texts in another source language than the target's;
+  - a different Module package set than the source's (`modulePackages.matches: false`), unless
+    `--force`: Core cannot parse a Widget's config -- the Site's packages do -- so trees from other
+    packages are written unchecked;
+  - an open Working Draft the import would write over (`openDrafts`), unless `--force`.
+
+`--dry-run --json` prints the plan; an import prints the same with what it wrote. Exit 1 when refused.
+
+```json
+{
+  "site": "acme", "parts": ["modules", "pages"], "dryRun": true, "publish": false, "force": false,
+  "modulePackages": { "file": "sha256:…", "target": "sha256:…", "matches": true },
+  "missingModules": [],
+  "unresolved": [{ "kind": "asset", "sourceId": 12, "identity": { "space": "site", "folder": "Brand", "name": "logo.svg", "checksum": null }, "reason": "missing" }],
+  "openDrafts": [],
+  "scopes": [{ "part": "pages", "scope": "page:public/about", "action": "create" }],
+  "translations": null,
+  "blockers": ["1 reference(s) have no counterpart on the target; see unresolved."],
+  "ready": false
+}
+```
+
+Applied, the answer adds `applied` (`[{ part, scope, revisionId, published }]`) and
+`translationsWritten`. `scope` is `theme:<key>`, `modules:<area>`, `area:<area>`, `page:<area><path>`,
+`page:<area>@<module>#<preset>`, `navigation:<key>`, `settings` or `translations`; `action` is
+`create`, `update` or `unchanged`, and an unchanged scope is not written. `unresolved[].reason` is
+`missing`, `ambiguous` (with `candidates`), `personal` (a file of someone's own Space) or `unknown`.
+`phis site export --json` prints `{ ok, action: "site.export", site, file, bytes, parts, modulePackages,
+references: { assets, pages } }`. These shapes are stable; a later Site route answers the same.
+
+Not a database backup: revision history, Drafts, Media files, people, groups, grants and Add-on data
+are not in the file.
+
 ### `phis site identity show|rotate --site <site key>`
 
 The Site's own Ed25519 key pair, which `site-identity:v1` reads and signs with
@@ -645,6 +758,46 @@ The copies the web servers send are written by `phis update` ([INSTALL.md](./INS
   no `ExecStop`: `phis instance drain` applies to server instances, and a Site reports no readiness.
 - `docker-compose`: a service skeleton with a placeholder image.
 - `runtime`: the Site row and its resolved source and instance locations.
+
+## area and theme
+
+The Builder's Area and Theme switches from the command line. Like `site import`, they are carried out by
+Core and need `--api-base-url`. `area modules` and `area set` are an export and an import of one part for
+one Area: what they write is planned, validated and stored exactly as an imported file is, and they are
+refused for the same reasons (`--force` as there).
+
+### `phis area show --site <site key> --area <area> --api-base-url <url>`
+
+Prints the Area's published Module selection and structure as JSON: `{ site, area, modules: { config } |
+null, structure: { tree, content } | null }`, in the transfer file's shape.
+
+### `phis area modules --site <site key> --area <area> [--add <module id>]... [--remove <module id>]... [--publish] [--force] --api-base-url <url>`
+
+Without `--add`/`--remove`, lists the Modules the Area runs (`--json`: `{ site, area, modules }`). With
+them, changes `runtimeModules` and saves the selection as a Draft, published with `--publish`. A removed
+Module takes its seed entry and the auth provider role with it. What a Module brings when the Builder
+activates it -- seeds such as support queues, Media kinds, thread kinds -- comes from its package, which
+Core does not load: a Module that needs them is activated in the Builder, or its selection imported from
+a Site where it is set (`site import --parts modules`). `--json` prints the import's answer.
+
+### `phis area set --site <site key> --area <area> --node <id>|region:<root id> --config <json> [--dry-run] [--publish] [--force] --api-base-url <url>`
+
+Changes one node of the Area's published structure: a Layout, a Widget or an Overlay by its instance id,
+or a Region as `region:<id of its root Layout>`. `--config` is a JSON Merge Patch (RFC 7396) on the
+node's `config`: `null` removes a key, an object merges. Saved as a Draft, published with `--publish`.
+
+### `phis area revert --site <site key> --area <area> --revision <id> [--publish] --api-base-url <url>`
+
+Restores an earlier revision of the Area as its Working Draft, through the Builder's restore; the
+revision says whether it is a structure or a Module selection. `--publish` publishes it. `--json`:
+`{ site, area, part: "structure"|"modules", restoredFromRevisionId, revisionId, published }`.
+
+### `phis theme use --site <site key> --key <theme key> --api-base-url <url>`
+
+Makes one of the Site's stored Themes the live one: its published revision is published again, which
+writes it as the Site's Theme. Refused while that Theme has an open Working Draft. A Module's Theme preset
+is not a stored Theme -- the Builder makes one from it -- so a Theme reaches a Site through the Builder or
+`site import --parts theme`. `--json`: `{ site, key, revisionId }`.
 
 ## init, reconcile, update (Site scaffold)
 

@@ -456,6 +456,23 @@ export async function updateSiteSettings(input: {
   clearSiteConfigCache(siteId);
 }
 
+/**
+ * The zone a Site keeps its calendar in, in its canonical spelling (`normalizePhiTimeZone` decides). For
+ * the site import's settings; `phis site set --time-zone` writes the same column.
+ */
+export async function updateSiteTimeZone(siteId: number, timeZone: string) {
+  const { rows } = await getPool().query<{ key: string }>(
+    `UPDATE phis.sites SET time_zone = $2, updated_at = NOW() WHERE id = $1 RETURNING key`,
+    [siteId, timeZone],
+  );
+  if (!rows[0]) {
+    throw new Error("Site not found.");
+  }
+  siteByKeyCache.delete(rows[0].key);
+  siteIdentityCache.delete(siteId);
+  clearSiteConfigCache(siteId);
+}
+
 export async function updateSiteLocales(input: {
   siteId: number;
   defaultLocale: string;

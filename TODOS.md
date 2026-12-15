@@ -363,15 +363,11 @@ processed.
   build cache stays between updates is part of the same decision: it speeds up the next build and is most of
   the source tree's size.
 - **Direct Source proxy mode** stays development-only.
-- **Area and Page configs from the CLI.** Owner's decision (2026-11-15): agents change Area and Page
-  trees through typed CLI commands, never through SQL. The CLI has no Area or Page command today, so a
-  config change on prod was a hand-written `site_area_revisions` row (site 1, Area revision #51,
-  `header_main` padding), past the strict config readers and the Builder's publish path. Wanted:
-  `phis area show --site <key> --area <area>` (the published tree as JSON), `phis area set … --node <id>
-  --config <json>` (validated as a Builder save is, written as a new published revision with
-  `source_revision_id`), `phis area revert --revision <id>` (the way back), and the same for a Page.
-  Before code: the command vocabulary, whether a set publishes or leaves a draft, and how a Page
-  override of a preset is told apart from the preset itself.
+- **Page configs from the CLI.** Owner's decision (2026-11-15): agents change Area and Page trees through
+  typed CLI commands, never through SQL. The Area half shipped in 0.15 (`phis area show|set|revert`, built on
+  `phis site export|import`, CLI.md); a Page has `phis site export|import --parts pages` and `phis page
+  reset`, but no `page set` of one node yet. Before code: how a Page override of a preset is told apart from
+  the preset itself on the command line.
 
 ## Infrastructure management belongs to phis-host
 

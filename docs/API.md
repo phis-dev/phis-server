@@ -8,7 +8,7 @@ public or internal token, and `session` is the visitor's Site session with the a
 passes (see [AUTHORIZATION.md](../AUTHORIZATION.md)). A route with no access entry performs its own checks
 or none; read its source. Request and response shapes are not listed; the source is linked per route.
 
-271 routes.
+275 routes.
 
 ## Contents
 
@@ -28,6 +28,7 @@ or none; read its source. Request and response shapes are not listed; the source
 - [`/api/v1/module-media`](#apiv1modulemedia) (4)
 - [`/api/v1/module-products`](#apiv1moduleproducts) (1)
 - [`/api/v1/notifications`](#apiv1notifications) (2)
+- [`/api/v1/operator`](#apiv1operator) (4)
 - [`/api/v1/site`](#apiv1site) (20)
 - [`/api/v1/tr`](#apiv1tr) (1)
 
@@ -481,6 +482,17 @@ Versioned API a Site calls server-to-server with its token (`x-phis-token`), and
 | POST | [`/api/v1/notifications/drain`](../src/app/api/v1/notifications/drain/route.ts) | internal token | Sending what is still owed, for the operator's scheduler. |
 | GET | [`/api/v1/notifications/unsubscribe`](../src/app/api/v1/notifications/unsubscribe/route.ts) | internal token | What the link is, without doing anything about it, so a page can be drawn from it. |
 | POST | [`/api/v1/notifications/unsubscribe`](../src/app/api/v1/notifications/unsubscribe/route.ts) | internal token |  |
+
+## `/api/v1/operator`
+
+Route class `operator`: called by the operator's `phis` CLI with the internal token, never by a Site runtime. The Site is the object in the address, not taken from `x-phis-site-key`. Every route added with a token since 0.15 names its class (`transport` for a Site runtime's own calls, `operator` for these); the routes from before are classified with the per-Site transport key.
+
+| Method | Address | Access | Description |
+|---|---|---|---|
+| POST | [`/api/v1/operator/sites/{siteKey}/areas/{area}/revert`](../src/app/api/v1/operator/sites/[siteKey]/areas/[area]/revert/route.ts) | internal token | Takes an Area back to an earlier revision, for `phis area revert`. Route class `operator`. |
+| POST | [`/api/v1/operator/sites/{siteKey}/export`](../src/app/api/v1/operator/sites/[siteKey]/export/route.ts) | internal token | Reads a Site's published Builder state as a transfer file, for `phis site export`. Route class `operator`. |
+| POST | [`/api/v1/operator/sites/{siteKey}/import`](../src/app/api/v1/operator/sites/[siteKey]/import/route.ts) | internal token | Plans, and unless it is a dry run applies, a transfer file on a Site, for `phis site import`. Route class `operator`. |
+| POST | [`/api/v1/operator/sites/{siteKey}/theme`](../src/app/api/v1/operator/sites/[siteKey]/theme/route.ts) | internal token | Makes one of the Site's stored Themes its live Theme, for `phis theme use`. Route class `operator`. |
 
 ## `/api/v1/site`
 

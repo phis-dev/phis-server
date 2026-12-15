@@ -249,6 +249,23 @@ import {
 import { listPhisSecretInstanceListenersOf } from "../lib/secrets/instances.ts";
 import { buildPhiSecretReference, PHI_SECRET_SEGMENT_PATTERN } from "../lib/secrets/reference.ts";
 import { PHIS_TOKEN_HEADER } from "../lib/constants/http-headers.ts";
+import {
+  editPhisAreaModules,
+  exportPhisSite,
+  formatPhisSiteImportPlan,
+  importPhisSite,
+  narrowPhisSiteTransferFile,
+  patchPhisAreaNode,
+  PhisCoreAnswerError,
+  PHIS_SITE_TRANSFER_DEFAULT_PARTS,
+  readPhisPartsFlag,
+  readPhisSiteTransferFileFrom,
+  revertPhisArea,
+  showPhisArea,
+  selectPhisTheme,
+  writePhisSiteTransferFile,
+  type PhisCoreAccess,
+} from "./site-transfer.mts";
 import { PHI_CORE_JOB_OWNER, PhiJobRunFlag, PhiJobStateFlag } from "../lib/constants/jobs.ts";
 import { listPhiJobRuns, listPhiJobStates, setPhiJobPaused } from "../db/job-runs.mts";
 import { PHIS_CMS_AREA_KEYS, resolvePhisCmsAreaMask } from "../lib/constants/cms-areas.ts";
@@ -491,6 +508,18 @@ Usage:
   phis site disable --key|-k <site key>
   phis site del --key|-k <site key>
   phis site locale add --key|-k <site key> --locale|-l <locale>
+  phis site export --site <site key> --out <file.json> [--parts <part,...>] --api-base-url <url>
+  phis site import --site <site key> --file <file.json> [--parts <part,...>] [--dry-run] [--publish] [--force]
+                   --api-base-url <url>
+                         Parts: settings, theme, modules, structure, pages, navigation, translations; the
+                         export's default is all but settings. The import lands as Drafts unless --publish.
+  phis area show    --site <site key> --area <area> --api-base-url <url>
+  phis area modules --site <site key> --area <area> [--add <module id>]... [--remove <module id>]... [--publish] [--force]
+                    --api-base-url <url>
+  phis area set     --site <site key> --area <area> --node <id>|region:<root id> --config <json merge patch>
+                    [--dry-run] [--publish] [--force] --api-base-url <url>
+  phis area revert  --site <site key> --area <area> --revision <id> [--publish] --api-base-url <url>
+  phis theme use    --site <site key> --key <theme key> --api-base-url <url>
   phis site identity show --site <site key>      the Site's UUID and public key (site-identity:v1); made on first use
   phis site identity rotate --site <site key>    a new key; the old public key stays readable as previous for 30 days
   phis site admin --site <site key> --email <email> [--password <pw>] [--first-name <n>] [--last-name <n>]
@@ -1482,6 +1511,171 @@ function readSiteScaffoldPackageManager(flags: FlagMap): PhiSiteScaffoldPackageM
  * the Site runs on and on anything placed in between, which the root cannot know either. A default here
  * was a port nothing serves on, written into the Site's config where nobody looked until it failed.
  */
+/** Core's address and the internal token, for a command Core carries out in its own process. */
+function readCoreAccess(flags: FlagMap, command: string): PhisCoreAccess {
+  const apiBaseUrl = readApiBaseUrlFlag(flags, command);
+  const internalToken = readCliMergedConfig().api?.internalToken?.trim() ?? "";
+  if (!internalToken) {
+    throw new Error(`Missing api.internalToken; phis ${command} is carried out by the serving instance.`);
+  }
+  return { apiBaseUrl, internalToken };
+}
+
+/** `--add` and `--remove` of `area modules`: one Module id per flag, a comma list inside one is split. */
+function readModuleIdList(lists: Map<string, string[]>, key: string) {
+  return (lists.get(key) ?? []).flatMap((value) => value.split(",")).map((value) => value.trim()).filter(Boolean);
+}
+
+/**
+ * `phis site export|import`, `phis area show|modules|set|revert`, `phis theme use` (src/cli/site-transfer.mts).
+ * Every one of them is carried out by Core over `--api-base-url`; `--json` prints Core's answer.
+ */
+async function runSiteTransferCommand(
+  group: string,
+  command: string | undefined,
+  flags: FlagMap,
+  lists: Map<string, string[]>,
+  json: boolean,
+) {
+  const label = `${group} ${command ?? ""}`.trim();
+  const siteKey = getRequiredFlag(flags, "site").toLowerCase();
+  const core = readCoreAccess(flags, label);
+  const printPlan = (plan: Record<string, unknown>) => {
+    if (json) printJson(plan);
+    else for (const line of formatPhisSiteImportPlan(plan)) console.log(line);
+  };
+  const runImport = async (call: Parameters<typeof importPhisSite>[1]) => {
+    try {
+      printPlan(await importPhisSite(core, call));
+    } catch (error) {
+      if (error instanceof PhisCoreAnswerError && isPhisRecordValue(error.body) && isPhisRecordValue(error.body.plan)) {
+        printPlan(error.body.plan);
+        process.exitCode = 1;
+        return;
+      }
+      throw error;
+    }
+  };
+
+  if (group === "site" && command === "export") {
+    const out = getRequiredFlag(flags, "out");
+    const parts = readPhisPartsFlag(getOptionalFlag(flags, "parts"), PHIS_SITE_TRANSFER_DEFAULT_PARTS)!;
+    const file = await exportPhisSite(core, { configRoot, siteKey, parts });
+    const written = writePhisSiteTransferFile(out, file);
+    const result = {
+      ok: true,
+      action: "site.export",
+      site: siteKey,
+      file: written.path,
+      bytes: written.bytes,
+      parts: Object.keys(file.parts),
+      modulePackages: file.modulePackages.fingerprint,
+      references: {
+        assets: Object.keys(file.references.assets).length,
+        pages: Object.keys(file.references.pages).length,
+      },
+    };
+    if (json) printJson(result);
+    else console.log(`Exported ${result.parts.join(", ")} of ${siteKey} to ${written.path} (${formatBytes(written.bytes)}).`);
+    return;
+  }
+
+  if (group === "site" && command === "import") {
+    const file = readPhisSiteTransferFileFrom(getRequiredFlag(flags, "file"));
+    await runImport({
+      configRoot,
+      siteKey,
+      file,
+      parts: readPhisPartsFlag(getOptionalFlag(flags, "parts"), null),
+      dryRun: flags.get("dry-run") === true,
+      publish: flags.get("publish") === true,
+      force: flags.get("force") === true,
+    });
+    return;
+  }
+
+  if (group === "theme" && command === "use") {
+    const result = await selectPhisTheme(core, { siteKey, key: getRequiredFlag(flags, "key").toLowerCase() });
+    if (json) printJson(result);
+    else console.log(`${siteKey} now shows Theme "${String(result.key)}" (revision ${String(result.revisionId)}).`);
+    return;
+  }
+
+  const area = getRequiredFlag(flags, "area").toLowerCase();
+  if (command === "show") {
+    printJson(await showPhisArea(core, { configRoot, siteKey, area }));
+    return;
+  }
+
+  if (command === "modules") {
+    const add = readModuleIdList(lists, "add");
+    const remove = readModuleIdList(lists, "remove");
+    const shown = await showPhisArea(core, { configRoot, siteKey, area });
+    if (add.length === 0 && remove.length === 0) {
+      const runtimeModules = (shown.modules?.config.modules as { runtimeModules?: unknown } | undefined)?.runtimeModules;
+      const modules = Array.isArray(runtimeModules) ? runtimeModules : [];
+      if (json) printJson({ site: siteKey, area, modules });
+      else if (modules.length === 0) console.log(`The ${area} Area of ${siteKey} runs no Module selection.`);
+      else for (const id of modules) console.log(String(id));
+      return;
+    }
+    const file = await exportPhisSite(core, { configRoot, siteKey, parts: ["modules"] });
+    const config = editPhisAreaModules(file.parts.modules?.areas[area]?.config ?? { modules: { runtimeModules: [] } }, add, remove);
+    await runImport({
+      configRoot,
+      siteKey,
+      file: narrowPhisSiteTransferFile(file, "modules", area, config),
+      parts: ["modules"],
+      dryRun: false,
+      publish: flags.get("publish") === true,
+      force: flags.get("force") === true,
+    });
+    return;
+  }
+
+  if (command === "set") {
+    const node = getRequiredFlag(flags, "node");
+    let patch: unknown;
+    try {
+      patch = JSON.parse(getRequiredFlag(flags, "config")) as unknown;
+    } catch (error) {
+      throw new Error(`--config is not JSON: ${error instanceof Error ? error.message : String(error)}`);
+    }
+    if (!isPhisRecordValue(patch)) throw new Error("--config is a JSON object, merged into the node's config (RFC 7396).");
+    const file = await exportPhisSite(core, { configRoot, siteKey, parts: ["structure"] });
+    const current = file.parts.structure?.areas[area];
+    if (!current) throw new Error(`The ${area} Area of ${siteKey} has no published structure.`);
+    await runImport({
+      configRoot,
+      siteKey,
+      file: narrowPhisSiteTransferFile(file, "structure", area, patchPhisAreaNode(current.tree, node, patch)),
+      parts: ["structure"],
+      dryRun: flags.get("dry-run") === true,
+      publish: flags.get("publish") === true,
+      force: flags.get("force") === true,
+    });
+    return;
+  }
+
+  if (command === "revert") {
+    const revision = Number(getRequiredFlag(flags, "revision"));
+    if (!Number.isSafeInteger(revision) || revision <= 0) throw new Error("--revision is a revision id.");
+    const result = await revertPhisArea(core, { siteKey, area, revisionId: revision, publish: flags.get("publish") === true });
+    if (json) printJson(result);
+    else {
+      console.log(`Restored revision ${revision} of the ${area} Area (${String(result.part)}) as revision ${String(result.revisionId)}` +
+        `${result.published ? ", published" : "; publish it in the Builder or run again with --publish"}.`);
+    }
+    return;
+  }
+
+  throw new Error(`Unsupported area command: ${command ?? ""}. See phis --help.`);
+}
+
+function isPhisRecordValue(value: unknown): value is Record<string, unknown> {
+  return Boolean(value) && typeof value === "object" && !Array.isArray(value);
+}
+
 function readApiBaseUrlFlag(flags: FlagMap, command: string) {
   const value = getOptionalFlag(flags, "api-base-url");
   if (!value) {
@@ -3465,6 +3659,12 @@ async function main() {
 
   if (group === "site" && command === "user") {
     await siteUserPassword(flags, json);
+    return;
+  }
+
+  if ((group === "site" && (command === "export" || command === "import"))
+    || group === "area" || (group === "theme" && command === "use")) {
+    await runSiteTransferCommand(group, command, flags, parsed.lists, json);
     return;
   }
 

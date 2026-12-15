@@ -139,6 +139,7 @@ function groupOf(address) {
 
 const GROUP_INTRO = {
   "/api/v1": "Versioned API a Site calls server-to-server with its token (`x-phis-token`), and the public endpoints under it.",
+  "/api/v1/operator": "Route class `operator`: called by the operator's `phis` CLI with the internal token, never by a Site runtime. The Site is the object in the address, not taken from `x-phis-site-key`. Every route added with a token since 0.15 names its class (`transport` for a Site runtime's own calls, `operator` for these); the routes from before are classified with the per-Site transport key.",
   "/api/site": "Site administration, CMS, media and support API. A Site's `/api/site` proxy forwards the visitor's session.",
   "/api/auth": "Session-based account endpoints a Site's `/api/auth` proxy forwards.",
   "/api/operator": "Operator console authentication.",

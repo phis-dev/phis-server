@@ -129,7 +129,12 @@ async function resolveSourceMessageId(input: {
   return msgId;
 }
 
-async function applySitePageMetaPatch(input: {
+/**
+ * Turns a Page write's `pageMeta` texts into the message ids its tree stores, writing each text as the
+ * Site's source-language message. Exported for the site import (`src/lib/site-transfer/apply.ts`), which
+ * writes a Page's title and description the way the Builder does.
+ */
+export async function applySitePageMetaPatch(input: {
   siteId: number;
   sourceLocale: string;
   pageInput: CmsPageWriteInput;
