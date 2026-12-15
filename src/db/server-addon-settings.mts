@@ -2,7 +2,7 @@ import type { Pool, PoolClient } from "pg";
 
 import type { PhisAddonSettingDescriptor } from "../lib/addons/contract.ts";
 import { PHI_SITE_SERVER_ADDON_FLAG_REQUESTED_ENABLED } from "../lib/constants/server-addons.ts";
-import { resolvePhisAddonConfigurationStatus } from "./server-addon-sites.mts";
+import { listPhisAddonMissingSettings, resolvePhisAddonConfigurationStatus } from "./server-addon-sites.mts";
 
 /**
  * What an operator configured for one Add-on on one Site.
@@ -88,7 +88,7 @@ export type PhisAddonConfigurationState = {
   stored: string;
   /** What the declared settings amount to now. */
   current: string;
-  /** The declared settings that have neither a stored value nor a default. */
+  /** The declared settings that are `required` and have neither a stored value nor a default. */
   missing: string[];
 };
 
@@ -119,9 +119,7 @@ export async function readPhisAddonConfigurationStates(
       siteId: row.site_id,
       stored: row.configuration_status,
       current: resolvePhisAddonConfigurationStatus(input.declared, stored),
-      missing: input.declared
-        .filter((setting) => !(setting.name in stored) && setting.default === undefined)
-        .map((setting) => setting.name),
+      missing: listPhisAddonMissingSettings(input.declared, stored),
     };
   });
 }

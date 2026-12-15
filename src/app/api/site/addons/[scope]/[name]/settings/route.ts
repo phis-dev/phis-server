@@ -18,7 +18,8 @@ type SettingValue = string | number | boolean | null;
 /**
  * What one installed Add-on lets its operator configure (the manifest's `settings`), for the Add-on's own
  * settings pages: `{ settings: [{ name, type, description, default, value, required }] }` -- `value` the stored
- * value, else the default, else null; `required` set where there is no default. The path is the Add-on id split
+ * value, else the default, else null; `required` the descriptor's `required` (false where absent): such a setting without a
+ * value keeps the Add-on from being ready. The path is the Add-on id split
  * at its slash (`@phis/shop`). For the Admin and the Manager of the Add-on's own ladder (its manifest `levels`);
  * an Add-on without a ladder is the Admin's alone. Nobody else is let in (`403`); `404` for an Add-on that is not installed.
  */
@@ -32,7 +33,7 @@ export async function GET(request: NextRequest, { params }: Params) {
     description: descriptor.description ?? null,
     default: descriptor.default ?? null,
     value: readStored(descriptor.type, stored[descriptor.name]) ?? descriptor.default ?? null,
-    required: descriptor.default === undefined,
+    required: descriptor.required === true,
   }));
   return NextResponse.json({ settings } satisfies PhisAddonSettingsResponse);
 }

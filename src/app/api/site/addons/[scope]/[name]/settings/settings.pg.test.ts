@@ -25,9 +25,10 @@ const manifest = (name: string, levels: number | undefined, settings: unknown[])
 vi.mock("@/lib/addons/installed", () => ({
   getPhisAddonInstalledManifest: () => ({
     "@pgtest/settings-shop": manifest("@pgtest/settings-shop", 1 | 4 | 8, [
-      { name: "seller", type: "text", description: "Who sells." },
+      { name: "seller", type: "text", description: "Who sells.", required: true },
       { name: "days", type: "integer", default: 7 },
       { name: "flag", type: "boolean", default: false },
+      { name: "bic", type: "text" },
     ]),
     "@pgtest/settings-other": manifest("@pgtest/settings-other", 1 | 4 | 8, []),
     "@pgtest/settings-plain": manifest("@pgtest/settings-plain", undefined, [{ name: "x", type: "text", default: "" }]),
@@ -125,6 +126,7 @@ describe.skipIf(!configured)("the Add-on settings route", () => {
       { name: "seller", type: "text", description: "Who sells.", default: null, value: null, required: true },
       { name: "days", type: "integer", description: null, default: 7, value: 7, required: false },
       { name: "flag", type: "boolean", description: null, default: false, value: false, required: false },
+      { name: "bic", type: "text", description: null, default: null, value: null, required: false },
     ]);
   });
 
@@ -143,10 +145,11 @@ describe.skipIf(!configured)("the Add-on settings route", () => {
     state.actor = people.manager;
     const saved = await put(LADDER, { seller: "Acme", days: 3 });
     expect(saved.status).toBe(200);
-    expect(saved.body.settings.map((entry: { value: unknown }) => entry.value)).toEqual(["Acme", 3, false]);
+    expect(saved.body.settings.map((entry: { value: unknown }) => entry.value)).toEqual(["Acme", 3, false, null]);
+    // `bic` has no value and no default, and is optional: only the required `seller` decides.
     expect(await status()).toBe("ready");
     const reset = await put(LADDER, { days: null, seller: null });
-    expect(reset.body.settings.map((entry: { value: unknown }) => entry.value)).toEqual([null, 7, false]);
+    expect(reset.body.settings.map((entry: { value: unknown }) => entry.value)).toEqual([null, 7, false, null]);
     expect(await status()).toBe("missing");
   });
 

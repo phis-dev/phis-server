@@ -57,9 +57,11 @@ function manifest(packageVersion: string, settings: unknown[]) {
   };
 }
 
-const sellerName = { name: "seller-name", type: "text", description: "Seller." };
-const sellerCity = { name: "seller-city", type: "text", description: "City." };
+const sellerName = { name: "seller-name", type: "text", description: "Seller.", required: true };
+const sellerCity = { name: "seller-city", type: "text", description: "City.", required: true };
 const optional = { name: "footer", type: "text", description: "Footer.", default: "" };
+// No default and not required: an unanswered one is read as null and blocks nothing.
+const unanswered = { name: "bic", type: "text", description: "BIC." };
 
 describe("configuration status across an upgrade", () => {
   const roots: string[] = [];
@@ -143,7 +145,7 @@ describe("configuration status across an upgrade", () => {
 
   it("keeps ready when the upgrade adds nothing mandatory", async () => {
     const root = await installed([sellerName]);
-    await upgrade(root, "1.1.0", [sellerName, optional]);
+    await upgrade(root, "1.1.0", [sellerName, optional, unanswered]);
     expect(await previewAddonConfiguration(root, pool, ADDON)).toEqual([]);
     expect(await refreshPhisAddonConfigurationStatuses(pool, {
       addonId: ADDON,

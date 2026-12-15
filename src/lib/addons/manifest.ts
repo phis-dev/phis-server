@@ -691,6 +691,11 @@ export function validatePhisAddonManifest(
     if (setting.default !== undefined && typeof setting.default !== expected) {
       issues.push(`settings[${index}].default is not a ${String(setting.type)}.`);
     }
+    // Only `true` blocks readiness; anything but a boolean is a typo that would leave a setting the Add-on
+    // cannot work without silently optional.
+    if (setting.required !== undefined && typeof setting.required !== "boolean") {
+      issues.push(`settings[${index}].required must be true or false when it is stated at all.`);
+    }
   }
   assertUnique(settingNames, "settings", issues);
 

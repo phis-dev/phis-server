@@ -1110,10 +1110,13 @@ that reasoning.
 
 `configuration_status` is derived rather than declared: a setting either has a value an operator wrote
 or a default the manifest states, and an Add-on that declares nothing configurable is ready the moment a
-Site asks for it. It is re-derived after every change, because clearing a setting can take a Site back
-out of readiness and a status that only ever moves one way is one that lies.
+Site asks for it. Only a setting that states `required: true` (`PhisAddonSettingDescriptor.required`) and
+has neither keeps the Add-on from being ready; every other setting is optional, the Add-on reads null for it
+and handles that. The manifest check refuses a `required` that is not a boolean. The status is re-derived
+after every change, because clearing a setting can take a Site back out of readiness and a status that only
+ever moves one way is one that lies.
 
-A new release can add a mandatory setting (no default). The status stored for it is then stale, so
+A new release can add a mandatory setting (`required: true`, no default). The status stored for it is then stale, so
 `phis addon reconcile` re-derives it for every Site that requested the Add-on against the manifest it
 just registered and reports each change; `phis addon upgrade`, `check` and `list` show beforehand which
 Sites would become `missing` and which settings are unanswered. A Site that is not `ready` is
@@ -2833,7 +2836,8 @@ Distinct from `secrets:v1` on purpose: a commission rate is not a credential, an
 store to hold one would make what is configured unreadable to the operator who configured it.
 
 The declared descriptors are the shape of the answer, not the stored row. A value nobody set falls back
-to its declared default; a stored key nobody declares is ignored; a stored value of the wrong type falls
+to its declared default, else reads null (a setting is optional unless it states `required: true`, and only a
+required one without value or default keeps the Add-on from being ready); a stored key nobody declares is ignored; a stored value of the wrong type falls
 back rather than being handed over. An Add-on therefore reads exactly what it declared it would read,
 whatever has accumulated in the column across versions. As with secrets, the Add-on has no writer.
 

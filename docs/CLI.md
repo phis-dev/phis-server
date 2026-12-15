@@ -1033,7 +1033,7 @@ identical artifact, and a changed package name unless `--repackage`. Until the n
 with the older artifact.
 
 The command also reads, without writing, what the new manifest makes of each Site's stored
-configuration status. A setting the release declares with neither a stored value nor a default turns a
+configuration status. A setting the release declares `required: true` with neither a stored value nor a default turns a
 `ready` Site `missing`; the output then names that Site and the missing settings (`WARNING`), and `--json`
 carries them as `configuration`. The status itself is written by `phis addon reconcile`, in the same step
 that registers the new manifest. Core switches the Add-on's module off on a Site whose status is not

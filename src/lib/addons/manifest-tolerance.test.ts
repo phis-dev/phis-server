@@ -60,6 +60,17 @@ describe("a manifest from before the newest fields", () => {
       .toMatch(/owns no tables to run them against/);
   });
 
+  it("takes a setting with or without required, and refuses a required that is not a boolean", () => {
+    const setting = { name: "seller", type: "text" };
+    expect(validatePhisAddonManifest(manifest({ settings: [setting] })).issues).toEqual([]);
+    expect(validatePhisAddonManifest(manifest({ settings: [{ ...setting, required: true }] })).issues).toEqual([]);
+    expect(validatePhisAddonManifest(manifest({ settings: [{ ...setting, required: false }] })).issues).toEqual([]);
+    expect(validatePhisAddonManifest(manifest({ settings: [{ ...setting, required: "yes" }] })).issues.join("\n"))
+      .toMatch(/settings\[0\]\.required must be true or false/);
+    expect(validatePhisAddonManifest(manifest({ settings: [{ ...setting, required: 1 }] })).issues.join("\n"))
+      .toMatch(/settings\[0\]\.required must be true or false/);
+  });
+
   it("takes a hook that predates siteScoped, and refuses one that states it wrongly", () => {
     const hook = {
       id: "listing",

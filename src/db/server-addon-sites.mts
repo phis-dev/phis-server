@@ -95,7 +95,7 @@ export async function readPhisAddonReadySiteIds(db: Queryable, addonId: string) 
  * guess. Disabling sets it, because there the two cannot disagree.
  */
 /**
- * Whether everything the Add-on can be configured with has an answer.
+ * Whether every setting the Add-on cannot work without has an answer.
  *
  * Derived rather than stored as an opinion, and derived from the only thing there is: a setting either
  * has a value an operator wrote or a default the manifest states. An Add-on that declares nothing
@@ -103,18 +103,25 @@ export async function readPhisAddonReadySiteIds(db: Queryable, addonId: string) 
  * unreachable -- the column defaults to "missing" and nothing ever wrote it, so the check that reads it
  * could never have passed.
  *
- * A setting with neither value nor default is what makes this "missing". The manifest says the Add-on
- * must then handle null, so this is not a promise that it would fail -- it is the one place an operator
- * finds out that they were expected to say something.
+ * Only a setting that states `required: true` and has neither value nor default makes this "missing".
+ * Every other setting is optional: the Add-on reads null for it and handles that, so an unanswered one
+ * keeps nothing from running.
  */
 export function resolvePhisAddonConfigurationStatus(
-  declared: ReadonlyArray<{ name: string; default?: unknown }>,
+  declared: ReadonlyArray<{ name: string; default?: unknown; required?: boolean }>,
   stored: Record<string, unknown>,
 ) {
-  const unanswered = declared.filter(
-    (setting) => !(setting.name in stored) && setting.default === undefined,
-  );
-  return unanswered.length === 0 ? "ready" : "missing";
+  return listPhisAddonMissingSettings(declared, stored).length === 0 ? "ready" : "missing";
+}
+
+/** The settings that keep the Add-on from being ready: `required: true`, nothing stored and no default. */
+export function listPhisAddonMissingSettings(
+  declared: ReadonlyArray<{ name: string; default?: unknown; required?: boolean }>,
+  stored: Record<string, unknown>,
+) {
+  return declared
+    .filter((setting) => setting.required === true && !(setting.name in stored) && setting.default === undefined)
+    .map((setting) => setting.name);
 }
 
 export async function setPhisAddonSiteEnabled(
