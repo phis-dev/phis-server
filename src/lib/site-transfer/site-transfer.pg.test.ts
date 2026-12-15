@@ -15,19 +15,26 @@ import { saveSiteNavigationDraftRevision, publishSiteNavigationRevision } from "
 import {
   getSiteCurrentPageDraft,
   publishSiteAreaModulesRevision,
+  publishSiteAreaRevision,
   publishSitePageRevision,
+  saveSiteAreaDraftRevision,
   saveSiteAreaModulesDraftRevision,
   saveSitePageDraftRevision,
 } from "@/db/site-pages";
 import { publishSiteThemeRevision, saveSiteThemeDraftRevision } from "@/db/site-theme";
 import { publishSiteWidgetContent, readSiteWidgetContentRowsWithDb } from "@/db/site-widget-content";
-import { validateCmsAreaModulesWriteInput, validateCmsPageWriteInput } from "@/lib/cms/write-validation";
+import {
+  validateCmsAreaModulesWriteInput,
+  validateCmsAreaPresetWriteInput,
+  validateCmsPageWriteInput,
+} from "@/lib/cms/write-validation";
 import { getPool } from "@/lib/db";
 import { applySitePageMetaPatch } from "@/lib/site-cms-write-route";
-import { applyPhisSiteImport } from "./apply";
+import { narrowPhisSiteTransferFile, patchPhisAreaNode } from "../../cli/site-transfer.mts";
+import { applyPhisSiteImport, PhisSiteImportError, validatePhisSiteImportTrees } from "./apply";
 import { revertPhisSiteArea, selectPhisSiteTheme } from "./area";
 import { buildPhisModulePackages, readPhisSiteTransferFile, stringifyPhisSiteTransfer, type PhisSiteTransferPart } from "./format";
-import { planPhisSiteImport } from "./plan";
+import { planPhisSiteImport, type PhisSiteImportPlan } from "./plan";
 import { readPhisSiteImportTarget, readPhisSiteSnapshot } from "./snapshot";
 
 /**
@@ -212,7 +219,7 @@ describe("site export and import against PostgreSQL", () => {
   it("plans the same Site's own file as unchanged", async () => {
     const file = await readPhisSiteSnapshot(getPool(), siteOf(source), ALL, packages);
     const plan = planPhisSiteImport(file, await readPhisSiteImportTarget(getPool(), siteOf(source), file, ALL, packages), {
-      parts: ALL, dryRun: true, publish: false, force: false,
+      parts: ALL, dryRun: true, publish: false, force: false, ignoreModuleFingerprint: false,
     });
     expect(plan.report.blockers).toEqual([]);
     expect(plan.report.scopes.filter((scope) => scope.action !== "unchanged")).toEqual([]);
@@ -222,19 +229,23 @@ describe("site export and import against PostgreSQL", () => {
     const file = await readPhisSiteSnapshot(getPool(), siteOf(source), ["modules"], packages);
     const other = buildPhisModulePackages([{ name: "@phis/else", spec: "1.0.0" }]);
     const target0 = await readPhisSiteImportTarget(getPool(), siteOf(target), file, ["modules"], other);
-    const plan = planPhisSiteImport(file, target0, { parts: ["modules"], dryRun: true, publish: false, force: false });
+    const plan = planPhisSiteImport(file, target0, { parts: ["modules"], dryRun: true, publish: false, force: false, ignoreModuleFingerprint: false });
     expect(plan.report.missingModules).toEqual(["@phis/pgtest-transfer/modules/x"]);
     expect(plan.report.modulePackages.matches).toBe(false);
     expect(plan.report.ready).toBe(false);
-    const forced = planPhisSiteImport(file, target0, { parts: ["modules"], dryRun: true, publish: false, force: true });
-    expect(forced.report.blockers).toHaveLength(1);
+    // --force is about open Drafts, not packages: it does not lift the fingerprint.
+    const forced = planPhisSiteImport(file, target0, { parts: ["modules"], dryRun: true, publish: false, force: true, ignoreModuleFingerprint: false });
+    expect(forced.report.blockers).toHaveLength(2);
+    const ignored = planPhisSiteImport(file, target0, { parts: ["modules"], dryRun: true, publish: false, force: false, ignoreModuleFingerprint: true });
+    expect(ignored.report.blockers).toHaveLength(1);
+    expect(ignored.report.ignoreModuleFingerprint).toBe(true);
   });
 
   it("names a reference the target cannot map", async () => {
     const file = await readPhisSiteSnapshot(getPool(), siteOf(source), ["theme"], packages);
     const renamed = { ...file, references: { ...file.references, assets: { [String(sourceAsset)]: { space: "site", folder: "Brand", name: "missing.png", checksum: null } } } };
     const plan = planPhisSiteImport(renamed, await readPhisSiteImportTarget(getPool(), siteOf(target), renamed, ["theme"], packages), {
-      parts: ["theme"], dryRun: true, publish: false, force: false,
+      parts: ["theme"], dryRun: true, publish: false, force: false, ignoreModuleFingerprint: false,
     });
     expect(plan.report.unresolved).toEqual([expect.objectContaining({ kind: "asset", sourceId: sourceAsset, reason: "missing" })]);
     expect(plan.report.ready).toBe(false);
@@ -244,7 +255,7 @@ describe("site export and import against PostgreSQL", () => {
     const file = await readPhisSiteSnapshot(getPool(), siteOf(source), ALL, packages);
     const parts = ALL.filter((part) => part !== "settings");
     const plan = planPhisSiteImport(file, await readPhisSiteImportTarget(getPool(), siteOf(target), file, parts, packages), {
-      parts, dryRun: false, publish: true, force: false,
+      parts, dryRun: false, publish: true, force: false, ignoreModuleFingerprint: false,
     });
     expect(plan.report.blockers).toEqual([]);
     expect(plan.report.scopes.find((scope) => scope.scope === "page:public/about")?.action).toBe("create");
@@ -299,7 +310,7 @@ describe("site export and import against PostgreSQL", () => {
     // The target's own export, imported back into it, changes nothing.
     const own = await readPhisSiteSnapshot(pool, siteOf(target), parts, packages);
     const again = planPhisSiteImport(own, await readPhisSiteImportTarget(pool, siteOf(target), own, parts, packages), {
-      parts, dryRun: true, publish: false, force: false,
+      parts, dryRun: true, publish: false, force: false, ignoreModuleFingerprint: false,
     });
     expect(again.report.scopes.filter((scope) => scope.action !== "unchanged")).toEqual([]);
   });
@@ -307,14 +318,14 @@ describe("site export and import against PostgreSQL", () => {
   it("lands as Drafts without publish, and refuses to overwrite an open Draft unless forced", async () => {
     const file = await readPhisSiteSnapshot(getPool(), siteOf(source), ["pages"], packages);
     const plan = planPhisSiteImport(file, await readPhisSiteImportTarget(getPool(), siteOf(target), file, ["pages"], packages), {
-      parts: ["pages"], dryRun: false, publish: false, force: false,
+      parts: ["pages"], dryRun: false, publish: false, force: false, ignoreModuleFingerprint: false,
     });
     await applyPhisSiteImport(siteOf(target), file, plan, { kind: "operator" });
     const draft = await getSiteCurrentPageDraft(target.id, { areaMask: 1, address: { kind: "path", path: "/about" } });
     expect(draft).not.toBeNull();
 
     const blocked = planPhisSiteImport(file, await readPhisSiteImportTarget(getPool(), siteOf(target), file, ["pages"], packages), {
-      parts: ["pages"], dryRun: false, publish: false, force: false,
+      parts: ["pages"], dryRun: false, publish: false, force: false, ignoreModuleFingerprint: false,
     });
     expect(blocked.report.openDrafts).toContain("page:public/about");
     expect(blocked.report.ready).toBe(false);
@@ -352,7 +363,7 @@ describe("site export and import against PostgreSQL", () => {
     expect(Object.keys(file.parts.settings!)).not.toContain("hostname");
     const edited = { ...file, parts: { settings: { ...file.parts.settings!, name: "Imported", timeZone: "Europe/Zurich" } } };
     const plan = planPhisSiteImport(edited, await readPhisSiteImportTarget(getPool(), siteOf(target), edited, ["settings"], packages), {
-      parts: ["settings"], dryRun: false, publish: false, force: false,
+      parts: ["settings"], dryRun: false, publish: false, force: false, ignoreModuleFingerprint: false,
     });
     await applyPhisSiteImport(siteOf(target), edited, plan, { kind: "operator" });
     const { rows: [row] } = await getPool().query<{ name: string; time_zone: string; hostname: string }>(
@@ -360,5 +371,155 @@ describe("site export and import against PostgreSQL", () => {
       [target.id],
     );
     expect(row).toEqual({ name: "Imported", time_zone: "Europe/Zurich", hostname: `${target.key}.invalid` });
+  });
+
+  const planOn = async (site: PhiTestSite, file: Awaited<ReturnType<typeof readPhisSiteSnapshot>>, parts: PhisSiteTransferPart[], options: { publish?: boolean; force?: boolean; dryRun?: boolean } = {}) =>
+    validatePhisSiteImportTrees(file, planPhisSiteImport(file, await readPhisSiteImportTarget(getPool(), siteOf(site), file, parts, packages), {
+      parts, dryRun: options.dryRun ?? false, publish: options.publish ?? false, force: options.force ?? false, ignoreModuleFingerprint: false,
+    }));
+  const applyExpectingFailure = async (site: PhiTestSite, file: Awaited<ReturnType<typeof readPhisSiteSnapshot>>, plan: PhisSiteImportPlan) => {
+    const failure = await applyPhisSiteImport(siteOf(site), file, plan, { kind: "operator" }).then(() => null, (error: unknown) => error);
+    expect(failure).toBeInstanceOf(PhisSiteImportError);
+    return failure as PhisSiteImportError;
+  };
+  /** A Site holding a copy of the source's Asset, so the file's references resolve on it. */
+  const freshSite = async (name: string) => {
+    const site = await createPhiTestSite(name);
+    await assetIn(site, await folder(site, "Brand"), "logo");
+    return site;
+  };
+  const pagePaths = async (site: PhiTestSite) => (await getPool().query<{ path: string; published_revision_id: number | null }>(
+    "SELECT path, published_revision_id FROM phis.site_page_scopes WHERE site_id = $1 ORDER BY path", [site.id])).rows;
+
+  it("checks every tree with the Builder's validation in the plan, a dry run's too, before anything is written", async () => {
+    const file = await readPhisSiteSnapshot(getPool(), siteOf(source), ["pages"], packages);
+    const about = file.parts.pages!.pages.find((entry) => entry.path === "/about")!;
+    const broken = {
+      ...file,
+      parts: { pages: { version: 1 as const, pages: [{ ...about, path: "/about-broken", tree: { ...about.tree, layoutNodes: [{ id: 42 }] } }] } },
+    };
+    // The target holds /contact, which the tree links: every reference resolves, only the tree is wrong.
+    const plan = await planOn(target, broken, ["pages"], { dryRun: true });
+    expect(plan.report.unresolved).toEqual([]);
+    expect(plan.report.invalid).toEqual([expect.objectContaining({ scope: "page:public/about-broken" })]);
+    expect(plan.report.ready).toBe(false);
+    expect(plan.report.blockers.at(-1)).toMatch(/fail the Builder's validation/u);
+    expect((await pagePaths(target)).map((row) => row.path)).not.toContain("/about-broken");
+  });
+
+  it("publishes only once every Draft is written, and stops at a Draft opened after the plan unless forced", async () => {
+    const fresh = await freshSite("transfer-late-draft");
+    const parts: PhisSiteTransferPart[] = ["theme", "pages"];
+    const file = await readPhisSiteSnapshot(getPool(), siteOf(source), parts, packages);
+    const plan = await planOn(fresh, file, parts, { publish: true });
+    expect(plan.report.ready).toBe(true);
+    // Somebody opens a Theme Draft between the plan and the import.
+    await saveSiteThemeDraftRevision(fresh.id, { key: "default", label: "Mine", theme: { palette: {} } });
+    const failure = await applyExpectingFailure(fresh, file, plan);
+    expect(failure.conflict).toBe(true);
+    expect(failure.failedScope).toBe("theme:default");
+    // The Pages before it stayed written, as Drafts: nothing was published.
+    expect(failure.applied.map((entry) => [entry.scope, entry.published])).toEqual([
+      ["page:public/about", false],
+      ["page:public/contact", false],
+      ["theme:dark", false],
+    ]);
+    expect((await pagePaths(fresh)).map((row) => row.published_revision_id)).toEqual([null, null]);
+    const { rows: [row] } = await getPool().query<{ theme: Record<string, unknown> }>("SELECT theme FROM phis.sites WHERE id = $1", [fresh.id]);
+    expect(row!.theme).not.toHaveProperty("brand");
+
+    const forced = await planOn(fresh, file, parts, { publish: true, force: true });
+    const result = await applyPhisSiteImport(siteOf(fresh), file, forced, { kind: "operator" });
+    expect(result.applied.every((entry) => entry.published)).toBe(true);
+    expect((await pagePaths(fresh)).every((page) => page.published_revision_id != null)).toBe(true);
+  });
+
+  it("takes back the placeholder of a Page it created when a later scope conflicts", async () => {
+    const fresh = await freshSite("transfer-placeholder");
+    const file = await readPhisSiteSnapshot(getPool(), siteOf(source), ["pages"], packages);
+    const plan = await planOn(fresh, file, ["pages"]);
+    // /contact is created on the target meanwhile; /about's empty Draft was made first and must go again.
+    await savePage(fresh.id, page("/contact"));
+    const failure = await applyExpectingFailure(fresh, file, plan);
+    expect(failure.conflict).toBe(true);
+    expect(failure.failedScope).toBe("page:public/contact");
+    expect(failure.applied).toEqual([]);
+    expect((await pagePaths(fresh)).map((row) => row.path)).toEqual(["/contact"]);
+  });
+
+  it("makes only the file's live Theme the Site's, and switches to it when only that changed", async () => {
+    const fresh = await freshSite("transfer-live-theme");
+    const file = await readPhisSiteSnapshot(getPool(), siteOf(source), ["theme"], packages);
+    expect(Object.keys(file.parts.theme!.themes).sort()).toEqual(["dark", "default"]);
+    expect(file.parts.theme!.live).toBe("default");
+    const shown = async () => (await getPool().query<{ theme: Record<string, unknown> }>(
+      "SELECT theme FROM phis.sites WHERE id = $1", [fresh.id])).rows[0]!.theme;
+
+    const dark = { ...file, parts: { theme: { ...file.parts.theme!, live: "dark" } } };
+    await applyPhisSiteImport(siteOf(fresh), dark, await planOn(fresh, dark, ["theme"], { publish: true }), { kind: "operator" });
+    expect(await shown()).toEqual({ palette: { mode: "dark" } });
+    const own = await readPhisSiteSnapshot(getPool(), siteOf(fresh), ["theme"], packages);
+    expect(own.parts.theme!.live).toBe("dark");
+    expect(Object.keys(own.parts.theme!.themes).sort()).toEqual(["dark", "default"]);
+
+    const plan = await planOn(fresh, file, ["theme"], { publish: true });
+    expect(plan.report.scopes).toEqual([
+      { part: "theme", scope: "theme:dark", action: "unchanged" },
+      { part: "theme", scope: "theme:default", action: "unchanged" },
+      { part: "theme", scope: "live-theme", action: "update" },
+    ]);
+    await applyPhisSiteImport(siteOf(fresh), file, plan, { kind: "operator" });
+    expect(await shown()).toHaveProperty("brand");
+  });
+
+  it("refuses settings and translations in locales the target cannot take", async () => {
+    const file = await readPhisSiteSnapshot(getPool(), siteOf(source), ["settings", "translations"], packages);
+    const foreign = {
+      ...file,
+      parts: {
+        settings: { ...file.parts.settings!, availableLocales: [...file.parts.settings!.availableLocales, "xx-yy"] },
+        translations: { version: 1 as const, entries: [{ ctx: "", msg: "Hello", translations: { "zz-qq": "Hallo" } }] },
+      },
+    };
+    const plan = await planOn(target, foreign, ["settings", "translations"], { dryRun: true });
+    expect(plan.report.blockers).toEqual(expect.arrayContaining([
+      expect.stringMatching(/^settings: xx-yy is not among the installation's translation\.supportedLocales/u),
+      expect.stringMatching(/^translations: the target does not offer zz-qq/u),
+    ]));
+  });
+
+  it("refuses to revert an Area half with an open Working Draft, and plans a no-op area set as unchanged", async () => {
+    const draft = validateCmsAreaModulesWriteInput({ area: "public", config: { modules: { runtimeModules: [], seed: [], mediaSpaces: {}, threadKinds: [], authUiProviderModuleId: null } } });
+    if (!draft.ok) throw new Error(draft.error);
+    await saveSiteAreaModulesDraftRevision(source.id, draft.value, { createdByUserId: null });
+    const { rows: [scope] } = await getPool().query<{ published_modules_revision_id: number }>(
+      "SELECT published_modules_revision_id FROM phis.site_area_scopes WHERE site_id = $1 AND area_id = 1", [source.id]);
+    await expect(revertPhisSiteArea(siteOf(source), "public", scope!.published_modules_revision_id, false, { kind: "operator" }))
+      .rejects.toThrow(/open Working Draft/u);
+
+    // An app Area structure with one Region, made the Builder's way.
+    const preset = { ownerModuleId: "@phis/ui/modules/app", presetKey: "app-area-preset", sourcePresetVersion: 1 };
+    const structure = (extra: Record<string, unknown>) => {
+      const validated = validateCmsAreaPresetWriteInput({
+        area: "app", sourcePreset: preset, preset: { config: {} }, regions: [], overlays: [], layoutNodes: [], contentWidgets: [], controllerSettings: [], ...extra,
+      });
+      if (!validated.ok) throw new Error(`${validated.error} ${(validated.details ?? []).join(" ")}`);
+      return validated.value;
+    };
+    const first = await saveSiteAreaDraftRevision(source.id, structure({}), { createdByUserId: null });
+    const root = createPhiDraftCmsInstanceId({ domain: "area", draftRevisionId: first.revisionId, sequence: 1 });
+    const saved = await saveSiteAreaDraftRevision(source.id, structure({
+      draft: { revisionId: first.revisionId, version: first.draft.version, nextNodeSequence: 2 },
+      regions: [{ regionType: 1, rootLayoutNodeId: root }],
+      layoutNodes: [{ id: root, parentLayoutNodeId: null, widgetType: "@phis/ui/modules/core/layouts/flex-vertical", slotIndex: 0, config: { gap: 8 } }],
+    }), { createdByUserId: null });
+    await publishSiteAreaRevision(source.id, { areaMask: 2, sourcePreset: saved.sourcePreset!, revisionId: saved.revisionId });
+
+    const file = await readPhisSiteSnapshot(getPool(), siteOf(source), ["structure"], packages);
+    const tree = file.parts.structure!.areas.app!.tree;
+    const plan = async (config: Record<string, unknown>) => (await planOn(source, narrowPhisSiteTransferFile(file, "structure", "app", patchPhisAreaNode(tree, root, config)), ["structure"], { dryRun: true }))
+      .report.scopes;
+    expect(await plan({ gap: 8 })).toEqual([{ part: "structure", scope: "area:app", action: "unchanged" }]);
+    expect(await plan({ gap: 16 })).toEqual([{ part: "structure", scope: "area:app", action: "update" }]);
   });
 });

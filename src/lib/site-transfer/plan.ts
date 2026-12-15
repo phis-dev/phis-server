@@ -1,4 +1,5 @@
 import { isPhiRecord } from "../helpers/record.ts";
+import { normalizePhiTimeZone } from "../helpers/time-zone.ts";
 import {
   listPhisSiteTransferParts,
   sortPhisJsonKeys,
@@ -24,9 +25,18 @@ import {
  * - a Module the file's trees run that no package the target is built with provides (named);
  * - a reference that cannot be mapped: an Asset with no copy, or several, on the target; a Site Page
  *   that neither exists there nor comes with the file (named, with where it is);
- * - a different Module package set (fingerprint), unless forced: the Server cannot parse a Widget's
- *   config, the Site's packages do, so trees from other packages are written unchecked;
- * - an open Working Draft the import would write over, unless forced.
+ * - a different Module package set (fingerprint), unless `ignoreModuleFingerprint`: the Server cannot
+ *   parse a Widget's config, the Site's packages do, so trees from other packages are written unchecked;
+ * - an open Working Draft the import would write over, unless `force`;
+ * - settings the target cannot take: a time zone that is none, a locale outside the installation's
+ *   `translation.supportedLocales` (as the Site's locale settings refuse it), an empty name or address;
+ * - translations in a locale the target does not offer once the import is written;
+ * - a tree the Builder's validation refuses (`invalid`, added by `validatePhisSiteImportTrees` in
+ *   apply.ts, which the route runs on every plan, a dry run's included).
+ *
+ * The two overrides are separate on purpose. `force` is about people: it writes over somebody's unfinished
+ * edit. `ignoreModuleFingerprint` is about packages: it writes trees whose Widget configs no Module of the
+ * target has checked. Neither should come with the other by accident.
  */
 
 /** The target as the plan needs it, read by `readPhisSiteImportTarget`. */
@@ -37,6 +47,8 @@ export type PhisSiteImportTarget = {
   sameOrigin: boolean;
   /** The packages the target is built with, as the operator states them. */
   modulePackages: { fingerprint: string; packages: Array<{ name: string; spec: string }> };
+  /** The locales the target offers now, and those the installation supports at all (`translation.supportedLocales`). */
+  locales: { available: string[]; supported: string[] };
   /** The target's own published state for the parts being imported, in the file's shape. */
   current: PhisSiteTransferParts;
   /** The Assets on the target that carry a file name the file's references name. */
@@ -57,6 +69,9 @@ export type PhisSiteImportTarget = {
 };
 
 export type PhisSiteImportAction = "create" | "update" | "unchanged";
+
+/** The scope label of the switch of the live Theme (`theme.live`), planned only with `publish`. */
+export const PHIS_SITE_IMPORT_LIVE_THEME_SCOPE = "live-theme";
 
 export type PhisSiteImportUnresolved =
   | {
@@ -83,9 +98,12 @@ export type PhisSiteImportPlanReport = {
   dryRun: boolean;
   publish: boolean;
   force: boolean;
+  ignoreModuleFingerprint: boolean;
   modulePackages: { file: string; target: string; matches: boolean };
   missingModules: string[];
   unresolved: PhisSiteImportUnresolved[];
+  /** Scopes whose tree the Builder's validation refuses, with its words; sorted by scope. */
+  invalid: Array<{ scope: string; error: string }>;
   openDrafts: string[];
   scopes: Array<{ part: PhisSiteTransferPart; scope: string; action: PhisSiteImportAction }>;
   translations: {
@@ -108,6 +126,8 @@ export type PhisSiteImportPlan = {
   pageMap: Map<number, number>;
   /** Source Page scope ids that resolve to a Page this import creates, with its address. */
   pagesCreated: Map<number, { area: string; path: string }>;
+  /** As in the target: per scope label, the Draft revisions named in the file whose ids the import keeps. */
+  ownedDraftRevisions: Record<string, number[]>;
 };
 
 /** `pages` entries are addressed as `page:<area><path>` or `page:<area>@<module>#<preset>`. */
@@ -181,7 +201,13 @@ function resolveAsset(
 export function planPhisSiteImport(
   file: PhisSiteTransferFile,
   target: PhisSiteImportTarget,
-  options: { parts: readonly PhisSiteTransferPart[]; dryRun: boolean; publish: boolean; force: boolean },
+  options: {
+    parts: readonly PhisSiteTransferPart[];
+    dryRun: boolean;
+    publish: boolean;
+    force: boolean;
+    ignoreModuleFingerprint: boolean;
+  },
 ): PhisSiteImportPlan {
   const held = new Set(listPhisSiteTransferParts(file));
   const missingParts = options.parts.filter((part) => !held.has(part));
@@ -214,11 +240,41 @@ export function planPhisSiteImport(
   }
 
   const matches = file.modulePackages.fingerprint === target.modulePackages.fingerprint;
-  if (!matches && !options.force) {
+  if (!matches && !options.ignoreModuleFingerprint) {
     blockers.push(
       "The target is built from a different Module package set than the source; the Server cannot check " +
-      "Widget configs against it. Align the packages or import with --force.",
+      "Widget configs against it. Align the packages or import with --ignore-module-fingerprint.",
     );
+  }
+
+  // Settings and translations as the Site's own settings would take them.
+  const supported = new Set(target.locales.supported);
+  const offered = new Set([target.sourceLocale, ...target.locales.available]);
+  if (parts.settings) {
+    const incoming = parts.settings;
+    if (!normalizePhiTimeZone(incoming.timeZone)) blockers.push(`settings: "${incoming.timeZone}" is not a time zone.`);
+    if (!incoming.name.trim()) blockers.push("settings: the Site's name is empty.");
+    if (!incoming.supportEmail.trim()) blockers.push("settings: the support address is empty.");
+    const locales = [...new Set([incoming.defaultLocale, ...incoming.availableLocales])];
+    const unsupported = locales.filter((locale) => !supported.has(locale)).sort();
+    if (unsupported.length > 0) {
+      blockers.push(
+        `settings: ${unsupported.join(", ")} ${unsupported.length === 1 ? "is" : "are"} not among the installation's ` +
+        `translation.supportedLocales (${[...supported].join(", ")}).`,
+      );
+    }
+    locales.forEach((locale) => offered.add(locale));
+  }
+  if (parts.translations) {
+    const foreign = [...new Set(parts.translations.entries.flatMap((entry) => Object.keys(entry.translations)))]
+      .filter((locale) => locale !== target.sourceLocale && (!offered.has(locale) || !supported.has(locale)))
+      .sort();
+    if (foreign.length > 0) {
+      blockers.push(
+        `translations: the target does not offer ${foreign.join(", ")}; add the locale to the Site ` +
+        "(phis site set, or the settings part) or leave the translations out.",
+      );
+    }
   }
 
   // References: Assets by Space, folder and name; Site Pages by Area and path.
@@ -307,8 +363,12 @@ export function planPhisSiteImport(
   for (const page of parts.pages?.pages ?? []) {
     const label = formatPhisSiteTransferPageScope(page);
     const current = target.current.pages?.pages.find((candidate) => formatPhisSiteTransferPageScope(candidate) === label);
+    // A Page the target holds unpublished (a Draft only) exists all the same: it is updated, not created.
+    const held = current != null || target.pages.some((scope) => scope.area === page.area && (page.path != null
+      ? scope.path === page.path && scope.presetKey == null
+      : scope.ownerModuleId === page.ownerModuleId && scope.presetKey === page.presetKey));
     const same = !hasForeignIds(label, page.tree, "page") && sameJson(mapForCompare(page), current);
-    scopes.push({ part: "pages", scope: label, action: decide(Boolean(current), same) });
+    scopes.push({ part: "pages", scope: label, action: decide(held, same) });
   }
   for (const [key, entry] of Object.entries(parts.navigation?.menus ?? {}).sort(([a], [b]) => a.localeCompare(b))) {
     const label = `navigation:${key}`;
@@ -329,8 +389,21 @@ export function planPhisSiteImport(
     scopes.push({ part: "settings", scope: "settings", action: same ? "unchanged" : "update" });
   }
 
-  // The Working Drafts the written scopes would replace.
-  const written = new Set(scopes.filter((scope) => scope.action !== "unchanged").map((scope) => scope.scope));
+  // With publish the file's live Theme becomes the target's, through a publish of that Theme.
+  const liveKey = parts.theme?.live ?? null;
+  if (options.publish && liveKey != null) {
+    const currentLive = target.current.theme?.live ?? null;
+    const themeWritten = scopes.some((scope) => scope.scope === `theme:${liveKey}` && scope.action !== "unchanged");
+    scopes.push({
+      part: "theme",
+      scope: PHIS_SITE_IMPORT_LIVE_THEME_SCOPE,
+      action: currentLive === liveKey && !themeWritten ? "unchanged" : currentLive == null ? "create" : "update",
+    });
+  }
+
+  // The Working Drafts the written scopes would replace; a live switch publishes its Theme's.
+  const written = new Set(scopes.filter((scope) => scope.action !== "unchanged").map((scope) =>
+    scope.scope === PHIS_SITE_IMPORT_LIVE_THEME_SCOPE ? `theme:${liveKey}` : scope.scope));
   const openDrafts = target.openDrafts.filter((label) => written.has(label)).sort();
   if (openDrafts.length > 0 && !options.force) {
     blockers.push(
@@ -362,9 +435,11 @@ export function planPhisSiteImport(
       dryRun: options.dryRun,
       publish: options.publish,
       force: options.force,
+      ignoreModuleFingerprint: options.ignoreModuleFingerprint,
       modulePackages: { file: file.modulePackages.fingerprint, target: target.modulePackages.fingerprint, matches },
       missingModules,
       unresolved,
+      invalid: [],
       openDrafts,
       scopes,
       translations,
@@ -375,5 +450,6 @@ export function planPhisSiteImport(
     assetMap,
     pageMap,
     pagesCreated,
+    ownedDraftRevisions: target.ownedDraftRevisions,
   };
 }

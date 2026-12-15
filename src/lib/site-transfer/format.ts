@@ -1,6 +1,7 @@
 import { createHash } from "node:crypto";
 
 import { isPhisCmsAreaKey } from "../constants/cms-areas.ts";
+import { normalizeSiteCmsPath } from "../helpers/cms-path.ts";
 import { isPhiRecord } from "../helpers/record.ts";
 
 /**
@@ -115,6 +116,11 @@ export type PhisSiteTransferThemePart = {
   version: 1;
   /** Per Theme key: the published revision's label and Theme. */
   themes: Record<string, { label: string | null; theme: Record<string, unknown> }>;
+  /**
+   * The key of the Theme the Site shows (`sites.theme`), one of `themes`; null when the Site shows none
+   * of its stored Themes. An import with `--publish` makes this one live and no other.
+   */
+  live: string | null;
 };
 
 export type PhisSiteTransferTranslation = {
@@ -287,6 +293,16 @@ function readNullableString(value: unknown, path: string): string | null {
   return readString(value, path);
 }
 
+/**
+ * A Site Page's path as the Builder stores it (`normalizeSiteCmsPath`): one leading slash, none trailing.
+ * An empty one is refused rather than read as the root.
+ */
+function readPagePath(value: unknown, path: string): string {
+  const text = readString(value, path);
+  if (!text.trim()) fail(path, "must be a path.");
+  return normalizeSiteCmsPath(text);
+}
+
 function readAreaKey(value: string, path: string) {
   if (!isPhisCmsAreaKey(value)) fail(path, `names "${value}", which is not an Area.`);
   return value;
@@ -369,7 +385,7 @@ export function readPhisSiteTransferFile(value: unknown): PhisSiteTransferFile {
     const item = readRecord(entry, `references.pages.${id}`);
     pageRefs[id] = {
       area: readAreaKey(readString(item.area, `references.pages.${id}.area`), `references.pages.${id}.area`),
-      path: readString(item.path, `references.pages.${id}.path`),
+      path: readPagePath(item.path, `references.pages.${id}.path`),
     };
   }
 
@@ -407,7 +423,10 @@ export function readPhisSiteTransferFile(value: unknown): PhisSiteTransferFile {
         theme: readRecord(item.theme, `parts.theme.themes.${key}.theme`),
       };
     }
-    parts.theme = { version: 1, themes };
+    if (record.live === undefined) fail("parts.theme.live", "must name the live Theme's key, or be null.");
+    const live = readNullableString(record.live, "parts.theme.live");
+    if (live != null && themes[live] === undefined) fail("parts.theme.live", `names "${live}", which is not one of the part's Themes.`);
+    parts.theme = { version: 1, themes, live };
   }
 
   if (partsRecord.modules !== undefined) {
@@ -441,18 +460,24 @@ export function readPhisSiteTransferFile(value: unknown): PhisSiteTransferFile {
     const record = readRecord(partsRecord.pages, "parts.pages");
     readPartVersion(record, "pages", "parts.pages");
     if (!Array.isArray(record.pages)) fail("parts.pages.pages", "must be a list.");
+    const addresses = new Map<string, number>();
     parts.pages = {
       version: 1,
       pages: (record.pages as unknown[]).map((entry, index) => {
         const path = `parts.pages.pages[${index}]`;
         const item = readRecord(entry, path);
         const area = readAreaKey(readString(item.area, `${path}.area`), `${path}.area`);
-        const pagePath = readNullableString(item.path, `${path}.path`);
+        const pagePath = item.path === null ? null : readPagePath(item.path, `${path}.path`);
         const ownerModuleId = readNullableString(item.ownerModuleId, `${path}.ownerModuleId`);
         const presetKey = readNullableString(item.presetKey, `${path}.presetKey`);
         if ((pagePath == null) === (ownerModuleId == null || presetKey == null)) {
           fail(path, "names a Page by path or by ownerModuleId and presetKey, one of them.");
         }
+        // One entry per Page: two with one address would be written over each other.
+        const address = pagePath != null ? `${area}${pagePath}` : `${area}@${ownerModuleId}#${presetKey}`;
+        const earlier = addresses.get(address);
+        if (earlier !== undefined) fail(path, `addresses the same Page as parts.pages.pages[${earlier}] (${address}).`);
+        addresses.set(address, index);
         const meta = readRecord(item.meta, `${path}.meta`);
         return {
           area,

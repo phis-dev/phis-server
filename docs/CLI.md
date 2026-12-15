@@ -527,7 +527,8 @@ Admin's locale page writes the same list through the same function. `--json`:
 
 ```bash
 phis site export --site <site key> --out <file.json> [--parts <part,...>] --api-base-url <Core URL>
-phis site import --site <site key> --file <file.json> [--parts <part,...>] [--dry-run] [--publish] [--force] --api-base-url <Core URL>
+phis site import --site <site key> --file <file.json> [--parts <part,...>] [--dry-run] [--publish] [--force]
+                 [--ignore-module-fingerprint] --api-base-url <Core URL>
 ```
 
 A Site's published Builder state as one file, and the way back onto the same Site or another one --
@@ -541,8 +542,8 @@ file and states the Site's Module packages from `config/phis-modules.json`.
 
 | Part | What it holds |
 |---|---|
-| `settings` | Name, support address, time zone, default and available locales. Never the hostname, the public URL, the sender address derived from them or a secret. Only with `--parts settings`. Written at once; locales are only added. |
-| `theme` | Every stored Theme (`site_theme_scopes`), published revision: label and Theme. |
+| `settings` | Name, support address, time zone, default and available locales. Never the hostname, the public URL, the sender address derived from them or a secret. Only with `--parts settings`. Written at once, in one transaction; locales are only added. |
+| `theme` | Every stored Theme (`site_theme_scopes`), published revision: label and Theme; and `live`, the key of the stored Theme the Site shows (`null` when it shows none of them). |
 | `modules` | Per Area, the published Module selection (`{ modules }` of the Modules revision). |
 | `structure` | Per Area, the published structure revision (the shell tree) and the content bound to its Widgets. |
 | `pages` | Every published, not deleted Page the Site stored: its own Pages by path, Module Page overrides by Module and preset; tree, bound content, title and description in the source language. |
@@ -565,7 +566,7 @@ Site id and no path on disk. Its outline:
     "pages": { "<page scope id>": { "area": "public", "path": "/contact" } }
   },
   "parts": {
-    "theme": { "version": 1, "themes": { "default": { "label": "default", "theme": {} } } },
+    "theme": { "version": 1, "themes": { "default": { "label": "default", "theme": {} } }, "live": "default" },
     "modules": { "version": 1, "areas": { "public": { "config": { "modules": {} } } } },
     "structure": { "version": 1, "areas": { "app": { "tree": {}, "content": {} } } },
     "pages": { "version": 1, "pages": [{ "area": "public", "path": "/about", "ownerModuleId": null, "presetKey": null,
@@ -580,7 +581,10 @@ Site id and no path on disk. Its outline:
 Every part carries its own `version`; a reader refuses a version it does not know. `content` maps a bound
 Widget's instance id to `{ storage, value, published }`: the published text (or Asset id), else the
 current one with `published: false`. Asset and Page ids stay in the trees as the source had them and are
-listed once in `references`; `origin` is an opaque mark of the source Site, not its id.
+listed once in `references`; `origin` is an opaque mark of the source Site, not its id. Page paths are read
+as the Builder stores them (one leading slash, none trailing); two entries for one Page are refused. An
+export reads every part from one snapshot of the database (read-only `REPEATABLE READ`), so a publish
+meanwhile cannot leave a Navigation pointing at a Page the file does not hold.
 
 **Import.** Three steps, the same with and without `--dry-run`: Core reads the target, plans, and --
 unless it is a dry run -- applies.
@@ -593,30 +597,53 @@ unless it is a dry run -- applies.
   leaves content bound where it was. Anywhere else, the tree's own node ids are minted anew under the
   target's Working Draft and every mention of them moves along (DB.md, CMS node identity); where a scope
   has no Draft to mint under, an empty one is saved first.
-- **Written as the Builder writes.** Every tree passes the Builder's validation and is stored by the
-  Builder's save, as a Working Draft; the published revision stays live. `--publish` then publishes each
-  written scope, and the bound content that was published on the source, through the Builder's publish.
-  Settings and translations have no Draft and are written at once; translations are only added or
-  updated, never deleted. Scopes are written one after the other, each in its own transaction; a
-  failure stops the import and names the scope, and what was written before stays a Draft. An import
+- **Checked before anything is written.** Every tree the import would write passes the Builder's
+  validation already in the plan -- references mapped, node ids minted under a stand-in Draft, content
+  inlined -- so a dry run names a tree the Builder would refuse (`invalid`), and nothing is written while
+  one would be.
+- **Written as the Builder writes.** Every tree is stored by the Builder's save, as a Working Draft; the
+  published revision stays live. In order: settings (one transaction), the Site Pages the file brings and
+  the target lacks (empty Drafts, so every reference to them has a scope id), the Pages' trees, Themes,
+  Module selections, Area structures, Navigations, translations (one transaction, only added or updated,
+  never deleted). Only once every Draft is written does `--publish` publish them through the Builder's
+  publish -- Themes, Module selections, Pages, Areas, Navigations, then the bound content that was
+  published on the source -- so a failure among the Drafts leaves the live Site as it was. Of the Themes,
+  only the file's `live` one becomes the Site's; the others are published as stored Themes. An import
   deletes nothing the file does not hold.
+- **A failure stops the import** and answers `{ error, failedScope, applied }`: the scope it stopped at
+  and what stayed written (as Drafts, or published where publishing had begun). A placeholder Draft whose
+  tree was not written is discarded again, and a Page scope the import created with it removed unless
+  something written meanwhile points at it. A conflict with another write -- a Working Draft opened on a
+  scope after the plan, a Page created meanwhile -- answers 409; any other failure 500, logged with its
+  stack. Exit 1 either way.
 - **Refused, with nothing written** (the plan's `blockers`):
   - a Module the trees run whose package the target is not built with (`missingModules`, named);
   - a reference with no counterpart, or two (`unresolved`, with where it was);
+  - a tree the Builder's validation refuses (`invalid`, with its words);
   - texts in another source language than the target's;
+  - settings the target cannot take: no time zone, an empty name or support address, a locale outside
+    the installation's `translation.supportedLocales` (as the Site's locale settings refuse it);
+  - translations in a locale the target does not offer once the import is written;
   - a different Module package set than the source's (`modulePackages.matches: false`), unless
-    `--force`: Core cannot parse a Widget's config -- the Site's packages do -- so trees from other
-    packages are written unchecked;
-  - an open Working Draft the import would write over (`openDrafts`), unless `--force`.
+    `--ignore-module-fingerprint`: Core cannot parse a Widget's config -- the Site's packages do -- so
+    trees from other packages are written unchecked;
+  - an open Working Draft the import would write over (`openDrafts`), unless `--force`. A Working Draft
+    that appears on a scope after the plan stops the import (409) unless `--force`.
+
+The two overrides are separate flags on purpose: `--force` is about people -- it writes over somebody's
+unfinished edit -- and `--ignore-module-fingerprint` about packages -- it writes trees no Module of the
+target has checked. One never comes with the other.
 
 `--dry-run --json` prints the plan; an import prints the same with what it wrote. Exit 1 when refused.
 
 ```json
 {
   "site": "acme", "parts": ["modules", "pages"], "dryRun": true, "publish": false, "force": false,
+  "ignoreModuleFingerprint": false,
   "modulePackages": { "file": "sha256:…", "target": "sha256:…", "matches": true },
   "missingModules": [],
   "unresolved": [{ "kind": "asset", "sourceId": 12, "identity": { "space": "site", "folder": "Brand", "name": "logo.svg", "checksum": null }, "reason": "missing" }],
+  "invalid": [],
   "openDrafts": [],
   "scopes": [{ "part": "pages", "scope": "page:public/about", "action": "create" }],
   "translations": null,
@@ -627,7 +654,8 @@ unless it is a dry run -- applies.
 
 Applied, the answer adds `applied` (`[{ part, scope, revisionId, published }]`) and
 `translationsWritten`. `scope` is `theme:<key>`, `modules:<area>`, `area:<area>`, `page:<area><path>`,
-`page:<area>@<module>#<preset>`, `navigation:<key>`, `settings` or `translations`; `action` is
+`page:<area>@<module>#<preset>`, `navigation:<key>`, `settings`, `translations`, or `live-theme` (with
+`--publish`, the switch of the Site's Theme to the file's `live` one); `action` is
 `create`, `update` or `unchanged`, and an unchanged scope is not written. `unresolved[].reason` is
 `missing`, `ambiguous` (with `candidates`), `personal` (a file of someone's own Space) or `unknown`.
 `phis site export --json` prints `{ ok, action: "site.export", site, file, bytes, parts, modulePackages,
@@ -1069,11 +1097,14 @@ a Site where it is set (`site import --parts modules`). `--json` prints the impo
 Changes one node of the Area's published structure: a Layout, a Widget or an Overlay by its instance id,
 or a Region as `region:<id of its root Layout>`. `--config` is a JSON Merge Patch (RFC 7396) on the
 node's `config`: `null` removes a key, an object merges. Saved as a Draft, published with `--publish`.
+A patch that leaves the node as it is plans the Area as `unchanged` and writes nothing. `--force` writes
+over an open Working Draft of the structure.
 
 ### `phis area revert --site <site key> --area <area> --revision <id> [--publish] --api-base-url <url>`
 
 Restores an earlier revision of the Area as its Working Draft, through the Builder's restore; the
-revision says whether it is a structure or a Module selection. `--publish` publishes it. `--json`:
+revision says whether it is a structure or a Module selection. Refused (409), as `theme use` is, while that
+half of the Area has an open Working Draft. `--publish` publishes it. `--json`:
 `{ site, area, part: "structure"|"modules", restoredFromRevisionId, revisionId, published }`.
 
 ### `phis theme use --site <site key> --key <theme key> --api-base-url <url>`

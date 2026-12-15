@@ -1,7 +1,6 @@
 import { NextResponse, type NextRequest } from "next/server";
 
 import { guardApiV1 } from "@/lib/api-v1-guard";
-import { getPool } from "@/lib/db";
 import { isPhiRecord } from "@/lib/helpers/record";
 import { readPhisSiteTransferParts } from "@/lib/site-transfer/format";
 import {
@@ -10,7 +9,7 @@ import {
   readPhisModulePackagesBody,
   resolvePhisOperatorSite,
 } from "@/lib/site-transfer/operator-route";
-import { readPhisSiteSnapshot } from "@/lib/site-transfer/snapshot";
+import { readPhisSiteSnapshotConsistently } from "@/lib/site-transfer/snapshot";
 
 export const dynamic = "force-dynamic";
 
@@ -19,7 +18,8 @@ export const dynamic = "force-dynamic";
  *
  * Body: `{ parts?: string[], modulePackages: { packages: [{ name, spec }] } }` -- `parts` absent is every
  * part but `settings`; the packages are the operator's desired state, which the Server does not read
- * itself. Answer: `{ file }`, the transfer file (CLI.md, "Site export and import"). Internal token only;
+ * itself. Answer: `{ file }`, the transfer file (CLI.md, "Site export and import"), read from one snapshot
+ * of the database (read-only REPEATABLE READ), so a publish meanwhile cannot tear it. Internal token only;
  * the Site is the one in the address.
  */
 export async function POST(request: NextRequest, context: { params: Promise<{ siteKey: string }> }) {
@@ -45,7 +45,7 @@ export async function POST(request: NextRequest, context: { params: Promise<{ si
     if (!site) {
       return NextResponse.json({ error: `No Site has the key "${siteKey}".` }, { status: 404 });
     }
-    const file = await readPhisSiteSnapshot(getPool(), site, parts, modulePackages);
+    const file = await readPhisSiteSnapshotConsistently(site, parts, modulePackages);
     return NextResponse.json({ file });
   } catch (error) {
     return answerPhisOperatorError("site.export.failed", siteKey, error);

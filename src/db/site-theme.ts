@@ -224,6 +224,12 @@ export async function publishSiteThemeRevision(
   input?: {
     key?: string | null;
     revisionId?: number | null;
+    /**
+     * `false` publishes the Theme as one of the Site's stored Themes and leaves what the Site shows alone:
+     * the site import publishes every Theme of a file and makes only the file's live one the Site's.
+     * Absent, as the Builder publishes: the Theme published is the one the Site shows.
+     */
+    makeLive?: boolean;
   },
 ): Promise<{ revisionId: number; theme: SiteThemeRevisionTree }> {
   if (!Number.isInteger(siteId) || siteId <= 0) {
@@ -231,6 +237,7 @@ export async function publishSiteThemeRevision(
   }
 
   const normalizedKey = normalizeSiteThemeScopeKey(input?.key);
+  const makeLive = input?.makeLive !== false;
 
   const published = await withTransaction(async (client) => {
     /*
@@ -245,13 +252,15 @@ export async function publishSiteThemeRevision(
     const tree = parseSiteThemeRevisionTree(revision.treeJson, normalizedKey);
     await publishSiteKeyedRevisionWithDb(client, THEME, scope, revision);
 
-    await client.query(
-      `UPDATE phis.sites
-       SET theme = $2::jsonb,
-           updated_at = NOW()
-       WHERE id = $1`,
-      [siteId, JSON.stringify(tree.theme)],
-    );
+    if (makeLive) {
+      await client.query(
+        `UPDATE phis.sites
+         SET theme = $2::jsonb,
+             updated_at = NOW()
+         WHERE id = $1`,
+        [siteId, JSON.stringify(tree.theme)],
+      );
+    }
 
     return {
       revisionId: revision.id,

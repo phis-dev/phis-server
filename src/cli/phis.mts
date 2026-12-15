@@ -282,6 +282,7 @@ import { renderPhisCommandHelp } from "./help.mts";
 import {
   editPhisAreaModules,
   exportPhisSite,
+  formatPhisSiteImportFailure,
   formatPhisSiteImportPlan,
   importPhisSite,
   narrowPhisSiteTransferFile,
@@ -555,9 +556,11 @@ Usage:
                          supporter, accountant, staff); Admin with another role is refused.
   phis site export --site <site key> --out <file.json> [--parts <part,...>] --api-base-url <url>
   phis site import --site <site key> --file <file.json> [--parts <part,...>] [--dry-run] [--publish] [--force]
-                   --api-base-url <url>
+                   [--ignore-module-fingerprint] --api-base-url <url>
                          Parts: settings, theme, modules, structure, pages, navigation, translations; the
-                         export's default is all but settings. The import lands as Drafts unless --publish.
+                         export's default is all but settings. The import lands as Drafts unless --publish,
+                         which publishes once every Draft is written. --force writes over open Working
+                         Drafts; --ignore-module-fingerprint writes trees from another Module package set.
   phis area show    --site <site key> --area <area> --api-base-url <url>
   phis area modules --site <site key> --area <area> [--add <module id>]... [--remove <module id>]... [--publish] [--force]
                     --api-base-url <url>
@@ -1627,6 +1630,13 @@ async function runSiteTransferCommand(
         process.exitCode = 1;
         return;
       }
+      // Stopped part way: what stayed written is the operator's to know before anything else.
+      if (error instanceof PhisCoreAnswerError && isPhisRecordValue(error.body) && Array.isArray(error.body.applied)) {
+        if (json) printJson(error.body);
+        else for (const line of formatPhisSiteImportFailure(error.body)) console.error(line);
+        process.exitCode = 1;
+        return;
+      }
       throw error;
     }
   };
@@ -1664,6 +1674,7 @@ async function runSiteTransferCommand(
       dryRun: flags.get("dry-run") === true,
       publish: flags.get("publish") === true,
       force: flags.get("force") === true,
+      ignoreModuleFingerprint: flags.get("ignore-module-fingerprint") === true,
     });
     return;
   }
@@ -1703,6 +1714,8 @@ async function runSiteTransferCommand(
       dryRun: false,
       publish: flags.get("publish") === true,
       force: flags.get("force") === true,
+      // The file is this Site's own export: its packages are the target's.
+      ignoreModuleFingerprint: false,
     });
     return;
   }
@@ -1727,6 +1740,7 @@ async function runSiteTransferCommand(
       dryRun: flags.get("dry-run") === true,
       publish: flags.get("publish") === true,
       force: flags.get("force") === true,
+      ignoreModuleFingerprint: false,
     });
     return;
   }

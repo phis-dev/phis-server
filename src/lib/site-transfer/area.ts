@@ -5,7 +5,7 @@ import { PhiCmsAreaRevisionFlags } from "@phis/contracts/cms";
 import { publishSiteAreaModulesRevision, publishSiteAreaRevision } from "@/db/site-pages";
 import { restoreSiteRevision } from "@/db/site-revisions";
 import { getSiteThemeScope, publishSiteThemeRevision } from "@/db/site-theme";
-import { readSiteTransferAreaRevisionWithDb } from "@/db/site-transfer";
+import { readSiteTransferAreaRevisionWithDb, readSiteTransferAreaScopesWithDb } from "@/db/site-transfer";
 import { isPhisCmsAreaKey, resolvePhisCmsAreaMask } from "@/lib/constants/cms-areas";
 import { getPool } from "@/lib/db";
 import { hasPhiFlag } from "@/lib/helpers/flags";
@@ -67,7 +67,8 @@ export type PhisAreaRevertResult = {
 /**
  * Takes an Area back to one of its earlier revisions: restored as its Working Draft through the
  * Builder's restore (`restoreSiteRevision`), and published when asked. Whether the revision is a structure
- * or a Module selection is the revision's own to say.
+ * or a Module selection is the revision's own to say. Refused, as `phis theme use` is, while that half of
+ * the Area has an open Working Draft: the restore would write over somebody's unfinished edit.
  */
 export async function revertPhisSiteArea(
   site: PhisOperatorSite,
@@ -90,6 +91,14 @@ export async function revertPhisSiteArea(
     : null;
   if (!modules && !sourcePreset) {
     throw new PhisOperatorRequestError(`Revision ${revisionId} names no shell it stands on.`);
+  }
+  const scope = (await readSiteTransferAreaScopesWithDb(getPool(), site.id)).find((entry) => entry.areaId === areaMask);
+  const openDraft = modules ? scope?.workingModuleDraftRevisionId : scope?.workingDraftRevisionId;
+  if (openDraft != null) {
+    throw new PhisOperatorConflictError(
+      `The ${area} Area's ${modules ? "Module selection" : "structure"} has an open Working Draft (revision ${openDraft}); ` +
+      "publish or discard it in the Builder first.",
+    );
   }
   let restored;
   try {

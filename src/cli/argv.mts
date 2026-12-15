@@ -96,7 +96,9 @@ export const PHIS_COMMAND_FLAGS: Record<string, FlagSpec> = {
   "site member add": { site: S, email: S, "first-name": S, "last-name": S, "api-base-url": S },
   "site role set": { site: S, user: S, roles: S, "api-base-url": S },
   "site export": { site: S, out: S, parts: S, "api-base-url": S },
-  "site import": { site: S, file: S, parts: S, "dry-run": B, publish: B, force: B, "api-base-url": S },
+  "site import": {
+    site: S, file: S, parts: S, "dry-run": B, publish: B, force: B, "ignore-module-fingerprint": B, "api-base-url": S,
+  },
   "area show": { site: S, area: S, "api-base-url": S },
   "area modules": { site: S, area: S, add: L, remove: L, publish: B, force: B, "api-base-url": S },
   "area set": { site: S, area: S, node: S, config: S, "dry-run": B, publish: B, force: B, "api-base-url": S },

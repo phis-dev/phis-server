@@ -124,7 +124,10 @@ export type PhisSiteImportCall = {
   parts: readonly PhisSiteTransferPart[] | null;
   dryRun: boolean;
   publish: boolean;
+  /** Write over open Working Drafts. */
   force: boolean;
+  /** Write trees from another Module package set. */
+  ignoreModuleFingerprint: boolean;
 };
 
 /**
@@ -139,6 +142,7 @@ export async function importPhisSite(core: PhisCoreAccess, input: PhisSiteImport
     dryRun: input.dryRun,
     publish: input.publish,
     force: input.force,
+    ignoreModuleFingerprint: input.ignoreModuleFingerprint,
   }) as Record<string, unknown>;
 }
 
@@ -271,6 +275,20 @@ export async function revertPhisArea(core: PhisCoreAccess, input: {
   }) as Record<string, unknown>;
 }
 
+/**
+ * An import that stopped part way, as lines: the scope it stopped at, the error, and what stayed written
+ * (Drafts, or published where the publish had begun) -- Core's answer `{ error, failedScope, applied }`.
+ */
+export function formatPhisSiteImportFailure(answer: Record<string, unknown>) {
+  const applied = Array.isArray(answer.applied) ? answer.applied as Array<{ scope: string; revisionId: number | null; published: boolean }> : [];
+  const lines = [`The import stopped${typeof answer.failedScope === "string" ? ` at ${answer.failedScope}` : ""}: ${String(answer.error)}`];
+  if (applied.length === 0) lines.push("  Nothing stayed written.");
+  for (const entry of applied) {
+    lines.push(`  written   ${entry.scope}${entry.revisionId != null ? ` (revision ${entry.revisionId})` : ""}${entry.published ? ", published" : ", draft"}`);
+  }
+  return lines;
+}
+
 /** The plan as lines for a terminal: what each scope would become, and what stands in the way. */
 export function formatPhisSiteImportPlan(plan: Record<string, unknown>) {
   const lines: string[] = [];
@@ -291,7 +309,7 @@ export function formatPhisSiteImportPlan(plan: Record<string, unknown>) {
   }
   const packages = plan.modulePackages as { matches: boolean } | undefined;
   if (packages && !packages.matches) {
-    lines.push(`  Module packages differ from the source's${plan.force ? " (forced)" : ""}.`);
+    lines.push(`  Module packages differ from the source's${plan.ignoreModuleFingerprint ? " (ignored)" : ""}.`);
   }
   for (const entry of (plan.unresolved as Array<Record<string, unknown>> | undefined) ?? []) {
     const identity = entry.identity as Record<string, unknown> | null;
@@ -301,6 +319,9 @@ export function formatPhisSiteImportPlan(plan: Record<string, unknown>) {
         : `${String(identity.area)}${String(identity.path)}`
       : "not described in the file";
     lines.push(`  unresolved ${String(entry.kind)} ${String(entry.sourceId)} (${where}): ${String(entry.reason)}`);
+  }
+  for (const entry of (plan.invalid as Array<{ scope: string; error: string }> | undefined) ?? []) {
+    lines.push(`  invalid ${entry.scope}: ${entry.error}`);
   }
   for (const blocker of (plan.blockers as string[] | undefined) ?? []) {
     lines.push(`  BLOCKED: ${blocker}`);

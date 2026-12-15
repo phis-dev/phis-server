@@ -486,6 +486,54 @@ export async function updateSiteTimeZone(siteId: number, timeZone: string) {
   clearSiteConfigCache(siteId);
 }
 
+/**
+ * The settings `phis site import` carries, in one transaction: name (also the sender's name), support
+ * address (also the contact recipient), time zone and locales -- never the address the Site answers at or
+ * sends from. Locales are written as the Site's locale settings write them (`writePhiSiteLocalesWithDb`);
+ * the caller decides which, the plan having refused one the installation does not support.
+ */
+export async function updateSiteTransferSettings(input: {
+  siteId: number;
+  name: string;
+  supportEmail: string;
+  timeZone: string;
+  defaultLocale: string;
+  availableLocales: string[];
+}) {
+  const name = input.name.trim();
+  const supportEmail = normalizePhiEmail(input.supportEmail);
+  if (!name || !supportEmail) {
+    throw new Error("A Site needs a name and a support address.");
+  }
+  const key = await withTransaction(async (client) => {
+    const { rows } = await client.query<{ key: string }>(
+      `UPDATE phis.sites
+          SET name = $2,
+              mail_from_name = $2,
+              support_email = $3,
+              contact_recipient = $3,
+              time_zone = $4,
+              updated_at = NOW()
+        WHERE id = $1
+        RETURNING key`,
+      [input.siteId, name, supportEmail, input.timeZone],
+    );
+    if (!rows[0]) {
+      throw new Error("Site not found.");
+    }
+    await writePhiSiteLocalesWithDb(client, {
+      siteId: input.siteId,
+      defaultLocale: input.defaultLocale,
+      availableLocales: input.availableLocales,
+      supportedLocales: getConfiguredTranslationSupportedLocalesSync(),
+    });
+    return rows[0].key;
+  });
+  siteByKeyCache.delete(key);
+  siteIdentityCache.delete(input.siteId);
+  clearSiteConfigCache(input.siteId);
+}
+
 export async function updateSiteLocales(input: {
   siteId: number;
   defaultLocale: string;

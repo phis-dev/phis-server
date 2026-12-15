@@ -7,6 +7,7 @@ import {
   readSiteTransferAreaScopesWithDb,
   readSiteTransferAssetIdentitiesWithDb,
   readSiteTransferKeyedScopesWithDb,
+  readSiteTransferLiveThemeWithDb,
   readSiteTransferMessagesWithDb,
   readSiteTransferPageScopesWithDb,
   readSiteTransferContentWithDb,
@@ -14,11 +15,14 @@ import {
   readSiteTransferSiteRevisionIdsWithDb,
   readSiteTransferSettingsWithDb,
   readSiteTransferTranslationsWithDb,
+  withSiteTransferSnapshotRead,
 } from "@/db/site-transfer";
 import { resolvePhisCmsAreaKey } from "@/lib/constants/cms-areas";
 import { isPhiRecord, toPhiRecord } from "@/lib/helpers/record";
+import { getConfiguredTranslationSupportedLocalesSync } from "@/lib/translation-locale-options";
 import {
   computePhisSiteTransferOrigin,
+  sortPhisJsonKeys,
   PHIS_SITE_TRANSFER_FORMAT,
   PHIS_SITE_TRANSFER_VERSION,
   type PhisSiteTransferContent,
@@ -129,7 +133,15 @@ export async function readPhisSiteSnapshot(
         theme: toPhiRecord(scope.publishedTree.theme),
       };
     }
-    snapshot.theme = { version: 1, themes };
+    /*
+     * The Site keeps what it shows, not which stored Theme it came from: every publish of a Theme writes
+     * `sites.theme`. The live one is therefore the stored Theme whose published Theme is that value; two
+     * stored Themes alike to the byte show the same, and the first by key stands for both.
+     */
+    const shown = JSON.stringify(sortPhisJsonKeys(await readSiteTransferLiveThemeWithDb(db, site.id) ?? {}));
+    const live = Object.keys(themes).sort()
+      .find((key) => JSON.stringify(sortPhisJsonKeys(themes[key]!.theme)) === shown) ?? null;
+    snapshot.theme = { version: 1, themes, live };
   }
 
   if (wanted.has("modules") || wanted.has("structure")) {
@@ -217,6 +229,18 @@ export async function readPhisSiteSnapshot(
   };
 }
 
+/**
+ * `readPhisSiteSnapshot` from one consistent snapshot of the database (read-only REPEATABLE READ), as the
+ * export route reads it: a publish landing midway cannot tear the file.
+ */
+export async function readPhisSiteSnapshotConsistently(
+  site: { id: number; sourceLocale: string },
+  parts: readonly PhisSiteTransferPart[],
+  modulePackages: PhisSiteTransferModulePackages,
+) {
+  return withSiteTransferSnapshotRead((db) => readPhisSiteSnapshot(db, site, parts, modulePackages));
+}
+
 /** The parts' values a reference can stand in, translations excepted: their texts are the store's. */
 export function listPhisSiteTransferReferenceCarriers(parts: PhisSiteTransferParts): unknown[] {
   return [
@@ -286,6 +310,16 @@ function readDraftRevisionIds(tree: Record<string, unknown>, domain: "area" | "p
     .filter((id): id is number => id != null))];
 }
 
+/** `readPhisSiteImportTarget` from one consistent snapshot, as the import route reads it. */
+export async function readPhisSiteImportTargetConsistently(
+  site: { id: number; key: string; sourceLocale: string },
+  file: PhisSiteTransferFile,
+  parts: readonly PhisSiteTransferPart[],
+  modulePackages: PhisSiteTransferModulePackages,
+) {
+  return withSiteTransferSnapshotRead((db) => readPhisSiteImportTarget(db, site, file, parts, modulePackages));
+}
+
 /**
  * The target of an import as `planPhisSiteImport` needs it: its own published state for the same parts
  * (in the file's shape, so the plan compares like with like), the Assets that could be the file's, its
@@ -305,6 +339,8 @@ export async function readPhisSiteImportTarget(
   const assets = (await findSiteTransferAssetsByNameWithDb(db, site.id, names))
     .map((row) => ({ id: row.id, space: row.space, folder: row.folder, name: row.name, checksum: row.checksum }));
 
+  const settings = await readSiteTransferSettingsWithDb(db, site.id);
+  if (!settings) throw new Error("The Site no longer exists.");
   const pageScopes = await readSiteTransferPageScopesWithDb(db, site.id);
   const areaScopes = await readSiteTransferAreaScopesWithDb(db, site.id);
   const navScopes = await readSiteTransferKeyedScopesWithDb(db, site.id, "navigation");
@@ -353,6 +389,7 @@ export async function readPhisSiteImportTarget(
     sourceLocale: site.sourceLocale,
     sameOrigin,
     modulePackages,
+    locales: { available: [...settings.availableLocales].sort(), supported: [...getConfiguredTranslationSupportedLocalesSync()].sort() },
     current,
     assets,
     pages: pageScopes.map((scope) => ({

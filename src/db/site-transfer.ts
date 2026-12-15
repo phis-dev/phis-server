@@ -3,11 +3,13 @@ import "server-only";
 import type { PoolClient } from "pg";
 
 import { PhisMediaSpaceKind } from "@/lib/constants/media-space-kinds";
+import { getPool } from "@/lib/db";
 
 /*
  * The reads behind `phis site export|import` (src/lib/site-transfer): one statement per kind of scope,
  * one for the content a set of Widgets shows, one for the Assets and Pages the trees point at. The
- * writes are not here -- an import writes through the Builder's own save and publish functions.
+ * writes are not here -- an import writes through the Builder's own save and publish functions -- but for
+ * taking back a Page scope an import created and could not fill (`deleteSiteTransferEmptyPageScopeWithDb`).
  */
 
 type DbQueryable = Pick<PoolClient, "query">;
@@ -342,4 +344,52 @@ export async function readSiteTransferAreaRevisionWithDb(db: DbQueryable, siteId
   );
   const row = rows[0];
   return row ? { flags: row.flags, sourcePreset: row.source_preset } : null;
+}
+
+/**
+ * `body` on one connection in a read-only REPEATABLE READ transaction: every statement of an export reads
+ * the same snapshot, so a publish landing between two of them cannot give a file whose Navigation points at
+ * a Page its pages part does not hold yet.
+ */
+export async function withSiteTransferSnapshotRead<T>(body: (db: PoolClient) => Promise<T>): Promise<T> {
+  const client = await getPool().connect();
+  try {
+    await client.query("BEGIN ISOLATION LEVEL REPEATABLE READ READ ONLY");
+    const result = await body(client);
+    await client.query("COMMIT");
+    return result;
+  } catch (error) {
+    await client.query("ROLLBACK").catch(() => {});
+    throw error;
+  } finally {
+    client.release();
+  }
+}
+
+/** What the Site shows as its Theme (`sites.theme`), which a Theme's publish writes. */
+export async function readSiteTransferLiveThemeWithDb(db: DbQueryable, siteId: number) {
+  const { rows } = await db.query<{ theme: Record<string, unknown> }>(
+    `SELECT theme FROM phis.sites WHERE id = $1`,
+    [siteId],
+  );
+  return rows[0]?.theme ?? null;
+}
+
+/**
+ * Removes a Site Page scope an import created, once its placeholder Draft was discarded: only while it
+ * holds no revision and nothing points at it, so a scope somebody else wrote to or links stays. Answers
+ * whether it went.
+ */
+export async function deleteSiteTransferEmptyPageScopeWithDb(db: DbQueryable, siteId: number, scopeId: number) {
+  const { rowCount } = await db.query(
+    `DELETE FROM phis.site_page_scopes s
+     WHERE s.id = $2
+       AND s.site_id = $1
+       AND s.published_revision_id IS NULL
+       AND s.working_draft_revision_id IS NULL
+       AND NOT EXISTS (SELECT 1 FROM phis.site_page_revisions r WHERE r.page_scope_id = s.id)
+       AND NOT EXISTS (SELECT 1 FROM phis.site_cms_references c WHERE c.target_page_scope_id = s.id)`,
+    [siteId, scopeId],
+  );
+  return (rowCount ?? 0) > 0;
 }

@@ -978,6 +978,56 @@ export async function upsertSiteTranslationsForSite(
   return rowCount ?? 0;
 }
 
+/**
+ * The translations `phis site import` brings, in one transaction: the messages found or created with
+ * `resolveSiteMessageIds`, then every answer in one statement. Added and changed, never deleted; an answer
+ * with a source hash of its own (a translated source) is left as the single write leaves it, and an equal
+ * one is not touched. Answers how many rows changed. A message colliding with another under its hash fails
+ * the whole write, as it fails `ensureSiteMessageId`.
+ */
+export async function importSiteTranslations(
+  siteId: number,
+  entries: ReadonlyArray<{ msg: string; ctx: string; translations: Readonly<Record<string, string>> }>,
+) {
+  if (entries.length === 0) {
+    return 0;
+  }
+  return withTransaction(async (client) => {
+    const ids = await resolveSiteMessageIds(siteId, entries.map((entry) => ({ msg: entry.msg, ctx: entry.ctx })), {
+      database: client,
+    });
+    const rows = new Map<string, { msgId: number; locale: string; translation: string }>();
+    entries.forEach((entry, index) => {
+      const id = ids[index];
+      if (id instanceof Error) throw id;
+      if (typeof id !== "number") throw new Error(`The message [${entry.ctx}] ${entry.msg} was not stored.`);
+      for (const [locale, text] of Object.entries(entry.translations)) {
+        const translation = text.trim();
+        if (translation) rows.set(`${id}\u0000${locale}`, { msgId: id, locale: locale.trim(), translation });
+      }
+    });
+    if (rows.size === 0) {
+      return 0;
+    }
+    const values = [...rows.values()];
+    const { rowCount } = await client.query(
+      `INSERT INTO phis.tr_site_lang (msg_id, locale, translation)
+       SELECT msg.id, input.locale, input.translation
+       FROM UNNEST($2::int[], $3::text[], $4::text[]) AS input(msg_id, locale, translation)
+       JOIN phis.tr_site_msg msg
+         ON msg.id = input.msg_id
+        AND msg.site_id = $1
+       ON CONFLICT (msg_id, locale)
+       DO UPDATE SET translation = EXCLUDED.translation,
+                     updated_at = NOW()
+       WHERE phis.tr_site_lang.source_hash IS NULL
+         AND phis.tr_site_lang.translation IS DISTINCT FROM EXCLUDED.translation`,
+      [siteId, values.map((row) => row.msgId), values.map((row) => row.locale), values.map((row) => row.translation)],
+    );
+    return rowCount ?? 0;
+  });
+}
+
 export async function updateSiteTranslation(input: {
   siteId: number;
   msgId: number;
