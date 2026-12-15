@@ -50,7 +50,7 @@ export function buildPhisInstanceReport(): PhisServerInstanceReport {
 
   return {
     instanceId: resolvePhisInstanceId(getDefaultServerPhiRoot()),
-    releaseBuildId: process.env.PHIS_RELEASE_ID?.trim() || "unknown",
+    releaseBuildId: readReleaseBuildId(),
     addonManifestDigest: getPhisAddonBuildDigest(),
     addonPackages,
     capabilityDigests,
@@ -58,6 +58,10 @@ export function buildPhisInstanceReport(): PhisServerInstanceReport {
     // every one that needs a secret, so it must not report itself ready either.
     ready: isPhiSecretStoreReadable(),
   };
+}
+
+function readReleaseBuildId() {
+  return process.env.PHIS_RELEASE_ID?.trim() || "unknown";
 }
 
 let timer: NodeJS.Timeout | null = null;
@@ -140,7 +144,19 @@ export type PhisInstanceReadiness = { ready: boolean; instanceId: string; releas
  * database.
  */
 export async function readPhisInstanceReadiness(now = Date.now()): Promise<PhisInstanceReadiness> {
-  const report = buildPhisInstanceReport();
+  let report: PhisServerInstanceReport;
+  try {
+    report = buildPhisInstanceReport();
+  } catch {
+    // An Add-on desired state this process cannot read (`getPhisAddonInstalledManifest` throws): not
+    // ready, which is a 503 for the load balancer rather than a 500. The heartbeat, which fails on the
+    // same read, logs it every interval; a probe every few seconds does not repeat it.
+    return {
+      ready: false,
+      instanceId: resolvePhisInstanceId(getDefaultServerPhiRoot()),
+      release: readReleaseBuildId(),
+    };
+  }
   if (!state.drained && state.lastBeatAt > 0 && now - state.drainCheckedAt >= PHIS_INSTANCE_DRAIN_CHECK_MS) {
     if (!state.drainCheck) {
       state.drainCheckedAt = now;

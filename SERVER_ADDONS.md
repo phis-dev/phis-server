@@ -323,7 +323,8 @@ because a hook has no authentication policy to fall back on and Core will not gu
 
 - `internal` -- the caller holds the transport key of the Site `x-phis-site-key` names, which is what that
   Site's server presents (route class `site`; the operator's `api.internalToken` is refused, as is another
-  Site's key). No user is resolved; the handler sees an internal actor.
+  Site's key). No user is resolved; the handler sees an internal actor. `siteScoped` must be `true`: the
+  key speaks for that one Site, and a handler without a Site would act beyond it.
 - `site-user` -- the Site's transport key and a signed-in user of the Site. `siteScoped` must be `true`, and
   the route names its `area` and, in a staff Area, `requires`, which Core checks before the handler
   ([Areas and levels](#areas-and-levels)); refused with `403` otherwise. (`site-admin` is gone since 0.12.)
@@ -3786,8 +3787,9 @@ shows where they disagree and exits `1` while they do (`converged: false` with `
 script can wait on it; `phis instance drain` takes an instance out of rotation (its ready bit off, the
 Drained bit on, until the process starts again), and `phis instance prune` removes instances that stopped
 reporting. `GET /api/v1/ready` is what a load balancer probes: `200` or `503` with `{ ready, instanceId,
-release }`, from the instance's own state -- secret store readable, heartbeat getting through, not drained
-(seen within two seconds) -- with no token and no query that fans out.
+release }`, from the instance's own state -- secret store readable, Add-on desired state readable,
+heartbeat getting through, not drained (seen within two seconds) -- with no token and no query that fans
+out. A state it cannot read is `503`, never `500`.
 
 Global activation completes only after the expected Add-on set is served by every ready instance:
 `phis addon enable` and `phis addon upgrade` write the desired state and then wait until every ready

@@ -135,6 +135,82 @@ describe("the token classes", () => {
 });
 
 /*
+ * N2: a key the database does not know is held briefly per address, and an address that keeps bringing
+ * unknown keys gets no lookup until its window ends -- without shutting out a caller no proxy vouched for.
+ */
+describe("keys that are not found", () => {
+  const CONFIG = { api: { internalToken: "operator-token", publicToken: "public-token" } };
+
+  const call = (token: string, address: string | null, siteKey = "alpha") => {
+    const headers: Record<string, string> = {
+      "user-agent": "phis-ui/test", authorization: `Bearer ${token}`, "x-phis-site-key": siteKey,
+    };
+    if (address) headers["x-forwarded-for"] = address;
+    return guardApiV1(new Request("https://core.test/api/v1/site/page", { headers }), { token: "site" });
+  };
+
+  beforeEach(() => {
+    vi.clearAllMocks();
+    vi.stubEnv("TRUST_PROXY", "1");
+    mocks.getPhisConfigSync.mockReturnValue(CONFIG as PhisConfig);
+  });
+
+  it("asks once per window for the same unknown key from the same address", async () => {
+    vi.useFakeTimers();
+    try {
+      for (let index = 0; index < 5; index += 1) expect((await call("stale-key", "198.51.100.20"))?.status).toBe(403);
+      expect(mocks.lookups).toBe(1);
+      expect((await call("stale-key", "198.51.100.21"))?.status).toBe(403);
+      expect(mocks.lookups).toBe(2);
+
+      // Registered meanwhile: taken once the brief window has passed.
+      activeKey("stale-key", "alpha");
+      vi.advanceTimersByTime(10_001);
+      expect(await call("stale-key", "198.51.100.20")).toBeNull();
+      expect(mocks.lookups).toBe(3);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it("stops asking for an address that brings many unknown keys, until its window ends", async () => {
+    vi.useFakeTimers();
+    try {
+      activeKey("alpha-key", "alpha");
+      for (let index = 0; index < 20; index += 1) await call(`made-up-${index}`, "203.0.113.50");
+      expect(mocks.lookups).toBe(20);
+
+      expect((await call("made-up-20", "203.0.113.50"))?.status).toBe(403);
+      expect((await call("alpha-key", "203.0.113.50"))?.status).toBe(403);
+      expect(mocks.lookups).toBe(20);
+
+      // Another address is not affected.
+      expect(await call("alpha-key", "203.0.113.51")).toBeNull();
+      expect(mocks.lookups).toBe(21);
+
+      vi.advanceTimersByTime(10_001);
+      expect(await call("alpha-key", "203.0.113.50")).toBeNull();
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it("answers a key confirmed before from the cache, also for a held address", async () => {
+    activeKey("alpha-key", "alpha");
+    expect(await call("alpha-key", "203.0.113.60")).toBeNull();
+    for (let index = 0; index < 25; index += 1) await call(`made-up-${index}`, "203.0.113.60");
+    expect(await call("alpha-key", "203.0.113.60")).toBeNull();
+  });
+
+  it("does not count a caller no trusted proxy names: every such caller shares no address", async () => {
+    activeKey("alpha-key", "alpha");
+    for (let index = 0; index < 25; index += 1) await call(`made-up-${index}`, null);
+    expect(mocks.lookups).toBe(25);
+    expect(await call("alpha-key", null)).toBeNull();
+  });
+});
+
+/*
  * The limit a public caller meets, and the one it must not meet.
  *
  * `/api/v1/tr` was exempt from the rate limit, and the exemption only ever reached a public caller: the

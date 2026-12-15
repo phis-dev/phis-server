@@ -3679,8 +3679,12 @@ Contract:
   the key once, into a new 0600 file the Site's unit loads as the systemd credential `phis-site-credential`.
 - The guard (`src/lib/api-v1-guard.ts`) takes a key for a route of class `site` only where the Site
   `x-phis-site-key` names is the key's and `Revoked` is not set; a confirmed key is held 30 seconds per
-  instance, so a revocation is refused everywhere within that. The operator's `api.internalToken` is not
-  here and opens no route of class `site`; a key opens no route of class `operator`.
+  instance, so a revocation is refused everywhere within that. A key not found is refused without a lookup
+  for 10 seconds when the same address brings it again for the same Site, and an address a trusted proxy
+  names that brought 20 unknown keys within 10 seconds gets no lookup for an unconfirmed key until those
+  10 seconds end (bounded maps; a caller without a vouched address is not counted). The operator's
+  `api.internalToken` is not here and opens no route of class `site`; a key opens no route of class
+  `operator`.
 - Several keys of one Site may be active at once, so a rotation overlaps. `Revoked` is set by `phis site
   credential revoke` or `rotate --revoke-previous` and never cleared.
 - `last_used_at` is written at most once an hour per key and instance, never per request.

@@ -214,7 +214,11 @@ function validateApiRoute(
   if (typeof value.siteScoped !== "boolean") {
     issues.push(`${field}.siteScoped must be boolean.`);
   }
-  if (auth === "site-user" && value.siteScoped !== true) {
+  /*
+   * `internal` opens to a Site's transport key, confirmed for the Site `x-phis-site-key` names (T1). A route
+   * that is not Site-scoped would hand that one Site's key a handler with no Site, acting beyond it.
+   */
+  if ((auth === "site-user" || auth === "internal") && value.siteScoped !== true) {
     issues.push(`${field}.siteScoped must be true for ${auth}.`);
   }
   validatePositiveInteger(value.bodyLimitBytes, `${field}.bodyLimitBytes`, issues, false);

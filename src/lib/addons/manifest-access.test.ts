@@ -125,7 +125,13 @@ describe("an Add-on's access declarations", () => {
 
   it("asks an internal or operator route for neither an Area nor a level", () => {
     expect(issues({ apiRoutes: [route({ auth: "internal" })] })).toBe("");
+    expect(issues({ apiRoutes: [route({ auth: "operator", siteScoped: false })] })).toBe("");
     expect(issues({ apiRoutes: [route({ auth: "operator", area: "admin" })] })).toMatch(/names no Area/u);
+  });
+
+  it("refuses an internal route that is not Site-scoped: a Site's key would act beyond its Site", () => {
+    expect(issues({ apiRoutes: [route({ auth: "internal", siteScoped: false })] }))
+      .toMatch(/apiRoutes\[0\]\.siteScoped must be true for internal/u);
   });
 
   it("accepts a group writer with requires, and refuses a Team among the declared groups", () => {

@@ -1,6 +1,12 @@
 import "server-only";
 
-import { refreshPhisSiteCachesIfStale, registerPhisSiteCacheInvalidator } from "@/db/site-cache-signal";
+import {
+  isPhisSiteCacheReadCurrent,
+  notePhisSiteCacheInvalidation,
+  readPhisSiteCacheGeneration,
+  refreshPhisSiteCachesIfStale,
+  registerPhisSiteCacheInvalidator,
+} from "@/db/site-cache-signal";
 import { getPool } from "@/lib/db";
 
 export type SiteConfigRecord = {
@@ -24,10 +30,12 @@ registerPhisSiteCacheInvalidator((siteIds) => {
 
 export function clearSiteConfigCache(siteId?: number) {
   if (typeof siteId === "number" && Number.isInteger(siteId) && siteId > 0) {
+    notePhisSiteCacheInvalidation([siteId]);
     siteConfigCache.delete(siteId);
     return;
   }
 
+  notePhisSiteCacheInvalidation();
   siteConfigCache.clear();
 }
 
@@ -63,6 +71,7 @@ export async function getSiteConfigBySiteId(siteId: number) {
     return siteConfigCache.get(siteId) ?? null;
   }
 
+  const startedAt = readPhisSiteCacheGeneration();
   const pool = getPool();
   const { rows } = await pool.query<{
     id: number;
@@ -91,6 +100,7 @@ export async function getSiteConfigBySiteId(siteId: number) {
   );
 
   const config = rows[0] ? mapSiteConfigRow(rows[0]) : null;
-  siteConfigCache.set(siteId, config);
+  // Read before an invalidation of this Site that came while the query ran: answered, not kept.
+  if (isPhisSiteCacheReadCurrent(siteId, startedAt)) siteConfigCache.set(siteId, config);
   return config;
 }

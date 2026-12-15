@@ -146,30 +146,62 @@ function sameSecret(provided: Buffer, expected: string) {
 
 /*
  * A Site key Core has just confirmed, so a page's dozen calls cost one lookup rather than twelve. Held
- * for SITE_KEY_CACHE_MS: a revoked key is refused by every instance within that time. A key that is not
- * found is not remembered -- the lookup is one unique index -- and the map is cleared, not grown, past
- * SITE_KEY_CACHE_MAX entries.
+ * for SITE_KEY_CACHE_MS: a revoked key is refused by every instance within that time. The map is cleared,
+ * not grown, past SITE_KEY_CACHE_MAX entries.
+ *
+ * A key that is not found is held briefly too, per address: the same key for the same Site from the same
+ * address is refused for SITE_KEY_MISS_MS without asking again, so an instance still running a revoked key
+ * costs one lookup per window, not one per call. An address that brings SITE_KEY_MISSES_PER_ADDRESS keys
+ * the database did not know within that window -- made-up tokens, not a stale one -- gets no lookup for any
+ * key it has not been confirmed for until the window ends. Only an address a trusted proxy vouched for is
+ * counted: without one every caller shares "no address", and one of them could shut the others out. Both
+ * maps are cleared, not grown, past SITE_KEY_MISS_MAX entries.
  */
 const SITE_KEY_CACHE_MS = 30_000;
 const SITE_KEY_CACHE_MAX = 512;
 const SITE_KEY_USE_NOTE_MS = 60 * 60_000;
+const SITE_KEY_MISS_MS = 10_000;
+const SITE_KEY_MISSES_PER_ADDRESS = 20;
+const SITE_KEY_MISS_MAX = 1_024;
 const siteKeyCache = new Map<string, { id: string; until: number }>();
 const siteKeyUseNoted = new Map<string, number>();
+const siteKeyMisses = new Map<string, number>();
+const siteKeyMissesByAddress = new Map<string, { count: number; until: number }>();
 
-/** For tests: forget the confirmed keys. */
+/** For tests: forget the confirmed keys and the ones not found. */
 export function resetApiV1SiteKeyCacheForTest() {
   siteKeyCache.clear();
   siteKeyUseNoted.clear();
+  siteKeyMisses.clear();
+  siteKeyMissesByAddress.clear();
 }
 
-async function confirmSiteKey(siteKey: string, secretHash: Buffer) {
+function noteSiteKeyMiss(missKey: string, address: string | null, now: number) {
+  if (siteKeyMisses.size >= SITE_KEY_MISS_MAX) siteKeyMisses.clear();
+  siteKeyMisses.set(missKey, now + SITE_KEY_MISS_MS);
+  if (!address) return;
+  const window = siteKeyMissesByAddress.get(address);
+  if (window && window.until > now) {
+    window.count += 1;
+    return;
+  }
+  if (siteKeyMissesByAddress.size >= SITE_KEY_MISS_MAX) siteKeyMissesByAddress.clear();
+  siteKeyMissesByAddress.set(address, { count: 1, until: now + SITE_KEY_MISS_MS });
+}
+
+async function confirmSiteKey(siteKey: string, secretHash: Buffer, address: string | null) {
   const cacheKey = `${secretHash.toString("hex")}\n${siteKey}`;
   const now = Date.now();
   const cached = siteKeyCache.get(cacheKey);
   if (cached && cached.until > now) return cached.id;
+  const missKey = `${address ?? ""}\n${cacheKey}`;
+  if ((siteKeyMisses.get(missKey) ?? 0) > now) return null;
+  const window = address ? siteKeyMissesByAddress.get(address) : undefined;
+  if (window && window.until > now && window.count >= SITE_KEY_MISSES_PER_ADDRESS) return null;
   const found = await findPhisSiteCredentialWithDb(getPool(), { siteKey, secretHash });
   if (!found) {
     siteKeyCache.delete(cacheKey);
+    noteSiteKeyMiss(missKey, address, now);
     return null;
   }
   if (siteKeyCache.size >= SITE_KEY_CACHE_MAX) siteKeyCache.clear();
@@ -195,7 +227,7 @@ async function resolveTokenMode(request: Request): Promise<ApiV1TokenMode> {
     return "public";
   }
   const siteKey = normalizePhiSiteKey(request.headers.get(PHIS_SITE_KEY_HEADER));
-  if (siteKey && await confirmSiteKey(siteKey, provided)) {
+  if (siteKey && await confirmSiteKey(siteKey, provided, readPhiClientIp(request))) {
     return "site";
   }
   return null;

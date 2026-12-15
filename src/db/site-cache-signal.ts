@@ -30,9 +30,52 @@ let seen: Map<number, string> | null = null;
 let checkedAt = 0;
 let pending: Promise<void> | null = null;
 
+/*
+ * Which invalidation each Site saw last, counted by one generation for the process. A cache fills a miss
+ * from a read that may still be under way when the Site is invalidated -- by the marker look of a
+ * concurrent request, or by a writer in this process -- and storing that read afterwards would keep the
+ * row as it was before the change until the Site's next change. So a read notes the generation before it
+ * starts, and its row is stored only if no invalidation of that Site came since. One entry per Site.
+ */
+let generation = 0;
+let everySiteInvalidatedAt = 0;
+const siteInvalidatedAt = new Map<number, number>();
+
 /** A cache of Site rows registers how to drop the rows of some Sites. */
 export function registerPhisSiteCacheInvalidator(invalidator: Invalidator) {
   invalidators.push(invalidator);
+}
+
+/**
+ * Counts an invalidation of these Sites, or of every Site where none are named: a cache read that started
+ * before it is not stored (`isPhisSiteCacheReadCurrent`). The marker look counts its own; a writer in
+ * this process that drops cached rows itself counts it here.
+ */
+export function notePhisSiteCacheInvalidation(siteIds?: readonly number[]) {
+  generation += 1;
+  if (!siteIds) {
+    everySiteInvalidatedAt = generation;
+    return;
+  }
+  for (const siteId of siteIds) siteInvalidatedAt.set(siteId, generation);
+}
+
+/** The generation a cache read notes before it starts, after `refreshPhisSiteCachesIfStale`. */
+export function readPhisSiteCacheGeneration() {
+  return generation;
+}
+
+/**
+ * Whether a read that started at `startedAt` may be stored for this Site: false once the Site -- or every
+ * Site -- was invalidated after it started.
+ */
+export function isPhisSiteCacheReadCurrent(siteId: number, startedAt: number) {
+  return Math.max(everySiteInvalidatedAt, siteInvalidatedAt.get(siteId) ?? 0) <= startedAt;
+}
+
+function invalidate(siteIds: readonly number[]) {
+  notePhisSiteCacheInvalidation(siteIds);
+  for (const invalidator of invalidators) invalidator(siteIds);
 }
 
 async function check() {
@@ -42,12 +85,11 @@ async function check() {
   const next = new Map(rows.map((row) => [row.site_id, row.marker]));
   if (seen) {
     const changed = [...new Set([...seen.keys(), ...next.keys()])].filter((siteId) => seen!.get(siteId) !== next.get(siteId));
-    if (changed.length > 0) {
-      for (const invalidate of invalidators) invalidate(changed);
-    }
+    if (changed.length > 0) invalidate(changed);
   } else {
     // The first look has nothing to compare with: whatever was cached before it is dropped.
-    for (const invalidate of invalidators) invalidate([...next.keys()]);
+    notePhisSiteCacheInvalidation();
+    invalidate([...next.keys()]);
   }
   seen = next;
 }

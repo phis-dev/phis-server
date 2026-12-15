@@ -6,7 +6,12 @@ import { resolvePhiSiteSourceLocale } from "@/lib/config-files";
 import { PHI_CANONICAL_SOURCE_LOCALE, resolvePhiLocaleCapability } from "@/lib/locale";
 import { SITE_FLAG_ACTIVE } from "@/lib/site-flags";
 import { clearSiteConfigCache } from "@/db/site-config";
-import { refreshPhisSiteCachesIfStale, registerPhisSiteCacheInvalidator } from "@/db/site-cache-signal";
+import {
+  isPhisSiteCacheReadCurrent,
+  readPhisSiteCacheGeneration,
+  refreshPhisSiteCachesIfStale,
+  registerPhisSiteCacheInvalidator,
+} from "@/db/site-cache-signal";
 import { getMediaAssetsByIds } from "@/db/media";
 import { getConfiguredTranslationSupportedLocalesSync } from "@/lib/translation-locale-options";
 import { deletePhiSiteCdnFileRequirements, insertPhiSite, writePhiSiteLocalesWithDb } from "@/db/cli-sites.mts";
@@ -230,6 +235,7 @@ export async function getSiteByKey(input: string) {
     return siteByKeyCache.get(key) ?? null;
   }
 
+  const startedAt = readPhisSiteCacheGeneration();
   const pool = getPool();
   const { rows } = await pool.query<
     {
@@ -250,7 +256,7 @@ export async function getSiteByKey(input: string) {
    * Only a Site is remembered. The key comes from a request header on routes anybody can reach, and a
    * cache that remembered every miss too grew by one entry per made-up key, for the life of the process.
    */
-  if (site) {
+  if (site && isPhisSiteCacheReadCurrent(site.id, startedAt)) {
     siteByKeyCache.set(key, site);
   }
   return site;
@@ -270,6 +276,7 @@ export async function getSiteIdentityById(siteId: number) {
   if (held) {
     return held;
   }
+  const startedAt = readPhisSiteCacheGeneration();
   const { rows } = await getPool().query<{ id: number; key: string; time_zone: string }>(
     `SELECT id, key, time_zone FROM phis.sites WHERE id = $1 LIMIT 1`,
     [siteId],
@@ -280,9 +287,9 @@ export async function getSiteIdentityById(siteId: number) {
    * A key is never renamed, so the pair holds until the Site's row changes; a deleted Site is dropped
    * below. The zone is held as `getSiteByKey` holds it with the rest of the row: changed by `phis site
    * set` in another process, it is seen within seconds through the Site's change marker
-   * (`site-cache-signal.ts`).
+   * (`site-cache-signal.ts`). A read the Site was invalidated during is answered, not kept.
    */
-  if (identity) {
+  if (identity && isPhisSiteCacheReadCurrent(siteId, startedAt)) {
     siteIdentityCache.set(siteId, identity);
   }
   return identity;
