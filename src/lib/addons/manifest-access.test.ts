@@ -46,6 +46,22 @@ describe("an Add-on's access declarations", () => {
     expect(validatePhisAddonManifest(manifest()).issues).toEqual([]);
   });
 
+  it("checks notices strictly: on its own ladder, with notices:v1 required, the words matching the parameters", () => {
+    const topic = {
+      name: "series-missing", severity: "warning", audience: { level: "manager" },
+      subject: { text: "Invoices wait" }, lines: [{ text: "%1 wait.", parameters: ["waiting"] }],
+      resolved: [{ text: "Fixed." }], parameters: [{ name: "waiting", type: "text" }],
+    };
+    const notices = { notices: [topic], requiredCoreCapabilities: ["@phis/server/notices:v1"] };
+    expect(validatePhisAddonManifest(manifest(notices)).issues).toEqual([]);
+    expect(issues({ notices: [topic] })).toMatch(/notices: requires @phis\/server\/notices:v1/u);
+    expect(issues({ ...notices, levels: 1 | 4 })).toMatch(/does not offer manager/u);
+    expect(issues({ ...notices, notices: [{ ...topic, audience: { ladder: "@other/addon", level: "member" } }] }))
+      .toMatch(/an audience names no user, group or ladder/u);
+    expect(issues({ ...notices, notices: [{ ...topic, audience: { duty: 2 } }] })).toMatch(/is not a duty bit/u);
+    expect(issues({ ...notices, notices: [{ ...topic, lines: [{ text: "%1 wait." }] }] })).toMatch(/uses %1, which names no parameter/u);
+  });
+
   it("refuses a manifest without a display name, or with an untrimmed one", () => {
     expect(issues({ name: undefined })).toMatch(/name: is required/u);
     expect(issues({ name: " Shop" })).toMatch(/name: must be trimmed/u);

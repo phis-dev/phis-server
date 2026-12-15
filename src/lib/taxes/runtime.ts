@@ -97,10 +97,11 @@ export async function runPhisTaxRateSync(site: { siteId: number; siteKey: string
       message: "Tax rate sources proposed changes that wait for a person's confirmation.", siteKey: site.siteKey,
       meta: { proposed: result.proposed, checked: result.checked, silent: result.silent, blocked: result.blocked },
     });
-    try { await noticePhisTaxRatesProposed(site.siteId, result); }
-    catch (error) {
-      logRuntimeEvent("error", "tax.rates.notice_failed", { message: "The notice of proposed tax rates could not be written.", siteKey: site.siteKey, error: normalizeLogThrowable(error) });
-    }
+  }
+  // Raised by a run that proposed changes, resolved by one after which nothing waits.
+  try { await noticePhisTaxRatesProposed(site.siteId, result); }
+  catch (error) {
+    logRuntimeEvent("error", "tax.rates.notice_failed", { message: "The notice of proposed tax rates could not be written.", siteKey: site.siteKey, error: normalizeLogThrowable(error) });
   }
   return result;
 }

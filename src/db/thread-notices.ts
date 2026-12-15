@@ -1,0 +1,519 @@
+import "server-only";
+
+import type { PoolClient } from "pg";
+
+import { PHI_CORE_ROLE_PROVIDER_ID, PhiBaseRole } from "@phis/contracts/access";
+import { PhisNoticeFlag, type PhisNoticeSeverityValue, type PhisNoticeState } from "@phis/contracts/notices";
+import { PhiGroupMembershipFlags } from "@phis/contracts/site-groups";
+import { PhisThreadKind, PhisThreadStatus } from "@phis/contracts/threads";
+
+import { phiEffectiveCoreRoleFlagsSql, phiLadderStandingRowsSql } from "@/db/ladder-grants.mts";
+import { PHI_CORE_LADDER_ROLES } from "@/lib/authorization";
+import { PHIS_THREAD_AUTHOR_KIND_SYSTEM } from "@/lib/constants/threads";
+import { USER_SITE_FLAG_DISABLED } from "@/lib/user-site-flags";
+
+/**
+ * Notices: the one thread of kind `Notice` per sender, topic and key on a Site, and who it is for
+ * (design/THREADS.md, "Notices"; `@phis/contracts/notices`).
+ *
+ * A notice has no participants. Who is addressed is read from its audience whenever the thread is read:
+ * Staff whose standing on the audience's ladder reaches its level or holds one of its duties -- their own
+ * grant or a Team's, the membership enabled, the ladder counting on the Site -- and the Site's Admins
+ * where nobody does. The Admin may open every notice, as they hold every level of every ladder. The SQL
+ * of both questions is here, so the inbox, the reader, the unread count and the mail ask the same one.
+ */
+
+type DbQueryable = Pick<PoolClient, "query">;
+
+/** Core's own notices are sent under Core's provider id. */
+export const PHIS_NOTICE_CORE_PROVIDER_ID = PHI_CORE_ROLE_PROVIDER_ID;
+
+/** Who a notice is for, as stored: a ladder and a level or a duty mask, or `ladderKey` null for the Admins. */
+export type PhisNoticeAudienceRow = {
+  ladderKey: string | null;
+  /** Cumulative level flags (1, 3, 7, 15); 0 where the audience is a duty. */
+  minLevel: number;
+  /** `1 << bit`; 0 where the audience is a level. */
+  duties: number;
+};
+
+/** What a raise or a resolve wrote into a notice message's `meta.notice`, so it can be rendered again. */
+export type PhisNoticeMessageMeta = {
+  topic: string;
+  key: string | null;
+  event: "opened" | "reopened" | "resolved";
+  params: Record<string, string>;
+};
+
+type NoticeRow = {
+  thread_id: number;
+  site_id: number;
+  provider_id: string;
+  topic: string;
+  topic_key: string;
+  ladder_key: string | null;
+  min_level: number;
+  duties: number;
+  severity: number;
+  flags: number;
+  occurrences: number;
+  params: Record<string, string>;
+  first_raised_at: string;
+  last_raised_at: string;
+  resolved_at: string | null;
+  last_mailed_at: string | null;
+};
+
+export type PhisStoredNotice = {
+  threadId: number;
+  siteId: number;
+  providerId: string;
+  topic: string;
+  key: string | null;
+  audience: PhisNoticeAudienceRow;
+  severity: PhisNoticeSeverityValue;
+  flags: number;
+  occurrences: number;
+  params: Record<string, string>;
+  firstRaisedAt: string;
+  lastRaisedAt: string;
+  resolvedAt: string | null;
+  lastMailedAt: string | null;
+};
+
+const NOTICE_COLUMNS = `notice.thread_id, notice.site_id, notice.provider_id, notice.topic, notice.topic_key,
+  notice.ladder_key, notice.min_level, notice.duties, notice.severity, notice.flags, notice.occurrences,
+  notice.params, notice.first_raised_at, notice.last_raised_at, notice.resolved_at, notice.last_mailed_at`;
+
+function toIso(value: string | Date | null) {
+  if (value === null) return null;
+  return value instanceof Date ? value.toISOString() : new Date(value).toISOString();
+}
+
+function mapNotice(row: NoticeRow): PhisStoredNotice {
+  return {
+    threadId: row.thread_id,
+    siteId: row.site_id,
+    providerId: row.provider_id,
+    topic: row.topic,
+    key: row.topic_key === "" ? null : row.topic_key,
+    audience: { ladderKey: row.ladder_key, minLevel: row.min_level, duties: row.duties },
+    severity: row.severity as PhisNoticeSeverityValue,
+    flags: row.flags,
+    occurrences: row.occurrences,
+    params: row.params ?? {},
+    firstRaisedAt: toIso(row.first_raised_at)!,
+    lastRaisedAt: toIso(row.last_raised_at)!,
+    resolvedAt: toIso(row.resolved_at),
+    lastMailedAt: toIso(row.last_mailed_at),
+  };
+}
+
+/** A stored notice as the sender reads it (`PhisNoticeState`). */
+export function projectPhisNoticeState(notice: PhisStoredNotice): PhisNoticeState {
+  return {
+    topic: notice.topic,
+    key: notice.key,
+    severity: notice.severity,
+    flags: notice.flags,
+    occurrences: notice.occurrences,
+    firstRaisedAt: notice.firstRaisedAt,
+    lastRaisedAt: notice.lastRaisedAt,
+    resolvedAt: notice.resolvedAt,
+  };
+}
+
+/* ------------------------------------------------------------------------------------------------ */
+/* Who is addressed                                                                                  */
+/* ------------------------------------------------------------------------------------------------ */
+
+/**
+ * The Area role a Core ladder needs on top of being Staff, as one integer expression over the notice's
+ * ladder: `PHI_CORE_LADDER_ROLES` for Core's ladders, every bit (any Core role, i.e. Staff) for an
+ * Add-on's. A level on `core:accounting` held by somebody who is no longer an Accountant counts for nothing.
+ */
+function requiredRoleMaskSql(noticeRef: string) {
+  const cases = Object.entries(PHI_CORE_LADDER_ROLES)
+    .map(([ladder, role]) => `WHEN '${ladder.replaceAll("'", "''")}' THEN ${role}`)
+    .join(" ");
+  return `(CASE ${noticeRef}.ladder_key ${cases} ELSE -1 END)`;
+}
+
+/**
+ * Whether `userRef` holds a notice's audience: an enabled member, Staff (with the Area role a Core ladder
+ * needs), standing on the notice's ladder at `min_level` or above, or holding one of `duties` -- a
+ * Manager holds every duty. Own grant and Team grants alike (`phiLadderStandingRowsSql`). Levels are
+ * cumulative flags, so `>=` is "at least".
+ *
+ * `countingParam` names a `text[]` of the ladders that count on the Site (`listPhiCountingLadders`): a
+ * grant on an Add-on's ladder counts for nothing while the Add-on is not here. Null leaves that question
+ * to the caller (`readThreadRow` asks it for the one row that is a notice).
+ */
+export function phisNoticeHolderSql(noticeRef: string, userRef: string, countingParam: string | null) {
+  return `(
+    ${noticeRef}.ladder_key IS NOT NULL
+    ${countingParam ? `AND ${noticeRef}.ladder_key = ANY(${countingParam}::text[])` : ""}
+    AND EXISTS (
+      SELECT 1 FROM phis.user_site_memberships holder_membership
+      WHERE holder_membership.site_id = ${noticeRef}.site_id AND holder_membership.user_id = ${userRef}
+        AND (holder_membership.user_site_flags & ${USER_SITE_FLAG_DISABLED}) = 0
+    )
+    AND (${phiEffectiveCoreRoleFlagsSql(`${noticeRef}.site_id`, userRef)} & ${requiredRoleMaskSql(noticeRef)}) <> 0
+    AND EXISTS (
+      SELECT 1 FROM (${phiLadderStandingRowsSql(`${noticeRef}.site_id`, userRef)}) AS notice_standing
+      WHERE notice_standing.ladder_key = ${noticeRef}.ladder_key
+        AND ((${noticeRef}.min_level > 0 AND notice_standing.level >= ${noticeRef}.min_level)
+          OR (${noticeRef}.duties <> 0 AND ((notice_standing.duties & ${noticeRef}.duties) <> 0
+            OR notice_standing.level >= ${PhiGroupMembershipFlags.Manager})))
+    )
+  )`;
+}
+
+/**
+ * Whether anybody holds a notice's audience. Asked of the people who hold any grant on its ladder -- their
+ * own, or a Team's they stand in -- rather than of every member of the Site, which is what keeps the
+ * Admins' fallback from walking a Site's customers.
+ */
+function noticeHasHolderSql(noticeRef: string, countingParam: string) {
+  return `EXISTS (
+    SELECT 1 FROM (
+      SELECT own_grant.user_id
+      FROM phis.site_ladder_grants own_grant
+      WHERE own_grant.site_id = ${noticeRef}.site_id AND own_grant.ladder_key = ${noticeRef}.ladder_key
+      UNION
+      SELECT team_member.user_id
+      FROM phis.site_team_ladder_grants team_grant
+      JOIN phis.site_group_members team_member
+        ON team_member.group_id = team_grant.group_id AND team_member.site_id = team_grant.site_id
+      WHERE team_grant.site_id = ${noticeRef}.site_id AND team_grant.ladder_key = ${noticeRef}.ladder_key
+    ) AS candidate
+    WHERE ${phisNoticeHolderSql(noticeRef, "candidate.user_id", countingParam)}
+  )`;
+}
+
+/** Whether `userRef` is an Admin of the notice's Site, with an enabled membership. */
+function noticeAdminSql(noticeRef: string, userRef: string) {
+  return `(EXISTS (
+      SELECT 1 FROM phis.user_site_memberships admin_membership
+      WHERE admin_membership.site_id = ${noticeRef}.site_id AND admin_membership.user_id = ${userRef}
+        AND (admin_membership.user_site_flags & ${USER_SITE_FLAG_DISABLED}) = 0
+    )
+    AND (${phiEffectiveCoreRoleFlagsSql(`${noticeRef}.site_id`, userRef)} & ${PhiBaseRole.Admin}) <> 0)`;
+}
+
+/**
+ * Whether one person is addressed by the notice of thread `threadRef` -- listed in their inbox, counted
+ * unread, mailed: they hold its audience, or they are an Admin and nobody holds it (no grant, the ladder
+ * not counting, every holder disabled, or an audience of Admins only).
+ */
+export function phisNoticeAddressedSql(threadRef: string, userRef: string, countingParam: string) {
+  return `EXISTS (
+    SELECT 1 FROM phis.thread_notices addressed_notice
+    WHERE addressed_notice.thread_id = ${threadRef}.id
+      AND (${phisNoticeHolderSql("addressed_notice", userRef, countingParam)}
+        OR (${noticeAdminSql("addressed_notice", userRef)}
+          AND NOT (addressed_notice.ladder_key IS NOT NULL AND ${noticeHasHolderSql("addressed_notice", countingParam)})))
+  )`;
+}
+
+/**
+ * Whether one person may open the notice of thread `threadRef` by its id: whoever holds its audience,
+ * and always the Admin. Without the counting question, which `readThreadRow` asks for the one row.
+ */
+export function phisNoticeReachSql(threadRef: string, userRef: string) {
+  return `EXISTS (
+    SELECT 1 FROM phis.thread_notices reach_notice
+    WHERE reach_notice.thread_id = ${threadRef}.id
+      AND (${noticeAdminSql("reach_notice", userRef)} OR ${phisNoticeHolderSql("reach_notice", userRef, null)})
+  )`;
+}
+
+/**
+ * Whether one person may open one notice once the ladders that count are known: the reach above with
+ * the counting question asked. Read for a row `readThreadRow` already found by the reach without it.
+ */
+export async function mayReachPhisNotice(
+  db: DbQueryable,
+  input: { threadId: number; userId: number; counting: readonly string[] },
+) {
+  const { rows } = await db.query<{ reaches: boolean }>(
+    `SELECT (${noticeAdminSql("notice", "$2::int")} OR ${phisNoticeHolderSql("notice", "$2::int", "$3")}) AS reaches
+     FROM phis.thread_notices notice
+     WHERE notice.thread_id = $1`,
+    [input.threadId, input.userId, input.counting],
+  );
+  return rows[0]?.reaches === true;
+}
+
+/** Everybody one notice addresses now, by user id: who is mailed about it. */
+export async function listPhisNoticeAddressees(
+  db: DbQueryable,
+  input: { siteId: number; threadId: number; counting: readonly string[] },
+) {
+  const { rows } = await db.query<{ user_id: number }>(
+    `SELECT membership.user_id
+     FROM phis.user_site_memberships membership
+     JOIN phis.threads t ON t.id = $2 AND t.site_id = membership.site_id
+     WHERE membership.site_id = $1
+       AND (membership.user_site_flags & ${USER_SITE_FLAG_DISABLED}) = 0
+       AND ${phisNoticeAddressedSql("t", "membership.user_id", "$3")}
+     ORDER BY membership.user_id`,
+    [input.siteId, input.threadId, input.counting],
+  );
+  return rows.map((row) => row.user_id);
+}
+
+/* ------------------------------------------------------------------------------------------------ */
+/* Raising and resolving                                                                             */
+/* ------------------------------------------------------------------------------------------------ */
+
+/**
+ * Serializes raising for one sender on one Site, for the rest of the transaction: the limits are counts,
+ * and two raises of new keys checking them at once would both pass.
+ */
+export async function lockPhisNoticeSender(db: DbQueryable, siteId: number, providerId: string) {
+  await db.query(
+    `SELECT pg_advisory_xact_lock(hashtext('phis.thread_notices'), hashtext($1::text || ':' || $2::text))`,
+    [siteId, providerId],
+  );
+}
+
+export async function readPhisNoticeForUpdate(
+  db: DbQueryable,
+  input: { siteId: number; providerId: string; topic: string; key: string | null },
+) {
+  const { rows } = await db.query<NoticeRow>(
+    `SELECT ${NOTICE_COLUMNS}
+     FROM phis.thread_notices notice
+     WHERE notice.site_id = $1 AND notice.provider_id = $2 AND notice.topic = $3 AND notice.topic_key = $4
+     FOR UPDATE`,
+    [input.siteId, input.providerId, input.topic, input.key ?? ""],
+  );
+  return rows[0] ? mapNotice(rows[0]) : null;
+}
+
+/** How many notices of one sender are open on a Site, and how many keys of one of its topics. */
+export async function countOpenPhisNotices(
+  db: DbQueryable,
+  input: { siteId: number; providerId: string; topic: string },
+) {
+  const { rows } = await db.query<{ open: number; topic_open: number }>(
+    `SELECT COUNT(*)::int AS open, (COUNT(*) FILTER (WHERE topic = $3))::int AS topic_open
+     FROM phis.thread_notices
+     WHERE site_id = $1 AND provider_id = $2 AND (flags & ${PhisNoticeFlag.Resolved}) = 0`,
+    [input.siteId, input.providerId, input.topic],
+  );
+  return { open: rows[0]?.open ?? 0, topicOpen: rows[0]?.topic_open ?? 0 };
+}
+
+type NoticeMessageInput = {
+  bodyText: string;
+  bodyMarkdown: string;
+  sourceLang: string | null;
+  meta: PhisNoticeMessageMeta;
+};
+
+/**
+ * A message of a notice: written by the system (`author_kind` system -- the sender is the notice's
+ * `provider_id`, as a system message names no provider), its words in the sender's source language and
+ * `meta.notice` naming what it rendered, so a reader in another language is shown the same lines in
+ * theirs. Nobody has read it, so it is unread for everybody addressed; no Add-on is told, as `threads:v1`
+ * never reaches a notice.
+ */
+async function insertNoticeMessage(db: DbQueryable, threadId: number, input: NoticeMessageInput) {
+  const { rows } = await db.query<{ id: number }>(
+    `INSERT INTO phis.thread_messages (thread_id, author_kind, author_user_id, author_provider_id, body_text,
+                                       body_markdown, source_lang, flags, meta)
+     VALUES ($1, $2, NULL, NULL, $3, $4, $5, 0, $6::jsonb)
+     RETURNING id`,
+    [
+      threadId,
+      PHIS_THREAD_AUTHOR_KIND_SYSTEM,
+      input.bodyText,
+      input.bodyMarkdown,
+      input.sourceLang,
+      JSON.stringify({ notice: input.meta }),
+    ],
+  );
+  return rows[0]!.id;
+}
+
+/**
+ * Opens the thread of a new notice: the thread (kind `Notice`, open, its subject in the sender's source
+ * language), its opening message and the notice row, on the caller's transaction.
+ */
+export async function insertPhisNotice(
+  db: DbQueryable,
+  input: {
+    siteId: number;
+    providerId: string;
+    topic: string;
+    key: string | null;
+    audience: PhisNoticeAudienceRow;
+    severity: PhisNoticeSeverityValue;
+    params: Record<string, string>;
+    subject: string;
+    message: NoticeMessageInput;
+    /** Whether this opening is mailed: `last_mailed_at` is written with it. */
+    mailed: boolean;
+  },
+) {
+  const { rows: threads } = await db.query<{ id: number }>(
+    `INSERT INTO phis.threads (site_id, kind, status, subject, flags)
+     VALUES ($1, $2, $3, $4, 0)
+     RETURNING id`,
+    [input.siteId, PhisThreadKind.Notice, PhisThreadStatus.Open, input.subject.slice(0, 255)],
+  );
+  const threadId = threads[0]!.id;
+  const messageId = await insertNoticeMessage(db, threadId, input.message);
+  await db.query(
+    `UPDATE phis.threads SET last_message_id = $2, last_public_message_id = $2, updated_at = NOW() WHERE id = $1`,
+    [threadId, messageId],
+  );
+  const { rows } = await db.query<NoticeRow>(
+    `INSERT INTO phis.thread_notices AS notice (thread_id, site_id, provider_id, topic, topic_key, ladder_key,
+                                                min_level, duties, severity, params, last_mailed_at)
+     VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10::jsonb, CASE WHEN $11 THEN NOW() END)
+     RETURNING ${NOTICE_COLUMNS}`,
+    [
+      threadId,
+      input.siteId,
+      input.providerId,
+      input.topic,
+      input.key ?? "",
+      input.audience.ladderKey,
+      input.audience.minLevel,
+      input.audience.duties,
+      input.severity,
+      JSON.stringify(input.params),
+      input.mailed,
+    ],
+  );
+  return { notice: mapNotice(rows[0]!), messageId };
+}
+
+/**
+ * A repeat of an open notice: one statement, no message, nobody's unread moves. The audience and the
+ * severity follow the declaration of this raise, as the manifest may have changed since the opening.
+ */
+export async function repeatPhisNotice(
+  db: DbQueryable,
+  input: { threadId: number; audience: PhisNoticeAudienceRow; severity: PhisNoticeSeverityValue; params: Record<string, string> },
+) {
+  const { rows } = await db.query<NoticeRow>(
+    `UPDATE phis.thread_notices AS notice
+     SET occurrences = notice.occurrences + 1, last_raised_at = NOW(), params = $2::jsonb,
+         ladder_key = $3, min_level = $4, duties = $5, severity = $6
+     WHERE notice.thread_id = $1
+     RETURNING ${NOTICE_COLUMNS}`,
+    [input.threadId, JSON.stringify(input.params), input.audience.ladderKey, input.audience.minLevel,
+      input.audience.duties, input.severity],
+  );
+  return mapNotice(rows[0]!);
+}
+
+/**
+ * Reopens a resolved notice in its own thread: a new message from the topic's lines, the thread open
+ * again and unread for everybody addressed, the counter and the first raise starting over. `resolved_at`
+ * stays, as when it was last resolved.
+ */
+export async function reopenPhisNotice(
+  db: DbQueryable,
+  input: {
+    threadId: number;
+    audience: PhisNoticeAudienceRow;
+    severity: PhisNoticeSeverityValue;
+    params: Record<string, string>;
+    message: NoticeMessageInput;
+    mailed: boolean;
+  },
+) {
+  const messageId = await insertNoticeMessage(db, input.threadId, input.message);
+  await db.query(
+    `UPDATE phis.threads
+     SET status = $2, last_message_id = $3, last_public_message_id = $3, updated_at = NOW()
+     WHERE id = $1`,
+    [input.threadId, PhisThreadStatus.Open, messageId],
+  );
+  const { rows } = await db.query<NoticeRow>(
+    `UPDATE phis.thread_notices AS notice
+     SET flags = notice.flags & ~${PhisNoticeFlag.Resolved}, occurrences = 1, first_raised_at = NOW(),
+         last_raised_at = NOW(), params = $2::jsonb, ladder_key = $3, min_level = $4, duties = $5, severity = $6,
+         last_mailed_at = CASE WHEN $7 THEN NOW() ELSE notice.last_mailed_at END
+     WHERE notice.thread_id = $1
+     RETURNING ${NOTICE_COLUMNS}`,
+    [input.threadId, JSON.stringify(input.params), input.audience.ladderKey, input.audience.minLevel,
+      input.audience.duties, input.severity, input.mailed],
+  );
+  return { notice: mapNotice(rows[0]!), messageId };
+}
+
+/**
+ * Resolves an open notice: the closing message, `Resolved`, the thread archived -- a resolved notice
+ * takes no replies, and the next raise of the same cause opens it again.
+ */
+export async function resolveStoredPhisNotice(
+  db: DbQueryable,
+  input: { threadId: number; message: NoticeMessageInput; mailed: boolean },
+) {
+  const messageId = await insertNoticeMessage(db, input.threadId, input.message);
+  await db.query(
+    `UPDATE phis.threads
+     SET status = $2, last_message_id = $3, last_public_message_id = $3, updated_at = NOW()
+     WHERE id = $1`,
+    [input.threadId, PhisThreadStatus.Archived, messageId],
+  );
+  const { rows } = await db.query<NoticeRow>(
+    `UPDATE phis.thread_notices AS notice
+     SET flags = notice.flags | ${PhisNoticeFlag.Resolved}, resolved_at = NOW(),
+         last_mailed_at = CASE WHEN $2 THEN NOW() ELSE notice.last_mailed_at END
+     WHERE notice.thread_id = $1
+     RETURNING ${NOTICE_COLUMNS}`,
+    [input.threadId, input.mailed],
+  );
+  return { notice: mapNotice(rows[0]!), messageId };
+}
+
+/** One sender's open notices on a Site, oldest first. */
+export async function listOpenPhisNotices(db: DbQueryable, siteId: number, providerId: string) {
+  const { rows } = await db.query<NoticeRow>(
+    `SELECT ${NOTICE_COLUMNS}
+     FROM phis.thread_notices notice
+     WHERE notice.site_id = $1 AND notice.provider_id = $2 AND (notice.flags & ${PhisNoticeFlag.Resolved}) = 0
+     ORDER BY notice.first_raised_at, notice.thread_id`,
+    [siteId, providerId],
+  );
+  return rows.map(mapNotice);
+}
+
+/** The notice of one thread, or null where the thread carries none. */
+export async function readPhisNoticeByThread(db: DbQueryable, siteId: number, threadId: number) {
+  const { rows } = await db.query<NoticeRow>(
+    `SELECT ${NOTICE_COLUMNS} FROM phis.thread_notices notice WHERE notice.site_id = $1 AND notice.thread_id = $2`,
+    [siteId, threadId],
+  );
+  return rows[0] ? mapNotice(rows[0]) : null;
+}
+
+/** One message of a notice's thread with what it rendered (`meta.notice`), for its mail. */
+export async function readPhisNoticeMessage(db: DbQueryable, threadId: number, messageId: number) {
+  const { rows } = await db.query<{ meta: { notice?: PhisNoticeMessageMeta } | null; source_lang: string | null }>(
+    `SELECT meta, source_lang FROM phis.thread_messages WHERE id = $1 AND thread_id = $2`,
+    [messageId, threadId],
+  );
+  const row = rows[0];
+  if (!row?.meta?.notice) return null;
+  return { meta: row.meta.notice, sourceLang: row.source_lang };
+}
+
+/** The language a reader is shown notices in: their account's, else the Site's default. */
+export async function readPhisNoticeReaderLocale(db: DbQueryable, siteId: number, userId: number) {
+  const { rows } = await db.query<{ locale: string | null }>(
+    `SELECT COALESCE(NULLIF(account.preferred_locale, ''), site.default_locale) AS locale
+     FROM phis.sites site
+     LEFT JOIN phis.user_accounts account ON account.id = $2
+     WHERE site.id = $1`,
+    [siteId, userId],
+  );
+  return rows[0]?.locale ?? null;
+}

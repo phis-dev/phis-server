@@ -30,6 +30,7 @@ const mocks = vi.hoisted(() => ({
   importPreset: vi.fn(),
   sync: vi.fn(),
   preset: vi.fn(),
+  settle: vi.fn(),
 }));
 
 vi.mock("@/lib/guards/site-admin-api", () => ({
@@ -50,6 +51,7 @@ vi.mock("@/lib/taxes/rate-table", () => ({
   confirmPhisTaxRateChange: mocks.confirm, rejectPhisTaxRateChange: mocks.reject, importPhisTaxPreset: mocks.importPreset,
 }));
 vi.mock("@/lib/taxes/runtime", () => ({ runPhisTaxRateSync: mocks.sync, readPhisTaxRatePreset: mocks.preset }));
+vi.mock("@/lib/taxes/notice", () => ({ settlePhisTaxRatesNotice: mocks.settle }));
 vi.mock("@/lib/addons/services", () => ({
   PhiServiceProviderUnavailableError: class PhiServiceProviderUnavailableError extends Error {},
 }));
@@ -234,6 +236,8 @@ describe("Accounting > Taxes routes", () => {
     const confirmed = await call(confirm, "/x", { method: "POST", body: { effectiveOn: "2026-11-01" }, params: { id: CHANGE_ID } });
     expect(await confirmed.json()).toEqual({ change: changeOf(CHANGE_ID), openedRateId: "row-2", recordedSince: 3 });
     expect(mocks.confirm).toHaveBeenLastCalledWith({}, 7, CHANGE_ID, { kind: "user", userId: USER }, "2026-11-01");
+    // A decision settles the notice of proposed rates.
+    expect(mocks.settle).toHaveBeenLastCalledWith(expect.objectContaining({ id: 7 }));
     await call(confirm, "/x", { method: "POST", body: {}, params: { id: CHANGE_ID } });
     expect(mocks.confirm).toHaveBeenLastCalledWith({}, 7, CHANGE_ID, { kind: "user", userId: USER }, null);
     await call(confirm, "/x", { method: "POST", body: { effectiveOn: "" }, params: { id: CHANGE_ID } });

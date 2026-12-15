@@ -1,0 +1,273 @@
+import "server-only";
+
+import type { PoolClient } from "pg";
+
+import {
+  PHIS_NOTICE_KEYS_PER_TOPIC_MAX,
+  PHIS_NOTICE_KEY_PATTERN,
+  PHIS_NOTICE_PARAM_MAX_LENGTH,
+  PHIS_NOTICES_OPEN_MAX,
+  PhisNoticeFlag,
+  PhisNoticeSeverity,
+  type PhisNoticeState,
+} from "@phis/contracts/notices";
+
+import { enqueuePhiNotificationWithDb } from "@/db/notifications";
+import {
+  countOpenPhisNotices,
+  insertPhisNotice,
+  listOpenPhisNotices,
+  listPhisNoticeAddressees,
+  lockPhisNoticeSender,
+  projectPhisNoticeState,
+  readPhisNoticeForUpdate,
+  reopenPhisNotice,
+  repeatPhisNotice,
+  resolveStoredPhisNotice,
+  type PhisNoticeMessageMeta,
+  type PhisStoredNotice,
+} from "@/db/thread-notices";
+import { readAvailablePhisProviderIds } from "@/lib/addons/capability-snapshot";
+import { listPhiCountingLadders } from "@/lib/addons/ladders";
+import { getPool, withTransaction } from "@/lib/db";
+import { logRuntimeEvent } from "@/lib/log";
+
+import { PHIS_STAFF_NOTICE_OCCASION } from "./occasion";
+import { renderPhisNoticeForThread } from "./render";
+import { findPhiCoreNoticeTopic, type PhisNoticeTopic } from "./topics";
+
+/**
+ * Raising and resolving notices: one thread per sender, topic and key on a Site (design/THREADS.md,
+ * "Notices"). Whoever sends -- an Add-on through `notices:v1`, Core through `raisePhiCoreNotice` -- comes
+ * here with a topic it declared; nothing here takes an audience from a caller.
+ *
+ * - **raise** opens the thread, or counts a repeat of an open one (one statement: no message, no unread, no
+ *   mail), or reopens a resolved one with a new message.
+ * - **resolve** writes the closing lines, flags it Resolved and archives the thread.
+ * - **mail** (`staff_notice`): on opening and reopening a Warning or an Error, a reopening at most once a
+ *   day; on resolving where the opening was mailed. Info is a thread only. Written to the outbox in the same
+ *   transaction as the notice, to everybody it addresses then; the drain sends.
+ */
+
+export class PhisNoticeError extends Error {}
+
+function refuse(message: string): never {
+  throw new PhisNoticeError(message);
+}
+
+/** A reopening mails the audience at most once in this long. */
+const REOPEN_MAIL_INTERVAL_MS = 24 * 60 * 60 * 1000;
+/** The longest path a `path` value may be, as an occasion's. */
+const PATH_MAX_LENGTH = 1024;
+
+function isRecord(value: unknown): value is Record<string, unknown> {
+  return typeof value === "object" && value !== null && !Array.isArray(value);
+}
+
+function readKey(topic: PhisNoticeTopic, key: unknown) {
+  if (key === undefined || key === null) return null;
+  if (typeof key !== "string" || !PHIS_NOTICE_KEY_PATTERN.test(key)) {
+    refuse(`The key of notice "${topic.name}" must match ${PHIS_NOTICE_KEY_PATTERN.source}.`);
+  }
+  return key;
+}
+
+/**
+ * The values of a raise or a resolve, checked against the topic: every name one it declares, every name
+ * the part's lines take present, each a string of at most `PHIS_NOTICE_PARAM_MAX_LENGTH` characters without
+ * control characters, a `path` a Site-relative path. A raise takes the values of the subject and the
+ * lines, a resolve those of the resolved lines; a value declared for the other part may be given and is kept.
+ */
+function readParams(topic: PhisNoticeTopic, params: unknown, part: "raise" | "resolve") {
+  if (params === undefined && part === "resolve") params = {};
+  if (!isRecord(params)) refuse(`The params of notice "${topic.name}" must be an object.`);
+  const types = new Map(topic.parameters.map((parameter) => [parameter.name, parameter.type]));
+  const values: Record<string, string> = {};
+  for (const [name, value] of Object.entries(params)) {
+    const type = types.get(name);
+    if (!type) refuse(`Notice "${topic.name}" declares no parameter "${name}".`);
+    if (typeof value !== "string") refuse(`Parameter "${name}" of notice "${topic.name}" is not a string.`);
+    if (value.length > PHIS_NOTICE_PARAM_MAX_LENGTH || /[\u0000-\u0008\u000b\u000c\u000e-\u001f\u007f]/u.test(value)) {
+      refuse(`Parameter "${name}" of notice "${topic.name}" is longer than ${PHIS_NOTICE_PARAM_MAX_LENGTH} characters or carries control characters.`);
+    }
+    if (type === "path" && (
+      !value.startsWith("/") || value.startsWith("//") || value.length > PATH_MAX_LENGTH || /[\s<>\u0000-\u001f\u007f]/u.test(value)
+    )) {
+      refuse(`Parameter "${name}" of notice "${topic.name}" is not a Site-relative path.`);
+    }
+    values[name] = value;
+  }
+  const taken = part === "raise" ? [topic.subject, ...topic.lines] : topic.resolved;
+  for (const name of new Set(taken.flatMap((line) => line.parameters ?? []))) {
+    if (!(name in values)) refuse(`Parameter "${name}" of notice "${topic.name}" is missing.`);
+  }
+  return values;
+}
+
+/** The ladders that count on the Site now, read before the transaction: who the mail goes to depends on them. */
+async function readCountingLadders(siteId: number) {
+  return [...listPhiCountingLadders(await readAvailablePhisProviderIds(siteId)).keys()];
+}
+
+/** Writes the mail of one notice message to everybody the notice addresses, on the notice's transaction. */
+async function enqueueNoticeMail(
+  db: Pick<PoolClient, "query">,
+  input: { siteId: number; threadId: number; messageId: number; counting: readonly string[] },
+) {
+  const recipients = await listPhisNoticeAddressees(db, input);
+  for (const userId of recipients) {
+    await enqueuePhiNotificationWithDb(db, {
+      siteId: input.siteId,
+      occasion: PHIS_STAFF_NOTICE_OCCASION,
+      recipient: { userId },
+      params: { threadId: input.threadId, messageId: input.messageId },
+      // One row per person and message: the key is unique per Site, not per recipient.
+      dedupeKey: `notice:${input.threadId}:${input.messageId}:${userId}`,
+    });
+  }
+  return recipients.length;
+}
+
+function mailsOnOpening(topic: PhisNoticeTopic) {
+  return topic.severity !== PhisNoticeSeverity.Info;
+}
+
+function refuseOverLimit(topic: PhisNoticeTopic, siteId: number, counts: { open: number; topicOpen: number }) {
+  const reason = counts.open >= PHIS_NOTICES_OPEN_MAX
+    ? `${topic.providerId} keeps ${PHIS_NOTICES_OPEN_MAX} notices open on this Site; resolve some before raising another.`
+    : counts.topicOpen >= PHIS_NOTICE_KEYS_PER_TOPIC_MAX
+      ? `Notice "${topic.name}" keeps ${PHIS_NOTICE_KEYS_PER_TOPIC_MAX} keys open on this Site; resolve some before raising another.`
+      : null;
+  if (reason) {
+    logRuntimeEvent("warn", "notice.refused", {
+      message: reason,
+      pluginKey: topic.providerId,
+      meta: { siteId, topic: topic.name, open: counts.open, topicOpen: counts.topicOpen },
+    });
+    refuse(reason);
+  }
+}
+
+/**
+ * Raises a notice of `topic` on a Site: opens its thread, counts a repeat, or reopens it (see above).
+ * Answers its state. Refused for a key off the pattern, values the topic does not take or misses, and a
+ * new or reopened notice beyond `PHIS_NOTICES_OPEN_MAX` open ones of the sender or
+ * `PHIS_NOTICE_KEYS_PER_TOPIC_MAX` keys of the topic (logged as `notice.refused`).
+ */
+export async function raisePhisNotice(
+  topic: PhisNoticeTopic,
+  input: { siteId: number; key?: unknown; params: unknown },
+): Promise<PhisNoticeState> {
+  const key = readKey(topic, input.key);
+  const params = readParams(topic, input.params, "raise");
+  const [subject, body, counting] = await Promise.all([
+    renderPhisNoticeForThread(topic, "subject", params, null),
+    renderPhisNoticeForThread(topic, "lines", params, null),
+    readCountingLadders(input.siteId),
+  ]);
+  const message = (event: PhisNoticeMessageMeta["event"]) => ({
+    bodyText: body.text,
+    bodyMarkdown: body.markdown,
+    sourceLang: topic.sourceLocale,
+    meta: { topic: topic.name, key, event, params } satisfies PhisNoticeMessageMeta,
+  });
+  const notice = await withTransaction(async (client): Promise<PhisStoredNotice> => {
+    await lockPhisNoticeSender(client, input.siteId, topic.providerId);
+    const existing = await readPhisNoticeForUpdate(client, {
+      siteId: input.siteId, providerId: topic.providerId, topic: topic.name, key,
+    });
+    if (existing && (existing.flags & PhisNoticeFlag.Resolved) === 0) {
+      return repeatPhisNotice(client, { threadId: existing.threadId, audience: topic.audience, severity: topic.severity, params });
+    }
+    refuseOverLimit(topic, input.siteId, await countOpenPhisNotices(client, {
+      siteId: input.siteId, providerId: topic.providerId, topic: topic.name,
+    }));
+    if (!existing) {
+      const mailed = mailsOnOpening(topic);
+      const opened = await insertPhisNotice(client, {
+        siteId: input.siteId, providerId: topic.providerId, topic: topic.name, key, audience: topic.audience,
+        severity: topic.severity, params, subject: subject.text, message: message("opened"), mailed,
+      });
+      if (mailed) {
+        await enqueueNoticeMail(client, { siteId: input.siteId, threadId: opened.notice.threadId, messageId: opened.messageId, counting });
+      }
+      return opened.notice;
+    }
+    const mailed = mailsOnOpening(topic) && (
+      existing.lastMailedAt === null || Date.now() - Date.parse(existing.lastMailedAt) >= REOPEN_MAIL_INTERVAL_MS
+    );
+    const reopened = await reopenPhisNotice(client, {
+      threadId: existing.threadId, audience: topic.audience, severity: topic.severity, params,
+      message: message("reopened"), mailed,
+    });
+    if (mailed) {
+      await enqueueNoticeMail(client, { siteId: input.siteId, threadId: existing.threadId, messageId: reopened.messageId, counting });
+    }
+    return reopened.notice;
+  });
+  return projectPhisNoticeState(notice);
+}
+
+/**
+ * Resolves the open notice of `topic` and key on a Site with the topic's resolved lines; null where none is
+ * open, so a sender may resolve what it is not sure it raised. Mails where the opening was mailed (a mail
+ * since it was last (re)opened).
+ */
+export async function resolvePhisNotice(
+  topic: PhisNoticeTopic,
+  input: { siteId: number; key?: unknown; params?: unknown },
+): Promise<PhisNoticeState | null> {
+  const key = readKey(topic, input.key);
+  const params = readParams(topic, input.params, "resolve");
+  const [body, counting] = await Promise.all([
+    renderPhisNoticeForThread(topic, "resolved", params, null),
+    readCountingLadders(input.siteId),
+  ]);
+  const notice = await withTransaction(async (client) => {
+    await lockPhisNoticeSender(client, input.siteId, topic.providerId);
+    const existing = await readPhisNoticeForUpdate(client, {
+      siteId: input.siteId, providerId: topic.providerId, topic: topic.name, key,
+    });
+    if (!existing || (existing.flags & PhisNoticeFlag.Resolved) !== 0) return null;
+    const mailed = existing.lastMailedAt !== null && Date.parse(existing.lastMailedAt) >= Date.parse(existing.firstRaisedAt);
+    const resolved = await resolveStoredPhisNotice(client, {
+      threadId: existing.threadId,
+      message: {
+        bodyText: body.text,
+        bodyMarkdown: body.markdown,
+        sourceLang: topic.sourceLocale,
+        meta: { topic: topic.name, key, event: "resolved", params },
+      },
+      mailed,
+    });
+    if (mailed) {
+      await enqueueNoticeMail(client, { siteId: input.siteId, threadId: existing.threadId, messageId: resolved.messageId, counting });
+    }
+    return resolved.notice;
+  });
+  return notice ? projectPhisNoticeState(notice) : null;
+}
+
+/** One sender's open notices on a Site, oldest first. */
+export async function listOpenPhisNoticeStates(siteId: number, providerId: string): Promise<PhisNoticeState[]> {
+  return (await listOpenPhisNotices(getPool(), siteId, providerId)).map(projectPhisNoticeState);
+}
+
+function requireCoreTopic(name: string) {
+  const topic = findPhiCoreNoticeTopic(name);
+  if (!topic) throw new Error(`Core declares no notice topic "${name}".`);
+  return topic;
+}
+
+/**
+ * Raises one of Core's own notices (`core-topics.ts`) under `@phis/server/core`. Core's code names a topic
+ * it declared; an undeclared one is a programming error.
+ */
+export async function raisePhiCoreNotice(input: { siteId: number; topic: string; key?: string | null; params: Record<string, string> }) {
+  return raisePhisNotice(requireCoreTopic(input.topic), input);
+}
+
+/** Resolves one of Core's own notices; null where none is open. */
+export async function resolvePhiCoreNotice(input: { siteId: number; topic: string; key?: string | null; params?: Record<string, string> }) {
+  return resolvePhisNotice(requireCoreTopic(input.topic), input);
+}

@@ -52,6 +52,7 @@ import { buildPhisAddonTranslationsCapability } from "./translations-capability.
 import { buildPhisAddonEventsCapability } from "./events-capability.ts";
 import { buildPhisAddonSiteIdentityCapability } from "./site-identity-capability.ts";
 import { buildPhisAddonNotificationsCapability } from "./notifications-capability.ts";
+import { buildPhisAddonNoticesCapability } from "./notices-capability.ts";
 import { buildPhisAddonStorageCapability } from "./storage-capability.ts";
 import { buildPhisAddonAssetsCapability } from "./assets-capability.ts";
 import { buildPhisAddonRowAssets } from "./row-assets.ts";
@@ -390,6 +391,14 @@ export function buildPhisAddonCapabilities(input: {
       declared: input.manifest.occasions ?? [],
       // An unsigned hook may change nothing, and a message written down is a change. A verified one
       // carries system authority and writes as a job does.
+      unauthenticated: input.unauthenticated === true && input.systemAuthority !== true,
+    });
+  }
+  if (required.includes(PHIS_CORE_CAPABILITIES.notices)) {
+    capabilities.notices = buildPhisAddonNoticesCapability({
+      manifest: input.manifest,
+      siteId,
+      // An unsigned hook may change nothing, and a notice is a change. A verified one writes as a job does.
       unauthenticated: input.unauthenticated === true && input.systemAuthority !== true,
     });
   }

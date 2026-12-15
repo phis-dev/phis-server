@@ -116,6 +116,7 @@ where *you share no group with anyone yet* is the one sentence that leads somebo
 | `CrossGroup` | `Author` of one group | two or more groups | Site kind `CrossGroup` and group flag `CrossGroupThreads` on every group involved |
 | `Support` | any authenticated Site member | the requester and a queue's group | Site kind `Support` |
 | `File` | nobody: opened on first asking (`threads:v1` `fileOf`) | none; read by Staff holding `support` or `accounting`, never by the person it is about | always |
+| `Notice` | nobody: raised by Core or an Add-on (`notices:v1`) | none; addressed by its audience on a ladder, the Admins where nobody holds it | always |
 
 A `File` is a person's file: Staff's record of one member of the Site, one per person and Site
 (`phis.thread_files`), whose messages are all `Internal` and only ever added to. It is listed in no inbox
@@ -134,6 +135,47 @@ thread through their own rules and are not asked again.
 **Admin and Maintainer may always write.** They may open a `Direct` thread to any Staff member and add
 any Staff member or group to a thread they are in, without sharing a group. This is authority to *reach*
 someone, not to *read*: it does not open a thread they are not a participant of.
+
+### Notices
+
+A `Notice` tells a Site's staff that something on the Site needs a person: a setting that names a number
+series nobody created, an event delivery that stopped, tax rates that wait for confirmation. The sender --
+an Add-on through `@phis/server/notices:v1` (`@phis/contracts/notices`), Core through `raisePhiCoreNotice`
+(`src/lib/notices/`) -- names a **topic** it declared, a **key** that tells causes of one topic apart, and
+the values the topic's words take. There is one thread per sender, topic and key on a Site
+(`phis.thread_notices`, DB.md):
+
+- **raise** opens it with the topic's subject and lines; a repeat of an open one counts
+  (`occurrences`, `lastRaisedAt`, the latest values) and writes no message, so nobody's unread moves; a
+  resolved one is reopened in the same thread with a new message.
+- **resolve** writes the topic's resolved lines, flags it `Resolved` and archives the thread.
+
+**Who it is for.** The audience is declared with the topic, never named at the call: an Add-on's on its
+own ladder (a level it offers, one of its duties, or the Admins; checked at install against its manifest),
+Core's on a Core ladder or the Admins. Core resolves it when the thread is read: enabled Staff whose
+standing -- own grant or a Team's -- reaches the level or holds the duty (a Manager holds every duty), while
+the ladder counts on the Site. Where nobody does, the Site's **Admins** are addressed instead. Addressed
+means listed in the inbox, counted unread and mailed. The Admin may always open a notice by its id, as
+they hold every level of every ladder, but is addressed only in that fallback. No Add-on reaches a notice,
+its sender included: `threads:v1` never sees one, and the sender reads only the state of its own notices.
+
+**What staff do.** Read it, mark it read, reply in it -- every reader is Staff. Nobody archives or locks it
+and nobody adds participants: it mirrors a condition only its sender can see clear. A resolved notice is
+archived and takes no reply until the next raise reopens it.
+
+**Words.** The topic's subject and lines are source texts in the sender's language (`sourceLocale`; Core's
+in English). The thread stores them as written, and each message keeps in `meta.notice` what it rendered,
+so the inbox and the reader show subject and messages in the reader's language (their account's, else the
+Site's default), translated like an occasion's lines, with `path` values as Markdown links.
+
+**Mail** (`staff_notice`, NOTIFICATIONS.md): Core's frame, the topic's subject and the message's lines in
+the recipient's language, and a link to the conversation in Accounting for `core:accounting`, in Admin
+otherwise. On opening and reopening a Warning or an Error -- a reopening at most once a day -- and on
+resolving where the opening was mailed; never for a repeat, never for an Info.
+
+**Limits.** At most 50 unresolved notices per sender and Site and 20 keys per topic; values of at most 500
+characters. A raise beyond a limit is refused and logged (`notice.refused`). A repeat costs one write, so a
+sender raises once per run and cause, not once per record.
 
 ### The group flags
 

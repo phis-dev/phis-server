@@ -9,7 +9,6 @@ export type SupportedEmailTemplate =
   | "registration_welcome"
   | "registration_account_exists"
   | "password_reset"
-  | "tax_rates_proposed"
   | "team_invitation"
   | "team_join_requested";
 
@@ -101,15 +100,6 @@ const TEMPLATE_DEFAULTS: Record<
       { text: "Somebody accepted an invitation into the team %1 whose account is not Staff at %2 yet.",
         params: ["teamName", "siteName"] },
       { text: "The request waits in user administration. The person joins the team only once a maintainer or admin approves it." },
-    ],
-  },
-  // To the Site's Admins and Accountants, once per run of its tax rate sources that proposed changes (TAXES.md 6.1).
-  tax_rates_proposed: {
-    subject: { text: "Tax rate changes wait for confirmation at %1", params: ["siteName"] },
-    lines: [
-      { text: "Hello %1,", params: ["recipientName"] },
-      { text: "The tax rate sources of %1 reported rates that differ from its rate table.", params: ["siteName"] },
-      { text: "The proposed changes wait in Accounting under Taxes. Nothing changes until a person confirms them." },
     ],
   },
 };

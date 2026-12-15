@@ -18,6 +18,7 @@ import {
   type PhisThreadMessage,
   type PhisThreadMessageAsset,
   type PhisThreadMessageAuthor,
+  type PhisThreadNotice,
   type PhisThreadParticipant,
   type PhisThreadStatusValue,
   type PhisThreadSummary,
@@ -63,6 +64,17 @@ import {
   SUPPORT_WORKING_QUEUE_LEVEL,
 } from "@/lib/support-reach";
 import { PHI_NESTED_CONNECTION_KEY } from "@/db/site-group-nesting.mts";
+import {
+  mayReachPhisNotice,
+  phisNoticeAddressedSql,
+  phisNoticeReachSql,
+  readPhisNoticeReaderLocale,
+  type PhisNoticeMessageMeta,
+} from "@/db/thread-notices";
+import { readAvailablePhisProviderIds } from "@/lib/addons/capability-snapshot";
+import { listPhiCountingLadders } from "@/lib/addons/ladders";
+import { formatPhisNoticeForThread, translatePhisNoticeLines } from "@/lib/notices/render";
+import { findPhisNoticeTopic, type PhisNoticeTopic } from "@/lib/notices/topics";
 
 type DbQueryable = Pick<PoolClient, "query">;
 
@@ -183,6 +195,17 @@ type ThreadRow = {
   created_at: string;
   updated_at: string;
   total_count?: number;
+  /** The notice this thread carries, from `thread_notices`; null for every kind but `Notice`. */
+  notice_provider_id: string | null;
+  notice_topic: string | null;
+  notice_key: string | null;
+  notice_severity: number | null;
+  notice_flags: number | null;
+  notice_occurrences: number | null;
+  notice_params: Record<string, string> | null;
+  notice_first_raised_at: string | Date | null;
+  notice_last_raised_at: string | Date | null;
+  notice_resolved_at: string | Date | null;
 };
 
 type ThreadMessageRow = {
@@ -220,10 +243,11 @@ type ThreadParticipantRow = {
  * with the Module that declared their kind.
  *
  * A person's file (`PhisThreadKind.File`) is no Module's to declare and has no Site flag: it is Core's
- * record of the person, there on every Site, so it is always offered.
+ * record of the person, there on every Site, so it is always offered. So is a notice
+ * (`PhisThreadKind.Notice`): Core and Add-ons tell staff through it whatever Modules the Site runs.
  */
 const SITE_KIND_AVAILABLE_SQL = `
-  (t.kind = ${PhisThreadKind.File} OR (COALESCE((
+  (t.kind IN (${PhisThreadKind.File}, ${PhisThreadKind.Notice}) OR (COALESCE((
     SELECT config.flags
     FROM phis.site_thread_config config
     WHERE config.site_id = t.site_id
@@ -296,7 +320,9 @@ const PROVIDER_MAY_SEE_SQL = (providerParam: string) => `
 
 /**
  * Whether one person may reach one thread by its id: participation as above, and for a person's file
- * (`PhisThreadKind.File`), which has no participants, anybody but the person it is about.
+ * (`PhisThreadKind.File`), which has no participants, anybody but the person it is about. A notice
+ * (`PhisThreadKind.Notice`) has none either: whoever holds its audience reaches it, and always the Admin
+ * (`phisNoticeReachSql`); whether its ladder counts on the Site `readThreadRow` asks for the one row.
  *
  * That is only half of the file's rule. Who reads a file is Staff holding the Site access `support` or
  * `accounting`, which the authorization evaluator decides and SQL cannot ask; `readThreadRow` asks it for
@@ -308,6 +334,17 @@ const USER_MAY_REACH_SQL = (viewerParam: string) => `
     THEN NOT EXISTS (
       SELECT 1 FROM phis.thread_files own WHERE own.thread_id = t.id AND own.user_id = ${viewerParam}
     )
+    WHEN t.kind = ${PhisThreadKind.Notice} THEN ${phisNoticeReachSql("t", viewerParam)}
+    ELSE ${USER_MAY_SEE_SQL(viewerParam)}
+  END)`;
+
+/**
+ * Whether a thread is in one person's inbox: participation, and for a notice being addressed by it -- its
+ * audience, or the Admins where nobody holds it (`phisNoticeAddressedSql`). A file is in nobody's.
+ */
+const USER_INBOX_SQL = (viewerParam: string, countingParam: string) => `
+  (CASE WHEN t.kind = ${PhisThreadKind.Notice}
+    THEN ${phisNoticeAddressedSql("t", viewerParam, countingParam)}
     ELSE ${USER_MAY_SEE_SQL(viewerParam)}
   END)`;
 
@@ -319,6 +356,7 @@ function readerPredicate(reader: ThreadReader, param: string) {
     return USER_MAY_REACH_SQL(param);
   }
   /*
+   * A notice is out of every Add-on's reach, its sender's included (`threads:v1` never reaches one).
    * A file is out of an actorless Add-on's reach, owned or linked alike: no link a person writes opens one.
    * It is reached only by an Add-on to which the Site granted `name` in the background (`users:v1`,
    * `threads:v1` `fileOf`), for `get` and `reply`, and only while the grant stands.
@@ -332,10 +370,11 @@ function readerPredicate(reader: ThreadReader, param: string) {
          AND (grant_row.fields & ${PHIS_USER_FIELD_BITS.name}) <> 0
         WHERE granted_file.thread_id = t.id
       )
+      WHEN t.kind = ${PhisThreadKind.Notice} THEN FALSE
       ELSE ${PROVIDER_MAY_SEE_SQL(param)}
     END)`;
   }
-  return `(t.kind <> ${PhisThreadKind.File} AND ${PROVIDER_MAY_SEE_SQL(param)})`;
+  return `(t.kind NOT IN (${PhisThreadKind.File}, ${PhisThreadKind.Notice}) AND ${PROVIDER_MAY_SEE_SQL(param)})`;
 }
 
 /**
@@ -563,7 +602,28 @@ async function assertPersonMayAdd(
   await assertUsersReachable(db, siteId, actorId, userIds, reachesAllStaff);
 }
 
+function noticeInstant(value: string | Date | null) {
+  return value === null ? null : (value instanceof Date ? value : new Date(value)).toISOString();
+}
+
+/** The notice a thread carries (`PhisThreadSummary.notice`), present exactly for kind `Notice`. */
+function projectThreadNotice(row: ThreadRow): PhisThreadNotice | undefined {
+  if (row.kind !== PhisThreadKind.Notice || row.notice_provider_id === null) return undefined;
+  return {
+    providerId: row.notice_provider_id,
+    topic: row.notice_topic ?? "",
+    key: row.notice_key ? row.notice_key : null,
+    severity: (row.notice_severity ?? 0) as PhisThreadNotice["severity"],
+    flags: row.notice_flags ?? 0,
+    occurrences: row.notice_occurrences ?? 0,
+    firstRaisedAt: noticeInstant(row.notice_first_raised_at)!,
+    lastRaisedAt: noticeInstant(row.notice_last_raised_at)!,
+    resolvedAt: noticeInstant(row.notice_resolved_at),
+  };
+}
+
 function projectThread(row: ThreadRow): PhisThreadSummary {
+  const notice = projectThreadNotice(row);
   return {
     id: row.id,
     kind: row.kind as PhisThreadKindValue,
@@ -575,7 +635,53 @@ function projectThread(row: ThreadRow): PhisThreadSummary {
     latestMessageAt: row.last_message_created_at,
     readerFlags:
       row.last_message_id != null && row.last_message_id > (row.last_read_message_id ?? 0) ? PhisThreadReaderFlag.Unread : 0,
+    ...(notice ? { notice } : {}),
   };
+}
+
+/** The ladders that count on a Site now (`listPhiCountingLadders`), which a notice's audience stands on. */
+async function readCountingLadderKeys(siteId: number) {
+  return [...listPhiCountingLadders(await readAvailablePhisProviderIds(siteId)).keys()];
+}
+
+/**
+ * Notice threads in the reader's language (their account's, else the Site's default): the subject rendered
+ * from the topic with the values of the latest raise, and the messages a raise or a resolve wrote rendered
+ * again from `meta.notice` with the values of that raise. Each topic's lines are translated once per call
+ * however many rows carry it, and nothing is asked where no row is a notice. A topic its sender no longer
+ * declares keeps what was written when it was raised; staff replies are as they wrote them.
+ */
+async function renderNoticeTexts(
+  db: DbQueryable,
+  input: { siteId: number; userId: number; threads: ThreadRow[]; messages?: ThreadMessageRow[] },
+) {
+  const threads = input.threads.filter((row) => row.kind === PhisThreadKind.Notice && row.notice_provider_id !== null);
+  if (threads.length === 0) return;
+  const locale = await readPhisNoticeReaderLocale(db, input.siteId, input.userId);
+  const translated = new Map<string, ReturnType<typeof translatePhisNoticeLines>>();
+  const linesOf = (topic: PhisNoticeTopic, part: "subject" | "lines" | "resolved") => {
+    const key = `${topic.providerId} ${topic.name} ${part}`;
+    let lines = translated.get(key);
+    if (!lines) {
+      lines = translatePhisNoticeLines(topic, part, locale);
+      translated.set(key, lines);
+    }
+    return lines;
+  };
+  await Promise.all(threads.map(async (row) => {
+    const topic = findPhisNoticeTopic(row.notice_provider_id!, row.notice_topic ?? "");
+    if (topic) row.subject = formatPhisNoticeForThread(topic, await linesOf(topic, "subject"), row.notice_params ?? {}).text;
+  }));
+  const providerId = threads[0]!.notice_provider_id!;
+  await Promise.all((input.messages ?? []).map(async (row) => {
+    const meta = (row.meta as { notice?: PhisNoticeMessageMeta } | null)?.notice;
+    const topic = meta ? findPhisNoticeTopic(providerId, meta.topic) : null;
+    if (!meta || !topic) return;
+    const rendered = formatPhisNoticeForThread(topic, await linesOf(topic, meta.event === "resolved" ? "resolved" : "lines"), meta.params ?? {});
+    row.body_text = rendered.text;
+    row.body_markdown = rendered.markdown;
+    row.source_lang = locale ?? row.source_lang;
+  }));
 }
 
 function projectAuthor(row: ThreadMessageRow): PhisThreadMessageAuthor {
@@ -733,8 +839,21 @@ function threadColumns(isStaff: boolean) {
   ${latestMessagePointer(isStaff)} AS last_message_id,
   latest.created_at AS last_message_created_at,
   t.created_at,
-  t.updated_at`;
+  t.updated_at,
+  thread_notice.provider_id AS notice_provider_id,
+  thread_notice.topic AS notice_topic,
+  thread_notice.topic_key AS notice_key,
+  thread_notice.severity AS notice_severity,
+  thread_notice.flags AS notice_flags,
+  thread_notice.occurrences AS notice_occurrences,
+  thread_notice.params AS notice_params,
+  thread_notice.first_raised_at AS notice_first_raised_at,
+  thread_notice.last_raised_at AS notice_last_raised_at,
+  thread_notice.resolved_at AS notice_resolved_at`;
 }
+
+/** What `threadColumns` reads a notice from; every query selecting them joins it. */
+const THREAD_NOTICE_JOIN = `LEFT JOIN phis.thread_notices thread_notice ON thread_notice.thread_id = t.id`;
 
 function normalizeUniqueIds(values: readonly number[] | undefined) {
   return [...new Set((values ?? []).filter((value) => Number.isSafeInteger(value) && value > 0))];
@@ -753,11 +872,11 @@ export async function listThreadsForUser(
   options: ThreadListOptions = {},
 ) {
   const pool = getPool();
-  const params: unknown[] = [siteId, userId];
+  const params: unknown[] = [siteId, userId, await readCountingLadderKeys(siteId)];
   const conditions = [
     "t.site_id = $1",
     SITE_KIND_AVAILABLE_SQL,
-    USER_MAY_SEE_SQL("$2"),
+    USER_INBOX_SQL("$2", "$3"),
     // A file has no participants and is listed in nobody's inbox; Staff reach it by its id.
     `t.kind <> ${PhisThreadKind.File}`,
   ];
@@ -800,6 +919,7 @@ export async function listThreadsForUser(
      LEFT JOIN phis.thread_reads reads
        ON reads.thread_id = t.id
       AND reads.user_id = $2
+     ${THREAD_NOTICE_JOIN}
      WHERE ${conditions.join("\n       AND ")}
        ${unreadCondition}
      ORDER BY t.updated_at DESC, t.id DESC
@@ -807,6 +927,7 @@ export async function listThreadsForUser(
     params,
   );
 
+  await renderNoticeTexts(pool, { siteId, userId, threads: rows });
   return {
     rows: rows.map(projectThread),
     total: Number(rows[0]?.total_count ?? 0),
@@ -859,6 +980,7 @@ async function readThreadRow(
      LEFT JOIN phis.thread_reads reads
        ON reads.thread_id = t.id
       AND reads.user_id = ${readsParam}
+     ${THREAD_NOTICE_JOIN}
      WHERE t.site_id = $1
        AND t.id = $2
        AND ${SITE_KIND_AVAILABLE_SQL}
@@ -889,6 +1011,12 @@ async function readThreadRow(
 
   const row = rows[0] ?? null;
   if (row && row.kind === PhisThreadKind.File && reader.kind === "user" && !await readerKeepsFiles(siteId, reader.userId)) {
+    return null;
+  }
+  // A notice's audience counts only on a ladder that counts on the Site; asked for the one row that is a notice.
+  if (row && row.kind === PhisThreadKind.Notice && reader.kind === "user" && !await mayReachPhisNotice(db, {
+    threadId: row.id, userId: reader.userId, counting: await readCountingLadderKeys(siteId),
+  })) {
     return null;
   }
   return row;
@@ -1047,6 +1175,9 @@ export async function getThreadDetail(
     }),
   ]);
 
+  if (thread.kind === PhisThreadKind.Notice && reader.kind === "user" && thread.notice_provider_id !== null) {
+    await renderNoticeTexts(pool, { siteId, userId: reader.userId, threads: [thread], messages: window.messages });
+  }
   const assets = await readMessageAssets(pool, threadId, window.messages.map((row) => row.id));
   const mayLeave = reader.kind === "provider" && thread.kind === PhisThreadKind.Support
     ? await readSupportExportRule(pool, threadId, reader.providerId, participants)
@@ -1325,6 +1456,10 @@ async function assertKindAvailable(db: DbQueryable, siteId: number, kind: PhisTh
     // One per person and Site, so it is never opened as a new thread with a first message and participants.
     throw new PhisThreadError("A person's file opens on first asking for it (threads:v1 fileOf), not as a new thread.");
   }
+  if (kind === PhisThreadKind.Notice) {
+    // One per sender, topic and key, addressed by its declared audience rather than by participants.
+    throw new PhisThreadError("A notice is raised through notices:v1 by Core or an Add-on, not opened as a thread.");
+  }
   const { rows } = await db.query<{ flags: number }>(
     `SELECT flags FROM phis.site_thread_config WHERE site_id = $1`,
     [siteId],
@@ -1594,6 +1729,10 @@ export async function addThreadParticipants(
     if (thread.kind === PhisThreadKind.File) {
       throw new PhisThreadError("A person's file has no participants.");
     }
+    // Addressed by its audience, read when it is read: a participant would be somebody it was not for.
+    if (thread.kind === PhisThreadKind.Notice) {
+      throw new PhisThreadError("A notice has no participants; it is addressed by its audience.");
+    }
 
     await assertParticipantsExist(client, input.siteId, userIds, groupIds);
     if (input.reader.kind === "user") {
@@ -1618,6 +1757,12 @@ export async function addThreadParticipants(
  * archived or locked it would take nothing more, and there is no second file to write into instead.
  */
 const FILE_STAYS_OPEN = "A person's file stays open; it is neither archived nor locked.";
+
+/**
+ * A notice mirrors a condition only its sender can see clear: it is archived when the sender resolves it
+ * and opened again by the next raise. Staff read it, mark it read and reply; they neither archive nor lock it.
+ */
+const NOTICE_BELONGS_TO_SENDER = "A notice is opened and closed by its sender; it is neither archived nor locked by hand.";
 
 /**
  * Moves a thread between open and archived.
@@ -1649,6 +1794,9 @@ export async function setThreadLocked(input: {
     seen = true;
     if (thread.kind === PhisThreadKind.File) {
       throw new PhisThreadError(FILE_STAYS_OPEN);
+    }
+    if (thread.kind === PhisThreadKind.Notice) {
+      throw new PhisThreadError(NOTICE_BELONGS_TO_SENDER);
     }
     if (thread.kind === PhisThreadKind.Support && input.reader.kind === "user") {
       const { rowCount: requester } = await client.query(
@@ -1721,6 +1869,9 @@ export async function setThreadStatus(input: {
       seen = true;
       if (thread.kind === PhisThreadKind.File) {
         throw new PhisThreadError(FILE_STAYS_OPEN);
+      }
+      if (thread.kind === PhisThreadKind.Notice) {
+        throw new PhisThreadError(NOTICE_BELONGS_TO_SENDER);
       }
       if (thread.kind === PhisThreadKind.Support && input.reader.kind === "user") {
         // An archived thread takes no more messages, so the requester closing it would leave the queue

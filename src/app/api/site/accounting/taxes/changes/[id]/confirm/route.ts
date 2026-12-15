@@ -4,6 +4,7 @@ import { getPool } from "@/lib/db";
 import { requireSiteAccountingSettingsApiContext } from "@/lib/guards/site-admin-api";
 import { readRequestBody } from "@/lib/helpers/request";
 import { confirmPhisTaxRateChange } from "@/lib/taxes/rate-table";
+import { settlePhisTaxRatesNotice } from "@/lib/taxes/notice";
 import { phisTaxActorOf, phisTaxErrorResponse, phisTaxOptionalText } from "@/lib/taxes/routes";
 
 export const dynamic = "force-dynamic";
@@ -21,7 +22,10 @@ export async function POST(request: NextRequest, { params }: { params: Promise<{
   try {
     const body = await readRequestBody(request);
     const effectiveOn = phisTaxOptionalText(body.effectiveOn, "effectiveOn");
-    return NextResponse.json(await confirmPhisTaxRateChange(getPool(), context.site.id, (await params).id, phisTaxActorOf(context), effectiveOn));
+    const confirmed = await confirmPhisTaxRateChange(getPool(), context.site.id, (await params).id, phisTaxActorOf(context), effectiveOn);
+    // The last waiting proposal decided resolves the notice of proposed rates.
+    await settlePhisTaxRatesNotice(context.site);
+    return NextResponse.json(confirmed);
   } catch (failure) {
     return phisTaxErrorResponse(failure);
   }

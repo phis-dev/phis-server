@@ -17,7 +17,6 @@ import { resolveEffectivePhiViewerRoleClaims } from "@/lib/effective-authorizati
 import { resolveEffectivePhiViewerGroupClaims } from "@/db/site-groups";
 import {
   phiEffectiveCoreRoleFlagsSql,
-  phiLadderStandingRowsSql,
   readPhiLadderStandingRows,
   readPhiTeamCoreRoleFlags,
   type PhiLadderStandingRow,
@@ -412,34 +411,6 @@ export async function listPhiSiteUserIdsWithCoreRoles(siteId: number, roleFlags:
        AND (membership.user_site_flags & $3) = 0
      ORDER BY membership.user_id`,
     [siteId, roleFlags, USER_SITE_FLAG_DISABLED],
-  );
-  return rows.map((row) => row.user_id);
-}
-
-/**
- * The members of a Site who hold one of `roleFlags` (effective, as `listPhiSiteUserIdsWithCoreRoles` reads them)
- * or stand at `minLevel` or higher on `ladder` -- effective standing, their own grant and their Teams' folded as
- * `phiLadderStandingRowsSql` folds them, the highest origin counting -- with the membership enabled, by user id.
- * Who Core writes to about one ladder's work: the Accounting notice of proposed tax rates goes to the Admin and
- * the Managers of `@phis/server/core:accounting` (owner, 2026-12-09). Levels are cumulative flags, so `>=`
- * is "at least".
- */
-export async function listPhiSiteUserIdsWithCoreRolesOrLadderLevel(
-  siteId: number,
-  input: { roleFlags: number; ladder: string; minLevel: number },
-): Promise<number[]> {
-  const { rows } = await getPool().query<{ user_id: number }>(
-    `SELECT membership.user_id
-     FROM phis.user_site_memberships membership
-     WHERE membership.site_id = $1
-       AND (membership.user_site_flags & $3) = 0
-       AND ((${phiEffectiveCoreRoleFlagsSql("membership.site_id", "membership.user_id")} & $2) <> 0
-         OR EXISTS (
-           SELECT 1 FROM (${phiLadderStandingRowsSql("membership.site_id", "membership.user_id")}) AS standing
-           WHERE standing.ladder_key = $4 AND standing.level >= $5
-         ))
-     ORDER BY membership.user_id`,
-    [siteId, input.roleFlags, USER_SITE_FLAG_DISABLED, input.ladder, input.minLevel],
   );
   return rows.map((row) => row.user_id);
 }

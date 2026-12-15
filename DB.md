@@ -2258,7 +2258,8 @@ Contract:
   - `2 = cross-group`, between groups, each participating as a whole
   - `3 = support`, a requester and a queue's group
   - `4 = file`, a person's file: Staff's record of one member, see `phis.thread_files`
-- The kind is fixed when the thread is opened. A Site offers the first four only while one of its active Modules declares them in `site_thread_config`; a file is Core's own and always offered.
+  - `5 = notice`, something on the Site that needs a person, told to its staff by Core or an Add-on, see `phis.thread_notices`
+- The kind is fixed when the thread is opened. A Site offers the first four only while one of its active Modules declares them in `site_thread_config`; a file and a notice are Core's own and always offered.
 - There is no CHECK on `kind`; a new kind is a change to the code that reads it, not to the table.
 - `status` is `0 = open`, `1 = archived`. One row carries it, so archiving closes the thread for everyone in it rather than hiding it from one reader.
 - `flags` are `PhisThreadFlag`. `Locked` (`1 << 0`) refuses every new message, from people, Staff and integrations alike, while the thread stays open, listed and readable; whoever may change the status sets and clears it (`PATCH /api/site/threads/{id}` with `locked`), and the requester of a Support thread may not.
@@ -2286,6 +2287,34 @@ Contract:
 - Deleting the user deletes the row and keeps the thread, which is Staff's record and not the person's (decided 2026-11-24); deleting the thread deletes the row.
 - With nobody acting, an Add-on reaches a file for `get` and `reply` while the Site's `users:v1` grant to it includes `name` (`addon_users_grants`), and is handed it by `fileOf`; no link opens one.
 - Staff's customer file (`GET /api/site/members/{userId}/file`) opens it on first asking, as `fileOf` does.
+
+### `phis.thread_notices`
+
+- `thread_id INT PRIMARY KEY`
+- `site_id SMALLINT NOT NULL REFERENCES phis.sites(id) ON DELETE CASCADE`
+- `provider_id VARCHAR(255) NOT NULL`
+- `topic VARCHAR(64) NOT NULL`
+- `topic_key VARCHAR(128) NOT NULL DEFAULT ''`
+- `ladder_key VARCHAR(255) NULL`
+- `min_level SMALLINT NOT NULL DEFAULT 0`
+- `duties SMALLINT NOT NULL DEFAULT 0`
+- `severity SMALLINT NOT NULL` (`CHECK (severity IN (0, 1, 2))`)
+- `flags INT NOT NULL DEFAULT 0`
+- `occurrences INT NOT NULL DEFAULT 1`
+- `params JSONB NOT NULL DEFAULT '{}'`
+- `first_raised_at`, `last_raised_at TIMESTAMPTZ NOT NULL DEFAULT NOW()`
+- `resolved_at`, `last_mailed_at TIMESTAMPTZ NULL`
+- `UNIQUE (site_id, provider_id, topic, topic_key)` (`thread_notices_cause_unique`)
+- `CHECK` (`thread_notices_audience_check`): `ladder_key` NULL with `min_level = 0` and `duties = 0` (the Admins), or a ladder with exactly one of a level (`1, 3, 7, 15`) and a duty mask
+- `FOREIGN KEY (thread_id, site_id) REFERENCES phis.threads (id, site_id) ON DELETE CASCADE` (`thread_notices_thread_site_fk`)
+
+Contract:
+- The notice a thread of kind `5 = notice` carries: one per sender (`provider_id`, an Add-on's id or `@phis/server/core`), topic and key (`''` for none) on a Site; see design/THREADS.md, "Notices", and `@phis/contracts/notices`. Added 0.15 as a new table only; `phis schema apply` creates it on an existing installation.
+- The thread has no participants and no `owner_provider_id`. Who is addressed is read from the audience here whenever the thread is read (`src/db/thread-notices.ts`): enabled Staff (with the Area role a Core ladder needs) whose standing on `ladder_key` -- own grant or Team grant -- reaches `min_level` or holds a bit of `duties` (a Manager holds every duty), while the ladder counts on the Site; where nobody does, or `ladder_key` is NULL, the Site's Admins. The Admin may always open one. The audience is copied from the sender's declaration on every raise, so reading never reads a manifest.
+- `flags` are `PhisNoticeFlag`: `Resolved` (`1 << 0`). A repeat of an open notice is one `UPDATE` here (`occurrences + 1`, `last_raised_at`, `params`) and writes no message. Resolving writes the closing message, sets `Resolved` and `resolved_at` and archives the thread; the next raise reopens it in the same thread with a new message, `occurrences = 1` and `first_raised_at` now (`resolved_at` keeps when it was last resolved).
+- `params` are the values of the latest raise by declared parameter name; each message keeps the values it was written with in `thread_messages.meta.notice` (`{ topic, key, event: opened | reopened | resolved, params }`), from which a reader in another language is shown the topic's lines in theirs. Notice messages are `author_kind = 2` (system) without a provider, as the author check requires; the sender is this row's `provider_id`.
+- `last_mailed_at` is when the audience was last mailed (`staff_notice`): an opening or reopening of a Warning or an Error mails, a reopening at most once a day, a resolve only where its opening was mailed.
+- At most 50 unresolved notices per sender and Site and 20 keys per topic: a raise beyond is refused (`notice.refused`), counted under an advisory lock per sender and Site.
 
 ### `phis.thread_participants`
 

@@ -316,6 +316,13 @@ export async function listPhisTaxRateChanges(db: Db, siteId: number, filter: {
   return rows.map(changeFromRow);
 }
 
+/** How many changes wait for a person on a Site (state `proposed`): what the notice of proposed rates counts. */
+export async function countPhisTaxRateChangesProposed(db: Db, siteId: number): Promise<number> {
+  const { rows } = await db.query<{ waiting: number }>(
+    `SELECT COUNT(*)::int AS waiting FROM phis.tax_rate_changes WHERE site_id = $1 AND state = 'proposed'`, [siteId]);
+  return rows[0]?.waiting ?? 0;
+}
+
 /** The pending change of a row, if any. */
 export async function findPendingPhisTaxRateChange(db: Db, rateId: string): Promise<PhisTaxRateChange | null> {
   const { rows } = await db.query<ChangeRow>(`SELECT ${CHANGE_COLUMNS} FROM phis.tax_rate_changes WHERE rate_id = $1::uuid AND state = 'proposed' FOR UPDATE`, [rateId]);

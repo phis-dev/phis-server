@@ -30,6 +30,7 @@ import {
 } from "./links";
 import { renderPhiAddonOccasion } from "./occasion";
 import { composePhisBillingDocumentMail, markPhisBillingDocumentMailed, PHIS_BILLING_DOCUMENT_OCCASION } from "@/lib/billing/delivery";
+import { composePhisStaffNoticeMail, PHIS_STAFF_NOTICE_OCCASION } from "@/lib/notices/occasion";
 
 /**
  * Which words render each occasion Core declares itself.
@@ -43,7 +44,6 @@ const CORE_OCCASION_TEMPLATES: Record<string, SupportedEmailTemplate> = {
   registration_welcome: "registration_welcome",
   registration_account_exists: "registration_account_exists",
   password_reset: "password_reset",
-  tax_rates_proposed: "tax_rates_proposed",
   team_invitation: "team_invitation",
   team_join_requested: "team_join_requested",
 };
@@ -289,6 +289,38 @@ export async function deliverPhiNotification(row: PhiNotificationRow): Promise<D
         siteKey: site.key,
         userId: recipient.userId ?? undefined,
         meta: { occasion: row.occasion, notificationId: row.id, messageId: billingMessageId, documentId: mail.documentId },
+      });
+      return "sent";
+    }
+
+    if (row.occasion === PHIS_STAFF_NOTICE_OCCASION) {
+      /*
+       * A notice told to the Site's staff (design/THREADS.md, "Notices"): the row names the thread and the
+       * message, the words are read now -- Core's frame, the topic's subject and that message's lines in the
+       * recipient's language, and the link to the conversation. A notice resolved before its opening went
+       * out, or a topic its sender withdrew, settles the row unsent.
+       */
+      const recipient = await resolveRecipient(row, site);
+      const mail = await composePhisStaffNoticeMail({
+        siteId: row.siteId, siteName: site.name, params: row.params, locale: recipient.locale,
+        recipientName: recipient.name, publicBaseUrl: siteConfig.publicBaseUrl,
+      });
+      if ("drop" in mail) {
+        throw new DropError(mail.drop);
+      }
+      const noticeMessageId = await sendEmail({
+        to: recipient.address,
+        from: `${siteConfig.mailFromName} <${siteConfig.mailFrom}>`,
+        subject: mail.subject,
+        text: mail.text,
+        html: mail.html,
+      });
+      await markPhiNotificationSent(row.id, noticeMessageId);
+      logRuntimeEvent("info", "mail.sent", {
+        message: "Staff notice sent.",
+        siteKey: site.key,
+        userId: recipient.userId ?? undefined,
+        meta: { occasion: row.occasion, notificationId: row.id, messageId: noticeMessageId, attempts: row.attempts },
       });
       return "sent";
     }

@@ -1652,6 +1652,53 @@ CREATE TABLE IF NOT EXISTS phis.thread_files (
     ON DELETE CASCADE
 );
 
+-- A notice: the one thread of kind 5 (notice) per sender, topic and key on a Site, telling the Site's
+-- staff that something needs a person (`notices:v1`, design/THREADS.md "Notices"). The thread has no
+-- participants; who is addressed is read from the audience here when the thread is read: Staff whose
+-- standing on `ladder_key` reaches `min_level` or holds a bit of `duties`, and the Site's Admins where
+-- nobody does (or where `ladder_key` is NULL). The audience is copied from the sender's declaration on
+-- every raise, so reading never reads a manifest. A repeat of an open notice only moves the counter and
+-- `last_raised_at`; resolving sets flag 1 (Resolved) and archives the thread, the next raise reopens it.
+CREATE TABLE IF NOT EXISTS phis.thread_notices (
+  thread_id INT PRIMARY KEY,
+  site_id SMALLINT NOT NULL REFERENCES phis.sites(id) ON DELETE CASCADE,
+  -- The sender: an Add-on's id, or '@phis/server/core'.
+  provider_id VARCHAR(255) NOT NULL,
+  topic VARCHAR(64) NOT NULL,
+  -- '' = raised without a key.
+  topic_key VARCHAR(128) NOT NULL DEFAULT '',
+  -- The ladder the audience stands on; NULL = the Site's Admins only.
+  ladder_key VARCHAR(255) NULL,
+  -- At least this level (cumulative level flags: 1, 3, 7, 15); 0 = addressed by duty.
+  min_level SMALLINT NOT NULL DEFAULT 0,
+  -- Duty mask (`1 << bit`); a Manager holds every duty. 0 = addressed by level.
+  duties SMALLINT NOT NULL DEFAULT 0,
+  -- 0 = info, 1 = warning, 2 = error.
+  severity SMALLINT NOT NULL,
+  -- 1 = resolved.
+  flags INT NOT NULL DEFAULT 0,
+  -- How often it was raised since it was (re)opened.
+  occurrences INT NOT NULL DEFAULT 1,
+  -- The values of the latest raise, by declared parameter name.
+  params JSONB NOT NULL DEFAULT '{}',
+  first_raised_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+  last_raised_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+  resolved_at TIMESTAMPTZ NULL,
+  -- When the audience was last mailed about it: a reopening mails at most once a day, and a resolve
+  -- mails only where its opening did.
+  last_mailed_at TIMESTAMPTZ NULL,
+  CONSTRAINT thread_notices_cause_unique UNIQUE (site_id, provider_id, topic, topic_key),
+  CONSTRAINT thread_notices_severity_check CHECK (severity IN (0, 1, 2)),
+  CONSTRAINT thread_notices_audience_check CHECK (
+    (ladder_key IS NULL AND min_level = 0 AND duties = 0)
+    OR (ladder_key IS NOT NULL AND (min_level IN (1, 3, 7, 15)) <> (duties <> 0))
+  ),
+  CONSTRAINT thread_notices_thread_site_fk
+    FOREIGN KEY (thread_id, site_id)
+    REFERENCES phis.threads (id, site_id)
+    ON DELETE CASCADE
+);
+
 -- Who is in a thread. A group participates as a group: its members are resolved when the thread is
 -- read, so somebody who joins afterwards is in the conversation and somebody who leaves is not.
 -- Expanding a group into people here would freeze a membership that keeps moving.

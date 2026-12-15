@@ -101,6 +101,14 @@ Three things make it fit rather than merely work:
 Core's own four templates stay where they are. `TEMPLATE_DEFAULTS` is closed for Core's mail and stays
 closed; a declared occasion is a second source of words, not a way into that record.
 
+**`staff_notice`** is Core's occasion for a notice (design/THREADS.md, "Notices"): the outbox row names the
+notice's thread and message, and the words are read when it is sent -- Core's frame ("Something at %1 needs
+a person:", "... again", "This was resolved at %1:", the link to the conversation), the topic's subject and
+that message's lines, declared by the sender (an Add-on's manifest `notices`, Core's `core-topics.ts`) and
+translated like an occasion's. A notice resolved before the mail of its opening went out, or a topic its
+sender withdrew, settles the row unsent. It is how one message reaches everybody a notice addresses without
+an Add-on ever learning who that is.
+
 ### What an occasion may not carry
 
 - **No address and no name.** The parameters are values about the event, not about the person. The
@@ -220,7 +228,8 @@ is Art. 21 GDPR and § 7 UWG -- an obligation, not a choice to be offered.
 ## 7. What this is not
 
 - **Not an inbox.** A message a person reads inside the Site is a thread
-  ([THREADS.md](./THREADS.md)), and a notification about it is not a copy of it.
+  ([THREADS.md](./THREADS.md)), and a notification about it is not a copy of it. A notice to staff is a
+  thread too (`notices:v1`); `staff_notice` only tells its audience that it opened, reopened or resolved.
 - **Not bounce handling.** Nothing here reads anything back from SMTP beyond the result of the attempt.
   A bounce needs an inbound path, and there is none; a hard-bouncing address will keep being tried until
   the attempt ceiling stops it and someone looks at the journal.

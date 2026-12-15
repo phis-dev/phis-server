@@ -146,13 +146,29 @@ describe.skipIf(!configured)("Accounting > Taxes routes on the database", () => 
     expect(set.schedule.lastRunAt).not.toBeNull();
   });
 
-  it("notifies the Site's enabled Admins and Managers of Core's accounting ladder of a run's proposals, once each, no other Accountant", async () => {
-    const recipients = [people.admin, people.manager].sort((a, b) => a - b);
-    expect(await noticePhisTaxRatesProposed(site.id, { proposed: 2, date: "2026-12-06" })).toBe(2);
-    const { rows } = await pool.query<{ recipient_user_id: number; occasion: string; provider_id: string; flags: number; params: Record<string, unknown> }>(
-      "SELECT recipient_user_id, occasion, provider_id, flags, params FROM phis.notification_outbox WHERE site_id = $1 ORDER BY recipient_user_id", [site.id]);
-    expect(rows).toEqual(recipients.map(userId => ({
-      recipient_user_id: userId, occasion: "tax_rates_proposed", provider_id: "@phis/server/core", flags: 0, params: { proposed: 2, date: "2026-12-06" } })));
+  it("raises Core's notice of proposed rates to the enabled Managers of Core's accounting ladder, and a decision that leaves nothing waiting resolves it", async () => {
+    const waiting = async () => (await pool.query<{ n: number }>(
+      "SELECT COUNT(*)::int AS n FROM phis.tax_rate_changes WHERE site_id = $1 AND state = 'proposed'", [site.id])).rows[0]!.n;
+    const notice = async () => (await pool.query<{ flags: number; params: Record<string, string> }>(
+      "SELECT flags, params FROM phis.thread_notices WHERE site_id = $1 AND provider_id = '@phis/server/core' AND topic = 'tax-rates-proposed'", [site.id])).rows[0];
+    const pending = await waiting();
+    expect(pending).toBeGreaterThan(0);
+    expect(await noticePhisTaxRatesProposed(site.id, { proposed: 2 })).toBe(pending);
+    expect(await notice()).toEqual({ flags: 0, params: { waiting: String(pending) } });
+    // Addressed: the enabled Manager; the Admin only where nobody is one, the Editor and the disabled Manager never.
+    const { rows } = await pool.query<{ recipient_user_id: number; provider_id: string; flags: number }>(
+      "SELECT recipient_user_id, provider_id, flags FROM phis.notification_outbox WHERE site_id = $1 AND occasion = 'staff_notice'", [site.id]);
+    expect(rows).toEqual([{ recipient_user_id: people.manager, provider_id: "@phis/server/core", flags: 0 }]);
+    // A run that proposed nothing new leaves it as it is.
+    expect(await noticePhisTaxRatesProposed(site.id, { proposed: 0 })).toBe(pending);
+    expect((await notice())!.flags).toBe(0);
+    // Deciding the last waiting proposal resolves it.
+    const open = (await pool.query<{ id: string }>("SELECT id::text FROM phis.tax_rate_changes WHERE site_id = $1 AND state = 'proposed'", [site.id])).rows;
+    for (const { id } of open) {
+      expect((await call(confirm, "/x", { method: "POST", body: {}, params: { id } })).status).toBe(200);
+    }
+    expect(await waiting()).toBe(0);
+    expect((await notice())!.flags).toBe(1);
   });
 
   it("pages the live ledger by its cursor, and shows a sale with its reversal", async () => {

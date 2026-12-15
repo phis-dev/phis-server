@@ -288,7 +288,8 @@ Every Add-on exports a server-only manifest, `PhisAddonManifestV1` from `@phis/c
 - `jobs`
 - `schema`: the schema descriptor, or `null` when the Add-on owns no tables, and `migrationVersion`
 - `queries`: the declared query catalog
-- optional `settings`, `roles`, `groups`, `groupWriter`, `occasions`, `products`, `modules`, `media`,
+- optional `settings`, `roles`, `groups`, `groupWriter`, `occasions`, `notices` (with `notices:v1` and
+  `sourceLocale`, see [`notices:v1`](#noticesv1)), `products`, `modules`, `media`,
   `users` (required with `users:v1`, see [`users:v1`](#usersv1)), `billing`, `payments` and `entitlements`
   (`delivers: { reason }` with `entitlements:v1`: it delivers products it does not supply, see
   [`entitlements:v1`](#entitlementsv1))
@@ -1262,6 +1263,7 @@ dispatch, by the job runner, and when its service factory is resolved.
 | `@phis/server/payments:v1` | yes -- [PAYMENTS.md](./PAYMENTS.md) §4 | checkout, capture, refunds, subscriptions |
 | `@phis/server/payment-notifications:v1` | yes -- [PAYMENTS.md](./PAYMENTS.md) §7 and [External hooks](#external-hooks) | a Provider's notifications, in a bound hook |
 | `@phis/server/notifications:v1` | yes -- [`notifications:v1`](#notificationsv1) | writing to a person; Core addresses and sends |
+| `@phis/server/notices:v1` | yes -- [`notices:v1`](#noticesv1) | telling the Add-on's own staff, by a declared topic, that something needs a person |
 | `@phis/server/events:v1` | yes -- [Events an Add-on emits](#events-an-add-on-emits) | announcing the Add-on's own events to the Site's Add-ons |
 | `@phis/server/entitlements:v1` | yes -- [`entitlements:v1`](#entitlementsv1) | who holds which product, from when until when |
 | `@phis/server/products:v1` | yes -- [`products:v1`](#productsv1) | the Site's product directory |
@@ -1872,6 +1874,9 @@ recorded, never by walking.
 
 `list` and `markRead` are the two an actorless Add-on is refused, because both are questions about
 somebody's own inbox.
+
+A notice (`PhisThreadKind.Notice`) is out of reach with and without an actor, its sender's included, and
+`create` refuses the kind: notices are raised through [`notices:v1`](#noticesv1).
 
 What is withheld either way: an `Internal` message never reaches an Add-on, and a `Confidential` one
 arrives with its text removed and its flag set, so an interface can say why there is nothing to show --
@@ -2903,6 +2908,40 @@ a request with no actor may change nothing.
 An occasion is rendered from the manifest installed at the moment of sending, so a reconciled manifest
 speaks with its current words, an occasion that was withdrawn settles the row without sending, and an
 Add-on that is disabled keeps its message owed until it is enabled again.
+
+### `notices:v1`
+
+`raise({ topic, key?, params })`, `resolve({ topic, key?, params? })` and `listOpen()`
+(`PhisNoticesCapabilityV1`, `@phis/contracts/notices`): telling the Add-on's own staff that something on the
+Site needs a person -- one thread per topic and key (`PhisThreadKind.Notice`, [design/THREADS.md](./design/THREADS.md)
+"Notices"). Works with and without an actor; an unverified hook is refused `raise` and `resolve`.
+
+**Declared, not composed.** The manifest's `notices` declares each topic: `name`, `severity`
+(`info` | `warning` | `error`), `audience`, `subject`, `lines`, `resolved` and `parameters` (`text` |
+`path`), the words source texts in `sourceLocale`. The audience is on the Add-on's own ladder only -- `{ level }`
+a level its `levels` offers, `{ duty }` one of its `duties`, or `{ admins: true }` (the one audience of an
+Add-on without a ladder) -- and the call names nobody. `validatePhisAddonManifestAccess` reads the topics
+strictly at install and reconcile (`readPhisAddonNotices`: at most 32, every parameter a line names
+declared, `%n` matching) and requires `notices:v1` in `requiredCoreCapabilities` and `sourceLocale` beside
+them; the digest seals them, so the audience cannot widen under a running Site.
+
+**The call.** `raise` takes the values the subject and lines name, `resolve` those the resolved lines
+name; any other declared one may be given, an undeclared one is refused, each a string of at most 500
+characters, a `path` a Site-relative path. A key matches `PHIS_NOTICE_KEY_PATTERN`; absent or null is no key.
+`raise` opens the thread, counts a repeat of an open one (no message, no unread, no mail) or reopens a
+resolved one; it answers the notice's state (`PhisNoticeState`: topic, key, severity, flags `Resolved`,
+occurrences since it was (re)opened, first and last raise, last resolve). `resolve` writes the resolved
+lines, flags it `Resolved` and archives the thread, and answers `null` where none is open for the topic
+and key -- safe to repeat. `listOpen` answers this Add-on's open notices on the Site, so a job resolves only
+what it raised. A raise beyond 50 unresolved notices of the Add-on or 20 keys of one topic throws and is
+logged (`notice.refused`); raise once per run and cause, not once per record.
+
+**What Core does.** Who is addressed is read whenever the thread is read: Staff whose standing on the
+Add-on's ladder meets the audience, while the ladder counts on the Site, and the Site's Admins where nobody
+does; the Admin may always open one. Core mails the audience (`staff_notice`) on opening and reopening a
+Warning or an Error, a reopening at most once a day, and on resolving where the opening was mailed. The
+Add-on never learns who was addressed, whether the fallback applied, or what staff replied -- the thread is
+out of `threads:v1`'s reach. Core raises notices of its own under `@phis/server/core` the same way.
 
 ### Areas and levels
 

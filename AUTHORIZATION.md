@@ -349,8 +349,8 @@ member picker (`GET /api/site/members`), which an Add-on's ladder at Editor or w
   `requireSiteAccountingSettingsApiContext`). Below Manager it opens nothing yet. Reading those Settings is
   Settings too. Refused as an Add-on's ladder requirement is: `403 { error: "Not permitted." }`. The order and
   schedule of the rate sources (`/api/site/settings/taxes/sources/*`) are Accounting settings as well. The
-  notice of a rate source's proposals (`tax_rates_proposed`) goes to the Admin and this ladder's Managers, not
-  to every Accountant (TAXES.md section 3.1).
+  notice of a rate source's proposals (Core's notice `tax-rates-proposed`) is addressed to this ladder's
+  Managers, not to every Accountant, and to the Admins only where nobody is one (TAXES.md section 3.1).
 
 A Core ladder states the Area role it needs (`PHI_CORE_LADDER_ROLES`; `@phis/server/core:accounting`: the
 Accountant), and a level on it is granted only where that role is held (owner, 2026-12-09): to a person
