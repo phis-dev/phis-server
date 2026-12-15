@@ -514,7 +514,7 @@ Commit the repository.
 ## 7. Install, build and run the Site
 
 ```sh
-phis update acme --path /srv/phis/sites/acme
+sudo -u phis phis update acme --path /srv/phis/sites/acme
 ```
 
 `update` reconciles the scaffold, runs the Site's package manager (install, `typecheck`, `build`),
@@ -536,7 +536,10 @@ doubles the size of `.next/static` on disk (17 MB of scripts and styles came to 
 `/srv/phis/sites/acme/static-pool/`, which the web server snippets of step 8 serve `/_next/static/` from,
 and keeps the files of the newest three releases and of every release an instance runs there
 ([CLI.md](./CLI.md#phis-site-static-synclist)). The build runs with the Site's Server Actions key,
-`config/next-server-actions-key`, which `update` makes the first time.
+`config/next-server-actions-key`, which `update` makes the first time. Next writes that key into the build
+(`.next/server/server-reference-manifest.json`), so `update` leaves every directory of the release `0750`
+(its `.next/cache` `0700`) for the Site's account and group, and the Site's `.next` the same; the web server
+reads nothing there. `update` runs as the Site's account, as here: it refuses root.
 
 The release holds no copy of `config/site-runtime.json` and never the Site's key, which reaches the
 running release only as its unit's credential. Its
@@ -750,7 +753,7 @@ A Site Module is a package the Site build includes.
 
 ```sh
 phis module add --site acme --package @phis/marketplace --spec 0.1.0 --path /srv/phis/sites/acme
-phis update acme --path /srv/phis/sites/acme
+sudo -u phis phis update acme --path /srv/phis/sites/acme
 ```
 
 `module add` records the Module in `config/phis-modules.json`, adds the dependency when `--spec` is
@@ -823,7 +826,7 @@ From source, restart the server instances one by one (`phis instance drain` firs
 ### Site
 
 ```sh
-phis update acme --path /srv/phis/sites/acme
+sudo -u phis phis update acme --path /srv/phis/sites/acme
 ```
 
 `update` runs `reconcile` first, which:

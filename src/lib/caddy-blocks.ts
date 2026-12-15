@@ -37,6 +37,14 @@ export type PhiCaddySiteInput = {
    * every few seconds and sends nothing to an upstream that answers otherwise.
    */
   healthUri?: string | null;
+  /**
+   * `lb_try_duration`: how long Caddy keeps choosing another upstream for a request whose upstream it could
+   * not reach (dial errors, for every method; nothing was sent), so an instance that stops or restarts
+   * loses no request while another one answers.
+   */
+  tryDuration?: string | null;
+  /** A path answered only to this host (403 to everyone else), with the comment that says why. */
+  localOnly?: { path: string; note: readonly string[] } | null;
 };
 
 /**
@@ -54,10 +62,21 @@ export function renderCaddySiteBlock(input: PhiCaddySiteInput) {
   if (input.maxBodySize) {
     lines.push("\trequest_body {", `\t\tmax_size ${input.maxBodySize}`, "\t}");
   }
+  if (input.localOnly) {
+    lines.push(
+      ...input.localOnly.note.map((line) => `\t# ${line}`),
+      "\t@phis_local_only {",
+      `\t\tpath ${input.localOnly.path}`,
+      "\t\tnot remote_ip 127.0.0.1 ::1",
+      "\t}",
+    );
+  }
   const proxy = [
+    ...(input.localOnly ? ["respond @phis_local_only 403"] : []),
     ...(input.compress ? ["encode zstd gzip"] : []),
     `reverse_proxy ${input.upstreams.join(" ")} {`,
     "\tlb_policy round_robin",
+    ...(input.tryDuration ? [`\tlb_try_duration ${input.tryDuration}`] : []),
     ...(input.healthUri ? [`\thealth_uri ${input.healthUri}`, "\thealth_interval 5s", "\thealth_status 2xx"] : []),
     ...(input.compress ? ["\theader_up -Accept-Encoding"] : []),
     "\ttransport http {",

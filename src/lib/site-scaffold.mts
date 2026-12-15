@@ -1,6 +1,6 @@
 import { createHash } from "node:crypto";
 import { spawn } from "node:child_process";
-import { access, chmod, chown, cp, mkdir, readFile, readdir, rename, rm, rmdir, stat, symlink, unlink, writeFile } from "node:fs/promises";
+import { access, chmod, chown, cp, lstat, mkdir, readFile, readdir, rename, rm, rmdir, stat, symlink, unlink, writeFile } from "node:fs/promises";
 import path from "node:path";
 
 import { PHI_CMS_AREA_KEYS, type PhiCmsAreaKey } from "@phis/contracts/cms";
@@ -888,8 +888,52 @@ async function findStandaloneAppDirectory(siteRoot: string, standaloneRoot: stri
   throw new Error("Production build did not emit server.js under .next/standalone.");
 }
 
+/**
+ * Closes a release, and the Site's build output, to everyone but the Site's account and its group.
+ *
+ * Next writes the Site's Server Actions key into every build: `.next/server/server-reference-manifest.json`
+ * (`encryptionKey`), which the release carries, and `.next/cache/.rscinfo` in the Site's build output (where
+ * a release's server, too, keeps the cache it writes). Whoever reads either forges the encrypted arguments
+ * of every Server Action of the Site. So every directory of the release is 0750 and its `.next/cache`
+ * 0700 (made here, so the server never creates one with its umask), owned by the account that built it
+ * (the Site's: `phis update` refuses root) with that account's own group, which no setgid directory above
+ * decides; the Site's `.next` is 0750 and its `.next/cache` 0700 the same way. `.next/static` and `public`
+ * keep their modes -- what is in them is public -- but the web server reads neither here: it serves
+ * `/_next/static/` from the static pool and proxies the rest, so its account needs no access to a release
+ * and must not be in that group. POSIX modes only; Windows has none of these.
+ */
+async function closePhiSiteBuildModes(input: { siteRoot: string; release: string; appDirectory: string }) {
+  if (process.platform === "win32") return;
+  const uid = process.getuid?.();
+  const gid = process.getgid?.();
+  const appRoot = path.join(input.release, input.appDirectory);
+  const open = new Set([path.join(appRoot, ".next", "static"), path.join(appRoot, "public")]);
+  async function close(directory: string, mode: number) {
+    if (uid !== undefined && gid !== undefined) await chown(directory, uid, gid);
+    await chmod(directory, mode);
+  }
+  async function walk(directory: string) {
+    await close(directory, 0o750);
+    for (const entry of await readdir(directory, { withFileTypes: true })) {
+      const full = path.join(directory, entry.name);
+      if (entry.isDirectory() && !open.has(full)) await walk(full);
+    }
+  }
+  await walk(input.release);
+  const cache = path.join(appRoot, ".next", "cache");
+  await mkdir(cache, { recursive: true, mode: 0o700 });
+  await close(cache, 0o700);
+  const buildOutput = path.join(input.siteRoot, ".next");
+  await close(buildOutput, 0o750);
+  const buildCache = path.join(buildOutput, "cache");
+  if ((await lstat(buildCache).catch(() => null))?.isDirectory()) await close(buildCache, 0o700);
+}
+
 const SITE_RUNTIME_CONFIG = "site-runtime.json";
-/** The Site's Server Actions key (`phis update`, src/cli/site-instances.mts); like the transport key, never in a release. */
+/**
+ * The Site's Server Actions key file (`phis update`, src/cli/site-instances.mts), left out of a release like
+ * the transport key. The key itself is in every build's server manifest (`closePhiSiteBuildModes`).
+ */
 const SERVER_ACTIONS_KEY = "next-server-actions-key";
 /** What Next's file tracer copies out of `config/` and a release leaves out, by name. */
 const RELEASE_EXCLUDED_CONFIG = new Set([SITE_RUNTIME_CONFIG, PHIS_SITE_CREDENTIAL_NAME, SERVER_ACTIONS_KEY]);
@@ -921,7 +965,9 @@ export async function buildPhiSiteReleaseArtifact(root: string): Promise<PhiSite
   const target = path.join(releasesRoot, releaseId);
   const staging = path.join(releasesRoot, `.staging-${releaseId}`);
   const stagingApp = path.join(staging, appDirectory);
-  await mkdir(staging, { recursive: true });
+  await mkdir(releasesRoot, { recursive: true });
+  // Closed from the start; `closePhiSiteBuildModes` opens it to the Site's group once it is complete.
+  await mkdir(staging, { mode: 0o700 });
   await cp(standaloneRoot, staging, {
     recursive: true,
     force: false,
@@ -965,6 +1011,7 @@ export async function buildPhiSiteReleaseArtifact(root: string): Promise<PhiSite
     // The Site reads its release from the directory it runs in (`/api/site/ready`), the nested one here.
     await symlink(path.relative(stagingApp, path.join(staging, "release.json")), path.join(stagingApp, "release.json"));
   }
+  await closePhiSiteBuildModes({ siteRoot: resolvedRoot, release: staging, appDirectory });
   await rename(staging, target);
   return { releaseId, path: target, buildId, appDirectory };
 }

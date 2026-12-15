@@ -189,8 +189,9 @@ closed the same way, the Site roots and npm's cache stay readable and become wri
 `phis` commands on a stage therefore run from an elevated prompt. `phis stage remove` stops and uninstalls it. `phis.cmd` is the `phis` wrapper for Windows, and
 `windows/phis-cli.cmd` the installed command that defaults `PHIS_ROOT` to the `prod` stage, as
 `debian/phis-cli` does. Linux-only for now, and refused on Windows with a message saying so: `phis proxy
-config --write`, `phis proxy tls`, `phis cdn`'s `--write`, `--local-db`/`--local`, and the media
-ownership check.
+config --write`, `phis proxy tls`, `phis cdn`'s `--write`, `--local-db`/`--local`, the media
+ownership check, and `phis update` and `phis site static sync`, which lock a Site's static pool with
+`flock(1)`.
 
 `src/instrumentation.ts` starts the instance heartbeat into `phis.server_instances` and, in production,
 refuses to start without a valid `NEXT_SERVER_ACTIONS_ENCRYPTION_KEY`.

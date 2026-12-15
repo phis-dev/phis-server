@@ -572,6 +572,43 @@ describe("site scaffold", () => {
   });
 });
 
+/*
+ * Next writes the Site's Server Actions key into the build's server manifest and its cache's .rscinfo, so
+ * the release, and the build output beside the Site, are closed to everyone but the Site's account and group.
+ */
+describe.runIf(CAN_LINK_FILES && process.platform !== "win32")("a release's modes", () => {
+  it("closes every directory of the release but its public files, its cache to the account alone, and the build output", async () => {
+    const workspace = await scaffoldRoot();
+    const root = path.join(workspace, "sites", "acme");
+    await reconcilePhiSiteScaffold(root, context, "init");
+    await fakeStandaloneBuild(root, "sites/acme");
+    const app = path.join(root, ".next/standalone/sites/acme");
+    await mkdir(path.join(app, ".next/server"), { recursive: true, mode: 0o755 });
+    await writeFile(path.join(app, ".next/server/server-reference-manifest.json"), '{"encryptionKey":"k"}');
+    await mkdir(path.join(root, "public/images"), { recursive: true, mode: 0o755 });
+    await writeFile(path.join(root, "public/images/logo.svg"), "<svg/>");
+    await mkdir(path.join(root, ".next/cache"), { recursive: true, mode: 0o755 });
+    await writeFile(path.join(root, ".next/cache/.rscinfo"), '{"encryption.key":"k"}');
+
+    const release = await buildPhiSiteReleaseArtifact(root);
+    const mode = async (relative: string) => (await stat(path.join(release.path, relative))).mode & 0o777;
+
+    for (const directory of ["", "sites", "sites/acme", "sites/acme/.next", "sites/acme/.next/server", "sites/acme/config", "node_modules"]) {
+      expect(await mode(directory), directory).toBe(0o750);
+      expect((await stat(path.join(release.path, directory))).gid, directory).toBe(process.getgid!());
+    }
+    // Where the release's server writes its cache: made here, the account's alone.
+    expect(await mode("sites/acme/.next/cache")).toBe(0o700);
+    // What is public anyway keeps its modes.
+    for (const directory of ["sites/acme/.next/static", "sites/acme/.next/static/chunks", "sites/acme/public", "sites/acme/public/images"]) {
+      expect(await mode(directory) & 0o005, directory).toBe(0o005);
+    }
+    // The Site's own build output, where the build cache holds .rscinfo.
+    expect((await stat(path.join(root, ".next"))).mode & 0o777).toBe(0o750);
+    expect((await stat(path.join(root, ".next/cache"))).mode & 0o777).toBe(0o700);
+  });
+});
+
 /** What `next build` leaves for the release step, with the runtime config the file tracer copies in. */
 async function fakeStandaloneBuild(root: string, appDirectory: string) {
   const app = path.join(root, ".next/standalone", appDirectory);

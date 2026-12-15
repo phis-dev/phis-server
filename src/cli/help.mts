@@ -70,6 +70,7 @@ export const PHIS_COMMAND_HOSTS: Record<string, { host: PhisCommandHost; role: P
   "site config runtime": { host: "core", role: "operator" },
   "site static sync": { host: "site", role: "operator" },
   "site static list": { host: "site", role: "operator" },
+  "site actions-key rotate": { host: "site", role: "operator" },
   "site drain": { host: "site", role: "operator" },
   "site undrain": { host: "site", role: "operator" },
   "init": { host: "site", role: "site" },

@@ -155,14 +155,21 @@ export function hasSiteSourceOverride(
   return Boolean(override?.host?.trim() || override?.port || override?.path?.trim());
 }
 
+/**
+ * The Site's source directory from the configuration alone: what the commands that run on the Site's host
+ * without the database (`phis site static`, `phis site actions-key`) need of the Site.
+ */
+export function resolveSiteSourcePath(site: Pick<SiteDeploymentRecord, "key">, settings?: SiteDeploymentSettings) {
+  return resolveSiteOverride(site as SiteDeploymentRecord, settings)?.source?.path?.trim()
+    || `${normalizePathRoot(settings?.sourcePathRoot, PHIS_DEFAULT_SITE_SOURCE_ROOT)}/${site.key}`;
+}
+
 export function resolveSiteSource(
   site: SiteDeploymentRecord,
   settings?: SiteDeploymentSettings,
 ): SiteLocation {
   const override = resolveSiteOverride(site, settings)?.source;
-  const path =
-    override?.path?.trim() ||
-    `${normalizePathRoot(settings?.sourcePathRoot, PHIS_DEFAULT_SITE_SOURCE_ROOT)}/${site.key}`;
+  const path = resolveSiteSourcePath(site, settings);
   const port =
     override?.port && Number.isInteger(override.port) && override.port > 0
       ? override.port
@@ -177,6 +184,10 @@ export function resolveSiteSource(
   };
 }
 
+function defaultInstancePath(site: Pick<SiteDeploymentRecord, "key">, settings?: SiteDeploymentSettings) {
+  return `${normalizePathRoot(settings?.instancePathRoot, PHIS_DEFAULT_SITE_INSTANCE_ROOT)}/${site.key}`;
+}
+
 function buildDefaultInstance(site: SiteDeploymentRecord, settings?: SiteDeploymentSettings): SiteLocation {
   const portBase =
     settings?.basePort && Number.isInteger(settings.basePort) && settings.basePort > 0
@@ -185,7 +196,7 @@ function buildDefaultInstance(site: SiteDeploymentRecord, settings?: SiteDeploym
   return {
     host: DEFAULT_LOCAL_HOST,
     port: portBase + site.id,
-    path: `${normalizePathRoot(settings?.instancePathRoot, PHIS_DEFAULT_SITE_INSTANCE_ROOT)}/${site.key}`,
+    path: defaultInstancePath(site, settings),
   };
 }
 
@@ -214,6 +225,22 @@ export function resolveSiteInstances(
 
 function isLocalHost(host: string) {
   return ["localhost", "127.0.0.1", "::1", "[::1]"].includes(host.trim().toLowerCase());
+}
+
+/**
+ * The paths of the Site's instances on this host, from the configuration alone (no port, no Site row): the
+ * links whose targets are the releases running here. The numbered ones beside them (`<path>@<n>`) are found
+ * on disk (site-static-pool.mts).
+ */
+export function resolveSiteLocalInstancePaths(site: Pick<SiteDeploymentRecord, "key">, settings?: SiteDeploymentSettings) {
+  const overrideInstances = resolveSiteOverride(site as SiteDeploymentRecord, settings)?.instances;
+  const instances = overrideInstances && overrideInstances.length > 0
+    ? overrideInstances.map((instance) => ({
+      host: normalizeHost(instance.host ?? DEFAULT_LOCAL_HOST),
+      path: instance.path?.trim() || defaultInstancePath(site, settings),
+    }))
+    : [{ host: DEFAULT_LOCAL_HOST, path: defaultInstancePath(site, settings) }];
+  return instances.filter((instance) => isLocalHost(instance.host)).map((instance) => instance.path);
 }
 
 export function resolvePrimaryInstance(
@@ -259,16 +286,20 @@ export function resolveSiteLocalInstances(
  * The directory under `/run` that systemd gives a Site's instance (`RuntimeDirectory=`), where
  * `phis site drain` leaves the file the Site's readiness reads. systemd removes it when the instance
  * stops, so a restart is never drained.
+ *
+ * Instance n's is `phis-site-<key>@<n>`, as its unit is `phis-site-<key>@<n>`. A site key holds letters,
+ * digits and `-` but never `@`, so the name cannot be another Site's: with `-<n>`, instance 2 of `shop`
+ * and the single unit of a Site keyed `shop-2` shared `/run/phis-site-shop-2`.
  */
 export function resolveSiteRuntimeDirectoryName(siteKey: string, instance?: number) {
-  return instance === undefined ? `phis-site-${siteKey}` : `phis-site-${siteKey}-${instance}`;
+  return instance === undefined ? `phis-site-${siteKey}` : `phis-site-${siteKey}@${instance}`;
 }
 
 /** Where a Site's static pool lies (site-static-pool.mts): `<sites.staticPoolPathRoot>/<key>`, else in its source. */
-export function resolveSiteStaticPool(site: Pick<SiteDeploymentRecord, "key" | "id">, settings?: SiteDeploymentSettings) {
+export function resolveSiteStaticPool(site: Pick<SiteDeploymentRecord, "key">, settings?: SiteDeploymentSettings) {
   const root = settings?.staticPoolPathRoot?.trim();
   if (root) return `${normalizePathRoot(root, root)}/${site.key}`;
-  return `${resolveSiteSource(site as SiteDeploymentRecord, settings).path.replace(/\/+$/, "")}/${PHIS_SITE_STATIC_POOL_DIRECTORY}`;
+  return `${resolveSiteSourcePath(site, settings).replace(/\/+$/, "")}/${PHIS_SITE_STATIC_POOL_DIRECTORY}`;
 }
 
 /** `sites.staticPoolReleases`, read strictly: a value of another type or out of bounds is an error, not the default. */
@@ -347,6 +378,20 @@ const COMPRESSED_TYPES = [
   "application/manifest+json",
   "application/xml",
   "image/svg+xml",
+];
+
+/**
+ * Why the web server answers the Site's readiness (`PHIS_SITE_READY_PATH`) only to this host, said once
+ * for all three templates. The route names the instance and the release it runs, and says when it is
+ * drained; nobody outside needs that. Whatever takes decisions on it asks the instance itself, never the
+ * public name: Apache's `mod_proxy_hcheck` and Caddy's `health_uri` probe each backend on its own port,
+ * a rollout script asks `127.0.0.1:<port>`, and nginx does not probe at all. A load balancer in front of
+ * several hosts that has to probe through this web server is let in by adding its address beside the
+ * loopback ones.
+ */
+const READY_ROUTE_NOTE = [
+  "The Site's readiness names its instance and release: answered to this host only, as the balancers probe",
+  "each instance directly. A load balancer that probes through this server: add its address here.",
 ];
 
 /** Next's own `Cache-Control` for its hashed build files, which the web server now sends in its place. */
@@ -544,7 +589,7 @@ Environment=HOSTNAME=127.0.0.1
 Environment=${ports}
 Environment=PHIS_SITE_INSTANCE=%i
 ${renderSystemdServiceCommon(site, settings)}# phis site drain --key ${site.key} --instance <n> leaves its file here; it goes when the instance stops.
-RuntimeDirectory=${resolveSiteRuntimeDirectoryName(site.key)}-%i
+RuntimeDirectory=${resolveSiteRuntimeDirectoryName(site.key)}@%i
 ExecStartPre=/usr/bin/test -n "\${PHIS_SITE_PORT_%i}"
 ExecStart=/usr/bin/env PORT=\${PHIS_SITE_PORT_%i} /usr/bin/node server.js
 ${renderSystemdStopLines()}
@@ -617,6 +662,15 @@ ${buildProxyHeaderLines(connection, [`proxy_set_header Origin http://${servers[0
 
   const staticRoot = source ? null : resolveStaticSource(site, settings, options)?.directory ?? null;
   const location = `${staticRoot ? renderNginxStaticLocation(staticRoot) : ""}
+${READY_ROUTE_NOTE.map((line) => `  # ${line}`).join("\n")}
+  location = ${PHIS_SITE_READY_PATH} {
+    allow 127.0.0.1;
+    allow ::1;
+    deny all;
+    proxy_pass http://${name};
+${buildProxyHeaderLines(connection)}
+  }
+
   location / {
     proxy_pass http://${name};
 ${buildProxyHeaderLines(connection)}
@@ -714,6 +768,11 @@ function renderApacheSiteBody(site: SiteDeploymentRecord, targets: readonly stri
   </IfModule>
   RequestHeader unset Accept-Encoding "expr=%{REQUEST_URI} !~ m#^/_next/static/#"
 ${staticBlock}
+${READY_ROUTE_NOTE.map((line) => `  # ${line}`).join("\n")}
+  <Location "${PHIS_SITE_READY_PATH}">
+    Require local
+  </Location>
+
   ProxyPreserveHost On
 ${renderApacheProxy(site, targets)}`;
 }
@@ -826,6 +885,9 @@ export function buildCaddyConfig(
     staticCacheControl: STATIC_CACHE_CONTROL,
     // Caddy probes each instance itself and leaves out one that answers 503 (drained, starting).
     healthUri: upstreams.length > 1 ? PHIS_SITE_READY_PATH : null,
+    // A request whose instance refuses the connection (stopping, restarting) goes to the next one for up to 5 s.
+    tryDuration: "5s",
+    localOnly: { path: PHIS_SITE_READY_PATH, note: READY_ROUTE_NOTE },
   });
   return `# A Caddyfile site block: a file of its own in Caddyfile.d beside the one phis proxy writes, which the
 # main Caddyfile imports (/etc/caddy on Debian, %ProgramData%/phis/caddy on Windows).

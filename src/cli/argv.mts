@@ -125,6 +125,7 @@ export const PHIS_COMMAND_FLAGS: Record<string, FlagSpec> = {
   "site config runtime": { key: S },
   "site static sync": { key: S, release: L, path: S },
   "site static list": { key: S },
+  "site actions-key rotate": { key: S, path: S },
   "site drain": { key: S, instance: S },
   "site undrain": { key: S, instance: S },
 

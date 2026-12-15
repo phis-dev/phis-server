@@ -245,10 +245,16 @@ import {
 } from "../db/site-credentials.mts";
 import { readPhisSiteCredentialFile } from "./module-media.mts";
 import {
+  checkPhisSiteStaticPoolBeforeBuild,
   ensurePhisSiteServerActionsKey,
+  findPhisSiteInstancePortClash,
+  findPhisSiteStaticPoolGaps,
+  listPhisOtherSitesPorts,
+  rotatePhisSiteServerActionsKey,
   runPhisSiteDrainCommand,
   runPhisSiteStaticCommand,
   syncPhisSiteStaticPool,
+  type PhisTakenPort,
 } from "./site-instances.mts";
 import { PHI_MEDIA_STORAGE_LIFECYCLE_DAYS } from "../lib/media-storage-policies-core.ts";
 import { restoreFirstPartyAuthPreset } from "../db/auth-preset.mts";
@@ -603,8 +609,12 @@ Usage:
   phis site config runtime --key|-k <site key>
   phis site static sync --key|-k <site key> [--release <release id>]... [--path <site source path>]
                          Adds the releases' build files to the Site's static pool (default: the releases its
-                         instances here run) and keeps the newest sites.staticPoolReleases and the running ones.
+                         instance links here lead to) and keeps the newest sites.staticPoolReleases and the
+                         running ones. Needs no database; as the Site's account, never root.
   phis site static list --key|-k <site key>
+  phis site actions-key rotate --key|-k <site key> [--path <site source path>]
+                         A new Server Actions key in <path>/config/next-server-actions-key, never printed. Takes
+                         effect with the next full rollout: once every instance runs a release built after it.
   phis site drain --key|-k <site key> [--instance <n>]
                          Takes an instance here out of rotation: /api/site/ready answers 503 until it restarts.
   phis site undrain --key|-k <site key> [--instance <n>]
@@ -2857,6 +2867,9 @@ async function runSiteScaffoldCommand(
   const site = await getSiteByKey(siteKeyInput);
   const mergedConfig = readCliMergedConfig();
   const root = getOptionalFlag(flags, "path") ?? resolveSiteSource(site, mergedConfig.sites).path;
+  // Before anything is written or built, what would otherwise stop the update after the build: root, no
+  // flock(1), an instance link of the Site on this host that leads to no release.
+  if (mode === "update") await checkPhisSiteStaticPoolBeforeBuild(site, mergedConfig.sites);
   let runtime: PhiSiteScaffoldRuntime | undefined;
   // Before the scaffold, which writes under sites.sourcePathRoot unless --path names somewhere else.
   const directoryProblems = mode === "init"
@@ -3039,6 +3052,9 @@ async function printSiteConfig(targetInput: string, flags: FlagMap, json: boolea
     instances,
     tls,
   });
+  if ((target === "nginx" || target === "apache" || target === "caddy") && !useSource) {
+    await warnSiteStaticPoolGaps(site, siteSettings);
+  }
 
   if (json) {
     if (target === "runtime") {
@@ -3058,20 +3074,43 @@ async function printSiteConfig(targetInput: string, flags: FlagMap, json: boolea
 }
 
 /**
- * `--instances`: the numbered instances' ports (`resolveSiteLocalInstances`) must not be another Site's
- * port on this stage. A Site whose ports lie closer than that sets its instances' ports itself
- * (`phis site config add`).
+ * `--instances`: the numbered instances' ports (`resolveSiteLocalInstances`) must not be taken on this
+ * host -- by another Site's instance, its numbered ones included, or by Core: this stage's port and every
+ * other stage's under the stages root (`PORT` of its `.env`). A Site whose ports lie closer than that sets
+ * its instances' ports itself (`phis site config add`).
  */
 async function refuseSiteInstancePortClash(site: SiteDeploymentRecord, settings: SiteDeploymentSettings | undefined, count: number) {
-  const ports = new Map(resolveSiteLocalInstances(site, settings, count).map((instance) => [instance.port, instance.number]));
-  for (const other of await listSites()) {
-    if (other.key === site.key) continue;
-    for (const instance of resolveSiteInstances(other, settings)) {
-      const number = instance.port === null ? undefined : ports.get(instance.port);
-      if (number !== undefined) {
-        throw new Error(`Instance ${number} of ${site.key} would listen on ${instance.port}, the port of Site ${other.key}.`);
-      }
+  const stage = resolvePhiStageName(configRoot);
+  const stageRoots = [...new Set([
+    path.resolve(configRoot),
+    ...listPhiOtherStages(stage ?? "").map((name) => path.resolve(PHI_STAGES_ROOT, name)),
+  ])];
+  const taken: PhisTakenPort[] = [
+    ...await listPhisOtherSitesPorts(site, await listSites(), settings),
+    ...stageRoots.flatMap((root) => readPhiStagePorts(root).map((port) => ({ port, owner: `Core (${root})` }))),
+  ];
+  const clash = findPhisSiteInstancePortClash(site, resolveSiteLocalInstances(site, settings, count), taken);
+  if (clash) throw new Error(clash);
+}
+
+/**
+ * `site config nginx|apache|caddy` serve `/_next/static/` from the static pool, so a release an instance on
+ * this host runs that the pool does not hold would lose its build files at the next reload. Warned on
+ * stderr, not refused: the snippet is printed, not installed, and the pool may well be filled
+ * (`phis site static sync`, the first step of setting it up) between writing it and reloading the web
+ * server; refusing would also keep the snippet from a host that only renders it. stdout stays the snippet.
+ */
+async function warnSiteStaticPoolGaps(site: SiteDeploymentRecord, settings: SiteDeploymentSettings | undefined) {
+  try {
+    const gaps = await findPhisSiteStaticPoolGaps(site, settings);
+    if (gaps.missing.length > 0) {
+      console.warn(
+        `Warning: the static pool ${gaps.pool} holds no files of ${gaps.missing.join(", ")}, which an instance of ${site.key} `
+          + `here runs; its /_next/static/ answers 404 from this configuration. Run phis site static sync --key ${site.key} first.`,
+      );
     }
+  } catch (error) {
+    console.warn(`Warning: could not compare the running releases of ${site.key} with its static pool: ${(error as Error).message}`);
   }
 }
 
@@ -4125,12 +4164,24 @@ async function main() {
   }
 
   if (group === "site" && command === "static") {
-    const site = await getSiteByKey(getRequiredFlag(flags, "key"));
+    // From the configuration alone: the Site's host has no database.
     await runPhisSiteStaticCommand({
       action: remaining[0]?.trim().toLowerCase(),
-      site,
+      siteKey: getRequiredFlag(flags, "key"),
       settings: readCliMergedConfig().sites,
       releases: parsed.lists.get("release") ?? [],
+      sourcePath: getOptionalFlag(flags, "path"),
+      json,
+      printJson,
+    });
+    return;
+  }
+
+  if (group === "site" && command === "actions-key") {
+    if (remaining[0]?.trim().toLowerCase() !== "rotate") throw new Error("Unsupported site actions-key command; use rotate.");
+    rotatePhisSiteServerActionsKey({
+      siteKey: getRequiredFlag(flags, "key"),
+      settings: readCliMergedConfig().sites,
       sourcePath: getOptionalFlag(flags, "path"),
       json,
       printJson,

@@ -1,3 +1,5 @@
+import { spawn, spawnSync } from "node:child_process";
+import { createHash } from "node:crypto";
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import os from "node:os";
 import path from "node:path";
@@ -6,9 +8,14 @@ import { afterEach, beforeEach, describe, expect, it } from "vitest";
 
 import {
   addReleaseToSiteStaticPool,
+  assertSiteStaticPoolWriter,
+  placeSiteStaticPoolFile,
   pruneSiteStaticPool,
+  readReleaseAppDirectory,
+  readSiteRunningReleaseDirectories,
   readSiteRunningReleases,
   readSiteStaticPoolManifests,
+  withSiteStaticPoolLock,
 } from "./site-static-pool.mts";
 
 /** The static pool of one Site: releases' build files side by side, and only what a kept release names. */
@@ -113,6 +120,86 @@ describe("a Site's static pool", () => {
 
     expect(await readSiteRunningReleases([path.join(instances, "acme")])).toEqual(["2026-12-05-old", "2026-12-06-new"]);
     expect(await readSiteRunningReleases([path.join(root, "nowhere/acme")])).toEqual([]);
+  });
+
+  it("takes the pool's flock while it works, which another holder of <pool>/.lock waits for", async () => {
+    // What a rollout script's `flock -n <pool>/.lock` sees while phis works on the pool, and after.
+    const tryLock = () => spawnSync("flock", ["--nonblock", path.join(pool, ".lock"), "true"]).status;
+    const seen = await withSiteStaticPoolLock(pool, async () => tryLock());
+    expect(seen).toBe(1);
+    expect(tryLock()).toBe(0);
+    // A failing work releases the lock as well.
+    await expect(withSiteStaticPoolLock(pool, async () => { throw new Error("work failed"); })).rejects.toThrow(/work failed/u);
+    expect(tryLock()).toBe(0);
+  });
+
+  it("waits for another holder of the lock before it works", async () => {
+    mkdirSync(pool, { recursive: true });
+    const other = spawn("flock", [path.join(pool, ".lock"), "/bin/sh", "-c", "echo held && sleep 0.4"], { stdio: ["ignore", "pipe", "ignore"] });
+    await new Promise<void>((resolve) => other.stdout.once("data", () => resolve()));
+    const exited = new Promise<number>((resolve) => other.once("exit", () => resolve(Date.now())));
+    const started = await withSiteStaticPoolLock(pool, async () => Date.now());
+    expect(started).toBeGreaterThanOrEqual(await exited - 50);
+  });
+
+  it("is written by the Site's account, never root", () => {
+    expect(() => assertSiteStaticPoolWriter(pool, 0)).toThrow(/Not as root/u);
+    expect(() => assertSiteStaticPoolWriter(pool, 1000)).not.toThrow();
+  });
+
+  it("accepts a file that appeared meanwhile only with the same bytes", async () => {
+    const source = path.join(root, "source.js");
+    writeFileSync(source, "same");
+    const sha256 = createHash("sha256").update("same").digest("hex");
+    mkdirSync(path.dirname(pooled("chunks/raced.js")), { recursive: true });
+
+    writeFileSync(pooled("chunks/raced.js"), "same");
+    await placeSiteStaticPoolFile(source, pooled("chunks/raced.js"), sha256, "chunks/raced.js");
+
+    writeFileSync(pooled("chunks/other.js"), "different");
+    await expect(placeSiteStaticPoolFile(source, pooled("chunks/other.js"), sha256, "chunks/other.js"))
+      .rejects.toThrow(/appeared .* with other bytes/u);
+    expect(readFileSync(pooled("chunks/other.js"), "utf8")).toBe("different");
+  });
+
+  it("reads appDirectory strictly: a relative path below the release, or nothing", async () => {
+    expect(readReleaseAppDirectory("", "r.json")).toBe("");
+    expect(readReleaseAppDirectory("sites/acme", "r.json")).toBe(path.join("sites", "acme"));
+    for (const wrong of ["../outside", "sites/../..", "/abs", "C:\\abs", "sites//acme", "./acme", 3, null, undefined]) {
+      expect(() => readReleaseAppDirectory(wrong, "r.json"), String(wrong)).toThrow(/appDirectory/u);
+    }
+    const directory = release("2026-12-08-escape", { "a.js": "a" });
+    writeFileSync(path.join(directory, "release.json"), JSON.stringify({ releaseId: "2026-12-08-escape", buildId: "b", appDirectory: "../../.." }));
+    await expect(addReleaseToSiteStaticPool({ pool, release: directory })).rejects.toThrow(/without "\.\."/u);
+  });
+
+  it("names an instance link that leads nowhere, or to no release, and what to do", async () => {
+    const instances = path.join(root, "instances");
+    mkdirSync(instances);
+    symlinkSync(path.join(root, "sites/acme/.phis/releases/gone"), path.join(instances, "acme@2"));
+    await expect(readSiteRunningReleases([path.join(instances, "acme")]))
+      .rejects.toThrow(/acme@2 \(a link to .*gone\) leads nowhere\. Point it at a release/u);
+
+    rmSync(path.join(instances, "acme@2"));
+    mkdirSync(path.join(instances, "acme"));
+    await expect(readSiteRunningReleases([path.join(instances, "acme")])).rejects.toThrow(/acme holds no release\.json/u);
+  });
+
+  it("gives the directories the instance links lead to, wherever they lie", async () => {
+    const instances = path.join(root, "instances");
+    mkdirSync(instances);
+    const elsewhere = path.join(root, "elsewhere");
+    mkdirSync(elsewhere);
+    const directory = release("2026-12-09-moved", { "a.js": "a" });
+    const moved = path.join(elsewhere, "2026-12-09-moved");
+    symlinkSync(directory, moved);
+    symlinkSync(moved, path.join(instances, "acme@1"));
+    symlinkSync(directory, path.join(instances, "acme@2"));
+    expect(await readSiteRunningReleaseDirectories([path.join(instances, "acme")])).toEqual([{
+      releaseId: "2026-12-09-moved",
+      directory,
+      instancePaths: [path.join(instances, "acme@1"), path.join(instances, "acme@2")],
+    }]);
   });
 
   it("refuses a release id that would leave the pool", async () => {

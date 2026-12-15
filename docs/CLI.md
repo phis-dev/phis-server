@@ -169,7 +169,7 @@ the operator's. `phis <command> --help` prints the command's usage, its host and
 <!-- commands-by-host:start -->
 **core** (185): `config`, `config paths`, `config validate`, `config init-keys`, `setup enable`, `setup disable`, `setup status`, `install`, `schema check`, `schema apply`, `schema drop`, `db drop`, `stage remove`, `db bootstrap`, `site list`, `site add`, `site set`, `site enable`, `site disable`, `site del`, `site locale add` (site), `site locale del` (site), `site member add` (site), `site role set` (site), `site export` (site), `site import` (site), `area show` (site), `area modules` (site), `area set` (site), `area revert` (site), `theme use` (site), `site admin` (site), `site user`, `user delete` (site), `site credential issue`, `site credential rotate`, `site credential revoke`, `site credential list`, `site credential add`, `site config set source`, `site config add`, `site config del`, `site config systemd`, `site config docker-compose`, `site config runtime`, `addon list`, `addon check`, `addon install`, `addon upgrade`, `addon migrate`, `addon enable`, `addon disable`, `addon reconcile`, `addon remove`, `addon purge`, `addon forget`, `addon site`, `addon config` (site), `grant show` (site), `grant set` (site), `grant remove` (site), `grant team` (site), `addon owner`, `addon storage`, `addon job`, `addon jobs`, `addon commands`, `addon command`, `addon users`, `mail drain`, `email test`, `storage list`, `storage add`, `storage set`, `storage use`, `storage disable`, `storage enable`, `storage del`, `storage cors`, `storage probe`, `cdn attach`, `cdn detach`, `cdn publish`, `cdn list`, `cdn withdraw`, `cdn check`, `cdn access`, `cdn grants`, `payment profile list`, `payment profile add`, `payment profile set`, `payment profile probe`, `payment profile enable`, `payment profile retire`, `product list` (site), `product show` (site), `product release`, `product lock`, `product unlock`, `product withdraw`, `product deliverer release`, `billing source list`, `billing source allow`, `billing source deny`, `billing series list`, `billing series preview`, `billing series add`, `billing series edit`, `billing series close`, `billing documents list`, `billing documents retry`, `tax profile list`, `tax profile add`, `tax profile set`, `tax profile probe`, `tax profile enable`, `tax profile disable`, `tax profile retire`, `tax profile grant`, `tax profile revoke`, `tax registrations list`, `tax registrations add`, `tax registrations end`, `tax rates list`, `tax rates propose`, `tax rates changes`, `tax rates confirm`, `tax rates reject`, `tax rates import`, `tax sources list`, `tax sources add`, `tax sources remove`, `tax sources order`, `tax sources probe`, `tax sources sync`, `tax sources schedule`, `tax journal`, `tax report`, `entitlement source list`, `entitlement source allow`, `entitlement source deny`, `entitlement list` (site), `entitlement grant` (site), `entitlement revoke` (site), `entitlement delivery` (site), `entitlement group-rule list` (site), `entitlement group-rule set` (site), `entitlement group-rule remove` (site), `secret init-key`, `secret set`, `secret check`, `secret list`, `secret del`, `secret export`, `secret rotate-key`, `secret reencrypt`, `secret drop-previous-keys`, `secret instance list`, `secret instance create`, `secret instance replace`, `secret instance withdraw`, `secret instance delete`, `secret instance grant`, `secret instance revoke`, `auth restore-preset` (site), `auth import-secrets`, `operator list`, `operator add`, `operator passwd`, `operator enable`, `operator disable`, `operator del`, `media check`, `media import` (site), `page list` (site), `page reset` (site), `translations usage`, `translations status` (site), `translations export` (site), `translations import` (site), `maintain`, `licenses check` (site), `instance list`, `instance drain`, `instance prune`
 
-**site** (17): `site check` (site), `site credential generate`, `site static sync`, `site static list`, `site drain`, `site undrain`, `init` (site), `reconcile` (site), `update` (site), `module list` (site), `module add` (site), `module del` (site), `module sync` (site), `module check` (site), `module media sync` (site), `module media list` (site), `module media bind` (site)
+**site** (18): `site check` (site), `site credential generate`, `site static sync`, `site static list`, `site actions-key rotate`, `site drain`, `site undrain`, `init` (site), `reconcile` (site), `update` (site), `module list` (site), `module add` (site), `module del` (site), `module sync` (site), `module check` (site), `module media sync` (site), `module media list` (site), `module media bind` (site)
 
 **edge** (10): `proxy config`, `proxy tls`, `site config nginx`, `site config apache`, `site config caddy`, `cdn nginx`, `cdn tls`, `cdn rotate-secret`, `api nginx`, `api tls`
 <!-- commands-by-host:end -->
@@ -868,8 +868,9 @@ snippet is in `config` next to the Site record; `runtime --json` prints the stru
     include of `/etc/nginx/snippets/phis-brotli[.]conf`, the Brotli settings the file's header lists,
     which nginx skips while the file does not exist; `location ^~ /_next/static/` aliased to
     `<static pool>/_next/static/` (see [`site static`](#phis-site-static-synclist)) when an instance is on
-    this host, with `gzip_static on` and `Cache-Control: public, max-age=31536000, immutable`; and `location /`
-    proxied to the upstream with `proxy_http_version 1.1`, `Host $http_host`,
+    this host, with `gzip_static on` and `Cache-Control: public, max-age=31536000, immutable`;
+    `location = /api/site/ready` proxied like the rest but `allow 127.0.0.1; allow ::1; deny all;` (see
+    below); and `location /` proxied to the upstream with `proxy_http_version 1.1`, `Host $http_host`,
     `Upgrade $http_upgrade`, `Connection $phis_site_<key>_connection`, the forwarding headers
     (`X-Forwarded-Host $http_host`) and an empty `Accept-Encoding`, so the Site answers uncompressed
     and nginx compresses.
@@ -889,14 +890,30 @@ snippet is in `config` next to the Site record; `runtime --json` prints the stru
   (or `DEFLATE` without `mod_brotli`) for the proxied answers, whose request loses `Accept-Encoding`.
   Needs `proxy proxy_http headers rewrite deflate` (and `brotli`); with `--instances` also
   `proxy_balancer lbmethod_byrequests proxy_hcheck`. `ttl=4` closes idle backend connections below Node's
-  keep-alive timeout of 5 s, as nginx's `keepalive_timeout 4s`.
+  keep-alive timeout of 5 s, as nginx's `keepalive_timeout 4s`. `<Location "/api/site/ready">` has
+  `Require local`.
 - `caddy`: a Caddyfile site block for `http://<hostname>` (`--tls`: the bare host name, served by
   Caddy over HTTPS), for a file of its own in `Caddyfile.d` beside the one `phis proxy` writes, with
   `request_body { max_size 2GB }`; `handle_path /_next/static/*` with `file_server { precompressed br gzip }`
   and `Cache-Control: public, max-age=31536000, immutable` from the static pool's `_next/static` when an
   instance is on this host; and `encode zstd gzip` with `reverse_proxy` to every instance
-  (`lb_policy round_robin`, `header_up -Accept-Encoding`, `transport http { compression off; keepalive 4s }`),
-  with several instances also probed on `/api/site/ready` (`health_uri`, every 5 s, `2xx` healthy).
+  (`lb_policy round_robin`, `lb_try_duration 5s`, `header_up -Accept-Encoding`,
+  `transport http { compression off; keepalive 4s }`), with several instances also probed on
+  `/api/site/ready` (`health_uri`, every 5 s, `2xx` healthy). `lb_try_duration` sends a request whose
+  instance refuses the connection (stopping, restarting) to another one for up to 5 s; Caddy retries only
+  what never reached an instance, so a `POST` is not sent twice. A matcher `@phis_local_only`
+  (`path /api/site/ready`, `not remote_ip 127.0.0.1 ::1`) answers `403` before the proxy.
+
+**The readiness route is answered to this host only**, in all three: it names the instance and the release it
+runs and says when it is drained, which nobody outside needs. Nothing that decides on it asks through the
+web server: Apache's `mod_proxy_hcheck` and Caddy's `health_uri` probe each instance on its own port, a
+rollout script asks `127.0.0.1:<port>`, and nginx does not probe. A load balancer in front of several hosts
+that has to probe through the web server is let in by adding its address beside the loopback ones.
+
+When an instance of the Site on this host runs a release the static pool holds no manifest of,
+`nginx`, `apache` and `caddy` print a warning on stderr (the snippet on stdout is unchanged): from that
+configuration its `/_next/static/` answers 404 until `site static sync` adds it. A warning, not a refusal:
+nothing is installed, and the pool is commonly filled between writing the file and reloading the server.
 
 The copies the web servers send are written by `phis update` ([INSTALL.md](./INSTALL.md), steps 7 and 8).
 - `systemd`: a unit for one instance, running `/usr/bin/node server.js` as user `phis` in the
@@ -916,9 +933,12 @@ The copies the web servers send are written by `phis update` ([INSTALL.md](./INS
   ([Several instances of a Site on one host](#several-instances-of-a-site-on-one-host)): instance i
   runs from `<instance path>@<i>`, listens on the Site's port plus `100 * (i - 1)` (the unit lists
   `PHIS_SITE_PORT_<i>=<port>` and starts `node` with `PORT=${PHIS_SITE_PORT_%i}`; a number not listed
-  refuses to start), sets `PHIS_SITE_INSTANCE=%i` and has `RuntimeDirectory=phis-site-<key>-%i`. `nginx`,
+  refuses to start), sets `PHIS_SITE_INSTANCE=%i` and has `RuntimeDirectory=phis-site-<key>@%i` (`@`,
+  which no site key holds, so instance 2 of `shop` and a Site keyed `shop-2` never share one). `nginx`,
   `apache` and `caddy` with the same `--instances` pool those instances. 1 to 16 instances; a port that
-  is another Site's is refused.
+  something else on this host takes is refused: another Site's configured instance, another Site's
+  numbered instance (its `<instance path>@<n>` link exists here), or Core (`PORT` in the `.env` of this
+  stage and of every stage under `/srv/phis/stages`).
 - `docker-compose`: a service skeleton with a placeholder image.
 - `runtime`: the Site row and its resolved source and instance locations.
 
@@ -944,13 +964,25 @@ files, a browser that loaded a page before the switch asks for them after it, an
   updated with it.
 - A file is only ever added, never replaced: names under `.next/static` carry a content hash or sit under
   the build's id, so a name that comes again with other bytes is refused (exit 1). A `.br` or `.gz` copy
-  that differs from the pool's is another compression of the same original; the pool's stays.
+  that differs from the pool's is another compression of the same original; the pool's stays. A file that
+  appears while it is being added is accepted with the same bytes and refused with others.
+- Adding and pruning hold an exclusive `flock` on `<static pool>/.lock` (util-linux `flock(1)`, waiting up
+  to 300 s), so two `update` or `sync` runs never meet; a rollout script can hold the same lock
+  (`flock <static pool>/.lock ...`). A release's manifest is written after its files, so the pool never
+  names files it lacks. Hosts without `flock(1)` (Windows) are refused.
+- Written by the Site's account, never root (refused): root writing in a tree that account owns follows
+  the links it placed there, and leaves files that account can no longer prune. Run it as the owner of the
+  Site's source (`sudo -u phis phis site static sync ...`).
+- `appDirectory` in a release's `release.json` is read strictly: `""`, or a relative path below the release
+  without `.`, `..` or empty segments; anything else is an error.
 - Pruning keeps the newest `sites.staticPoolReleases` releases (default 3) and **every release an
   instance on this host runs** -- what `<instance path>` and the numbered `<instance path>@<n>` link to --
   and removes every other manifest and every file no kept manifest names. A release an instance runs is
   never pruned, however old.
 - `sync` adds the releases `--release` names (directories under `<source>/.phis/releases`), or without
-  it the releases the Site's instances here run, and prunes. Run it once before a web server serves a Site
+  it the releases the Site's instances here run -- the directories their links lead to now -- and prunes.
+  An instance link that leads nowhere, or to a directory without `release.json`, is an error naming it.
+  Neither `sync` nor `list` needs the database: the Site's paths come from the configuration and its key. Run it once before a web server serves a Site
   from its pool for the first time (a release built before the pool existed is not in it), and before an
   instance goes back to a release the pool no longer holds (a rollback past the newest N).
   `--json`: `{ ok, action: "site.static.sync", site, pool, keepReleases, added: [{ releaseId, buildId,
@@ -964,11 +996,26 @@ same tree copied to a bucket, the Site built with `assetPrefix` pointing there, 
 templates leave `/_next/static/` out. That step is not built in 0.15; the templates take the static
 source from one place (`resolveStaticSource`, `src/lib/site-deployment-config.ts`) so it is a switch there.
 
+### `phis site actions-key rotate --key <site key> [--path <site source path>]`
+
+Replaces the Site's Server Actions key, `<path>/config/next-server-actions-key` (`--path` defaults to the
+Site's source path from the configuration; no database), with 32 new random bytes in base64: written
+beside the old file with mode `0600` and the old file's owner, then renamed over it. Never printed;
+`--json`: `{ ok, action: "site.actions-key.rotate", site, file }`. Refused where the file does not exist
+(`update` makes the first key) or holds no key, and for an account that neither owns it nor is root.
+
+Nothing running changes: every release carries the key it was built with (see
+[`update`](#phis-update-site-key)). The next `update` builds with the new key, and it **takes effect with
+the next full rollout**, once every instance runs a release built after the rotation. While instances on
+releases from before and after run side by side, they do not know each other's Server Actions -- `@phis/ui`
+reloads the page once, as for any changed action. Rotate when a release or its build output may have been
+read by someone else.
+
 ### `phis site drain|undrain --key <site key> [--instance <n>]`
 
 Takes one Site instance on this host out of rotation, or back. The Site answers its readiness itself
 (`@phis/ui`, below): `GET /api/site/ready` turns `503` while the file `drain` lies in the instance's runtime
-directory, `/run/phis-site-<key>` for the single unit, `/run/phis-site-<key>-<n>` for instance n of the
+directory, `/run/phis-site-<key>` for the single unit, `/run/phis-site-<key>@<n>` for instance n of the
 template unit (`site config systemd`, `RuntimeDirectory=`). systemd removes that directory when the
 instance stops, so a restart is ready again by itself; `undrain` takes the file away earlier. Neither
 needs the database. Fails when the directory does not exist (the instance is not running, or its unit
@@ -995,7 +1042,8 @@ server). It does not ask Core: an unreachable Core would otherwise take every in
 
 **Setting it up**, for a Site now running as the single unit `phis-site-<key>`:
 
-1. `phis site static sync --key <key>` -- the pool, with the release the instance runs.
+1. `sudo -u phis phis site static sync --key <key>` -- the pool, with the release the instance runs (as the
+   Site's account; root is refused).
 2. `phis site config systemd --key <key> --instances 2` into `/etc/systemd/system/phis-site-<key>@.service`;
    `systemctl daemon-reload`.
 3. The links: `ln -sfn "$(readlink -f /srv/phis/instances/<key>)" /srv/phis/instances/<key>@1`, the same for
@@ -1257,15 +1305,28 @@ The release:
 - holds `release.json` (`releaseId`, `scaffoldVersion`, `buildId`, `appDirectory`, `createdAt`); a nested
   build also has it beside the nested `server.js`, as a relative link, where the Site reads its release
   for `/api/site/ready`.
-- leaves out `config/next-server-actions-key`, as it leaves out the transport key.
+- leaves out the file `config/next-server-actions-key`, as it leaves out the transport key -- but not the
+  key: Next writes it into `.next/server/server-reference-manifest.json` (`encryptionKey`), which the release
+  carries, and into the build cache's `.next/cache/.rscinfo` in the Site's `.next`. Whoever reads either
+  can forge the encrypted arguments of the Site's Server Actions. So every directory of the release is
+  `0750` -- `.next/static` and `public` excepted, whose files are public anyway -- and its `.next/cache`,
+  made empty for the server's own cache, `0700`; the Site's `.next` is `0750` and its `.next/cache` `0700`.
+  Owner is the account that ran `update` (the Site's), group that account's own group, whatever group a
+  setgid directory above would hand down. The web server needs none of it -- it serves `/_next/static/`
+  from the static pool and proxies the rest -- so its account must not be in that group.
 
 The build gets the Site's Server Actions key, `config/next-server-actions-key` (32 random bytes in base64,
 mode `0600`, ignored by the scaffolded `.gitignore`), as `NEXT_SERVER_ACTIONS_ENCRYPTION_KEY`. `update`
 makes the file the first time and reads it every time after; a file that holds no such key stops the
-update. Next writes that key into the build and salts every Server Action's id with it, so every release of
-the Site shares both: a page from one release calls its actions on an instance running another
+update. Next writes that key into the build (above) and salts every Server Action's id with it, so every
+release of the Site shares both: a page from one release calls its actions on an instance running another
 ([Several instances of a Site on one host](#several-instances-of-a-site-on-one-host)). Left to Next, the
 key changes every 14 days. Never printed; `--json` names the file as `serverActionsKey: { file, created }`.
+[`site actions-key rotate`](#phis-site-actions-key-rotate---key-site-key---path-site-source-path) replaces it.
+
+Before it installs and builds, `update` checks what would otherwise stop it after the build: it refuses root
+(the static pool is the Site's account's, see [`site static`](#phis-site-static-synclist)) and a host without
+`flock(1)`, and every instance link of the Site on this host must lead to a release.
 
 Then `update` adds the release's `.next/static` to the Site's static pool and prunes it
 ([`site static`](#phis-site-static-synclist)); `--json` reports it as `staticPool`, the shape of

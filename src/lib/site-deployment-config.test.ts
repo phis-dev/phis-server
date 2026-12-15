@@ -5,7 +5,10 @@ import {
   buildCaddyConfig,
   buildNginxConfig,
   buildSystemdUnit,
+  resolveSiteLocalInstancePaths,
   resolveSiteLocalInstances,
+  resolveSiteRuntimeDirectoryName,
+  resolveSiteSourcePath,
   resolveSiteStaticPool,
   type SiteDeploymentRecord,
 } from "./site-deployment-config.ts";
@@ -241,7 +244,7 @@ describe("several instances of a Site on one host (--instances)", () => {
     // A number not listed refuses to start instead of taking Next's port 3000.
     expect(unit).toContain('ExecStartPre=/usr/bin/test -n "${PHIS_SITE_PORT_%i}"');
     expect(unit).toContain("ExecStart=/usr/bin/env PORT=${PHIS_SITE_PORT_%i} /usr/bin/node server.js");
-    expect(unit).toContain("RuntimeDirectory=phis-site-phisys-%i\n");
+    expect(unit).toContain("RuntimeDirectory=phis-site-phisys@%i\n");
     expect(unit).toContain("LoadCredential=phis-site-credential:/srv/phis/sites/phisys/config/phis-site-credential");
     expect(unit).toContain("SuccessExitStatus=143");
     expect(unit).toMatch(/^TimeoutStopSec=\d+$/mu);
@@ -277,5 +280,56 @@ describe("several instances of a Site on one host (--instances)", () => {
     expect(caddy).toContain("reverse_proxy 127.0.0.1:53001 127.0.0.1:53101 {");
     expect(caddy).toContain("health_uri /api/site/ready");
     expect(buildCaddyConfig(phisys, single)).not.toContain("health_uri");
+  });
+
+  it("names instance n's runtime directory with @, so no other Site's key can end the same", () => {
+    expect(resolveSiteRuntimeDirectoryName("shop", 2)).toBe("phis-site-shop@2");
+    expect(resolveSiteRuntimeDirectoryName("shop-2")).toBe("phis-site-shop-2");
+    expect(resolveSiteRuntimeDirectoryName("shop", 2)).not.toBe(resolveSiteRuntimeDirectoryName("shop-2"));
+  });
+
+  it("lets Caddy try the next instance for 5 s when one cannot be reached", () => {
+    for (const caddy of [buildCaddyConfig(phisys, single, { instances: 2 }), buildCaddyConfig(phisys, single)]) {
+      expect(caddy).toMatch(/reverse_proxy [^\n]+ \{\n\t+lb_policy round_robin\n\t+lb_try_duration 5s\n/u);
+    }
+  });
+
+  it("answers the readiness route to this host only, in every web server", () => {
+    const nginx = buildNginxConfig(phisys, single, { instances: 2 });
+    expect(nginx).toMatch(/location = \/api\/site\/ready \{\n\s+allow 127\.0\.0\.1;\n\s+allow ::1;\n\s+deny all;\n\s+proxy_pass http:\/\/phis_site_phisys;/u);
+    // Before the catch-all, which would otherwise answer it.
+    expect(nginx.indexOf("location = /api/site/ready")).toBeLessThan(nginx.indexOf("location / {"));
+
+    for (const apache of [buildApacheConfig(phisys, single, { instances: 2 }), buildApacheConfig(phisys, single, { tls: true })]) {
+      expect(apache).toMatch(/<Location "\/api\/site\/ready">\n\s+Require local\n\s+<\/Location>/u);
+    }
+    // Apache's own probe asks each member directly and is untouched.
+    expect(buildApacheConfig(phisys, single, { instances: 2 })).toContain("hcuri=/api/site/ready");
+
+    for (const caddy of [buildCaddyConfig(phisys, single, { instances: 2 }), buildCaddyConfig(phisys, single)]) {
+      expect(caddy).toMatch(/@phis_local_only \{\n\t\tpath \/api\/site\/ready\n\t\tnot remote_ip 127\.0\.0\.1 ::1\n\t\}/u);
+      // Inside the handle that proxies, before the proxy (Caddy orders respond before reverse_proxy anyway).
+      expect(caddy).toMatch(/handle \{\n\t\trespond @phis_local_only 403\n/u);
+    }
+    // Without a static pool the respond stands at the site's top level.
+    const remote = { overrides: { phisys: { instances: [{ host: "10.0.0.2", port: 53001, path: "/srv/phis/instances/phisys" }] } } };
+    expect(buildCaddyConfig(phisys, remote)).toMatch(/^\trespond @phis_local_only 403$/mu);
+  });
+});
+
+describe("a Site's paths from the configuration alone", () => {
+  it("needs only the key: source, static pool and the instance paths on this host", () => {
+    const configured = {
+      sourcePathRoot: "/data/sites/",
+      instancePathRoot: "/data/instances",
+      overrides: { other: { instances: [{ host: "localhost", path: "/elsewhere/other" }, { host: "10.0.0.9", path: "/remote/other" }] } },
+    };
+    expect(resolveSiteSourcePath({ key: "acme" }, configured)).toBe("/data/sites/acme");
+    expect(resolveSiteStaticPool({ key: "acme" }, configured)).toBe("/data/sites/acme/static-pool");
+    expect(resolveSiteLocalInstancePaths({ key: "acme" }, configured)).toEqual(["/data/instances/acme"]);
+    // Only the local ones: a path on another host runs nothing here.
+    expect(resolveSiteLocalInstancePaths({ key: "other" }, configured)).toEqual(["/elsewhere/other"]);
+    // The same paths the Site row gives.
+    expect(resolveSiteLocalInstancePaths(site, settings)).toEqual(["/srv/phis/instances/acme-shop"]);
   });
 });

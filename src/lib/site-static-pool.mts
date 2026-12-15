@@ -1,6 +1,7 @@
+import { spawn } from "node:child_process";
 import { createHash, randomBytes } from "node:crypto";
 import { createReadStream } from "node:fs";
-import { copyFile, link, lstat, mkdir, readdir, readFile, realpath, rename, rmdir, unlink, writeFile } from "node:fs/promises";
+import { copyFile, link, lstat, mkdir, readdir, readFile, readlink, realpath, rename, rmdir, stat, unlink, writeFile } from "node:fs/promises";
 import path from "node:path";
 
 /**
@@ -25,6 +26,9 @@ import path from "node:path";
  * running one serves. The `.br` and `.gz` copies `phis update` writes are the exception: they are derived
  * from an original of the same name and bytes, and the copy already in the pool serves as well, so it stays.
  * A file is removed only when no kept release names it (`pruneSiteStaticPool`).
+ *
+ * Two writers never meet: adding and pruning run under `flock` on `<pool>/.lock`
+ * (`withSiteStaticPoolLock`), which a rollout script can take as well (`flock <pool>/.lock ...`).
  */
 
 export const PHIS_STATIC_POOL_FILES = path.join("_next", "static");
@@ -99,22 +103,41 @@ async function listFiles(root: string): Promise<string[]> {
   return found.sort();
 }
 
+/**
+ * `release.json`'s `appDirectory`, read strictly: `""` for a release whose server is at its top, else a
+ * relative path of plain names below the release (`phis update` writes `path.relative` of the tracing
+ * root). An absolute path, a `..` or `.` segment, an empty segment or another type is an error -- the pool
+ * would otherwise copy files from wherever the release file pointed.
+ */
+export function readReleaseAppDirectory(value: unknown, file: string) {
+  if (typeof value !== "string") throw new Error(`${file} names no appDirectory (a string, "" for none).`);
+  if (value === "") return "";
+  const segments = value.split(/[\\/]/u);
+  if (path.isAbsolute(value) || path.win32.isAbsolute(value)
+    || segments.some((segment) => segment === "" || segment === "." || segment === "..")) {
+    throw new Error(`${file} names appDirectory ${JSON.stringify(value)}; it must be a relative path below the release, without "..".`);
+  }
+  return path.join(...segments);
+}
+
 /** The release's `release.json` (`phis update`), and where its `.next/static` is. */
 async function readRelease(releaseDirectory: string) {
   const directory = await realpath(releaseDirectory);
-  const parsed = JSON.parse(await readFile(path.join(directory, "release.json"), "utf8")) as {
+  const file = path.join(directory, "release.json");
+  const parsed = JSON.parse(await readFile(file, "utf8")) as {
     releaseId?: unknown;
     buildId?: unknown;
     appDirectory?: unknown;
   };
   assertReleaseId(parsed.releaseId);
   if (typeof parsed.buildId !== "string" || !parsed.buildId) {
-    throw new Error(`${directory}/release.json names no buildId.`);
+    throw new Error(`${file} names no buildId.`);
   }
-  const appDirectory = typeof parsed.appDirectory === "string" ? parsed.appDirectory : "";
+  const appDirectory = readReleaseAppDirectory(parsed.appDirectory, file);
   return {
     releaseId: parsed.releaseId,
     buildId: parsed.buildId,
+    directory,
     staticDirectory: path.join(directory, appDirectory, ".next", "static"),
   };
 }
@@ -128,9 +151,10 @@ async function writeFileAtomic(file: string, content: string) {
 
 /**
  * Puts a file into the pool without ever replacing one: copied beside its place, then linked in, which
- * fails rather than overwrite when another writer got there first.
+ * fails rather than overwrite when a file of that name is there. Under the pool's lock nobody else adds;
+ * a file that appeared all the same is accepted only with the same bytes.
  */
-async function placeFile(source: string, target: string) {
+export async function placeSiteStaticPoolFile(source: string, target: string, sha256: string, relative: string) {
   await mkdir(path.dirname(target), { recursive: true });
   const pending = `${target}.${process.pid}.${randomBytes(4).toString("hex")}.tmp`;
   await copyFile(source, pending);
@@ -138,14 +162,100 @@ async function placeFile(source: string, target: string) {
     await link(pending, target);
   } catch (error) {
     if ((error as NodeJS.ErrnoException).code !== "EEXIST") throw error;
+    if (await sha256Of(target) !== sha256) {
+      throw new Error(`${relative} appeared in ${path.dirname(target)} with other bytes while it was added; nothing in the pool is replaced.`);
+    }
   } finally {
     await unlink(pending);
   }
 }
 
+/** `<pool>/.lock`, which `withSiteStaticPoolLock` holds with `flock` while the pool changes. */
+export const PHIS_STATIC_POOL_LOCK_FILE = ".lock";
+/** How long a writer waits for another one's lock before it gives up (`flock --wait`). */
+const LOCK_WAIT_SECONDS = 300;
+/** flock's exit status when the wait ran out (`--conflict-exit-code`), told apart from its own errors. */
+const LOCK_TIMEOUT_EXIT = 75;
+
+/**
+ * Who may write the pool: the Site's account, never root.
+ *
+ * Refused rather than chowned to the source's owner, as the Server Actions key is: the key is one file
+ * made with O_EXCL and chowned through its own descriptor, while the pool is a tree the Site's account
+ * writes. Root creating directories and linking files in it follows every link that account placed there
+ * (a directory under `_next/static` replaced by a link to /etc), so root would write wherever the Site's
+ * account points; and a file root left behind is one the next run as the Site's account cannot prune.
+ * `sudo -u <the source's owner> phis ...` runs it with nothing to fix up.
+ */
+export function assertSiteStaticPoolWriter(pool: string, uid: number | undefined = process.getuid?.()) {
+  if (uid === 0) {
+    throw new Error(
+      `Not as root: the static pool ${pool} is the Site's account's to write. `
+        + "Run this as the owner of the Site's source (sudo -u <owner> phis ...).",
+    );
+  }
+}
+
+/**
+ * Runs `work` holding an exclusive `flock` on `<pool>/.lock`, so two `phis update` or `phis site static
+ * sync` runs -- or a rollout script holding the same lock -- never add and prune at once (a prune between
+ * another addition's manifest and its files would remove what it just brought).
+ *
+ * Node has no flock of its own, so util-linux's `flock` holds it: it locks the file and runs `cat`, which
+ * waits on this process's pipe; closing the pipe -- at the end of `work`, or because this process died --
+ * ends `cat` and the lock with it. Never a lock file that outlives its holder. Hosts without `flock(1)`
+ * (Windows) are refused with that reason.
+ */
+export async function withSiteStaticPoolLock<T>(pool: string, work: () => Promise<T>): Promise<T> {
+  if (process.platform === "win32") {
+    throw new Error("The static pool is locked with flock(1), which Windows does not have; build and serve the Site on Linux.");
+  }
+  assertSiteStaticPoolWriter(pool);
+  await mkdir(pool, { recursive: true });
+  const lockFile = path.join(pool, PHIS_STATIC_POOL_LOCK_FILE);
+  const holder = spawn(
+    "flock",
+    // The shell named, not flock's -c: that takes $SHELL, which the service account's nologin is.
+    ["--exclusive", "--wait", String(LOCK_WAIT_SECONDS), "--conflict-exit-code", String(LOCK_TIMEOUT_EXIT), lockFile,
+      "/bin/sh", "-c", "echo locked && exec cat >/dev/null"],
+    { stdio: ["pipe", "pipe", "pipe"] },
+  );
+  const exited = new Promise<number | null>((resolve, reject) => {
+    holder.once("error", reject);
+    holder.once("exit", (code) => resolve(code));
+  });
+  // Ending the pipe of a holder that already exited is no error of the pool's.
+  holder.stdin.on("error", () => undefined);
+  let stderr = "";
+  holder.stderr.setEncoding("utf8").on("data", (chunk: string) => { stderr += chunk; });
+  try {
+    await new Promise<void>((resolve, reject) => {
+      let stdout = "";
+      holder.stdout.setEncoding("utf8").on("data", (chunk: string) => {
+        stdout += chunk;
+        if (stdout.includes("locked\n")) resolve();
+      });
+      exited.then((code) => {
+        reject(new Error(code === LOCK_TIMEOUT_EXIT
+          ? `${lockFile} stayed locked for ${LOCK_WAIT_SECONDS} s: another phis update or phis site static sync works on the pool.`
+          : `flock on ${lockFile} failed (exit ${code ?? "signal"}): ${stderr.trim() || "no message"}.`));
+      }, (error: NodeJS.ErrnoException) => {
+        reject(error.code === "ENOENT"
+          ? new Error("The static pool is locked with flock(1) (util-linux), which is not installed here.")
+          : error);
+      });
+    });
+    return await work();
+  } finally {
+    holder.stdin.end();
+    await exited.catch(() => null);
+  }
+}
+
 /**
  * Adds one release's `.next/static` to the pool and records its manifest. Idempotent: a release added
- * again copies nothing and writes the same manifest.
+ * again copies nothing and writes the same manifest. The caller holds the pool's lock
+ * (`withSiteStaticPoolLock`), as `syncPhisSiteStaticPool` does.
  */
 export async function addReleaseToSiteStaticPool(input: {
   pool: string;
@@ -184,14 +294,16 @@ export async function addReleaseToSiteStaticPool(input: {
     buildId: release.buildId,
     files: entries,
   };
-  // The manifest first: a prune running meanwhile keeps what this release is about to bring.
+  const hashes = new Map(entries.map((entry) => [entry.path, entry.sha256]));
+  for (const relative of missing) {
+    await placeSiteStaticPoolFile(path.join(release.staticDirectory, relative), path.join(filesRoot, relative), hashes.get(relative)!, relative);
+  }
+  // The manifest last: the pool never names a release whose files are not all there. No prune runs
+  // meanwhile (the lock), and files an addition cut short left are named by no manifest and pruned.
   await writeFileAtomic(
     path.join(input.pool, MANIFESTS, `${release.releaseId}.json`),
     `${JSON.stringify(manifest, null, 2)}\n`,
   );
-  for (const relative of missing) {
-    await placeFile(path.join(release.staticDirectory, relative), path.join(filesRoot, relative));
-  }
   return { releaseId: release.releaseId, buildId: release.buildId, files: entries.length, copied: missing.length };
 }
 
@@ -225,7 +337,7 @@ async function removeEmptyDirectories(root: string, directory = root): Promise<b
 /**
  * Keeps the newest `keepNewest` releases and every release in `running`, and removes every other
  * manifest and every file no kept manifest names -- a file left by an addition that never finished
- * included.
+ * included. The caller holds the pool's lock (`withSiteStaticPoolLock`).
  */
 export async function pruneSiteStaticPool(input: {
   pool: string;
@@ -258,26 +370,61 @@ export async function pruneSiteStaticPool(input: {
 }
 
 /**
- * The releases a Site's instances run on this host: what each instance path links to, and the numbered
- * instance paths beside it (`<instance path>@<n>`, `phis site config systemd --instances`). A path that does
+ * The instance paths of a Site on this host that exist: each configured one, and the numbered ones beside
+ * it (`<instance path>@<n>`, `phis site config systemd --instances`), with their numbers. A path that does
  * not exist runs nothing.
  */
-export async function readSiteRunningReleases(instancePaths: readonly string[]): Promise<string[]> {
-  const candidates = new Set<string>();
+export async function findSiteInstanceLinks(instancePaths: readonly string[]): Promise<Array<{ path: string; number: number | null }>> {
+  const found = new Map<string, number | null>();
   for (const instancePath of instancePaths) {
     const resolved = path.resolve(instancePath);
-    candidates.add(resolved);
+    if (await exists(resolved)) found.set(resolved, null);
     const parent = path.dirname(resolved);
     if (!(await exists(parent))) continue;
-    const numbered = new RegExp(`^${path.basename(resolved).replace(/[.*+?^${}()|[\]\\]/gu, "\\$&")}@\\d+$`, "u");
+    const numbered = new RegExp(`^${path.basename(resolved).replace(/[.*+?^${}()|[\]\\]/gu, "\\$&")}@([1-9]\\d*)$`, "u");
     for (const name of await readdir(parent)) {
-      if (numbered.test(name)) candidates.add(path.join(parent, name));
+      const match = numbered.exec(name);
+      if (match) found.set(path.join(parent, name), Number(match[1]));
     }
   }
-  const releases = new Set<string>();
-  for (const candidate of [...candidates].sort()) {
-    if (!(await exists(candidate))) continue;
-    releases.add((await readRelease(candidate)).releaseId);
+  return [...found].map(([link, number]) => ({ path: link, number })).sort((left, right) => (left.path < right.path ? -1 : 1));
+}
+
+export type PhiSiteRunningRelease = { releaseId: string; directory: string; instancePaths: string[] };
+
+/**
+ * The releases a Site's instances run on this host -- the directories the instance paths (and the
+ * numbered ones beside them) lead to -- with the paths that run each.
+ *
+ * An instance path that leads nowhere, or to a directory without a readable release, is an error that
+ * names it and what to do, never a bare ENOENT: `phis update` asks this before it builds
+ * (`assertSiteInstanceLinks`), so a broken link stops it before the build rather than after.
+ */
+export async function readSiteRunningReleaseDirectories(instancePaths: readonly string[]): Promise<PhiSiteRunningRelease[]> {
+  const releases = new Map<string, PhiSiteRunningRelease>();
+  for (const link of await findSiteInstanceLinks(instancePaths)) {
+    let release: Awaited<ReturnType<typeof readRelease>>;
+    try {
+      release = await readRelease(link.path);
+    } catch (error) {
+      const target = await readlink(link.path).catch(() => null);
+      const leadsTo = target === null ? "" : ` (a link to ${target})`;
+      const reason = (error as NodeJS.ErrnoException).code === "ENOENT"
+        ? (await stat(link.path).then(() => "holds no release.json", () => "leads nowhere"))
+        : `holds no readable release: ${(error as Error).message}`;
+      throw new Error(
+        `The instance path ${link.path}${leadsTo} ${reason}. Point it at a release under <source>/.phis/releases `
+          + `(ln -sfn <release> ${link.path}), or remove it if no instance runs from it.`,
+      );
+    }
+    const entry = releases.get(release.releaseId) ?? { releaseId: release.releaseId, directory: release.directory, instancePaths: [] };
+    entry.instancePaths.push(link.path);
+    releases.set(release.releaseId, entry);
   }
-  return [...releases].sort();
+  return [...releases.values()].sort((left, right) => (left.releaseId < right.releaseId ? -1 : 1));
+}
+
+/** The ids of the releases a Site's instances run on this host (`readSiteRunningReleaseDirectories`). */
+export async function readSiteRunningReleases(instancePaths: readonly string[]): Promise<string[]> {
+  return (await readSiteRunningReleaseDirectories(instancePaths)).map((release) => release.releaseId);
 }
