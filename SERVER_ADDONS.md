@@ -596,6 +596,10 @@ signature compared in variable time.
 - `deliveryIdHeader`, where stated, is claimed after the signature matched and before the handler runs.
   The claim is keyed by (Add-on, delivery id). A repeat answers `200 {"ok":true,"duplicate":true}`
   without invoking the handler. Signature verification precedes every claim and every duplicate check.
+  The header must name an id the provider makes **unique provider-wide** -- across every Site, hook and
+  account it delivers for, as GitHub's `X-GitHub-Delivery` is -- not one unique only per Site or per
+  endpoint: the key holds no Site or hook, so an id two Sites' deliveries could share makes the second a
+  duplicate of the first (or, with `deliveryRetry`, a 422 mismatch) and it is never handled.
 - **Without `deliveryRetry`** the claim (`phis.addon_hook_deliveries`) is a plain one. A **2xx** answer
   keeps it: a repeat answers `200 {"ok":true,"duplicate":true}` without invoking the handler. A failed
   runtime load, a thrown handler error, an invalid response and a non-2xx answer release only that
@@ -612,15 +616,19 @@ signature compared in variable time.
   - The first claim binds the id to the Site, the hook and the SHA-256 of the raw body. A delivery of the
     id for another Site, hook or body answers **422** and is not handled.
   - Each attempt holds a lease (the hook's `timeoutMs` plus a minute) with a completion token of its own.
-    Only the current token settles the claim.
+    Only the current token settles the claim, and only when the handler has really ended.
   - A **2xx** answer, or a permanent refusal (**4xx** other than 408 and 429), completes the claim; later
     deliveries are duplicates.
-  - A throw, an answer that is not a Response, a retryable status (**408, 429, 5xx**, also 1xx/3xx) and a
-    run past `timeoutMs` release it; the next signed delivery of the id takes it with a new token. A
-    handler still running after its timeout settles nothing when it finishes: its token no longer holds.
+  - A throw, an answer that is not a Response and a retryable status (**408, 429, 5xx**, also 1xx/3xx)
+    release it; the next signed delivery of the id takes it with a new token.
+  - A run past `timeoutMs` answers **504** and ends Core's wait, not the attempt: it stays Running until
+    the handler settles it with its own token -- a late 2xx or permanent refusal completes it, a late
+    failure releases it. Meanwhile the dispatcher renews the lease (a minute, every half minute), so a
+    redelivery hears **409** rather than starting a second run beside the first.
   - While an attempt holds an unexpired lease, a delivery of the id answers **409** with `Retry-After`
     (the lease's remaining seconds): not done yet, not acknowledged.
-  - A lease that ran out (the process died) is taken over by the next delivery.
+  - The lease is crash protection only: one that ran out (the process died, or stalled past it) is taken
+    over by the next delivery, and the old token then settles nothing.
   - A delivery id claimed in `addon_hook_deliveries` -- before the hook opted in -- is a duplicate; such
     claims have no outcome on record and are never replayed. Likewise an id claimed with the opt-in stays
     taken if a later version drops it.

@@ -2958,8 +2958,11 @@ Contract:
 - A claim is taken over only from Failed, or from Running whose `lease_until` passed, in one transaction
   under the row lock, with a new token and `attempts + 1`. Concurrent claimers: one inserts, the others
   see Running (HTTP 409 with `Retry-After`).
-- Settling is `UPDATE ... WHERE token = <the attempt's> AND state = 1`: 2xx and permanent 4xx complete
-  (3), throws, timeouts and 408/429/5xx release (2). An attempt taken over settles nothing.
+- Settling is `UPDATE ... WHERE token = <the attempt's> AND state = 1`, once the handler has really ended:
+  2xx and permanent 4xx complete (3), throws, invalid answers and 408/429/5xx release (2). A timeout
+  settles nothing: the attempt stays Running, and `renewPhisAddonHookDeliveryAttempt` moves `lease_until`
+  to at least a minute ahead (same token and state, never shorter) every half minute until the handler
+  settles. The lease only frees an attempt whose process died; one taken over settles nothing.
 - A delivery id claimed in `addon_hook_deliveries` (before the opt-in) is a duplicate here; no claim
   without an outcome is replayed.
 - Forgotten 30 days after `received_at` by `hook-deliveries.prune`, except a row whose lease still holds.

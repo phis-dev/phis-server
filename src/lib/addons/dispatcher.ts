@@ -20,8 +20,16 @@ import {
   type PhisAddonRequestContext } from "@/lib/addons/contract";
 import { buildPhisAddonCapabilities } from "@/lib/addons/capabilities";
 import { PhisAddonAssetError } from "@/lib/addons/assets-capability";
-import { type PhisAddonHookClaim, verifyPhisAddonHookDelivery } from "@/lib/addons/hook-verification";
-import { releasePhisAddonHookDelivery, settlePhisAddonHookDeliveryAttempt } from "@/db/addon-hook-deliveries";
+import {
+  PHIS_ADDON_HOOK_ATTEMPT_LEASE_GRACE_MS,
+  type PhisAddonHookClaim,
+  verifyPhisAddonHookDelivery,
+} from "@/lib/addons/hook-verification";
+import {
+  releasePhisAddonHookDelivery,
+  renewPhisAddonHookDeliveryAttempt,
+  settlePhisAddonHookDeliveryAttempt,
+} from "@/db/addon-hook-deliveries";
 import {
   } from "@/lib/addons/manifest";
 import { guardApiV1 } from "@/lib/api-v1-guard";
@@ -453,6 +461,29 @@ export function phisAddonHookAttemptSettlement(response: unknown): "complete" | 
   return "release";
 }
 
+/**
+ * Keeps a timed-out `deliveryRetry` attempt's lease while its handler runs on: renewed every half grace
+ * period until the handler settles (the returned stop) or the token no longer holds. A process that dies
+ * stops renewing, and its lease runs out within the grace period.
+ */
+function renewHookAttemptLease(
+  addonId: string,
+  claim: Extract<PhisAddonHookClaim, { kind: "attempt" }>,
+  logger: ReturnType<typeof createLogger>,
+) {
+  const timer = setInterval(() => {
+    renewPhisAddonHookDeliveryAttempt({
+      addonId, deliveryId: claim.deliveryId, token: claim.token, leaseMs: PHIS_ADDON_HOOK_ATTEMPT_LEASE_GRACE_MS,
+    }).then((held) => {
+      if (!held) clearInterval(timer);
+    }, (error: unknown) => {
+      logger.error("addon.hook.attempt_renew.failed", { error });
+    });
+  }, PHIS_ADDON_HOOK_ATTEMPT_LEASE_GRACE_MS / 2);
+  timer.unref();
+  return () => clearInterval(timer);
+}
+
 async function invokeHandler(
   handler: PhisAddonHandler,
   context: PhisAddonRequestContext,
@@ -580,12 +611,14 @@ async function dispatchAddonRequest(
   let hookClaim: PhisAddonHookClaim | undefined;
   let hookHandlerStarted = false;
   let hookHandlerSettled = false;
+  let stopHookLeaseRenewal: (() => void) | undefined;
   /*
    * What becomes of the claim (SERVER_ADDONS.md, "A hook that needs to write says how it can be believed").
    * A hook without `deliveryRetry` holds a plain claim: a 2xx answer keeps it, anything else (a throw, a
    * timeout once the handler settles, any non-2xx status, an invalid answer, a handler that never ran)
    * gives it back so the same signed delivery can run again. One with `deliveryRetry` completes or
-   * releases its attempt by the answer, bound to its token.
+   * releases its attempt by the answer, bound to its token, once the handler has really ended: a timeout
+   * leaves the attempt Running (a redelivery hears 409) and renews its lease until then.
    */
   const settleHookClaim = async (settlement: "complete" | "release") => {
     const claim = hookClaim;
@@ -710,8 +743,9 @@ async function dispatchAddonRequest(
         return response as Response;
       } finally {
         hookHandlerSettled = true;
-        // A timeout only ends Core's wait: a plain claim stays until the handler really settles, so a late
-        // handler cannot race another attempt. An attempt was already released below; its old token settles nothing.
+        stopHookLeaseRenewal?.();
+        // A timeout only ends Core's wait: either kind of claim stays until the handler really settles, so
+        // a late handler cannot race another attempt. Its own answer settles it, late or not.
         await settleHookClaim(hookClaim?.kind === "attempt"
           ? phisAddonHookAttemptSettlement(response)
           : response instanceof Response && response.ok ? "complete" : "release");
@@ -771,9 +805,9 @@ async function dispatchAddonRequest(
       descriptor.timeoutMs ?? DEFAULT_API_TIMEOUT_MS,
     );
     if (hookClaim?.kind === "attempt" && !hookHandlerSettled) {
-      // Ran past its `timeoutMs`: the attempt failed, and a redelivery may take the claim with a new
-      // token. The handler may still be running; whatever it answers late settles nothing.
-      await settleHookClaim("release");
+      // Ran past its `timeoutMs`: Core stops waiting, the attempt does not end. It stays Running until the
+      // handler settles it with its own token; the lease is renewed meanwhile, crash protection only.
+      stopHookLeaseRenewal = renewHookAttemptLease(addonId, hookClaim, logger);
     }
 
     if (!(response instanceof Response)) {

@@ -40,19 +40,27 @@ export type PhisAddonHookVerificationOutcome =
  * What a verified delivery holds while its handler runs.
  *
  * `once`: a hook without `deliveryRetry`; a 2xx answer keeps the claim, any failure releases it.
- * `attempt`: `deliveryRetry: "onFailure"`; the token completes or releases the claim by what the handler did.
+ * `attempt`: `deliveryRetry: "onFailure"`; the token completes or releases the claim by what the handler did,
+ * once it has really ended (a timeout does not end it).
  */
 export type PhisAddonHookClaim =
   | { kind: "once"; deliveryId: string; receivedAt: string }
   | { kind: "attempt"; deliveryId: string; token: string };
 
 /**
+ * How long a `deliveryRetry` lease reaches past the last sign that its process is alive: the minute after
+ * the claim's `timeoutMs`, and the minute each renewal grants while a timed-out handler still runs.
+ */
+export const PHIS_ADDON_HOOK_ATTEMPT_LEASE_GRACE_MS = 60_000;
+
+/**
  * How long an attempt holds a `deliveryRetry` claim: the handler's own time and a minute beyond it. The
- * dispatcher settles the claim when the handler answers or runs out of time; the lease is what frees a
- * claim whose process died before it could.
+ * dispatcher settles the claim when the handler really ends -- a timeout only ends Core's wait, and the
+ * dispatcher renews the lease for as long as the handler runs on. The lease is crash protection only: it
+ * frees a claim whose process died before it could settle.
  */
 export function phisAddonHookAttemptLeaseMs(timeoutMs: number) {
-  return timeoutMs + 60_000;
+  return timeoutMs + PHIS_ADDON_HOOK_ATTEMPT_LEASE_GRACE_MS;
 }
 
 function decodeSignature(value: string, prefix: string | undefined) {

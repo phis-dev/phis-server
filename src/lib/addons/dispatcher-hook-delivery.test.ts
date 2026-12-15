@@ -14,6 +14,7 @@ const fixture = vi.hoisted(() => {
     attempt: null as null | { state: "running" | "failed" | "completed"; token: string | null; site: number; body: string },
     attemptTokens: 0,
     settles: [] as Array<{ token: string; settlement: string; held: boolean }>,
+    renewals: [] as Array<{ token: string; leaseMs: number; held: boolean }>,
     requestSite: 3,
     requestBody: "{}",
     releaseFails: false,
@@ -66,6 +67,8 @@ vi.mock("@/lib/addons/registry-state", () => ({ verifyPhisAddonRegistryState: as
 vi.mock("@/lib/addons/capabilities", () => ({ buildPhisAddonCapabilities: () => ({}) }));
 vi.mock("@/lib/addons/core-capabilities", () => ({ isPhisAddonCapabilityDeliverable: () => true }));
 vi.mock("@/lib/addons/hook-verification", () => ({
+  // Short, so a lease renewal happens within a test: every 10 ms.
+  PHIS_ADDON_HOOK_ATTEMPT_LEASE_GRACE_MS: 20,
   verifyPhisAddonHookDelivery: async (input: { siteId: number; body: Uint8Array }) => {
     if (state.verificationMode === "rejected") return { outcome: "rejected", reason: "bad signature" };
     if (state.verificationMode === "unavailable") return { outcome: "unavailable", reason: "missing secret" };
@@ -100,6 +103,11 @@ vi.mock("@/db/addon-hook-deliveries", () => ({
     if (held && state.attempt) {
       state.attempt = { ...state.attempt, state: input.settlement === "complete" ? "completed" : "failed", token: null };
     }
+    return held;
+  },
+  renewPhisAddonHookDeliveryAttempt: async (input: { token: string; leaseMs: number }) => {
+    const held = state.attempt?.state === "running" && state.attempt.token === input.token;
+    state.renewals.push({ token: input.token, leaseMs: input.leaseMs, held });
     return held;
   },
 }));
@@ -155,6 +163,7 @@ beforeEach(() => {
   state.attempt = null;
   state.attemptTokens = 0;
   state.settles = [];
+  state.renewals = [];
   state.requestSite = 3;
   state.requestBody = "{}";
   state.releaseFails = false;
@@ -349,35 +358,85 @@ describe("a verified hook with deliveryRetry onFailure", () => {
     expect(state.attempt?.state).toBe("completed");
   });
 
-  it("releases on timeout; the late worker's old token settles nothing", async () => {
+  it("keeps a timed-out attempt running: a redelivery hears 409, the late success completes it", async () => {
     let resolveLate!: (response: Response) => void;
     state.handler = () => new Promise((resolve) => { resolveLate = resolve; });
 
     expect((await send()).status).toBe(504);
-    expect(state.attempt?.state).toBe("failed");
+    expect(state.attempt).toMatchObject({ state: "running", token: "token-1" });
+    expect(state.settles).toEqual([]);
 
-    // The redelivery takes the claim with a new token and fails.
-    state.handler = () => Response.json({}, { status: 500 });
-    expect((await send()).status).toBe(500);
-    // A third delivery is running when the first worker finally answers.
-    let resolveThird!: (response: Response) => void;
-    state.handler = () => new Promise((resolve) => { resolveThird = resolve; });
-    const third = send();
-    await tick();
-    await tick();
-    expect(state.attempt?.token).toBe("token-3");
+    const redelivery = await send();
+    expect(redelivery.status).toBe(409);
+    expect(redelivery.headers.get("retry-after")).toBe("61");
+    expect(state.starts).toBe(1);
 
     resolveLate(ok());
     await tick();
-    expect(state.attempt).toMatchObject({ state: "running", token: "token-3" });
-    expect(state.settles.filter((settle) => settle.token === "token-1")).toEqual([
-      { token: "token-1", settlement: "release", held: true },
-      { token: "token-1", settlement: "complete", held: false },
-    ]);
-
-    resolveThird(ok());
-    expect((await third).status).toBe(200);
+    expect(state.settles).toEqual([{ token: "token-1", settlement: "complete", held: true }]);
     expect(state.attempt?.state).toBe("completed");
+    expect(await (await send()).json()).toMatchObject({ duplicate: true });
+    expect(state.starts).toBe(1);
+  });
+
+  it("releases a timed-out attempt when its handler fails late; the redelivery is handled", async () => {
+    let rejectLate!: (error: Error) => void;
+    state.handler = () => new Promise((_resolve, reject) => { rejectLate = reject; });
+
+    expect((await send()).status).toBe(504);
+    expect(state.attempt?.state).toBe("running");
+
+    rejectLate(new Error("late handler failure"));
+    await tick();
+    expect(state.settles).toEqual([{ token: "token-1", settlement: "release", held: true }]);
+    expect(state.attempt?.state).toBe("failed");
+
+    state.handler = () => ok();
+    expect((await send()).status).toBe(200);
+    expect(state.attempt).toMatchObject({ state: "completed" });
+    expect(state.settles.map((settle) => settle.token)).toEqual(["token-1", "token-2"]);
+  });
+
+  it("renews the lease while a timed-out handler runs on, and stops once it settles", async () => {
+    let resolveLate!: (response: Response) => void;
+    state.handler = () => new Promise((resolve) => { resolveLate = resolve; });
+
+    expect((await send()).status).toBe(504);
+    await new Promise((resolve) => setTimeout(resolve, 45));
+    expect(state.renewals.length).toBeGreaterThanOrEqual(2);
+    expect(state.renewals.every((renewal) => renewal.token === "token-1" && renewal.leaseMs === 20 && renewal.held)).toBe(true);
+
+    resolveLate(ok());
+    await tick();
+    const renewed = state.renewals.length;
+    await new Promise((resolve) => setTimeout(resolve, 30));
+    expect(state.renewals).toHaveLength(renewed);
+    expect(state.attempt?.state).toBe("completed");
+  });
+
+  it("renews no lease for an attempt that answered in time", async () => {
+    expect((await send()).status).toBe(200);
+    await new Promise((resolve) => setTimeout(resolve, 30));
+    expect(state.renewals).toEqual([]);
+  });
+
+  it("stops renewing once the token no longer holds; the late worker settles nothing", async () => {
+    let resolveLate!: (response: Response) => void;
+    state.handler = () => new Promise((resolve) => { resolveLate = resolve; });
+
+    expect((await send()).status).toBe(504);
+    // The process stalled past its lease, and a redelivery took the claim over with a new token.
+    state.attempt = { state: "running", token: "token-2", site: 3, body: "{}" };
+    await new Promise((resolve) => setTimeout(resolve, 30));
+    expect(state.renewals.filter((renewal) => !renewal.held)).toHaveLength(1);
+    const renewed = state.renewals.length;
+    await new Promise((resolve) => setTimeout(resolve, 30));
+    expect(state.renewals).toHaveLength(renewed);
+
+    resolveLate(ok());
+    await tick();
+    expect(state.settles).toEqual([{ token: "token-1", settlement: "complete", held: false }]);
+    expect(state.attempt).toMatchObject({ state: "running", token: "token-2" });
   });
 
   it("refuses a redelivery of the id for another Site or body with 422", async () => {

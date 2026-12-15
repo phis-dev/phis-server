@@ -138,8 +138,9 @@ export async function claimPhisAddonHookDeliveryAttempt(input: {
 }
 
 /**
- * Settles an attempt: `complete` after a 2xx or a permanent refusal, `release` after a throw, a timeout
- * or a retryable status. Only the token the claim handed out settles; answers whether it still held.
+ * Settles an attempt when its handler has really ended -- also one that ran past `timeoutMs`: `complete`
+ * after a 2xx or a permanent refusal, `release` after a throw, an invalid answer or a retryable status.
+ * Only the token the claim handed out settles; answers whether it still held.
  */
 export async function settlePhisAddonHookDeliveryAttempt(input: {
   addonId: string;
@@ -156,6 +157,26 @@ export async function settlePhisAddonHookDeliveryAttempt(input: {
     [input.addonId, input.deliveryId, input.token,
       complete ? PhisAddonHookAttemptState.Completed : PhisAddonHookAttemptState.Failed,
       complete, PhisAddonHookAttemptState.Running],
+  );
+  return (rowCount ?? 0) > 0;
+}
+
+/**
+ * Keeps an attempt's lease while its handler still runs past `timeoutMs`: the timeout ends Core's wait,
+ * not the attempt, which settles only when the handler does. Never shortens a lease; answers whether the
+ * token still holds (false: settled, or taken over after the lease ran out -- stop renewing).
+ */
+export async function renewPhisAddonHookDeliveryAttempt(input: {
+  addonId: string;
+  deliveryId: string;
+  token: string;
+  leaseMs: number;
+}): Promise<boolean> {
+  const { rowCount } = await getPool().query(
+    `UPDATE phis.addon_hook_delivery_attempts
+        SET lease_until = GREATEST(lease_until, NOW() + make_interval(secs => $4::double precision / 1000))
+      WHERE addon_id = $1 AND delivery_id = $2 AND token = $3::uuid AND state = $5`,
+    [input.addonId, input.deliveryId, input.token, input.leaseMs, PhisAddonHookAttemptState.Running],
   );
   return (rowCount ?? 0) > 0;
 }

@@ -6,6 +6,7 @@ import {
   claimPhisAddonHookDelivery,
   claimPhisAddonHookDeliveryAttempt,
   PhisAddonHookAttemptState,
+  renewPhisAddonHookDeliveryAttempt,
   settlePhisAddonHookDeliveryAttempt,
 } from "./addon-hook-deliveries";
 import {
@@ -128,6 +129,29 @@ describe("redelivery claims of verified hooks", () => {
     await expect(settle(second.token, "complete")).resolves.toBe(true);
     await expect(settle(second.token, "release")).resolves.toBe(false);
     expect((await row())?.state).toBe(PhisAddonHookAttemptState.Completed);
+  });
+
+  it("renews the lease of the current token only, never shortening it", async () => {
+    const pool = await requirePhiTestDatabase();
+    const leaseSeconds = async () => (await pool.query<{ seconds: number }>(
+      `SELECT EXTRACT(EPOCH FROM (lease_until - NOW()))::float8 AS seconds
+         FROM phis.addon_hook_delivery_attempts WHERE addon_id = $1 AND delivery_id = $2`,
+      [ADDON, deliveryId],
+    )).rows[0]?.seconds ?? 0;
+    const renew = (token: string, leaseMs: number) =>
+      renewPhisAddonHookDeliveryAttempt({ addonId: ADDON, deliveryId, token, leaseMs });
+
+    const first = await claim({ leaseMs: 5_000 });
+    if (first.outcome !== "claimed") throw new Error("expected a claim");
+    await expect(renew(first.token, 90_000)).resolves.toBe(true);
+    expect(await leaseSeconds()).toBeGreaterThan(80);
+    await expect(renew(first.token, 1_000)).resolves.toBe(true);
+    expect(await leaseSeconds()).toBeGreaterThan(80);
+    await expect(renew("00000000-0000-4000-8000-000000000000", 90_000)).resolves.toBe(false);
+
+    await settle(first.token, "complete");
+    await expect(renew(first.token, 90_000)).resolves.toBe(false);
+    expect(await row()).toMatchObject({ state: PhisAddonHookAttemptState.Completed, token: null });
   });
 
   it("answers running with the seconds the lease has left", async () => {
