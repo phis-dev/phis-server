@@ -1,4 +1,6 @@
-import { readFileSync, statSync } from "node:fs";
+import { spawnSync } from "node:child_process";
+import { closeSync, fchmodSync, openSync, readFileSync, statSync, unlinkSync, writeSync } from "node:fs";
+import path from "node:path";
 
 import type { Pool } from "pg";
 
@@ -28,6 +30,7 @@ import {
 } from "../db/server-secret-instances.mts";
 import {
   countPhisSecretsBelowKeyVersionWithDb,
+  readPhisSecretWithDb,
   reencryptPhisSecretsWithDb,
 } from "../db/server-secrets-store.mts";
 
@@ -304,5 +307,85 @@ export async function runPhisSecretInstanceCommand(input: {
     }
     default:
       throw new Error(`Unknown command: phis secret instance ${input.subcommand ?? ""}\n${PHIS_SECRET_KEY_USAGE}`);
+  }
+}
+
+export type PhisSecretExportResult = {
+  ok: true;
+  action: "secret.export";
+  reference: string;
+  file: string;
+  bytes: number;
+  reason: string;
+  by: string;
+};
+
+export type PhisSecretExportIo = {
+  /** Whether the process runs as root; the export is refused otherwise. */
+  isRoot: () => boolean;
+  /** Writes one line to the system journal, or throws: an export nobody can find later does not happen. */
+  journal: (line: string) => void;
+  /** Who asked: the user behind sudo, else the login name. */
+  invokedBy: () => string;
+};
+
+/** The journal through `logger`, tagged `phis`, at `auth.notice`: where a host's sudo trail is read too. */
+export function writePhisSecretJournal(line: string) {
+  const result = spawnSync("logger", ["--tag", "phis", "--priority", "auth.notice", "--", line], { encoding: "utf8" });
+  if (result.error || result.status !== 0) {
+    throw new Error(`Could not write the journal entry (logger: ${result.error?.message ?? result.stderr.trim() ?? result.status}).`);
+  }
+}
+
+export const PHIS_SECRET_EXPORT_IO: PhisSecretExportIo = {
+  isRoot: () => typeof process.getuid === "function" && process.getuid() === 0,
+  journal: writePhisSecretJournal,
+  invokedBy: () => process.env.SUDO_USER?.trim() || process.env.LOGNAME?.trim() || process.env.USER?.trim() || "unknown",
+};
+
+/**
+ * `phis secret export`: one stored secret's value into a new file, for moving it to another
+ * installation by hand. The one way a value leaves Core, so it asks for everything at once:
+ *
+ * - root only, and only through the operator's CLI -- there is no route, library entry or `--json` field
+ *   that carries the value, and none is planned for a Site CLI;
+ * - a reason, written to the system journal (`logger`, `auth.notice`) with the reference, the file and
+ *   who asked -- never the value -- before the value is written; when the journal refuses, nothing is;
+ * - a file that did not exist (`wx`), mode 0600, holding the value exactly as stored, with no newline, so
+ *   `phis secret set … < file` stores it again unchanged. Never standard output.
+ */
+export async function exportPhisSecret(input: {
+  pool: Pool;
+  reference: string;
+  keyring: PhiSecretKeyring;
+  out: string;
+  reason: string;
+  io: PhisSecretExportIo;
+}): Promise<PhisSecretExportResult> {
+  if (!input.io.isRoot()) {
+    throw new Error("phis secret export runs as root only.");
+  }
+  const reason = input.reason.trim();
+  if (reason.length < 3) {
+    throw new Error("--reason says why the value leaves Core, in a few words.");
+  }
+  const value = await readPhisSecretWithDb(input.pool, input.reference, input.keyring);
+  if (value === null) {
+    throw new Error(`${input.reference} is not stored.`);
+  }
+  const file = path.resolve(input.out);
+  const by = input.io.invokedBy();
+  const descriptor = openSync(file, "wx", 0o600);
+  let written = false;
+  try {
+    fchmodSync(descriptor, 0o600);
+    input.io.journal(`secret export: ${input.reference} to ${file} by ${by}; reason: ${reason.replace(/\s+/gu, " ")}`);
+    const bytes = Buffer.from(value, "utf8");
+    writeSync(descriptor, bytes);
+    written = true;
+    return { ok: true, action: "secret.export", reference: input.reference, file, bytes: bytes.length, reason, by };
+  } finally {
+    closeSync(descriptor);
+    if (!written) unlinkSync(file);
   }
 }

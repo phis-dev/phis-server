@@ -1708,6 +1708,17 @@ printf '%s' "$SMTP_PASSWORD" | phis secret set --name smtp-password --site acme
 Prints `configured`, `missing` or `unreadable` (stored but not decryptable with the keys held)
 without printing the value. Exits `1` for `unreadable`.
 
+### `phis secret export --name <name> [--site <site key>] [--addon <@scope/name>] --out <file> --reason "<text>"`
+
+The one way a stored value leaves Core, for moving it to another installation by hand. Operator only and
+root only: there is no route for it and none is planned for a Site CLI. The value goes into a new file --
+an existing one is refused (`wx`), mode `0600`, exactly the stored bytes with no newline, so
+`phis secret set --name … < file` on the other host stores it unchanged -- and never to standard output.
+Before the value is written, one line goes to the system journal through `logger` (tag `phis`,
+`auth.notice`): the reference, the file, who asked (`SUDO_USER`) and the reason, never the value. When the
+journal cannot be written, nothing is. Delete the file once it has been used.
+`--json`: `{ ok, action: "secret.export", reference, file, bytes, reason, by }`.
+
 ### `phis secret check`
 
 Without `--name`: where the key rotation stands. Prints the current key version, the previous versions

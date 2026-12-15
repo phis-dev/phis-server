@@ -256,6 +256,7 @@ export const PHIS_COMMAND_FLAGS: Record<string, FlagSpec> = {
   "secret check": { name: S, site: S, addon: S },
   "secret list": { site: S, addon: S },
   "secret del": { name: S, site: S, addon: S },
+  "secret export": { name: S, site: S, addon: S, out: S, reason: S },
   "secret rotate-key": {},
   "secret reencrypt": { batch: S },
   "secret drop-previous-keys": {},

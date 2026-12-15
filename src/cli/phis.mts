@@ -238,9 +238,11 @@ import {
 } from "../lib/secrets/crypto.ts";
 import { isPhisSecretInstanceFieldName } from "@phis/contracts/addon";
 import {
+  PHIS_SECRET_EXPORT_IO,
   PHIS_SECRET_KEY_USAGE,
   checkPhisSecretKeys,
   dropPhisPreviousSecretKeys,
+  exportPhisSecret,
   reencryptPhisSecrets,
   requirePhisCliSecretKeyring,
   rotatePhisSecretKey,
@@ -664,6 +666,9 @@ ${PHIS_GRANT_USAGE.replace(/^Use:\n/u, "")}
   phis secret check --name <name> [--site <site key>] [--addon <@scope/name>]
   phis secret list  [--site <site key>] [--addon <@scope/name>]
   phis secret del   --name <name> [--site <site key>] [--addon <@scope/name>]
+  phis secret export --name <name> [--site <site key>] [--addon <@scope/name>] --out <file> --reason "<text>"
+                         Root only. The value goes into a new file (0600, never standard output) and the
+                         export, with the reason and who asked, into the system journal.
 ${PHIS_SECRET_KEY_USAGE}
 
   phis auth restore-preset --site <site key>
@@ -3931,6 +3936,21 @@ async function main() {
         console.log(`${record.reference}  key v${record.keyVersion}  updated ${record.updatedAt}`);
       }
     }
+    return;
+  }
+
+  if (group === "secret" && command === "export") {
+    const { reference } = await resolveSecretIdentity(flags);
+    const result = await exportPhisSecret({
+      pool: getPool(),
+      reference,
+      keyring: requireSecretKeyring(),
+      out: getRequiredFlag(flags, "out"),
+      reason: getRequiredFlag(flags, "reason"),
+      io: PHIS_SECRET_EXPORT_IO,
+    });
+    if (json) printJson(result);
+    else console.log(`Wrote ${result.reference} to ${result.file} (0600, ${result.bytes} bytes); the export is in the journal.`);
     return;
   }
 
