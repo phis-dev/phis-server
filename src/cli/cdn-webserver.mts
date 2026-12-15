@@ -1,7 +1,7 @@
 import { chownSync, existsSync, mkdirSync, readFileSync, renameSync, writeFileSync } from "node:fs";
 import path from "node:path";
 
-import { PHIS_CDN_SIGNED_PATH_PREFIX } from "@phis/contracts/addon";
+import { PHIS_CDN_MINT_NONCE_LENGTH, PHIS_CDN_SIGNED_PATH_PREFIX } from "@phis/contracts/addon";
 
 import { PHIS_CDN_SIGNING_SECRET_PATTERN } from "../lib/cdn-core.ts";
 import { PHI_ACME_WEBROOT, renderApacheAcmeChallenge, renderApacheHttpsRedirect, renderApacheSslLines } from "../lib/proxy-tls-blocks.ts";
@@ -19,6 +19,15 @@ import { PHI_ACME_WEBROOT, renderApacheAcmeChallenge, renderApacheHttpsRedirect,
  *
  * The signing secret is never part of what is printed: it lives in a file of its own, readable by root and
  * the web server's group, which the printed file includes or the Lua reads.
+ *
+ * The storage's web port picks the bucket by the `Host` it is asked with, so the public side never passes
+ * the visitor's `Host` (nor a host from an absolute URI in the request line) on: it asks with the CDN's own
+ * host, the public bucket's name. Otherwise a visitor who names the private bucket's alias, on a vhost that
+ * answers unknown names, reads a Private file without a signature.
+ *
+ * A minted nonce is exactly `PHIS_CDN_MINT_NONCE_LENGTH` base64url characters, and each file checks that
+ * before the signature: the scheme puts no separator between path and nonce, so only a fixed length keeps
+ * the address of `x.zip.sig` from opening `x.zip` with `n=.sig<nonce>`.
  */
 
 export type PhisCdnWebServerFormat = "nginx" | "apache" | "caddy";
@@ -46,6 +55,9 @@ export type PhisCdnHostInput = {
   tls: boolean;
   private: PhisCdnPrivateHostInput | null;
 };
+
+/** What a minted nonce is, as a regular expression nginx reads: base64url, of exactly the minted length. */
+const NONCE_PATTERN = `^[A-Za-z0-9_-]{${PHIS_CDN_MINT_NONCE_LENGTH}}$`;
 
 /** A host as part of a server's own names: what a variable, a log or a map may carry. */
 function hostToken(host: string) {
@@ -92,8 +104,9 @@ export function renderPhisCdnNginxConfig(input: PhisCdnHostInput) {
     "        limit_except GET { deny all; }",
     `        proxy_pass ${input.upstream};`,
     "        proxy_http_version 1.1;",
-    "        # Garage serves the bucket named after the host it is asked for.",
-    "        proxy_set_header Host $host;",
+    "        # Garage serves the bucket named after the host it is asked for: always this host's, the public",
+    "        # bucket, never one a visitor names in Host or in an absolute URI (the private bucket's alias).",
+    `        proxy_set_header Host ${input.host};`,
     "        proxy_buffering off;",
     "        proxy_hide_header Cache-Control;",
     "        proxy_hide_header Content-Disposition;",
@@ -116,6 +129,9 @@ export function renderPhisCdnNginxConfig(input: PhisCdnHostInput) {
       `        secure_link_md5 "$arg_e$uri$arg_n $${phisCdnNginxSecretVariable(input.host)}";`,
       "        # The nonce is logged, never the signature: served bytes are reconciled with Core's grants.",
       `        set $phis_cdn_nonce_${token} $arg_n;`,
+      "        # The nonce has its minted length, checked before the signature: path and nonce meet without a",
+      "        # separator, so /.p/x.zip with n=.sig<nonce> would carry the signature of /.p/x.zip.sig.",
+      `        if ($arg_n !~ "${NONCE_PATTERN}") { return 403; }`,
       "        # No signature or a wrong one: 403. Signed but expired: 410, and the client mints again.",
       "        if ($secure_link = \"\") { return 403; }",
       "        if ($secure_link = \"0\") { return 410; }",
@@ -168,7 +184,7 @@ export function renderPhisCdnNginxConfig(input: PhisCdnHostInput) {
     "",
     ...acme,
     "",
-    ...(input.tls ? ["    location / {", "        return 301 https://$host$request_uri;", "    }"] : [...proxy, ...gated]),
+    ...(input.tls ? ["    location / {", `        return 301 https://${input.host}$request_uri;`, "    }"] : [...proxy, ...gated]),
     "}",
   ];
   if (input.tls) {
@@ -223,6 +239,11 @@ function phis_cdn_check(r)
   if type(e) ~= "string" or type(n) ~= "string" or type(s) ~= "string" or not e:match("^%d+$") then
     return 403
   end
+  -- The nonce has its minted length, checked first: path and nonce meet without a separator, so
+  -- /.p/x.zip with n=.sig<nonce> would carry the signature of /.p/x.zip.sig.
+  if #n ~= ${PHIS_CDN_MINT_NONCE_LENGTH} or not n:match("^[A-Za-z0-9_%-]+$") then
+    return 403
+  end
   -- The private log carries the nonce, never the signature (LogFormat %{phis_cdn_nonce}n).
   r.notes["phis_cdn_nonce"] = n
   local file = io.open(SECRET_FILE, "r")
@@ -253,13 +274,17 @@ export function renderPhisCdnApacheConfig(input: PhisCdnHostInput) {
   const token = hostToken(input.host);
   const proxy = [
     "  ProxyRequests Off",
-    "  # Garage serves the bucket named after the host it is asked for.",
+    "  # Garage serves the bucket named after the host it is asked for: the Host set in each Location below,",
+    "  # never the visitor's (nor one from an absolute URI). It stays On: Off would send the upstream's address,",
+    "  # which no RequestHeader replaces.",
     "  ProxyPreserveHost On",
     "  ProxyPass /.well-known/acme-challenge/ !",
     ...(input.private ? [`  ProxyPass ${PHIS_CDN_SIGNED_PATH_PREFIX} ${input.upstream}/`] : []),
     `  ProxyPass / ${input.upstream}/`,
     "",
     "  <Location \"/\">",
+    "    # Always this host's bucket, the public one; the private side below sets its own after this.",
+    `    RequestHeader set Host "${input.host}"`,
     "    <LimitExcept GET>",
     "      Require all denied",
     "    </LimitExcept>",
@@ -354,8 +379,8 @@ ${input.tls ? input.host : `http://${input.host}`} {
 \trespond @write 403
 
 \treverse_proxy ${scheme}${address} {
-\t\t# Garage serves the bucket named after the host it is asked for.
-\t\theader_up Host {host}
+\t\t# Garage serves the bucket named after the host it is asked for: always this one, never a visitor's.
+\t\theader_up Host ${input.host}
 \t\t# A key is written once, so its bytes never change; an answer without them may change.
 \t\t@stored status 200 206 304
 \t\thandle_response @stored {

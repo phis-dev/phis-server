@@ -90,13 +90,17 @@ exports[`the CDN host's files > apache: the same vhost, the Lua check on /.p/ an
   SSLCertificateKeyFile /etc/letsencrypt/live/cdn.example.com/privkey.pem
 
   ProxyRequests Off
-  # Garage serves the bucket named after the host it is asked for.
+  # Garage serves the bucket named after the host it is asked for: the Host set in each Location below,
+  # never the visitor's (nor one from an absolute URI). It stays On: Off would send the upstream's address,
+  # which no RequestHeader replaces.
   ProxyPreserveHost On
   ProxyPass /.well-known/acme-challenge/ !
   ProxyPass /.p/ http://127.0.0.1:3902/
   ProxyPass / http://127.0.0.1:3902/
 
   <Location "/">
+    # Always this host's bucket, the public one; the private side below sets its own after this.
+    RequestHeader set Host "cdn.example.com"
     <LimitExcept GET>
       Require all denied
     </LimitExcept>
@@ -141,6 +145,11 @@ function phis_cdn_check(r)
   if type(e) ~= "string" or type(n) ~= "string" or type(s) ~= "string" or not e:match("^%d+$") then
     return 403
   end
+  -- The nonce has its minted length, checked first: path and nonce meet without a separator, so
+  -- /.p/x.zip with n=.sig<nonce> would carry the signature of /.p/x.zip.sig.
+  if #n ~= 16 or not n:match("^[A-Za-z0-9_%-]+$") then
+    return 403
+  end
   -- The private log carries the nonce, never the signature (LogFormat %{phis_cdn_nonce}n).
   r.notes["phis_cdn_nonce"] = n
   local file = io.open(SECRET_FILE, "r")
@@ -174,8 +183,8 @@ cdn.example.com {
 	respond @write 403
 
 	reverse_proxy 127.0.0.1:3902 {
-		# Garage serves the bucket named after the host it is asked for.
-		header_up Host {host}
+		# Garage serves the bucket named after the host it is asked for: always this one, never a visitor's.
+		header_up Host cdn.example.com
 		# A key is written once, so its bytes never change; an answer without them may change.
 		@stored status 200 206 304
 		handle_response @stored {
@@ -230,7 +239,7 @@ server {
     }
 
     location / {
-        return 301 https://$host$request_uri;
+        return 301 https://cdn.example.com$request_uri;
     }
 }
 
@@ -246,8 +255,9 @@ server {
         limit_except GET { deny all; }
         proxy_pass http://127.0.0.1:3902;
         proxy_http_version 1.1;
-        # Garage serves the bucket named after the host it is asked for.
-        proxy_set_header Host $host;
+        # Garage serves the bucket named after the host it is asked for: always this host's, the public
+        # bucket, never one a visitor names in Host or in an absolute URI (the private bucket's alias).
+        proxy_set_header Host cdn.example.com;
         proxy_buffering off;
         proxy_hide_header Cache-Control;
         proxy_hide_header Content-Disposition;
@@ -267,6 +277,9 @@ server {
         secure_link_md5 "$arg_e$uri$arg_n $phis_cdn_secret_cdn_example_com";
         # The nonce is logged, never the signature: served bytes are reconciled with Core's grants.
         set $phis_cdn_nonce_cdn_example_com $arg_n;
+        # The nonce has its minted length, checked before the signature: path and nonce meet without a
+        # separator, so /.p/x.zip with n=.sig<nonce> would carry the signature of /.p/x.zip.sig.
+        if ($arg_n !~ "^[A-Za-z0-9_-]{16}$") { return 403; }
         # No signature or a wrong one: 403. Signed but expired: 410, and the client mints again.
         if ($secure_link = "") { return 403; }
         if ($secure_link = "0") { return 410; }

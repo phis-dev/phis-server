@@ -1189,9 +1189,13 @@ is; the bytes never pass Core.
 
 - **A bucket of its own.** `phis cdn attach --private-profile <key>` binds a second Cdn Profile as the private
   bucket (`site_cdns.private_storage_profile_id`) and stores a signing secret (32 random bytes, hex) as the Core
-  secret `site:<site>:core:cdn.signing.<id>` (`signing_secret_reference`). The public `location /` proxies the
-  public bucket only, so `GET /<key>` of a Private file is a 404 by absence, not by a rule a later edit could
-  loosen. A key is unique across both buckets; the row's Private bit says which one holds the bytes.
+  secret `site:<site>:core:cdn.signing.<id>` (`signing_secret_reference`). The public `location /` asks the
+  storage with the CDN's own host as `Host`, never the visitor's: Garage picks the bucket by `Host`, so a
+  visitor naming the private bucket's alias (in `Host` or in an absolute URI) would otherwise be served from it
+  wherever the vhost answers unknown names. So `GET /<key>` of a Private file is a 404 by absence. The private
+  bucket is still a website bucket on Garage's web port, readable by name to anything that reaches that port
+  another way: keep the port on loopback and give the private bucket an alias nobody guesses (random, not
+  `private.<cdn host>`). A key is unique across both buckets; the row's Private bit says which one holds the bytes.
 - **Publishing.** `phis cdn publish --private --requires a,b` and `cdn-publish:v1` `import`/`put` with
   `flags: Private, requires` (a link cannot be Private, `link-not-private`). `requires` is 1 to 20 products of
   the Site, any-of, kept in `site_cdn_file_requirements`; Core refuses an unknown one (`requires-invalid`) and a
@@ -1213,12 +1217,15 @@ is; the bytes never pass Core.
 - **Counting.** Every mint is one `site_cdn_grants` row (subject, Add-on, nonce, `Resume`); `cdn:v1.grantCounts`
   counts those without `Resume`. No address and no signature is stored. `phis cdn grants` lists them; they are
   forgotten after 13 months (`queues.prune`).
-- **The CDN host.** `phis cdn nginx` adds `location ^~ /.p/` with `secure_link` (403 wrong, 410 expired), the
+- **The CDN host.** `phis cdn nginx` adds `location ^~ /.p/` with `secure_link` (403 for a nonce that is not
+  exactly 16 base64url characters -- path and nonce meet without a separator, so only that length keeps the
+  address of `x.zip.sig` from opening `x.zip` --, 403 wrong, 410 expired), the
   private bucket by `Host`, `private, no-store`, `no-referrer`, the query not passed on, and a private log with
   the nonce. The secret sits in a file of its own the vhost includes. `--format apache` checks the same scheme
   with a few lines of Lua (mod_lua), because Apache's expressions hash to hex only. Caddy cannot compute it
   without a plugin and is refused for a CDN with a private bucket.
-- **Rotating** (`phis cdn rotate-secret`) writes a new secret under a new reference and deletes the old one.
+- **Rotating** (`phis cdn rotate-secret`) writes a new secret under a new reference and deletes the old one;
+  `--write` needs `--secret-file`, the path the vhost includes.
   Addresses minted before stop verifying once the host reads the new one, and clients mint again.
 - **Removing a Site** deletes its files' requirements first, in the same transaction: the key to the product is
   immediate (a product a gated file requires is never removed from under it), and the Site's cascade reaches

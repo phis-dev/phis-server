@@ -1417,8 +1417,9 @@ subject, addonId, nonce, flags, mintedAt, expiresAt }] }`.
 ### `phis cdn nginx --site <site key> --upstream <origin> [--format nginx|apache|caddy] [--tls] [--secret-file <path>] [--private-host <bucket>] [--write]`
 
 The server block for the CDN's host, which is taken from the public base URL and must have no path. It allows
-GET only, proxies to `--upstream` with the visitor's `Host` (Garage serves the website bucket named after the
-host it is asked for), and adds `Content-Disposition: attachment` and `X-Content-Type-Options: nosniff`.
+GET only, proxies to `--upstream` with the CDN's own host as `Host` (Garage serves the website bucket named after
+the host it is asked for), never the visitor's: a `Host` header or an absolute URI naming the private bucket's
+alias would otherwise read a Private file unsigned wherever this server block answers unknown names. It adds `Content-Disposition: attachment` and `X-Content-Type-Options: nosniff`.
 `Cache-Control` follows the status: `public, max-age=31536000, immutable` for 200, 206 and 304, `no-store`
 for every other answer, so a 404 does not outlive the publish that ends it. Port 80 answers certbot's challenge from
 `/var/www/phis-acme`. `--tls` adds the 443 host with the Let's Encrypt paths and turns port 80 into a
@@ -1428,6 +1429,8 @@ redirect. Without `--write` the file is printed; with it, it is written to
 
 Where the CDN has a private bucket, the file also serves `location ^~ /.p/`: nginx `secure_link` checks the
 minted address (`s` = base64url MD5 of `"<e><uri><n> <secret>"`, `phisCdnSignedPayload`), answers `403` for a
+nonce that is not exactly 16 base64url characters (checked first: path and nonce meet without a separator, so
+only the fixed length keeps the address of `x.zip.sig` from opening `x.zip` with `n=.sig<nonce>`), `403` for a
 missing or wrong signature and `410` for an expired one, and proxies to the private bucket by `Host`
 `--private-host` (default: the private Profile's `bucket`), GET only, `Cache-Control: private, no-store`,
 `Referrer-Policy: no-referrer`, attachment, the query not passed on. Its log
@@ -1438,9 +1441,11 @@ it to another path, which the printed file then includes.
 
 `--format apache` prints the same host as Apache virtual hosts (`a2enmod proxy proxy_http headers` and, for a
 private bucket, `lua`; `ssl` with `--tls`). Apache has no `secure_link` and its expressions hash to hex only,
-so `/.p/` is checked by a `LuaHookAccessChecker` whose Lua (`/etc/apache2/phis-cdn/<host>.lua`) is printed
+so `/.p/` is checked by a `LuaHookAccessChecker` (the nonce's length first, as nginx) whose Lua (`/etc/apache2/phis-cdn/<host>.lua`) is printed
 after the vhost; it reads the secret per request from `/etc/apache2/phis-cdn/<host>.secret` (`--secret-file`
-writes it). `--format caddy` prints a Caddyfile site block for a CDN without a private bucket; with one it is
+writes it). The public `Location` sets `RequestHeader set Host "<host>"` with `ProxyPreserveHost On` (Off would send the
+upstream's address, which `RequestHeader` does not replace), the private one its bucket's after it.
+`--format caddy` prints a Caddyfile site block for a CDN without a private bucket (`header_up Host <host>`); with one it is
 refused, because Caddy cannot compute the scheme's MD5 without a plugin -- use nginx (also on Windows) or Apache
 there. `--write` writes nginx only. `--json`: `{ ok, action: "cdn.nginx", format, site, host, private:
 { bucketHost, secretFile, luaFile } | null, secretFile: { path, group } | null, companions: [{ path, content }],
@@ -1451,11 +1456,14 @@ content, written }`.
 `phis cdn nginx --write` for the plain host, a certificate with `certbot certonly --webroot`, then the HTTPS
 file. DNS must point here first. With a private bucket the secret file is written first.
 
-### `phis cdn rotate-secret --site <site key> [--format nginx|apache] [--secret-file <path>] [--write]`
+### `phis cdn rotate-secret --site <site key> [--format nginx|apache] [--secret-file <path> [--write]]`
 
 A new signing secret under a new reference; the old one is deleted. Core signs with the new one at once, the CDN
-host once it reads the new file: `--secret-file` writes it there in the format's syntax, `--write` writes nginx's
-default file and runs `nginx -t` and a reload. Addresses minted before stop verifying (`403`) and clients mint
+host once it reads the new file: `--secret-file` writes it there in the format's syntax, and `--write` (nginx)
+then runs `nginx -t` and a reload. `--write` needs `--secret-file`: Core does not keep the path the vhost
+includes, so it is stated each time -- `/etc/nginx/phis-cdn/<host>.secret.conf` where `phis cdn nginx` was run
+without `--secret-file`. `--format caddy`, `--write` with another format and `--write` without `--secret-file`
+are refused before anything is rotated. Addresses minted before stop verifying (`403`) and clients mint
 again; one lives an hour at most. Apache's Lua reads the file per request and needs no reload. `--json`:
 `{ ok, action: "cdn.rotate-secret", site, host, reference, previousRemoved, secretFile, reloaded, note }`.
 

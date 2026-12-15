@@ -56,6 +56,25 @@ describe("a minted address", () => {
     expect(decodeURIComponent(new URL(url).pathname)).toBe(phisCdnSignedUri(KEY));
   });
 
+  it("leaves path and nonce without a separator, so the CDN host must hold the nonce to its minted length", () => {
+    // The address of x.zip.sig carries the signature of x.zip with the nonce ".sig<nonce>": the same payload.
+    const nonce = "AbCdEfGh12345678";
+    const signed = signPhisCdnAddress({ expires: 1767225600, uri: phisCdnSignedUri("app/1/x.zip.sig"), nonce, secret: SECRET });
+    expect(signPhisCdnAddress({ expires: 1767225600, uri: phisCdnSignedUri("app/1/x.zip"), nonce: `.sig${nonce}`, secret: SECRET })).toBe(signed);
+    // Both files refuse that nonce before they look at the signature; a minted one passes.
+    const nginx = renderPhisCdnNginxConfig(gated());
+    const rule = /if \(\$arg_n !~ "([^"]+)"\) \{ return 403; \}/u.exec(nginx);
+    expect(rule?.[1]).toBe("^[A-Za-z0-9_-]{16}$");
+    const pattern = new RegExp(rule![1]!, "u");
+    expect(pattern.test(`.sig${nonce}`)).toBe(false);
+    expect(pattern.test(nonce.slice(1))).toBe(false);
+    expect(pattern.test(newPhisCdnMintNonce())).toBe(true);
+    expect(nginx.indexOf("if ($arg_n !~")).toBeLessThan(nginx.indexOf("if ($secure_link = \"\")"));
+    const lua = renderPhisCdnApacheLua({ host: "cdn.example.com", secretFile: "/etc/apache2/phis-cdn/cdn.example.com.secret" });
+    expect(lua).toContain("if #n ~= 16 or not n:match(\"^[A-Za-z0-9_%-]+$\") then\n    return 403");
+    expect(lua.indexOf("if #n ~= 16")).toBeLessThan(lua.indexOf("local hex = r:md5"));
+  });
+
   it("draws a nonce of 16 base64url characters and a secret of 64 hex digits", () => {
     expect(newPhisCdnMintNonce()).toMatch(/^[A-Za-z0-9_-]{16}$/u);
     expect(newPhisCdnSigningSecret()).toMatch(/^[0-9a-f]{64}$/u);
@@ -79,6 +98,11 @@ describe("the CDN host's files", () => {
     expect(file).toContain("if ($secure_link = \"\") { return 403; }");
     expect(file).toContain("if ($secure_link = \"0\") { return 410; }");
     expect(file).toContain("proxy_set_header Host private.cdn.example.com;");
+    // The public side asks for the public bucket by the CDN's own host: a visitor's Host never picks the
+    // private bucket (H1). No $host anywhere in the file, the redirect included.
+    expect(file).toContain("proxy_set_header Host cdn.example.com;");
+    expect(file).not.toContain("$host");
+    expect(renderPhisCdnNginxConfig(gated({ tls: false }))).not.toContain("$host");
     expect(file).toContain("proxy_pass http://127.0.0.1:3902/;");
     expect(file).toContain("add_header Cache-Control \"private, no-store\" always;");
     expect(file).toContain("set $phis_cdn_nonce_cdn_example_com $arg_n;");
@@ -112,6 +136,13 @@ describe("the CDN host's files", () => {
     expect(rendered.content.indexOf("ProxyPass /.p/")).toBeLessThan(rendered.content.indexOf("ProxyPass / http"));
     expect(rendered.content).toContain("LuaHookAccessChecker /etc/apache2/phis-cdn/cdn.example.com.lua phis_cdn_check early");
     expect(rendered.content).toContain("RequestHeader set Host \"private.cdn.example.com\"");
+    // The public Location names the public bucket, and the private one, merged after it, overrides it (H1).
+    // ProxyPreserveHost stays On: Off would send the upstream's address and ignore RequestHeader.
+    expect(rendered.content).toContain("ProxyPreserveHost On");
+    expect(rendered.content.indexOf("RequestHeader set Host \"cdn.example.com\"")).toBeGreaterThan(0);
+    expect(rendered.content.indexOf("RequestHeader set Host \"cdn.example.com\""))
+      .toBeLessThan(rendered.content.indexOf("RequestHeader set Host \"private.cdn.example.com\""));
+    expect(renderPhisCdnApacheConfig(gated({ private: null, tls: false }))).toContain("RequestHeader set Host \"cdn.example.com\"");
     expect(rendered.content).toContain("<LimitExcept GET>");
     expect(rendered.content).toContain("\"expr=%{REQUEST_STATUS} in {'200', '206', '304'}\"");
     expect(rendered.content).toMatchSnapshot();
@@ -139,6 +170,8 @@ describe("the CDN host's files", () => {
     expect(file).toContain("cdn.example.com {");
     expect(file).toContain("reverse_proxy 127.0.0.1:3902 {");
     expect(file).toContain("@stored status 200 206 304");
+    expect(file).toContain("header_up Host cdn.example.com");
+    expect(file).not.toContain("{host}");
     expect(file).toMatchSnapshot();
     expect(() => renderPhisCdnCaddyConfig(gated())).toThrow(PHIS_CDN_CADDY_PRIVATE_REFUSAL);
     expect(() => renderPhisCdnSecretFile("caddy", "cdn.example.com", SECRET)).toThrow(/--format nginx/u);

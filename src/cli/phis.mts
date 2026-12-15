@@ -586,7 +586,7 @@ Usage:
   phis cdn nginx    --site <site key> --upstream <origin> [--format nginx|apache|caddy] [--tls]
                     [--secret-file <path>] [--private-host <bucket>] [--write]
   phis cdn tls      --site <site key> --upstream <origin> [--email <email>] [--secret-file <path>] [--private-host <bucket>]
-  phis cdn rotate-secret --site <site key> [--format nginx|apache] [--secret-file <path>] [--write]
+  phis cdn rotate-secret --site <site key> [--format nginx|apache] [--secret-file <path> [--write]]
   phis api nginx    --site <site key> --host <api host> --upstream <site origin> [--core <origin>]
                     [--format nginx|apache] [--tls] [--write]
   phis api tls      --site <site key> --host <api host> --upstream <site origin> [--core <origin>] [--email <email>]

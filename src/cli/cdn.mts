@@ -47,6 +47,7 @@ import { PhiMediaStorageProfileFlags } from "../lib/constants/media.ts";
 import { buildPhiSecretReference } from "../lib/secrets/reference.ts";
 import {
   defaultPhisCdnPrivateFiles,
+  PHIS_CDN_CADDY_PRIVATE_REFUSAL,
   readPhisCdnWebServerFormat,
   renderPhisCdnNginxConfig,
   renderPhisCdnSecretFile,
@@ -560,8 +561,9 @@ export async function obtainCdnTls(deps: PhisCdnCommandDeps, flags: FlagMap) {
 /**
  * `phis cdn rotate-secret`: a new signing secret under a new reference, the old one removed. Addresses minted
  * before stop verifying once the web server reads the new one (`403`); a client mints again, and a minted
- * address lives an hour at most. `--secret-file <path> [--format]` writes the new one there; `--write`
- * writes nginx's default file on this host and reloads it.
+ * address lives an hour at most. `--secret-file <path> [--format nginx|apache]` writes the new one there;
+ * `--write` (nginx, with `--secret-file`: the path the vhost includes, which Core does not keep) also checks
+ * and reloads nginx on this host. Everything a flag can get wrong is refused before the secret is rotated.
  */
 export async function rotateCdnSecret(deps: PhisCdnCommandDeps, flags: FlagMap) {
   const site = await requireSite(deps.pool, flags);
@@ -569,14 +571,20 @@ export async function rotateCdnSecret(deps: PhisCdnCommandDeps, flags: FlagMap) 
   if (!cdn || cdn.privateStorageProfileId === null || !cdn.signingSecretReference) {
     throw new Error(`The CDN of ${site.key} has no private bucket, so it signs nothing. Attach one: phis cdn attach --private-profile <key>.`);
   }
+  // Refused before anything is rotated: a refusal after it would leave the new secret where no host reads it.
   const format = readPhisCdnWebServerFormat(optional(flags, "format"));
+  if (format === "caddy") throw new Error(PHIS_CDN_CADDY_PRIVATE_REFUSAL);
   const write = flags.get("write") === true;
   if (write && format !== "nginx") throw new Error(`--write writes nginx on this host; write the ${format} secret with --secret-file.`);
+  const path = optional(flags, "secret-file");
+  if (write && path === undefined) {
+    throw new Error("--write needs --secret-file <path>: the file the CDN's nginx includes, as phis cdn nginx printed it "
+      + "(/etc/nginx/phis-cdn/<host>.secret.conf unless it was given another --secret-file).");
+  }
   const host = new URL(cdn.publicBaseUrl).hostname;
   const stored = await storeSigningSecret(deps, site);
   await setSiteCdnPrivate(deps.pool, { siteId: site.id, privateStorageProfileId: cdn.privateStorageProfileId, signingSecretReference: stored.reference });
   const previousRemoved = deps.deleteSecret ? await deps.deleteSecret(cdn.signingSecretReference) : false;
-  const path = optional(flags, "secret-file") ?? (write ? defaultPhisCdnPrivateFiles("nginx", host).secretFile : undefined);
   const secretFile = path === undefined ? null : writePhisCdnServerFile(path, renderPhisCdnSecretFile(format, host, stored.value));
   const reload = write ? [runPhiSystemCommand("nginx", ["-t"]), reloadPhiWebServer("nginx", "reload")] : null;
   return {

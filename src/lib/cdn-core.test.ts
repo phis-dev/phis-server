@@ -100,7 +100,7 @@ describe("the CDN host's nginx file", () => {
     expect(plain).not.toContain("443");
 
     const tls = renderPhisCdnNginxConfig({ host: "cdn.example.com", upstream: "http://127.0.0.1:3912", tls: true, private: null });
-    expect(tls).toContain("return 301 https://$host$request_uri;");
+    expect(tls).toContain("return 301 https://cdn.example.com$request_uri;");
     expect(tls).toContain("/etc/letsencrypt/live/cdn.example.com/fullchain.pem");
     expect(tls).toContain("Strict-Transport-Security");
   });

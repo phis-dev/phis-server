@@ -380,4 +380,17 @@ describe.skipIf(!configured)("private CDN files", () => {
     expect(url.searchParams.get("s")).toBe(createHash("md5")
       .update(phisCdnSignedPayload(e, decodeURIComponent(url.pathname), url.searchParams.get("n")!, secrets.get(after)!)).digest("base64url"));
   });
+
+  it("refuses a rotation the CDN host could not take before it rotates anything", async () => {
+    await attach();
+    const before = (await readSiteCdn(pool, site.id))!.signingSecretReference!;
+    // Caddy cannot serve a private bucket, so no secret file of its kind exists (N2).
+    await expect(cdn("rotate-secret", { format: "caddy", "secret-file": path.join(root, "never.conf") })).rejects.toThrow(/Caddy cannot check/u);
+    // --write writes where the vhost includes, which Core does not keep: stated, never guessed (N3).
+    await expect(cdn("rotate-secret", { write: true })).rejects.toThrow(/--write needs --secret-file/u);
+    await expect(cdn("rotate-secret", { format: "apache", write: true, "secret-file": path.join(root, "never.secret") }))
+      .rejects.toThrow(/--write writes nginx/u);
+    expect((await readSiteCdn(pool, site.id))!.signingSecretReference).toBe(before);
+    expect(secrets.has(before)).toBe(true);
+  });
 });
