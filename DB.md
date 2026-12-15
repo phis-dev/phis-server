@@ -2074,7 +2074,7 @@ Contract:
 - partial index `entitlements_ending_idx` on `(ends_at) WHERE ends_at IS NOT NULL AND ended_event_at IS NULL`
 
 Contract:
-- One source's statement that a subject holds a product. `source` is the writing Add-on's id, or `@phis/server` for an entry the operator wrote by hand (`phis entitlement grant|revoke`).
+- One source's statement that a subject holds a product. `source` is the writing Add-on's id, or `@phis/server` for an entry the operator wrote by hand (`phis entitlement grant|revoke`) or one a group rule gave (`entitlement_group_origins`, reference `group-rule:<rule>:<subject>`).
 - `reference` is the source's own name for it (an order number) and makes writing idempotent: a second grant on `(site_id, source, product, reference)` answers the first entry and writes and emits nothing.
 - `product` is a product id (`phis.products`) and no foreign key: an entry whose product does not exist (any more) is kept and does not count.
 - `flags` are `PhisEntitlementFlag`: `1 = Revoked`, `2 = Suspended`.
@@ -2129,6 +2129,42 @@ Contract:
 - `grant` and `update` need the row to cover the product's supplier (or the free-own case); `revoke` needs none.
 - `granted_by_user_id` is NULL where the operator allowed it from the CLI or the granting user is gone.
 - Removing a row does not remove the entries the source wrote: they are statements about the past.
+
+### `phis.entitlement_group_rules`
+
+- `id SERIAL PRIMARY KEY`
+- `site_id SMALLINT NOT NULL`, `group_id INT NOT NULL`, `FOREIGN KEY (group_id, site_id) REFERENCES phis.site_groups (id, site_id) ON DELETE CASCADE`
+- `product VARCHAR(255) NOT NULL` (the product id's spelling, as `entitlements.product`; no foreign key)
+- `set_by VARCHAR(255) NOT NULL` (an Add-on id's spelling, or `@phis/server`)
+- `set_by_user_id INT NULL REFERENCES phis.user_accounts(id) ON DELETE SET NULL`
+- `created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()`
+- `UNIQUE (site_id, group_id, product)` (`entitlement_group_rules_unique`)
+- index `entitlement_group_rules_product_idx` on `(site_id, product)`
+
+Contract:
+- "Members of this group hold this product" (`entitlements:v1` `setGroupRule`, `PhisEntitlementGroupRule`; phis-contracts 0.15, owner 2026-12-15). `set_by` is the Add-on that set it (on one of its own groups, for a product it may `grant`), or `@phis/server` where staff set it (`phis entitlement group-rule set`); `set_by_user_id` the person acting for staff, NULL for an Add-on or the operator at the shell.
+- Written and removed under the Site's nesting lock, exclusive (`lockPhiGroupNesting`), with the group and the product read under a share lock: a new rule needs the group in service and the product `active`, and gives every current member an entry in the same transaction (`syncPhisGroupRuleEntitlements`, one statement for all). Removing it revokes every entry it gave first, then deletes the row; the entries' origins keep their group.
+- A group is retired rather than deleted, so its rules stay with it and give nothing while it is retired.
+- Added for 0.15 by `CREATE` only; an existing database creates the table with `phis schema apply`.
+
+### `phis.entitlement_group_origins`
+
+- `entitlement_id INT PRIMARY KEY REFERENCES phis.entitlements(id) ON DELETE CASCADE`
+- `site_id SMALLINT NOT NULL REFERENCES phis.sites(id) ON DELETE CASCADE`
+- `rule_id INT NULL REFERENCES phis.entitlement_group_rules(id) ON DELETE SET NULL`
+- `group_id INT NOT NULL`
+- `subject_id INT NOT NULL REFERENCES phis.entitlement_subjects(id) ON DELETE CASCADE`
+- `flags INT NOT NULL DEFAULT 0`
+- `UNIQUE (rule_id, subject_id)` (`entitlement_group_origins_rule_subject_unique`)
+- index `entitlement_group_origins_subject_idx` on `(subject_id)`; partial index `entitlement_group_origins_owed_idx` on `(site_id, entitlement_id) WHERE (flags & 1) <> 0`
+
+Contract:
+- What a group rule gave: one row per entry Core wrote because its subject is a member of the rule's group, one per rule and subject however many ways the subject is in the group. The entry is an ordinary `entitlements` row -- source `@phis/server`, reference `group-rule:<rule>:<subject reference>`, no end, quantity 1 on a counted product and NULL otherwise -- and this row is its origin: `PhisEntitlement.origin` answers `{ kind: "group", groupId: group_id }` where a row exists, `{ kind: "source" }` otherwise. The entitlement tables are not altered for it.
+- No source's write reaches such an entry: `updateEntitlement` (a source's `update`/`revoke`, staff's `phis entitlement revoke`) passes entries with a row here by, and a grant of the source `@phis/server` under a reference starting with `group-rule:` is refused.
+- The entries follow the memberships on the write path (`recomputePhiNestedMemberships` ends in `syncPhisGroupRuleEntitlements` for its people): due -- a valid `site_group_members` row of the subject's user in the rule's group, its own or one an edge implies, and the group in service -- and without an entry, one is written where the product is `active`, and a revoked one is set in force again (`starts_at` now); not due and in force, it is revoked. A membership that runs out or goes with the Site membership is revoked by the job `entitlements.expire` (`revokeLapsedPhisGroupRuleEntitlements`, at most 500 people a run).
+- `flags`: `1` = the entry changed and its `entitlement.changed` is owed. Set in the change's transaction; `announcePhisGroupRuleEntitlements` clears it in batches of 500 together with writing the outbox rows (`FOR UPDATE SKIP LOCKED`), after the commit of a server write and in `entitlements.expire` for what is left (the CLI's changes among them).
+- `rule_id` goes to NULL when the rule is removed (after its entries were revoked); `group_id` stays as the entry's origin.
+- Added for 0.15 by `CREATE` only; an existing database creates the table with `phis schema apply`.
 
 ### `phis.site_addresses`
 
@@ -2520,6 +2556,18 @@ Contract:
 - `resolved_at` and `closed_at` are written by the status move and never by a caller. Arriving at `Resolved` stamps `resolved_at` afresh, leaving it for anything short of `Closed` clears it, and `closed_at` is set only while the ticket is `Closed`.
 - `last_public_message_at` and `last_internal_message_at` are set by the message write in the ticket's thread: a person's message the requester can read, and an `Internal` note, respectively. An integration's message sets neither.
 - A `Resolved` ticket with a requester closes after the requester window passes in silence: the type's `requester_window_days`, else the Site's (`site_thread_config`), counted from `resolved_at`. A Site at `0` switches this off for every type, a type at `0` waits for a Supporter, and a ticket without a requester always does. The close needs nobody to run anything: every read derives it from one expression (`src/db/support-requester-window.mts`) and shows the ticket `Closed` as of the window's end, and every write that locks the ticket records it first -- so an answer after the window answers a closed ticket. The Core job `support-tickets.close` (daily; `phis maintain`, `support-requester-window`, runs the same step by hand) writes it down for tickets nobody touches again, at most 500 a run.
+
+### `phis.support_ticket_resolutions`
+
+- `ticket_id INT PRIMARY KEY REFERENCES phis.support_tickets(id) ON DELETE CASCADE`
+- `token VARCHAR(32) NOT NULL`
+- `resolved_at TIMESTAMPTZ NOT NULL DEFAULT NOW()`
+- `CHECK (token ~ '^[A-Za-z0-9_-]{24}$')`
+
+Contract:
+- The resolution a ticket stands at: `PhisSupportTicket.resolutionToken`, what `support:v1` `announceDelivery` is asked against. One row per ticket; the status move that arrives at `Resolved` (`moveSupportTicketStatusWithDb`) replaces its token with a new one (18 random bytes, base64url), and nothing else writes it -- unlike `updated_at`, which any activity moves -- so a ticket reopened and resolved again carries another token.
+- Answered only while the ticket stands at `Resolved` (after the requester window is settled); at every other status the token is `null`, and a row a ticket left behind when it moved on is never read as its token. A ticket resolved before this table existed has no row and answers `null` until it is resolved again.
+- `announceDelivery` locks the ticket, compares the token, and writes the Add-on's reply (deduplicated by its `externalRef` in `thread_message_refs`), `delivered_at` and the cleared `AwaitingDelivery` in one transaction: `resolutionChanged` where the ticket stands at another resolution or none, `alreadyDelivered` where this resolution's `delivered_at` is set or the reference was written before. A locked or archived thread refuses the call and the window does not start.
 
 ### `phis.support_ticket_tasks`
 

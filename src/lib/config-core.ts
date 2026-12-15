@@ -1,6 +1,9 @@
 import { chownSync, readFileSync, renameSync, rmSync, statSync, writeFileSync } from "node:fs";
 import path from "node:path";
 
+import { PHIS_ADDON_EVENTS_STALL_MINUTES_MAX, PHIS_ADDON_EVENTS_STALL_MINUTES_MIN } from "@phis/contracts/addon";
+
+import { PHIS_ADDON_ID_PATTERN } from "./addons/schema-name.ts";
 import {
   PHIS_DEFAULT_MEDIA_ROOT,
   PHIS_DEFAULT_SITE_INSTANCE_ROOT,
@@ -187,6 +190,15 @@ export type PhisConfig = {
      * `PHIS_NOTICE_RESOLVED_RETENTION_DAYS_DEFAULT` (180). An open notice is never deleted.
      */
     resolvedRetentionDays?: number;
+    /**
+     * After how many minutes the oldest event an Add-on is owed on a Site counts as stalled (notice
+     * `addon-events-stalled`), by Site key and then Add-on id: a whole number from
+     * `PHIS_ADDON_EVENTS_STALL_MINUTES_MIN` (5) to `_MAX` (1440). It replaces what the Add-on's manifest
+     * suggests (`eventDelivery.stallAfterMinutes`, else `PHIS_ADDON_EVENTS_STALL_MINUTES_DEFAULT`, 30), longer
+     * or shorter. Per Site and Add-on, because the stream judged is one Add-on's on one Site. Absent: the
+     * manifest's value.
+     */
+    addonEventsStallAfterMinutes?: Record<string, Record<string, number>>;
   };
   /**
    * Local Storage defaults only. The global `local | s3` switch, the persisted public URL base, and
@@ -566,6 +578,45 @@ function describePhiNoticeRetentionProblem(config: PhisConfig) {
   return null;
 }
 
+function describePhiAddonEventsStallProblems(config: PhisConfig): string[] {
+  const stated: unknown = config.notices?.addonEventsStallAfterMinutes;
+  if (stated === undefined) return [];
+  const isRecord = (value: unknown): value is Record<string, unknown> =>
+    typeof value === "object" && value !== null && !Array.isArray(value);
+  if (!isRecord(stated)) {
+    return ["notices.addonEventsStallAfterMinutes must be an object keyed by Site key, each an object keyed by Add-on id."];
+  }
+  const problems: string[] = [];
+  for (const [siteKey, addons] of Object.entries(stated)) {
+    if (!isRecord(addons)) {
+      problems.push(`notices.addonEventsStallAfterMinutes.${siteKey} must be an object keyed by Add-on id.`);
+      continue;
+    }
+    for (const [addonId, minutes] of Object.entries(addons)) {
+      if (!PHIS_ADDON_ID_PATTERN.test(addonId)) {
+        problems.push(`notices.addonEventsStallAfterMinutes.${siteKey}: "${addonId}" is not an Add-on id (@scope/name).`);
+      }
+      if (typeof minutes !== "number" || !Number.isInteger(minutes)
+        || minutes < PHIS_ADDON_EVENTS_STALL_MINUTES_MIN || minutes > PHIS_ADDON_EVENTS_STALL_MINUTES_MAX) {
+        problems.push(`notices.addonEventsStallAfterMinutes.${siteKey}["${addonId}"] must be a whole number of minutes from `
+          + `${PHIS_ADDON_EVENTS_STALL_MINUTES_MIN} to ${PHIS_ADDON_EVENTS_STALL_MINUTES_MAX}.`);
+      }
+    }
+  }
+  return problems;
+}
+
+/**
+ * The operator's wait before an Add-on's events count as stalled on one Site
+ * (`notices.addonEventsStallAfterMinutes.<siteKey>.<addonId>`), or null where none is set. A setting of another
+ * shape or out of bounds throws, as `validatePhiConfig` reports it, rather than being read as unset.
+ */
+export function readPhiAddonEventsStallOverride(config: PhisConfig, siteKey: string, addonId: string): number | null {
+  const problems = describePhiAddonEventsStallProblems(config);
+  if (problems.length > 0) throw new Error(problems.join(" "));
+  return config.notices?.addonEventsStallAfterMinutes?.[siteKey]?.[addonId] ?? null;
+}
+
 /**
  * After how many days a resolved notice is deleted (`notices.resolvedRetentionDays`): the stated value, or
  * `PHIS_NOTICE_RESOLVED_RETENTION_DAYS_DEFAULT` where none is stated. A value of another type or out of
@@ -709,6 +760,7 @@ export function validatePhiConfig(config: PhisConfig) {
     }
   }
 
+  issues.push(...describePhiAddonEventsStallProblems(config));
   const noticeRetention = describePhiNoticeRetentionProblem(config);
   if (noticeRetention) issues.push(noticeRetention);
 

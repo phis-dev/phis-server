@@ -251,6 +251,9 @@ export const PHIS_COMMAND_FLAGS: Record<string, FlagSpec> = {
   "entitlement grant": { site: S, user: S, product: S, reference: S, ends: S, quantity: S },
   "entitlement revoke": { site: S, product: S, reference: S },
   "entitlement delivery": { site: S, entry: S, product: S, state: S, page: S, label: S },
+  "entitlement group-rule list": { site: S, group: S, product: S },
+  "entitlement group-rule set": { site: S, group: S, product: S },
+  "entitlement group-rule remove": { site: S, group: S, product: S },
 
   "secret init-key": {},
   "secret set": { name: S, site: S, addon: S, value: S },

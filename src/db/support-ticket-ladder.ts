@@ -1,5 +1,7 @@
 import "server-only";
 
+import { randomBytes } from "node:crypto";
+
 import type { PoolClient } from "pg";
 
 import {
@@ -61,7 +63,9 @@ export async function insertSupportTicketEvent(
  * requester window counts from `resolved_at`, and a timestamp somebody typed into a request body would
  * let a ticket close the moment it was resolved. Arriving at `Resolved` stamps it afresh, since a
  * ticket resolved a second time has a second window; leaving for anything short of `Closed` clears it,
- * since a ticket that is being worked on again is no longer waiting for anybody to object.
+ * since a ticket that is being worked on again is no longer waiting for anybody to object. Arriving at
+ * `Resolved` also issues the resolution a new token (`phis.support_ticket_resolutions`), which is what
+ * `support:v1` `announceDelivery` compares.
  */
 export async function moveSupportTicketStatusWithDb(
   db: DbQueryable,
@@ -94,6 +98,16 @@ export async function moveSupportTicketStatusWithDb(
      WHERE id = $1`,
     [input.ticketId, input.to, input.byUserId],
   );
+  if (input.to === PhisSupportTicketStatus.Resolved) {
+    // A new resolution, a new token (`PhisSupportTicket.resolutionToken`): what a release announced against the
+    // one before no longer speaks for this one.
+    await db.query(
+      `INSERT INTO phis.support_ticket_resolutions (ticket_id, token)
+       VALUES ($1, $2)
+       ON CONFLICT (ticket_id) DO UPDATE SET token = EXCLUDED.token, resolved_at = NOW()`,
+      [input.ticketId, randomBytes(18).toString("base64url")],
+    );
+  }
   await insertSupportTicketEvent(db, {
     ticketId: input.ticketId,
     eventType: input.eventType ?? (

@@ -1,6 +1,8 @@
 import { NextRequest, NextResponse } from "next/server";
 
-import { addThreadMessage, normalizeMessageSourceLang, PhisThreadError } from "@/db/threads";
+import { PHIS_THREAD_LOCKED_ERROR_CODE } from "@phis/contracts/threads";
+
+import { addThreadMessage, normalizeMessageSourceLang, PhisThreadError, PhisThreadLockedError } from "@/db/threads";
 import { requireSiteAuthenticatedApiContext } from "@/lib/guards/site-admin-api";
 import { logRuntimeEvent } from "@/lib/log";
 import {
@@ -20,7 +22,8 @@ import {
  *
  * Nothing here decides who may write. `addThreadMessage` reads the row through the caller's own
  * visibility predicate, so a conversation this reader cannot see is not found rather than refused, and an
- * archived one answers with the reason. That is the only place the rule exists, which is why an id from a
+ * archived one answers with the reason. A locked one answers `409` with `{ error, code: "thread_locked" }`
+ * (`PHIS_THREAD_LOCKED_ERROR_CODE`), so a composer can say why rather than show a failure. That is the only place the rule exists, which is why an id from a
  * browser is safe to take at face value here.
  */
 export async function writePhisSiteThreadMessage(
@@ -79,6 +82,9 @@ export async function writePhisSiteThreadMessage(
       assetIds: normalizePositiveIdArray(body.assetIds),
     });
   } catch (cause) {
+    if (cause instanceof PhisThreadLockedError) {
+      return NextResponse.json({ error: cause.message, code: PHIS_THREAD_LOCKED_ERROR_CODE }, { status: 409 });
+    }
     if (cause instanceof PhisThreadError) {
       return NextResponse.json({ error: cause.message }, { status: 400 });
     }

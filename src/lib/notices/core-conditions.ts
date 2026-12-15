@@ -1,12 +1,19 @@
 import "server-only";
 
-import { PhisAddonInstallationFlag } from "@phis/contracts/addon";
+import {
+  PHIS_ADDON_EVENTS_STALL_MINUTES_DEFAULT,
+  PhisAddonInstallationFlag,
+  readPhisAddonEventDelivery,
+  type PhisAddonManifestV1,
+} from "@phis/contracts/addon";
 import { PHIS_NOTICE_KEY_PATTERN } from "@phis/contracts/notices";
 
 import { readPhiAddonEventBacklog, type PhiAddonEventBacklog } from "@/db/addon-events";
 import { readPhiGivenUpMailCounts } from "@/db/notifications";
 import { PHIS_NOTICE_CORE_PROVIDER_ID, listOpenPhisNoticesOfTopic, type PhisStoredNotice } from "@/db/thread-notices";
 import { getPhisAddonInstalledManifest } from "@/lib/addons/installed";
+import { getPhisConfigSync } from "@/lib/config";
+import { readPhiAddonEventsStallOverride, type PhisConfig } from "@/lib/config-core";
 import { getPool } from "@/lib/db";
 import { logRuntimeEvent, normalizeLogThrowable } from "@/lib/log";
 
@@ -87,12 +94,28 @@ function cellKeyOf(open: PhisStoredNotice) {
 /* ------------------------------------------------------------------------------------------------ */
 
 export const PHI_ADDON_EVENTS_STALLED_NOTICE = "addon-events-stalled";
+
 /**
- * How long the oldest owed event of an Add-on may wait before its delivery counts as stalled: six runs of
- * `addon-events.deliver` (every five minutes), each of which tried it, plus a request's own attempt. A
- * healthy queue drains in one run; a handler that is merely slow is cut at 15 seconds and tried again.
+ * How long the oldest owed event of an Add-on may wait on a Site before its delivery counts as stalled, in
+ * minutes: the operator's value for that Site and Add-on (`notices.addonEventsStallAfterMinutes`), which
+ * replaces the manifest's in either direction; else the manifest's `eventDelivery.stallAfterMinutes`; else
+ * `PHIS_ADDON_EVENTS_STALL_MINUTES_DEFAULT` (30: six runs of `addon-events.deliver`, each of which tried it,
+ * plus a request's own attempt -- a healthy queue drains in one run, and a handler that is merely slow is cut
+ * at 15 seconds and tried again). Both are read strictly: a configuration or a manifest value out of bounds
+ * throws rather than reading as the default.
  */
-export const PHI_ADDON_EVENTS_STALLED_MINUTES = 30;
+export function resolvePhiAddonEventsStallMinutes(input: {
+  config: PhisConfig;
+  siteKey: string;
+  addonId: string;
+  manifest: Pick<PhisAddonManifestV1, "eventDelivery"> | undefined;
+}): number {
+  const override = readPhiAddonEventsStallOverride(input.config, input.siteKey, input.addonId);
+  if (override !== null) return override;
+  const { eventDelivery, issues } = readPhisAddonEventDelivery(input.manifest?.eventDelivery);
+  if (issues.length > 0) throw new Error(`${input.addonId}: ${issues.join("; ")}`);
+  return eventDelivery?.stallAfterMinutes ?? PHIS_ADDON_EVENTS_STALL_MINUTES_DEFAULT;
+}
 
 /**
  * The notice key of an Add-on: its id without `@`, the scope's `/` as `:`, anything else the key pattern
@@ -106,17 +129,18 @@ export function phiAddonNoticeKey(addonId: string) {
 
 /**
  * The decisions for `addon-events-stalled`, pure: an enabled Add-on whose oldest owed event waits longer
- * than the threshold is raised (with the number waiting); an open notice whose Add-on is owed nothing is
- * resolved; an open one still owed something follows the number. An Add-on switched off or not installed
- * here is left as it is: its events wait on purpose until it is switched on again.
+ * than its threshold (`stallMinutes`, per Site and Add-on) is raised (with the number waiting and the
+ * threshold); an open notice whose Add-on is owed nothing is resolved; an open one still owed something follows
+ * the number. An Add-on switched off or not installed here is left as it is: its events wait on purpose until
+ * it is switched on again.
  */
 export function judgePhiAddonEventsStalled(input: {
   backlog: readonly PhiAddonEventBacklog[];
   open: Iterable<PhisStoredNotice>;
   enabled: (addonId: string) => boolean;
+  stallMinutes: (entry: PhiAddonEventBacklog) => number;
   now: Date;
 }): PhiCoreNoticeCellDecision[] {
-  const threshold = input.now.getTime() - PHI_ADDON_EVENTS_STALLED_MINUTES * 60_000;
   const decisions: PhiCoreNoticeCellDecision[] = [];
   const owed = new Set<string>();
   const notices = [...input.open];
@@ -125,8 +149,9 @@ export function judgePhiAddonEventsStalled(input: {
     const key = phiAddonNoticeKey(entry.addonId);
     owed.add(cellOf(entry.siteId, key));
     if (!input.enabled(entry.addonId)) continue;
-    if (entry.oldestAt.getTime() < threshold || open.has(cellOf(entry.siteId, key))) {
-      decisions.push({ siteId: entry.siteId, key, raise: { addon: entry.addonId, waiting: String(entry.waiting) } });
+    const minutes = input.stallMinutes(entry);
+    if (entry.oldestAt.getTime() < input.now.getTime() - minutes * 60_000 || open.has(cellOf(entry.siteId, key))) {
+      decisions.push({ siteId: entry.siteId, key, raise: { addon: entry.addonId, waiting: String(entry.waiting), minutes: String(minutes) } });
     }
   }
   for (const notice of notices) {
@@ -141,10 +166,14 @@ export async function settlePhiAddonEventsStalledNotices(now = new Date()) {
   try {
     const [backlog, open] = await Promise.all([readPhiAddonEventBacklog(), readOpenPhiCoreNoticeCells(PHI_ADDON_EVENTS_STALLED_NOTICE)]);
     const installed = getPhisAddonInstalledManifest();
+    const config = getPhisConfigSync();
     const decisions = judgePhiAddonEventsStalled({
       backlog,
       open: open.values(),
       enabled: (addonId) => ((installed[addonId]?.flags ?? 0) & PhisAddonInstallationFlag.Enabled) !== 0,
+      stallMinutes: (entry) => resolvePhiAddonEventsStallMinutes({
+        config, siteKey: entry.siteKey, addonId: entry.addonId, manifest: installed[entry.addonId]?.manifest,
+      }),
       now,
     });
     return await applyPhiCoreNoticeDecisions(PHI_ADDON_EVENTS_STALLED_NOTICE, open, decisions);

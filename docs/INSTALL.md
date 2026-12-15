@@ -323,6 +323,24 @@ of bounds fails `phis config validate` and the job, rather than reading as 180:
 }
 ```
 
+Core tells a Site's Admins when the oldest event an Add-on is owed there waits too long (notice
+`addon-events-stalled`): after 30 minutes, or after what the Add-on's manifest suggests
+(`eventDelivery.stallAfterMinutes`). The operator sets another wait for one Add-on on one Site, longer or
+shorter, as a whole number of minutes from 5 to 1440, keyed by Site key and Add-on id; it replaces the
+manifest's. A value of another type or out of bounds fails `phis config validate` and the judgement, rather
+than reading as the default:
+
+```json
+{
+  "notices": {
+    "resolvedRetentionDays": 365,
+    "addonEventsStallAfterMinutes": {
+      "demo": { "@acme/erp-sync": 240 }
+    }
+  }
+}
+```
+
 In production the server also needs the environment variable `NEXT_SERVER_ACTIONS_ENCRYPTION_KEY`
 (base64 of 32 bytes: `head -c 32 /dev/urandom | base64`) and refuses to start without it. Instances
 of one installation share the value. Other server environment variables (`PORT`, `HOSTNAME`,

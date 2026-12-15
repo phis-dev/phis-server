@@ -86,14 +86,14 @@ describe("Core's condition notices", () => {
     const judge = async () => {
       const backlog = (await readPhiAddonEventBacklog()).filter((entry) => entry.siteId === site.id);
       const open = await openOn(site, PHI_ADDON_EVENTS_STALLED_NOTICE);
-      return { open, decisions: judgePhiAddonEventsStalled({ backlog, open: open.values(), enabled: () => true, now: new Date() }) };
+      return { open, decisions: judgePhiAddonEventsStalled({ backlog, open: open.values(), enabled: () => true, stallMinutes: () => 30, now: new Date() }) };
     };
 
     let { open, decisions } = await judge();
-    expect(decisions).toEqual([{ siteId: site.id, key: "pgtest:conditions", raise: { addon: ADDON, waiting: "2" } }]);
+    expect(decisions).toEqual([{ siteId: site.id, key: "pgtest:conditions", raise: { addon: ADDON, waiting: "2", minutes: "30" } }]);
     expect(await applyPhiCoreNoticeDecisions(PHI_ADDON_EVENTS_STALLED_NOTICE, open, decisions)).toEqual({ raised: 1, resolved: 0 });
     expect(await noticeOf(site, PHI_ADDON_EVENTS_STALLED_NOTICE)).toMatchObject({
-      topic_key: "pgtest:conditions", severity: PhisNoticeSeverity.Error, flags: 0, occurrences: 1, params: { addon: ADDON, waiting: "2" },
+      topic_key: "pgtest:conditions", severity: PhisNoticeSeverity.Error, flags: 0, occurrences: 1, params: { addon: ADDON, waiting: "2", minutes: "30" },
     });
     // The Admins are the audience: the opening of an Error is mailed to them.
     const mailed = await pool.query(`SELECT recipient_user_id FROM phis.notification_outbox WHERE site_id = $1 AND occasion = 'staff_notice'`, [site.id]);

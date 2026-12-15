@@ -3,7 +3,11 @@ import type { Pool, PoolClient } from "pg";
 import { PhiSiteGroupKind } from "@phis/contracts/site-groups";
 
 import { withPoolTransaction } from "../lib/db-transaction.ts";
+import { syncPhisGroupRuleEntitlements } from "./entitlement-group-rule-sync.mts";
 import { bumpPhiAuthorizationRevision } from "./ladder-grants.mts";
+import { lockPhiGroupNesting } from "./site-group-nesting-lock.mts";
+
+export { lockPhiGroupNesting };
 
 /**
  * Nested groups: "B is a member of A", and what Core writes because of it (GROUPS_AND_STORAGE.md,
@@ -101,16 +105,6 @@ export async function withPhiNestingTransaction<T>(db: Queryable, body: (client:
     : body(db);
 }
 
-/**
- * The Site's nesting lock: exclusive for an edge write, shared for a membership or retirement write, so
- * cycle, depth and recompute always see one graph. Released at the end of the transaction.
- */
-export async function lockPhiGroupNesting(db: Queryable, siteId: number, mode: "shared" | "exclusive") {
-  await db.query(
-    `SELECT ${mode === "shared" ? "pg_advisory_xact_lock_shared" : "pg_advisory_xact_lock"}(hashtext('phis.site_group_nesting'), $1)`,
-    [siteId],
-  );
-}
 
 /**
  * Everybody whose derived rows a change to these groups can move: the members of the groups and of every
@@ -157,7 +151,7 @@ export async function listPhiNestingReachUserIds(db: Queryable, siteId: number, 
  * The people's Site memberships are locked first, in id order, so two writes for one person serialize and
  * the revision bump follows the write that made the change. `bump` moves the authorization revision of
  * everybody whose rows changed (default); a caller that compares claims itself and bumps with `sessions`
- * passes false.
+ * passes false. The entries group rules give these people follow last (`syncPhisGroupRuleEntitlements`).
  */
 export async function recomputePhiNestedMemberships(
   db: Queryable,
@@ -240,6 +234,13 @@ export async function recomputePhiNestedMemberships(
     // No Team gains anything through an edge (a Team is never A), so no Core role moves: no `sessions`.
     await bumpPhiAuthorizationRevision(db, { siteId, userIds: changed });
   }
+  /*
+   * What group rules give follows the memberships in the same transaction (`entitlement-group-rules.mts`):
+   * every write that moves a membership, an edge or a retirement ends here, with these people's rows as they
+   * now stand. Their direct rows too, so a person who joined or left directly is judged as well as one whose
+   * derived rows moved.
+   */
+  await syncPhisGroupRuleEntitlements(db, siteId, { userIds: ids });
   return changed;
 }
 

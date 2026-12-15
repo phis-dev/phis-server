@@ -349,18 +349,24 @@ export async function markPhisAddonEventFailed(id: string, error: string) {
 }
 
 /** What the event outbox owes, per Site and Add-on: how many and since when. */
-export type PhiAddonEventBacklog = { siteId: number; addonId: string; waiting: number; oldestAt: Date };
+export type PhiAddonEventBacklog = { siteId: number; siteKey: string; addonId: string; waiting: number; oldestAt: Date };
 
 /**
  * What the outbox still owes on every Site, grouped by Site and Add-on, for `addon-events-stalled`
  * (`src/lib/notices/core-conditions.ts`). The pending index holds exactly these rows.
  */
 export async function readPhiAddonEventBacklog(): Promise<PhiAddonEventBacklog[]> {
-  const { rows } = await getPool().query<{ site_id: number; addon_id: string; waiting: number; oldest_at: Date }>(
-    `SELECT site_id, addon_id, COUNT(*)::int AS waiting, MIN(created_at) AS oldest_at
-     FROM phis.addon_event_outbox
-     WHERE delivered_at IS NULL
-     GROUP BY site_id, addon_id`,
+  const { rows } = await getPool().query<{ site_id: number; site_key: string; addon_id: string; waiting: number; oldest_at: Date }>(
+    `SELECT owed.site_id, site.key AS site_key, owed.addon_id, owed.waiting, owed.oldest_at
+     FROM (
+       SELECT site_id, addon_id, COUNT(*)::int AS waiting, MIN(created_at) AS oldest_at
+       FROM phis.addon_event_outbox
+       WHERE delivered_at IS NULL
+       GROUP BY site_id, addon_id
+     ) owed
+     JOIN phis.sites site ON site.id = owed.site_id`,
   );
-  return rows.map((row) => ({ siteId: row.site_id, addonId: row.addon_id, waiting: row.waiting, oldestAt: row.oldest_at }));
+  return rows.map((row) => ({
+    siteId: row.site_id, siteKey: row.site_key, addonId: row.addon_id, waiting: row.waiting, oldestAt: row.oldest_at,
+  }));
 }

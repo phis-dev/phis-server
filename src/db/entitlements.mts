@@ -26,6 +26,8 @@ import { splitPhisProductId } from "../lib/addons/product-draft.ts";
 import { PhisEntitlementError } from "../lib/addons/entitlement-error.ts";
 import { ENTRY_PRODUCT_JOIN_SQL, claimProductDeliverer, readProductDeliverer } from "./products.mts";
 import { newEntitlementSubjectReference } from "./entitlement-subject-reference.mts";
+
+import { PHIS_GROUP_RULE_REFERENCE_PREFIX } from "./entitlement-group-rule-sync.mts";
 import { PhiUserAccountFlag } from "../lib/constants/user-account-flags.ts";
 
 /** Pool or client alike: every read here is equally correct inside a caller's transaction and outside. */
@@ -129,8 +131,12 @@ const DELIVERY_SQL = `COALESCE((SELECT jsonb_agg(jsonb_build_object('product', d
     'reportedAt', to_char(d.reported_at AT TIME ZONE 'UTC', 'YYYY-MM-DD"T"HH24:MI:SS.MS"Z"')) ORDER BY d.product COLLATE "C")
   FROM phis.entitlement_deliveries d WHERE d.entitlement_id = e.id), '[]'::jsonb)`;
 
+/** The group an entry was given by (`PhisEntitlement.origin` `group`, `entitlement_group_origins`), else NULL. */
+const ORIGIN_GROUP_SQL = `(SELECT o.group_id FROM phis.entitlement_group_origins o WHERE o.entitlement_id = e.id)`;
+
 const ENTRY_COLUMNS = `e.id, e.product, s.reference AS subject, e.source, e.reference, e.starts_at, ${SHOWN_END_SQL} AS ends_at, e.subscription_id::text AS subscription_id,
-  e.replaces_product, e.replaces_reference, e.quantity, e.flags, ${STANDING_SQL} AS standing, ${DELIVERY_SQL} AS delivery, e.created_at, e.updated_at`;
+  e.replaces_product, e.replaces_reference, e.quantity, e.flags, ${STANDING_SQL} AS standing, ${DELIVERY_SQL} AS delivery, ${ORIGIN_GROUP_SQL} AS origin_group_id,
+  e.created_at, e.updated_at`;
 
 /**
  * The products whose entries speak for each product in `products` (a `text[]`) of the Site in `site`: the
@@ -171,6 +177,7 @@ type EntryRow = {
   flags: number;
   standing: PhisEntitlementStanding;
   delivery: PhisEntitlementDelivery[];
+  origin_group_id: number | null;
   created_at: Date;
   updated_at: Date;
 };
@@ -181,6 +188,7 @@ function mapEntry(row: EntryRow): PhisEntitlement {
     product: row.product as PhisProductId,
     subject: row.subject,
     source: row.source,
+    origin: row.origin_group_id === null ? { kind: "source" } : { kind: "group", groupId: row.origin_group_id },
     reference: row.reference,
     startsAt: row.starts_at.toISOString(),
     endsAt: row.ends_at ? row.ends_at.toISOString() : null,
@@ -410,7 +418,7 @@ export async function readEntitlementStates(pool: Pool, input: {
  * caller's reading of the installed manifests; the insert keeps those asked for and configured on this
  * Site.
  */
-async function enqueueEntitlementChanged(
+export async function enqueueEntitlementChanged(
   db: DbQueryable,
   input: { siteId: number; recipients: readonly string[]; subject: PhisEntitlementSubject; products: readonly string[]; parts?: boolean },
 ) {
@@ -538,6 +546,11 @@ export async function grantEntitlement(pool: Pool, input: {
   replaces?: { product: PhisProductId; reference: string } | null;
   listeners: readonly string[];
 }): Promise<PhisEntitlement | null> {
+  // Core's references of this shape are the entries group rules give; staff by hand writes none of them.
+  if (input.source === PHIS_ENTITLEMENT_CORE_SOURCE && input.reference.startsWith(PHIS_GROUP_RULE_REFERENCE_PREFIX)) {
+    throw new PhisEntitlementError("invalid_input",
+      `A reference starting with "${PHIS_GROUP_RULE_REFERENCE_PREFIX}" is Core's own for the entries group rules give.`);
+  }
   return withPoolTransaction(pool, async (client) => {
     const find = () => client.query<{ id: number }>(
       `SELECT id FROM phis.entitlements WHERE site_id = $1 AND source = $2 AND product = $3 AND reference = $4`,
@@ -589,7 +602,8 @@ export async function grantEntitlement(pool: Pool, input: {
  * and `clearFlags` move `Suspended` only (the caller has checked it); `revoke` sets `Revoked`. `unbind`
  * takes the entry off its subscription: from then on it counts without an end, or until the end stated in
  * the same call, and an entry that was not bound is answered unchanged. A revoked entry is over and is not
- * changed. An ending that moved is owed its event again.
+ * changed. An ending that moved is owed its event again. An entry a group rule gave (origin `group`) is not
+ * found: it follows the group, not its source.
  */
 export async function updateEntitlement(pool: Pool, input: {
   siteId: number;
@@ -605,9 +619,12 @@ export async function updateEntitlement(pool: Pool, input: {
   listeners: readonly string[];
 }): Promise<PhisEntitlement | null> {
   return withPoolTransaction(pool, async (client) => {
+    // An entry a group rule gave is the group's (`entitlement_group_origins`): no source's update reaches it.
     const { rows: found } = await client.query<{ id: number; bound: boolean }>(
-      `SELECT id, subscription_id IS NOT NULL AS bound FROM phis.entitlements
-       WHERE site_id = $1 AND source = $2 AND product = $3 AND reference = $4 FOR UPDATE`,
+      `SELECT id, subscription_id IS NOT NULL AS bound FROM phis.entitlements e
+       WHERE site_id = $1 AND source = $2 AND product = $3 AND reference = $4
+         AND NOT EXISTS (SELECT 1 FROM phis.entitlement_group_origins o WHERE o.entitlement_id = e.id)
+       FOR UPDATE`,
       [input.siteId, input.source, input.product, input.reference],
     );
     const entry = found[0];

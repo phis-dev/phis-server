@@ -9,7 +9,8 @@ import {
 export const dynamic = "force-dynamic";
 
 /**
- * Writing into one conversation, addressed by path.
+ * Writing into one conversation, addressed by path. A locked conversation answers `409` with `{ error, code:
+ * "thread_locked" }` (`PHIS_THREAD_LOCKED_ERROR_CODE`), an archived one `400`.
  *
  * The write itself is shared with `/api/site/threads/messages`, which is the same operation with the
  * conversation in the body -- that is the shape a declared Form submits in. Two addresses, one write: the

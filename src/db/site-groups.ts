@@ -15,6 +15,7 @@ import {
   refreshPhiNestingForGroups,
 } from "@/db/site-group-nesting.mts";
 import { getPool, withTransaction, withTransactionOn } from "@/lib/db";
+import { schedulePhisGroupRuleAnnouncement } from "@/lib/addons/event-trigger";
 import {
   PHI_CORE_GROUP_PROVIDER_ID,
   PhiGroupMembershipFlags,
@@ -578,7 +579,7 @@ export async function setLocalSiteGroupMembership(input: {
 }, db?: PoolClient): Promise<SiteGroupMembershipWriteResult> {
   const flags = normalizePhiGroupMembershipFlags(input.membershipFlags);
   // Inside the caller's transaction where one is given (an accepted invitation joins with its claim).
-  return withTransactionOn(db, async (client) => {
+  const written = await withTransactionOn(db, async (client) => {
     // Shared: an edge write takes it exclusively, so the recompute below sees one graph.
     await lockPhiGroupNesting(client, input.siteId, "shared");
     const before = await readEffectiveGroupFlagsWithDb(client, input.siteId, input.userId);
@@ -617,6 +618,10 @@ export async function setLocalSiteGroupMembership(input: {
     }
     return readWrittenGroupMembership(client, after, input);
   });
+  // What group rules gave follows in the transaction; their events after its commit, which is the caller's
+  // where it passed its own transaction (and announces then).
+  if (!db) schedulePhisGroupRuleAnnouncement(input.siteId);
+  return written;
 }
 
 export async function removeLocalSiteGroupMembership(input: {
@@ -625,7 +630,7 @@ export async function removeLocalSiteGroupMembership(input: {
   userId: number;
   providerId?: string;
 }): Promise<SiteGroupMembershipWriteResult> {
-  return withTransaction(async (client) => {
+  const written = await withTransaction(async (client) => {
     await lockPhiGroupNesting(client, input.siteId, "shared");
     const before = await readEffectiveGroupFlagsWithDb(client, input.siteId, input.userId);
     await client.query(
@@ -648,6 +653,8 @@ export async function removeLocalSiteGroupMembership(input: {
     }
     return readWrittenGroupMembership(client, after, input);
   });
+  schedulePhisGroupRuleAnnouncement(input.siteId);
+  return written;
 }
 
 /**
@@ -670,7 +677,7 @@ export async function setSiteGroupRetirement(input: {
   groupId: number;
   retired: boolean;
 }) {
-  return withTransaction(async (client) => {
+  const changed = await withTransaction(async (client) => {
     await lockPhiGroupNesting(client, input.siteId, "shared");
     const { rows } = await client.query<SiteGroupRow>(
       `UPDATE phis.site_groups
@@ -696,4 +703,6 @@ export async function setSiteGroupRetirement(input: {
     await refreshPhiNestingForGroups(client, input.siteId, [input.groupId]);
     return mapGroup(rows[0]!);
   });
+  if (changed) schedulePhisGroupRuleAnnouncement(input.siteId);
+  return changed;
 }

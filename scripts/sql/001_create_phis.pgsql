@@ -1946,6 +1946,18 @@ CREATE INDEX IF NOT EXISTS support_tickets_site_queue_status_updated_idx
 CREATE INDEX IF NOT EXISTS support_tickets_site_created_at_idx
   ON phis.support_tickets (site_id, created_at DESC, id DESC);
 
+-- The resolution a ticket stands at (`PhisSupportTicket.resolutionToken`, `support:v1` `announceDelivery`): one
+-- row per ticket, its token replaced each time the ticket arrives at Resolved (`moveSupportTicketStatusWithDb`),
+-- so a ticket reopened and resolved again carries another one and nothing else changes it. Opaque, 24
+-- characters of base64url from 18 random bytes; answered only while the ticket stands at Resolved, so a row
+-- left behind by a ticket that moved on is never read as its token.
+CREATE TABLE IF NOT EXISTS phis.support_ticket_resolutions (
+  ticket_id INT PRIMARY KEY REFERENCES phis.support_tickets(id) ON DELETE CASCADE,
+  token VARCHAR(32) NOT NULL,
+  resolved_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+  CONSTRAINT support_ticket_resolutions_token_check CHECK (token ~ '^[A-Za-z0-9_-]{24}$')
+);
+
 CREATE TABLE IF NOT EXISTS phis.support_ticket_tasks (
   id SERIAL PRIMARY KEY,
   ticket_id INT NOT NULL REFERENCES phis.support_tickets(id) ON DELETE CASCADE,
@@ -3794,6 +3806,57 @@ CREATE TABLE IF NOT EXISTS phis.entitlement_deliveries (
   CONSTRAINT entitlement_deliveries_link_check CHECK (link IS NULL OR (jsonb_typeof(link) = 'object'
     AND jsonb_typeof(link->'page') = 'string' AND jsonb_typeof(link->'label') = 'string'))
 );
+
+-- Group rules: "members of this group hold this product" (entitlements:v1 `setGroupRule`, SERVER_ADDONS.md;
+-- owner 2026-12-15). One rule per group and product. `set_by` is the Add-on that set it, or '@phis/server' where
+-- staff set it through Core (`set_by_user_id` the person acting; NULL: an Add-on, or the operator at the
+-- shell). `product` is a product id and no foreign key, as on `entitlements`. A group is retired, never
+-- deleted, so the rule stays with it; deleting the Site takes both.
+CREATE TABLE IF NOT EXISTS phis.entitlement_group_rules (
+  id SERIAL PRIMARY KEY,
+  site_id SMALLINT NOT NULL,
+  group_id INT NOT NULL,
+  product VARCHAR(255) NOT NULL,
+  set_by VARCHAR(255) NOT NULL,
+  set_by_user_id INT NULL REFERENCES phis.user_accounts(id) ON DELETE SET NULL,
+  created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+  CONSTRAINT entitlement_group_rules_unique UNIQUE (site_id, group_id, product),
+  CONSTRAINT entitlement_group_rules_group_site_fk
+    FOREIGN KEY (group_id, site_id)
+    REFERENCES phis.site_groups (id, site_id)
+    ON DELETE CASCADE,
+  CONSTRAINT entitlement_group_rules_product_check CHECK (product ~ '^@[a-z0-9][a-z0-9._-]*/[a-z0-9][a-z0-9._-]*:[a-z][a-z0-9.-]*$'),
+  CONSTRAINT entitlement_group_rules_set_by_check CHECK (set_by ~ '^@[a-z0-9][a-z0-9._-]*/[a-z0-9][a-z0-9._-]*$')
+);
+
+-- An Add-on's rules: those on products it supplies.
+CREATE INDEX IF NOT EXISTS entitlement_group_rules_product_idx
+  ON phis.entitlement_group_rules (site_id, product);
+
+-- What a group rule gave: one row per entry Core wrote because its subject is a member of the rule's group
+-- (`PhisEntitlement.origin` `group`). The entry itself is an ordinary row of `entitlements`, source
+-- '@phis/server', reference `group-rule:<rule>:<subject>`; this row is what says it is the group's, so no
+-- source's update or revoke reaches it. One per rule and subject. `rule_id` goes to NULL when the rule is
+-- removed (its entries revoked first); `group_id` stays, which is the origin an entry answers. flags: 1 = its
+-- `entitlement.changed` is owed (written to the outbox by `announcePhisGroupRuleEntitlements`).
+CREATE TABLE IF NOT EXISTS phis.entitlement_group_origins (
+  entitlement_id INT PRIMARY KEY REFERENCES phis.entitlements(id) ON DELETE CASCADE,
+  site_id SMALLINT NOT NULL REFERENCES phis.sites(id) ON DELETE CASCADE,
+  rule_id INT NULL REFERENCES phis.entitlement_group_rules(id) ON DELETE SET NULL,
+  group_id INT NOT NULL,
+  subject_id INT NOT NULL REFERENCES phis.entitlement_subjects(id) ON DELETE CASCADE,
+  flags INT NOT NULL DEFAULT 0,
+  CONSTRAINT entitlement_group_origins_rule_subject_unique UNIQUE (rule_id, subject_id)
+);
+
+-- A person's entries of group rules, judged on every membership write for them.
+CREATE INDEX IF NOT EXISTS entitlement_group_origins_subject_idx
+  ON phis.entitlement_group_origins (subject_id);
+
+-- What still owes its event: read after every write and by `entitlements.expire`.
+CREATE INDEX IF NOT EXISTS entitlement_group_origins_owed_idx
+  ON phis.entitlement_group_origins (site_id, entitlement_id)
+  WHERE (flags & 1) <> 0;
 
 -- The Site operator allowing a source to write entitlements: for every product (flag 1) or for the
 -- products of the suppliers named. One row per source and Site. A supplier needs no row for its own

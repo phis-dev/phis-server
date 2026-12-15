@@ -916,11 +916,22 @@ define, and an Add-on wanting two things to happen can do both in one function w
 visible.
 
 Delivery is in order and stops at the first event that fails; there is no attempt ceiling. Where the
-oldest event an enabled Add-on is owed on a Site waits for more than 30 minutes -- six runs of
-`addon-events.deliver` -- Core tells the Site's Admins with its notice `addon-events-stalled` (an Error,
-key the Add-on, values the Add-on's id and the number waiting), judged after every run of that job. It
-follows the number while it is open and is resolved once nothing is owed to the Add-on. An Add-on
-switched off is left as it is: its events wait for it on purpose.
+oldest event an enabled Add-on is owed on a Site waits for longer than its threshold, Core tells the Site's
+Admins with its notice `addon-events-stalled` (an Error, key the Add-on, values the Add-on's id, the number
+waiting and the threshold in minutes), judged after every run of `addon-events.deliver`. It follows the number
+while it is open and is resolved once nothing is owed to the Add-on. An Add-on switched off is left as it is:
+its events wait for it on purpose.
+
+The threshold is 30 minutes -- six runs of `addon-events.deliver` -- unless the manifest suggests another
+beside its `eventHandlers`: `eventDelivery: { stallAfterMinutes }`, a whole number from 5 to 1440
+(`PHIS_ADDON_EVENTS_STALL_MINUTES_*`, phis-contracts 0.15), for an Add-on whose handlers wait on a slow outside
+system by design or whose delay a person should hear of sooner; `validatePhisAddonManifestAccess` refuses it
+out of bounds or without `eventHandlers`. The operator decides per Site and Add-on in the stage configuration,
+longer or shorter, and that value counts instead (`notices.addonEventsStallAfterMinutes`, keyed by Site key and
+Add-on id, 5 to 1440; [INSTALL.md](docs/INSTALL.md)). Per Site and Add-on because the stream judged is one
+Add-on's on one Site: a Site whose integration waits on a slow partner is not the measure of another. Both are
+read strictly -- a value of another type or out of bounds fails `phis config validate` and the judgement, and is
+never read as the default.
 
 #### Events an Add-on emits
 
@@ -1956,7 +1967,8 @@ the access the link is supposed to confer.
 ### `support:v1`
 
 The workflow record around a conversation -- the type, the queue, the status, the work: `get`,
-`findByThread`, `create`, `listTasks`, `addTask`, `setTaskStatus`. It exists so a package in its own
+`findByThread`, `create`, `listTasks`, `getTask`, `addTask`, `setTaskStatus`, `awaitDelivery`, `markDelivered`,
+`announceDelivery`, `allowance`, `grant`, `revokeGrant`. It exists so a package in its own
 repository can reach a Site's tickets without depending on `@phis/support`, which is only the Module;
 the tables and the rules are Core's.
 
@@ -1978,6 +1990,19 @@ platform capability table, stored as it resolves (`zh-CN` as `zh-Hans`) and with
 never replaced by a language a translation recognises later. Absent, `null` or empty declares nothing, and
 the first translation fills it in flagged `LangDetected`; any other key the table does not know is refused,
 and no ticket is opened. `@phis/github` leaves it out, because an issue states no language.
+
+**A release, announced (phis-contracts 0.15).** `awaitDelivery` holds a resolved ticket's requester window
+from the merge, `markDelivered` starts it. `announceDelivery({ ticketId, expectedResolution, message,
+externalRef })` does the release as one step: the reply and the start of the window (`delivered_at`,
+`AwaitingDelivery` cleared) in one transaction, or neither. Every ticket answers `resolutionToken`: opaque,
+issued anew each time the ticket arrives at `Resolved` (`phis.support_ticket_resolutions`), and `null` at every
+other status. Core locks the ticket and answers `alreadyDelivered` where `externalRef` is already this Add-on's
+message reference on the Site -- the same release twice, or its answer lost after the commit; `resolutionChanged`
+where the ticket no longer stands at `expectedResolution` (reopened, resolved again, closed); `alreadyDelivered`
+where this resolution was delivered before; otherwise `announced`. The reply is written on the terms of
+`threads:v1` `reply`, readable by the requester; a locked or archived thread refuses the call and the window
+does not start, as does a reply that would move the ticket. Reach as everywhere here; an unverified hook
+reaches none of it.
 
 ### `products:v1`
 
@@ -2269,7 +2294,7 @@ supplier.
   Site-wide grace (`phis.sites.entitlement_grace_days`) is gone with 0.9: the grace is the subscription's. A
   seller that runs its own subscriptions writes `endsAt` instead, and its grace is its own.
 
-The capability: `subject`, `subjectForUser`, `check`, `checkMany`, `redeliver`, `list`, `listNamed`, `grant`, `update`, `revoke`, `reportDelivery`.
+The capability: `subject`, `subjectForUser`, `check`, `checkMany`, `redeliver`, `list`, `listNamed`, `grant`, `update`, `revoke`, `reportDelivery`, `groupRules`, `setGroupRule`, `removeGroupRule`.
 
 **What was paid, and whether it renews (phis-contracts 0.10).** Beside `until` (grace included) a state
 answers `paidUntil`: the latest `endsAt` the counting entries show -- for a bound entry the end of its
@@ -2300,6 +2325,44 @@ downgrade -- on the new entry (`PhisEntitlement.replaces`, `phis.entitlements.re
 name an entry this source has on the Site by that product and reference, whatever its standing, and not the
 entry being granted; a repeated grant answers the first entry whatever it names. A supplier reads a switch as
 one move from it (re-point a key, resize a service) rather than a deprovisioning and a provisioning.
+
+**Group rules (phis-contracts 0.15; owner 2026-12-15).** A rule says "members of this group hold this product"
+(`PhisEntitlementGroupRule`, `phis.entitlement_group_rules`, one per group and product). Who is a member is
+`groups:v1`'s answer -- directly or through nested groups, at any level -- and Core follows it: a subject that is
+a member holds one entry per rule (`phis.entitlement_group_origins`), however many ways it is in the group. That
+entry is an ordinary one -- source `@phis/server`, reference `group-rule:<rule>:<subject>`, no end, quantity 1 on
+a counted product and null otherwise -- with `origin: { kind: "group", groupId }`; every other entry answers
+`origin: { kind: "source" }`. No source's `update` or `revoke` reaches it (staff's `phis entitlement revoke`
+neither, and a grant by hand under a `group-rule:` reference is refused): it is the group's.
+
+- **Joining** -- a membership of one's own, or one an edge relays -- writes the entry in the transaction of the
+  membership, or takes a revoked one of the same rule back into force. While the product is not `active`
+  joining gives nothing, as a `grant` would be refused; what was given before stays.
+- **Leaving** -- the membership removed, an edge removed, the group (or the group it relays through) retired,
+  the Add-on that provides it disabled or purged (which retires its groups) -- revokes that entry and nothing
+  else: what the subject holds by a purchase, an invitation or staff's hand stays, and so does an entry another
+  rule gave. A group put back in service gives its members their entries again. A membership that runs out
+  (`valid_until`) or ends with the person's Site membership writes nothing at that moment; the job
+  `entitlements.expire` revokes those entries within five minutes.
+- **Setting** a rule on a group that has members gives each of them an entry in the rule's own transaction;
+  **removing** it revokes every entry it gave. Rules are written under the Site's nesting lock, so a member who
+  joins meanwhile is either seen by the rule or judged after it.
+- **Events.** Each change is announced as `entitlement.changed` (subject and product, the parts of a bundle
+  too). The database marks it owed (`entitlement_group_origins.flags` 1) in the change's transaction; the
+  server writes the outbox rows right after the commit, in batches of 500, and `entitlements.expire` writes
+  whatever is still owed (the CLI's changes among them) -- an event is written or owed, never lost, and the
+  dispatcher delivers them in its own batches.
+- **Who sets rules.** An Add-on, through `setGroupRule({ groupId, product })`, on its own groups in service
+  (provider = this Add-on) and for products it may `grant`: a source the operator allowed for the product's
+  supplier, or the supplier of its own `Free` product. Refusals: `invalid_input` (shape), `not_found` (the group
+  or the product is not on this Site), `forbidden` (another provider's group, a source the operator did not
+  allow), `invalid_state` (the product is not `active`, the group retired). An upsert: an existing rule is
+  answered unchanged, whoever set it. `removeGroupRule({ groupId, product })` ends a rule on one of its own
+  groups, whoever set it, and answers it, or `null` where there is none (`forbidden` for another provider's
+  group). `groupRules({ product? })` answers the rules on its own groups and those on products it supplies,
+  whoever set them, in id order. An unverified hook reaches none of them. Staff set rules on any group and
+  product through Core: `phis entitlement group-rule list|set|remove` ([CLI.md](docs/CLI.md#entitlements));
+  `setBy` is then `@phis/server`.
 
 **Delivery.** `reportDelivery({ entryId, product, state, link? })` is the report on how far one entry is
 delivered -- `pending`, `delivered` or `failed` -- and where the person finds it, by the product's

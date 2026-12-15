@@ -8,6 +8,7 @@ import {
   PhisEntitlementListFlag,
   PhisProductFlag,
   type PhisEntitlementDeliveryLink,
+  type PhisEntitlementGroupRule,
   type PhisEntitlementSubject,
   type PhisEntitlementsCapabilityV1,
 } from "@phis/contracts/addon";
@@ -15,7 +16,7 @@ import { readPhiPageReference } from "@phis/contracts/references";
 import type { PhisProduct, PhisProductId } from "@phis/contracts/addon";
 
 import { PhisEntitlementError } from "./entitlement-error.ts";
-import { schedulePhisAddonEventDelivery } from "./event-trigger.ts";
+import { schedulePhisAddonEventDelivery, schedulePhisGroupRuleAnnouncement } from "./event-trigger.ts";
 import { listEntitlementListenersOf, listProductListenersOf } from "./commerce-listeners.ts";
 import { getPhisAddonInstalledManifest } from "./installed.ts";
 import { isPhisProductId, splitPhisProductId } from "./product-draft.ts";
@@ -41,6 +42,13 @@ import {
   updateEntitlement,
 } from "@/db/entitlements.mts";
 import { readProduct } from "@/db/products.mts";
+import {
+  listPhisGroupRules,
+  removePhisGroupRule,
+  setPhisGroupRule,
+  type PhisGroupRuleRefusal,
+  type PhisStoredGroupRule,
+} from "@/db/entitlement-group-rules.mts";
 
 /**
  * `entitlements:v1` for one request (SERVER_ADDONS.md, entitlements:v1).
@@ -433,7 +441,73 @@ export function buildPhisAddonEntitlementsCapability(input: {
         siteId, source: addonId, product, reference: readReference(reference), revoke: true, listeners: listPhisEntitlementListeners(),
       }));
     },
+
+    async groupRules(input) {
+      requireBelievableCaller("groupRules");
+      const product = input?.product === undefined ? null : readProductId("groupRules", input.product);
+      return (await listPhisGroupRules(getPool(), { siteId, product, visibleTo: addonId })).map(asGroupRule);
+    },
+
+    /*
+     * A rule grants as `grant` does, so it is set on the same leave -- the operator allowed this source for the
+     * product's supplier, or it supplies the product and the product is free -- and only on a group of this
+     * Add-on's own: somebody else's members are not its to hand anything to, and a rule on their group would
+     * tell it who joined.
+     */
+    async setGroupRule(input) {
+      requireBelievableCaller("setGroupRule");
+      const groupId = readGroupId("setGroupRule", input?.groupId);
+      const id = readProductId("setGroupRule", input?.product);
+      const found = await readProduct(getPool(), siteId, id);
+      if (!found) {
+        throw new PhisEntitlementError("not_found", `${addonId} called entitlements.setGroupRule for product "${id}", which this Site does not have.`);
+      }
+      await requireWritable("setGroupRule", id, found);
+      const result = await setPhisGroupRule(getPool(), { siteId, groupId, product: id, setBy: addonId, setByUserId: null, provider: addonId });
+      if (typeof result === "string") throw groupRuleRefusal("setGroupRule", result, groupId, id);
+      if (result.created) schedulePhisGroupRuleAnnouncement(siteId);
+      return asGroupRule(result.rule);
+    },
+
+    async removeGroupRule(input) {
+      requireBelievableCaller("removeGroupRule");
+      const groupId = readGroupId("removeGroupRule", input?.groupId);
+      const id = readProductId("removeGroupRule", input?.product);
+      const removed = await removePhisGroupRule(getPool(), { siteId, groupId, product: id, provider: addonId });
+      if (removed === "foreign-group") throw groupRuleRefusal("removeGroupRule", removed, groupId, id);
+      if (removed === null) return null;
+      schedulePhisGroupRuleAnnouncement(siteId);
+      return asGroupRule(removed);
+    },
   } satisfies PhisEntitlementsCapabilityV1;
+}
+
+/** The contract's rule, without what Core keeps beside it. */
+function asGroupRule(rule: PhisStoredGroupRule): PhisEntitlementGroupRule {
+  return { id: rule.id, groupId: rule.groupId, product: rule.product, setBy: rule.setBy, createdAt: rule.createdAt };
+}
+
+function readGroupId(call: string, value: unknown): number {
+  if (typeof value !== "number" || !Number.isSafeInteger(value) || value <= 0) {
+    throw new PhisEntitlementError("invalid_input", `entitlements.${call} takes a groupId that is a positive whole number.`);
+  }
+  return value;
+}
+
+/** A refusal of `setPhisGroupRule`/`removePhisGroupRule`, as the contract names it. */
+function groupRuleRefusal(call: string, refusal: PhisGroupRuleRefusal, groupId: number, product: PhisProductId) {
+  switch (refusal) {
+    case "no-group":
+      return new PhisEntitlementError("not_found", `entitlements.${call}: this Site has no group ${groupId}.`);
+    case "no-product":
+      return new PhisEntitlementError("not_found", `entitlements.${call}: this Site has no product "${product}".`);
+    case "foreign-group":
+      return new PhisEntitlementError("forbidden", `entitlements.${call}: group ${groupId} is another provider's; a rule is set on the caller's own groups.`);
+    case "group-retired":
+      return new PhisEntitlementError("invalid_state", `entitlements.${call}: group ${groupId} is retired.`);
+    case "product-inactive":
+      return new PhisEntitlementError("invalid_state", `entitlements.${call}: product "${product}" is not active.`);
+  }
 }
 
 /** The source name of an entry the operator wrote by hand. */

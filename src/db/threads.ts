@@ -24,6 +24,7 @@ import {
   type PhisThreadSummary,
 } from "@phis/contracts/addon";
 import { PhisSupportTicketTypeFlag } from "@phis/contracts/support";
+import { PHIS_THREAD_LOCKED_ERROR_CODE } from "@phis/contracts/threads";
 import type { PhisNoticeSeverityValue } from "@phis/contracts/notices";
 
 import { userDisplayNameSql } from "@/db/user-profiles";
@@ -82,6 +83,19 @@ import { renderPhisNoticeEscalationLine } from "@/lib/notices/words";
 type DbQueryable = Pick<PoolClient, "query">;
 
 export class PhisThreadError extends Error {}
+
+/**
+ * A message refused because its thread is locked (`PhisThreadFlag.Locked`). Its own class so a Site route can
+ * answer the stable refusal the contract names -- `409` with `code: PHIS_THREAD_LOCKED_ERROR_CODE` -- and every
+ * other caller that only knows `PhisThreadError` reads it as before.
+ */
+export class PhisThreadLockedError extends PhisThreadError {
+  readonly code = PHIS_THREAD_LOCKED_ERROR_CODE;
+
+  constructor() {
+    super("This thread is locked.");
+  }
+}
 
 /**
  * Who is asking, in the only three shapes Core has to tell apart.
@@ -1665,6 +1679,73 @@ async function assertSupportAnswerLevel(db: DbQueryable, siteId: number, threadI
   throw new PhisThreadError("Answering this ticket needs Editor in its queue.");
 }
 
+/**
+ * The write of `addThreadMessage`, inside the caller's transaction: reads the thread through the reader's own
+ * predicate, refuses an archived one (`PhisThreadError`) and a locked one (`PhisThreadLockedError`), writes the
+ * message, its reference and its files, and moves a ticket where a person answered. Answers the message id, or
+ * null where the reader cannot see the thread. Owes the thread's Add-on events in the transaction; scheduling
+ * their delivery after the commit is the caller's. `externalRef` is written here without looking for an earlier
+ * message of that reference: the caller that dedupes on it asks first (`addThreadMessage`, or under its own lock).
+ */
+export async function addThreadMessageWithDb(client: DbQueryable, input: AddThreadMessageInput): Promise<number | null> {
+  const providerId = input.reader.kind === "provider" ? input.reader.providerId : null;
+  const isStaff = await readerIsStaff(client, input.siteId, input.reader);
+  const thread = await readThreadRow(client, input.siteId, input.reader, input.threadId, isStaff);
+  if (!thread) {
+    return null;
+  }
+  if (thread.status !== PhisThreadStatus.Open) {
+    throw new PhisThreadError("This thread is archived.");
+  }
+  // From anybody, Staff and integrations included: whoever wants to write unlocks it first.
+  if ((thread.flags & PhisThreadFlag.Locked) !== 0) {
+    throw new PhisThreadLockedError();
+  }
+
+  const authorUserId = input.reader.kind === "user" ? input.reader.userId : null;
+  if (thread.kind === PhisThreadKind.Support && authorUserId != null) {
+    await assertSupportAnswerLevel(client, input.siteId, input.threadId, authorUserId);
+  }
+
+  const asked = normalizeMessageFlags(input.messageFlags, {
+    isStaff,
+    imported: Boolean(input.externalRef),
+    reader: input.reader,
+  });
+  // Everything in a file is Staff's, whoever writes it and whatever they asked for: narrowing only.
+  const flags = thread.kind === PhisThreadKind.File ? asked | PhisThreadMessageFlag.Internal : asked;
+  const messageId = await insertMessage(client, {
+    siteId: input.siteId,
+    threadId: input.threadId,
+    authorUserId,
+    authorProviderId: providerId,
+    bodyText: input.message,
+    bodyMarkdown: input.messageMarkdown ?? null,
+    sourceLang: normalizeMessageSourceLang(input.messageSourceLang),
+    flags,
+    meta: authorMeta(input.messageMeta, input.externalAuthor),
+    externalRef: input.externalRef ?? null,
+    referenceProviderId: input.referenceProviderId ?? null,
+  });
+  // A person answering in a ticket's conversation moves the ticket; an integration's message does not.
+  if (thread.kind === PhisThreadKind.Support && authorUserId != null && providerId == null) {
+    await recordSupportTicketMessageWithDb(client, {
+      threadId: input.threadId,
+      authorUserId,
+      visibleToRequester: (flags & PhisThreadMessageFlag.Internal) === 0,
+    });
+  }
+
+  await attachAssetsWithDb(client, {
+    siteId: input.siteId,
+    messageId,
+    assetIds: input.assetIds ?? [],
+    attacherUserId: authorUserId,
+    attacherProviderId: providerId,
+  });
+  return messageId;
+}
+
 export async function addThreadMessage(input: AddThreadMessageInput): Promise<PhisThreadDetail | null> {
   const pool = getPool();
   const providerId = input.reader.kind === "provider" ? input.reader.providerId : null;
@@ -1682,63 +1763,7 @@ export async function addThreadMessage(input: AddThreadMessageInput): Promise<Ph
     }
   }
 
-  const found = await withTransaction(async (client) => {
-    const isStaff = await readerIsStaff(client, input.siteId, input.reader);
-    const thread = await readThreadRow(client, input.siteId, input.reader, input.threadId, isStaff);
-    if (!thread) {
-      return false;
-    }
-    if (thread.status !== PhisThreadStatus.Open) {
-      throw new PhisThreadError("This thread is archived.");
-    }
-    // From anybody, Staff and integrations included: whoever wants to write unlocks it first.
-    if ((thread.flags & PhisThreadFlag.Locked) !== 0) {
-      throw new PhisThreadError("This thread is locked.");
-    }
-
-    const authorUserId = input.reader.kind === "user" ? input.reader.userId : null;
-    if (thread.kind === PhisThreadKind.Support && authorUserId != null) {
-      await assertSupportAnswerLevel(client, input.siteId, input.threadId, authorUserId);
-    }
-
-    const asked = normalizeMessageFlags(input.messageFlags, {
-      isStaff,
-      imported: Boolean(input.externalRef),
-      reader: input.reader,
-    });
-    // Everything in a file is Staff's, whoever writes it and whatever they asked for: narrowing only.
-    const flags = thread.kind === PhisThreadKind.File ? asked | PhisThreadMessageFlag.Internal : asked;
-    const messageId = await insertMessage(client, {
-      siteId: input.siteId,
-      threadId: input.threadId,
-      authorUserId,
-      authorProviderId: providerId,
-      bodyText: input.message,
-      bodyMarkdown: input.messageMarkdown ?? null,
-      sourceLang: normalizeMessageSourceLang(input.messageSourceLang),
-      flags,
-      meta: authorMeta(input.messageMeta, input.externalAuthor),
-      externalRef: input.externalRef ?? null,
-      referenceProviderId: input.referenceProviderId ?? null,
-    });
-    // A person answering in a ticket's conversation moves the ticket; an integration's message does not.
-    if (thread.kind === PhisThreadKind.Support && authorUserId != null && providerId == null) {
-      await recordSupportTicketMessageWithDb(client, {
-        threadId: input.threadId,
-        authorUserId,
-        visibleToRequester: (flags & PhisThreadMessageFlag.Internal) === 0,
-      });
-    }
-
-    await attachAssetsWithDb(client, {
-      siteId: input.siteId,
-      messageId,
-      assetIds: input.assetIds ?? [],
-      attacherUserId: authorUserId,
-      attacherProviderId: providerId,
-    });
-    return true;
-  });
+  const found = await withTransaction(async (client) => (await addThreadMessageWithDb(client, input)) !== null);
   if (!found) {
     return null;
   }

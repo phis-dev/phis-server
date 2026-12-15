@@ -7,6 +7,7 @@ import type {
 } from "./contract.ts";
 import {
   addSupportTicketTask,
+  announceSupportTicketDelivery,
   createSupportTicket,
   findSupportTicketByThread,
   getSupportQueueIdByKey,
@@ -29,12 +30,15 @@ import {
   grantSupportAllowance,
   revokeSupportAllowanceGrant,
 } from "@/db/support-allowance";
-import { canReaderSeeThread } from "@/db/threads";
+import { PhisThreadError, canReaderSeeThread } from "@/db/threads";
 import { isPhiSiteMember } from "@/db/server-addon-owner.mts";
 import { getPool } from "@/lib/db";
 import type { PhisSupportClosePolicyValue } from "@phis/contracts/support";
 
 export class PhisAddonSupportError extends Error {}
+
+/** The longest `externalRef` an announcement takes: what `thread_message_refs.external_id` holds. */
+const ANNOUNCEMENT_REFERENCE_MAX_LENGTH = 256;
 
 function asTicket(record: SupportTicketWithTypeRecord): PhisSupportTicket {
   return {
@@ -49,6 +53,7 @@ function asTicket(record: SupportTicketWithTypeRecord): PhisSupportTicket {
       flags: record.typeFlags,
       closePolicy: record.typeClosePolicy as PhisSupportClosePolicyValue,
     },
+    resolutionToken: record.resolutionToken,
     createdAt: record.createdAt,
     updatedAt: record.updatedAt,
   };
@@ -292,6 +297,42 @@ export function buildPhisAddonSupportCapability(input: {
     async markDelivered(ticketId) {
       await requireTicket("markDelivered", ticketId);
       return markSupportTicketDelivered(siteId, ticketId);
+    },
+
+    /*
+     * The release reply and the requester window as one step, asked against the resolution the integration
+     * saw. The reach is the ticket's as everywhere here, and the reply is written through the same reader, so
+     * a thread this caller could not reply to refuses the whole call -- a locked or archived one with the
+     * reason `reply` would give -- and the window does not start.
+     */
+    async announceDelivery({ ticketId, expectedResolution, message, externalRef }) {
+      if (typeof expectedResolution !== "string" || !expectedResolution) {
+        throw new PhisAddonSupportError(`${addonId} called support.announceDelivery without the resolution it announces.`);
+      }
+      if (typeof message !== "string" || !message.trim()) {
+        throw new PhisAddonSupportError(`${addonId} called support.announceDelivery without a message.`);
+      }
+      if (typeof externalRef !== "string" || !externalRef || externalRef.length > ANNOUNCEMENT_REFERENCE_MAX_LENGTH) {
+        throw new PhisAddonSupportError(
+          `${addonId} called support.announceDelivery without an externalRef of 1 to ${ANNOUNCEMENT_REFERENCE_MAX_LENGTH} characters.`,
+        );
+      }
+      await requireTicket("announceDelivery", ticketId);
+      let outcome;
+      try {
+        outcome = await announceSupportTicketDelivery({
+          siteId, ticketId, expectedResolution, reader, providerId: addonId, message, externalRef,
+        });
+      } catch (cause) {
+        if (cause instanceof PhisThreadError) {
+          throw new PhisAddonSupportError(`${addonId} could not announce the delivery on ticket ${ticketId}: ${cause.message}`);
+        }
+        throw cause;
+      }
+      if (outcome === null) {
+        throw new PhisAddonSupportError(`${addonId} called support.announceDelivery on a ticket it cannot reach.`);
+      }
+      return outcome;
     },
 
     async allowance({ userId, typeKey }) {

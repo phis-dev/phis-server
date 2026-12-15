@@ -13,6 +13,7 @@ import {
   PhisSupportTicketTypeFlag,
   type PhisSupportAllowance,
   type PhisSupportAllowancePeriodValue,
+  type PhisSupportDeliveryAnnouncement,
   type PhisSupportTicketStatusValue,
 } from "@phis/contracts/support";
 import { PhisThreadKind, PhisThreadParticipantFlag } from "@phis/contracts/threads";
@@ -20,7 +21,8 @@ import { PhisResourceLinkFlag } from "@phis/contracts/addon";
 
 import { getPool, withTransaction } from "@/lib/db";
 import { PhiBaseRole } from "@phis/contracts/access";
-import { createThreadWithDb, readCoreRoleFlags } from "@/db/threads";
+import { PhisThreadError, addThreadMessageWithDb, createThreadWithDb, readCoreRoleFlags, type ThreadReader } from "@/db/threads";
+import { schedulePhisAddonEventDelivery } from "@/lib/addons/event-trigger";
 import {
   supportQueueLevelSql,
   supportTicketQueueLevelSql,
@@ -142,6 +144,8 @@ type SupportTicketListRow = {
   last_public_message_at: string | null;
   last_internal_message_at: string | null;
   resolved_at: string | null;
+  /** When the resolution's fix reached the requester (`markDelivered`, `announceDelivery`). */
+  delivered_at: string | null;
   closed_at: string | null;
   created_by_user_id: number | null;
   updated_by_user_id: number | null;
@@ -1637,6 +1641,8 @@ export type SupportTicketWithTypeRecord = {
   typeKey: string;
   typeFlags: number;
   typeClosePolicy: number;
+  /** The resolution it stands at while `Resolved`, else null (`phis.support_ticket_resolutions`). */
+  resolutionToken: string | null;
   createdAt: string;
   updatedAt: string;
 };
@@ -1651,11 +1657,15 @@ const TICKET_WITH_TYPE_SQL = `
          type.key AS type_key,
          type.flags AS type_flags,
          type.close_policy AS type_close_policy,
+         CASE WHEN ${settledSupportTicketStatusSql("ticket")} = ${PhisSupportTicketStatus.Resolved}
+              THEN resolution.token END AS resolution_token,
          ticket.created_at,
          ticket.updated_at
   FROM phis.support_tickets ticket
   JOIN phis.support_ticket_types type
-    ON type.id = ticket.type_id AND type.site_id = ticket.site_id`;
+    ON type.id = ticket.type_id AND type.site_id = ticket.site_id
+  LEFT JOIN phis.support_ticket_resolutions resolution
+    ON resolution.ticket_id = ticket.id`;
 
 type TicketWithTypeRow = {
   id: number;
@@ -1667,6 +1677,7 @@ type TicketWithTypeRow = {
   type_key: string;
   type_flags: number;
   type_close_policy: number;
+  resolution_token: string | null;
   created_at: string;
   updated_at: string;
 };
@@ -1682,6 +1693,7 @@ function mapTicketWithType(row: TicketWithTypeRow): SupportTicketWithTypeRecord 
     typeKey: row.type_key,
     typeFlags: row.type_flags,
     typeClosePolicy: row.type_close_policy,
+    resolutionToken: row.resolution_token,
     createdAt: row.created_at,
     updatedAt: row.updated_at,
   };
@@ -2367,6 +2379,86 @@ export async function markSupportTicketDelivered(siteId: number, ticketId: numbe
     );
     return (rowCount ?? 0) > 0;
   });
+}
+
+/**
+ * `support:v1` `announceDelivery`: the release reply and the start of the requester window in one transaction.
+ *
+ * Locks the ticket (settling a window that ran out first), then answers without writing: `alreadyDelivered`
+ * where `externalRef` is already a message reference of the provider on this Site -- the same release delivered
+ * twice, whatever the ticket did since --, `resolutionChanged` where the ticket does not stand at `Resolved`
+ * with `expectedResolution` as its token, and `alreadyDelivered` where this resolution's fix was delivered
+ * before. Otherwise the reply is written through the reader's own reach and on the terms of `threads:v1`
+ * `reply` (`addThreadMessageWithDb`: a locked or archived thread throws its `PhisThreadError` and rolls the
+ * whole call back), `delivered_at` is set and `AwaitingDelivery` cleared, and it answers `announced`. The
+ * reference is looked for under the ticket's lock, so two calls with one reference take turns and the second
+ * finds the first. Null where the reader cannot see the thread; a ticket of another Site is null too.
+ */
+export async function announceSupportTicketDelivery(input: {
+  siteId: number;
+  ticketId: number;
+  expectedResolution: string;
+  reader: ThreadReader;
+  /** The Add-on whose reference `externalRef` is: the author, or the one writing for a person. */
+  providerId: string;
+  message: string;
+  externalRef: string;
+}): Promise<PhisSupportDeliveryAnnouncement | null> {
+  const outcome = await withTransaction(async (client): Promise<PhisSupportDeliveryAnnouncement | null> => {
+    const ticket = await getSupportTicketRowById(client, input.siteId, input.ticketId, { forUpdate: true });
+    if (!ticket) {
+      return null;
+    }
+    const { rowCount: known } = await client.query(
+      `SELECT 1 FROM phis.thread_message_refs WHERE site_id = $1 AND provider_id = $2 AND external_id = $3`,
+      [input.siteId, input.providerId, input.externalRef],
+    );
+    if ((known ?? 0) > 0) {
+      return "alreadyDelivered";
+    }
+    if (ticket.status !== PhisSupportTicketStatus.Resolved) {
+      return "resolutionChanged";
+    }
+    const { rows: resolution } = await client.query<{ token: string }>(
+      `SELECT token FROM phis.support_ticket_resolutions WHERE ticket_id = $1`,
+      [ticket.id],
+    );
+    if (resolution[0]?.token !== input.expectedResolution) {
+      return "resolutionChanged";
+    }
+    if (ticket.delivered_at !== null) {
+      return "alreadyDelivered";
+    }
+    const messageId = await addThreadMessageWithDb(client, {
+      siteId: input.siteId,
+      threadId: ticket.thread_id,
+      reader: input.reader,
+      message: input.message,
+      messageFlags: 0,
+      externalRef: input.externalRef,
+      referenceProviderId: input.providerId,
+    });
+    if (messageId === null) {
+      return null;
+    }
+    // Still at this resolution: a reply its requester wrote would have reopened it, and the window is not started
+    // on a ticket the announcement moved -- the whole call is refused instead.
+    const { rowCount: started } = await client.query(
+      `UPDATE phis.support_tickets
+       SET flags = flags & ~${PhisSupportTicketFlag.AwaitingDelivery}, delivered_at = NOW(), updated_at = NOW()
+       WHERE id = $1 AND status = ${PhisSupportTicketStatus.Resolved}`,
+      [ticket.id],
+    );
+    if ((started ?? 0) === 0) {
+      throw new PhisThreadError("The announcement would have reopened the ticket it announces; its requester does not announce a delivery.");
+    }
+    return "announced";
+  });
+  if (outcome === "announced") {
+    // The reply owes the thread's Add-ons their event, written in the transaction; this spares it the next tick.
+    schedulePhisAddonEventDelivery(input.siteId);
+  }
+  return outcome;
 }
 
 /** Whether one ticket of the Site is within the reach. An absent ticket is not. */

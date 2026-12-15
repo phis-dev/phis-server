@@ -2,10 +2,12 @@ import { afterAll, beforeAll, describe, expect, it } from "vitest";
 
 import {
   PhisSupportQueueFlag,
+  PhisSupportTicketFlag,
+  PhisSupportTicketStatus,
   PhisSupportTicketTypeFlag,
 } from "@phis/contracts/support";
 import { PhisResourceLinkFlag } from "@phis/contracts/resource-links";
-import { PhisSiteThreadKindFlag, PhisThreadMessageFlag } from "@phis/contracts/threads";
+import { PhisSiteThreadKindFlag, PhisThreadFlag, PhisThreadMessageFlag } from "@phis/contracts/threads";
 
 import {
   addPhiTestGroupMember,
@@ -17,7 +19,7 @@ import {
   requirePhiTestDatabase,
   type PhiTestSite,
 } from "../../test/pg/harness";
-import { createSupportTicket } from "./support";
+import { createSupportTicket, updateSupportTicket } from "./support";
 import { upsertResourceLink } from "./resource-links";
 import { buildPhisAddonSupportCapability } from "@/lib/addons/support-capability";
 import { buildPhisAddonResourceLinksCapability } from "@/lib/addons/resource-links-capability";
@@ -238,5 +240,148 @@ describe.skipIf(!configured)("support capability", () => {
     await expect(actorless().create({
       typeKey: "request", queueKey: "nonesuch", subject: "s", message: "m",
     })).rejects.toThrow(/does not have/);
+  });
+
+  /*
+   * `announceDelivery` (F1): the release reply and the start of the requester window are one transaction,
+   * asked against the resolution the integration saw.
+   */
+  describe("announceDelivery", () => {
+    const setStatus = (ticketId: number, status: number) =>
+      updateSupportTicket({ siteId: site.id, ticketId, status, updatedByUserId: supporter });
+
+    async function resolvedTicket(subject: string) {
+      const ticket = await openTicket(subject, ADDON);
+      await setStatus(ticket.id, PhisSupportTicketStatus.Resolved);
+      const read = await actorless().get(ticket.id);
+      expect(read!.resolutionToken).toMatch(/^[A-Za-z0-9_-]{24}$/u);
+      return read!;
+    }
+
+    async function state(ticketId: number, threadId: number) {
+      const pool = await requirePhiTestDatabase();
+      const ticket = (await pool.query<{ delivered_at: Date | null; flags: number }>(
+        `SELECT delivered_at, flags FROM phis.support_tickets WHERE id = $1`, [ticketId],
+      )).rows[0]!;
+      // The announcements: the Add-on's messages under a reference of its own (the opening message has none).
+      const messages = (await pool.query<{ body_text: string; flags: number }>(
+        `SELECT m.body_text, m.flags FROM phis.thread_messages m
+         JOIN phis.thread_message_refs r ON r.message_id = m.id AND r.provider_id = $2
+         WHERE m.thread_id = $1 ORDER BY m.id`,
+        [threadId, ADDON],
+      )).rows;
+      return { deliveredAt: ticket.delivered_at, awaiting: (ticket.flags & PhisSupportTicketFlag.AwaitingDelivery) !== 0, messages };
+    }
+
+    it("answers a token only while the ticket stands at Resolved, and a new one at each resolution", async () => {
+      const ticket = await openTicket("token", ADDON);
+      expect((await actorless().get(ticket.id))!.resolutionToken).toBeNull();
+      await setStatus(ticket.id, PhisSupportTicketStatus.Resolved);
+      const first = (await actorless().get(ticket.id))!.resolutionToken;
+      expect(first).not.toBeNull();
+      await setStatus(ticket.id, PhisSupportTicketStatus.InProgress);
+      expect((await actorless().get(ticket.id))!.resolutionToken).toBeNull();
+      await setStatus(ticket.id, PhisSupportTicketStatus.Resolved);
+      const second = (await actorless().get(ticket.id))!.resolutionToken;
+      expect(second).not.toBeNull();
+      expect(second).not.toBe(first);
+    });
+
+    it("writes the reply and starts the window together, after a held window too", async () => {
+      const ticket = await resolvedTicket("released");
+      expect(await actorless().awaitDelivery(ticket.id)).toBe(true);
+      expect(await actorless().announceDelivery({
+        ticketId: ticket.id, expectedResolution: ticket.resolutionToken!, message: "Fixed in 1.2.0.", externalRef: "release:1.2.0:t1",
+      })).toBe("announced");
+      const after = await state(ticket.id, ticket.threadId);
+      expect(after.deliveredAt).not.toBeNull();
+      expect(after.awaiting).toBe(false);
+      expect(after.messages.map((message) => message.body_text)).toEqual(["Fixed in 1.2.0."]);
+      // Readable by the requester: no Internal flag.
+      expect(after.messages[0]!.flags & PhisThreadMessageFlag.Internal).toBe(0);
+    });
+
+    it("rolls the window back with a reply that could not be written", async () => {
+      const ticket = await resolvedTicket("reply fails");
+      await actorless().awaitDelivery(ticket.id);
+      // A NUL character is refused by PostgreSQL inside the insert, after the ticket was locked and checked.
+      await expect(actorless().announceDelivery({
+        ticketId: ticket.id, expectedResolution: ticket.resolutionToken!, message: "broken\u0000text", externalRef: "release:broken",
+      })).rejects.toThrow();
+      const after = await state(ticket.id, ticket.threadId);
+      expect(after.deliveredAt).toBeNull();
+      expect(after.awaiting).toBe(true);
+      expect(after.messages).toEqual([]);
+    });
+
+    it("refuses a locked or archived thread and does not start the window", async () => {
+      const pool = await requirePhiTestDatabase();
+      for (const [subject, sql] of [
+        ["locked", `UPDATE phis.threads SET flags = flags | ${PhisThreadFlag.Locked} WHERE id = $1`],
+        ["archived", `UPDATE phis.threads SET status = 1 WHERE id = $1`],
+      ] as const) {
+        const ticket = await resolvedTicket(subject);
+        await pool.query(sql, [ticket.threadId]);
+        await expect(actorless().announceDelivery({
+          ticketId: ticket.id, expectedResolution: ticket.resolutionToken!, message: "Out.", externalRef: `release:${subject}`,
+        })).rejects.toThrow(new RegExp(`thread is ${subject}`, "u"));
+        const after = await state(ticket.id, ticket.threadId);
+        expect(after.deliveredAt).toBeNull();
+        expect(after.messages).toEqual([]);
+      }
+    });
+
+    it("answers alreadyDelivered to the same release again, as when the first answer was lost after the commit", async () => {
+      const ticket = await resolvedTicket("answer lost");
+      const call = () => actorless().announceDelivery({
+        ticketId: ticket.id, expectedResolution: ticket.resolutionToken!, message: "Out in 2.0.", externalRef: "release:2.0:lost",
+      });
+      // The first answer never reaches the integration; it asks again with the same reference.
+      await call();
+      expect(await call()).toBe("alreadyDelivered");
+      // Another release for the same resolution writes nothing either.
+      expect(await actorless().announceDelivery({
+        ticketId: ticket.id, expectedResolution: ticket.resolutionToken!, message: "Also in 2.0.1.", externalRef: "release:2.0.1",
+      })).toBe("alreadyDelivered");
+      expect((await state(ticket.id, ticket.threadId)).messages).toHaveLength(1);
+    });
+
+    it("answers resolutionChanged to a stale token or a reopened ticket, and announces against the later resolution", async () => {
+      const ticket = await resolvedTicket("resolved twice");
+      expect(await actorless().announceDelivery({
+        ticketId: ticket.id, expectedResolution: "AAAAAAAAAAAAAAAAAAAAAAAA", message: "Stale.", externalRef: "release:stale",
+      })).toBe("resolutionChanged");
+
+      await setStatus(ticket.id, PhisSupportTicketStatus.InProgress);
+      expect(await actorless().announceDelivery({
+        ticketId: ticket.id, expectedResolution: ticket.resolutionToken!, message: "Reopened.", externalRef: "release:reopened",
+      })).toBe("resolutionChanged");
+
+      // Resolved again: the release of the first resolution does not speak for the second.
+      await setStatus(ticket.id, PhisSupportTicketStatus.Resolved);
+      const later = (await actorless().get(ticket.id))!;
+      expect(later.resolutionToken).not.toBe(ticket.resolutionToken);
+      expect(await actorless().announceDelivery({
+        ticketId: ticket.id, expectedResolution: ticket.resolutionToken!, message: "Old release.", externalRef: "release:old",
+      })).toBe("resolutionChanged");
+      expect((await state(ticket.id, ticket.threadId)).messages).toEqual([]);
+
+      expect(await actorless().announceDelivery({
+        ticketId: ticket.id, expectedResolution: later.resolutionToken!, message: "Fixed for real.", externalRef: "release:later",
+      })).toBe("announced");
+      expect((await state(ticket.id, ticket.threadId)).messages.map((message) => message.body_text)).toEqual(["Fixed for real."]);
+    });
+
+    it("reaches no ticket the Add-on cannot see, and no unverified hook", async () => {
+      const theirs = await openTicket("not linked");
+      await setStatus(theirs.id, PhisSupportTicketStatus.Resolved);
+      await expect(actorless().announceDelivery({
+        ticketId: theirs.id, expectedResolution: "x", message: "m", externalRef: "release:theirs",
+      })).rejects.toThrow(/cannot reach/u);
+      const unsigned = buildPhisAddonSupportCapability({ addonId: ADDON, siteId: site.id, actorUserId: null, unauthenticated: true });
+      await expect(unsigned.announceDelivery({
+        ticketId: theirs.id, expectedResolution: "x", message: "m", externalRef: "release:unsigned",
+      })).rejects.toThrow(/unverified hook/u);
+    });
   });
 });

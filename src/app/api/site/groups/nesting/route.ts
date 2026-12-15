@@ -10,6 +10,7 @@ import {
 } from "@/db/site-group-nesting.mts";
 import { getSiteGroupById } from "@/db/site-groups";
 import { PHI_CORE_GROUP_PROVIDER_ID } from "@/lib/constants/site-groups";
+import { schedulePhisGroupRuleAnnouncement } from "@/lib/addons/event-trigger";
 import { getPool } from "@/lib/db";
 import {
   requireSiteGroupManagerApiContext,
@@ -142,6 +143,7 @@ export async function PUT(request: NextRequest) {
       siteId, groupId, memberGroupId, membershipFlags: level,
       providerId: PHI_CORE_GROUP_PROVIDER_ID, createdByUserId: context.session!.userId,
     });
+    schedulePhisGroupRuleAnnouncement(siteId);
     logRuntimeEvent("info", "site.groups.nested", {
       siteKey: context.site!.key,
       userId: context.session!.userId,
@@ -177,6 +179,7 @@ export async function DELETE(request: NextRequest) {
     siteId: context.site!.id, groupId, memberGroupId, providerId: PHI_CORE_GROUP_PROVIDER_ID,
   });
   if (removed) {
+    schedulePhisGroupRuleAnnouncement(context.site!.id);
     logRuntimeEvent("info", "site.groups.unnested", {
       siteKey: context.site!.key,
       userId: context.session!.userId,

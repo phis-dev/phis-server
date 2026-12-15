@@ -8,6 +8,7 @@ import { listPhisEntitlementListeners } from "@/lib/addons/entitlements-capabili
 import { schedulePhisAddonEventDelivery } from "@/lib/addons/event-trigger";
 import { listPhisAddonEventSiteIds } from "@/db/addon-events";
 import { announceEndedEntitlements } from "@/db/entitlements.mts";
+import { announcePhisGroupRuleEntitlements, revokeLapsedPhisGroupRuleEntitlements } from "@/db/entitlement-group-rules.mts";
 import {
   closePhisSupportTicketsPastRequesterWindow,
   collectOrphanedPhisAddonAssets,
@@ -97,12 +98,18 @@ export const PHI_CORE_JOBS: readonly PhiCoreJob[] = Object.freeze([
   {
     id: "entitlements.expire",
     schedule: { every: "5m" },
-    summary: "Announces the entitlements that ended, and those whose grace began, since the last run, once each, to the Add-ons that listen.",
-    async run() {
+    summary: "Announces the entitlements that ended, and those whose grace began, since the last run, once each, to the Add-ons that listen; revokes what group rules gave people whose membership ran out or ended with the Site's, and writes the events group rules still owe.",
+    async run(signal: AbortSignal) {
       // An ending and a grace's beginning are the changes nobody writes; the outbox rows they owe are delivered like any other.
-      for (const siteId of await announceEndedEntitlements(getPool(), listPhisEntitlementListeners())) {
-        schedulePhisAddonEventDelivery(siteId);
+      const listeners = listPhisEntitlementListeners();
+      const sites = new Set(await announceEndedEntitlements(getPool(), listeners));
+      // So is a membership that ran out, or went with the person's Site membership: what a group rule gave them is revoked.
+      if (!signal.aborted) await revokeLapsedPhisGroupRuleEntitlements(getPool());
+      // What the write paths could not write themselves (the CLI, a failed attempt, the lapses above), in bounded batches.
+      if (!signal.aborted) {
+        for (const siteId of await announcePhisGroupRuleEntitlements(getPool(), { listeners, maxBatches: 20 })) sites.add(siteId);
       }
+      for (const siteId of sites) schedulePhisAddonEventDelivery(siteId);
     },
   },
   {

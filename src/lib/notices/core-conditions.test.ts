@@ -4,11 +4,16 @@ vi.mock("server-only", () => ({}));
 
 import type { PhisStoredNotice } from "@/db/thread-notices";
 
+import { PHIS_ADDON_EVENTS_STALL_MINUTES_DEFAULT } from "@phis/contracts/addon";
+
+import { validatePhiConfig, type PhisConfig } from "@/lib/config-core";
+
 import {
   judgePhiAddonEventsStalled,
   judgePhiBillingDunningFailed,
   judgePhiNotificationsUndeliverable,
   phiAddonNoticeKey,
+  resolvePhiAddonEventsStallMinutes,
 } from "./core-conditions";
 
 /** The judgements of Core's condition notices, without a database: when each raises, follows, keeps and resolves. */
@@ -23,31 +28,81 @@ describe("addon-events-stalled", () => {
     expect(phiAddonNoticeKey("@acme/Shop~x")).toBe("acme:shop-x");
   });
 
-  it("raises an enabled Add-on whose oldest owed event waits over 30 minutes, not one that waits less or is switched off", () => {
+  it("raises an enabled Add-on whose oldest owed event waits over its threshold, not one that waits less or is switched off", () => {
     const decisions = judgePhiAddonEventsStalled({
       backlog: [
-        { siteId: 1, addonId: "@acme/late", waiting: 4, oldestAt: minutesAgo(31) },
-        { siteId: 1, addonId: "@acme/young", waiting: 2, oldestAt: minutesAgo(10) },
-        { siteId: 1, addonId: "@acme/off", waiting: 9, oldestAt: minutesAgo(600) },
+        { siteId: 1, siteKey: "a", addonId: "@acme/late", waiting: 4, oldestAt: minutesAgo(31) },
+        { siteId: 1, siteKey: "a", addonId: "@acme/young", waiting: 2, oldestAt: minutesAgo(10) },
+        { siteId: 1, siteKey: "a", addonId: "@acme/off", waiting: 9, oldestAt: minutesAgo(600) },
       ],
       open: [],
       enabled: (addonId) => addonId !== "@acme/off",
+      stallMinutes: () => 30,
       now,
     });
-    expect(decisions).toEqual([{ siteId: 1, key: "acme:late", raise: { addon: "@acme/late", waiting: "4" } }]);
+    expect(decisions).toEqual([{ siteId: 1, key: "acme:late", raise: { addon: "@acme/late", waiting: "4", minutes: "30" } }]);
+  });
+
+  it("judges each Site and Add-on by its own threshold", () => {
+    const decisions = judgePhiAddonEventsStalled({
+      backlog: [
+        { siteId: 1, siteKey: "a", addonId: "@acme/slow", waiting: 1, oldestAt: minutesAgo(100) },
+        { siteId: 2, siteKey: "b", addonId: "@acme/slow", waiting: 1, oldestAt: minutesAgo(100) },
+        { siteId: 1, siteKey: "a", addonId: "@acme/eager", waiting: 1, oldestAt: minutesAgo(6) },
+      ],
+      open: [],
+      enabled: () => true,
+      stallMinutes: (entry) => (entry.addonId === "@acme/eager" ? 5 : entry.siteKey === "a" ? 120 : 60),
+      now,
+    });
+    expect(decisions).toEqual([
+      { siteId: 2, key: "acme:slow", raise: { addon: "@acme/slow", waiting: "1", minutes: "60" } },
+      { siteId: 1, key: "acme:eager", raise: { addon: "@acme/eager", waiting: "1", minutes: "5" } },
+    ]);
   });
 
   it("follows an open one while anything is owed, and resolves it once nothing is", () => {
     const decisions = judgePhiAddonEventsStalled({
-      backlog: [{ siteId: 1, addonId: "@acme/late", waiting: 1, oldestAt: minutesAgo(1) }],
+      backlog: [{ siteId: 1, siteKey: "a", addonId: "@acme/late", waiting: 1, oldestAt: minutesAgo(1) }],
       open: [open(1, "acme:late", { addon: "@acme/late", waiting: "4" }), open(2, "acme:gone", { addon: "@acme/gone", waiting: "1" })],
       enabled: () => true,
+      stallMinutes: () => 30,
       now,
     });
     expect(decisions).toEqual([
-      { siteId: 1, key: "acme:late", raise: { addon: "@acme/late", waiting: "1" } },
+      { siteId: 1, key: "acme:late", raise: { addon: "@acme/late", waiting: "1", minutes: "30" } },
       { siteId: 2, key: "acme:gone", resolve: { addon: "@acme/gone" } },
     ]);
+  });
+});
+
+describe("the stall threshold", () => {
+  const manifest = (stallAfterMinutes?: number) => ({ eventDelivery: stallAfterMinutes === undefined ? undefined : { stallAfterMinutes } });
+  const config = (minutes: unknown) => ({ notices: { addonEventsStallAfterMinutes: { a: { "@acme/slow": minutes } } } }) as unknown as PhisConfig;
+
+  it("is the default, the manifest's, or the operator's for the Site and Add-on, which wins in both directions", () => {
+    expect(resolvePhiAddonEventsStallMinutes({ config: {}, siteKey: "a", addonId: "@acme/slow", manifest: undefined })).toBe(PHIS_ADDON_EVENTS_STALL_MINUTES_DEFAULT);
+    expect(resolvePhiAddonEventsStallMinutes({ config: {}, siteKey: "a", addonId: "@acme/slow", manifest: manifest(240) })).toBe(240);
+    expect(resolvePhiAddonEventsStallMinutes({ config: config(10), siteKey: "a", addonId: "@acme/slow", manifest: manifest(240) })).toBe(10);
+    expect(resolvePhiAddonEventsStallMinutes({ config: config(1440), siteKey: "a", addonId: "@acme/slow", manifest: manifest(5) })).toBe(1440);
+    // Another Site, another Add-on: the manifest's.
+    expect(resolvePhiAddonEventsStallMinutes({ config: config(10), siteKey: "b", addonId: "@acme/slow", manifest: manifest(240) })).toBe(240);
+    expect(resolvePhiAddonEventsStallMinutes({ config: config(10), siteKey: "a", addonId: "@acme/other", manifest: undefined })).toBe(30);
+  });
+
+  it("refuses a setting out of bounds or of another type rather than reading the default", () => {
+    for (const minutes of [4, 1441, 30.5, "30", null]) {
+      expect(() => resolvePhiAddonEventsStallMinutes({ config: config(minutes), siteKey: "a", addonId: "@acme/slow", manifest: undefined }))
+        .toThrow(/addonEventsStallAfterMinutes/u);
+      expect(validatePhiConfig(config(minutes)).some((issue) => issue.startsWith("notices.addonEventsStallAfterMinutes"))).toBe(true);
+    }
+    expect(validatePhiConfig({ notices: { addonEventsStallAfterMinutes: { a: { "not-an-id": 30 } } } }).length).toBe(1);
+    expect(validatePhiConfig({ notices: { addonEventsStallAfterMinutes: [] } } as unknown as PhisConfig).length).toBe(1);
+    expect(validatePhiConfig(config(5))).toEqual([]);
+  });
+
+  it("refuses a manifest value out of bounds rather than reading the default", () => {
+    expect(() => resolvePhiAddonEventsStallMinutes({ config: {}, siteKey: "a", addonId: "@acme/slow", manifest: manifest(2) })).toThrow(/stallAfterMinutes/u);
   });
 });
 

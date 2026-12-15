@@ -425,7 +425,7 @@ threads
 ├── kind SMALLINT                Direct | Group | CrossGroup | Support
 ├── status SMALLINT              Open | Archived
 ├── subject VARCHAR(255) NULL
-├── flags INT                    ThreadFlag: Locked
+├── flags INT                    ThreadFlag: Locked (a message to it: 409, code "thread_locked" on the Site routes)
 ├── owner_provider_id TEXT NULL  NULL = Core; otherwise the Add-on or Module provider that owns it
 ├── created_by_user_id INT NULL
 ├── last_message_id INT NULL     denormalized for the inbox
@@ -749,6 +749,18 @@ ticket it carries a fix for, read from its commits against the previous release.
 `support:v1.awaitDelivery` holds a resolved ticket's window from the merge (`PhisSupportTicketFlag
 .AwaitingDelivery`), `markDelivered` starts it at the release (`delivered_at`), and any status move lets go
 of both.
+
+**Built for 0.15 (F1):** `support:v1.announceDelivery({ ticketId, expectedResolution, message, externalRef })`
+writes the release reply and starts the window in one transaction, so a reply that fails starts no window and a
+window never runs without the requester being told. It is asked against `PhisSupportTicket.resolutionToken`,
+which Core issues anew each time the ticket arrives at `Resolved` (`phis.support_ticket_resolutions`) and answers
+only while it stands there: Core locks the ticket, answers `alreadyDelivered` where `externalRef` is already one
+of the Add-on's message references (the same release delivered twice, or its answer lost after the commit),
+`resolutionChanged` where the ticket stands at another resolution or none (reopened, resolved again, closed),
+`alreadyDelivered` where this resolution was delivered, and otherwise writes the reply on the terms of
+`threads:v1.reply` -- a locked or archived thread refuses the call -- with `delivered_at` and
+`AwaitingDelivery` cleared, `announced`. A reply that would move the ticket (its requester writing it) is
+refused rather than reopening the ticket it announces.
 
 **Built: the link panel, in `@phis/support` rather than in a GitHub Module half.** Forwarding is a Core
 service kind, so where the work went is not GitHub's to show: the ticket route answers Staff with every

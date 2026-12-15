@@ -14,12 +14,15 @@ import { listEntitlementListenersOf, listProductListenersOf, type PhisInstalledM
 import { isPhisProductId } from "../lib/addons/product-draft.ts";
 import { PHIS_ADDON_ID_PATTERN } from "../lib/addons/schema-name.ts";
 import { readAddonDesiredState } from "./addons.mts";
+import {
+  announcePhisGroupRuleEntitlements, listPhisGroupRules, removePhisGroupRule, setPhisGroupRule, type PhisStoredGroupRule,
+} from "../db/entitlement-group-rules.mts";
 
 type Flags = Map<string, string | boolean>;
 
 const REFERENCE_MAX_LENGTH = 190;
 const QUANTITY_MAX = 2_000_000_000;
-const USAGE = "Use entitlement source list|allow|deny, list, grant, revoke or delivery. What can be held is listed by phis product list.";
+const USAGE = "Use entitlement source list|allow|deny, list, grant, revoke, delivery or group-rule list|set|remove. What can be held is listed by phis product list.";
 
 function flag(flags: Flags, key: string) {
   const value = flags.get(key);
@@ -67,12 +70,25 @@ function reference(flags: Flags) {
   return value;
 }
 
+function groupId(flags: Flags) {
+  const raw = flag(flags, "group");
+  const id = Number.parseInt(raw, 10);
+  if (!/^\d+$/.test(raw) || !Number.isSafeInteger(id) || id <= 0) throw new Error("--group must be a group id.");
+  return id;
+}
+
+function describeRule(rule: PhisStoredGroupRule) {
+  return `rule ${rule.id}  group ${rule.groupId}  ${rule.product}  set by ${rule.setBy}`
+    + (rule.setByUserId === null ? "" : ` (user ${rule.setByUserId})`) + `  ${rule.createdAt}`;
+}
+
 function describeEntry(entry: PhisEntitlement) {
   return `${entry.product}  ${entry.source}  ${entry.reference}  ${entry.startsAt} .. ${entry.endsAt ?? "open"}`
     + (entry.subscriptionId ? `  subscription ${entry.subscriptionId}` : "")
     + `  quantity ${entry.quantity ?? "-"}  flags ${entry.flags}  ${entry.standing}`
     + (entry.replaces ? `  replaces ${entry.replaces.product} ${entry.replaces.reference}` : "")
     + entry.delivery.map((report) => `  ${report.product === entry.product ? "" : `${report.product} `}${report.state}`).join("")
+    + (entry.origin.kind === "group" ? `  by group ${entry.origin.groupId}` : "")
     + `  entry ${entry.id}`;
 }
 
@@ -208,6 +224,55 @@ export async function runPhisEntitlementCommand(root: string, pool: Pool, words:
     return {
       data: { site: selectedSite.key, entitlement: entry },
       lines: [`Reported ${product} ${state} for entry ${entryId} at ${selectedSite.key}: ${describeEntry(entry)}`],
+    };
+  }
+
+  /*
+   * Group rules set by staff (`entitlements:v1` group rules): the members of a group hold a product while they
+   * are members. Staff set them on any group and product of the Site; the rule records `@phis/server` and no
+   * user (the operator at the shell). Setting gives every member an entry at once, removing revokes them; the
+   * events are written here, and delivered by the running server.
+   */
+  if (command === "group-rule") {
+    const listeners = listEntitlementListenersOf(entries);
+    if (subcommand === "list") {
+      const productFlag = optionalFlag(flags, "product");
+      if (productFlag !== undefined && !isPhisProductId(productFlag)) throw new Error("--product must be a product id such as @scope/name:key.");
+      const groupFlag = flags.has("group") ? groupId(flags) : null;
+      const rules = await listPhisGroupRules(pool, { siteId: selectedSite.id, product: productFlag ?? null, groupId: groupFlag });
+      return {
+        data: { site: selectedSite.key, rules },
+        lines: rules.length === 0 ? [`No group rule at ${selectedSite.key}.`] : rules.map(describeRule),
+      };
+    }
+    if (subcommand !== "set" && subcommand !== "remove") throw new Error(USAGE);
+    const group = groupId(flags);
+    const product = productId(flags);
+    if (subcommand === "remove") {
+      const removed = await removePhisGroupRule(pool, { siteId: selectedSite.id, groupId: group, product });
+      if (removed === "foreign-group") throw new Error("never: staff remove any rule");
+      if (removed) await announcePhisGroupRuleEntitlements(pool, { listeners, siteId: selectedSite.id });
+      return {
+        data: { site: selectedSite.key, rule: removed, changed: removed !== null },
+        lines: [removed
+          ? `Removed ${describeRule(removed)}; what it gave is revoked.`
+          : `No change: group ${group} has no rule for ${product} at ${selectedSite.key}.`],
+      };
+    }
+    const result = await setPhisGroupRule(pool, {
+      siteId: selectedSite.id, groupId: group, product, setBy: PHIS_ENTITLEMENT_CORE_SOURCE, setByUserId: null,
+    });
+    if (result === "no-group") throw new Error(`${selectedSite.key} has no group ${group}.`);
+    if (result === "no-product") throw new Error(`${selectedSite.key} has no product ${product}; phis product list shows what it has.`);
+    if (result === "group-retired") throw new Error(`Group ${group} is retired; a rule is set on a group in service.`);
+    if (result === "product-inactive") throw new Error(`${product} is not active; a rule needs an active product.`);
+    if (result === "foreign-group") throw new Error("never: staff set rules on any group");
+    if (result.created) await announcePhisGroupRuleEntitlements(pool, { listeners, siteId: selectedSite.id });
+    return {
+      data: { site: selectedSite.key, rule: result.rule, changed: result.created },
+      lines: [result.created
+        ? `Set ${describeRule(result.rule)}; its members hold ${product}.`
+        : `No change: ${describeRule(result.rule)} exists.`],
     };
   }
 

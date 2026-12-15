@@ -41,6 +41,7 @@ import { isPhiSiteMember } from "@/db/server-addon-owner.mts";
 import type { PhisLevelRequirement } from "@phis/contracts/levels";
 import { PhiSiteGroupKind } from "@phis/contracts/site-groups";
 import { getPool } from "@/lib/db";
+import { schedulePhisGroupRuleAnnouncement } from "./event-trigger.ts";
 
 export class PhisAddonGroupWriteError extends Error {}
 
@@ -255,6 +256,8 @@ export function buildPhisAddonGroupsCapability(input: {
         );
       }
       const action = await createPhisAddonSiteGroup(getPool(), { addonId, siteId, key, name, kind });
+      // A group asked for again comes back from retirement, and with it what its rules give its members.
+      if (action.action === "restored") schedulePhisGroupRuleAnnouncement(siteId);
       if (action.action === "kind_differs") {
         throw new PhisAddonGroupWriteError(`"${key}" exists as a group of another kind; a group's kind never changes.`);
       }
@@ -289,7 +292,9 @@ export function buildPhisAddonGroupsCapability(input: {
     async retire({ groupId }) {
       await requireWriter();
       await requireOwnGroup(groupId);
-      return await retirePhisAddonSiteGroup(getPool(), { addonId, siteId, groupId });
+      const retired = await retirePhisAddonSiteGroup(getPool(), { addonId, siteId, groupId });
+      if (retired) schedulePhisGroupRuleAnnouncement(siteId);
+      return retired;
     },
 
     async nest({ groupId, memberGroupId, level }) {
@@ -323,6 +328,7 @@ export function buildPhisAddonGroupsCapability(input: {
         await writePhiGroupEdge(getPool(), {
           siteId, groupId, memberGroupId, membershipFlags: flags, providerId: addonId, createdByUserId: actorUserId,
         });
+        schedulePhisGroupRuleAnnouncement(siteId);
       } catch (error) {
         if (error instanceof PhiGroupNestingError) throw new PhisAddonGroupWriteError(`${error.code}: ${error.message}`);
         throw error;
@@ -333,7 +339,9 @@ export function buildPhisAddonGroupsCapability(input: {
     async unnest({ groupId, memberGroupId }) {
       await requireWriter();
       // Only an edge this Add-on wrote, which links only its own groups.
-      return removePhiGroupEdge(getPool(), { siteId, groupId, memberGroupId, providerId: addonId });
+      const removed = await removePhiGroupEdge(getPool(), { siteId, groupId, memberGroupId, providerId: addonId });
+      if (removed) schedulePhisGroupRuleAnnouncement(siteId);
+      return removed;
     },
 
     async nesting() {

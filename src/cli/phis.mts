@@ -176,7 +176,8 @@ import { PHIS_TAX_USAGE, runPhisTaxCommand } from "./taxes.mts";
 import { PHIS_GRANT_USAGE, runPhisGrantCommand } from "./grants.mts";
 import { setPhisBillingRetentionYears, setPhisBillingStorageQuota } from "../db/billing.mts";
 import { runPhisAddonUsersCommand } from "./users.mts";
-import { listBillingListenersOf, listUserListenersOf, listUserRemovedListenersOf } from "../lib/addons/commerce-listeners.ts";
+import { listBillingListenersOf, listEntitlementListenersOf, listUserListenersOf, listUserRemovedListenersOf } from "../lib/addons/commerce-listeners.ts";
+import { announcePhisGroupRuleEntitlements } from "../db/entitlement-group-rules.mts";
 import { PhisAccountDeletionRefused, deletePhisAccount } from "../db/account-deletion.mts";
 import { PHIS_USERS_ACCESS_LOG_MAX_DAYS } from "../lib/constants/users.ts";
 import { runPhisProductCommand } from "./products.mts";
@@ -672,6 +673,9 @@ Usage:
   phis entitlement revoke --site <site key> --product <product id> --reference <text>
   phis entitlement delivery --site <site key> --entry <entry id> --product <product id> --state <pending|delivered|failed>
                           [--page <Page reference> --label <text>]
+  phis entitlement group-rule list   --site <site key> [--group <group id>] [--product <product id>]
+  phis entitlement group-rule set    --site <site key> --group <group id> --product <product id>   (its members hold the product)
+  phis entitlement group-rule remove --site <site key> --group <group id> --product <product id>
 
 ${PHIS_BILLING_USAGE.replace(/^Use:\n/u, "")}
 
@@ -5569,6 +5573,8 @@ async function main() {
     const productEntries = Object.fromEntries(
       readAddonDesiredState(configRoot).addons.map((entry) => [entry.addonId, { flags: entry.flags, manifest: entry.manifest }]),
     );
+    // Retired or restored groups took back or gave again what group rules give their members: the events now.
+    await announcePhisGroupRuleEntitlements(getPool(), { listeners: listEntitlementListenersOf(productEntries), siteId: site.id });
     const products = wantsEnable
       ? await syncAddonProductsAtSite(getPool(), {
         addonId, siteId: site.id, declared: productEntries[addonId]?.manifest.products ?? [],

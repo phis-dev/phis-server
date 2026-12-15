@@ -36,7 +36,8 @@ export const PHI_CORE_NOTICE_TOPICS: readonly PhiCoreNoticeTopicDescriptor[] = [
   },
   /*
    * An enabled Add-on's events stopped (SERVER_ADDONS.md, Events): the oldest event it is owed on the Site
-   * waits for more than `PHI_ADDON_EVENTS_STALLED_MINUTES` -- its handler keeps failing, times out, or the
+   * waits for more than its threshold (`resolvePhiAddonEventsStallMinutes`: the operator's per Site and Add-on,
+   * else the manifest's `eventDelivery.stallAfterMinutes`, else 30) -- its handler keeps failing, times out, or the
    * Add-on cannot run (not servable, schema not migrated). Events go in order, so nothing after it arrives.
    * Key: the Add-on (`phiAddonNoticeKey`). Judged by `addon-events.deliver` after each drain; resolved once
    * nothing is owed to it any more. To the Admins: an Add-on's runtime is theirs.
@@ -47,12 +48,12 @@ export const PHI_CORE_NOTICE_TOPICS: readonly PhiCoreNoticeTopicDescriptor[] = [
     audience: "admins",
     subject: { text: "Events for %1 are not delivered", parameters: ["addon"] },
     lines: [
-      { text: "%1 events wait for %2; the oldest has waited for more than 30 minutes.", parameters: ["waiting", "addon"] },
+      { text: "%1 events wait for %2; the oldest has waited for more than %3 minutes.", parameters: ["waiting", "addon", "minutes"] },
       { text: "Events are delivered in order, so none after the first that fails arrives. The Add-on's handler fails, or the Add-on cannot run on this Site." },
       { text: "The server log names the error (addon.event.failed). Nothing is lost: once the cause is fixed the events are delivered." },
     ],
     resolved: [{ text: "The events for %1 were delivered.", parameters: ["addon"] }],
-    parameters: [{ name: "addon", type: "text" }, { name: "waiting", type: "text" }],
+    parameters: [{ name: "addon", type: "text" }, { name: "waiting", type: "text" }, { name: "minutes", type: "text" }],
   },
   /*
    * Mails the outbox gave up on (design/NOTIFICATIONS.md section 7): at least

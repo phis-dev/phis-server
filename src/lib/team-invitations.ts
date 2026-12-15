@@ -29,6 +29,7 @@ import {
   upsertUserSiteMembership,
 } from "@/db/user-site-memberships";
 import { PhiUserAccountFlag } from "@/lib/constants/user-account-flags";
+import { schedulePhisGroupRuleAnnouncement } from "@/lib/addons/event-trigger";
 import { getPool, withTransaction } from "@/lib/db";
 import { buildSiteLinkForLocale } from "@/lib/email";
 import { getSiteMailConfig } from "@/lib/form-config";
@@ -169,6 +170,8 @@ export async function acceptPhiTeamInvitation(input: {
       return taken;
     });
     if (!claimed) return { ok: false, status: 409, error: "invitation_used" };
+    // What a group rule gives a new member is written with the membership; its event after the commit.
+    schedulePhisGroupRuleAnnouncement(site.id);
   } catch (error) {
     if (error instanceof SiteGroupMembershipRefusedError) return { ok: false, status: 409, error: "group_retired" };
     throw error;
@@ -243,6 +246,7 @@ export async function decidePhiTeamJoinRequest(input: {
       return true;
     });
     if (!decided) return { ok: false, status: 409, error: "request_closed" };
+    if (input.approve) schedulePhisGroupRuleAnnouncement(input.siteId);
   } catch (error) {
     if (error instanceof SiteGroupMembershipRefusedError) return { ok: false, status: 409, error: "group_retired" };
     throw error;
