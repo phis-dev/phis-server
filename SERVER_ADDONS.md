@@ -963,8 +963,10 @@ out of bounds or without `eventHandlers`. The operator decides per Site and Add-
 longer or shorter, and that value counts instead (`notices.addonEventsStallAfterMinutes`, keyed by Site key and
 Add-on id, 5 to 1440; [INSTALL.md](docs/INSTALL.md)). Per Site and Add-on because the stream judged is one
 Add-on's on one Site: a Site whose integration waits on a slow partner is not the measure of another. Both are
-read strictly -- a value of another type or out of bounds fails `phis config validate` and the judgement, and is
-never read as the default.
+read strictly -- a value of another type or out of bounds fails `phis config validate` and the judgement of that
+Site and Add-on (logged, `notice.core_failed`; the others are judged), and is never read as the default; a Site
+key no Site has fails `phis config validate`. The oldest owed event is the head of the stream, `MIN(id)` over
+the pending index.
 
 #### Events an Add-on emits
 
@@ -2030,12 +2032,15 @@ externalRef })` does the release as one step: the reply and the start of the win
 `AwaitingDelivery` cleared) in one transaction, or neither. Every ticket answers `resolutionToken`: opaque,
 issued anew each time the ticket arrives at `Resolved` (`phis.support_ticket_resolutions`), and `null` at every
 other status. Core locks the ticket and answers `alreadyDelivered` where `externalRef` is already this Add-on's
-message reference on the Site -- the same release twice, or its answer lost after the commit; `resolutionChanged`
-where the ticket no longer stands at `expectedResolution` (reopened, resolved again, closed); `alreadyDelivered`
-where this resolution was delivered before; otherwise `announced`. The reply is written on the terms of
-`threads:v1` `reply`, readable by the requester; a locked or archived thread refuses the call and the window
-does not start, as does a reply that would move the ticket. Reach as everywhere here; an unverified hook
-reaches none of it.
+message reference in the ticket's conversation -- the same release twice, or its answer lost after the commit;
+`resolutionChanged` where the ticket no longer stands at `expectedResolution` (reopened, resolved again,
+closed); `alreadyDelivered` where this resolution was delivered before, by an announcement or `markDelivered`;
+otherwise `announced`. A resolution is delivered once: `awaitDelivery` answers false for one already delivered
+rather than holding a window nothing would start again. An `externalRef` that names a message of the Add-on
+elsewhere -- another ticket, another thread -- is refused, also where two calls race for it. The reply is
+written on the terms of `threads:v1` `reply`, readable by the requester; a locked or archived thread refuses
+the call and the window does not start, as does a reply that would move the ticket. Reach as everywhere here;
+an unverified hook reaches none of it.
 
 ### `products:v1`
 

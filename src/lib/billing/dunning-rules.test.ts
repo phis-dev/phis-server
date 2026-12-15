@@ -3,6 +3,7 @@ import { describe, expect, it } from "vitest";
 import {
   PHIS_BILLING_DUNNING_SUGGESTIONS, PhisBillingDunningFlag, PhisBillingDunningLevelFlag, phisBillingDefaultSettings, phisBillingInterestMinor, phisBillingNextDunningStep, phisBillingPaymentCodeForAmount,
   readPhisBillingSettingsInput, type PhisBillingDunningReminderFacts,
+  comparePhisBillingDunningPositions, phisBillingDunningSawSite, readPhisBillingDunningCursor, type PhisBillingDunningPosition,
 } from "./dunning-rules.ts";
 import { phisBillingPaymentCodeIssue } from "./payment-code.ts";
 import { PhisBillingError } from "./validation.ts";
@@ -135,5 +136,39 @@ describe("the billing settings as staff write them", () => {
     expect(phisBillingDefaultSettings()).toEqual({ delivery: "email", dueDays: 30, dunning: { series: null, interestRate: null, flags: 0, levels: [
       { graceDays: 14, fees: {}, delivery: null, flags: 0 }, { graceDays: 14, fees: {}, delivery: null, flags: 0 }, { graceDays: 14, fees: {}, delivery: null, flags: 0 },
     ] } });
+  });
+});
+
+describe("the walk of billing.dunning", () => {
+  const at = (siteId: number, dueAt = "2026-07-01T00:00:00.000Z", id = "00000000-0000-4000-8000-000000000001"): PhisBillingDunningPosition => ({ siteId, dueAt, id });
+
+  it("orders positions as the candidates are listed: Site, due date, id", () => {
+    expect(comparePhisBillingDunningPositions(at(1, "2026-08-01T00:00:00.000Z"), at(2))).toBeLessThan(0);
+    expect(comparePhisBillingDunningPositions(at(2, "2026-06-01T00:00:00.000Z"), at(2))).toBeLessThan(0);
+    expect(comparePhisBillingDunningPositions(at(2, undefined, "00000000-0000-4000-8000-000000000002"), at(2))).toBeGreaterThan(0);
+    expect(comparePhisBillingDunningPositions(at(2), at(2))).toBe(0);
+  });
+
+  it("reads back only the cursor it wrote", () => {
+    expect(readPhisBillingDunningCursor(null)).toBeNull();
+    expect(readPhisBillingDunningCursor(at(3))).toEqual(at(3));
+    for (const value of [{}, [], "x", { ...at(3), extra: 1 }, { ...at(3), siteId: "3" }, { ...at(3), dueAt: "later" }, { ...at(3), id: "not-a-uuid" }]) {
+      expect(() => readPhisBillingDunningCursor(value)).toThrow(/cursor of billing\.dunning/u);
+    }
+  });
+
+  it("sees a Site whole where it walked past it, never the one it began or stopped within", () => {
+    const sites = [1, 2, 3, 4, 5, 6];
+    const seen = (walk: Parameters<typeof phisBillingDunningSawSite>[0]) => sites.filter((siteId) => phisBillingDunningSawSite(walk, siteId));
+    // From the beginning, stopped by its limit within Site 4.
+    expect(seen({ start: null, wrapped: false, complete: false, lastBefore: at(4), lastAfter: null })).toEqual([1, 2, 3]);
+    // Went on within Site 2 and stopped within Site 5: the Sites in between, those without candidates too.
+    expect(seen({ start: at(2), wrapped: false, complete: false, lastBefore: at(5), lastAfter: null })).toEqual([3, 4]);
+    // Reached the end, wrapped, and stopped within Site 2 on the way back.
+    expect(seen({ start: at(4), wrapped: true, complete: false, lastBefore: at(6), lastAfter: at(2) })).toEqual([1, 5, 6]);
+    // Nothing looked at: nothing seen.
+    expect(seen({ start: at(4), wrapped: false, complete: false, lastBefore: null, lastAfter: null })).toEqual([]);
+    // Came round to where it began: every Site.
+    expect(seen({ start: at(4), wrapped: true, complete: true, lastBefore: at(6), lastAfter: at(4) })).toEqual(sites);
   });
 });

@@ -39,6 +39,7 @@ describe("addon-events-stalled", () => {
       enabled: (addonId) => addonId !== "@acme/off",
       stallMinutes: () => 30,
       now,
+      invalid: () => undefined,
     });
     expect(decisions).toEqual([{ siteId: 1, key: "acme:late", raise: { addon: "@acme/late", waiting: "4", minutes: "30" } }]);
   });
@@ -48,17 +49,40 @@ describe("addon-events-stalled", () => {
       backlog: [
         { siteId: 1, siteKey: "a", addonId: "@acme/slow", waiting: 1, oldestAt: minutesAgo(100) },
         { siteId: 2, siteKey: "b", addonId: "@acme/slow", waiting: 1, oldestAt: minutesAgo(100) },
-        { siteId: 1, siteKey: "a", addonId: "@acme/eager", waiting: 1, oldestAt: minutesAgo(6) },
+        { siteId: 1, siteKey: "a", addonId: "@acme/eager", waiting: 1, oldestAt: minutesAgo(11) },
       ],
       open: [],
       enabled: () => true,
-      stallMinutes: (entry) => (entry.addonId === "@acme/eager" ? 5 : entry.siteKey === "a" ? 120 : 60),
+      stallMinutes: (entry) => (entry.addonId === "@acme/eager" ? 10 : entry.siteKey === "a" ? 120 : 60),
       now,
+      invalid: () => undefined,
     });
     expect(decisions).toEqual([
       { siteId: 2, key: "acme:slow", raise: { addon: "@acme/slow", waiting: "1", minutes: "60" } },
-      { siteId: 1, key: "acme:eager", raise: { addon: "@acme/eager", waiting: "1", minutes: "5" } },
+      { siteId: 1, key: "acme:eager", raise: { addon: "@acme/eager", waiting: "1", minutes: "10" } },
     ]);
+  });
+
+  it("leaves a cell whose threshold cannot be read as it is, says so, and judges the others", () => {
+    const invalid = vi.fn();
+    const decisions = judgePhiAddonEventsStalled({
+      backlog: [
+        { siteId: 1, siteKey: "a", addonId: "@acme/broken", waiting: 3, oldestAt: minutesAgo(600) },
+        { siteId: 2, siteKey: "b", addonId: "@acme/late", waiting: 1, oldestAt: minutesAgo(31) },
+      ],
+      // Open for the broken one: neither followed nor resolved while its threshold is wrong.
+      open: [open(1, "acme:broken", { addon: "@acme/broken", waiting: "1" })],
+      enabled: () => true,
+      stallMinutes: (entry) => {
+        if (entry.addonId === "@acme/broken") throw new Error("notices.addonEventsStallAfterMinutes.a[\"@acme/broken\"] must be a whole number");
+        return 30;
+      },
+      now,
+      invalid,
+    });
+    expect(decisions).toEqual([{ siteId: 2, key: "acme:late", raise: { addon: "@acme/late", waiting: "1", minutes: "30" } }]);
+    expect(invalid).toHaveBeenCalledTimes(1);
+    expect(invalid.mock.calls[0]![0]).toMatchObject({ siteId: 1, addonId: "@acme/broken" });
   });
 
   it("follows an open one while anything is owed, and resolves it once nothing is", () => {
@@ -68,6 +92,7 @@ describe("addon-events-stalled", () => {
       enabled: () => true,
       stallMinutes: () => 30,
       now,
+      invalid: () => undefined,
     });
     expect(decisions).toEqual([
       { siteId: 1, key: "acme:late", raise: { addon: "@acme/late", waiting: "1", minutes: "30" } },
@@ -84,21 +109,31 @@ describe("the stall threshold", () => {
     expect(resolvePhiAddonEventsStallMinutes({ config: {}, siteKey: "a", addonId: "@acme/slow", manifest: undefined })).toBe(PHIS_ADDON_EVENTS_STALL_MINUTES_DEFAULT);
     expect(resolvePhiAddonEventsStallMinutes({ config: {}, siteKey: "a", addonId: "@acme/slow", manifest: manifest(240) })).toBe(240);
     expect(resolvePhiAddonEventsStallMinutes({ config: config(10), siteKey: "a", addonId: "@acme/slow", manifest: manifest(240) })).toBe(10);
-    expect(resolvePhiAddonEventsStallMinutes({ config: config(1440), siteKey: "a", addonId: "@acme/slow", manifest: manifest(5) })).toBe(1440);
+    expect(resolvePhiAddonEventsStallMinutes({ config: config(1440), siteKey: "a", addonId: "@acme/slow", manifest: manifest(10) })).toBe(1440);
     // Another Site, another Add-on: the manifest's.
     expect(resolvePhiAddonEventsStallMinutes({ config: config(10), siteKey: "b", addonId: "@acme/slow", manifest: manifest(240) })).toBe(240);
     expect(resolvePhiAddonEventsStallMinutes({ config: config(10), siteKey: "a", addonId: "@acme/other", manifest: undefined })).toBe(30);
   });
 
   it("refuses a setting out of bounds or of another type rather than reading the default", () => {
-    for (const minutes of [4, 1441, 30.5, "30", null]) {
+    for (const minutes of [5, 9, 1441, 30.5, "30", null]) {
       expect(() => resolvePhiAddonEventsStallMinutes({ config: config(minutes), siteKey: "a", addonId: "@acme/slow", manifest: undefined }))
         .toThrow(/addonEventsStallAfterMinutes/u);
       expect(validatePhiConfig(config(minutes)).some((issue) => issue.startsWith("notices.addonEventsStallAfterMinutes"))).toBe(true);
     }
     expect(validatePhiConfig({ notices: { addonEventsStallAfterMinutes: { a: { "not-an-id": 30 } } } }).length).toBe(1);
     expect(validatePhiConfig({ notices: { addonEventsStallAfterMinutes: [] } } as unknown as PhisConfig).length).toBe(1);
-    expect(validatePhiConfig(config(5))).toEqual([]);
+    expect(validatePhiConfig(config(10))).toEqual([]);
+  });
+
+  it("reads only the path to its own cell: a bad value of another Site or Add-on is that cell's", () => {
+    const mixed = { notices: { addonEventsStallAfterMinutes: { a: { "@acme/slow": 3, "@acme/fine": 60 }, b: [] } } } as unknown as PhisConfig;
+    expect(resolvePhiAddonEventsStallMinutes({ config: mixed, siteKey: "a", addonId: "@acme/fine", manifest: undefined })).toBe(60);
+    expect(resolvePhiAddonEventsStallMinutes({ config: mixed, siteKey: "c", addonId: "@acme/slow", manifest: undefined })).toBe(30);
+    expect(() => resolvePhiAddonEventsStallMinutes({ config: mixed, siteKey: "a", addonId: "@acme/slow", manifest: undefined })).toThrow(/10 to 1440/u);
+    expect(() => resolvePhiAddonEventsStallMinutes({ config: mixed, siteKey: "b", addonId: "@acme/slow", manifest: undefined })).toThrow(/\.b must be an object/u);
+    // An inherited name is no setting.
+    expect(resolvePhiAddonEventsStallMinutes({ config: mixed, siteKey: "constructor", addonId: "@acme/slow", manifest: undefined })).toBe(30);
   });
 
   it("refuses a manifest value out of bounds rather than reading the default", () => {
@@ -119,13 +154,19 @@ describe("notifications-undeliverable", () => {
 });
 
 describe("billing-dunning-failed", () => {
-  it("raises a Site the run could not remind on, and resolves only after a whole run", () => {
+  it("raises a Site the run could not remind on, and resolves only a Site the run looked at whole", () => {
     const failed = new Map([[1, 2]]);
-    const notices = [open(1, null, { failed: "1" }), open(2, null, { failed: "4" })];
-    expect(judgePhiBillingDunningFailed({ failed, open: notices, complete: true })).toEqual([
+    const notices = [open(1, null, { failed: "1" }), open(2, null, { failed: "4" }), open(3, null, { failed: "1" })];
+    expect(judgePhiBillingDunningFailed({ failed, open: notices, sawSite: () => true })).toEqual([
+      { siteId: 1, key: null, raise: { failed: "2" } },
+      { siteId: 2, key: null, resolve: {} },
+      { siteId: 3, key: null, resolve: {} },
+    ]);
+    // Stopped within Site 3: Site 2, walked past, is settled now; Site 3 waits for a run that sees it whole.
+    expect(judgePhiBillingDunningFailed({ failed, open: notices, sawSite: (siteId) => siteId < 3 })).toEqual([
       { siteId: 1, key: null, raise: { failed: "2" } },
       { siteId: 2, key: null, resolve: {} },
     ]);
-    expect(judgePhiBillingDunningFailed({ failed, open: notices, complete: false })).toEqual([{ siteId: 1, key: null, raise: { failed: "2" } }]);
+    expect(judgePhiBillingDunningFailed({ failed, open: notices, sawSite: () => false })).toEqual([{ siteId: 1, key: null, raise: { failed: "2" } }]);
   });
 });

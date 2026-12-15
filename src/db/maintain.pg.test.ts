@@ -174,14 +174,15 @@ describe("maintenance", () => {
 
   describe("queue-retention", () => {
     /** One mail row per state: what the window decides, and what it must never decide. */
-    async function mail(state: string, sentDaysAgo: number | null, flags = 0, attempts = 0) {
+    async function mail(state: string, sentDaysAgo: number | null, flags = 0, attempts = 0, lastClaimDaysAgo = 0) {
       const pool = await requirePhiTestDatabase();
       await pool.query(
         `INSERT INTO phis.notification_outbox
-           (site_id, occasion, flags, recipient_address, locale, attempts, created_at, sent_at, last_error)
+           (site_id, occasion, flags, recipient_address, locale, attempts, created_at, sent_at, last_error, next_attempt_at)
          VALUES ($1, $2, $3, 'who@example.invalid', 'en', $4, NOW() - interval '400 days',
-                 CASE WHEN $5::int IS NULL THEN NULL ELSE NOW() - make_interval(days => $5::int) END, 'x')`,
-        [site.id, `pgtest.${state}`, flags, attempts, sentDaysAgo],
+                 CASE WHEN $5::int IS NULL THEN NULL ELSE NOW() - make_interval(days => $5::int) END, 'x',
+                 NOW() - make_interval(days => $6::int))`,
+        [site.id, `pgtest.${state}`, flags, attempts, sentDaysAgo, lastClaimDaysAgo],
       );
     }
 
@@ -200,29 +201,31 @@ describe("maintenance", () => {
       const pool = await requirePhiTestDatabase();
       await mail("expired", 91);
       await mail("fresh", 89);
-      await mail("open-old", null);
-      await mail("exhausted-old", null, 0, 32);
-      await mail("dropped-old", null, 2);
+      await mail("open-old", null, 0, 3, 400);
+      // Given up after eight attempts: gone 90 days after the last claim, like a sent mail after its send.
+      await mail("exhausted-old", null, 0, 8, 91);
+      await mail("exhausted-fresh", null, 0, 8, 89);
+      await mail("dropped-old", null, 2, 8, 400);
       await event("expired", 31);
       await event("fresh", 29);
       await event("open-old", null);
 
       const dry = await runPhiMaintenance(pool, { only: "queue-retention", dryRun: true, resolvedNoticeRetentionDays: 180 });
       expect(dry[0]!.error).toBeNull();
-      expect(dry[0]!.cleared).toBeGreaterThanOrEqual(2);
+      expect(dry[0]!.cleared).toBeGreaterThanOrEqual(3);
       const before = await pool.query(`SELECT 1 FROM phis.notification_outbox WHERE site_id = $1`, [site.id]);
-      expect(before.rowCount).toBe(5);
+      expect(before.rowCount).toBe(6);
 
       const [report] = await runPhiMaintenance(pool, { only: "queue-retention", resolvedNoticeRetentionDays: 180 });
       expect(report!.error).toBeNull();
-      expect(report!.cleared).toBeGreaterThanOrEqual(2);
-      expect(report!.detail).toMatch(/notification_outbox \d+ .*addon_event_outbox \d+/);
+      expect(report!.cleared).toBeGreaterThanOrEqual(3);
+      expect(report!.detail).toMatch(/notification_outbox \d+ .*notification_outbox given up \d+ .*addon_event_outbox \d+/);
 
       const mails = await pool.query<{ occasion: string }>(
         `SELECT occasion FROM phis.notification_outbox WHERE site_id = $1 ORDER BY occasion`, [site.id],
       );
       expect(mails.rows.map((row) => row.occasion)).toEqual(
-        ["pgtest.dropped-old", "pgtest.exhausted-old", "pgtest.fresh", "pgtest.open-old"],
+        ["pgtest.dropped-old", "pgtest.exhausted-fresh", "pgtest.fresh", "pgtest.open-old"],
       );
       const events = await pool.query<{ owner: string }>(
         `SELECT payload->>'ownerId' AS owner FROM phis.addon_event_outbox

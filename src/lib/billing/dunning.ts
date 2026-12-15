@@ -16,8 +16,10 @@ import {
   readPhisBillingDocument, readPhisBillingRenderer, readPhisBillingRetentionYears, readPhisBillingSettingsRow, takePhisBillingSerial, writePhisBillingDocument,
   writePhisBillingSettingsRow, type PhisBillingAddressEntry, type PhisStoredBillingDocument, type PhisStoredBillingSettings,
 } from "@/db/billing.mts";
+import { readPhiJobCursor, writePhiJobCursor } from "@/db/job-runs.mts";
 import { getSiteIdentityById } from "@/db/sites";
 import { schedulePhisAddonEventDelivery } from "@/lib/addons/event-trigger";
+import { PHI_CORE_JOB_OWNER } from "@/lib/constants/jobs";
 import { getPool } from "@/lib/db";
 import { withPoolTransaction } from "@/lib/db-transaction";
 import { PHI_CANONICAL_SOURCE_LOCALE, normalizeLocale } from "@/lib/locale";
@@ -35,6 +37,7 @@ import {
 import {
   PHIS_BILLING_DUE_DAYS_DEFAULT, PHIS_BILLING_DUNNING_SUGGESTIONS, PhisBillingDunningFlag, PhisBillingDunningLevelFlag, phisBillingDefaultSettings, phisBillingInterestMinor,
   phisBillingNextDunningStep, phisBillingPaymentCodeForAmount, readPhisBillingSettingsInput, type PhisBillingDunningStep, type PhisBillingSettingsValue,
+  comparePhisBillingDunningPositions, phisBillingDunningSawSite, readPhisBillingDunningCursor, type PhisBillingDunningWalk,
 } from "./dunning-rules.ts";
 import { parsePhisBillingTemplate, phisBillingCalendarOf, phisBillingCounterYear, renderPhisBillingNumber } from "./number-template.ts";
 import { phisBillingDerivePaymentState, phisBillingHasPaymentState } from "./payment-state.ts";
@@ -184,7 +187,8 @@ function interestFrom(invoice: PhisBillingDocument, reminders: readonly PhisStor
 /**
  * What the dunning did with one invoice. `blocked`: a reminder was due and Core could not issue it -- no open
  * series numbers reminders, no renderer, content or renderer refusing it, a fee's tax not recorded -- which
- * `billing-dunning-failed` tells Accounting. `skipped`: nothing to remind of (paid, voided, ended meanwhile).
+ * `billing-dunning-failed` tells Accounting. `skipped`: nothing to remind of (paid, voided, ended meanwhile, or
+ * the level's reminder withdrawn by staff).
  */
 export type PhisBillingDunningOutcome = "reminded" | "ended" | "waiting" | "skipped" | "blocked";
 
@@ -301,7 +305,11 @@ async function withdrawFeeTax(feeTax: PhisBillingFeeTax | null, siteId: number, 
   }
 }
 
-/** The reminder of one level, issued on the merchant's behalf; `blocked` where the Site cannot issue it now (logged), `null` where nothing is open. */
+/**
+ * The reminder of one level, issued on the merchant's behalf; `blocked` where the Site cannot issue it now (logged),
+ * `null` where there is nothing to remind of: nothing open, or the level issued before and withdrawn by staff (a
+ * voided reminder keeps its idempotency key), which is their decision and not a failure of the dunning.
+ */
 async function issueReminder(db: Db, input: {
   invoice: PhisStoredBillingDocument; reminders: readonly PhisStoredBillingDocument[]; level: number; settings: PhisStoredBillingSettings; now: Date; timeZone: string;
   /** The fee's recorded tax where the Site's fee carries VAT and the invoice recorded tax; `null`: the fee is outside-scope. */
@@ -315,7 +323,13 @@ async function issueReminder(db: Db, input: {
     logRuntimeEvent("warn", "billing.dunning.skipped", { message: `Core's dunning did not remind of an invoice: ${reason}`, meta: { siteId: invoice.siteId, documentId: record.id, level } });
     return "blocked" as const;
   };
-  if (await findPhisBillingDocumentByIdempotency(db, invoice.siteId, source, idempotencyKey)) return skip("this level was issued before and is withdrawn.");
+  if (await findPhisBillingDocumentByIdempotency(db, invoice.siteId, source, idempotencyKey)) {
+    logRuntimeEvent("info", "billing.dunning.withdrawn", {
+      message: "Core's dunning did not remind of an invoice again: this level was issued before and is withdrawn.",
+      meta: { siteId: invoice.siteId, documentId: record.id, level },
+    });
+    return null;
+  }
   const series = await readOpenPhisBillingSeriesByKey(db, invoice.siteId, settings.dunningSeriesKey!, true);
   if (!series || !series.kinds.includes("reminder")) return skip(`no open series "${settings.dunningSeriesKey}" numbers reminders.`);
   const renderer = await readPhisBillingRenderer(db, invoice.siteId);
@@ -417,10 +431,17 @@ async function issueReminder(db: Db, input: {
   return stored;
 }
 
+/** The state row of the Core job, whose cursor says where the next run goes on. */
+const PHIS_BILLING_DUNNING_JOB = { owner: PHI_CORE_JOB_OWNER, jobId: "billing.dunning", siteId: null } as const;
+
 /**
  * The Core job `billing.dunning`: every candidate invoice (`listPhisBillingDunningCandidates`), page by page,
  * each in its own transaction, until the list or `limit` is done or the signal aborts. One invoice failing is
  * logged and the rest go on. Answers what happened, and the Sites whose events are owed.
+ *
+ * A run goes on where the one before stopped (the job's cursor, `phis.job_states.cursor`), to the end of the
+ * candidates and round from the beginning up to there, so a limit or a signal that cuts runs short never
+ * leaves the same invoices last. It keeps where it stopped, or null after it came round.
  */
 export async function runPhisBillingDunning(input: { signal: AbortSignal; now?: Date; limit?: number }) {
   const now = input.now ?? new Date();
@@ -430,18 +451,29 @@ export async function runPhisBillingDunning(input: { signal: AbortSignal; now?: 
   // Per Site, the invoices a reminder was due for and could not be issued (blocked or failed): `billing-dunning-failed`.
   const failed = new Map<number, number>();
   const fail = (siteId: number) => failed.set(siteId, (failed.get(siteId) ?? 0) + 1);
-  let complete = false;
   // First what an earlier run recorded for a reminder it then did not write and could not take back.
   // By the clock, not the run's business date: an hour is what keeps it clear of a run still writing its reminder.
   await reverseOrphanPhisBillingFeeTaxes(input.signal);
-  let after: { siteId: number; dueAt: string; id: string } | null = null;
+  const start = readPhisBillingDunningCursor(await readPhiJobCursor(getPool(), PHIS_BILLING_DUNNING_JOB));
+  const walk: PhisBillingDunningWalk = { start, wrapped: false, complete: false, lastBefore: null, lastAfter: null };
+  let after = start;
   let seen = 0;
-  while (seen < limit && !input.signal.aborted) {
+  walking: while (seen < limit && !input.signal.aborted) {
     const page = await listPhisBillingDunningCandidates(getPool(), now, Math.min(200, limit - seen), after);
-    if (page.length === 0) { complete = true; break; }
+    if (page.length === 0) {
+      // From the beginning, the end of the list is the whole walk; from a cursor, the walk wraps and ends at it.
+      if (start === null || walk.wrapped) { walk.complete = true; break; }
+      walk.wrapped = true;
+      after = null;
+      continue;
+    }
     for (const candidate of page) {
-      if (input.signal.aborted) break;
+      if (input.signal.aborted) break walking;
+      // Round again to where the run began: what follows it was looked at before the wrap.
+      if (start && walk.wrapped && comparePhisBillingDunningPositions(candidate, start) > 0) { walk.complete = true; break walking; }
       seen += 1;
+      if (walk.wrapped) walk.lastAfter = candidate;
+      else walk.lastBefore = candidate;
       try {
         const { outcome } = await dunPhisBillingInvoice(candidate.siteId, candidate.id, now);
         counts[outcome] += 1;
@@ -458,9 +490,11 @@ export async function runPhisBillingDunning(input: { signal: AbortSignal; now?: 
     }
     after = page.at(-1)!;
   }
+  const last = walk.lastAfter ?? walk.lastBefore;
+  await writePhiJobCursor(getPool(), PHIS_BILLING_DUNNING_JOB, walk.complete ? null : last ?? start);
   for (const siteId of siteIds) schedulePhisAddonEventDelivery(siteId);
-  // Raised where the run could not remind; resolved only by a run that looked at every candidate.
-  await settlePhiBillingDunningFailedNotices(failed, complete && !input.signal.aborted);
+  // Raised where the run could not remind; resolved for every Site the run looked at whole and met none on.
+  await settlePhiBillingDunningFailedNotices(failed, (siteId) => phisBillingDunningSawSite(walk, siteId));
   return { ...counts, siteIds: [...siteIds] };
 }
 

@@ -4254,6 +4254,8 @@ CREATE INDEX IF NOT EXISTS job_runs_finished_idx
 
 -- One row per job and Site, kept across runs: the operator's switch and the last outcome, which is
 -- what a short-stepped job leaves behind once its individual rows are pruned. flags: 1 = paused.
+-- cursor: where a job that walks a list in bounded runs goes on next time (its own shape, written and read
+-- by the job alone; `billing.dunning`), null to start at the beginning.
 CREATE TABLE IF NOT EXISTS phis.job_states (
   id BIGSERIAL PRIMARY KEY,
   owner VARCHAR(255) NOT NULL,
@@ -4263,6 +4265,7 @@ CREATE TABLE IF NOT EXISTS phis.job_states (
   last_slot_at TIMESTAMPTZ NULL,
   last_success_at TIMESTAMPTZ NULL,
   last_error TEXT NULL,
+  cursor JSONB NULL,
   updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
   CONSTRAINT job_states_owner_check CHECK (owner ~ '^@[^/]+/[^/]+(?:/[^/]+)*$'),
   CONSTRAINT job_states_job_id_check CHECK (job_id <> '')

@@ -2546,7 +2546,7 @@ Contract:
 - `requester_user_id` is optional so external email-only tickets can exist without a local account.
 - `requester_email` may remain populated after `requester_user_id` becomes `NULL`; it is the only allowed lightweight requester fallback in the core ticket row.
 - User deletion must not delete the ticket; all user references use `ON DELETE SET NULL`.
-- Ticket-level `flags` are reserved for internal workflow/system bits, not for external-system ownership. They are `PhisSupportTicketFlag`: `AwaitingDelivery` (1) holds a resolved ticket's requester window until an integration that tracks releases says the fix is out (`support:v1.awaitDelivery`, `markDelivered`); `delivered_at` is when it said so, and the window counts from there. Any status move clears both, since a delivery belongs to one resolution.
+- Ticket-level `flags` are reserved for internal workflow/system bits, not for external-system ownership. They are `PhisSupportTicketFlag`: `AwaitingDelivery` (1) holds a resolved ticket's requester window until an integration that tracks releases says the fix is out (`support:v1.awaitDelivery`, `markDelivered`); `delivered_at` is when it said so, and the window counts from there. Any status move clears both, since a delivery belongs to one resolution; nothing else clears `delivered_at`, so it records the delivery of the resolution the ticket stands at, and a hold is refused once it is set.
 - A ticket is the workflow record -- status, priority, assignment, tasks -- and everything anybody says about it is `thread_id`, the same thread model every other conversation on the Site uses. The ticket has exactly one, and it is not shared.
 - `type_id` is the Site's own type, which decides whether the conversation may leave the Site and what ends the ticket.
 - Cross-system relationships such as GitHub issues, PRs, Medusa orders, or CMS references belong in `resource_links`, not in dedicated columns on the ticket row. An issue is linked to a ticket task rather than to the ticket.
@@ -2567,7 +2567,7 @@ Contract:
 Contract:
 - The resolution a ticket stands at: `PhisSupportTicket.resolutionToken`, what `support:v1` `announceDelivery` is asked against. One row per ticket; the status move that arrives at `Resolved` (`moveSupportTicketStatusWithDb`) replaces its token with a new one (18 random bytes, base64url), and nothing else writes it -- unlike `updated_at`, which any activity moves -- so a ticket reopened and resolved again carries another token.
 - Answered only while the ticket stands at `Resolved` (after the requester window is settled); at every other status the token is `null`, and a row a ticket left behind when it moved on is never read as its token. A ticket resolved before this table existed has no row and answers `null` until it is resolved again.
-- `announceDelivery` locks the ticket, compares the token, and writes the Add-on's reply (deduplicated by its `externalRef` in `thread_message_refs`), `delivered_at` and the cleared `AwaitingDelivery` in one transaction: `resolutionChanged` where the ticket stands at another resolution or none, `alreadyDelivered` where this resolution's `delivered_at` is set or the reference was written before. A locked or archived thread refuses the call and the window does not start.
+- `announceDelivery` locks the ticket, compares the token, and writes the Add-on's reply (deduplicated by its `externalRef` in `thread_message_refs`), `delivered_at` and the cleared `AwaitingDelivery` in one transaction: `resolutionChanged` where the ticket stands at another resolution or none, `alreadyDelivered` where this resolution's `delivered_at` is set or the reference was written before in the ticket's thread. A reference that names a message in another thread is refused; two calls on different tickets with one reference meet at the primary key of `thread_message_refs`, and the one refused there is asked again and refused the same way. A locked or archived thread refuses the call and the window does not start.
 
 ### `phis.support_ticket_tasks`
 
@@ -3434,6 +3434,7 @@ Contract (SERVER_ADDONS.md, Jobs; `src/db/job-runs.mts`, `src/lib/jobs/scheduler
   phis.sites(id) ON DELETE CASCADE` (as in `job_runs`)
 - `flags INT NOT NULL DEFAULT 0` (`1` = paused by the operator)
 - `last_slot_at TIMESTAMPTZ NULL`, `last_success_at TIMESTAMPTZ NULL`, `last_error TEXT NULL`
+- `cursor JSONB NULL`
 - `updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()`
 - unique index `job_states_job_unique` on `(owner, job_id, COALESCE(site_id, 0))`
 
@@ -3442,6 +3443,11 @@ Contract:
   --resume`. A paused job is passed by on every instance from its next tick on; the claim statement
   reads the bit, so nothing else has to.
 - `last_success_at` moves only on a success; `last_error` is the latest run's, null after a success.
+- `cursor` is where a job that walks a list in bounded runs goes on next time, written by the job itself
+  (`writePhiJobCursor`) and read only by it, in its own shape; null starts at the beginning. `billing.dunning`
+  keeps the last invoice it looked at (`{ siteId, dueAt, id }`), so a run cut short by its limit does not
+  start over at the first Site, and goes round to the beginning after the last. Existing installations add the
+  column by hand.
 
 ### `phis.server_secrets`
 
@@ -3766,7 +3772,7 @@ Contract:
 - partial index `(site_id, next_attempt_at, id) WHERE sent_at IS NULL AND (flags & 2) = 0`
 - partial unique index `(site_id, dedupe_key) WHERE dedupe_key IS NOT NULL`
 - partial index `notification_outbox_sent_idx` on `(sent_at) WHERE sent_at IS NOT NULL`, for the retention delete
-- Retention: the Core job `queues.prune` (daily; by hand `phis maintain`, `queue-retention`) deletes rows with `sent_at IS NOT NULL AND sent_at < NOW() - 90 days`, in batches of 1000 (at most 50 per run). Unsent rows stay however old, including rows dropped without sending (`flags & 2`) and rows whose attempts ran out. A `dedupe_key` is therefore only recognised for 90 days after the send.
+- Retention: the Core job `queues.prune` (daily; by hand `phis maintain`, `queue-retention`) deletes rows with `sent_at IS NOT NULL AND sent_at < NOW() - 90 days`, and rows given up after their attempts (`sent_at IS NULL AND (flags & 2) = 0 AND attempts >= 8`) whose `next_attempt_at` -- set by their last claim, half an hour after it at most -- is older than 90 days, in batches of 1000 (at most 50 per run). Other unsent rows stay however old, including rows dropped without sending (`flags & 2`). A `dedupe_key` is therefore only recognised for 90 days after the send or the last attempt.
 
 Contract:
 - Every message Core sends is written here first, and nothing sends without a row. There is one path:

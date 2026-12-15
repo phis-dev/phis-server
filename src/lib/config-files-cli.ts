@@ -10,6 +10,7 @@ import {
 } from "./config-core.ts";
 
 export {
+  listPhiAddonEventsStallSiteKeys,
   loadConfigFileSync,
   type PlatformSuperUser,
   readPhiNoticeResolvedRetentionDays,

@@ -1262,10 +1262,15 @@ merchant's own, issued by Add-ons -- and shows a person all of theirs and Admin 
   its own about a document Core delivers.
 - **Dunning failed** (owner, 2026-12-15). An invoice a reminder was due for and Core could not issue -- no
   open series numbers reminders, no renderer, content or renderer refusing it, the fee's tax not recorded,
-  an error -- is `blocked` and logged (`billing.dunning.skipped`, `billing.dunning.failed`). A run that met
-  one on a Site raises Core's notice `billing-dunning-failed` there (a Warning to the Managers of
-  `core:accounting`, the Admins where nobody is one) with the number as `failed`; a whole run that met none
-  resolves it. A run cut short by its limit or its signal resolves nothing.
+  an error -- is `blocked` and logged (`billing.dunning.skipped`, `billing.dunning.failed`). A level whose
+  reminder staff withdrew (voided; its idempotency key stays) is `skipped`, not `blocked`: their decision, not a
+  failure (`billing.dunning.withdrawn`, info). A run that met one on a Site raises Core's notice
+  `billing-dunning-failed` there (a Warning to the Managers of `core:accounting`, the Admins where nobody is
+  one) with the number as `failed`; a run that looked at every candidate of a Site and met none resolves it --
+  every Site it walked past, though cut short by its limit (5000) or its signal later, but not the Site it began
+  within or stopped within. A run goes on after the invoice where the run before stopped (the job's cursor,
+  `phis.job_states.cursor`) and round from the beginning to there, so a limit never leaves the same invoices
+  last.
 - **Dunning** (owner, 2026-12-07). The daily Core job `billing.dunning` (`src/lib/billing/dunning.ts`) looks at
   every merchant invoice that is available, open or partly paid and past its due date, on every Site whose
   billing settings name a reminder series and that has a renderer, and under the invoice's row lock takes the

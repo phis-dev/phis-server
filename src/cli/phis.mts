@@ -9,6 +9,7 @@ import packageJson from "../../package.json" with { type: "json" };
 
 import {
   getDefaultPhiRoot,
+  listPhiAddonEventsStallSiteKeys,
   loadConfigFileSync,
   readMergedPhiConfigSync,
   readPhiNoticeResolvedRetentionDays,
@@ -936,11 +937,30 @@ function getPool() {
   return pool;
 }
 
-function validateConfig(json: boolean) {
+/**
+ * The Site keys `notices.addonEventsStallAfterMinutes` names that no Site has: such a setting never applies.
+ * Asked of the database only where the setting names any; a database that cannot be asked is an issue too,
+ * since the setting then went unchecked.
+ */
+async function describeUnknownStallSiteKeys(config: ReturnType<typeof readCliMergedConfig>): Promise<string[]> {
+  const keys = listPhiAddonEventsStallSiteKeys(config);
+  if (keys.length === 0) return [];
+  let known: Set<string>;
+  try {
+    const { rows } = await getPool().query<{ key: string }>("SELECT key FROM phis.sites WHERE key = ANY($1::text[])", [keys]);
+    known = new Set(rows.map((row) => row.key));
+  } catch (error) {
+    return [`notices.addonEventsStallAfterMinutes names Site keys, which could not be looked up: ${(error as Error).message}`];
+  }
+  return keys.filter((key) => !known.has(key)).map((key) => `notices.addonEventsStallAfterMinutes.${key}: no Site has the key "${key}".`);
+}
+
+async function validateConfig(json: boolean) {
   const configPaths = getConfigPaths();
   const staticResult = loadConfigFileSync(configPaths.static);
   const runtimeResult = loadConfigFileSync(configPaths.runtime);
-  const issues = validatePhiConfig(readCliMergedConfig());
+  const config = readCliMergedConfig();
+  const issues = [...validatePhiConfig(config), ...await describeUnknownStallSiteKeys(config)];
   const ok = !staticResult.error && !runtimeResult.error && issues.length === 0;
 
   if (json) {
@@ -4029,7 +4049,7 @@ async function main() {
   }
 
   if (group === "config" && command === "validate") {
-    validateConfig(json);
+    await validateConfig(json);
     return;
   }
 

@@ -24,7 +24,10 @@ import { previewPhisBillingDocument, renderDuePhisBillingDocuments, type PhisBil
 import { PhisBillingError } from "@/lib/billing/validation";
 import { getPhisConfigSync } from "@/lib/config";
 import type { PhisTranslationUnitRequest, PhisTranslationUnitResult } from "@/lib/translation-unit";
-import { allowPhisBillingSource, listPhisBillingDocumentsToPrint, listPhisBillingOrphanFeeTaxes, readPhisBillingDocument, writePhisBillingRenderer } from "./billing.mts";
+import {
+  allowPhisBillingSource, listPhisBillingDocumentsToPrint, listPhisBillingDunningCandidates, listPhisBillingOrphanFeeTaxes, readPhisBillingDocument, writePhisBillingRenderer,
+} from "./billing.mts";
+import { readPhiJobCursor, writePhiJobCursor } from "./job-runs.mts";
 import { ensureEntitlementSubject, findEnabledMemberOfEntitlementSubject } from "./entitlements.mts";
 import { createPhisSiteAddress } from "./site-users";
 import { getPool } from "@/lib/db";
@@ -504,6 +507,63 @@ describe("billing documents Core delivers, reminds of, and previews", () => {
       await runPhisBillingDunning({ signal: AbortSignal.timeout(30_000), now: day("2026-07-04") });
       expect((await reminded(invoice.id)).rows).toHaveLength(1);
       expect((await notice())!.flags).toBe(PhisNoticeFlag.Resolved);
+    });
+
+    it("reports a level whose reminder was withdrawn as skipped, not blocked: no billing-dunning-failed for it", async () => {
+      const pool = await requirePhiTestDatabase();
+      await settings();
+      const invoice = await openInvoice();
+      const { outcome, documentId } = await dunPhisBillingInvoice(site.id, invoice.id, day("2026-07-02"));
+      expect(outcome).toBe("reminded");
+      // Withdrawn as `voidIncompletePhisBillingDocuments` does with one that never completed; its key stays.
+      await pool.query(`UPDATE phis.billing_documents SET status = 'voided', flags = flags | ${PhisBillingDocumentFlag.Voided} WHERE id = $1`, [documentId]);
+      expect(await dunPhisBillingInvoice(site.id, invoice.id, day("2026-07-03"))).toEqual({ outcome: "skipped" });
+      expect((await reminded(invoice.id)).rows).toHaveLength(1);
+    });
+
+    it("goes on where the last run stopped and round from the beginning, and settles a Site it walked past though cut short", async () => {
+      const pool = await requirePhiTestDatabase();
+      const job = { owner: "@phis/server", jobId: "billing.dunning", siteId: null };
+      const notice = async () => (await pool.query<{ flags: number; params: Record<string, string> }>(
+        `SELECT flags, params FROM phis.thread_notices
+         WHERE site_id = $1 AND provider_id = '@phis/server/core' AND topic = 'billing-dunning-failed'`, [site.id])).rows[0] ?? null;
+      const now = day("2026-07-05");
+      const run = (limit: number) => runPhisBillingDunning({ signal: AbortSignal.timeout(30_000), now, limit });
+      // Past every candidate of the Sites before this one: the walk begins with this Site.
+      const beforeSite = { siteId: site.id - 1, dueAt: "9999-12-31T00:00:00.000Z", id: "ffffffff-ffff-ffff-ffff-ffffffffffff" };
+      const pastAll = { siteId: 32767, dueAt: "9999-12-31T00:00:00.000Z", id: "ffffffff-ffff-ffff-ffff-ffffffffffff" };
+      await settings();
+      const invoice = await openInvoice();
+      try {
+        await pool.query("DELETE FROM phis.billing_renderers WHERE site_id = $1", [site.id]);
+        let ours: Awaited<ReturnType<typeof listPhisBillingDunningCandidates>>;
+        try {
+          ours = (await listPhisBillingDunningCandidates(pool, now, 1000, beforeSite)).filter((candidate) => candidate.siteId === site.id);
+          expect(ours.map((candidate) => candidate.id)).toContain(invoice.id);
+          // Stopped on this Site's last candidate: raised, and not resolved, as the run may have stopped within it.
+          await writePhiJobCursor(pool, job, beforeSite);
+          const blocked = await run(ours.length);
+          expect(blocked.blocked).toBeGreaterThanOrEqual(1);
+          expect(await readPhiJobCursor(pool, job)).toEqual(ours.at(-1));
+          expect(await notice()).toMatchObject({ flags: 0 });
+        } finally {
+          await selectRenderer(PhisBillingRendererFlag.SwissQrBill);
+        }
+        // One candidate more than the Site has: past it -- to another Site's, or round to the beginning -- and resolved,
+        // though the run stops at its limit.
+        await writePhiJobCursor(pool, job, beforeSite);
+        await run(ours.length + 1);
+        expect((await reminded(invoice.id)).rows).toHaveLength(1);
+        expect((await notice())!.flags).toBe(PhisNoticeFlag.Resolved);
+
+        // From past the last candidate, the next run goes round and takes the first.
+        const first = (await listPhisBillingDunningCandidates(pool, now, 1, null))[0]!;
+        await writePhiJobCursor(pool, job, pastAll);
+        await run(1);
+        expect(await readPhiJobCursor(pool, job)).toEqual(first);
+      } finally {
+        await writePhiJobCursor(pool, job, null);
+      }
     });
   });
 

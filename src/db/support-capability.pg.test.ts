@@ -346,6 +346,59 @@ describe.skipIf(!configured)("support capability", () => {
       expect((await state(ticket.id, ticket.threadId)).messages).toHaveLength(1);
     });
 
+    it("delivers a resolution once: a hold after the delivery is refused, and a second release answers alreadyDelivered", async () => {
+      const announced = await resolvedTicket("held after the release");
+      expect(await actorless().announceDelivery({
+        ticketId: announced.id, expectedResolution: announced.resolutionToken!, message: "Out in 3.0.", externalRef: "release:3.0:held",
+      })).toBe("announced");
+      const delivered = (await state(announced.id, announced.threadId)).deliveredAt;
+      // Holding again would undo a delivery that nothing could make again.
+      expect(await actorless().awaitDelivery(announced.id)).toBe(false);
+      expect(await actorless().announceDelivery({
+        ticketId: announced.id, expectedResolution: announced.resolutionToken!, message: "Out in 3.0.1.", externalRef: "release:3.0.1:held",
+      })).toBe("alreadyDelivered");
+      expect(await actorless().markDelivered(announced.id)).toBe(false);
+      const after = await state(announced.id, announced.threadId);
+      expect(after).toMatchObject({ deliveredAt: delivered, awaiting: false });
+      expect(after.messages.map((message) => message.body_text)).toEqual(["Out in 3.0."]);
+
+      // Marked without a reply: the same, and an announcement after it writes nothing.
+      const marked = await resolvedTicket("marked, then held");
+      expect(await actorless().markDelivered(marked.id)).toBe(true);
+      expect(await actorless().awaitDelivery(marked.id)).toBe(false);
+      expect(await actorless().announceDelivery({
+        ticketId: marked.id, expectedResolution: marked.resolutionToken!, message: "Out.", externalRef: "release:marked",
+      })).toBe("alreadyDelivered");
+      expect((await state(marked.id, marked.threadId)).messages).toEqual([]);
+
+      // A new resolution is delivered anew.
+      await setStatus(marked.id, PhisSupportTicketStatus.InProgress);
+      await setStatus(marked.id, PhisSupportTicketStatus.Resolved);
+      expect(await actorless().awaitDelivery(marked.id)).toBe(true);
+    });
+
+    it("refuses a reference that names another ticket's announcement, also where two calls race for it", async () => {
+      const first = await resolvedTicket("reference owner");
+      const second = await resolvedTicket("reference reused");
+      expect(await actorless().announceDelivery({
+        ticketId: first.id, expectedResolution: first.resolutionToken!, message: "Out.", externalRef: "release:shared",
+      })).toBe("announced");
+      await expect(actorless().announceDelivery({
+        ticketId: second.id, expectedResolution: second.resolutionToken!, message: "Out.", externalRef: "release:shared",
+      })).rejects.toThrow(/externalRef already names another message/u);
+      expect(await state(second.id, second.threadId)).toMatchObject({ deliveredAt: null, messages: [] });
+
+      // Both look before either writes: the key decides, and the call it refuses is answered as above.
+      const racing = await Promise.all([resolvedTicket("race a"), resolvedTicket("race b")]);
+      const outcomes = await Promise.allSettled(racing.map((ticket) => actorless().announceDelivery({
+        ticketId: ticket.id, expectedResolution: ticket.resolutionToken!, message: "Raced.", externalRef: "release:raced",
+      })));
+      expect(outcomes.filter((outcome) => outcome.status === "fulfilled").map((outcome) => outcome.value)).toEqual(["announced"]);
+      const refused = outcomes.filter((outcome): outcome is PromiseRejectedResult => outcome.status === "rejected");
+      expect(refused).toHaveLength(1);
+      expect(String(refused[0]!.reason)).toMatch(/externalRef already names another message/u);
+    });
+
     it("answers resolutionChanged to a stale token or a reopened ticket, and announces against the later resolution", async () => {
       const ticket = await resolvedTicket("resolved twice");
       expect(await actorless().announceDelivery({

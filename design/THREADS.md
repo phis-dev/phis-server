@@ -755,12 +755,15 @@ writes the release reply and starts the window in one transaction, so a reply th
 window never runs without the requester being told. It is asked against `PhisSupportTicket.resolutionToken`,
 which Core issues anew each time the ticket arrives at `Resolved` (`phis.support_ticket_resolutions`) and answers
 only while it stands there: Core locks the ticket, answers `alreadyDelivered` where `externalRef` is already one
-of the Add-on's message references (the same release delivered twice, or its answer lost after the commit),
+of the Add-on's message references in the ticket's thread (the same release delivered twice, or its answer lost
+after the commit; one that names a message elsewhere is refused),
 `resolutionChanged` where the ticket stands at another resolution or none (reopened, resolved again, closed),
 `alreadyDelivered` where this resolution was delivered, and otherwise writes the reply on the terms of
 `threads:v1.reply` -- a locked or archived thread refuses the call -- with `delivered_at` and
 `AwaitingDelivery` cleared, `announced`. A reply that would move the ticket (its requester writing it) is
-refused rather than reopening the ticket it announces.
+refused rather than reopening the ticket it announces. A resolution is delivered once: `awaitDelivery` no longer
+clears `delivered_at` and answers false once it is set, so a hold after a delivery cannot let a second
+announcement through.
 
 **Built: the link panel, in `@phis/support` rather than in a GitHub Module half.** Forwarding is a Core
 service kind, so where the work went is not GitHub's to show: the ticket route answers Staff with every

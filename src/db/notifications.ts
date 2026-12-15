@@ -2,6 +2,7 @@ import "server-only";
 
 import type { PoolClient } from "pg";
 
+import { PHI_NOTIFICATION_FLAG_DROPPED, PHI_NOTIFICATION_MAX_ATTEMPTS } from "@/lib/constants/notifications";
 import { getPool } from "@/lib/db";
 
 type DbQueryable = Pick<PoolClient, "query">;
@@ -17,18 +18,6 @@ type DbQueryable = Pick<PoolClient, "query">;
  * misrepresentation a consent banner over a session cookie makes.
  */
 export const PHI_NOTIFICATION_FLAG_SENT = 1 << 0;
-
-/**
- * Bit 1: the row was settled without being sent, because by the time it was due nobody wanted it.
- *
- * Somebody unsubscribing between the enqueue and the drain is the expected case, not a delivery failure.
- * Counting it as one would have an operator chasing a broken address that never existed, and counting it
- * as a send would record a mail nobody received.
- */
-export const PHI_NOTIFICATION_FLAG_DROPPED = 1 << 1;
-
-/** How often one row is tried before it is left alone. A bad address must not be retried forever. */
-export const PHI_NOTIFICATION_MAX_ATTEMPTS = 8;
 
 /** The provider of every occasion Core declares itself, as `server_capabilities` spells it. */
 export const PHI_NOTIFICATION_CORE_PROVIDER_ID = "@phis/server/core";

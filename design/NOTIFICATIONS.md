@@ -235,7 +235,7 @@ is Art. 21 GDPR and § 7 UWG -- an obligation, not a choice to be offered.
 - **Not bounce handling.** Nothing here reads anything back from SMTP beyond the result of the attempt.
   A bounce needs an inbound path, and there is none; a hard-bouncing address will keep being tried until
   the attempt ceiling stops it and someone looks at the journal. Where three or more mails of a Site
-  reach the ceiling within 24 hours, `notifications.drain` tells the Site's Admins with Core's notice
+  reach the ceiling within 24 hours, `notifications.deliver` tells the Site's Admins with Core's notice
   `notifications-undeliverable` (an Error, the number as `failed`); once open it follows the number and is
   resolved when no mail was given up for 24 hours. One or two are an address, not the mail server.
 - **Not one-click unsubscribe.** See section 6: the header is honest about what the Site can answer.

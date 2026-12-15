@@ -132,7 +132,8 @@ export function phiAddonNoticeKey(addonId: string) {
  * than its threshold (`stallMinutes`, per Site and Add-on) is raised (with the number waiting and the
  * threshold); an open notice whose Add-on is owed nothing is resolved; an open one still owed something follows
  * the number. An Add-on switched off or not installed here is left as it is: its events wait on purpose until
- * it is switched on again.
+ * it is switched on again. A cell that cannot be judged -- its threshold or the Add-on's notice key throws --
+ * is told to `invalid` and left as it is (an open notice neither follows nor resolves), and the others go on.
  */
 export function judgePhiAddonEventsStalled(input: {
   backlog: readonly PhiAddonEventBacklog[];
@@ -140,16 +141,24 @@ export function judgePhiAddonEventsStalled(input: {
   enabled: (addonId: string) => boolean;
   stallMinutes: (entry: PhiAddonEventBacklog) => number;
   now: Date;
+  invalid: (entry: PhiAddonEventBacklog, error: unknown) => void;
 }): PhiCoreNoticeCellDecision[] {
   const decisions: PhiCoreNoticeCellDecision[] = [];
   const owed = new Set<string>();
   const notices = [...input.open];
   const open = new Set(notices.map((notice) => cellOf(notice.siteId, notice.key)));
   for (const entry of input.backlog) {
-    const key = phiAddonNoticeKey(entry.addonId);
-    owed.add(cellOf(entry.siteId, key));
-    if (!input.enabled(entry.addonId)) continue;
-    const minutes = input.stallMinutes(entry);
+    let key: string;
+    let minutes: number;
+    try {
+      key = phiAddonNoticeKey(entry.addonId);
+      owed.add(cellOf(entry.siteId, key));
+      if (!input.enabled(entry.addonId)) continue;
+      minutes = input.stallMinutes(entry);
+    } catch (error) {
+      input.invalid(entry, error);
+      continue;
+    }
     if (entry.oldestAt.getTime() < input.now.getTime() - minutes * 60_000 || open.has(cellOf(entry.siteId, key))) {
       decisions.push({ siteId: entry.siteId, key, raise: { addon: entry.addonId, waiting: String(entry.waiting), minutes: String(minutes) } });
     }
@@ -175,6 +184,11 @@ export async function settlePhiAddonEventsStalledNotices(now = new Date()) {
         config, siteKey: entry.siteKey, addonId: entry.addonId, manifest: installed[entry.addonId]?.manifest,
       }),
       now,
+      invalid: (entry, error) => logRuntimeEvent("error", "notice.core_failed", {
+        message: "The events of one Add-on on one Site could not be judged stalled or not; the others were.",
+        error: normalizeLogThrowable(error),
+        meta: { topic: PHI_ADDON_EVENTS_STALLED_NOTICE, siteId: entry.siteId, siteKey: entry.siteKey, addonId: entry.addonId },
+      }),
     });
     return await applyPhiCoreNoticeDecisions(PHI_ADDON_EVENTS_STALLED_NOTICE, open, decisions);
   } catch (error) {
@@ -221,7 +235,7 @@ export function judgePhiNotificationsUndeliverable(input: {
   return decisions;
 }
 
-/** After `notifications.drain`: raises or resolves `notifications-undeliverable` where that changed. Never throws. */
+/** After `notifications.deliver`: raises or resolves `notifications-undeliverable` where that changed. Never throws. */
 export async function settlePhiNotificationsUndeliverableNotices() {
   try {
     const [failed, open] = await Promise.all([readPhiGivenUpMailCounts(), readOpenPhiCoreNoticeCells(PHI_NOTIFICATIONS_UNDELIVERABLE_NOTICE)]);
@@ -247,32 +261,33 @@ export const PHI_BILLING_DUNNING_FAILED_NOTICE = "billing-dunning-failed";
 /**
  * The decisions for `billing-dunning-failed` after a run of `billing.dunning`, pure: a Site where the run
  * could not remind of some invoices is raised with their number; an open notice of a Site where it met none
- * is resolved -- but only after a whole run (`complete`), as one cut short by its limit or its signal did
- * not look at every Site.
+ * is resolved -- but only where the run looked at every candidate of the Site (`sawSite`,
+ * `phisBillingDunningSawSite`), as a run cut short by its limit or its signal did not reach the Sites after it
+ * and may have stopped within the last one. A Site it walked past is settled then, not a whole run later.
  */
 export function judgePhiBillingDunningFailed(input: {
   failed: ReadonlyMap<number, number>;
   open: Iterable<PhisStoredNotice>;
-  complete: boolean;
+  sawSite: (siteId: number) => boolean;
 }): PhiCoreNoticeCellDecision[] {
   const decisions: PhiCoreNoticeCellDecision[] = [];
   for (const [siteId, failed] of input.failed) {
     if (failed > 0) decisions.push({ siteId, key: null, raise: { failed: String(failed) } });
   }
-  if (input.complete) {
-    for (const notice of input.open) {
-      if ((input.failed.get(notice.siteId) ?? 0) === 0) decisions.push({ siteId: notice.siteId, key: null, resolve: {} });
+  for (const notice of input.open) {
+    if ((input.failed.get(notice.siteId) ?? 0) === 0 && input.sawSite(notice.siteId)) {
+      decisions.push({ siteId: notice.siteId, key: null, resolve: {} });
     }
   }
   return decisions;
 }
 
 /** At the end of a run of `billing.dunning`: raises or resolves `billing-dunning-failed`. Never throws. */
-export async function settlePhiBillingDunningFailedNotices(failed: ReadonlyMap<number, number>, complete: boolean) {
+export async function settlePhiBillingDunningFailedNotices(failed: ReadonlyMap<number, number>, sawSite: (siteId: number) => boolean) {
   try {
     const open = await readOpenPhiCoreNoticeCells(PHI_BILLING_DUNNING_FAILED_NOTICE);
     return await applyPhiCoreNoticeDecisions(
-      PHI_BILLING_DUNNING_FAILED_NOTICE, open, judgePhiBillingDunningFailed({ failed, open: open.values(), complete }),
+      PHI_BILLING_DUNNING_FAILED_NOTICE, open, judgePhiBillingDunningFailed({ failed, open: open.values(), sawSite }),
     );
   } catch (error) {
     logRuntimeEvent("error", "notice.core_failed", {

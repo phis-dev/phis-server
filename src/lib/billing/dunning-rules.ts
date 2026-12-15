@@ -249,3 +249,59 @@ export const PHIS_BILLING_DUNNING_SUGGESTIONS: readonly PhisBillingDunningSugges
   { country: "AT", currency: "EUR", fees: ["0", "500", "1000"], interestRate: "4", dunningFlags: 0,
     note: "Default interest 4 % a year for consumers (§ 1000 ABGB); between businesses 9.2 points above the base rate (§ 456 UGB) and EUR 40 (§ 458 UGB)." },
 ]);
+
+/**
+ * A place in the walk of `billing.dunning`: the candidates' order -- Site, due date, id -- of an invoice it
+ * looked at. Kept between runs as the job's cursor (`phis.job_states.cursor`).
+ */
+export type PhisBillingDunningPosition = { siteId: number; dueAt: string; id: string };
+
+const DUNNING_POSITION_ID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/u;
+
+/** The order of the candidates (`listPhisBillingDunningCandidates`): Site, then due date, then id. */
+export function comparePhisBillingDunningPositions(a: PhisBillingDunningPosition, b: PhisBillingDunningPosition) {
+  if (a.siteId !== b.siteId) return a.siteId - b.siteId;
+  const due = Date.parse(a.dueAt) - Date.parse(b.dueAt);
+  if (due !== 0) return due;
+  return a.id < b.id ? -1 : a.id > b.id ? 1 : 0;
+}
+
+/** The job's cursor as it wrote it, or null; anything else throws rather than starting over unseen. */
+export function readPhisBillingDunningCursor(value: unknown): PhisBillingDunningPosition | null {
+  if (value === null) return null;
+  const record = typeof value === "object" && !Array.isArray(value) ? value as Record<string, unknown> : null;
+  const keys = record ? Object.keys(record).sort().join(",") : "";
+  if (!record || keys !== "dueAt,id,siteId" || typeof record.siteId !== "number" || !Number.isInteger(record.siteId)
+    || typeof record.dueAt !== "string" || Number.isNaN(Date.parse(record.dueAt)) || typeof record.id !== "string" || !DUNNING_POSITION_ID.test(record.id)) {
+    throw new Error("The cursor of billing.dunning (phis.job_states) is not { siteId, dueAt, id }.");
+  }
+  return { siteId: record.siteId, dueAt: record.dueAt, id: record.id };
+}
+
+/**
+ * How far one run of `billing.dunning` walked. It begins after `start` (where the run before stopped, or at the
+ * beginning), goes to the end of the candidates and on from the beginning (`wrapped`) up to `start` again, and
+ * stops there (`complete`) or at its limit or signal.
+ */
+export type PhisBillingDunningWalk = {
+  start: PhisBillingDunningPosition | null;
+  wrapped: boolean;
+  complete: boolean;
+  /** The last candidate looked at before the wrap, and after it; null where none was. */
+  lastBefore: PhisBillingDunningPosition | null;
+  lastAfter: PhisBillingDunningPosition | null;
+};
+
+/**
+ * Whether the run looked at every candidate of a Site -- the Sites a notice of the run may be resolved for.
+ * Those it walked past: between where it began and the Site of the last candidate it looked at, the ends
+ * excluded, since it began within the first and may have stopped within the last; after a wrap, every Site
+ * after the start and before the last one again. A run that came round looked at every Site. A Site without
+ * any candidate is seen where the walk passed its place.
+ */
+export function phisBillingDunningSawSite(walk: PhisBillingDunningWalk, siteId: number) {
+  if (walk.complete) return true;
+  const from = walk.start?.siteId ?? Number.NEGATIVE_INFINITY;
+  if (walk.wrapped) return siteId > from || siteId < (walk.lastAfter?.siteId ?? Number.NEGATIVE_INFINITY);
+  return siteId > from && siteId < (walk.lastBefore?.siteId ?? Number.NEGATIVE_INFINITY);
+}

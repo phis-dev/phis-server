@@ -4,6 +4,7 @@ import { PhisNoticeFlag } from "@phis/contracts/notices";
 import { PhisSupportTicketStatus } from "@phis/contracts/support";
 import { PhisSiteAddressFlags } from "@phis/contracts/users";
 import { PhisMediaSpaceKind } from "../lib/constants/media-space-kinds.ts";
+import { PHI_NOTIFICATION_FLAG_DROPPED, PHI_NOTIFICATION_MAX_ATTEMPTS } from "../lib/constants/notifications.ts";
 import { SUPPORT_TICKET_EVENT_CLOSED } from "../lib/constants/support.ts";
 import { sweepPhisAddonAssets } from "./server-addon-asset-sweep.mts";
 import { supportTicketWindowEndSql, supportTicketWindowPassedSql } from "./support-requester-window.mts";
@@ -395,20 +396,26 @@ export async function prunePhisSiteAddresses(
  *
  * Only a row that reached an end state is ever a candidate; what is still owed stays however old it is.
  * The end states are the ones the writers set themselves: `notification_outbox.sent_at`,
- * `payment_notification_receipts.processed` with `processed_at`, and `addon_event_outbox.delivered_at`.
- * A mail dropped because consent was withdrawn (`flags & 2`) or given up after its attempts ran out, and
- * an event that keeps failing, are not in that list and are left for an operator to look at.
+ * `payment_notification_receipts.processed` with `processed_at`, and `addon_event_outbox.delivered_at`,
+ * and a mail given up after its attempts ran out: unsent, not dropped, at `PHI_NOTIFICATION_MAX_ATTEMPTS`,
+ * counted from `next_attempt_at`, which its last claim set (within half an hour of the last attempt) and
+ * nothing moves after. `notifications-undeliverable` counts those of the last day, far inside the window. A
+ * mail dropped because consent was withdrawn (`flags & 2`) and an event that keeps failing are not in that
+ * list and are left for an operator to look at.
  *
  * What an old row still does is remember a key: a `dedupeKey` of the same Site, or a Provider's delivery
  * id, is only recognised while its row exists. A sender retries for days, and a job repeats within
  * minutes; the windows are far past both.
  */
 const PHI_NOTIFICATION_SENT_RETENTION_DAYS = 90;
+const PHI_NOTIFICATION_GIVEN_UP_RETENTION_DAYS = 90;
 const PHI_PAYMENT_RECEIPT_RETENTION_DAYS = 90;
 const PHI_ADDON_EVENT_DELIVERED_RETENTION_DAYS = 30;
 
 type PhiRetentionTarget = {
   table: string;
+  /** How the report names the rows where one table has two targets; the table otherwise. */
+  label?: string;
   days: number;
   /** The key columns, so a batch can name its rows. */
   key: string;
@@ -427,6 +434,16 @@ const PHI_RETENTION_TARGETS: readonly PhiRetentionTarget[] = [
     key: "id",
     expired: "sent_at IS NOT NULL AND sent_at < NOW() - make_interval(days => $1::int)",
     order: "sent_at",
+  },
+  {
+    // The pending index (`notification_outbox_pending_idx`) holds every unsent row that is not dropped.
+    table: "notification_outbox",
+    label: "notification_outbox given up",
+    days: PHI_NOTIFICATION_GIVEN_UP_RETENTION_DAYS,
+    key: "id",
+    expired: `sent_at IS NULL AND (flags & ${PHI_NOTIFICATION_FLAG_DROPPED}) = 0 AND attempts >= ${PHI_NOTIFICATION_MAX_ATTEMPTS} `
+      + "AND next_attempt_at < NOW() - make_interval(days => $1::int)",
+    order: "next_attempt_at",
   },
   {
     table: "payment_notification_receipts",
@@ -520,7 +537,7 @@ export async function forgetSettledPhisQueueRows(
       }
     }
     total += count;
-    parts.push(`${target.table} ${count} (older than ${target.days} day(s))`);
+    parts.push(`${target.label ?? target.table} ${count} (older than ${target.days} day(s))`);
   }
   return {
     cleared: total,

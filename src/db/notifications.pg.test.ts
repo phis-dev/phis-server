@@ -20,10 +20,10 @@ import {
   markPhiNotificationDropped,
   markPhiNotificationFailed,
   markPhiNotificationSent,
-  PHI_NOTIFICATION_FLAG_DROPPED,
   PHI_NOTIFICATION_FLAG_SENT,
   recordPhiNotificationOptOut,
 } from "./notifications";
+import { PHI_NOTIFICATION_FLAG_DROPPED } from "@/lib/constants/notifications";
 import { ensureEntitlementSubject } from "./entitlements.mts";
 
 /**

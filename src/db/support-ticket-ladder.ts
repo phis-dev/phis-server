@@ -100,7 +100,7 @@ export async function moveSupportTicketStatusWithDb(
   );
   if (input.to === PhisSupportTicketStatus.Resolved) {
     // A new resolution, a new token (`PhisSupportTicket.resolutionToken`): what a release announced against the
-    // one before no longer speaks for this one.
+    // one before no longer speaks for this one, and its delivery is still to come.
     await db.query(
       `INSERT INTO phis.support_ticket_resolutions (ticket_id, token)
        VALUES ($1, $2)

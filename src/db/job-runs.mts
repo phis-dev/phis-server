@@ -306,3 +306,28 @@ export async function prunePhiJobRuns(
   );
   return rowCount ?? 0;
 }
+
+/**
+ * Where a job that walks a list in bounded runs goes on (`phis.job_states.cursor`), or null to start at the
+ * beginning. The shape is the job's own: it reads what it wrote, strictly.
+ */
+export async function readPhiJobCursor(db: Queryable, key: PhiJobKey): Promise<unknown> {
+  const { rows } = await db.query<{ cursor: unknown }>(
+    `SELECT cursor FROM phis.job_states
+     WHERE owner = $1 AND job_id = $2 AND COALESCE(site_id, 0) = COALESCE($3::smallint, 0)`,
+    [key.owner, key.jobId, key.siteId],
+  );
+  return rows[0]?.cursor ?? null;
+}
+
+/** Records where the job goes on next time; null starts it at the beginning. Creates the state row where none is. */
+export async function writePhiJobCursor(db: Queryable, key: PhiJobKey, cursor: unknown): Promise<void> {
+  await db.query(
+    `INSERT INTO phis.job_states (owner, job_id, site_id, cursor, updated_at)
+     VALUES ($1, $2, $3::smallint, $4::jsonb, NOW())
+     ON CONFLICT (owner, job_id, COALESCE(site_id, 0)) DO UPDATE
+     SET cursor = EXCLUDED.cursor,
+         updated_at = NOW()`,
+    [key.owner, key.jobId, key.siteId, cursor === null ? null : JSON.stringify(cursor)],
+  );
+}

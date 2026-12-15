@@ -59,7 +59,7 @@ export const PHI_CORE_NOTICE_TOPICS: readonly PhiCoreNoticeTopicDescriptor[] = [
    * Mails the outbox gave up on (design/NOTIFICATIONS.md section 7): at least
    * `PHI_NOTIFICATIONS_UNDELIVERABLE_MIN` rows of the Site reached the attempt ceiling within the last day.
    * One failed address is a person's mistake and stays in the log; several mean the mail server refuses or
-   * cannot be reached. No key. Judged by `notifications.drain`; resolved once no mail was given up for a day.
+   * cannot be reached. No key. Judged by `notifications.deliver`; resolved once no mail was given up for a day.
    */
   {
     name: "notifications-undeliverable",
@@ -78,7 +78,8 @@ export const PHI_CORE_NOTICE_TOPICS: readonly PhiCoreNoticeTopicDescriptor[] = [
    * Core's dunning (`billing.dunning`) could not remind of overdue invoices it should have reminded of: no
    * open series numbers reminders, no billing renderer, a reminder the renderer cannot render, a fee's tax
    * not recorded, or an error. Raised by a run that met one on the Site, with the number; resolved by a
-   * whole run that met none. To the Managers of `core:accounting`, who keep the billing settings.
+   * run that looked at all of the Site's candidates and met none. To the Managers of `core:accounting`, who
+   * keep the billing settings.
    */
   {
     name: "billing-dunning-failed",

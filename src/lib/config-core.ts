@@ -203,8 +203,8 @@ export type PhisConfig = {
      * `addon-events-stalled`), by Site key and then Add-on id: a whole number from
      * `PHIS_ADDON_EVENTS_STALL_MINUTES_MIN` (5) to `_MAX` (1440). It replaces what the Add-on's manifest
      * suggests (`eventDelivery.stallAfterMinutes`, else `PHIS_ADDON_EVENTS_STALL_MINUTES_DEFAULT`, 30), longer
-     * or shorter. Per Site and Add-on, because the stream judged is one Add-on's on one Site. Absent: the
-     * manifest's value.
+     * or shorter. Per Site and Add-on, because the stream judged is one Add-on's on one Site; a Site key no Site
+     * has fails `phis config validate`. Absent: the manifest's value.
      */
     addonEventsStallAfterMinutes?: Record<string, Record<string, number>>;
   };
@@ -586,43 +586,73 @@ function describePhiNoticeRetentionProblem(config: PhisConfig) {
   return null;
 }
 
+const isPhiConfigRecord = (value: unknown): value is Record<string, unknown> =>
+  typeof value === "object" && value !== null && !Array.isArray(value);
+
+const PHI_ADDON_EVENTS_STALL_SHAPE_PROBLEM =
+  "notices.addonEventsStallAfterMinutes must be an object keyed by Site key, each an object keyed by Add-on id.";
+const phiAddonEventsStallSiteProblem = (siteKey: string) =>
+  `notices.addonEventsStallAfterMinutes.${siteKey} must be an object keyed by Add-on id.`;
+
+function describePhiAddonEventsStallMinutesProblem(siteKey: string, addonId: string, minutes: unknown) {
+  if (typeof minutes === "number" && Number.isInteger(minutes)
+    && minutes >= PHIS_ADDON_EVENTS_STALL_MINUTES_MIN && minutes <= PHIS_ADDON_EVENTS_STALL_MINUTES_MAX) {
+    return null;
+  }
+  return `notices.addonEventsStallAfterMinutes.${siteKey}["${addonId}"] must be a whole number of minutes from `
+    + `${PHIS_ADDON_EVENTS_STALL_MINUTES_MIN} to ${PHIS_ADDON_EVENTS_STALL_MINUTES_MAX}.`;
+}
+
 function describePhiAddonEventsStallProblems(config: PhisConfig): string[] {
   const stated: unknown = config.notices?.addonEventsStallAfterMinutes;
   if (stated === undefined) return [];
-  const isRecord = (value: unknown): value is Record<string, unknown> =>
-    typeof value === "object" && value !== null && !Array.isArray(value);
-  if (!isRecord(stated)) {
-    return ["notices.addonEventsStallAfterMinutes must be an object keyed by Site key, each an object keyed by Add-on id."];
-  }
+  if (!isPhiConfigRecord(stated)) return [PHI_ADDON_EVENTS_STALL_SHAPE_PROBLEM];
   const problems: string[] = [];
   for (const [siteKey, addons] of Object.entries(stated)) {
-    if (!isRecord(addons)) {
-      problems.push(`notices.addonEventsStallAfterMinutes.${siteKey} must be an object keyed by Add-on id.`);
+    if (!isPhiConfigRecord(addons)) {
+      problems.push(phiAddonEventsStallSiteProblem(siteKey));
       continue;
     }
     for (const [addonId, minutes] of Object.entries(addons)) {
       if (!PHIS_ADDON_ID_PATTERN.test(addonId)) {
         problems.push(`notices.addonEventsStallAfterMinutes.${siteKey}: "${addonId}" is not an Add-on id (@scope/name).`);
       }
-      if (typeof minutes !== "number" || !Number.isInteger(minutes)
-        || minutes < PHIS_ADDON_EVENTS_STALL_MINUTES_MIN || minutes > PHIS_ADDON_EVENTS_STALL_MINUTES_MAX) {
-        problems.push(`notices.addonEventsStallAfterMinutes.${siteKey}["${addonId}"] must be a whole number of minutes from `
-          + `${PHIS_ADDON_EVENTS_STALL_MINUTES_MIN} to ${PHIS_ADDON_EVENTS_STALL_MINUTES_MAX}.`);
-      }
+      const problem = describePhiAddonEventsStallMinutesProblem(siteKey, addonId, minutes);
+      if (problem) problems.push(problem);
     }
   }
   return problems;
 }
 
 /**
+ * The Site keys `notices.addonEventsStallAfterMinutes` names, for `phis config validate` to look up: a key no
+ * Site has is a setting that never applies. Empty where the setting is absent or not an object (which
+ * `validatePhiConfig` reports).
+ */
+export function listPhiAddonEventsStallSiteKeys(config: PhisConfig): string[] {
+  const stated: unknown = config.notices?.addonEventsStallAfterMinutes;
+  return isPhiConfigRecord(stated) ? Object.keys(stated) : [];
+}
+
+/**
  * The operator's wait before an Add-on's events count as stalled on one Site
- * (`notices.addonEventsStallAfterMinutes.<siteKey>.<addonId>`), or null where none is set. A setting of another
- * shape or out of bounds throws, as `validatePhiConfig` reports it, rather than being read as unset.
+ * (`notices.addonEventsStallAfterMinutes.<siteKey>.<addonId>`), or null where none is set. Only the path to
+ * this one value is read: a setting of another shape on that path or out of bounds throws, as
+ * `validatePhiConfig` reports it, rather than being read as unset; a bad value for another Site or Add-on is
+ * that cell's, and does not keep this one from being judged.
  */
 export function readPhiAddonEventsStallOverride(config: PhisConfig, siteKey: string, addonId: string): number | null {
-  const problems = describePhiAddonEventsStallProblems(config);
-  if (problems.length > 0) throw new Error(problems.join(" "));
-  return config.notices?.addonEventsStallAfterMinutes?.[siteKey]?.[addonId] ?? null;
+  const stated: unknown = config.notices?.addonEventsStallAfterMinutes;
+  if (stated === undefined) return null;
+  if (!isPhiConfigRecord(stated)) throw new Error(PHI_ADDON_EVENTS_STALL_SHAPE_PROBLEM);
+  if (!Object.hasOwn(stated, siteKey)) return null;
+  const addons = stated[siteKey];
+  if (!isPhiConfigRecord(addons)) throw new Error(phiAddonEventsStallSiteProblem(siteKey));
+  if (!Object.hasOwn(addons, addonId)) return null;
+  const minutes = addons[addonId];
+  const problem = describePhiAddonEventsStallMinutesProblem(siteKey, addonId, minutes);
+  if (problem) throw new Error(problem);
+  return minutes as number;
 }
 
 /**

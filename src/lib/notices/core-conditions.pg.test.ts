@@ -86,7 +86,7 @@ describe("Core's condition notices", () => {
     const judge = async () => {
       const backlog = (await readPhiAddonEventBacklog()).filter((entry) => entry.siteId === site.id);
       const open = await openOn(site, PHI_ADDON_EVENTS_STALLED_NOTICE);
-      return { open, decisions: judgePhiAddonEventsStalled({ backlog, open: open.values(), enabled: () => true, stallMinutes: () => 30, now: new Date() }) };
+      return { open, decisions: judgePhiAddonEventsStalled({ backlog, open: open.values(), enabled: () => true, stallMinutes: () => 30, now: new Date(), invalid: (_entry, error) => { throw error; } }) };
     };
 
     let { open, decisions } = await judge();

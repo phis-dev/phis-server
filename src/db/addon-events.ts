@@ -353,17 +353,21 @@ export type PhiAddonEventBacklog = { siteId: number; siteKey: string; addonId: s
 
 /**
  * What the outbox still owes on every Site, grouped by Site and Add-on, for `addon-events-stalled`
- * (`src/lib/notices/core-conditions.ts`). The pending index holds exactly these rows.
+ * (`src/lib/notices/core-conditions.ts`). The pending index (`addon_event_outbox_pending_idx`, `(addon_id,
+ * site_id, id) WHERE delivered_at IS NULL`) holds exactly these rows in this grouping, so the count and the
+ * oldest -- the head of each stream, `MIN(id)`, which delivery takes first -- are read from it alone; only that
+ * one row per stream is read for its `created_at`.
  */
 export async function readPhiAddonEventBacklog(): Promise<PhiAddonEventBacklog[]> {
   const { rows } = await getPool().query<{ site_id: number; site_key: string; addon_id: string; waiting: number; oldest_at: Date }>(
-    `SELECT owed.site_id, site.key AS site_key, owed.addon_id, owed.waiting, owed.oldest_at
+    `SELECT owed.site_id, site.key AS site_key, owed.addon_id, owed.waiting, oldest.created_at AS oldest_at
      FROM (
-       SELECT site_id, addon_id, COUNT(*)::int AS waiting, MIN(created_at) AS oldest_at
+       SELECT addon_id, site_id, COUNT(*)::int AS waiting, MIN(id) AS oldest_id
        FROM phis.addon_event_outbox
        WHERE delivered_at IS NULL
-       GROUP BY site_id, addon_id
+       GROUP BY addon_id, site_id
      ) owed
+     JOIN phis.addon_event_outbox oldest ON oldest.id = owed.oldest_id
      JOIN phis.sites site ON site.id = owed.site_id`,
   );
   return rows.map((row) => ({

@@ -2340,18 +2340,21 @@ export async function recordSupportTicketForward(input: {
  * Holds a resolved ticket's requester window until its fix is delivered; see `PhisSupportTicketFlag`.
  *
  * Only a ticket that is resolved now -- one whose window already ran out is closed first, and has none to
- * hold. True where the hold was set.
+ * hold -- and whose resolution was not delivered yet. `delivered_at` is the delivery of the resolution the
+ * ticket stands at (the status move clears it with every new one), so a hold after it would undo a delivery
+ * that a second `markDelivered` or `announceDelivery` then answers as already made: the window would never
+ * start. True where the hold was set.
  */
 export async function setSupportTicketAwaitingDelivery(siteId: number, ticketId: number) {
   return withTransaction(async (client) => {
     const ticket = await getSupportTicketRowById(client, siteId, ticketId, { forUpdate: true });
-    if (!ticket || ticket.status !== PhisSupportTicketStatus.Resolved) {
+    if (!ticket || ticket.status !== PhisSupportTicketStatus.Resolved || ticket.delivered_at !== null) {
       return false;
     }
     const { rowCount } = await client.query(
       `UPDATE phis.support_tickets
-       SET flags = flags | ${PhisSupportTicketFlag.AwaitingDelivery}, delivered_at = NULL, updated_at = NOW()
-       WHERE id = $1 AND (flags & ${PhisSupportTicketFlag.AwaitingDelivery}) = 0`,
+       SET flags = flags | ${PhisSupportTicketFlag.AwaitingDelivery}, updated_at = NOW()
+       WHERE id = $1 AND (flags & ${PhisSupportTicketFlag.AwaitingDelivery}) = 0 AND delivered_at IS NULL`,
       [ticketId],
     );
     return (rowCount ?? 0) > 0;
@@ -2363,7 +2366,8 @@ export async function setSupportTicketAwaitingDelivery(siteId: number, ticketId:
  *
  * Whether or not the window was held -- an integration may say a fix is out without having held anything,
  * and the window then restarts from the moment it could be had. Once per resolution: a second release
- * carrying the same fix says nothing new. True where it was recorded now.
+ * carrying the same fix says nothing new, and neither does one after `announceDelivery` delivered it. True
+ * where it was recorded now.
  */
 export async function markSupportTicketDelivered(siteId: number, ticketId: number) {
   return withTransaction(async (client) => {
@@ -2385,14 +2389,18 @@ export async function markSupportTicketDelivered(siteId: number, ticketId: numbe
  * `support:v1` `announceDelivery`: the release reply and the start of the requester window in one transaction.
  *
  * Locks the ticket (settling a window that ran out first), then answers without writing: `alreadyDelivered`
- * where `externalRef` is already a message reference of the provider on this Site -- the same release delivered
- * twice, whatever the ticket did since --, `resolutionChanged` where the ticket does not stand at `Resolved`
- * with `expectedResolution` as its token, and `alreadyDelivered` where this resolution's fix was delivered
- * before. Otherwise the reply is written through the reader's own reach and on the terms of `threads:v1`
- * `reply` (`addThreadMessageWithDb`: a locked or archived thread throws its `PhisThreadError` and rolls the
- * whole call back), `delivered_at` is set and `AwaitingDelivery` cleared, and it answers `announced`. The
- * reference is looked for under the ticket's lock, so two calls with one reference take turns and the second
- * finds the first. Null where the reader cannot see the thread; a ticket of another Site is null too.
+ * where `externalRef` already names a message of the provider in this ticket's thread -- the same release
+ * delivered twice, whatever the ticket did since --, `resolutionChanged` where the ticket does not stand at
+ * `Resolved` with `expectedResolution` as its token, and `alreadyDelivered` where this resolution's fix was
+ * delivered before (`delivered_at`, by an announcement or `markDelivered`; a hold does not clear it). A
+ * reference that names a message elsewhere -- another ticket, another thread -- throws `PhisThreadError`: it is
+ * the provider's, unique on the Site, and no answer of the three is true of it. Otherwise the reply is written
+ * through the reader's own reach and on the terms of `threads:v1` `reply` (`addThreadMessageWithDb`: a locked
+ * or archived thread throws its `PhisThreadError` and rolls the whole call back), `delivered_at` is set and
+ * `AwaitingDelivery` cleared, and it answers `announced`. The reference is looked for under the ticket's
+ * lock, so two calls on one ticket take turns and the second finds the first; two on different tickets meet
+ * at the reference's key, and the one that loses is asked again, where it finds the other's message. Null
+ * where the reader cannot see the thread; a ticket of another Site is null too.
  */
 export async function announceSupportTicketDelivery(input: {
   siteId: number;
@@ -2404,16 +2412,42 @@ export async function announceSupportTicketDelivery(input: {
   message: string;
   externalRef: string;
 }): Promise<PhisSupportDeliveryAnnouncement | null> {
+  try {
+    return await announceSupportTicketDeliveryOnce(input);
+  } catch (error) {
+    // Another write took the reference between the look and the insert (a call on another ticket, a
+    // `threads:v1` reply): the key refused this one, and asked again it finds that message.
+    if (isReferenceTaken(error)) {
+      return announceSupportTicketDeliveryOnce(input);
+    }
+    throw error;
+  }
+}
+
+function isReferenceTaken(error: unknown) {
+  const pgError = error as { code?: unknown; constraint?: unknown } | null;
+  return pgError?.code === "23505" && pgError.constraint === "thread_message_refs_pkey";
+}
+
+async function announceSupportTicketDeliveryOnce(
+  input: Parameters<typeof announceSupportTicketDelivery>[0],
+): Promise<PhisSupportDeliveryAnnouncement | null> {
   const outcome = await withTransaction(async (client): Promise<PhisSupportDeliveryAnnouncement | null> => {
     const ticket = await getSupportTicketRowById(client, input.siteId, input.ticketId, { forUpdate: true });
     if (!ticket) {
       return null;
     }
-    const { rowCount: known } = await client.query(
-      `SELECT 1 FROM phis.thread_message_refs WHERE site_id = $1 AND provider_id = $2 AND external_id = $3`,
+    const { rows: known } = await client.query<{ thread_id: number }>(
+      `SELECT message.thread_id
+       FROM phis.thread_message_refs ref
+       JOIN phis.thread_messages message ON message.id = ref.message_id
+       WHERE ref.site_id = $1 AND ref.provider_id = $2 AND ref.external_id = $3`,
       [input.siteId, input.providerId, input.externalRef],
     );
-    if ((known ?? 0) > 0) {
+    if (known[0]) {
+      if (known[0].thread_id !== ticket.thread_id) {
+        throw new PhisThreadError("The externalRef already names another message of this integration; it is unique within the integration, not within the ticket.");
+      }
       return "alreadyDelivered";
     }
     if (ticket.status !== PhisSupportTicketStatus.Resolved) {
