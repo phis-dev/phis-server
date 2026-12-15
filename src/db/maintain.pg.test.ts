@@ -1,7 +1,11 @@
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
 
+import { PhisNoticeFlag } from "@phis/contracts/notices";
+import { PhisThreadKind, PhisThreadStatus } from "@phis/contracts/threads";
+
 import { PHI_MAINTENANCE_TASKS, runPhiMaintenance } from "../cli/maintain.mts";
 import { ensureAddonMediaSpace, ensureSiteMediaSpace } from "@/db/media-spaces";
+import { PHIS_THREAD_AUTHOR_KIND_SYSTEM } from "@/lib/constants/threads";
 import {
   closePhiTestPool,
   createPhiTestSite,
@@ -132,8 +136,8 @@ describe("maintenance", () => {
 
   it("is the same to run twice, because an operator will", async () => {
     const pool = await requirePhiTestDatabase();
-    const first = await runPhiMaintenance(pool);
-    const second = await runPhiMaintenance(pool);
+    const first = await runPhiMaintenance(pool, { resolvedNoticeRetentionDays: 180 });
+    const second = await runPhiMaintenance(pool, { resolvedNoticeRetentionDays: 180 });
     expect(first.every((report) => report.error === null)).toBe(true);
     // Nothing was left for the second pass, and it is not an error that there was nothing.
     expect(second.every((report) => report.error === null && report.cleared === 0)).toBe(true);
@@ -203,13 +207,13 @@ describe("maintenance", () => {
       await event("fresh", 29);
       await event("open-old", null);
 
-      const dry = await runPhiMaintenance(pool, { only: "queue-retention", dryRun: true });
+      const dry = await runPhiMaintenance(pool, { only: "queue-retention", dryRun: true, resolvedNoticeRetentionDays: 180 });
       expect(dry[0]!.error).toBeNull();
       expect(dry[0]!.cleared).toBeGreaterThanOrEqual(2);
       const before = await pool.query(`SELECT 1 FROM phis.notification_outbox WHERE site_id = $1`, [site.id]);
       expect(before.rowCount).toBe(5);
 
-      const [report] = await runPhiMaintenance(pool, { only: "queue-retention" });
+      const [report] = await runPhiMaintenance(pool, { only: "queue-retention", resolvedNoticeRetentionDays: 180 });
       expect(report!.error).toBeNull();
       expect(report!.cleared).toBeGreaterThanOrEqual(2);
       expect(report!.detail).toMatch(/notification_outbox \d+ .*addon_event_outbox \d+/);
@@ -256,7 +260,7 @@ describe("maintenance", () => {
         await receipt("unprocessed-old", false, null, 400);
         await receipt("held-claim", false, null, -1);
 
-        const [report] = await runPhiMaintenance(pool, { only: "queue-retention" });
+        const [report] = await runPhiMaintenance(pool, { only: "queue-retention", resolvedNoticeRetentionDays: 180 });
         expect(report!.error).toBeNull();
         expect(report!.cleared).toBeGreaterThanOrEqual(1);
         const { rows } = await pool.query<{ delivery_id: string }>(
@@ -269,6 +273,64 @@ describe("maintenance", () => {
         await pool.query(`DELETE FROM phis.payments WHERE site_id = $1`, [site.id]);
         await pool.query(`DELETE FROM phis.payment_profiles WHERE site_id = $1`, [site.id]);
       }
+    });
+  });
+
+  describe("queue-retention: resolved notices", () => {
+    /** A notice thread with a message, resolved `resolvedDaysAgo` days ago or open (null). */
+    async function notice(topic: string, resolvedDaysAgo: number | null) {
+      const pool = await requirePhiTestDatabase();
+      const { rows } = await pool.query<{ id: number }>(
+        `INSERT INTO phis.threads (site_id, kind, status, subject, flags)
+         VALUES ($1, ${PhisThreadKind.Notice}, ${PhisThreadStatus.Open}, $2, 0) RETURNING id`,
+        [site.id, topic],
+      );
+      const threadId = rows[0]!.id;
+      await pool.query(
+        `INSERT INTO phis.thread_messages (thread_id, author_kind, body_text) VALUES ($1, ${PHIS_THREAD_AUTHOR_KIND_SYSTEM}, 'x')`,
+        [threadId],
+      );
+      await pool.query(
+        `INSERT INTO phis.thread_notices (thread_id, site_id, provider_id, topic, severity, flags, first_raised_at, resolved_at)
+         VALUES ($1, $2, '@pgtest/notices', $3, 1, $4, NOW() - interval '900 days',
+                 CASE WHEN $5::int IS NULL THEN NULL ELSE NOW() - make_interval(days => $5::int) END)`,
+        [threadId, site.id, topic, resolvedDaysAgo === null ? 0 : PhisNoticeFlag.Resolved, resolvedDaysAgo],
+      );
+      return threadId;
+    }
+
+    it("deletes a resolved notice past the window with its thread and messages, and keeps open and fresh ones", async () => {
+      const pool = await requirePhiTestDatabase();
+      const expired = await notice("pgtest-expired", 31);
+      const fresh = await notice("pgtest-fresh", 29);
+      const open = await notice("pgtest-open-old", null);
+
+      const dry = await runPhiMaintenance(pool, { only: "queue-retention", dryRun: true, resolvedNoticeRetentionDays: 30 });
+      expect(dry[0]!.detail).toMatch(/thread_notices \d+ \(older than 30 day\(s\)\)/);
+      expect((await pool.query(`SELECT 1 FROM phis.threads WHERE id = $1`, [expired])).rowCount).toBe(1);
+
+      const [report] = await runPhiMaintenance(pool, { only: "queue-retention", resolvedNoticeRetentionDays: 30 });
+      expect(report!.error).toBeNull();
+      const threads = await pool.query<{ id: number }>(
+        `SELECT id FROM phis.threads WHERE id = ANY($1::int[]) ORDER BY id`, [[expired, fresh, open]],
+      );
+      expect(threads.rows.map((row) => row.id)).toEqual([fresh, open]);
+      const left = await pool.query(
+        `SELECT (SELECT COUNT(*)::int FROM phis.thread_notices WHERE thread_id = $1) AS notices,
+                (SELECT COUNT(*)::int FROM phis.thread_messages WHERE thread_id = $1) AS messages`, [expired],
+      );
+      expect(left.rows[0]).toEqual({ notices: 0, messages: 0 });
+
+      // The window is the configuration's: at 180 days the fresh one stays.
+      await runPhiMaintenance(pool, { only: "queue-retention", resolvedNoticeRetentionDays: 180 });
+      expect((await pool.query(`SELECT 1 FROM phis.threads WHERE id = $1`, [fresh])).rowCount).toBe(1);
+      await pool.query(`DELETE FROM phis.threads WHERE id = ANY($1::int[])`, [[fresh, open]]);
+    });
+
+    it("refuses to run without a window rather than taking one", async () => {
+      const pool = await requirePhiTestDatabase();
+      const [report] = await runPhiMaintenance(pool, { only: "queue-retention" });
+      expect(report!.error).toMatch(/notices\.resolvedRetentionDays/);
     });
   });
 
@@ -285,6 +347,7 @@ describe("maintenance", () => {
      */
     const reports = await runPhiMaintenance(
       { query: () => Promise.reject(new Error("the database went away")) } as never,
+      { resolvedNoticeRetentionDays: 180 },
     );
     expect(reports).toHaveLength(PHI_MAINTENANCE_TASKS.length);
     // The Payments task never touches the database it is handed: without a Provider resolver it says so.

@@ -853,7 +853,7 @@ Site, bounded per run, and recorded in the ledger like any other job:
 | `payments.recover` | asks the Provider for the state of the payments with an unresolved operation, at most 100 a run; it replays no command and skips a payment another reconciliation holds | hourly |
 | `upload-sessions.prune` | releases the reservations of upload sessions that ran out | hourly |
 | `cdn-uploads.prune` | aborts CDN uploads and imports that ran out, finishes the ones whose hashing stalled, forgets ended ones after 30 days | hourly |
-| `queues.prune` | forgets sent mails, processed payment receipts, delivered Add-on events and CDN grants (13 months) past their window | daily 02:10 |
+| `queues.prune` | forgets sent mails, processed payment receipts, delivered Add-on events, CDN grants (13 months) and resolved notices (`notices.resolvedRetentionDays`, 180 days) past their window | daily 02:10 |
 | `hook-deliveries.prune` | forgets webhook deliveries older than 30 days | daily 02:25 |
 | `addon-assets.collect` | collects the files of an Add-on that nothing links to any more | daily 02:40 |
 | `support-tickets.close` | writes down as closed the resolved tickets whose requester stayed silent for the window | daily 02:55 |
@@ -913,6 +913,13 @@ An Add-on declares `eventHandlers: [{ id, event, handler }]`, where `event` is o
 an entry in `eventHandlers` on the runtime. One handler per event: two would need an order Core does not
 define, and an Add-on wanting two things to happen can do both in one function where the order is
 visible.
+
+Delivery is in order and stops at the first event that fails; there is no attempt ceiling. Where the
+oldest event an enabled Add-on is owed on a Site waits for more than 30 minutes -- six runs of
+`addon-events.deliver` -- Core tells the Site's Admins with its notice `addon-events-stalled` (an Error,
+key the Add-on, values the Add-on's id and the number waiting), judged after every run of that job. It
+follows the number while it is open and is resolved once nothing is owed to the Add-on. An Add-on
+switched off is left as it is: its events wait for it on purpose.
 
 #### Events an Add-on emits
 

@@ -37,13 +37,21 @@ export type PhisNoticeAudienceRow = {
   duties: number;
 };
 
-/** What a raise or a resolve wrote into a notice message's `meta.notice`, so it can be rendered again. */
+/**
+ * What a raise or a resolve wrote into a notice message's `meta.notice`, so it can be rendered again. An
+ * `escalated` message -- an open notice whose topic now declares a higher severity -- names that severity
+ * (`PhisNoticeSeverity`) and carries Core's line saying so before the topic's lines.
+ */
 export type PhisNoticeMessageMeta = {
   topic: string;
   key: string | null;
-  event: "opened" | "reopened" | "resolved";
+  event: "opened" | "reopened" | "escalated" | "resolved";
   params: Record<string, string>;
+  severity?: PhisNoticeSeverityValue;
 };
+
+/** The events of the messages that carry a raise's lines: the latest of them shows the notice's current values. */
+const RAISE_EVENTS_SQL = "('opened', 'reopened', 'escalated')";
 
 type NoticeRow = {
   thread_id: number;
@@ -316,7 +324,8 @@ export async function mayReachPhisNotice(
 }
 
 /**
- * Everybody one notice addresses now, by user id: who is mailed about it. Whether the audience has a holder
+ * Everybody one notice addresses now, by user id with their effective Core role flags: who is mailed about it,
+ * and which Areas they enter (the mail's link, `phisStaffNoticeMailArea`). Whether the audience has a holder
  * is asked once, and only of who can be addressed at all: the people holding
  * a grant on its ladder (their own or a Team's) and, where nobody holds it, the Site's Admins (an own claim:
  * `PHI_TEAM_GRANTABLE_ROLE_MASK` keeps Admin from Teams) -- never every customer of the Site.
@@ -324,8 +333,8 @@ export async function mayReachPhisNotice(
 export async function listPhisNoticeAddressees(
   db: DbQueryable,
   input: { siteId: number; threadId: number; counting: readonly string[] },
-) {
-  const { rows } = await db.query<{ user_id: number }>(
+): Promise<{ userId: number; coreRoleFlags: number }[]> {
+  const { rows } = await db.query<{ user_id: number; core_role_flags: number }>(
     `WITH notice AS MATERIALIZED (
        SELECT addressed.*,
               (addressed.ladder_key IS NOT NULL AND ${noticeHasHolderSql("addressed", "$3")}) AS held
@@ -348,7 +357,8 @@ export async function listPhisNoticeAddressees(
         AND (own_claim.role_flags & ${PhiBaseRole.Admin}) <> 0
        WHERE NOT notice.held
      )
-     SELECT membership.user_id
+     SELECT membership.user_id,
+            ${phiEffectiveCoreRoleFlagsSql("notice.site_id", "membership.user_id")}::int AS core_role_flags
      FROM notice
      JOIN candidate ON TRUE
      JOIN phis.user_site_memberships membership
@@ -359,7 +369,7 @@ export async function listPhisNoticeAddressees(
      ORDER BY membership.user_id`,
     [input.siteId, input.threadId, input.counting],
   );
-  return rows.map((row) => row.user_id);
+  return rows.map((row) => ({ userId: row.user_id, coreRoleFlags: row.core_role_flags }));
 }
 
 /* ------------------------------------------------------------------------------------------------ */
@@ -492,23 +502,90 @@ export async function insertPhisNotice(
 }
 
 /**
- * A repeat of an open notice: one statement, no message, nobody's unread moves. The audience and the
- * severity follow the declaration of this raise, as the manifest may have changed since the opening.
+ * A repeat of an open notice: one statement, no new message, nobody's unread moves. The audience and the
+ * severity follow the declaration of this raise, as the manifest may have changed since the opening (a
+ * severity that rose is `escalatePhisNotice` instead). The latest message carrying the raise's lines --
+ * the opening, reopening or escalation of this cycle -- is brought to the values of this raise with it:
+ * `meta.notice.params` and its text in the sender's language (`lines`, rendered with them; an
+ * escalation keeps its first paragraph, Core's line), so the subject, the thread, a reader in another
+ * language and a mail still owed all show the same, current values.
  */
 export async function repeatPhisNotice(
   db: DbQueryable,
-  input: { threadId: number; audience: PhisNoticeAudienceRow; severity: PhisNoticeSeverityValue; params: Record<string, string> },
+  input: {
+    threadId: number;
+    audience: PhisNoticeAudienceRow;
+    severity: PhisNoticeSeverityValue;
+    params: Record<string, string>;
+    lines: { text: string; markdown: string };
+  },
 ) {
+  const { rows } = await db.query<NoticeRow>(
+    `WITH notice AS (
+       UPDATE phis.thread_notices AS notice
+       SET occurrences = notice.occurrences + 1, last_raised_at = NOW(), params = $2::jsonb,
+           ladder_key = $3, min_level = $4, duties = $5, severity = $6
+       WHERE notice.thread_id = $1
+       RETURNING ${NOTICE_COLUMNS}
+     ),
+     current_message AS (
+       SELECT message.id FROM phis.thread_messages message
+       WHERE message.thread_id = $1 AND message.meta #>> '{notice,event}' IN ${RAISE_EVENTS_SQL}
+       ORDER BY message.id DESC
+       LIMIT 1
+     ),
+     refreshed AS (
+       UPDATE phis.thread_messages message
+       SET meta = jsonb_set(message.meta, '{notice,params}', $2::jsonb),
+           body_text = CASE WHEN message.meta #>> '{notice,event}' = 'escalated'
+             THEN split_part(message.body_text, E'\n\n', 1) || E'\n\n' || $7 ELSE $7 END,
+           body_markdown = CASE WHEN message.meta #>> '{notice,event}' = 'escalated'
+             THEN split_part(message.body_markdown, E'\n\n', 1) || E'\n\n' || $8 ELSE $8 END
+       FROM current_message
+       WHERE message.id = current_message.id
+       RETURNING message.id
+     )
+     -- A data-modifying CTE runs whether or not it is read: the message is refreshed with the notice.
+     SELECT notice.* FROM notice`,
+    [input.threadId, JSON.stringify(input.params), input.audience.ladderKey, input.audience.minLevel,
+      input.audience.duties, input.severity, input.lines.text, input.lines.markdown],
+  );
+  return mapNotice(rows[0]!);
+}
+
+/**
+ * An open notice whose topic now declares a higher severity: a message saying so with the topic's lines, the
+ * thread unread again for everybody addressed, the severity, audience and values of this raise, counted as
+ * a raise. `mailed` (a Warning or an Error) writes `last_mailed_at`; the daily limit of a reopening does not
+ * apply, as a severity rises once.
+ */
+export async function escalatePhisNotice(
+  db: DbQueryable,
+  input: {
+    threadId: number;
+    audience: PhisNoticeAudienceRow;
+    severity: PhisNoticeSeverityValue;
+    params: Record<string, string>;
+    message: NoticeMessageInput;
+    mailed: boolean;
+  },
+) {
+  const messageId = await insertNoticeMessage(db, input.threadId, input.message);
+  await db.query(
+    `UPDATE phis.threads SET last_message_id = $2, last_public_message_id = $2, updated_at = NOW() WHERE id = $1`,
+    [input.threadId, messageId],
+  );
   const { rows } = await db.query<NoticeRow>(
     `UPDATE phis.thread_notices AS notice
      SET occurrences = notice.occurrences + 1, last_raised_at = NOW(), params = $2::jsonb,
-         ladder_key = $3, min_level = $4, duties = $5, severity = $6
+         ladder_key = $3, min_level = $4, duties = $5, severity = $6,
+         last_mailed_at = CASE WHEN $7 THEN NOW() ELSE notice.last_mailed_at END
      WHERE notice.thread_id = $1
      RETURNING ${NOTICE_COLUMNS}`,
     [input.threadId, JSON.stringify(input.params), input.audience.ladderKey, input.audience.minLevel,
-      input.audience.duties, input.severity],
+      input.audience.duties, input.severity, input.mailed],
   );
-  return mapNotice(rows[0]!);
+  return { notice: mapNotice(rows[0]!), messageId };
 }
 
 /**
@@ -581,6 +658,22 @@ export async function listOpenPhisNotices(db: DbQueryable, siteId: number, provi
      WHERE notice.site_id = $1 AND notice.provider_id = $2 AND (notice.flags & ${PhisNoticeFlag.Resolved}) = 0
      ORDER BY notice.first_raised_at, notice.thread_id`,
     [siteId, providerId],
+  );
+  return rows.map(mapNotice);
+}
+
+/**
+ * One sender's open notices of one topic on every Site, for a job that judges a condition across Sites and
+ * raises or resolves what changed (`src/lib/notices/core-conditions.ts`). Bounded by the open limit per
+ * sender and Site.
+ */
+export async function listOpenPhisNoticesOfTopic(db: DbQueryable, providerId: string, topic: string) {
+  const { rows } = await db.query<NoticeRow>(
+    `SELECT ${NOTICE_COLUMNS}
+     FROM phis.thread_notices notice
+     WHERE notice.provider_id = $1 AND notice.topic = $2 AND (notice.flags & ${PhisNoticeFlag.Resolved}) = 0
+     ORDER BY notice.site_id, notice.topic_key`,
+    [providerId, topic],
   );
   return rows.map(mapNotice);
 }

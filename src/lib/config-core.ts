@@ -177,6 +177,18 @@ export type PhisConfig = {
     linkSecret?: string;
   };
   /**
+   * Notices (design/THREADS.md, "Notices"). Installation-wide, operator-owned, read by `queues.prune` and
+   * `phis maintain --task queue-retention`.
+   */
+  notices?: {
+    /**
+     * After how many days a resolved notice is deleted with its thread and messages, counted from its
+     * `resolved_at`: an integer from `PHIS_NOTICE_RESOLVED_RETENTION_DAYS_MIN` to `_MAX`. Absent:
+     * `PHIS_NOTICE_RESOLVED_RETENTION_DAYS_DEFAULT` (180). An open notice is never deleted.
+     */
+    resolvedRetentionDays?: number;
+  };
+  /**
    * Local Storage defaults only. The global `local | s3` switch, the persisted public URL base, and
    * inline S3 credentials are retired: a Storage Provider and its configuration are bound per Site
    * through `media_storage_profiles`. See `GROUPS_AND_STORAGE.md` section 8.
@@ -536,6 +548,35 @@ export function readPhiCdnImportHosts(config: PhisConfig): string[] {
   return Array.isArray(config.cdn?.importHosts) ? config.cdn.importHosts.map((host) => String(host)) : [];
 }
 
+/** How long a resolved notice is kept (`notices.resolvedRetentionDays`), in days: default and bounds. */
+export const PHIS_NOTICE_RESOLVED_RETENTION_DAYS_DEFAULT = 180;
+/** A week: the link in a resolve mail still opens the thread for that long. */
+export const PHIS_NOTICE_RESOLVED_RETENTION_DAYS_MIN = 7;
+/** Ten years. */
+export const PHIS_NOTICE_RESOLVED_RETENTION_DAYS_MAX = 3650;
+
+function describePhiNoticeRetentionProblem(config: PhisConfig) {
+  const days: unknown = config.notices?.resolvedRetentionDays;
+  if (days === undefined) return null;
+  if (typeof days !== "number" || !Number.isInteger(days)
+    || days < PHIS_NOTICE_RESOLVED_RETENTION_DAYS_MIN || days > PHIS_NOTICE_RESOLVED_RETENTION_DAYS_MAX) {
+    return `notices.resolvedRetentionDays must be an integer from ${PHIS_NOTICE_RESOLVED_RETENTION_DAYS_MIN} to `
+      + `${PHIS_NOTICE_RESOLVED_RETENTION_DAYS_MAX} (days).`;
+  }
+  return null;
+}
+
+/**
+ * After how many days a resolved notice is deleted (`notices.resolvedRetentionDays`): the stated value, or
+ * `PHIS_NOTICE_RESOLVED_RETENTION_DAYS_DEFAULT` where none is stated. A value of another type or out of
+ * bounds throws, as `validatePhiConfig` reports it, rather than being read as the default.
+ */
+export function readPhiNoticeResolvedRetentionDays(config: PhisConfig): number {
+  const problem = describePhiNoticeRetentionProblem(config);
+  if (problem) throw new Error(problem);
+  return config.notices?.resolvedRetentionDays ?? PHIS_NOTICE_RESOLVED_RETENTION_DAYS_DEFAULT;
+}
+
 /**
  * What is wrong with `email.smtp.auth`, or null. The one rule the validator and the transport both apply,
  * so a half-set login or one that would travel in clear text is refused before it is used.
@@ -667,6 +708,9 @@ export function validatePhiConfig(config: PhisConfig) {
       issues.push("cdn.importHosts must be a list of lowercase host names (github.com), without scheme, port or path.");
     }
   }
+
+  const noticeRetention = describePhiNoticeRetentionProblem(config);
+  if (noticeRetention) issues.push(noticeRetention);
 
   if (
     config.auth?.transactionEncryptionKey !== undefined &&

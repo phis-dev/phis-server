@@ -24,6 +24,7 @@ import {
   type PhisThreadSummary,
 } from "@phis/contracts/addon";
 import { PhisSupportTicketTypeFlag } from "@phis/contracts/support";
+import type { PhisNoticeSeverityValue } from "@phis/contracts/notices";
 
 import { userDisplayNameSql } from "@/db/user-profiles";
 import { getPool, withTransaction } from "@/lib/db";
@@ -74,8 +75,9 @@ import {
 } from "@/db/thread-notices";
 import { readAvailablePhisProviderIds } from "@/lib/addons/capability-snapshot";
 import { listPhiCountingLadders } from "@/lib/addons/ladders";
-import { formatPhisNoticeForThread, translatePhisNoticeLines } from "@/lib/notices/render";
+import { escapePhisNoticeMarkdown, formatPhisNoticeForThread, translatePhisNoticeLines } from "@/lib/notices/render";
 import { findPhisNoticeTopic, type PhisNoticeTopic } from "@/lib/notices/topics";
+import { renderPhisNoticeEscalationLine } from "@/lib/notices/words";
 
 type DbQueryable = Pick<PoolClient, "query">;
 
@@ -670,6 +672,15 @@ async function renderNoticeTexts(
     }
     return lines;
   };
+  const escalations = new Map<number, Promise<string>>();
+  const escalationLineOf = (severity: PhisNoticeSeverityValue) => {
+    let line = escalations.get(severity);
+    if (!line) {
+      line = renderPhisNoticeEscalationLine(severity, locale);
+      escalations.set(severity, line);
+    }
+    return line;
+  };
   await Promise.all(threads.map(async (row) => {
     const topic = findPhisNoticeTopic(row.notice_provider_id!, row.notice_topic ?? "");
     if (topic) row.subject = formatPhisNoticeForThread(topic, await linesOf(topic, "subject"), row.notice_params ?? {}).text;
@@ -680,8 +691,15 @@ async function renderNoticeTexts(
     const topic = meta ? findPhisNoticeTopic(providerId, meta.topic) : null;
     if (!meta || !topic) return;
     const rendered = formatPhisNoticeForThread(topic, await linesOf(topic, meta.event === "resolved" ? "resolved" : "lines"), meta.params ?? {});
-    row.body_text = rendered.text;
-    row.body_markdown = rendered.markdown;
+    if (meta.event === "escalated" && meta.severity !== undefined) {
+      // Core's line first, in the reader's language, as the escalation wrote it.
+      const line = await escalationLineOf(meta.severity);
+      row.body_text = `${line}\n\n${rendered.text}`;
+      row.body_markdown = `${escapePhisNoticeMarkdown(line)}\n\n${rendered.markdown}`;
+    } else {
+      row.body_text = rendered.text;
+      row.body_markdown = rendered.markdown;
+    }
     row.source_lang = locale ?? row.source_lang;
   }));
 }

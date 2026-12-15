@@ -2,6 +2,8 @@ import { randomUUID } from "node:crypto";
 import { rm } from "node:fs/promises";
 import path from "node:path";
 import { afterAll, beforeAll, describe, expect, it, vi } from "vitest";
+
+import { PhisNoticeFlag } from "@phis/contracts/notices";
 import { PhisBillingDocumentFlag, type PhisBillingDocumentIssueInput, type PhisBillingDocumentKind } from "@phis/contracts/billing";
 import { PhisBillingRenderInputFlag, PhisBillingRendererFlag, type PhisBillingRenderInput, type PhisBillingRendererV1 } from "@phis/contracts/billing-renderer";
 import { PhisSiteAddressFlags } from "@phis/contracts/users";
@@ -479,6 +481,29 @@ describe("billing documents Core delivers, reminds of, and previews", () => {
       const second = await runPhisBillingDunning({ signal: AbortSignal.timeout(30_000), now });
       expect(second.reminded).toBe(0);
       expect((await reminded(invoice.id)).rows).toHaveLength(1);
+    });
+
+    it("is blocked without a renderer, tells Accounting with billing-dunning-failed, and a run that reminds again resolves it", async () => {
+      const pool = await requirePhiTestDatabase();
+      const notice = async () => (await pool.query<{ flags: number; severity: number; ladder_key: string | null; min_level: number; params: Record<string, string> }>(
+        `SELECT flags, severity, ladder_key, min_level, params FROM phis.thread_notices
+         WHERE site_id = $1 AND provider_id = '@phis/server/core' AND topic = 'billing-dunning-failed'`, [site.id])).rows[0] ?? null;
+      await settings();
+      const invoice = await openInvoice();
+      await pool.query("DELETE FROM phis.billing_renderers WHERE site_id = $1", [site.id]);
+      try {
+        const now = day("2026-07-04");
+        expect(await dunPhisBillingInvoice(site.id, invoice.id, now)).toEqual({ outcome: "blocked" });
+        const blocked = await runPhisBillingDunning({ signal: AbortSignal.timeout(30_000), now });
+        expect(blocked.blocked).toBeGreaterThanOrEqual(1);
+        expect(await notice()).toMatchObject({ flags: 0, severity: 1, ladder_key: "@phis/server/core:accounting", min_level: 15 });
+        expect(Number((await notice())!.params.failed)).toBeGreaterThanOrEqual(1);
+      } finally {
+        await selectRenderer(PhisBillingRendererFlag.SwissQrBill);
+      }
+      await runPhisBillingDunning({ signal: AbortSignal.timeout(30_000), now: day("2026-07-04") });
+      expect((await reminded(invoice.id)).rows).toHaveLength(1);
+      expect((await notice())!.flags).toBe(PhisNoticeFlag.Resolved);
     });
   });
 

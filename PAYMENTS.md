@@ -1260,6 +1260,12 @@ merchant's own, issued by Add-ons -- and shows a person all of theirs and Admin 
   Core reminder level's setting, the invoice's channel (credit note, reminder), the Site's setting (Accounting >
   Billing settings, `email` unless changed). `email` without a subject is refused. The issuer sends no mail of
   its own about a document Core delivers.
+- **Dunning failed** (owner, 2026-12-15). An invoice a reminder was due for and Core could not issue -- no
+  open series numbers reminders, no renderer, content or renderer refusing it, the fee's tax not recorded,
+  an error -- is `blocked` and logged (`billing.dunning.skipped`, `billing.dunning.failed`). A run that met
+  one on a Site raises Core's notice `billing-dunning-failed` there (a Warning to the Managers of
+  `core:accounting`, the Admins where nobody is one) with the number as `failed`; a whole run that met none
+  resolves it. A run cut short by its limit or its signal resolves nothing.
 - **Dunning** (owner, 2026-12-07). The daily Core job `billing.dunning` (`src/lib/billing/dunning.ts`) looks at
   every merchant invoice that is available, open or partly paid and past its due date, on every Site whose
   billing settings name a reminder series and that has a renderer, and under the invoice's row lock takes the

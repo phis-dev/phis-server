@@ -146,8 +146,14 @@ the values the topic's words take. There is one thread per sender, topic and key
 (`phis.thread_notices`, DB.md):
 
 - **raise** opens it with the topic's subject and lines; a repeat of an open one counts
-  (`occurrences`, `lastRaisedAt`, the latest values) and writes no message, so nobody's unread moves; a
-  resolved one is reopened in the same thread with a new message.
+  (`occurrences`, `lastRaisedAt`, the latest values) and writes no message, so nobody's unread moves -- the
+  message of the current raise (opening, reopening or escalation) is brought to the latest values with it,
+  so subject and lines always show the same, current ones; a resolved one is reopened in the same thread
+  with a new message.
+- **escalation**: a raise of an open notice whose topic now declares a higher severity (the sender's
+  manifest or Core's topic was changed) writes Core's line "Escalated to <severity>." and the topic's lines
+  as a new message, so the thread is unread again for everybody addressed, and is mailed at once where the
+  new severity is a Warning or an Error. A lower severity only changes the field.
 - **resolve** writes the topic's resolved lines, flags it `Resolved` and archives the thread.
 
 **Who it is for.** The audience is declared with the topic, never named at the call: an Add-on's on its
@@ -169,13 +175,28 @@ so the inbox and the reader show subject and messages in the reader's language (
 Site's default), translated like an occasion's lines, with `path` values as Markdown links.
 
 **Mail** (`staff_notice`, NOTIFICATIONS.md): Core's frame, the topic's subject and the message's lines in
-the recipient's language, and a link to the conversation in Accounting for `core:accounting`, in Admin
-otherwise. On opening and reopening a Warning or an Error -- a reopening at most once a day -- and on
-resolving where the opening was mailed; never for a repeat, never for an Info.
+the recipient's language, and a link to the conversation in the first of Accounting and Admin the recipient
+enters (their effective Core roles) and whose published Modules run the threads Module, otherwise in the
+App (`/app/conversations`). Decided per recipient when the mail is written: the roles come with the
+addressees, the Areas running the threads Module are read once. On opening, reopening and escalating to a
+Warning or an Error -- a reopening at most once a day, an escalation at once -- and on resolving where the
+opening was mailed; never for a repeat, never for an Info.
 
 **Limits.** At most 50 unresolved notices per sender and Site and 20 keys per topic; values of at most 500
 characters. A raise beyond a limit is refused and logged (`notice.refused`). A repeat costs one write, so a
 sender raises once per run and cause, not once per record.
+
+**Core's topics** (`src/lib/notices/core-topics.ts`, English source words): `tax-rates-proposed` (Managers
+of `core:accounting`, TAXES.md), `billing-dunning-failed` (Managers of `core:accounting`, PAYMENTS.md),
+`addon-events-stalled` and `notifications-undeliverable` (Admins, SERVER_ADDONS.md Events and
+NOTIFICATIONS.md section 7). The last three are judged by the jobs that already run over their condition
+(`src/lib/notices/core-conditions.ts`): one grouped query over the condition and one over the topic's open
+notices, and only what changed is written -- a raise where a cause appeared or its values moved, a resolve
+where it cleared.
+
+**Retention.** A resolved notice is deleted with its thread and messages once it has been resolved for
+`notices.resolvedRetentionDays` (stage configuration, 7 to 3650 days, 180 by default), by `queues.prune`. An
+open one stays however old; a raise after the deletion opens a new thread.
 
 ### The group flags
 

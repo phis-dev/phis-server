@@ -35,7 +35,7 @@ const runners = [
     name: "the task",
     run: async (_jobId: string, taskId: string) => {
       const pool = await requirePhiTestDatabase();
-      const result = await PHI_MAINTENANCE_TASKS.find((task) => task.id === taskId)!.run(pool, { dryRun: false });
+      const result = await PHI_MAINTENANCE_TASKS.find((task) => task.id === taskId)!.run(pool, { dryRun: false, resolvedNoticeRetentionDays: 180 });
       expect(result.detail.length).toBeGreaterThan(0);
     },
   },

@@ -24,6 +24,8 @@ import { PHI_CANONICAL_SOURCE_LOCALE, normalizeLocale } from "@/lib/locale";
 import { logRuntimeEvent, normalizeLogThrowable } from "@/lib/log";
 import { translateWithCache } from "@/lib/translations";
 
+import { settlePhiBillingDunningFailedNotices } from "@/lib/notices/core-conditions";
+
 import { listPhisBillingListeners } from "./capability.ts";
 import { phisBillingDeliveryChannel } from "./delivery-rules.ts";
 import {
@@ -179,7 +181,12 @@ function interestFrom(invoice: PhisBillingDocument, reminders: readonly PhisStor
   return from;
 }
 
-export type PhisBillingDunningOutcome = "reminded" | "ended" | "waiting" | "skipped";
+/**
+ * What the dunning did with one invoice. `blocked`: a reminder was due and Core could not issue it -- no open
+ * series numbers reminders, no renderer, content or renderer refusing it, a fee's tax not recorded -- which
+ * `billing-dunning-failed` tells Accounting. `skipped`: nothing to remind of (paid, voided, ended meanwhile).
+ */
+export type PhisBillingDunningOutcome = "reminded" | "ended" | "waiting" | "skipped" | "blocked";
 
 /** The invoice as the dunning reads it, and the step it is at; `null` where it is none to remind of. */
 async function judge(db: Db, siteId: number, invoiceId: string, now: Date, lock: boolean) {
@@ -240,7 +247,7 @@ export async function dunPhisBillingInvoice(siteId: number, invoiceId: string, n
           message: "Core's dunning could not record the tax of a reminder fee; the invoice is reminded of with the next run.", siteKey: site.key,
           error: normalizeLogThrowable(error), meta: { documentId: invoiceId, level },
         });
-        return { outcome: "skipped" };
+        return { outcome: "blocked" };
       }
     }
   }
@@ -266,6 +273,7 @@ export async function dunPhisBillingInvoice(siteId: number, invoiceId: string, n
       // A taxable fee of an invoice that recorded tax is charged only with its own recorded tax, for this very amount.
       if (taxable && record.taxTransactionId !== null && feeTax?.line.amountMinor !== fee.toString()) return { outcome: "waiting" as const };
       const reminder = await issueReminder(db, { invoice, reminders, level: step.level, settings, now, timeZone: site.timeZone, feeTax: taxable ? feeTax : null });
+      if (reminder === "blocked") return { outcome: "blocked" as const };
       if (!reminder) return { outcome: "skipped" as const };
       await enqueuePhisBillingDocumentChanged(db, reminder, listeners);
       return { outcome: "reminded" as const, documentId: reminder.record.id, taxUsed: reminder.record.taxTransactionId !== null };
@@ -293,19 +301,19 @@ async function withdrawFeeTax(feeTax: PhisBillingFeeTax | null, siteId: number, 
   }
 }
 
-/** The reminder of one level, issued on the merchant's behalf; `null` where the Site cannot issue it now (logged). */
+/** The reminder of one level, issued on the merchant's behalf; `blocked` where the Site cannot issue it now (logged), `null` where nothing is open. */
 async function issueReminder(db: Db, input: {
   invoice: PhisStoredBillingDocument; reminders: readonly PhisStoredBillingDocument[]; level: number; settings: PhisStoredBillingSettings; now: Date; timeZone: string;
   /** The fee's recorded tax where the Site's fee carries VAT and the invoice recorded tax; `null`: the fee is outside-scope. */
   feeTax: PhisBillingFeeTax | null;
-}): Promise<PhisStoredBillingDocument | null> {
+}): Promise<PhisStoredBillingDocument | "blocked" | null> {
   const { invoice, settings, level, now, feeTax } = input;
   const record = invoice.record;
   const source = record.source.addonId;
   const idempotencyKey = `phis-dunning:${record.id}:${level}`;
   const skip = (reason: string) => {
     logRuntimeEvent("warn", "billing.dunning.skipped", { message: `Core's dunning did not remind of an invoice: ${reason}`, meta: { siteId: invoice.siteId, documentId: record.id, level } });
-    return null;
+    return "blocked" as const;
   };
   if (await findPhisBillingDocumentByIdempotency(db, invoice.siteId, source, idempotencyKey)) return skip("this level was issued before and is withdrawn.");
   const series = await readOpenPhisBillingSeriesByKey(db, invoice.siteId, settings.dunningSeriesKey!, true);
@@ -417,8 +425,12 @@ async function issueReminder(db: Db, input: {
 export async function runPhisBillingDunning(input: { signal: AbortSignal; now?: Date; limit?: number }) {
   const now = input.now ?? new Date();
   const limit = input.limit ?? 5_000;
-  const counts: Record<PhisBillingDunningOutcome, number> = { reminded: 0, ended: 0, waiting: 0, skipped: 0 };
+  const counts: Record<PhisBillingDunningOutcome, number> = { reminded: 0, ended: 0, waiting: 0, skipped: 0, blocked: 0 };
   const siteIds = new Set<number>();
+  // Per Site, the invoices a reminder was due for and could not be issued (blocked or failed): `billing-dunning-failed`.
+  const failed = new Map<number, number>();
+  const fail = (siteId: number) => failed.set(siteId, (failed.get(siteId) ?? 0) + 1);
+  let complete = false;
   // First what an earlier run recorded for a reminder it then did not write and could not take back.
   // By the clock, not the run's business date: an hour is what keeps it clear of a run still writing its reminder.
   await reverseOrphanPhisBillingFeeTaxes(input.signal);
@@ -426,7 +438,7 @@ export async function runPhisBillingDunning(input: { signal: AbortSignal; now?: 
   let seen = 0;
   while (seen < limit && !input.signal.aborted) {
     const page = await listPhisBillingDunningCandidates(getPool(), now, Math.min(200, limit - seen), after);
-    if (page.length === 0) break;
+    if (page.length === 0) { complete = true; break; }
     for (const candidate of page) {
       if (input.signal.aborted) break;
       seen += 1;
@@ -434,8 +446,10 @@ export async function runPhisBillingDunning(input: { signal: AbortSignal; now?: 
         const { outcome } = await dunPhisBillingInvoice(candidate.siteId, candidate.id, now);
         counts[outcome] += 1;
         if (outcome === "reminded" || outcome === "ended") siteIds.add(candidate.siteId);
+        if (outcome === "blocked") fail(candidate.siteId);
       } catch (error) {
-        counts.skipped += 1;
+        counts.blocked += 1;
+        fail(candidate.siteId);
         logRuntimeEvent("error", "billing.dunning.failed", {
           message: "Core's dunning failed for one invoice; it is looked at again with the next run.",
           error: normalizeLogThrowable(error), meta: { siteId: candidate.siteId, documentId: candidate.id },
@@ -445,6 +459,8 @@ export async function runPhisBillingDunning(input: { signal: AbortSignal; now?: 
     after = page.at(-1)!;
   }
   for (const siteId of siteIds) schedulePhisAddonEventDelivery(siteId);
+  // Raised where the run could not remind; resolved only by a run that looked at every candidate.
+  await settlePhiBillingDunningFailedNotices(failed, complete && !input.signal.aborted);
   return { ...counts, siteIds: [...siteIds] };
 }
 

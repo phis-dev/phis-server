@@ -347,3 +347,20 @@ export async function markPhisAddonEventFailed(id: string, error: string) {
     [id, error.slice(0, 2000)],
   );
 }
+
+/** What the event outbox owes, per Site and Add-on: how many and since when. */
+export type PhiAddonEventBacklog = { siteId: number; addonId: string; waiting: number; oldestAt: Date };
+
+/**
+ * What the outbox still owes on every Site, grouped by Site and Add-on, for `addon-events-stalled`
+ * (`src/lib/notices/core-conditions.ts`). The pending index holds exactly these rows.
+ */
+export async function readPhiAddonEventBacklog(): Promise<PhiAddonEventBacklog[]> {
+  const { rows } = await getPool().query<{ site_id: number; addon_id: string; waiting: number; oldest_at: Date }>(
+    `SELECT site_id, addon_id, COUNT(*)::int AS waiting, MIN(created_at) AS oldest_at
+     FROM phis.addon_event_outbox
+     WHERE delivered_at IS NULL
+     GROUP BY site_id, addon_id`,
+  );
+  return rows.map((row) => ({ siteId: row.site_id, addonId: row.addon_id, waiting: row.waiting, oldestAt: row.oldest_at }));
+}

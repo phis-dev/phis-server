@@ -28,10 +28,13 @@ import {
   PHI_JOB_RUN_RETENTION_MS,
   PHI_JOB_RUN_RETENTION_SUB_HOURLY_MS,
 } from "@/lib/constants/jobs";
+import { getPhisConfigSync } from "@/lib/config";
+import { readPhiNoticeResolvedRetentionDays } from "@/lib/config-core";
 import { getPool } from "@/lib/db";
 import { prunePhisCdnUploads } from "@/lib/cdn-publish.mts";
 import { openPhisCdnTarget } from "@/lib/cdn-server";
 import { drainPhiNotifications } from "@/lib/notifications/deliver";
+import { settlePhiAddonEventsStalledNotices, settlePhiNotificationsUndeliverableNotices } from "@/lib/notices/core-conditions";
 import { collectDuePhisPaymentRecords, reconcileUnresolvedPhisPayments, runDuePhisPaymentSubscriptions } from "@/lib/payments/runtime";
 import { failPhisProviderDocuments, phisProviderDocumentCollector, removeExpiredPhisBillingDocuments, voidIncompletePhisBillingDocuments } from "@/lib/billing/documents";
 import { listPhisBillingListeners } from "@/lib/billing/capability";
@@ -81,12 +84,14 @@ export const PHI_CORE_JOBS: readonly PhiCoreJob[] = Object.freeze([
   {
     id: "addon-events.deliver",
     schedule: { every: "5m" },
-    summary: "Delivers what the Add-on event outbox still owes, on every Site that owes something.",
+    summary: "Delivers what the Add-on event outbox still owes, on every Site that owes something, and tells the Admins where an Add-on's events stalled.",
     async run(signal: AbortSignal) {
       for (const siteId of await listPhisAddonEventSiteIds()) {
         if (signal.aborted) return;
         await drainPhisAddonEventsForSite(siteId);
       }
+      // What is still owed after the drain: `addon-events-stalled` raised or resolved where that changed.
+      if (!signal.aborted) await settlePhiAddonEventsStalledNotices();
     },
   },
   {
@@ -159,9 +164,10 @@ export const PHI_CORE_JOBS: readonly PhiCoreJob[] = Object.freeze([
   {
     id: "notifications.deliver",
     schedule: { every: "5m" },
-    summary: "Sends what the notification outbox still owes.",
+    summary: "Sends what the notification outbox still owes, and tells the Admins where a Site's mails are given up.",
     async run() {
       await drainPhiNotifications(500);
+      await settlePhiNotificationsUndeliverableNotices();
     },
   },
   {
@@ -216,9 +222,11 @@ export const PHI_CORE_JOBS: readonly PhiCoreJob[] = Object.freeze([
   {
     id: "queues.prune",
     schedule: { every: "daily", at: "02:10" },
-    summary: "Forgets sent mails, processed payment receipts, delivered Add-on events and CDN grants past their window.",
+    summary: "Forgets sent mails, processed payment receipts, delivered Add-on events, CDN grants and resolved notices past their window.",
     async run(signal: AbortSignal) {
-      await forgetSettledPhisQueueRows(getPool(), { signal });
+      await forgetSettledPhisQueueRows(getPool(), {
+        signal, resolvedNoticeRetentionDays: readPhiNoticeResolvedRetentionDays(getPhisConfigSync()),
+      });
     },
   },
   {

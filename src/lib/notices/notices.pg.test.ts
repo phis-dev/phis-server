@@ -1,9 +1,10 @@
 import { afterAll, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
 
 import { PhiBaseRole } from "@phis/contracts/access";
+import { PHI_CMS_AREA_BIT_BY_KEY, PhiCmsAreaRevisionFlags, type PhiCmsAreaKey } from "@phis/contracts/cms";
 import type { PhisAddonManifestV1 } from "@phis/contracts/addon";
 import { PhisNoticeFlag, PhisNoticeSeverity } from "@phis/contracts/notices";
-import { PhisThreadKind, PhisThreadStatus } from "@phis/contracts/threads";
+import { PhisThreadKind, PhisThreadReaderFlag, PhisThreadStatus } from "@phis/contracts/threads";
 
 import {
   closePhiTestPool,
@@ -96,6 +97,22 @@ async function grant(site: PhiTestSite, userId: number, ladder: string, level: n
   );
 }
 
+/** Publishes a Module selection running the threads Module in each of these Areas. */
+async function runThreadsIn(site: PhiTestSite, areas: readonly PhiCmsAreaKey[]) {
+  const pool = await requirePhiTestDatabase();
+  for (const area of areas) {
+    const { rows: [scope] } = await pool.query<{ id: number }>(
+      `INSERT INTO phis.site_area_scopes (site_id, area_id) VALUES ($1, $2) RETURNING id`, [site.id, PHI_CMS_AREA_BIT_BY_KEY[area]],
+    );
+    const tree = { area, preset: { config: { modules: { seed: [], mediaSpaces: {}, threadKinds: ["direct"], runtimeModules: ["@phis/ui/modules/threads"] } } } };
+    const { rows: [revision] } = await pool.query<{ id: number }>(
+      `INSERT INTO phis.site_area_revisions (area_scope_id, flags, tree_json) VALUES ($1, $2, $3::jsonb) RETURNING id`,
+      [scope!.id, PhiCmsAreaRevisionFlags.Modules, JSON.stringify(tree)],
+    );
+    await pool.query(`UPDATE phis.site_area_scopes SET published_modules_revision_id = $2 WHERE id = $1`, [scope!.id, revision!.id]);
+  }
+}
+
 async function person(site: PhiTestSite, roles: number) {
   const userId = await createPhiTestUser(site);
   if (roles !== 0) await claimRole(site, userId, roles);
@@ -117,7 +134,7 @@ async function threadOf(site: PhiTestSite, topic: string, key = "") {
 
 async function mails(site: PhiTestSite) {
   const pool = await requirePhiTestDatabase();
-  const { rows } = await pool.query<{ recipient_user_id: number; params: { threadId: number; messageId: number } }>(
+  const { rows } = await pool.query<{ recipient_user_id: number; params: { threadId: number; messageId: number; area: string } }>(
     `SELECT recipient_user_id, params FROM phis.notification_outbox
      WHERE site_id = $1 AND occasion = 'staff_notice' ORDER BY id`,
     [site.id],
@@ -169,6 +186,12 @@ describe("notices", () => {
     detail = (await getThreadDetail(site.id, reader, threadId))!;
     expect(detail.messages).toHaveLength(1);
     expect(detail.thread.notice?.occurrences).toBe(2);
+    // No new message: the opening shows the values of the latest raise, as the subject does.
+    expect(detail.messages[0]!.bodyText).toBe("6 sales wait for a number series of kind invoice.\n\nSettings: /admin/shop/settings");
+    const stored = await (await requirePhiTestDatabase()).query<{ body_text: string; params: Record<string, string> }>(
+      `SELECT body_text, meta #> '{notice,params}' AS params FROM phis.thread_messages WHERE thread_id = $1`, [threadId],
+    );
+    expect(stored.rows).toEqual([{ body_text: "6 sales wait for a number series of kind invoice.\n\nSettings: /admin/shop/settings", params: { ...raise.params, waiting: "6" } }]);
 
     const resolved = await notices.resolve({ topic: "series-missing", key: "invoice", params: { issued: "6" } });
     expect(resolved).toMatchObject({ flags: PhisNoticeFlag.Resolved, occurrences: 2 });
@@ -176,7 +199,7 @@ describe("notices", () => {
     detail = (await getThreadDetail(site.id, reader, threadId))!;
     expect(detail.thread.status).toBe(PhisThreadStatus.Archived);
     expect(detail.messages.map((message) => message.bodyText)).toEqual([
-      "4 sales wait for a number series of kind invoice.\n\nSettings: /admin/shop/settings",
+      "6 sales wait for a number series of kind invoice.\n\nSettings: /admin/shop/settings",
       "Fixed. 6 invoices were issued late.",
     ]);
     expect(await notices.resolve({ topic: "series-missing", key: "invoice", params: { issued: "6" } })).toBeNull();
@@ -256,6 +279,7 @@ describe("notices", () => {
 
   it("mails a Warning on opening, never a repeat or an Info, a reopening once a day, and a resolve where the opening was mailed", async () => {
     const site = await createPhiTestSite("notices-mail");
+    await runThreadsIn(site, ["admin", "accounting", "app"]);
     const admin = await person(site, PhiBaseRole.Admin);
     const holder = await person(site, PhiBaseRole.Staff);
     await grant(site, holder, ADDON, 1, 1);
@@ -264,8 +288,10 @@ describe("notices", () => {
 
     await notices.raise(raise);
     expect((await mails(site)).map((row) => row.recipient_user_id)).toEqual([holder]);
-    // The mail as the drain renders it: the topic's words, the values, a link to the conversation in Admin.
+    // The mail as the drain renders it: the topic's words, the values, a link to the conversation -- in the
+    // App, as the holder enters neither Accounting nor Admin.
     const [opening] = await mails(site);
+    expect(opening!.params.area).toBe("app");
     const mail = await composePhisStaffNoticeMail({
       siteId: site.id, siteName: "Shop", params: opening!.params, locale: "en", recipientName: "Ann",
       publicBaseUrl: "https://shop.invalid/",
@@ -276,7 +302,7 @@ describe("notices", () => {
     expect(text).toContain("Something at Shop needs a person:");
     expect(text).toContain("2 sales wait for a number series of kind invoice.");
     expect(text).toContain("Settings: https://shop.invalid/admin/x");
-    expect(text).toContain(`https://shop.invalid/admin/conversations?thread=${opening!.params.threadId}`);
+    expect(text).toContain(`https://shop.invalid/app/conversations?thread=${opening!.params.threadId}`);
     expect((mail as { html: string }).html).toContain('<a href="https://shop.invalid/admin/x">');
     await notices.raise(raise);
     expect(await mails(site)).toHaveLength(1);
@@ -349,6 +375,7 @@ describe("notices", () => {
 
   it("raises Core's own notices to a Core ladder, with the link into Accounting", async () => {
     const site = await createPhiTestSite("notices-core");
+    await runThreadsIn(site, ["accounting", "admin"]);
     const accountant = await person(site, PhiBaseRole.Accountant);
     const reader = await person(site, PhiBaseRole.Accountant);
     await grant(site, accountant, PHI_CORE_ACCOUNTING_LADDER, 15);
@@ -365,5 +392,81 @@ describe("notices", () => {
     });
     expect((rendered as { text: string }).text).toContain(`https://shop.invalid/accounting/conversations?thread=${threadId}`);
     expect((await resolvePhiCoreNotice({ siteId: site.id, topic: "tax-rates-proposed" }))?.flags).toBe(PhisNoticeFlag.Resolved);
+  });
+  it("escalates an open notice whose severity rose: a message, unread again, a mail at once; a fall changes the field only", async () => {
+    const site = await createPhiTestSite("notices-escalate");
+    await runThreadsIn(site, ["admin"]);
+    const holder = await person(site, PhiBaseRole.Staff);
+    await grant(site, holder, ADDON, 1, 1);
+    // Built per call, as an upgraded manifest builds a new capability.
+    const notices = { raise: (call: Parameters<ReturnType<typeof capability>["raise"]>[0]) => capability(site).raise(call) };
+    const raise = { topic: "series-missing", params: { kind: "invoice", waiting: "2", settings: "/admin/x" } };
+    const topic = (manifest.notices as { name: string; severity: string }[]).find((entry) => entry.name === "series-missing")!;
+    const pool = await requirePhiTestDatabase();
+    const markRead = async (threadId: number) => pool.query(
+      `INSERT INTO phis.thread_reads (thread_id, user_id, last_read_message_id, read_at)
+       SELECT id, $2, last_message_id, NOW() FROM phis.threads WHERE id = $1
+       ON CONFLICT (thread_id, user_id) DO UPDATE SET last_read_message_id = EXCLUDED.last_read_message_id`,
+      [threadId, holder],
+    );
+    const unread = async (threadId: number) => {
+      const row = (await listThreadsForUser(site.id, holder, { kind: PhisThreadKind.Notice })).rows.find((entry) => entry.id === threadId);
+      return (row!.readerFlags & PhisThreadReaderFlag.Unread) !== 0;
+    };
+
+    await notices.raise(raise);
+    const threadId = await threadOf(site, "series-missing");
+    await markRead(threadId);
+    expect(await unread(threadId)).toBe(false);
+    expect(await mails(site)).toHaveLength(1);
+    try {
+      topic.severity = "error";
+      const escalated = await notices.raise({ ...raise, params: { ...raise.params, waiting: "3" } });
+      expect(escalated).toMatchObject({ severity: PhisNoticeSeverity.Error, occurrences: 2 });
+      const reader = { kind: "user", userId: holder } as const;
+      const detail = (await getThreadDetail(site.id, reader, threadId))!;
+      expect(detail.messages.map((message) => message.bodyText)).toEqual([
+        "2 sales wait for a number series of kind invoice.\n\nSettings: /admin/x",
+        "Escalated to Error.\n\n3 sales wait for a number series of kind invoice.\n\nSettings: /admin/x",
+      ]);
+      expect(await unread(threadId)).toBe(true);
+      // Mailed within a day of the opening's mail: a rise is not held back like a reopening.
+      const sent = await mails(site);
+      expect(sent).toHaveLength(2);
+      const mail = await composePhisStaffNoticeMail({
+        siteId: site.id, siteName: "Shop", params: sent[1]!.params, locale: "en", recipientName: "Ann", publicBaseUrl: "https://shop.invalid",
+      });
+      expect(mail).toMatchObject({ subject: "Escalated: Invoices cannot be issued (invoice)" });
+      expect((mail as { text: string }).text).toContain("This became more urgent at Shop:\n\nEscalated to Error.\n\n3 sales wait");
+
+      // A repeat at Error refreshes the escalation's lines and keeps its first line.
+      await notices.raise({ ...raise, params: { ...raise.params, waiting: "4" } });
+      expect((await getThreadDetail(site.id, reader, threadId))!.messages.at(-1)!.bodyText)
+        .toBe("Escalated to Error.\n\n4 sales wait for a number series of kind invoice.\n\nSettings: /admin/x");
+
+      await markRead(threadId);
+      topic.severity = "warning";
+      expect(await notices.raise(raise)).toMatchObject({ severity: PhisNoticeSeverity.Warning, occurrences: 4 });
+      expect((await getThreadDetail(site.id, reader, threadId))!.messages).toHaveLength(2);
+      expect(await unread(threadId)).toBe(false);
+      expect(await mails(site)).toHaveLength(2);
+    } finally {
+      topic.severity = "warning";
+    }
+  });
+
+  it("links each person's mail into the first of Accounting and Admin they enter where conversations run, else the App", async () => {
+    const site = await createPhiTestSite("notices-area");
+    await runThreadsIn(site, ["admin", "app"]);
+    const admin = await person(site, PhiBaseRole.Admin);
+    const maintainer = await person(site, PhiBaseRole.Maintainer | PhiBaseRole.Accountant);
+    const accountant = await person(site, PhiBaseRole.Accountant);
+    for (const userId of [admin, maintainer, accountant]) await grant(site, userId, ADDON, 15);
+    // `editors-only` is an Error on the Add-on's Editor level: all three hold it and are mailed.
+    await capability(site).raise({ topic: "editors-only", params: {} });
+    const areas = new Map((await mails(site)).map((row) => [row.recipient_user_id, row.params.area]));
+    // Accounting runs no conversations here: the Admin and the Maintainer land in Admin, the Accountant, without
+    // Admin access, in the App.
+    expect(Object.fromEntries(areas)).toEqual({ [admin]: "admin", [maintainer]: "admin", [accountant]: "app" });
   });
 });

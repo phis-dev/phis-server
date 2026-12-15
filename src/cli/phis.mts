@@ -11,6 +11,7 @@ import {
   getDefaultPhiRoot,
   loadConfigFileSync,
   readMergedPhiConfigSync,
+  readPhiNoticeResolvedRetentionDays,
   readPhiRuntimeConfigSync,
   resolvePhiSiteSourceLocale,
   resolvePhiConfigPaths,
@@ -3886,6 +3887,7 @@ async function main() {
     const reports = await runPhiMaintenance(getPool(), {
       only,
       dryRun,
+      resolvedNoticeRetentionDays: readPhiNoticeResolvedRetentionDays(readCliMergedConfig()),
       secretInstanceListeners: listPhisSecretInstanceListenersOf(
         Object.fromEntries(readSecretInstanceAddons().map((entry) => [entry.addonId, { flags: entry.flags, manifest: entry.manifest }])),
       ),

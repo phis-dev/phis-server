@@ -28,7 +28,7 @@ export const PHI_NOTIFICATION_FLAG_SENT = 1 << 0;
 export const PHI_NOTIFICATION_FLAG_DROPPED = 1 << 1;
 
 /** How often one row is tried before it is left alone. A bad address must not be retried forever. */
-const MAX_ATTEMPTS = 8;
+export const PHI_NOTIFICATION_MAX_ATTEMPTS = 8;
 
 /** The provider of every occasion Core declares itself, as `server_capabilities` spells it. */
 export const PHI_NOTIFICATION_CORE_PROVIDER_ID = "@phis/server/core";
@@ -186,7 +186,7 @@ export async function enqueuePhiNotification(input: {
  * mid-send from handing the same row out forever. `SKIP LOCKED` is what lets two drains run without one
  * waiting on the other, and the backoff grows to half an hour and stops there.
  *
- * A row that has been tried `MAX_ATTEMPTS` times is no longer claimed. It stays unsent and says why in
+ * A row that has been tried `PHI_NOTIFICATION_MAX_ATTEMPTS` times is no longer claimed. It stays unsent and says why in
  * `last_error`, which is the visible outcome an address nobody reads should have.
  */
 export async function claimDuePhiNotifications(limit: number) {
@@ -196,7 +196,7 @@ export async function claimDuePhiNotifications(limit: number) {
        FROM phis.notification_outbox
        WHERE sent_at IS NULL
          AND (flags & ${PHI_NOTIFICATION_FLAG_DROPPED}) = 0
-         AND attempts < ${MAX_ATTEMPTS}
+         AND attempts < ${PHI_NOTIFICATION_MAX_ATTEMPTS}
          AND next_attempt_at <= NOW()
        ORDER BY next_attempt_at, id
        LIMIT $1
@@ -229,7 +229,7 @@ export async function claimPhiNotificationById(id: string) {
        WHERE id = $1
          AND sent_at IS NULL
          AND (flags & ${PHI_NOTIFICATION_FLAG_DROPPED}) = 0
-         AND attempts < ${MAX_ATTEMPTS}
+         AND attempts < ${PHI_NOTIFICATION_MAX_ATTEMPTS}
          AND next_attempt_at <= NOW()
        FOR UPDATE SKIP LOCKED
      )
@@ -276,7 +276,7 @@ export async function markPhiNotificationFailed(id: string, error: string) {
   await getPool().query(
     `UPDATE phis.notification_outbox
      SET last_error = $2,
-         params = CASE WHEN attempts >= ${MAX_ATTEMPTS} THEN '{}'::jsonb ELSE params END
+         params = CASE WHEN attempts >= ${PHI_NOTIFICATION_MAX_ATTEMPTS} THEN '{}'::jsonb ELSE params END
      WHERE id = $1 AND sent_at IS NULL`,
     [id, error.slice(0, 2000)],
   );
@@ -395,4 +395,27 @@ export async function markPhiNotificationDropped(id: string, reason: string) {
      WHERE id = $1 AND sent_at IS NULL`,
     [id, reason.slice(0, 2000)],
   );
+}
+
+/**
+ * The mails of every Site the outbox gave up on within the last 24 hours, by Site, for
+ * `notifications-undeliverable` (`src/lib/notices/core-conditions.ts`).
+ */
+export async function readPhiGivenUpMailCounts(): Promise<Map<number, number>> {
+  /*
+   * Given up: unsent, not dropped, at the attempt ceiling and past the backoff its last claim set (so not a
+   * send in flight). The claim sets `next_attempt_at` 30 minutes ahead, so it dates the last attempt within
+   * that. The pending index covers every unsent row that is not dropped.
+   */
+  const { rows } = await getPool().query<{ site_id: number; failed: number }>(
+    `SELECT site_id, COUNT(*)::int AS failed
+     FROM phis.notification_outbox
+     WHERE sent_at IS NULL AND (flags & 2) = 0
+       AND attempts >= $1::int
+       AND next_attempt_at <= NOW()
+       AND next_attempt_at > NOW() - INTERVAL '24 hours'
+     GROUP BY site_id`,
+    [PHI_NOTIFICATION_MAX_ATTEMPTS],
+  );
+  return new Map(rows.map((row) => [row.site_id, row.failed]));
 }

@@ -15,6 +15,7 @@ import {
 import { enqueuePhiNotificationWithDb } from "@/db/notifications";
 import {
   countOpenPhisNotices,
+  escalatePhisNotice,
   insertPhisNotice,
   listOpenPhisNotices,
   listPhisNoticeAddressees,
@@ -32,8 +33,9 @@ import { listPhiCountingLadders } from "@/lib/addons/ladders";
 import { getPool, withTransaction } from "@/lib/db";
 import { logRuntimeEvent } from "@/lib/log";
 
-import { PHIS_STAFF_NOTICE_OCCASION } from "./occasion";
-import { renderPhisNoticeForThread } from "./render";
+import { PHIS_STAFF_NOTICE_OCCASION, phisStaffNoticeMailArea, readPhisThreadsAreas } from "./occasion";
+import { escapePhisNoticeMarkdown, renderPhisNoticeForThread } from "./render";
+import { renderPhisNoticeEscalationLine } from "./words";
 import { findPhiCoreNoticeTopic, type PhisNoticeTopic } from "./topics";
 
 /**
@@ -41,12 +43,14 @@ import { findPhiCoreNoticeTopic, type PhisNoticeTopic } from "./topics";
  * "Notices"). Whoever sends -- an Add-on through `notices:v1`, Core through `raisePhiCoreNotice` -- comes
  * here with a topic it declared; nothing here takes an audience from a caller.
  *
- * - **raise** opens the thread, or counts a repeat of an open one (one statement: no message, no unread, no
- *   mail), or reopens a resolved one with a new message.
+ * - **raise** opens the thread, or counts a repeat of an open one (one statement: no new message, no unread,
+ *   no mail; the message of the current raise shows the new values), or escalates an open one whose topic
+ *   now declares a higher severity (a new message, unread again), or reopens a resolved one with a new message.
  * - **resolve** writes the closing lines, flags it Resolved and archives the thread.
- * - **mail** (`staff_notice`): on opening and reopening a Warning or an Error, a reopening at most once a
- *   day; on resolving where the opening was mailed. Info is a thread only. Written to the outbox in the same
- *   transaction as the notice, to everybody it addresses then; the drain sends.
+ * - **mail** (`staff_notice`): on opening, reopening and escalating to a Warning or an Error, a reopening at
+ *   most once a day; on resolving where the opening was mailed. Info is a thread only. Written to the outbox
+ *   in the same transaction as the notice, to everybody it addresses then, each with the Area its link opens
+ *   for them; the drain sends.
  */
 
 export class PhisNoticeError extends Error {}
@@ -110,18 +114,24 @@ async function readCountingLadders(siteId: number) {
   return [...listPhiCountingLadders(await readAvailablePhisProviderIds(siteId)).keys()];
 }
 
-/** Writes the mail of one notice message to everybody the notice addresses, on the notice's transaction. */
+/**
+ * Writes the mail of one notice message to everybody the notice addresses, on the notice's transaction. Each
+ * row names the Area its link opens for that person (`phisStaffNoticeMailArea`): their Core roles come with
+ * the addressees, the Areas running the threads Module are asked once for all of them.
+ */
 async function enqueueNoticeMail(
   db: Pick<PoolClient, "query">,
   input: { siteId: number; threadId: number; messageId: number; counting: readonly string[] },
 ) {
   const recipients = await listPhisNoticeAddressees(db, input);
-  for (const userId of recipients) {
+  if (recipients.length === 0) return 0;
+  const threadsAreas = await readPhisThreadsAreas(db, input.siteId);
+  for (const { userId, coreRoleFlags } of recipients) {
     await enqueuePhiNotificationWithDb(db, {
       siteId: input.siteId,
       occasion: PHIS_STAFF_NOTICE_OCCASION,
       recipient: { userId },
-      params: { threadId: input.threadId, messageId: input.messageId },
+      params: { threadId: input.threadId, messageId: input.messageId, area: phisStaffNoticeMailArea({ coreRoleFlags, threadsAreas }) },
       // One row per person and message: the key is unique per Site, not per recipient.
       dedupeKey: `notice:${input.threadId}:${input.messageId}:${userId}`,
     });
@@ -163,7 +173,12 @@ async function raiseLocked(
   const { siteId, key, params, counting } = input;
   const existing = await readPhisNoticeForUpdate(client, { siteId, providerId: topic.providerId, topic: topic.name, key });
   if (existing && (existing.flags & PhisNoticeFlag.Resolved) === 0) {
-    return repeatPhisNotice(client, { threadId: existing.threadId, audience: topic.audience, severity: topic.severity, params });
+    const lines = await renderPhisNoticeForThread(topic, "lines", params, null);
+    if (topic.severity > existing.severity) {
+      return escalateLocked(client, topic, existing, { siteId, key, params, counting, lines });
+    }
+    // The same or a lower severity: counted, the field follows the declaration, nobody is told.
+    return repeatPhisNotice(client, { threadId: existing.threadId, audience: topic.audience, severity: topic.severity, params, lines });
   }
   refuseOverLimit(topic, siteId, await countOpenPhisNotices(client, { siteId, providerId: topic.providerId, topic: topic.name }));
   const [subject, body] = await Promise.all([
@@ -198,6 +213,36 @@ async function raiseLocked(
     await enqueueNoticeMail(client, { siteId, threadId: existing.threadId, messageId: reopened.messageId, counting });
   }
   return reopened.notice;
+}
+
+/**
+ * An open notice whose topic now declares a higher severity (its sender raised it to a Warning or an Error
+ * since): Core's line "Escalated to <severity>." and the topic's lines as a new message, unread again for
+ * everybody addressed, and mailed where the new severity is mailed on opening -- whenever it rises, as a
+ * severity rises once and the daily limit is the reopening's.
+ */
+async function escalateLocked(
+  client: NoticeDb,
+  topic: PhisNoticeTopic,
+  existing: PhisStoredNotice,
+  input: { siteId: number; key: string | null; params: Record<string, string>; counting: readonly string[]; lines: { text: string; markdown: string } },
+): Promise<PhisStoredNotice> {
+  const { siteId, key, params, counting, lines } = input;
+  const line = await renderPhisNoticeEscalationLine(topic.severity, null);
+  const mailed = mailsOnOpening(topic);
+  const escalated = await escalatePhisNotice(client, {
+    threadId: existing.threadId, audience: topic.audience, severity: topic.severity, params, mailed,
+    message: {
+      bodyText: `${line}\n\n${lines.text}`,
+      bodyMarkdown: `${escapePhisNoticeMarkdown(line)}\n\n${lines.markdown}`,
+      sourceLang: topic.sourceLocale,
+      meta: { topic: topic.name, key, event: "escalated", params, severity: topic.severity },
+    },
+  });
+  if (mailed) {
+    await enqueueNoticeMail(client, { siteId, threadId: existing.threadId, messageId: escalated.messageId, counting });
+  }
+  return escalated.notice;
 }
 
 /** A resolve on the transaction that holds the sender's lock; null where none is open. */

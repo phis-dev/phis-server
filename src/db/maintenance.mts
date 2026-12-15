@@ -1,5 +1,6 @@
 import type { Pool } from "pg";
 
+import { PhisNoticeFlag } from "@phis/contracts/notices";
 import { PhisSupportTicketStatus } from "@phis/contracts/support";
 import { PhisSiteAddressFlags } from "@phis/contracts/users";
 import { PhisMediaSpaceKind } from "../lib/constants/media-space-kinds.ts";
@@ -438,14 +439,39 @@ const PHI_RETENTION_TARGETS: readonly PhiRetentionTarget[] = [
   },
 ];
 
+/**
+ * A resolved notice past the operator's window (`notices.resolvedRetentionDays`, 180 days unless set),
+ * counted from `resolved_at`. The thread is deleted and takes its `thread_notices` row, messages, reads and
+ * participants with it (ON DELETE CASCADE); files attached to a reply stay in their owner's Space. An open
+ * notice is never a candidate, however old: only its sender clears it.
+ */
+function resolvedNoticeTarget(days: number): PhiRetentionTarget & { from: string } {
+  return {
+    table: "thread_notices",
+    from: "threads",
+    days,
+    key: "thread_id",
+    expired: `(flags & ${PhisNoticeFlag.Resolved}) <> 0 AND resolved_at IS NOT NULL `
+      + "AND resolved_at < NOW() - make_interval(days => $1::int)",
+    order: "resolved_at",
+  };
+}
+
 export async function forgetSettledPhisQueueRows(
   pool: Pool,
-  { dryRun = false, signal }: PhiMaintenanceStepOptions = {},
+  { dryRun = false, signal, resolvedNoticeRetentionDays }: PhiMaintenanceStepOptions & {
+    /** `readPhiNoticeResolvedRetentionDays` of the configuration the caller runs with. */
+    resolvedNoticeRetentionDays: number;
+  },
 ): Promise<PhiMaintenanceOutcome> {
   const parts: string[] = [];
   let total = 0;
   let more = false;
-  for (const target of PHI_RETENTION_TARGETS) {
+  const targets: readonly (PhiRetentionTarget & { from?: string })[] = [
+    ...PHI_RETENTION_TARGETS,
+    resolvedNoticeTarget(resolvedNoticeRetentionDays),
+  ];
+  for (const target of targets) {
     let count = 0;
     if (dryRun) {
       const { rows } = await pool.query<{ count: string }>(
@@ -454,8 +480,17 @@ export async function forgetSettledPhisQueueRows(
       );
       count = Number(rows[0]?.count ?? "0");
     } else {
-      // `SKIP LOCKED` so two runs at once take different rows instead of waiting on each other.
-      const statement = `DELETE FROM phis.${target.table}
+      // `SKIP LOCKED` so two runs at once take different rows instead of waiting on each other -- and a
+      // notice a raise holds (it reopens it) is left for the next run. A notice goes with its thread.
+      const statement = target.from
+        ? `DELETE FROM phis.${target.from}
+            WHERE id IN (
+              SELECT ${target.key} FROM phis.${target.table}
+               WHERE ${target.expired}
+               ORDER BY ${target.order}
+               LIMIT $2::int
+                 FOR UPDATE SKIP LOCKED)`
+        : `DELETE FROM phis.${target.table}
         WHERE (${target.key}) IN (
           SELECT ${target.key} FROM phis.${target.table}
            WHERE ${target.expired}

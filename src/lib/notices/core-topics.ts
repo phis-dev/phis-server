@@ -34,4 +34,62 @@ export const PHI_CORE_NOTICE_TOPICS: readonly PhiCoreNoticeTopicDescriptor[] = [
     resolved: [{ text: "No proposed tax rate change waits any more." }],
     parameters: [{ name: "waiting", type: "text" }],
   },
+  /*
+   * An enabled Add-on's events stopped (SERVER_ADDONS.md, Events): the oldest event it is owed on the Site
+   * waits for more than `PHI_ADDON_EVENTS_STALLED_MINUTES` -- its handler keeps failing, times out, or the
+   * Add-on cannot run (not servable, schema not migrated). Events go in order, so nothing after it arrives.
+   * Key: the Add-on (`phiAddonNoticeKey`). Judged by `addon-events.deliver` after each drain; resolved once
+   * nothing is owed to it any more. To the Admins: an Add-on's runtime is theirs.
+   */
+  {
+    name: "addon-events-stalled",
+    severity: "error",
+    audience: { admins: true },
+    subject: { text: "Events for %1 are not delivered", parameters: ["addon"] },
+    lines: [
+      { text: "%1 events wait for %2; the oldest has waited for more than 30 minutes.", parameters: ["waiting", "addon"] },
+      { text: "Events are delivered in order, so none after the first that fails arrives. The Add-on's handler fails, or the Add-on cannot run on this Site." },
+      { text: "The server log names the error (addon.event.failed). Nothing is lost: once the cause is fixed the events are delivered." },
+    ],
+    resolved: [{ text: "The events for %1 were delivered.", parameters: ["addon"] }],
+    parameters: [{ name: "addon", type: "text" }, { name: "waiting", type: "text" }],
+  },
+  /*
+   * Mails the outbox gave up on (design/NOTIFICATIONS.md section 7): at least
+   * `PHI_NOTIFICATIONS_UNDELIVERABLE_MIN` rows of the Site reached the attempt ceiling within the last day.
+   * One failed address is a person's mistake and stays in the log; several mean the mail server refuses or
+   * cannot be reached. No key. Judged by `notifications.drain`; resolved once no mail was given up for a day.
+   */
+  {
+    name: "notifications-undeliverable",
+    severity: "error",
+    audience: { admins: true },
+    subject: { text: "Mails from this Site could not be sent" },
+    lines: [
+      { text: "%1 mails were given up in the last 24 hours, each after eight attempts.", parameters: ["failed"] },
+      { text: "The mail server refused them or could not be reached. The server log names the reason (mail.failed); the server's email settings name the mail server." },
+      { text: "A mail that was given up is not sent again." },
+    ],
+    resolved: [{ text: "No mail was given up in the last 24 hours." }],
+    parameters: [{ name: "failed", type: "text" }],
+  },
+  /*
+   * Core's dunning (`billing.dunning`) could not remind of overdue invoices it should have reminded of: no
+   * open series numbers reminders, no billing renderer, a reminder the renderer cannot render, a fee's tax
+   * not recorded, or an error. Raised by a run that met one on the Site, with the number; resolved by a
+   * whole run that met none. To the Managers of `core:accounting`, who keep the billing settings.
+   */
+  {
+    name: "billing-dunning-failed",
+    severity: "warning",
+    audience: { ladder: PHI_CORE_ACCOUNTING_LADDER, level: "manager" },
+    subject: { text: "Reminders of overdue invoices could not be issued" },
+    lines: [
+      { text: "The dunning could not remind of %1 overdue invoices in its last run.", parameters: ["failed"] },
+      { text: "A reminder needs an open number series for reminders and a billing renderer (Accounting, Billing settings). The server log names each invoice (billing.dunning.skipped, billing.dunning.failed)." },
+      { text: "The dunning tries again with its next daily run." },
+    ],
+    resolved: [{ text: "The dunning reminded of every overdue invoice again." }],
+    parameters: [{ name: "failed", type: "text" }],
+  },
 ];

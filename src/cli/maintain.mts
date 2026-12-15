@@ -70,6 +70,8 @@ export type PhiMaintenanceContext = {
   pruneCdnUploads?: (dryRun: boolean) => Promise<{ cleared: number; detail: string }>;
   /** The Add-ons `secret-instance.changed` is written for, read from the desired state; none where absent. */
   secretInstanceListeners?: readonly string[];
+  /** `notices.resolvedRetentionDays` as the configuration states it (`readPhiNoticeResolvedRetentionDays`). */
+  resolvedNoticeRetentionDays?: number;
 };
 
 export type PhiMaintenanceTask = {
@@ -172,8 +174,14 @@ export const PHI_MAINTENANCE_TASKS: readonly PhiMaintenanceTask[] = Object.freez
   },
   {
     id: "queue-retention",
-    summary: "Forget sent mails, processed payment receipts, delivered Add-on events and CDN grants past their window.",
-    run: (pool, { dryRun }) => forgetSettledPhisQueueRows(pool, { dryRun }),
+    summary: "Forget sent mails, processed payment receipts, delivered Add-on events, CDN grants and resolved notices past their window.",
+    run(pool, { dryRun, resolvedNoticeRetentionDays }) {
+      // The window is the configuration's; a run that was handed none has no answer to give.
+      if (resolvedNoticeRetentionDays === undefined) {
+        throw new Error("This run was given no retention for resolved notices (notices.resolvedRetentionDays).");
+      }
+      return forgetSettledPhisQueueRows(pool, { dryRun, resolvedNoticeRetentionDays });
+    },
   },
   addonStorageCounters,
   {
@@ -217,6 +225,7 @@ export async function runPhiMaintenance(
     recoverPayments?: PhiMaintenanceContext["recoverPayments"];
     pruneCdnUploads?: PhiMaintenanceContext["pruneCdnUploads"];
     secretInstanceListeners?: PhiMaintenanceContext["secretInstanceListeners"];
+    resolvedNoticeRetentionDays?: number;
   } = {},
 ): Promise<PhiMaintenanceReport[]> {
   const dryRun = options.dryRun === true;
@@ -237,6 +246,7 @@ export async function runPhiMaintenance(
       const result = await task.run(pool, {
         dryRun, openStore: options.openStore, recoverPayments: options.recoverPayments, pruneCdnUploads: options.pruneCdnUploads,
         secretInstanceListeners: options.secretInstanceListeners,
+        resolvedNoticeRetentionDays: options.resolvedNoticeRetentionDays,
       });
       reports.push({ id: task.id, cleared: result.cleared, detail: result.detail, error: null });
     } catch (error) {

@@ -311,6 +311,18 @@ private, loopback or link-local address is refused whatever the list says
 ([GROUPS_AND_STORAGE.md](../GROUPS_AND_STORAGE.md#a-sites-cdn)). The server reads the list at each import,
 so a change applies without a restart.
 
+A resolved notice (design/THREADS.md, "Notices") is deleted with its thread 180 days after it was resolved.
+Another window, a whole number of days from 7 to 3650, is set for the stage; a value of another type or out
+of bounds fails `phis config validate` and the job, rather than reading as 180:
+
+```json
+{
+  "notices": {
+    "resolvedRetentionDays": 365
+  }
+}
+```
+
 In production the server also needs the environment variable `NEXT_SERVER_ACTIONS_ENCRYPTION_KEY`
 (base64 of 32 bytes: `head -c 32 /dev/urandom | base64`) and refuses to start without it. Instances
 of one installation share the value. Other server environment variables (`PORT`, `HOSTNAME`,

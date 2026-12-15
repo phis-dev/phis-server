@@ -78,3 +78,25 @@ export function resolvePhiUserStateKeyOwner(
   }
   return owner;
 }
+
+/**
+ * The Areas of a Site whose published Module selection runs one Module, as their visibility bits
+ * (`area_id`). One statement for every Area, so a caller deciding for several people asks it once.
+ */
+export async function listPhiAreasRunningModuleWithDb(
+  db: DbQueryable,
+  siteId: number,
+  moduleId: string,
+): Promise<number[]> {
+  const { rows } = await db.query<{ area_id: number }>(
+    `SELECT scope.area_id
+     FROM phis.site_area_scopes scope
+     JOIN phis.site_area_revisions revision ON revision.id = scope.published_modules_revision_id
+     WHERE scope.site_id = $1
+       AND jsonb_typeof(revision.tree_json #> '{preset,config,modules,runtimeModules}') = 'array'
+       AND (revision.tree_json #> '{preset,config,modules,runtimeModules}') ? $2
+     ORDER BY scope.area_id`,
+    [siteId, moduleId],
+  );
+  return rows.map((row) => row.area_id);
+}

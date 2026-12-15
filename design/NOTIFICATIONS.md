@@ -102,10 +102,12 @@ Core's own four templates stay where they are. `TEMPLATE_DEFAULTS` is closed for
 closed; a declared occasion is a second source of words, not a way into that record.
 
 **`staff_notice`** is Core's occasion for a notice (design/THREADS.md, "Notices"): the outbox row names the
-notice's thread and message, and the words are read when it is sent -- Core's frame ("Something at %1 needs
-a person:", "... again", "This was resolved at %1:", the link to the conversation), the topic's subject and
-that message's lines, declared by the sender (an Add-on's manifest `notices`, Core's `core-topics.ts`) and
-translated like an occasion's. A notice resolved before the mail of its opening went out, or a topic its
+notice's thread and message and the Area the recipient's link opens (`area`: the first of `accounting` and
+`admin` they enter where the threads Module runs, else `app`; a row without it is settled unsent), and the
+words are read when it is sent -- Core's frame ("Something at %1 needs a person:", "... again", "This became
+more urgent at %1:" with "Escalated to <severity>.", "This was resolved at %1:", the link to the
+conversation), the topic's subject and that message's lines, declared by the sender (an Add-on's manifest
+`notices`, Core's `core-topics.ts`) and translated like an occasion's. A notice resolved before the mail of its opening went out, or a topic its
 sender withdrew, settles the row unsent. It is how one message reaches everybody a notice addresses without
 an Add-on ever learning who that is.
 
@@ -229,10 +231,13 @@ is Art. 21 GDPR and § 7 UWG -- an obligation, not a choice to be offered.
 
 - **Not an inbox.** A message a person reads inside the Site is a thread
   ([THREADS.md](./THREADS.md)), and a notification about it is not a copy of it. A notice to staff is a
-  thread too (`notices:v1`); `staff_notice` only tells its audience that it opened, reopened or resolved.
+  thread too (`notices:v1`); `staff_notice` only tells its audience that it opened, reopened, escalated or resolved.
 - **Not bounce handling.** Nothing here reads anything back from SMTP beyond the result of the attempt.
   A bounce needs an inbound path, and there is none; a hard-bouncing address will keep being tried until
-  the attempt ceiling stops it and someone looks at the journal.
+  the attempt ceiling stops it and someone looks at the journal. Where three or more mails of a Site
+  reach the ceiling within 24 hours, `notifications.drain` tells the Site's Admins with Core's notice
+  `notifications-undeliverable` (an Error, the number as `failed`); once open it follows the number and is
+  resolved when no mail was given up for 24 hours. One or two are an address, not the mail server.
 - **Not one-click unsubscribe.** See section 6: the header is honest about what the Site can answer.
 - **Not a marketing tool.** No segments, no click tracking, no open tracking. Named here because the
   first request after the first digest will be open rates, and a tracking pixel is access to a device

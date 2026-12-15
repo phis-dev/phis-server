@@ -3,7 +3,13 @@ import { tmpdir } from "node:os";
 import path from "node:path";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
 
-import { DEFAULT_CONFIG, writePhiRuntimeConfigSync } from "./config-core";
+import {
+  DEFAULT_CONFIG,
+  readPhiNoticeResolvedRetentionDays,
+  validatePhiConfig,
+  writePhiRuntimeConfigSync,
+  type PhisConfig,
+} from "./config-core";
 
 describe("writePhiRuntimeConfigSync", () => {
   let root: string;
@@ -58,5 +64,23 @@ describe("writePhiRuntimeConfigSync", () => {
     writePhiRuntimeConfigSync(paths, DEFAULT_CONFIG);
     const stat = statSync(paths.runtime);
     expect({ uid: stat.uid, gid: stat.gid }).toEqual(otherAccount);
+  });
+});
+
+describe("notices.resolvedRetentionDays", () => {
+  it("is 180 days unless stated, and takes a whole number of days within its bounds", () => {
+    expect(readPhiNoticeResolvedRetentionDays({})).toBe(180);
+    expect(readPhiNoticeResolvedRetentionDays({ notices: {} })).toBe(180);
+    expect(readPhiNoticeResolvedRetentionDays({ notices: { resolvedRetentionDays: 7 } })).toBe(7);
+    expect(readPhiNoticeResolvedRetentionDays({ notices: { resolvedRetentionDays: 3650 } })).toBe(3650);
+    expect(validatePhiConfig({ notices: { resolvedRetentionDays: 30 } })).toEqual([]);
+  });
+
+  it("refuses another type or a value out of bounds instead of reading the default", () => {
+    for (const days of [6, 3651, 30.5, "30", null, -1]) {
+      const config = { notices: { resolvedRetentionDays: days } } as unknown as PhisConfig;
+      expect(() => readPhiNoticeResolvedRetentionDays(config)).toThrow(/integer from 7 to 3650/u);
+      expect(validatePhiConfig(config).some((issue) => issue.startsWith("notices.resolvedRetentionDays"))).toBe(true);
+    }
   });
 });

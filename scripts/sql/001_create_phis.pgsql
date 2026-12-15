@@ -1699,6 +1699,12 @@ CREATE TABLE IF NOT EXISTS phis.thread_notices (
     ON DELETE CASCADE
 );
 
+-- The open notices of one sender and topic across Sites: what Core's jobs read every few minutes to raise
+-- or resolve their own (`listOpenPhisNoticesOfTopic`).
+CREATE INDEX IF NOT EXISTS thread_notices_open_topic_idx
+  ON phis.thread_notices (provider_id, topic)
+  WHERE (flags & 1) = 0;
+
 -- Who is in a thread. A group participates as a group: its members are resolved when the thread is
 -- read, so somebody who joins afterwards is in the conversation and somebody who leaves is not.
 -- Expanding a group into people here would freeze a membership that keeps moving.

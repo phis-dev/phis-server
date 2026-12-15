@@ -12,6 +12,7 @@ import {
 export {
   loadConfigFileSync,
   type PlatformSuperUser,
+  readPhiNoticeResolvedRetentionDays,
   resolvePhiSiteSourceLocale,
   validatePhiConfig,
 } from "./config-core.ts";
