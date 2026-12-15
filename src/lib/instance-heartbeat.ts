@@ -10,6 +10,7 @@ import { resolvePhisInstanceId } from "@/lib/instance-identity.mts";
 import { logRuntimeEvent, normalizeLogThrowable } from "@/lib/log";
 import { isPhiSecretStoreReadable } from "@/lib/secrets/resolver";
 import {
+  readPhisServerInstanceDrained,
   recordPhisServerInstance,
   type PhisServerInstanceReport,
 } from "@/db/server-instances.mts";
@@ -61,9 +62,42 @@ export function buildPhisInstanceReport(): PhisServerInstanceReport {
 
 let timer: NodeJS.Timeout | null = null;
 
+type PhisInstanceState = {
+  fresh: boolean;
+  lastBeatAt: number;
+  drained: boolean;
+  drainCheckedAt: number;
+  drainCheck: Promise<void> | null;
+};
+
+/**
+ * What this process last learned about itself: whether a heartbeat got through, and whether it was
+ * drained. Held on the process under a registered symbol rather than in this module: the heartbeat runs
+ * from `instrumentation.ts` and `/api/v1/ready` from a route, and Next bundles the two apart, each with a
+ * copy of this module -- a module-level object would leave the route reading a heartbeat that never ran.
+ */
+const PHIS_INSTANCE_STATE = Symbol.for("phis.instance-heartbeat.state");
+const processState = globalThis as typeof globalThis & { [PHIS_INSTANCE_STATE]?: PhisInstanceState };
+const state: PhisInstanceState = processState[PHIS_INSTANCE_STATE] ??= {
+  fresh: true,
+  lastBeatAt: 0,
+  drained: false,
+  drainCheckedAt: 0,
+  drainCheck: null,
+};
+
+/**
+ * How long a drain may go unseen by the readiness answer. The heartbeat learns it too, but only every
+ * thirty seconds; a load balancer probing `/api/v1/ready` should stop sending within a few.
+ */
+export const PHIS_INSTANCE_DRAIN_CHECK_MS = 2_000;
+
 async function beat() {
   try {
-    await recordPhisServerInstance(getPool(), buildPhisInstanceReport());
+    const recorded = await recordPhisServerInstance(getPool(), buildPhisInstanceReport(), { fresh: state.fresh });
+    state.fresh = false;
+    state.lastBeatAt = Date.now();
+    state.drained = recorded.drained;
   } catch (error) {
     // A heartbeat that cannot reach the database is not a reason to stop serving what does not need it.
     // The next tick retries, and until one succeeds the row simply goes stale, which is the honest
@@ -94,4 +128,37 @@ export function startPhisInstanceHeartbeat() {
     void beat();
   }, PHIS_INSTANCE_HEARTBEAT_INTERVAL_MS);
   timer.unref();
+}
+
+export type PhisInstanceReadiness = { ready: boolean; instanceId: string; release: string };
+
+/**
+ * Whether this instance should receive traffic (`GET /api/v1/ready`): its secret store is readable, a
+ * heartbeat got through within three intervals, and nobody drained it. Answered from what the process
+ * holds; the one read is of its own row, by key, at most every `PHIS_INSTANCE_DRAIN_CHECK_MS`, shared by
+ * concurrent probes, and a failed read keeps what was known -- the heartbeat's age decides an unreachable
+ * database.
+ */
+export async function readPhisInstanceReadiness(now = Date.now()): Promise<PhisInstanceReadiness> {
+  const report = buildPhisInstanceReport();
+  if (!state.drained && state.lastBeatAt > 0 && now - state.drainCheckedAt >= PHIS_INSTANCE_DRAIN_CHECK_MS) {
+    if (!state.drainCheck) {
+      state.drainCheckedAt = now;
+      state.drainCheck = readPhisServerInstanceDrained(getPool(), report.instanceId)
+        .then((drained) => {
+          if (drained) state.drained = true;
+        })
+        .catch(() => undefined)
+        .finally(() => {
+          state.drainCheck = null;
+        });
+    }
+    await state.drainCheck;
+  }
+  const beating = state.lastBeatAt > 0 && now - state.lastBeatAt <= PHIS_INSTANCE_HEARTBEAT_INTERVAL_MS * 3;
+  return {
+    ready: report.ready && beating && !state.drained,
+    instanceId: report.instanceId,
+    release: report.releaseBuildId,
+  };
 }

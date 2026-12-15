@@ -1,5 +1,6 @@
 import "server-only";
 
+import { refreshPhisSiteCachesIfStale, registerPhisSiteCacheInvalidator } from "@/db/site-cache-signal";
 import { getPool } from "@/lib/db";
 
 export type SiteConfigRecord = {
@@ -15,6 +16,11 @@ export type SiteConfigRecord = {
 };
 
 const siteConfigCache = new Map<number, SiteConfigRecord | null>();
+
+// Another process changed a Site's row (`phis site set` on any instance): see `site-cache-signal.ts`.
+registerPhisSiteCacheInvalidator((siteIds) => {
+  for (const siteId of siteIds) siteConfigCache.delete(siteId);
+});
 
 export function clearSiteConfigCache(siteId?: number) {
   if (typeof siteId === "number" && Number.isInteger(siteId) && siteId > 0) {
@@ -52,6 +58,7 @@ function mapSiteConfigRow(
 }
 
 export async function getSiteConfigBySiteId(siteId: number) {
+  await refreshPhisSiteCachesIfStale();
   if (siteConfigCache.has(siteId)) {
     return siteConfigCache.get(siteId) ?? null;
   }

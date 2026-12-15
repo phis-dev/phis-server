@@ -1,6 +1,6 @@
 import type { Pool } from "pg";
 
-import { PHIS_INSTANCE_FLAG_READY } from "../lib/constants/server-addons.ts";
+import { PHIS_INSTANCE_FLAG_DRAINED, PHIS_INSTANCE_FLAG_READY } from "../lib/constants/server-addons.ts";
 
 /**
  * What one serving instance reports about itself.
@@ -27,14 +27,21 @@ export type PhisServerInstanceRecord = PhisServerInstanceReport & {
 };
 
 /**
- * Records this instance, or refreshes what it already said.
+ * Records this instance, or refreshes what it already said, and answers whether it has been drained.
  *
  * `started_at` survives the conflict and `last_seen_at` does not: together they say how long this
  * process has been up and whether it is still there. A restart under the same id is therefore visible
  * as a moved `started_at` rather than as a second row nobody cleans up.
+ *
+ * A drain (`markPhisServerInstanceStopped`) outlasts the heartbeats of the process it was meant for:
+ * they keep the Drained bit and leave Ready off. The first report of a new process (`fresh`) clears it.
  */
-export async function recordPhisServerInstance(pool: Pool, report: PhisServerInstanceReport) {
-  await pool.query(
+export async function recordPhisServerInstance(
+  pool: Pool,
+  report: PhisServerInstanceReport,
+  options: { fresh: boolean },
+): Promise<{ drained: boolean }> {
+  const { rows } = await pool.query<{ drained: boolean }>(
     `INSERT INTO phis.server_instances (
        instance_id,
        release_build_id,
@@ -51,8 +58,13 @@ export async function recordPhisServerInstance(pool: Pool, report: PhisServerIns
          addon_manifest_digest = EXCLUDED.addon_manifest_digest,
          addon_packages_json = EXCLUDED.addon_packages_json,
          capability_digests_json = EXCLUDED.capability_digests_json,
-         flags = EXCLUDED.flags,
-         last_seen_at = NOW()`,
+         flags = CASE
+           WHEN $7::boolean OR (phis.server_instances.flags & $8::int) = 0 THEN EXCLUDED.flags
+           ELSE (EXCLUDED.flags & ~$9::int) | $8::int
+         END,
+         started_at = CASE WHEN $7::boolean THEN NOW() ELSE phis.server_instances.started_at END,
+         last_seen_at = NOW()
+     RETURNING (flags & $8::int) <> 0 AS drained`,
     [
       report.instanceId,
       report.releaseBuildId,
@@ -60,8 +72,21 @@ export async function recordPhisServerInstance(pool: Pool, report: PhisServerIns
       JSON.stringify(report.addonPackages),
       JSON.stringify(report.capabilityDigests),
       report.ready ? PHIS_INSTANCE_FLAG_READY : 0,
+      options.fresh,
+      PHIS_INSTANCE_FLAG_DRAINED,
+      PHIS_INSTANCE_FLAG_READY,
     ],
   );
+  return { drained: rows[0]?.drained === true };
+}
+
+/** Whether `phis instance drain` ran for the instance since its process started; null for no row. */
+export async function readPhisServerInstanceDrained(pool: Pool, instanceId: string) {
+  const { rows } = await pool.query<{ drained: boolean }>(
+    `SELECT (flags & $2::int) <> 0 AS drained FROM phis.server_instances WHERE instance_id = $1`,
+    [instanceId, PHIS_INSTANCE_FLAG_DRAINED],
+  );
+  return rows[0] ? rows[0].drained : null;
 }
 
 /**
@@ -74,10 +99,10 @@ export async function recordPhisServerInstance(pool: Pool, report: PhisServerIns
 export async function markPhisServerInstanceStopped(pool: Pool, instanceId: string) {
   await pool.query(
     `UPDATE phis.server_instances
-        SET flags = flags & ~($1::int),
+        SET flags = (flags & ~($1::int)) | $3::int,
             last_seen_at = NOW()
       WHERE instance_id = $2`,
-    [PHIS_INSTANCE_FLAG_READY, instanceId],
+    [PHIS_INSTANCE_FLAG_READY, instanceId, PHIS_INSTANCE_FLAG_DRAINED],
   );
 }
 

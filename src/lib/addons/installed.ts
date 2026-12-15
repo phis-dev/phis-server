@@ -5,6 +5,7 @@ import { readFileSync, statSync } from "node:fs";
 import path from "node:path";
 import { pathToFileURL } from "node:url";
 
+import { computePhisAddonBuildDigest } from "@/lib/addons/build-digest";
 import { getDefaultServerPhiRoot } from "@/lib/config-files";
 import { logRuntimeEvent } from "@/lib/log";
 import {
@@ -178,17 +179,12 @@ export function listPhisAddonInvalidInstalledManifests(): readonly { addonId: st
  * report different digests for the same installation.
  */
 export function getPhisAddonBuildDigest() {
-  const buildState = Object.entries(getPhisAddonInstalledManifest())
-    .sort(([left], [right]) => left.localeCompare(right))
-    .map(([addonId, entry]) => ({
-      addonId,
-      flags: entry.flags,
-      manifestDigest: entry.manifestDigest,
-      packageVersion: entry.manifest.packageVersion,
-    }));
-  return createHash("sha256")
-    .update(JSON.stringify(buildState))
-    .digest("hex");
+  return computePhisAddonBuildDigest(Object.entries(getPhisAddonInstalledManifest()).map(([addonId, entry]) => ({
+    addonId,
+    flags: entry.flags,
+    manifestDigest: entry.manifestDigest,
+    packageVersion: entry.manifest.packageVersion,
+  })));
 }
 
 export type PhisAddonServability = "ok" | "invalid_manifest" | "missing_capability";

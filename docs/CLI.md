@@ -9,7 +9,9 @@ For a first installation, read [INSTALL.md](./INSTALL.md) instead; it runs these
 
 **Changes in 0.15 that break scripts:** `phis addon config --name <setting>` without `--value` now shows
 the setting instead of clearing it -- clearing takes `--clear` -- and its `--json` answers carry the
-setting as `setting` (`PhisAddonSettingView`).
+setting as `setting` (`PhisAddonSettingView`). `phis addon enable` and `phis addon upgrade` now wait
+until every ready instance serves the change (120 seconds by default, `--timeout`, `--no-wait`) and exit
+`1` when one does not in time.
 
 - [Running the CLI](#running-the-cli)
 - [Global flags, output and exit codes](#global-flags-output-and-exit-codes)
@@ -486,7 +488,10 @@ be made or is wrong is a warning (JSON `directoryProblems`), and the Site stays 
 
 Updates the given fields; at least one is required. `--default-locale <l>` makes `l` the default locale
 and adds it to the available ones (it must be in `translation.supportedLocales`); the source language
-stays the installation's (`sites.overrides`). `--billing-quota-bytes <n|none>` and
+stays the installation's (`sites.overrides`). A change reaches every running instance of Core within two
+seconds, without a restart: the database moves the Site's change marker, and each instance drops its cached
+rows of a Site whose marker moved (`src/db/site-cache-signal.ts`) -- a new public base URL reaches mails,
+payment links and the passkey relying party at once. `--billing-quota-bytes <n|none>` and
 `--billing-quota-objects <n|none>` set the ceiling of Core's private billing store on the Site (PAYMENTS.md,
 section 16; none by default, `none` lifts it). `--billing-retention-years <1-30>` sets the Site's retention
 period of billing documents (default 10; 8 for a German Site): a document is kept until the end of its issue
@@ -1225,10 +1230,11 @@ Imports the artifact once to read and validate its manifest, copies it to
 `addons/<scope>/<name>/<version>/addon.mjs` and records it **disabled**. Refuses an Add-on id or
 package name that is already installed. Next steps: `reconcile`, `migrate`, `enable`, `reconcile`.
 
-### `phis addon upgrade --addon <@scope/name> --artifact <path> [--repackage]`
+### `phis addon upgrade --addon <@scope/name> --artifact <path> [--repackage] [--timeout <seconds> | --no-wait]`
 
 Installs a newer (or same-version, different-bytes) artifact beside the old one and repoints the
-entry; the enabled state is kept. Refuses a different Add-on id, a lower schema version, the
+entry; the enabled state is kept. Then waits, as `addon enable` does, until every ready instance serves
+the new Add-on set. Refuses a different Add-on id, a lower schema version, the
 identical artifact, and a changed package name unless `--repackage`. Until the next `reconcile`
 (and `migrate`, when the schema version rose) the Add-on answers `503`. Rolling back is `upgrade`
 with the older artifact.
@@ -1249,6 +1255,13 @@ Add-ons report `already at schema version`. Safe to repeat.
 ### `phis addon enable|disable --addon <@scope/name>`
 
 Changes `enabled` in the desired state only. Takes effect after `phis addon reconcile`.
+
+`enable` then waits until every ready instance reports the new Add-on set (`phis.server_instances`; an
+instance takes it up at its next heartbeat, about half a minute), so the reconcile that activates it comes
+after (SERVER_ADDONS.md section 17). `--timeout <seconds>` (default `120`) bounds the wait and exits `1`
+naming the instances that lag; `--no-wait` returns at once. A drained or silent instance is not waited
+for, and with no ready instance there is nothing to wait for. `--json` adds `convergence: { digest,
+converged, waitedSeconds, timeoutSeconds, serving, lagging }` (`null` with `--no-wait`).
 
 ### `phis addon reconcile`
 
@@ -2142,9 +2155,44 @@ rollout has not finished, and exits `1` in that case, so a deployment script can
 
 ### `phis instance drain [--id <instance id>]`
 
-Marks the instance as not ready, so a load balancer stops sending to it; the row stays. The id
-defaults to `PHIS_INSTANCE_ID`, else `<hostname>:<root>`. Run it before stopping a server process; the
-Debian unit `phis@.service` runs it as `ExecStop`.
+Takes the instance out of rotation: its ready bit goes off and stays off while the process runs, and the
+process answers `503` on `GET /api/v1/ready` within two seconds, so a load balancer probing it stops sending.
+The row stays; the next start of the process under the id brings it back. The id defaults to
+`PHIS_INSTANCE_ID`, else `<hostname>:<root>`. Run it before stopping a server process; the Debian unit
+`phis@.service` runs it as `ExecStop`.
+
+### `GET /api/v1/ready`
+
+Not a command, but what the commands above are for: the route a load balancer probes on each instance.
+`200 { "ready": true, "instanceId": "…", "release": "…" }`, or `503` with `ready: false` while the
+instance's secret store is unreadable, its heartbeat has not got through for three intervals, or it was
+drained. No token, no Site.
+
+### Rolling out on one host
+
+Several Core instances on one host behind a load balancer that probes `/api/v1/ready`: the schema first,
+then one instance at a time, each out of rotation before it stops and back in before the next goes. The
+schema change is additive (DB.md, "Expand only while a rollout runs"), so the instances still on the old
+release keep working meanwhile. Across several hosts the same order is phis-host's to run.
+
+```bash
+#!/usr/bin/env bash
+# Instances as "<systemd unit> <instance id> <port>"; the ids are what `phis instance list` shows.
+set -euo pipefail
+INSTANCES=("phis@prod-a web1:/srv/phis/stages/prod-a 5301" "phis@prod-b web1:/srv/phis/stages/prod-b 5302")
+
+phis schema apply                 # additive only; old instances keep serving
+phis addon migrate                # Add-on schemas, additive as well
+for entry in "${INSTANCES[@]}"; do
+  read -r unit id port <<<"$entry"
+  phis instance drain --id "$id"  # /api/v1/ready answers 503 within two seconds
+  sleep 10                        # the load balancer's probe interval plus in-flight requests
+  systemctl restart "$unit"
+  until curl -fsS "http://127.0.0.1:$port/api/v1/ready" >/dev/null; do sleep 2; done
+done
+phis addon reconcile              # the registry follows the release now serving everywhere
+phis instance list                # exit 0: one release and one Add-on set serve
+```
 
 ### `phis instance prune [--forget-after <seconds>]`
 
@@ -2164,6 +2212,7 @@ Deletes rows of instances silent for longer than `--forget-after` seconds (defau
 | Reset a forgotten Site admin password | `phis site user --site <site> --email <email> --password <pw> --overwrite` |
 | Reset an operator password | `phis operator passwd --email <email> --password <pw>`, restart the server |
 | Take a server instance out of rotation | `phis instance drain --id <id>` |
+| Roll out a release on one host with several instances | [Rolling out on one host](#rolling-out-on-one-host) |
 | Remove a stage | `phis stage remove --local-db --backup <file>` to see the plan, then again with `--force`; `apt purge phis` once no stage is left ([README.Debian](../debian/README.Debian)) |
 
 ## Payment profiles

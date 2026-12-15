@@ -4,6 +4,7 @@ import {
   listPhisServerInstances,
   markPhisServerInstanceStopped,
   prunePhisServerInstances,
+  readPhisServerInstanceDrained,
   recordPhisServerInstance,
   type PhisServerInstanceReport,
 } from "./server-instances.mts";
@@ -55,7 +56,7 @@ describe("instance heartbeat", () => {
 
   it("records what an instance holds, and reads it back unchanged", async () => {
     const pool = await requirePhiTestDatabase();
-    await recordPhisServerInstance(pool, reportWith());
+    await recordPhisServerInstance(pool, reportWith(), { fresh: true });
 
     const stored = await readOne(INSTANCE_ID);
     expect(stored).not.toBeNull();
@@ -68,7 +69,7 @@ describe("instance heartbeat", () => {
   it("moves started_at on a restart instead of leaving a second row behind", async () => {
     const pool = await requirePhiTestDatabase();
     const first = await readOne(INSTANCE_ID);
-    await recordPhisServerInstance(pool, reportWith({ releaseBuildId: "0.2.0" }));
+    await recordPhisServerInstance(pool, reportWith({ releaseBuildId: "0.2.0" }), { fresh: true });
 
     const instances = await listPhisServerInstances(pool, 90);
     const mine = instances.filter((instance) => instance.instanceId === INSTANCE_ID);
@@ -79,18 +80,26 @@ describe("instance heartbeat", () => {
     );
   });
 
-  it("keeps a drained instance visible but no longer ready", async () => {
+  it("keeps a drained instance visible but no longer ready, through its heartbeats until it starts again", async () => {
     const pool = await requirePhiTestDatabase();
     await markPhisServerInstanceStopped(pool, INSTANCE_ID);
 
     const stored = await readOne(INSTANCE_ID);
     expect(stored).not.toBeNull();
     expect(stored?.ready).toBe(false);
+    expect(await readPhisServerInstanceDrained(pool, INSTANCE_ID)).toBe(true);
+
+    // The heartbeat of the drained process keeps it out; the first one of a new process brings it back.
+    expect(await recordPhisServerInstance(pool, reportWith({ releaseBuildId: "0.2.0" }), { fresh: false })).toEqual({ drained: true });
+    expect((await readOne(INSTANCE_ID))?.ready).toBe(false);
+    expect(await recordPhisServerInstance(pool, reportWith({ releaseBuildId: "0.2.0" }), { fresh: true })).toEqual({ drained: false });
+    expect((await readOne(INSTANCE_ID))?.ready).toBe(true);
+    await markPhisServerInstanceStopped(pool, INSTANCE_ID);
   });
 
   it("is not ready once the heartbeat is older than the reader's window", async () => {
     const pool = await requirePhiTestDatabase();
-    await recordPhisServerInstance(pool, reportWith({ instanceId: OTHER_ID }));
+    await recordPhisServerInstance(pool, reportWith({ instanceId: OTHER_ID }), { fresh: true });
     await pool.query(
       `UPDATE phis.server_instances
           SET last_seen_at = NOW() - INTERVAL '10 minutes'

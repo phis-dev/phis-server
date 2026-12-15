@@ -6,6 +6,7 @@ import { resolvePhiSiteSourceLocale } from "@/lib/config-files";
 import { PHI_CANONICAL_SOURCE_LOCALE, resolvePhiLocaleCapability } from "@/lib/locale";
 import { SITE_FLAG_ACTIVE } from "@/lib/site-flags";
 import { clearSiteConfigCache } from "@/db/site-config";
+import { refreshPhisSiteCachesIfStale, registerPhisSiteCacheInvalidator } from "@/db/site-cache-signal";
 import { getMediaAssetsByIds } from "@/db/media";
 import { getConfiguredTranslationSupportedLocalesSync } from "@/lib/translation-locale-options";
 import { deletePhiSiteCdnFileRequirements, insertPhiSite, writePhiSiteLocalesWithDb } from "@/db/cli-sites.mts";
@@ -82,6 +83,15 @@ const siteByKeyCache = new Map<string, SiteRecord | null>();
  * and job context.
  */
 const siteIdentityCache = new Map<number, { id: number; key: string; timeZone: string }>();
+
+// Another process changed a Site's row (`phis site set` on any instance): see `site-cache-signal.ts`.
+registerPhisSiteCacheInvalidator((siteIds) => {
+  const changed = new Set(siteIds);
+  for (const [key, site] of siteByKeyCache) {
+    if (!site || changed.has(site.id)) siteByKeyCache.delete(key);
+  }
+  for (const siteId of siteIds) siteIdentityCache.delete(siteId);
+});
 
 function normalizeHostname(input: string) {
   return input.trim().toLowerCase();
@@ -215,6 +225,7 @@ export async function getSiteByKey(input: string) {
     return null;
   }
 
+  await refreshPhisSiteCachesIfStale();
   if (siteByKeyCache.has(key)) {
     return siteByKeyCache.get(key) ?? null;
   }
@@ -254,6 +265,7 @@ export async function getSiteByKey(input: string) {
  * not the place to decide whether it may be served.
  */
 export async function getSiteIdentityById(siteId: number) {
+  await refreshPhisSiteCachesIfStale();
   const held = siteIdentityCache.get(siteId);
   if (held) {
     return held;
@@ -265,9 +277,10 @@ export async function getSiteIdentityById(siteId: number) {
   const row = rows[0];
   const identity = row ? { id: row.id, key: row.key, timeZone: row.time_zone } : null;
   /*
-   * A key is never renamed, so the pair holds for the life of the process; a deleted Site is dropped
-   * below. The zone is held as long, as `getSiteByKey` holds it with the rest of the row: it is changed
-   * by `phis site set`, in another process, and this one sees the change when it starts again.
+   * A key is never renamed, so the pair holds until the Site's row changes; a deleted Site is dropped
+   * below. The zone is held as `getSiteByKey` holds it with the rest of the row: changed by `phis site
+   * set` in another process, it is seen within seconds through the Site's change marker
+   * (`site-cache-signal.ts`).
    */
   if (identity) {
     siteIdentityCache.set(siteId, identity);

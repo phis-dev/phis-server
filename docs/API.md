@@ -8,7 +8,7 @@ public or internal token, and `session` is the visitor's Site session with the a
 passes (see [AUTHORIZATION.md](../AUTHORIZATION.md)). A route with no access entry performs its own checks
 or none; read its source. Request and response shapes are not listed; the source is linked per route.
 
-277 routes.
+278 routes.
 
 ## Contents
 
@@ -29,6 +29,7 @@ or none; read its source. Request and response shapes are not listed; the source
 - [`/api/v1/module-products`](#apiv1moduleproducts) (1)
 - [`/api/v1/notifications`](#apiv1notifications) (2)
 - [`/api/v1/operator`](#apiv1operator) (6)
+- [`/api/v1/ready`](#apiv1ready) (1)
 - [`/api/v1/site`](#apiv1site) (20)
 - [`/api/v1/tr`](#apiv1tr) (1)
 
@@ -495,6 +496,14 @@ Route class `operator`: called by the operator's `phis` CLI with the internal to
 | POST | [`/api/v1/operator/sites/{siteKey}/members`](../src/app/api/v1/operator/sites/[siteKey]/members/route.ts) | internal token | Adds a person to the Site as a plain member, for `phis site member add`. Route class `operator`. |
 | POST | [`/api/v1/operator/sites/{siteKey}/members/roles`](../src/app/api/v1/operator/sites/[siteKey]/members/roles/route.ts) | internal token | Sets a member's own Core roles, for `phis site role set`. Route class `operator`. |
 | POST | [`/api/v1/operator/sites/{siteKey}/theme`](../src/app/api/v1/operator/sites/[siteKey]/theme/route.ts) | internal token | Makes one of the Site's stored Themes its live Theme, for `phis theme use`. Route class `operator`. |
+
+## `/api/v1/ready`
+
+Versioned API a Site calls server-to-server with its token (`x-phis-token`), and the public endpoints under it.
+
+| Method | Address | Access | Description |
+|---|---|---|---|
+| GET | [`/api/v1/ready`](../src/app/api/v1/ready/route.ts) | -- | Whether this instance should receive traffic, for a load balancer's health check: `200` or `503` with `{ ready, instanceId, release }`. |
 
 ## `/api/v1/site`
 

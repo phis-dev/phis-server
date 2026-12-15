@@ -41,7 +41,8 @@ The following parts of this contract are not implemented. None of them is repres
   no provider setup flow.
 - **Rollout reconciliation.** Every serving instance writes `phis.server_instances` at startup and on an
   interval, and `phis instance list` shows where instances disagree about the release or the Add-on set.
-  Nothing waits for that agreement: enabling an Add-on completes while an instance is behind (section 17).
+  `phis addon enable|upgrade` wait for every ready instance to serve the new Add-on set, and a load
+  balancer probes `GET /api/v1/ready` (section 17). Rolling out across hosts is phis-host's.
 
 Provider-owned viewer roles and the universal Core role claim are governed by
 [AUTHORIZATION.md](./AUTHORIZATION.md). Add-on capability availability and viewer-role authorization
@@ -3672,10 +3673,23 @@ Every instance reports:
 
 Instances write this to `phis.server_instances` at startup and on an interval. `phis instance list`
 shows where they disagree and exits `1` while they do (`converged: false` with `--json`), so a rollout
-script can wait on it; `phis instance drain` clears an instance's ready bit, and `phis instance prune`
-removes instances that stopped reporting. Global activation is to complete only after the expected
-release is ready on all serving instances or old instances have left the load balancer; `phis addon
-enable` does not wait for that yet (see Status).
+script can wait on it; `phis instance drain` takes an instance out of rotation (its ready bit off, the
+Drained bit on, until the process starts again), and `phis instance prune` removes instances that stopped
+reporting. `GET /api/v1/ready` is what a load balancer probes: `200` or `503` with `{ ready, instanceId,
+release }`, from the instance's own state -- secret store readable, heartbeat getting through, not drained
+(seen within two seconds) -- with no token and no query that fans out.
+
+Global activation completes only after the expected Add-on set is served by every ready instance:
+`phis addon enable` and `phis addon upgrade` write the desired state and then wait until every ready
+instance reports its digest (an instance picks it up at its next heartbeat), 120 seconds by default
+(`--timeout <seconds>`, `--no-wait`), and exit `1` naming the instances that lag; the `phis addon
+reconcile` that activates the change comes after. A drained or silent instance takes no traffic and is not
+waited for.
+
+**Expand only while a rollout runs.** Two releases serve at once until the last instance has restarted, so
+a release only adds to the schema -- Core's and an Add-on's alike -- and removes or narrows nothing the one
+before reads; that waits for a later release (DB.md). Rolling out across several hosts is phis-host's; for
+one host, CLI.md shows the order ("Rolling out on one host").
 
 Failure behavior:
 
@@ -3776,7 +3790,8 @@ Core requirement:    @phis/server/resource-links:v1
 - Browser code never receives direct database, migration, DDL, or secret access.
 - Core and Add-on capabilities use the same versioned discovery format.
 - Deployment availability and Site enablement are separate.
-- Load-balanced activation is release- and instance-aware (not yet enforced; see Status).
+- Load-balanced activation is release- and instance-aware: `addon enable|upgrade` wait for every ready
+  instance (section 17).
 - Missing server capabilities fail locally and observably without breaking unrelated Modules.
 - Internal service implementations use the one manifest-declared service-provider registry; Add-ons and
   Modules must not create provider-specific import, loopback-route, or fallback paths.

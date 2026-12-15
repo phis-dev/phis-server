@@ -26,6 +26,15 @@ That is a pre-v1 arrangement and ends with v1: the CLI has to learn to compare c
 alter path before an installation exists that cannot be recreated. See
 [TODOS.md](./TODOS.md), "Post-v1: Core schema evolution".
 
+**Expand only while a rollout runs.** Instances of two releases serve at once during a rollout (SERVER_ADDONS.md,
+section 17), and every one of them must keep working against the schema as it stands. A release therefore only
+adds: new tables, new nullable columns or columns with a default, new indexes, new flag bits, wider checks. It
+never removes, renames, narrows or retypes what the release before reads or writes -- that contraction belongs to a
+later release, once `phis instance list` shows no instance of the old one. `phis schema apply` runs before the
+first instance restarts. Before v1 the release script holds only `CREATE` (no `ALTER`), which keeps to this by
+construction; the hand steps a release names for existing databases follow the same rule. An Add-on's schema is
+held to it the same way (`phis addon migrate` only extends).
+
 **Hashes and sealed secrets are `BYTEA`, not hex text.** A SHA-256 is 32 bytes, an AES-256-GCM
 initialization vector 12 and its tag 16, a notification link salt 16; each column carries an
 `octet_length` CHECK, and the code passes `Buffer` values to and from the driver. This covers
@@ -3628,7 +3637,11 @@ Contract:
   Add-on package versions, and capability interface digests. The row is a self-report, never a poll.
 - `flags & 1` is readiness. A draining instance clears it and keeps its row; a reader treats an instance
   as ready only when the bit is set and `last_seen_at` is recent, because a killed instance keeps the bit.
-- A report under an existing id refreshes the row and keeps `started_at`. `phis instance list` reads the table.
+- `flags & 2` is Drained: `phis instance drain` sets it with clearing readiness. The heartbeats of the
+  running process keep it and leave readiness off, and the process answers `503` on `GET /api/v1/ready`;
+  the first report of a new process under the id clears it.
+- A report under an existing id refreshes the row; the first report of a new process moves `started_at`,
+  later ones keep it. `phis instance list` reads the table.
 
 ### `phis.notification_outbox`
 

@@ -38,6 +38,8 @@ import {
   phisAddonUnindexedSearches,
 } from "../lib/addons/query-descriptor.ts";
 import { ensurePhisAddonSiteGroups } from "../db/server-addon-groups.mts";
+import { listPhisServerInstances } from "../db/server-instances.mts";
+import { computePhisAddonBuildDigest } from "../lib/addons/build-digest.ts";
 import {
   readPhisAddonConfigurationStates,
   refreshPhisAddonConfigurationStatuses,
@@ -1045,4 +1047,82 @@ export function readInstalledAddonSettings(root: string, addonId: string) {
     throw new Error(`Add-on ${addonId} is not installed.`);
   }
   return entry.manifest.settings ?? [];
+}
+
+/**
+ * The Add-on set digest an instance reports once it serves the desired state as it stands on disk now
+ * (`computePhisAddonBuildDigest`, read the way the serving process reads it: an entry whose manifest this
+ * release cannot read is left out).
+ */
+export function readPhisDesiredAddonBuildDigest(root: string) {
+  const { desiredState } = getAddonPaths(root);
+  if (!existsSync(desiredState)) {
+    return computePhisAddonBuildDigest([]);
+  }
+  const parsed = JSON.parse(readFileSync(desiredState, "utf8")) as unknown;
+  const validation = validatePhisAddonDesiredState(parsed, { tolerateInvalidManifests: true });
+  if (!validation.state) {
+    throw new Error(`Add-on desired state at ${desiredState} is invalid: ${validation.issues.join("; ")}`);
+  }
+  return computePhisAddonBuildDigest(validation.state.addons.map((entry) => ({
+    addonId: entry.addonId,
+    flags: entry.flags,
+    manifestDigest: entry.manifestDigest,
+    packageVersion: entry.manifest.packageVersion,
+  })));
+}
+
+export type PhisAddonConvergence = {
+  /** The Add-on set digest every serving instance has to report. */
+  digest: string;
+  converged: boolean;
+  waitedSeconds: number;
+  timeoutSeconds: number;
+  /** Ready instances, by what they serve: those on the digest, and those not yet. */
+  serving: string[];
+  lagging: Array<{ instanceId: string; addonManifestDigest: string; releaseBuildId: string }>;
+};
+
+/**
+ * Waits until every ready instance reports `digest` (SERVER_ADDONS.md section 17): an instance picks up a
+ * changed desired state at its next heartbeat, so this is about half a minute on one host. Ready means the
+ * Ready bit and a heartbeat within `staleAfterSeconds`, as `phis instance list` reads it; a drained or
+ * silent instance takes no traffic and is not waited for. With no ready instance at all nothing serves the
+ * old state either, which is converged. Polls `phis.server_instances`; contacts no host.
+ */
+export async function waitForPhisAddonConvergence(
+  pool: Pool,
+  input: {
+    digest: string;
+    timeoutSeconds: number;
+    staleAfterSeconds?: number;
+    pollMs?: number;
+    sleep?: (ms: number) => Promise<void>;
+    now?: () => number;
+  },
+): Promise<PhisAddonConvergence> {
+  const now = input.now ?? Date.now;
+  const sleep = input.sleep ?? ((ms: number) => new Promise<void>((resolve) => setTimeout(resolve, ms)));
+  const started = now();
+  for (;;) {
+    const ready = (await listPhisServerInstances(pool, input.staleAfterSeconds ?? 90)).filter((instance) => instance.ready);
+    const lagging = ready
+      .filter((instance) => instance.addonManifestDigest !== input.digest)
+      .map((instance) => ({
+        instanceId: instance.instanceId,
+        addonManifestDigest: instance.addonManifestDigest,
+        releaseBuildId: instance.releaseBuildId,
+      }));
+    const waitedSeconds = Math.round((now() - started) / 1000);
+    const answer = {
+      digest: input.digest,
+      waitedSeconds,
+      timeoutSeconds: input.timeoutSeconds,
+      serving: ready.filter((instance) => instance.addonManifestDigest === input.digest).map((instance) => instance.instanceId),
+      lagging,
+    };
+    if (lagging.length === 0) return { ...answer, converged: true };
+    if (now() - started >= input.timeoutSeconds * 1000) return { ...answer, converged: false };
+    await sleep(input.pollMs ?? 2_000);
+  }
 }

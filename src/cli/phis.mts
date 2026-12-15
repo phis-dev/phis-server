@@ -71,6 +71,8 @@ import {
   readInstalledAddonSettings,
   removeAddon,
   setAddonEnabled,
+  readPhisDesiredAddonBuildDigest,
+  waitForPhisAddonConvergence,
 } from "./addons.mts";
 import {
   listPhisServerInstances,
@@ -583,11 +585,12 @@ Usage:
   phis addon list
   phis addon check
   phis addon install --artifact <path to addon.mjs>
-  phis addon upgrade --addon <@scope/name> --artifact <path to addon.mjs> [--repackage]
+  phis addon upgrade --addon <@scope/name> --artifact <path to addon.mjs> [--repackage] [--timeout <seconds> | --no-wait]
       (also previews each Site's configuration against the new manifest; a mandatory setting the
        release adds is named, and \`addon reconcile\` then writes the status)
   phis addon migrate [--addon <@scope/name>]
-  phis addon enable  --addon <@scope/name>
+  phis addon enable  --addon <@scope/name> [--timeout <seconds> | --no-wait]
+                     enable and upgrade wait (120s by default) until every ready instance serves the change.
   phis addon disable --addon <@scope/name>
   phis addon reconcile
   phis addon remove  --addon <@scope/name>
@@ -1748,6 +1751,38 @@ function formatAddonSettingView(setting: PhisAddonSettingView) {
   const value = `${source}${setting.value === null ? "" : String(setting.value)}`.trim();
   return [setting.name, setting.type, value, setting.description ? `-- ${setting.description}` : ""]
     .filter(Boolean).join("  ");
+}
+
+/** `--timeout <seconds>` of a command that waits for the instances, or null for `--no-wait`. */
+function readConvergenceTimeout(flags: FlagMap) {
+  if (flags.get("no-wait") === true) {
+    if (flags.has("timeout")) throw new Error("--timeout is how long to wait; --no-wait does not wait.");
+    return null;
+  }
+  return readSecondsFlag(flags, "timeout", 120);
+}
+
+/**
+ * After `addon enable|upgrade` wrote the desired state: waits until every ready instance serves it
+ * (SERVER_ADDONS.md section 17), so the reconcile that activates it globally comes after. Null where
+ * `--no-wait` was given. Progress goes to standard error, never into `--json`.
+ */
+async function awaitAddonConvergence(timeoutSeconds: number | null, json: boolean) {
+  if (timeoutSeconds === null) return null;
+  const digest = readPhisDesiredAddonBuildDigest(configRoot);
+  if (!json) console.error(`Waiting up to ${timeoutSeconds}s until every ready instance serves the new Add-on set ...`);
+  const convergence = await waitForPhisAddonConvergence(getPool(), { digest, timeoutSeconds });
+  if (!json) {
+    if (convergence.converged) {
+      console.error(convergence.serving.length === 0
+        ? "No instance is ready; nothing serves the old Add-on set."
+        : `${convergence.serving.length} ready instance(s) serve it.`);
+    } else {
+      console.error(`Not every instance serves it after ${timeoutSeconds}s: ` +
+        `${convergence.lagging.map((entry) => entry.instanceId).join(", ")}. See phis instance list.`);
+    }
+  }
+  return convergence;
 }
 
 function isPhisRecordValue(value: unknown): value is Record<string, unknown> {
@@ -4867,6 +4902,7 @@ async function main() {
   }
 
   if (group === "addon" && command === "upgrade") {
+    const timeoutSeconds = readConvergenceTimeout(flags);
     const upgraded = await upgradeAddon(configRoot, flags);
     /*
      * What the new manifest makes of each Site's stored configuration, read now and written at
@@ -4874,7 +4910,9 @@ async function main() {
      * switches the Add-on's module off there; this is where the operator hears of it, before that happens.
      */
     const configuration = await previewAddonConfiguration(configRoot, getPool(), upgraded.addonId);
-    const result = { ...upgraded, configuration };
+    const convergence = await awaitAddonConvergence(timeoutSeconds, json);
+    const result = { ...upgraded, configuration, convergence };
+    if (convergence && !convergence.converged) process.exitCode = 1;
     if (json) {
       printJson(result);
     } else {
@@ -4946,7 +4984,11 @@ async function main() {
   }
 
   if (group === "addon" && command === "enable") {
-    const result = await setAddonEnabled(configRoot, flags, true);
+    const timeoutSeconds = readConvergenceTimeout(flags);
+    const enabled = await setAddonEnabled(configRoot, flags, true);
+    const convergence = await awaitAddonConvergence(timeoutSeconds, json);
+    const result = { ...enabled, convergence };
+    if (convergence && !convergence.converged) process.exitCode = 1;
     if (json) {
       printJson(result);
     } else {
