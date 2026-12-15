@@ -582,8 +582,10 @@ async function dispatchAddonRequest(
   let hookHandlerSettled = false;
   /*
    * What becomes of the claim (SERVER_ADDONS.md, "A hook that needs to write says how it can be believed").
-   * A claim whose handler never ran is given back either way. Once the handler ran, a hook without
-   * `deliveryRetry` keeps its claim whatever it answered; one with it completes or releases by the answer.
+   * A hook without `deliveryRetry` holds a plain claim: a 2xx answer keeps it, anything else (a throw, a
+   * timeout once the handler settles, any non-2xx status, an invalid answer, a handler that never ran)
+   * gives it back so the same signed delivery can run again. One with `deliveryRetry` completes or
+   * releases its attempt by the answer, bound to its token.
    */
   const settleHookClaim = async (settlement: "complete" | "release") => {
     const claim = hookClaim;
@@ -591,12 +593,12 @@ async function dispatchAddonRequest(
     try {
       if (claim.kind === "attempt") {
         await settlePhisAddonHookDeliveryAttempt({ addonId, deliveryId: claim.deliveryId, token: claim.token, settlement });
-      } else if (settlement === "release" && !hookHandlerStarted) {
+      } else if (settlement === "release") {
         await releasePhisAddonHookDelivery(addonId, claim.deliveryId, claim.receivedAt);
       }
     } catch (error) {
       // Unknown database state must not erase a later claim or hide the original dispatch failure. An
-      // attempt's lease runs out by itself; a claim without retry stays taken.
+      // attempt's lease runs out by itself; a plain claim stays taken.
       logger.error("addon.hook.claim_settle.failed", { error });
     }
   };
@@ -708,8 +710,11 @@ async function dispatchAddonRequest(
         return response as Response;
       } finally {
         hookHandlerSettled = true;
-        // After a timeout the claim was already released below, and this attempt's token settles nothing.
-        await settleHookClaim(phisAddonHookAttemptSettlement(response));
+        // A timeout only ends Core's wait: a plain claim stays until the handler really settles, so a late
+        // handler cannot race another attempt. An attempt was already released below; its old token settles nothing.
+        await settleHookClaim(hookClaim?.kind === "attempt"
+          ? phisAddonHookAttemptSettlement(response)
+          : response instanceof Response && response.ok ? "complete" : "release");
       }
     } : handler;
 

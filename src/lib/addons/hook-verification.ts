@@ -25,7 +25,7 @@ import { resolvePhiSecret } from "@/lib/secrets/resolver";
 export type PhisAddonHookVerificationOutcome =
   /** The signature matched and this delivery had not been taken before. The handler may write. */
   | { outcome: "verified"; claim?: PhisAddonHookClaim }
-  /** The delivery id was claimed before -- completed, or taken by a hook without `deliveryRetry`. */
+  /** The delivery id was claimed before -- completed, or held by a plain claim. */
   | { outcome: "duplicate" }
   /** `deliveryRetry`: another attempt holds the delivery's lease. Not done yet; ask again later. */
   | { outcome: "running"; retryAfterSeconds: number }
@@ -39,9 +39,8 @@ export type PhisAddonHookVerificationOutcome =
 /**
  * What a verified delivery holds while its handler runs.
  *
- * `once`: a hook without `deliveryRetry`; the claim stays once the handler started, whatever it answers,
- * and is released only when the handler never ran. `attempt`: `deliveryRetry: "onFailure"`; the token
- * completes or releases the claim by what the handler did.
+ * `once`: a hook without `deliveryRetry`; a 2xx answer keeps the claim, any failure releases it.
+ * `attempt`: `deliveryRetry: "onFailure"`; the token completes or releases the claim by what the handler did.
  */
 export type PhisAddonHookClaim =
   | { kind: "once"; deliveryId: string; receivedAt: string }

@@ -596,14 +596,19 @@ signature compared in variable time.
 - `deliveryIdHeader`, where stated, is claimed after the signature matched and before the handler runs.
   The claim is keyed by (Add-on, delivery id). A repeat answers `200 {"ok":true,"duplicate":true}`
   without invoking the handler. Signature verification precedes every claim and every duplicate check.
-- **Without `deliveryRetry`** the claim (`phis.addon_hook_deliveries`) stays once the handler started,
-  whatever it answers -- a throw, a non-2xx, a timeout: the delivery is handled at most once and lost
-  when its handler fails. Only a claim whose handler never ran (the runtime failed to load, the handler
-  is missing) is given back, matched on its own `received_at`, so stale cleanup cannot delete a later
-  reservation.
+- **Without `deliveryRetry`** the claim (`phis.addon_hook_deliveries`) is a plain one. A **2xx** answer
+  keeps it: a repeat answers `200 {"ok":true,"duplicate":true}` without invoking the handler. A failed
+  runtime load, a thrown handler error, an invalid response and a non-2xx answer release only that
+  attempt's claim, matched on its own `received_at` at full database precision, so the same signed
+  delivery id can be processed again and stale cleanup cannot delete a later reservation. A timeout
+  stops Core waiting, not necessarily the handler: while it still runs its claim stays reserved and
+  duplicates are acknowledged without starting concurrent work; its eventual 2xx keeps the claim, an
+  eventual failure releases it. A process crash, a handler that never settles or a failed database
+  release leaves the claim reserved, with no automatic recovery. Partial side effects still need
+  idempotent Add-on operations; Core does not roll them back.
 - **`deliveryRetry: "onFailure"`** (phis-contracts 0.15; the manifest refuses it without
-  `deliveryIdHeader`) makes a delivery the handler did not complete deliverable again
-  (`phis.addon_hook_delivery_attempts`):
+  `deliveryIdHeader`) adds to that, in `phis.addon_hook_delivery_attempts`, a lease, a completion token and a
+  binding to Site, hook and body, and settles by what the handler answered:
   - The first claim binds the id to the Site, the hook and the SHA-256 of the raw body. A delivery of the
     id for another Site, hook or body answers **422** and is not handled.
   - Each attempt holds a lease (the hook's `timeoutMs` plus a minute) with a completion token of its own.

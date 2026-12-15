@@ -171,6 +171,7 @@ describe("a verified hook without deliveryRetry", () => {
   it("keeps a successful claim and answers the repeated delivery as a duplicate", async () => {
     expect((await send()).status).toBe(200);
     expect(state.claim).toEqual({ deliveryId: "delivery-1", receivedAt: "2026-12-12 20:00:00.123456+00" });
+    expect(state.releases).toEqual([]);
 
     const duplicate = await send();
     expect(duplicate.status).toBe(200);
@@ -179,38 +180,35 @@ describe("a verified hook without deliveryRetry", () => {
     expect(state.releases).toEqual([]);
   });
 
-  it.each([
-    ["a throw", () => { throw new Error("handler failure"); }, 503],
-    ["a 400", () => Response.json({}, { status: 400 }), 400],
-    ["a 500", () => Response.json({}, { status: 500 }), 500],
-    ["an invalid response", () => "not a Response", 503],
-  ])("keeps the claim after %s, so the delivery is not handled twice", async (_label, handler, status) => {
-    state.handler = handler;
+  it("releases a handler throw so the same signed delivery can run again", async () => {
+    let attempts = 0;
+    state.handler = () => {
+      attempts += 1;
+      if (attempts === 1) throw new Error("temporary handler failure");
+      return ok();
+    };
 
-    expect((await send()).status).toBe(status);
-    expect(state.claim).not.toBeNull();
-    expect(state.releases).toEqual([]);
-    state.handler = () => ok();
-    expect(await (await send()).json()).toMatchObject({ duplicate: true });
-    expect(state.starts).toBe(1);
+    expect((await send()).status).toBe(503);
+    expect(state.claim).toBeNull();
+    expect(state.releases).toHaveLength(1);
+    expect((await send()).status).toBe(200);
+    expect(attempts).toBe(2);
   });
 
-  it("keeps the claim of a handler that ran past its time, whatever it answers late", async () => {
-    let rejectHandler!: (error: Error) => void;
-    state.handler = () => new Promise((_resolve, reject) => { rejectHandler = reject; });
+  it.each([400, 500])("releases a handler response with status %i", async (status) => {
+    state.handler = () => Response.json({ retry: true }, { status });
 
-    expect((await send()).status).toBe(504);
-    rejectHandler(new Error("late handler failure"));
-    await tick();
-    expect(state.claim).not.toBeNull();
-    expect(state.releases).toEqual([]);
+    expect((await send()).status).toBe(status);
+    expect(state.claim).toBeNull();
+    expect(state.releases).toHaveLength(1);
   });
 
   it.each([
     ["runtime load failure", () => { state.loadFails = true; }],
     ["runtime manifest mismatch", () => { state.mismatch = true; }],
     ["missing handler", () => { state.missingHandler = true; }],
-  ])("gives back a claim whose handler never ran (%s)", async (_label, arrange) => {
+    ["invalid handler response", () => { state.handler = () => "not a Response"; }],
+  ])("releases a verified claim on %s", async (_label, arrange) => {
     arrange();
 
     expect((await send()).status).toBe(503);
@@ -218,16 +216,59 @@ describe("a verified hook without deliveryRetry", () => {
     expect(state.releases).toHaveLength(1);
   });
 
-  it("claims nothing for an invalid signature or a verified hook without a delivery id", async () => {
+  it("does not release an invalid signature or a verified hook without a delivery claim", async () => {
+    state.claim = { deliveryId: "delivery-1", receivedAt: "2026-12-12 20:00:00.123456+00" };
     state.verificationMode = "rejected";
     expect((await send()).status).toBe(401);
-    expect(state.claim).toBeNull();
-    expect(state.starts).toBe(0);
+    expect(state.claim).not.toBeNull();
+    expect(state.releases).toEqual([]);
 
     state.verificationMode = "verified";
+    state.claim = null;
     state.claimOnVerify = false;
     expect((await send()).status).toBe(200);
     expect(state.releases).toEqual([]);
+  });
+
+  it("keeps a claim when cleanup fails and suppresses a duplicate", async () => {
+    state.releaseFails = true;
+    state.handler = () => { throw new Error("handler failed"); };
+
+    expect((await send()).status).toBe(503);
+    expect(state.claim).not.toBeNull();
+    expect((await send()).status).toBe(200);
+    expect(state.starts).toBe(1);
+  });
+
+  it("keeps the in-flight claim after timeout, then releases it after a late failure", async () => {
+    let rejectHandler!: (error: Error) => void;
+    state.handler = () => new Promise((_resolve, reject) => { rejectHandler = reject; });
+
+    expect((await send()).status).toBe(504);
+    expect(state.claim).not.toBeNull();
+    expect(await (await send()).json()).toMatchObject({ duplicate: true });
+    expect(state.starts).toBe(1);
+    expect(state.releases).toEqual([]);
+
+    rejectHandler(new Error("late handler failure"));
+    await new Promise((resolve) => setTimeout(resolve, 0));
+    expect(state.claim).toBeNull();
+    state.handler = () => ok();
+    expect((await send()).status).toBe(200);
+    expect(state.starts).toBe(2);
+  });
+
+  it("keeps a claim when the timed-out handler eventually succeeds", async () => {
+    let resolveHandler!: (response: Response) => void;
+    state.handler = () => new Promise((resolve) => { resolveHandler = resolve; });
+
+    expect((await send()).status).toBe(504);
+    resolveHandler(ok());
+    await new Promise((resolve) => setTimeout(resolve, 0));
+
+    expect(state.claim).not.toBeNull();
+    expect(state.releases).toEqual([]);
+    expect(await (await send()).json()).toMatchObject({ duplicate: true });
   });
 });
 

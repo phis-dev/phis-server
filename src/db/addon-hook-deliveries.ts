@@ -37,9 +37,9 @@ export async function claimPhisAddonHookDelivery(addonId: string, deliveryId: st
 }
 
 /**
- * Release a reservation whose handler never ran -- the runtime failed to load, the handler is missing.
- * Matched on the attempt's own `received_at`, so stale cleanup cannot delete a later reservation. Once the
- * handler has started, a hook without `deliveryRetry` keeps its claim whatever the handler answers.
+ * Release this attempt's reservation of a hook without `deliveryRetry` after a failure -- a throw, a
+ * non-2xx or invalid answer, a handler that never ran. Matched on the attempt's own `received_at`, so
+ * stale cleanup cannot delete a later reservation.
  */
 export async function releasePhisAddonHookDelivery(addonId: string, deliveryId: string, receivedAt: string) {
   await getPool().query(

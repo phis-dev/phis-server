@@ -2926,10 +2926,12 @@ Contract:
   thread, and it is done once for every Add-on rather than in each handler.
 - The insert is the claim. Two instances handed the same retry both reach the statement and exactly one
   inserts, which is the primary key's answer and not a read followed by a write.
-- Only hooks **without** `deliveryRetry`. Once the handler started the row stays, whatever it answered:
-  such a delivery is handled at most once. A reservation whose handler never ran (runtime load failed,
-  handler missing) is released, matched on its original `received_at` without losing timestamp
-  precision, so stale cleanup cannot delete a later reservation.
+- Only hooks **without** `deliveryRetry`. A 2xx handler response keeps the row. Dispatch failures before
+  the handler, handler exceptions, invalid responses and non-2xx handler responses release only that
+  reservation, matched on its original `received_at` without losing timestamp precision. The same signed
+  delivery can then retry. A timed-out handler retains its reservation until it actually settles; a late
+  success remains deduplicated and a late failure releases it. Crashes, unsettled handlers and database
+  release failures remain claimed.
 - The insert skips a delivery id that `addon_hook_delivery_attempts` already holds for the Add-on: one key
   for both kinds of claim.
 - Forgotten 30 days after `received_at` by `hook-deliveries.prune`.
