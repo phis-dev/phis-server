@@ -1,6 +1,6 @@
 import { describe, expect, it } from "vitest";
 
-import { renderPhisCdnNginxConfig } from "../cli/cdn.mts";
+import { renderPhisCdnNginxConfig } from "../cli/cdn-webserver.mts";
 import { PHIS_CDN_FILE_ARCH_MASK, PHIS_CDN_FILE_OS_MASK, PhisCdnFileArch, PhisCdnFileOs } from "@phis/contracts/addon";
 
 import {
@@ -87,7 +87,7 @@ describe("CDN content types", () => {
 
 describe("the CDN host's nginx file", () => {
   it("serves GET only, files cached for good and misses never, as a download, and redirects to https once TLS is on", () => {
-    const plain = renderPhisCdnNginxConfig({ host: "cdn.example.com", upstream: "http://127.0.0.1:3912", tls: false });
+    const plain = renderPhisCdnNginxConfig({ host: "cdn.example.com", upstream: "http://127.0.0.1:3912", tls: false, private: null });
     expect(plain).toContain("limit_except GET { deny all; }");
     expect(plain).toContain("proxy_pass http://127.0.0.1:3912;");
     expect(plain).toContain("map $status $phis_cdn_cache_cdn_example_com {");
@@ -99,7 +99,7 @@ describe("the CDN host's nginx file", () => {
     expect(plain).toContain("/.well-known/acme-challenge/");
     expect(plain).not.toContain("443");
 
-    const tls = renderPhisCdnNginxConfig({ host: "cdn.example.com", upstream: "http://127.0.0.1:3912", tls: true });
+    const tls = renderPhisCdnNginxConfig({ host: "cdn.example.com", upstream: "http://127.0.0.1:3912", tls: true, private: null });
     expect(tls).toContain("return 301 https://$host$request_uri;");
     expect(tls).toContain("/etc/letsencrypt/live/cdn.example.com/fullchain.pem");
     expect(tls).toContain("Strict-Transport-Security");
@@ -148,6 +148,7 @@ describe("presenting a catalogue row", () => {
     id: 1, object_key: "phis/1/p.deb", name: "phis", version: "1", file_name: "p.deb", size_bytes: "3",
     sha256: "a".repeat(64), content_type: "application/vnd.debian.binary-package", flags: 0,
     published_at: "2026-11-25T10:00:00.000Z", origin: 1, origin_addon_id: null, origin_actor_user_id: null, source_url: null,
+    requires: null,
     ...rest,
   });
 

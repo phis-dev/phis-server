@@ -8,7 +8,7 @@ import { SITE_FLAG_ACTIVE } from "@/lib/site-flags";
 import { clearSiteConfigCache } from "@/db/site-config";
 import { getMediaAssetsByIds } from "@/db/media";
 import { getConfiguredTranslationSupportedLocalesSync } from "@/lib/translation-locale-options";
-import { insertPhiSite } from "@/db/cli-sites.mts";
+import { deletePhiSiteCdnFileRequirements, insertPhiSite } from "@/db/cli-sites.mts";
 import { normalizePhiEmail, normalizePhiSiteKey } from "@/lib/helpers/normalize";
 import { phiPrepared } from "@/lib/db-prepared";
 
@@ -523,7 +523,10 @@ export async function deleteSite(siteIdInput: number) {
     throw new Error("Site not found.");
   }
 
-  await pool.query(`DELETE FROM phis.sites WHERE id = $1`, [siteId]);
+  await withTransaction(async (client) => {
+    await deletePhiSiteCdnFileRequirements(client, { siteId });
+    await client.query(`DELETE FROM phis.sites WHERE id = $1`, [siteId]);
+  });
 
   siteByKeyCache.delete(site.key);
   siteIdentityCache.delete(siteId);

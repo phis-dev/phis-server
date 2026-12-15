@@ -216,7 +216,7 @@ export const PHI_CORE_JOBS: readonly PhiCoreJob[] = Object.freeze([
   {
     id: "queues.prune",
     schedule: { every: "daily", at: "02:10" },
-    summary: "Forgets sent mails, processed payment receipts and delivered Add-on events past their window.",
+    summary: "Forgets sent mails, processed payment receipts, delivered Add-on events and CDN grants past their window.",
     async run(signal: AbortSignal) {
       await forgetSettledPhisQueueRows(getPool(), { signal });
     },

@@ -1064,8 +1064,8 @@ binding. A profile change does not reinterpret existing Assets.
 
 A CDN here is one bucket of files that are published once and never change, served from a host of their own
 (`cdn.phis.dev`) and never through a serving process: model weights, installers, archives. It is not media.
-There is no Asset and no audience, and every file is public from the moment it is published. A Site has at
-most one CDN, and two Sites never share a bucket.
+There is no Asset and no audience: a file is public from the moment it is published, unless it is published
+Private (below, "Private files"). A Site has at most one CDN, and two Sites never share a bucket.
 
 **The bucket is a Storage Profile** flagged `PhiMediaStorageProfileFlags.Cdn`, set once by
 `phis storage add --cdn`. No Space may write to such a Profile (`storage use` refuses it), Site
@@ -1180,6 +1180,49 @@ catalogue read-only with copies and links alike (`storage`, `os`, `arch`), and, 
 Creating the keys is outside phis. No common storage API makes one, and Garage, MinIO and AWS each have
 their own admin interface for it. The operator creates one key per CDN bucket with read and write rights on
 it, and stores it with `phis secret set`.
+
+### Private files
+
+A file may be Private (`PhisCdnFileFlag.Private`, state bit `PhisCdnFileFlags.Private` = 8): a download only
+people who hold one of its products get -- a beta build, a paid installer, a model pack. Core decides who that
+is; the bytes never pass Core.
+
+- **A bucket of its own.** `phis cdn attach --private-profile <key>` binds a second Cdn Profile as the private
+  bucket (`site_cdns.private_storage_profile_id`) and stores a signing secret (32 random bytes, hex) as the Core
+  secret `site:<site>:core:cdn.signing.<id>` (`signing_secret_reference`). The public `location /` proxies the
+  public bucket only, so `GET /<key>` of a Private file is a 404 by absence, not by a rule a later edit could
+  loosen. A key is unique across both buckets; the row's Private bit says which one holds the bytes.
+- **Publishing.** `phis cdn publish --private --requires a,b` and `cdn-publish:v1` `import`/`put` with
+  `flags: Private, requires` (a link cannot be Private, `link-not-private`). `requires` is 1 to 20 products of
+  the Site, any-of, kept in `site_cdn_file_requirements`; Core refuses an unknown one (`requires-invalid`) and a
+  CDN without a private bucket (`private-not-configured`). The CDN page publishes public files only. The bytes
+  never change and a Private file never becomes public; what it requires is the one thing that can change
+  (`phis cdn access`).
+- **Reading.** `cdn:v1` hides a Private file -- `file` reads null, `files`/`filesPage` leave it out -- unless the
+  read carries `PhisCdnQueryFlag.IncludePrivate`, which needs the manifest's `cdn.private` (`forbidden`
+  otherwise). Read with it, the file answers `url: ""` and its `requires`.
+- **Handing out.** `cdn-deliver:v1.mint({ key, subject?, ttlSeconds?, flags? })` (`src/lib/cdn-deliver.mts`):
+  for the acting user's subject, or another one where the manifest declares `cdn.deliver.onBehalf`, Core checks
+  `requires` against `entitlements:v1` (`Entitled`, grace included) and answers
+  `https://<cdn host>/.p/<key>?e=<unix>&n=<nonce>&s=<signature>`, `s` the base64url MD5 of
+  `"<e><uri><n> <secret>"` (`phisCdnSignedPayload`), `uri` the decoded path. TTL 60 to 3600 s, 300 by default;
+  the CDN host checks the expiry when a request starts, so a running transfer is not cut. An unverified hook
+  is `forbidden`; refusals are `not-configured`, `not-found`, `not-private`, `subject-required`,
+  `not-entitled` (with `requires`) and `on-behalf-refused`. A `fileName` other than the file's own is not built:
+  the host serves the key's name.
+- **Counting.** Every mint is one `site_cdn_grants` row (subject, Add-on, nonce, `Resume`); `cdn:v1.grantCounts`
+  counts those without `Resume`. No address and no signature is stored. `phis cdn grants` lists them; they are
+  forgotten after 13 months (`queues.prune`).
+- **The CDN host.** `phis cdn nginx` adds `location ^~ /.p/` with `secure_link` (403 wrong, 410 expired), the
+  private bucket by `Host`, `private, no-store`, `no-referrer`, the query not passed on, and a private log with
+  the nonce. The secret sits in a file of its own the vhost includes. `--format apache` checks the same scheme
+  with a few lines of Lua (mod_lua), because Apache's expressions hash to hex only. Caddy cannot compute it
+  without a plugin and is refused for a CDN with a private bucket.
+- **Rotating** (`phis cdn rotate-secret`) writes a new secret under a new reference and deletes the old one.
+  Addresses minted before stop verifying once the host reads the new one, and clients mint again.
+- **Removing a Site** deletes its files' requirements first, in the same transaction: the key to the product is
+  immediate (a product a gated file requires is never removed from under it), and the Site's cascade reaches
+  the products before the catalogue.
 
 `phis storage add --create-bucket [--website]` creates the bucket through the S3 API, which is the step for
 endpoints where `CreateBucket` makes a bucket that is known by its name: AWS, MinIO, Ceph. Garage does not.

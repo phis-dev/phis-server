@@ -1319,19 +1319,28 @@ checksum algorithm on the Profile. The Local Provider is not probed.
 A Site's CDN: a bucket of files published once and served from a host of their own. The contract is
 [GROUPS_AND_STORAGE.md](../GROUPS_AND_STORAGE.md#a-sites-cdn).
 
-### `phis cdn attach --site <site key> --profile <profile key> --public-base-url <https://host[/path]>`
+### `phis cdn attach --site <site key> --profile <profile key> --public-base-url <https://host[/path]> [--private-profile <profile key>]`
 
 Binds the Site to a `--cdn` Profile and the address its files are served from (https, no query, no trailing
 slash). Moving an attached CDN to another Profile is refused while it offers files. Afterwards a probe
 object is written, fetched through the public address and removed. A host that does not deliver yet (no DNS
 record, no certificate) is a warning, so the CDN can be attached before its host exists.
 
+`--private-profile` binds a second `--cdn` Profile as the private bucket of Private files
+([GROUPS_AND_STORAGE.md](../GROUPS_AND_STORAGE.md#private-files)) and, where the CDN has none yet, stores a
+signing secret of 32 random bytes as the Core secret `site:<site>:core:cdn.signing.<id>` (never printed). It
+must be another bucket than `--profile`, and the public base URL must be a host's root, because minted addresses
+live under `/.p/` of that host. Attaching again keeps the secret; moving Private files to another private
+bucket is refused. Without the flag an existing private bucket stays. `--json`: `{ ok, action: "cdn.attach",
+site, profile, publicBaseUrl, privateProfile, signsAddresses, secretCreated, delivery }`.
+
 ### `phis cdn detach --site <site key>`
 
 Removes the binding, with the rows of withdrawn files. Refused while a file is offered or an upload is
-open. What the catalogue's copies still hold leaves the Site Space's `used_bytes` with it.
+open. What the catalogue's copies still hold leaves the Site Space's `used_bytes` with it. The signing secret
+of the private side is deleted with it (`secretRemoved` in `--json`).
 
-### `phis cdn publish --site <site key> --name <name> --version <version> --file <path> [--as <file name>] [--content-type <type>] [--os <names>] [--arch <names>]`
+### `phis cdn publish --site <site key> --name <name> --version <version> --file <path> [--as <file name>] [--content-type <type>] [--os <names>] [--arch <names>] [--private --requires <product id>[,<product id>]]`
 
 Uploads one file to `<name>/<version>/<file>` (the file name is `--as`, else the file's own) and records it
 with origin `cli`. It is the operator's road into the CDN pipeline the CDN page and `cdn-publish:v1` share
@@ -1355,29 +1364,57 @@ and JavaScript are refused under any extension or type. The Profile needs a `pub
 `endpoint`), or its Provider offers no direct upload. The operator's publish is not bound by the Site's
 `max_object_bytes`, and its bytes count in the Site Space whether or not they fit the quota.
 
-Progress goes to stderr; the result prints the key, size, SHA-256, platform and public URL.
+`--private` publishes a Private file: its bytes go to the private bucket, it requires one of the products in
+`--requires` (1 to 20 distinct product ids of the Site, any state, comma-separated), its `url` is empty and
+only a minted address reaches it (`cdn-deliver:v1`). A CDN without a private bucket answers
+`private-not-configured`, an unknown or repeated product `requires-invalid`; `--requires` without `--private`
+is refused. A key is unique across both buckets, and a Private file never becomes public: publish the same
+bytes under another key for that.
 
-### `phis cdn list --site <site key> [--name <name>] [--withdrawn]`
+Progress goes to stderr; the result prints the key, size, SHA-256, platform and public URL (for a Private file
+what it requires). `--json`: `{ ok, action: "cdn.publish", site, file, platform, verified }`, `file` as
+`PhisCdnFileV1` with `flags` and `requires`.
+
+### `phis cdn list --site <site key> [--name <name>] [--withdrawn] [--access public|private|all]`
 
 The catalogue, by name and newest first: copies and links, each with its storage (`cdn` or `link`, a link's
 source address below it), origin (`cli`, `upload`, `addon <id>`) and platform. `--withdrawn` includes
-withdrawn and deleted files, marked `WITHDRAWN` or `DELETED`.
+withdrawn and deleted files, marked `WITHDRAWN` or `DELETED`. Private files are marked `PRIVATE` with what
+they require; `--access` narrows to public or Private files (default `all`). `--json` adds `private`,
+`flags`, `requires` and `accessFlags` to each file.
 
 ### `phis cdn withdraw --site <site key> --key <name/version/file> [--delete]`
 
 Takes a file -- a copy or a link -- out of the offer. Its key stays taken and a link already handed out keeps
 working; `--delete` removes a copy's bytes from the bucket as well, gives them back to the Site Space and sets
 `Deleted`. Deleting a link sets `Deleted` and moves no bytes. A cache in front of the host may serve a copy
-until it expires.
+until it expires. A withdrawn Private file is minted for no more; an address minted before works until it
+expires, and `--delete` removes the bytes from the private bucket.
 
 ### `phis cdn check --site <site key> [--adopt]`
 
 Lists the bucket and compares it with the catalogue's copies (links are not checked): objects nobody recorded
 (written with another tool), offered files whose bytes are gone, and sizes that disagree. `--adopt` records the
 unrecorded objects whose keys and types are publishable with origin `cli`, hashing each once, and checks again.
-The result says `ok: false` unless bucket and catalogue agree (`PhisCdnCheckReportFlags.Consistent`).
+The result says `ok: false` unless bucket and catalogue agree (`PhisCdnCheckReportFlags.Consistent`). Where the
+CDN has a private bucket it is checked against the Private files the same way; an object in the wrong bucket is
+named, and nothing in the private bucket is adopted.
 
-### `phis cdn nginx --site <site key> --upstream <origin> [--tls] [--write]`
+### `phis cdn access --site <site key> --key <name/version/file> --requires <product id>[,<product id>]`
+
+Replaces what a Private file requires, whole: the one thing about it that changes after publishing. Same rules
+as `publish --requires`; a public file is refused. `--json`: `{ ok, action: "cdn.access", site, key, before,
+requires }`.
+
+### `phis cdn grants --site <site key> [--key <name/version/file>] [--since <iso instant>] [--limit <1..1000>]`
+
+The addresses Core minted for Private files, newest first (default 100): key, subject, the Add-on that asked,
+nonce, `Resume` flag, minted and expiry instant. No address and no signature is stored; the nonce is what the
+CDN host's private log records. Grants older than 13 months are forgotten by `queues.prune`
+(`phis maintain --task queue-retention`). `--json`: `{ ok, action: "cdn.grants", site, grants: [{ key,
+subject, addonId, nonce, flags, mintedAt, expiresAt }] }`.
+
+### `phis cdn nginx --site <site key> --upstream <origin> [--format nginx|apache|caddy] [--tls] [--secret-file <path>] [--private-host <bucket>] [--write]`
 
 The server block for the CDN's host, which is taken from the public base URL and must have no path. It allows
 GET only, proxies to `--upstream` with the visitor's `Host` (Garage serves the website bucket named after the
@@ -1389,10 +1426,38 @@ redirect. Without `--write` the file is printed; with it, it is written to
 `/etc/nginx/sites-available/<host>.conf`, linked, checked with `nginx -t` and reloaded. It is not recorded in
 `phis-proxy.json`, so `phis stage remove` leaves it.
 
-### `phis cdn tls --site <site key> --upstream <origin> [--email <email>]`
+Where the CDN has a private bucket, the file also serves `location ^~ /.p/`: nginx `secure_link` checks the
+minted address (`s` = base64url MD5 of `"<e><uri><n> <secret>"`, `phisCdnSignedPayload`), answers `403` for a
+missing or wrong signature and `410` for an expired one, and proxies to the private bucket by `Host`
+`--private-host` (default: the private Profile's `bucket`), GET only, `Cache-Control: private, no-store`,
+`Referrer-Policy: no-referrer`, attachment, the query not passed on. Its log
+`/var/log/nginx/<host>.private.log` records the nonce, never the signature. The secret is read from an
+`include` of its own, `/etc/nginx/phis-cdn/<host>.secret.conf` (a `map` in the http context), never from the
+printed file: `--write` writes it (0640, group `www-data` when run as root), and `--secret-file <path>` writes
+it to another path, which the printed file then includes.
+
+`--format apache` prints the same host as Apache virtual hosts (`a2enmod proxy proxy_http headers` and, for a
+private bucket, `lua`; `ssl` with `--tls`). Apache has no `secure_link` and its expressions hash to hex only,
+so `/.p/` is checked by a `LuaHookAccessChecker` whose Lua (`/etc/apache2/phis-cdn/<host>.lua`) is printed
+after the vhost; it reads the secret per request from `/etc/apache2/phis-cdn/<host>.secret` (`--secret-file`
+writes it). `--format caddy` prints a Caddyfile site block for a CDN without a private bucket; with one it is
+refused, because Caddy cannot compute the scheme's MD5 without a plugin -- use nginx (also on Windows) or Apache
+there. `--write` writes nginx only. `--json`: `{ ok, action: "cdn.nginx", format, site, host, private:
+{ bucketHost, secretFile, luaFile } | null, secretFile: { path, group } | null, companions: [{ path, content }],
+content, written }`.
+
+### `phis cdn tls --site <site key> --upstream <origin> [--email <email>] [--secret-file <path>] [--private-host <bucket>]`
 
 `phis cdn nginx --write` for the plain host, a certificate with `certbot certonly --webroot`, then the HTTPS
-file. DNS must point here first.
+file. DNS must point here first. With a private bucket the secret file is written first.
+
+### `phis cdn rotate-secret --site <site key> [--format nginx|apache] [--secret-file <path>] [--write]`
+
+A new signing secret under a new reference; the old one is deleted. Core signs with the new one at once, the CDN
+host once it reads the new file: `--secret-file` writes it there in the format's syntax, `--write` writes nginx's
+default file and runs `nginx -t` and a reload. Addresses minted before stop verifying (`403`) and clients mint
+again; one lives an hour at most. Apache's Lua reads the file per request and needs no reload. `--json`:
+`{ ok, action: "cdn.rotate-secret", site, host, reference, previousRemoved, secretFile, reloaded, note }`.
 
 ## api
 
@@ -1400,7 +1465,7 @@ The API host of a Site: one name per Site (for example `api.example.com` for Sit
 dynamic public endpoints are reachable, apart from the CDN's host, which stays a pure file host. Both commands
 are modelled on `phis cdn nginx` and `phis cdn tls`.
 
-### `phis api nginx --site <site key> --host <api host> --upstream <site origin> [--core <core origin>] [--tls] [--write]`
+### `phis api nginx --site <site key> --host <api host> --upstream <site origin> [--core <core origin>] [--format nginx|apache] [--tls] [--write]`
 
 The server block for `--host`. It publishes an allowlist and answers `404` for every other path:
 `/api/hooks/` and `/api/addons/` go to `--upstream`, the Site's own origin (Core resolves the Site from the
@@ -1412,6 +1477,11 @@ responses set their own headers. Request bodies are capped at 1 MiB. Port 80 ans
 `/var/www/phis-acme`; `--tls` adds the 443 host with the Let's Encrypt paths and turns port 80 into a redirect.
 Without `--write` the file is printed; with it, it is written to `/etc/nginx/sites-available/<host>.conf`,
 linked, checked with `nginx -t` and reloaded. It is not recorded in `phis-proxy.json`.
+
+`--format apache` prints the same allowlist as Apache virtual hosts (`a2enmod proxy proxy_http headers alias`,
+`ssl` with `--tls`): `ProxyPass` for the two doors, `ProxyPassMatch` for the two exact mirror paths, the same
+headers unset per door, `LimitRequestBody 1048576`, and `RedirectMatch 404` for every other path. `--write` writes
+nginx only. `--json`: `{ ok, action: "api.nginx", format, site, host, content, written }`.
 
 ### `phis api tls --site <site key> --host <api host> --upstream <site origin> [--core <core origin>] [--email <email>]`
 

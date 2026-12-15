@@ -42,6 +42,7 @@ import { getPhisAddonInstalledManifest } from "./installed.ts";
 import { findPhisSecretKind } from "@/lib/secrets/instances";
 import { buildPhisAddonSettingsCapability } from "./settings-capability.ts";
 import { buildPhisAddonCdnCapability } from "./cdn-capability.ts";
+import { buildPhisAddonCdnDeliverCapability } from "./cdn-deliver-capability.ts";
 import { buildPhisAddonCdnPublishCapability } from "./cdn-publish-capability.ts";
 import { buildPhisAddonMediaCapability } from "./media-capability.ts";
 import { buildPhisAddonMediaReleaseCapability } from "./media-release-capability.ts";
@@ -468,6 +469,17 @@ export function buildPhisAddonCapabilities(input: {
   if (required.includes(PHIS_CORE_CAPABILITIES.cdn)) {
     // Read-only and the Site's own; nothing in it depends on who is asking.
     capabilities.cdn = buildPhisAddonCdnCapability({ siteId, addonId: input.manifest.addonId, readsPrivate: input.manifest.cdn?.private !== undefined });
+  }
+  if (required.includes(PHIS_CORE_CAPABILITIES.cdnDeliver)) {
+    // Bound to the acting user, whose subject a mint names unless the Add-on declared minting on behalf of another.
+    capabilities.cdnDeliver = buildPhisAddonCdnDeliverCapability({
+      addonId: input.manifest.addonId,
+      siteId,
+      siteKey: input.siteKey ?? null,
+      actorUserId: input.actorUserId,
+      onBehalf: input.manifest.cdn?.deliver?.onBehalf !== undefined,
+      unauthenticated: input.unauthenticated === true && input.systemAuthority !== true,
+    });
   }
   if (required.includes(PHIS_CORE_CAPABILITIES.media)) {
     // Bound to the Site and to the Add-on, whose own Add-on Space is in reach beside the Site's.

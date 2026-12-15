@@ -261,6 +261,12 @@ export async function findEnabledMemberOfEntitlementSubject(db: DbQueryable, sit
   return rows[0]?.user_id ?? null;
 }
 
+/** A user's subject reference on a Site, read without issuing one; null for a user who never had one. */
+export async function findEntitlementSubjectReferenceOfUser(db: DbQueryable, siteId: number, userId: number): Promise<PhisEntitlementSubject | null> {
+  const { rows } = await db.query<{ reference: string }>(`SELECT reference FROM phis.entitlement_subjects WHERE site_id = $1 AND user_id = $2`, [siteId, userId]);
+  return rows[0]?.reference ?? null;
+}
+
 /** A user's subject row on a Site, read without issuing one; null for a user who never had one. */
 export async function findEntitlementSubjectIdOfUser(db: DbQueryable, siteId: number, userId: number): Promise<number | null> {
   const { rows } = await db.query<{ id: number }>(`SELECT id FROM phis.entitlement_subjects WHERE site_id = $1 AND user_id = $2`, [siteId, userId]);

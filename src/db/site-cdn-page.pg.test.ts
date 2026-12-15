@@ -9,7 +9,7 @@ import { closePhiTestPool, createPhiTestSite, dropPhiTestSites, requirePhiTestDa
 /**
  * `cdn:v1` `filesPage` against PostgreSQL: the whole catalogue a page at a time, in `files`' order, with no
  * row skipped or repeated at a page boundary -- also where rows share a name and a publication instant down
- * to the microsecond -- and nothing withdrawn. Every file answers `flags: 0`: Core marks nothing Private.
+ * to the microsecond -- and nothing withdrawn. Every file here is public and answers `flags: 0`.
  */
 
 const sha = (value: string) => createHash("sha256").update(value).digest("hex");

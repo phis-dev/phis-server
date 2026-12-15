@@ -1,0 +1,290 @@
+// Vitest Snapshot v1, https://vitest.dev/guide/snapshot.html
+
+exports[`the API host's Apache file > passes the same doors as the nginx file, strips the same headers and answers 404 for the rest 1`] = `
+"# The API host of the phis Site acme, written by phis api nginx --format apache. Written whole each time: change the flags, not the file.
+# Modules: a2enmod proxy proxy_http headers alias ssl
+
+<VirtualHost *:80>
+  ServerName api.example.com
+
+  # certbot's webroot challenge (\`phis api tls\`), answered here rather than by phis.
+  Alias /.well-known/acme-challenge/ /var/www/phis-acme/.well-known/acme-challenge/
+  <Directory /var/www/phis-acme/.well-known/acme-challenge/>
+    Require all granted
+  </Directory>
+
+  # Everything but the challenge goes to HTTPS.
+  RedirectMatch permanent "^/(?!\\.well-known/acme-challenge/)(.*)$" "https://api.example.com/$1"
+</VirtualHost>
+
+<VirtualHost *:443>
+  ServerName api.example.com
+
+  SSLEngine on
+  SSLCertificateFile /etc/letsencrypt/live/api.example.com/fullchain.pem
+  SSLCertificateKeyFile /etc/letsencrypt/live/api.example.com/privkey.pem
+
+  Header always set Strict-Transport-Security "max-age=31536000; includeSubDomains"
+  ProxyRequests Off
+  ProxyPreserveHost On
+  LimitRequestBody 1048576
+  RequestHeader set X-Real-IP "%{REMOTE_ADDR}s"
+  RequestHeader set X-Forwarded-Proto "https"
+  # mod_proxy_http adds X-Forwarded-For and X-Forwarded-Host itself.
+
+  ProxyPass /.well-known/acme-challenge/ !
+  ProxyPass /api/hooks/ http://127.0.0.1:3000/api/hooks/ connectiontimeout=5 timeout=60
+  ProxyPass /api/addons/ http://127.0.0.1:3000/api/addons/ connectiontimeout=5 timeout=60
+  # A cold translation batch waits on a provider that takes one request at a time.
+  ProxyPassMatch "^/api/v1/tr$" http://127.0.0.1:5301/api/v1/tr connectiontimeout=5 timeout=3600
+  ProxyPassMatch "^/api/v1/locales$" http://127.0.0.1:5301/api/v1/locales connectiontimeout=5 timeout=3600
+
+  # The Site's proxy sets the Site key and the token itself; nothing a caller sends under these names
+  # may reach it, and a caller's own credentials are no business of a public endpoint.
+  <LocationMatch "^/api/(hooks|addons)/">
+    RequestHeader unset Authorization
+    RequestHeader unset x-phis-site-key
+    RequestHeader unset x-phis-token
+    RequestHeader unset x-phis-internal-token
+    RequestHeader unset x-phis-actions-key
+    RequestHeader unset x-phis-user
+  </LocationMatch>
+  # The mirror's own credential: a mirror client sends the published read token in x-phis-token.
+  <LocationMatch "^/api/v1/(tr|locales)$">
+    RequestHeader unset Authorization
+    RequestHeader unset x-phis-site-key
+    RequestHeader unset x-phis-internal-token
+    RequestHeader unset x-phis-actions-key
+    RequestHeader unset x-phis-user
+  </LocationMatch>
+
+  # Everything else is not published here.
+  RedirectMatch 404 "^/(?!api/hooks/|api/addons/|api/v1/tr$|api/v1/locales$|\\.well-known/acme-challenge/)"
+</VirtualHost>
+"
+`;
+
+exports[`the CDN host's files > apache: the same vhost, the Lua check on /.p/ and the Lua beside it 1`] = `
+"# The CDN of a phis Site, written by phis cdn nginx --format apache. Written whole each time: change the flags, not the file.
+# Modules: a2enmod proxy proxy_http headers lua ssl
+# The private side needs /etc/apache2/phis-cdn/cdn.example.com.lua (printed beside this file) and its secret in /etc/apache2/phis-cdn/cdn.example.com.secret.
+
+<VirtualHost *:80>
+  ServerName cdn.example.com
+
+  # certbot's webroot challenge (\`phis cdn tls\`), answered here rather than by phis.
+  Alias /.well-known/acme-challenge/ /var/www/phis-acme/.well-known/acme-challenge/
+  <Directory /var/www/phis-acme/.well-known/acme-challenge/>
+    Require all granted
+  </Directory>
+
+  # Everything but the challenge goes to HTTPS.
+  RedirectMatch permanent "^/(?!\\.well-known/acme-challenge/)(.*)$" "https://cdn.example.com/$1"
+</VirtualHost>
+
+<VirtualHost *:443>
+  ServerName cdn.example.com
+
+  SSLEngine on
+  SSLCertificateFile /etc/letsencrypt/live/cdn.example.com/fullchain.pem
+  SSLCertificateKeyFile /etc/letsencrypt/live/cdn.example.com/privkey.pem
+
+  ProxyRequests Off
+  # Garage serves the bucket named after the host it is asked for.
+  ProxyPreserveHost On
+  ProxyPass /.well-known/acme-challenge/ !
+  ProxyPass /.p/ http://127.0.0.1:3902/
+  ProxyPass / http://127.0.0.1:3902/
+
+  <Location "/">
+    <LimitExcept GET>
+      Require all denied
+    </LimitExcept>
+    # A key is written once, so its bytes never change; an answer without them may change.
+    Header unset Cache-Control
+    Header always set Cache-Control "public, max-age=31536000, immutable" "expr=%{REQUEST_STATUS} in {'200', '206', '304'}"
+    Header always set Cache-Control "no-store" "expr=!(%{REQUEST_STATUS} in {'200', '206', '304'})"
+    # Downloaded, never rendered: a <video> or <img> still plays, a navigation saves the file.
+    Header unset Content-Disposition
+    Header always set Content-Disposition "attachment"
+    Header always set X-Content-Type-Options "nosniff"
+    Header always set Strict-Transport-Security "max-age=31536000; includeSubDomains"
+  </Location>
+
+  # A Private file: only a minted address (cdn-deliver:v1) reaches the private bucket.
+  <Location "/.p/">
+    LuaHookAccessChecker /etc/apache2/phis-cdn/cdn.example.com.lua phis_cdn_check early
+    RequestHeader set Host "private.cdn.example.com"
+    Header always set Cache-Control "private, no-store"
+    Header always set Referrer-Policy "no-referrer"
+  </Location>
+
+  # The nonce is logged, never the signature: served bytes are reconciled with Core's grants.
+  SetEnvIf Request_URI "^/\\.p/" phis_cdn_private
+  LogFormat "%h %t \\"%m %U\\" n=%{phis_cdn_nonce}n %>s %B" phis_cdn_private_cdn_example_com
+  CustomLog \${APACHE_LOG_DIR}/cdn.example.com.private.log phis_cdn_private_cdn_example_com env=phis_cdn_private
+  CustomLog \${APACHE_LOG_DIR}/cdn.example.com.access.log combined env=!phis_cdn_private
+</VirtualHost>
+"
+`;
+
+exports[`the CDN host's files > apache: the same vhost, the Lua check on /.p/ and the Lua beside it 2`] = `
+"-- The check of a minted address on the CDN cdn.example.com, written by phis cdn nginx --format apache.
+-- Written whole each time. The secret is not in this file: it is read from /etc/apache2/phis-cdn/cdn.example.com.secret.
+-- Scheme (phisCdnSignedPayload in @phis/contracts): s = base64url(md5(e .. uri .. n .. " " .. secret)).
+
+local SECRET_FILE = "/etc/apache2/phis-cdn/cdn.example.com.secret"
+
+function phis_cdn_check(r)
+  local args = r:parseargs()
+  local e, n, s = args["e"], args["n"], args["s"]
+  if type(e) ~= "string" or type(n) ~= "string" or type(s) ~= "string" or not e:match("^%d+$") then
+    return 403
+  end
+  -- The private log carries the nonce, never the signature (LogFormat %{phis_cdn_nonce}n).
+  r.notes["phis_cdn_nonce"] = n
+  local file = io.open(SECRET_FILE, "r")
+  if not file then
+    r:err("phis cdn: cannot read " .. SECRET_FILE)
+    return 500
+  end
+  local secret = file:read("*l")
+  file:close()
+  local hex = r:md5(e .. r.uri .. n .. " " .. secret)
+  local raw = hex:gsub("%x%x", function(pair) return string.char(tonumber(pair, 16)) end)
+  local signature = r:base64_encode(raw):gsub("%+", "-"):gsub("/", "_"):gsub("=", "")
+  if signature ~= s then
+    return 403
+  end
+  if tonumber(e) < os.time() then
+    return 410
+  end
+  -- The signature does not travel on to the storage.
+  r.args = ""
+  return apache2.DECLINED
+end
+"
+`;
+
+exports[`the CDN host's files > caddy: the public bucket only, and a private one refused with the way out 1`] = `
+"# The CDN of a phis Site, written by phis cdn nginx --format caddy. Written whole each time: change the flags, not the file.
+# A Caddyfile site block. Caddy obtains and renews the certificate itself and redirects port 80 to HTTPS.
+cdn.example.com {
+	@write not method GET HEAD
+	respond @write 403
+
+	reverse_proxy 127.0.0.1:3902 {
+		# Garage serves the bucket named after the host it is asked for.
+		header_up Host {host}
+		# A key is written once, so its bytes never change; an answer without them may change.
+		@stored status 200 206 304
+		handle_response @stored {
+			copy_response_headers {
+				exclude Cache-Control Content-Disposition
+			}
+			header Cache-Control "public, max-age=31536000, immutable"
+			copy_response
+		}
+		handle_response {
+			copy_response_headers {
+				exclude Cache-Control Content-Disposition
+			}
+			header Cache-Control "no-store"
+			copy_response
+		}
+	}
+
+	# Downloaded, never rendered: a <video> or <img> still plays, a navigation saves the file.
+	header {
+		Content-Disposition "attachment"
+		X-Content-Type-Options "nosniff"
+		Strict-Transport-Security "max-age=31536000; includeSubDomains"
+	}
+}
+"
+`;
+
+exports[`the CDN host's files > nginx: checks /.p/ with secure_link before the private bucket, logs the nonce and never prints the secret 1`] = `
+"# The CDN of a phis Site, written by phis cdn nginx. Written whole each time: change the flags, not the file.
+
+# The signing secret of the private side, in a file of its own (phis cdn nginx --write, or --secret-file).
+include /etc/nginx/phis-cdn/cdn.example.com.secret.conf;
+
+log_format phis_cdn_private_cdn_example_com '$remote_addr [$time_local] "$request_method $uri" n=$phis_cdn_nonce_cdn_example_com $status $body_bytes_sent';
+
+# Only a file is cached for good. A 404 must not outlive the publish that ends it.
+map $status $phis_cdn_cache_cdn_example_com {
+    200 "public, max-age=31536000, immutable";
+    206 "public, max-age=31536000, immutable";
+    304 "public, max-age=31536000, immutable";
+    default "no-store";
+}
+
+server {
+    listen 80;
+    listen [::]:80;
+    server_name cdn.example.com;
+
+    location /.well-known/acme-challenge/ {
+        root /var/www/phis-acme;
+    }
+
+    location / {
+        return 301 https://$host$request_uri;
+    }
+}
+
+server {
+    listen 443 ssl;
+    listen [::]:443 ssl;
+    server_name cdn.example.com;
+
+    ssl_certificate /etc/letsencrypt/live/cdn.example.com/fullchain.pem;
+    ssl_certificate_key /etc/letsencrypt/live/cdn.example.com/privkey.pem;
+
+    location / {
+        limit_except GET { deny all; }
+        proxy_pass http://127.0.0.1:3902;
+        proxy_http_version 1.1;
+        # Garage serves the bucket named after the host it is asked for.
+        proxy_set_header Host $host;
+        proxy_buffering off;
+        proxy_hide_header Cache-Control;
+        proxy_hide_header Content-Disposition;
+        # A key is written once, so its bytes never change; an answer without them may change.
+        add_header Cache-Control $phis_cdn_cache_cdn_example_com always;
+        # Downloaded, never rendered: a <video> or <img> still plays, a navigation saves the file.
+        add_header Content-Disposition "attachment" always;
+        add_header X-Content-Type-Options "nosniff" always;
+        add_header Strict-Transport-Security "max-age=31536000; includeSubDomains" always;
+    }
+
+    # A Private file: only a minted address (cdn-deliver:v1) reaches the private bucket. The signature is
+    # base64url(md5("<e><uri><n> <secret>")), uri the decoded path (phisCdnSignedPayload in @phis/contracts).
+    location ^~ /.p/ {
+        limit_except GET { deny all; }
+        secure_link $arg_s,$arg_e;
+        secure_link_md5 "$arg_e$uri$arg_n $phis_cdn_secret_cdn_example_com";
+        # The nonce is logged, never the signature: served bytes are reconciled with Core's grants.
+        set $phis_cdn_nonce_cdn_example_com $arg_n;
+        # No signature or a wrong one: 403. Signed but expired: 410, and the client mints again.
+        if ($secure_link = "") { return 403; }
+        if ($secure_link = "0") { return 410; }
+        # Nor does the signature travel on to the storage.
+        set $args "";
+        access_log /var/log/nginx/cdn.example.com.private.log phis_cdn_private_cdn_example_com;
+        proxy_pass http://127.0.0.1:3902/;
+        proxy_http_version 1.1;
+        proxy_set_header Host private.cdn.example.com;
+        proxy_buffering off;
+        proxy_hide_header Cache-Control;
+        proxy_hide_header Content-Disposition;
+        add_header Cache-Control "private, no-store" always;
+        add_header Content-Disposition "attachment" always;
+        add_header X-Content-Type-Options "nosniff" always;
+        add_header Referrer-Policy "no-referrer" always;
+        add_header Strict-Transport-Security "max-age=31536000; includeSubDomains" always;
+    }
+}
+"
+`;

@@ -1,5 +1,6 @@
 import type { Pool } from "pg";
 
+import { renderApacheAcmeChallenge, renderApacheHttpsRedirect, renderApacheSslLines } from "../lib/proxy-tls-blocks.ts";
 import { obtainPhiCertificate, readPhiStagePorts } from "./proxy.mts";
 import { NGINX_ACME_WEBROOT, optional, readUpstream, requireSite, writeNginx, type FlagMap } from "./cdn.mts";
 
@@ -112,6 +113,81 @@ export function renderPhisApiNginxConfig(input: { site: string; host: string; up
   return `${lines.join("\n")}\n`;
 }
 
+/** The headers the Site's doors never pass on (as the nginx file sets them empty); the mirror's doors keep `x-phis-token`. */
+const API_STRIPPED_HEADERS = ["Authorization", "x-phis-site-key", "x-phis-token", "x-phis-internal-token", "x-phis-actions-key", "x-phis-user"];
+
+/** The modules the Apache file of an API host needs, in the order `a2enmod` takes them. */
+export function requiredPhisApiApacheModules(tls: boolean) {
+  return ["proxy", "proxy_http", "headers", "alias", ...(tls ? ["ssl"] : [])];
+}
+
+/**
+ * The virtual hosts of an API host for Apache: the allowlist of the nginx file -- the Site's two doors and
+ * the mirror's two exact paths to Core -- and 404 for everything else, the same headers stripped.
+ */
+export function renderPhisApiApacheConfig(input: { site: string; host: string; upstream: string; core: string; tls: boolean }) {
+  const unset = (headers: readonly string[]) => headers.map((header) => `    RequestHeader unset ${header}`).join("\n");
+  const doors = `  ProxyRequests Off
+  ProxyPreserveHost On
+  LimitRequestBody 1048576
+  RequestHeader set X-Real-IP "%{REMOTE_ADDR}s"
+  RequestHeader set X-Forwarded-Proto "${input.tls ? "https" : "http"}"
+  # mod_proxy_http adds X-Forwarded-For and X-Forwarded-Host itself.
+
+  ProxyPass /.well-known/acme-challenge/ !
+  ProxyPass /api/hooks/ ${input.upstream}/api/hooks/ connectiontimeout=5 timeout=60
+  ProxyPass /api/addons/ ${input.upstream}/api/addons/ connectiontimeout=5 timeout=60
+  # A cold translation batch waits on a provider that takes one request at a time.
+  ProxyPassMatch "^/api/v1/tr$" ${input.core}/api/v1/tr connectiontimeout=5 timeout=3600
+  ProxyPassMatch "^/api/v1/locales$" ${input.core}/api/v1/locales connectiontimeout=5 timeout=3600
+
+  # The Site's proxy sets the Site key and the token itself; nothing a caller sends under these names
+  # may reach it, and a caller's own credentials are no business of a public endpoint.
+  <LocationMatch "^/api/(hooks|addons)/">
+${unset(API_STRIPPED_HEADERS)}
+  </LocationMatch>
+  # The mirror's own credential: a mirror client sends the published read token in x-phis-token.
+  <LocationMatch "^/api/v1/(tr|locales)$">
+${unset(API_STRIPPED_HEADERS.filter((header) => header !== "x-phis-token"))}
+  </LocationMatch>
+
+  # Everything else is not published here.
+  RedirectMatch 404 "^/(?!api/hooks/|api/addons/|api/v1/tr$|api/v1/locales$|\\.well-known/acme-challenge/)"`;
+  const head = `# The API host of the phis Site ${input.site}, written by phis api nginx --format apache. Written whole each time: change the flags, not the file.
+# Modules: a2enmod ${requiredPhisApiApacheModules(input.tls).join(" ")}
+`;
+  const challenge = renderApacheAcmeChallenge("phis api tls");
+  if (!input.tls) {
+    return `${head}
+<VirtualHost *:80>
+  ServerName ${input.host}
+
+${challenge}
+
+${doors}
+</VirtualHost>
+`;
+  }
+  return `${head}
+<VirtualHost *:80>
+  ServerName ${input.host}
+
+${challenge}
+
+${renderApacheHttpsRedirect(input.host)}
+</VirtualHost>
+
+<VirtualHost *:443>
+  ServerName ${input.host}
+
+${renderApacheSslLines(input.host)}
+
+  Header always set Strict-Transport-Security "max-age=31536000; includeSubDomains"
+${doors}
+</VirtualHost>
+`;
+}
+
 async function readApiInput(deps: PhisApiCommandDeps, flags: FlagMap) {
   const site = await requireSite(deps.pool, flags);
   return {
@@ -122,12 +198,17 @@ async function readApiInput(deps: PhisApiCommandDeps, flags: FlagMap) {
   };
 }
 
-/** `phis api nginx`: prints the host's file, or with `--write` puts it in place and reloads. */
+/** `phis api nginx [--format nginx|apache]`: prints the host's file, or with `--write` (nginx) puts it in place and reloads. */
 export async function configureApiNginx(deps: PhisApiCommandDeps, flags: FlagMap) {
+  const format = optional(flags, "format") ?? "nginx";
+  if (format !== "nginx" && format !== "apache") throw new Error(`--format "${format}" is not one of: nginx, apache.`);
   const input = await readApiInput(deps, flags);
-  const content = renderPhisApiNginxConfig({ ...input, tls: flags.get("tls") === true });
-  if (flags.get("write") !== true) return { ok: true, action: "api.nginx" as const, site: input.site, host: input.host, written: null, content };
-  return { ok: true, action: "api.nginx" as const, site: input.site, host: input.host, written: writeNginx(input.host, content), content };
+  const tls = flags.get("tls") === true;
+  const content = format === "apache" ? renderPhisApiApacheConfig({ ...input, tls }) : renderPhisApiNginxConfig({ ...input, tls });
+  const base = { ok: true, action: "api.nginx" as const, format, site: input.site, host: input.host, content };
+  if (flags.get("write") !== true) return { ...base, written: null };
+  if (format !== "nginx") throw new Error("--write writes nginx on this host; place the Apache file yourself (leave out --write).");
+  return { ...base, written: writeNginx(input.host, content) };
 }
 
 /** `phis api tls`: the plain file, a certificate over its challenge, then the HTTPS file. */

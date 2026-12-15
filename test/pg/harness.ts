@@ -272,6 +272,13 @@ async function dropPhiTestMediaFiles(): Promise<void> {
  */
 export async function dropPhiTestSites(): Promise<number> {
   const pool = await requirePhiTestDatabase();
+  // As `deletePhiSiteCdnFileRequirements` does before a Site is removed: these rows hold their products.
+  await pool.query(
+    `DELETE FROM phis.site_cdn_file_requirements r
+      USING phis.site_cdn_files f JOIN phis.sites s ON s.id = f.site_id
+      WHERE r.file_id = f.id AND s.key LIKE $1`,
+    [`${PHI_TEST_SITE_KEY_PREFIX}%`],
+  );
   const { rowCount } = await pool.query(
     `DELETE FROM phis.sites WHERE key LIKE $1`,
     [`${PHI_TEST_SITE_KEY_PREFIX}%`],

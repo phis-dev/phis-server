@@ -3610,7 +3610,9 @@ CREATE TABLE IF NOT EXISTS phis.products (
 -- which a person must hold (any-of), 1 to `PHIS_CDN_REQUIRES_MAX` rows per Private file, none for a public
 -- one, products of the file's own Site -- the publish pipeline keeps that,
 -- since a CHECK cannot count rows. NO ACTION towards the product: a product a gated file requires is not
--- removed from under it, and removing the Site removes both in one statement.
+-- removed from under it. The key is immediate, and the Site's cascade reaches the products before it
+-- reaches these rows, so removing a Site deletes them first in the same transaction
+-- (`deletePhiSiteCdnFileRequirements`).
 CREATE TABLE IF NOT EXISTS phis.site_cdn_file_requirements (
   file_id BIGINT NOT NULL REFERENCES phis.site_cdn_files(id) ON DELETE CASCADE,
   product_id INT NOT NULL REFERENCES phis.products(id),

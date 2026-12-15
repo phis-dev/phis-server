@@ -19,6 +19,7 @@ export const dynamic = "force-dynamic";
 const STATES = ["offered", "withdrawn", "deleted", "all"] as const;
 const SORTS = ["publishedAt", "name"] as const;
 const DIRS = ["desc", "asc"] as const;
+const ACCESS = ["public", "private", "all"] as const;
 
 function pick<T extends string>(value: string | null, allowed: readonly T[], fallback: T): T | null {
   if (value === null || value === "") return fallback;
@@ -39,11 +40,12 @@ function readListQuery(params: URLSearchParams): SiteCdnAdminListQuery | null {
   const state = pick(params.get("state"), STATES, "offered");
   const sort = pick(params.get("sort"), SORTS, "publishedAt");
   const dir = pick(params.get("dir"), DIRS, "desc");
+  const access = pick(params.get("access"), ACCESS, "all");
   const page = readCount(params.get("page"), 1, 1_000_000);
   const pageSize = readCount(params.get("pageSize"), PHIS_CDN_ADMIN_PAGE_SIZE_DEFAULT, PHIS_CDN_ADMIN_PAGE_SIZE_MAX);
-  if (!state || !sort || !dir || page === null || pageSize === null) return null;
+  if (!state || !sort || !dir || !access || page === null || pageSize === null) return null;
   if ((q && q.length > 200) || (name && name.length > 200)) return null;
-  return { q, name, state, sort, dir, page, pageSize };
+  return { q, name, state, access, sort, dir, page, pageSize };
 }
 
 /**
@@ -55,22 +57,25 @@ export async function GET(request: NextRequest) {
   if (error) return error;
   const query = readListQuery(request.nextUrl.searchParams);
   if (!query) {
-    return nextCdnError("invalid_query", "q, name, state, sort, dir, page or pageSize is not one this list takes.", 400);
+    return nextCdnError("invalid_query", "q, name, state, access, sort, dir, page or pageSize is not one this list takes.", 400);
   }
   const pool = getPool();
   const cdn = await readSiteCdn(pool, context.site.id);
   if (!cdn) {
     return NextResponse.json({ cdn: null, files: [], total: 0, page: query.page, pageSize: query.pageSize } satisfies PhisCdnAdminListV1);
   }
-  const [profile, listed] = await Promise.all([
+  const [profile, privateProfile, listed] = await Promise.all([
     readSiteCdnProfile(pool, context.site.id, { id: cdn.storageProfileId }),
+    cdn.privateStorageProfileId === null ? null : readSiteCdnProfile(pool, context.site.id, { id: cdn.privateStorageProfileId }),
     listSiteCdnFilesForAdmin(pool, context.site.id, query),
   ]);
   return NextResponse.json({
     cdn: {
       publicBaseUrl: cdn.publicBaseUrl,
       profileKey: profile?.key ?? "",
-      flags: profile && phisCdnVerifiesSha256(profile) ? PhisCdnAdminFlags.VerifiesSha256 : 0,
+      flags: (profile && phisCdnVerifiesSha256(profile) ? PhisCdnAdminFlags.VerifiesSha256 : 0)
+        | (privateProfile && cdn.signingSecretReference ? PhisCdnAdminFlags.SignsAddresses : 0),
+      privateProfileKey: privateProfile?.key ?? null,
     },
     files: listed.rows.map((row) => presentPhisCdnAdminFile(row, cdn.publicBaseUrl)),
     total: listed.total,

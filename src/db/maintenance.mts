@@ -403,6 +403,9 @@ type PhiRetentionTarget = {
   order: string;
 };
 
+/** How long a minted address of a Private CDN file is kept on record (`site_cdn_grants`): 13 months. */
+export const PHI_CDN_GRANT_RETENTION_DAYS = 396;
+
 const PHI_RETENTION_TARGETS: readonly PhiRetentionTarget[] = [
   {
     table: "notification_outbox",
@@ -424,6 +427,14 @@ const PHI_RETENTION_TARGETS: readonly PhiRetentionTarget[] = [
     key: "id",
     expired: "delivered_at IS NOT NULL AND delivered_at < NOW() - make_interval(days => $1::int)",
     order: "delivered_at",
+  },
+  {
+    // Core's record of minted addresses for Private CDN files: a year of statistics and a month to compare.
+    table: "site_cdn_grants",
+    days: PHI_CDN_GRANT_RETENTION_DAYS,
+    key: "id",
+    expired: "minted_at < NOW() - make_interval(days => $1::int)",
+    order: "minted_at",
   },
 ];
 

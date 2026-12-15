@@ -1,9 +1,9 @@
 import "server-only";
 
-import { PHIS_CDN_FILES_PAGE_MAX, type PhisCdnCapabilityV1, type PhisCdnErrorCode, type PhisCdnFileV1 } from "./contract.ts";
+import { PHIS_CDN_FILES_PAGE_MAX, PHIS_CDN_QUERY_FLAG_MASK, PhisCdnQueryFlag, type PhisCdnCapabilityV1, type PhisCdnErrorCode, type PhisCdnFileV1 } from "./contract.ts";
 import { countSiteCdnGrants, listSiteCdnFiles, listSiteCdnFilesPage, readSiteCdn, readSiteCdnFile, type SiteCdnFilesPagePosition } from "@/db/site-cdn.mts";
 import { getPool } from "@/lib/db";
-import { PHIS_CDN_LIST_LIMIT, presentPhisCdnFile } from "@/lib/cdn-core";
+import { isPhisCdnFilePrivate, PHIS_CDN_LIST_LIMIT, presentPhisCdnFile } from "@/lib/cdn-core";
 
 /**
  * `cdn:v1`: the Site's CDN catalogue, read-only.
@@ -13,10 +13,11 @@ import { PHIS_CDN_LIST_LIMIT, presentPhisCdnFile } from "@/lib/cdn-core";
  * them apart, and a link's `url` is its source's address. Writing is `cdn-publish:v1`, a capability of its
  * own (`cdn-publish-capability.ts`), so reading the catalogue is not publishing under the Site's name.
  *
- * Everything it lists is public: the publish pipeline sets `PhisCdnFileFlag.Private` on no file yet (the
- * schema holds the bit and the requirements from release 0.14 on; minting follows as a patch), so every
- * file answers `flags: 0`. `grantCounts` reads Core's own count of mints in `site_cdn_grants`, and needs
- * the manifest's `cdn.private`.
+ * A Private file (`PhisCdnFileFlag.Private`) is read only with `PhisCdnQueryFlag.IncludePrivate`, which needs
+ * the manifest's `cdn.private` (`forbidden` otherwise); without it the file reads as null and is not listed,
+ * whoever asks. Read with it, a Private file answers `url: ""` and its `requires`: its bytes are reached only
+ * through a minted address (`cdn-deliver:v1`). `grantCounts` reads Core's own count of mints in
+ * `site_cdn_grants`, and needs `cdn.private` as well.
  */
 
 /** `filesPage`'s default page; `PHIS_CDN_FILES_PAGE_MAX` is its ceiling and `files`'. */
@@ -62,31 +63,48 @@ export function buildPhisAddonCdnCapability(input: {
 }): PhisCdnCapabilityV1 {
   const { siteId } = input;
 
+  /** Whether a read takes Private files: `IncludePrivate`, declared; a bit nothing names or an undeclared ask throws. */
+  const includesPrivate = (flags: unknown, call: string) => {
+    if (flags === undefined) return false;
+    if (typeof flags !== "number" || !Number.isInteger(flags) || flags < 0 || (flags & ~PHIS_CDN_QUERY_FLAG_MASK) !== 0) {
+      throw cdnError("invalid_input", `cdn.${call}: flags holds bits PhisCdnQueryFlag does not name.`);
+    }
+    const asked = (flags & PhisCdnQueryFlag.IncludePrivate) !== 0;
+    if (asked && !input.readsPrivate) {
+      throw cdnError("forbidden", `${input.addonId} reads Private files without declaring cdn.private in its manifest.`);
+    }
+    return asked;
+  };
+
   return Object.freeze({
     async configured() {
       return (await readSiteCdn(getPool(), siteId)) !== null;
     },
 
-    async file(key: string): Promise<PhisCdnFileV1 | null> {
+    async file(key: string, query?: { flags?: number }): Promise<PhisCdnFileV1 | null> {
+      const withPrivate = includesPrivate(query?.flags, "file");
       if (typeof key !== "string" || key.length === 0 || key.length > 620) return null;
       const pool = getPool();
       const cdn = await readSiteCdn(pool, siteId);
       if (!cdn) return null;
       const row = await readSiteCdnFile(pool, siteId, key);
-      return row ? presentPhisCdnFile(row, cdn.publicBaseUrl) : null;
+      if (!row || (!withPrivate && isPhisCdnFilePrivate(row))) return null;
+      return presentPhisCdnFile(row, cdn.publicBaseUrl);
     },
 
-    async files(query?: { name?: string; limit?: number }): Promise<PhisCdnFileV1[]> {
+    async files(query?: { name?: string; limit?: number; flags?: number }): Promise<PhisCdnFileV1[]> {
+      const withPrivate = includesPrivate(query?.flags, "files");
       const pool = getPool();
       const cdn = await readSiteCdn(pool, siteId);
       if (!cdn) return [];
       const name = typeof query?.name === "string" && query.name.length > 0 ? query.name : null;
       const limit = typeof query?.limit === "number" && Number.isFinite(query.limit) ? query.limit : PHIS_CDN_LIST_LIMIT;
-      const rows = await listSiteCdnFiles(pool, siteId, { name, limit });
+      const rows = await listSiteCdnFiles(pool, siteId, { name, limit, access: withPrivate ? "all" : "public" });
       return rows.map((row) => presentPhisCdnFile(row, cdn.publicBaseUrl));
     },
 
-    async filesPage(query?: { name?: string; limit?: number; cursor?: string | null }) {
+    async filesPage(query?: { name?: string; limit?: number; cursor?: string | null; flags?: number }) {
+      const withPrivate = includesPrivate(query?.flags, "filesPage");
       const after = decodeCursor(query?.cursor);
       const pool = getPool();
       const cdn = await readSiteCdn(pool, siteId);
@@ -94,7 +112,7 @@ export function buildPhisAddonCdnCapability(input: {
       const name = typeof query?.name === "string" && query.name.length > 0 ? query.name : null;
       const asked = typeof query?.limit === "number" && Number.isFinite(query.limit) ? Math.trunc(query.limit) : PAGE_DEFAULT;
       const limit = Math.min(Math.max(1, asked), PHIS_CDN_FILES_PAGE_MAX);
-      const page = await listSiteCdnFilesPage(pool, siteId, { name, limit, after });
+      const page = await listSiteCdnFilesPage(pool, siteId, { name, limit, after, access: withPrivate ? "all" : "public" });
       return { files: page.rows.map((row) => presentPhisCdnFile(row, cdn.publicBaseUrl)), cursor: encodeCursor(page.next) };
     },
 

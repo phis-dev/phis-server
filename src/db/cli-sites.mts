@@ -134,14 +134,33 @@ export async function createPhiCliSite(pool: Pool, input: PhiSiteInsertInput) {
   return withPoolTransaction(pool, (client) => insertPhiSite(client, input));
 }
 
-export async function deletePhiCliSiteByKey(pool: Pool, siteKey: string) {
-  const { rows } = await pool.query<{ key: string; hostname: string }>(
-    `DELETE FROM phis.sites
-     WHERE key = $1
-     RETURNING key, hostname`,
-    [siteKey],
+/**
+ * What a Site's Private CDN files require goes first, in the transaction that removes the Site. The rows
+ * hold their products with an immediate NO ACTION key, so that a product a gated file requires is never
+ * removed from under it; the Site's own cascade reaches the products in a statement of its own, before the
+ * one that reaches these rows through the catalogue, and would be refused by them.
+ */
+export async function deletePhiSiteCdnFileRequirements(db: Pick<PoolClient, "query">, where: { siteId: number } | { siteKey: string }) {
+  await db.query(
+    `DELETE FROM phis.site_cdn_file_requirements r
+      USING phis.site_cdn_files f
+      JOIN phis.sites s ON s.id = f.site_id
+      WHERE r.file_id = f.id AND ${"siteId" in where ? "s.id = $1" : "s.key = $1"}`,
+    ["siteId" in where ? where.siteId : where.siteKey],
   );
-  return rows[0] ?? null;
+}
+
+export async function deletePhiCliSiteByKey(pool: Pool, siteKey: string) {
+  return withPoolTransaction(pool, async (client) => {
+    await deletePhiSiteCdnFileRequirements(client, { siteKey });
+    const { rows } = await client.query<{ key: string; hostname: string }>(
+      `DELETE FROM phis.sites
+       WHERE key = $1
+       RETURNING key, hostname`,
+      [siteKey],
+    );
+    return rows[0] ?? null;
+  });
 }
 
 export async function listPhiCliSites(pool: Pool) {

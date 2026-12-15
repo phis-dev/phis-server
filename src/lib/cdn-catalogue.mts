@@ -24,7 +24,7 @@ import {
   resolvePhisCdnContentType,
   type PhisCdnFileRow,
 } from "./cdn-core.ts";
-import { hashPhisCdnObject, type PhisCdnTarget } from "./cdn-publish.mts";
+import { hashPhisCdnObject, phisCdnBucketOf, type PhisCdnTarget } from "./cdn-publish.mts";
 
 /*
  * What happens to the catalogue after a file is in it, for `phis cdn` and the CDN page alike: withdraw,
@@ -49,8 +49,8 @@ export async function withdrawPhisCdnFile(pool: Pool, target: PhisCdnTarget, key
   const withdrawn = await withdrawSiteCdnFile(pool, target.siteId, key);
   let deleted = false;
   if (options.remove && (row.flags & PhisCdnFileFlags.Deleted) === 0) {
-    // The bytes first: a file is never marked deleted while its bytes are still served.
-    if (!isPhisCdnFileLinked(row)) await target.storage.deleteObject(key);
+    // The bytes first, from the bucket that holds them: a file is never marked deleted while its bytes are still served.
+    if (!isPhisCdnFileLinked(row)) await phisCdnBucketOf(target, row.flags).storage.deleteObject(key);
     const client = await pool.connect();
     try {
       await client.query("BEGIN");
@@ -90,20 +90,60 @@ function readAdoptable(storageKey: string, storedType: string | null | undefined
 }
 
 /**
- * The bucket against the catalogue's copies: what lies there unrecorded (and whether it can be adopted),
- * what is offered and gone, and sizes that disagree. Links are not checked: their bytes are elsewhere.
+ * The buckets against the catalogue's copies: what lies there unrecorded (and whether it can be adopted),
+ * what is offered and gone, and sizes that disagree. The public bucket is held against the public copies and
+ * the private bucket, where there is one, against the Private ones; an object in the wrong one is unrecorded
+ * there and its file missing from the right one. Links are not checked: their bytes are elsewhere.
  */
 export async function checkPhisCdnBucket(pool: Pool, target: PhisCdnTarget): Promise<PhisCdnCheckReportV1> {
-  const objects = await target.storage.listPrefix("");
-  const rows = await listSiteCdnFiles(pool, target.siteId, { includeWithdrawn: true, all: true, copiesOnly: true });
+  const publicSide = await checkOneBucket(pool, target, "public");
+  if (!target.private) return publicSide;
+  const privateSide = await checkOneBucket(pool, target, "private");
+  const unrecorded = [...publicSide.unrecorded, ...privateSide.unrecorded];
+  const missing = [...publicSide.missing, ...privateSide.missing];
+  const sizeMismatch = [...publicSide.sizeMismatch, ...privateSide.sizeMismatch];
+  const consistent = unrecorded.length === 0 && missing.length === 0 && sizeMismatch.length === 0;
+  return {
+    flags: consistent ? PhisCdnCheckReportFlags.Consistent : 0,
+    objects: publicSide.objects + privateSide.objects,
+    recorded: publicSide.recorded + privateSide.recorded,
+    unrecorded,
+    missing,
+    sizeMismatch,
+  };
+}
+
+async function checkOneBucket(pool: Pool, target: PhisCdnTarget, side: "public" | "private"): Promise<PhisCdnCheckReportV1> {
+  const bucket = side === "private" ? target.private! : target;
+  const objects = await bucket.storage.listPrefix("");
+  const rows = await listSiteCdnFiles(pool, target.siteId, { includeWithdrawn: true, all: true, copiesOnly: true, access: side });
   const links = new Set((await listSiteCdnFiles(pool, target.siteId, { includeWithdrawn: true, all: true }))
     .filter(isPhisCdnFileLinked).map((row) => row.object_key));
+  const elsewhere = new Set((await listSiteCdnFiles(pool, target.siteId, {
+    includeWithdrawn: true, all: true, copiesOnly: true, access: side === "private" ? "public" : "private",
+  })).map((row) => row.object_key));
   const byKey = new Map<string, PhisCdnFileRow>(rows.map((row) => [row.object_key, row]));
   const inBucket = new Set(objects.map((object) => object.storageKey));
 
   const unrecorded: PhisCdnCheckReportV1["unrecorded"] = [];
   const sizeMismatch: PhisCdnCheckReportV1["sizeMismatch"] = [];
   for (const object of objects) {
+    if (elsewhere.has(object.storageKey)) {
+      unrecorded.push({
+        key: object.storageKey,
+        sizeBytes: object.byteSize,
+        flags: 0,
+        reason: side === "private" ? "the key is a public file's, whose bytes belong in the public bucket" : "the key is a Private file's, whose bytes belong in the private bucket",
+      });
+      continue;
+    }
+    if (side === "private") {
+      // Adopting makes a public file; nothing in the private bucket is adopted, since what it would require is nobody's guess.
+      if (!byKey.has(object.storageKey)) {
+        unrecorded.push({ key: object.storageKey, sizeBytes: object.byteSize, flags: 0, reason: "in the private bucket: adopt takes public files only" });
+        continue;
+      }
+    }
     const row = byKey.get(object.storageKey);
     if (row) {
       if ((row.flags & PhisCdnFileFlags.Deleted) !== 0) {

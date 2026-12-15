@@ -1,11 +1,18 @@
+import { createHash, randomBytes } from "node:crypto";
+
 import {
   PHIS_CDN_FILE_ARCH_MASK,
   PHIS_CDN_FILE_OS_MASK,
   PHIS_CDN_KEY_SEGMENT_PATTERN,
   PHIS_CDN_KEY_VERSION_PATTERN,
+  PHIS_CDN_MINT_NONCE_LENGTH,
+  PHIS_CDN_SIGNED_PARAMS,
+  PHIS_CDN_SIGNED_PATH_PREFIX,
   PhisCdnFileArch,
+  PhisCdnFileFlag,
   PhisCdnFileOrigin,
   PhisCdnFileOs,
+  phisCdnSignedPayload,
 } from "@phis/contracts/addon";
 import type {
   PhisCdnAdminFileState,
@@ -14,6 +21,7 @@ import type {
   PhisCdnFileStorage,
   PhisCdnFileV1,
   PhisCdnUploadStatus,
+  PhisProductId,
 } from "@phis/contracts/addon";
 
 /*
@@ -49,8 +57,8 @@ export const PhisCdnFileFlags = {
   /**
    * A gated file (`PhisCdnFileFlag.Private` on the wire, mapped at the edge as the platform bits are): its
    * bytes are in the Site's private bucket, `site_cdn_file_requirements` holds its `requires`, and only a
-   * minted address reaches it (`cdn-deliver:v1`). The schema holds it from release 0.14 on; the publish
-   * pipeline sets it once the paid-downloads implementation ships, and until then no row carries it.
+   * minted address reaches it (`cdn-deliver:v1`). Set by the publish pipeline for `--private` and a
+   * `Private` import or put; never together with `Linked`, and never changed after the row is written.
    */
   Private: 1 << 3,
 } as const;
@@ -404,19 +412,26 @@ export type PhisCdnFileRow = {
   origin_addon_id: string | null;
   origin_actor_user_id: number | null;
   source_url: string | null;
+  /** The product ids a Private file requires (`site_cdn_file_requirements`), sorted; empty on a public one. */
+  requires: string[] | null;
 };
 
 export function isPhisCdnFileLinked(row: Pick<PhisCdnFileRow, "flags">) {
   return (row.flags & PhisCdnFileFlags.Linked) !== 0;
 }
 
+export function isPhisCdnFilePrivate(row: Pick<PhisCdnFileRow, "flags">) {
+  return (row.flags & PhisCdnFileFlags.Private) !== 0;
+}
+
 export function presentPhisCdnFile(row: PhisCdnFileRow, publicBaseUrl: string): PhisCdnFileV1 & {
-  storage: PhisCdnFileStorage; os: number; arch: number; flags: number;
+  storage: PhisCdnFileStorage; os: number; arch: number; flags: number; requires: PhisProductId[];
 } {
   const linked = isPhisCdnFileLinked(row);
   if (linked && !row.source_url) {
     throw new Error(`The CDN link ${row.object_key} has no source address; its origin row is missing.`);
   }
+  const gated = isPhisCdnFilePrivate(row);
   return {
     key: row.object_key,
     name: row.name,
@@ -426,12 +441,14 @@ export function presentPhisCdnFile(row: PhisCdnFileRow, publicBaseUrl: string): 
     sha256: row.sha256,
     contentType: row.content_type,
     publishedAt: new Date(row.published_at).toISOString(),
-    url: linked ? row.source_url! : phisCdnPublicUrl(publicBaseUrl, row.object_key),
+    // A Private file has no plain address: only a minted one reaches it (`cdn-deliver:v1`).
+    url: gated ? "" : linked ? row.source_url! : phisCdnPublicUrl(publicBaseUrl, row.object_key),
     storage: linked ? "link" : "cdn",
     os: readPhisCdnFileOs(row.flags),
     arch: readPhisCdnFileArch(row.flags),
-    // `PhisCdnFileFlag`: Core sets none -- `Private` is reserved for a later, opt-in tier, and every file is public.
-    flags: 0,
+    // The wire's `PhisCdnFileFlag`, mapped from the state byte as the platform bits are.
+    flags: gated ? PhisCdnFileFlag.Private : 0,
+    requires: gated ? [...(row.requires ?? [])] as PhisProductId[] : [],
   };
 }
 
@@ -461,6 +478,8 @@ export function presentPhisCdnAdminFile(
   }
   return {
     ...presentPhisCdnFile(row, publicBaseUrl),
+    // No `PhisCdnAccessFlag` is built yet (Core refuses every bit), so every access rule reads 0.
+    accessFlags: 0,
     state: readPhisCdnFileState(row.flags),
     origin: {
       kind,
@@ -469,4 +488,56 @@ export function presentPhisCdnAdminFile(
       sourceUrl: row.source_url,
     },
   };
+}
+
+/* ---------------------------------------------------------------------------------------------- */
+/* Minted addresses (`cdn-deliver:v1`): what the CDN host verifies                                 */
+/* ---------------------------------------------------------------------------------------------- */
+
+/**
+ * The path a minted address of `key` asks for, as the CDN host reads it: `PHIS_CDN_SIGNED_PATH_PREFIX` and
+ * the key with its segments decoded -- what nginx calls `$uri` and Apache `r->uri`. The signature covers
+ * this text, not the encoded one the address carries.
+ */
+export function phisCdnSignedUri(key: string) {
+  return `${PHIS_CDN_SIGNED_PATH_PREFIX}${key}`;
+}
+
+/**
+ * The signature of a minted address: the base64url, without padding, of the MD5 over
+ * `phisCdnSignedPayload` -- what nginx `secure_link_md5` computes. The scheme is the contract's; the digest
+ * is ours to compute, as it is the CDN host's.
+ */
+export function signPhisCdnAddress(input: { expires: number; uri: string; nonce: string; secret: string }) {
+  return createHash("md5")
+    .update(phisCdnSignedPayload(input.expires, input.uri, input.nonce, input.secret), "utf8")
+    .digest("base64url");
+}
+
+/** A nonce of `PHIS_CDN_MINT_NONCE_LENGTH` characters of base64url: 12 random bytes. */
+export function newPhisCdnMintNonce() {
+  return randomBytes((PHIS_CDN_MINT_NONCE_LENGTH / 4) * 3).toString("base64url");
+}
+
+/**
+ * A minted address: the CDN's base URL (a host's root: a Site with a private bucket has no path in it),
+ * the signed path with each segment encoded, and the three parameters.
+ */
+export function buildPhisCdnSignedUrl(publicBaseUrl: string, key: string, input: { expires: number; nonce: string; signature: string }) {
+  const { expires, nonce, signature } = PHIS_CDN_SIGNED_PARAMS;
+  const path = `${PHIS_CDN_SIGNED_PATH_PREFIX}${key.split("/").map(encodeURIComponent).join("/")}`;
+  return `${publicBaseUrl}${path}?${expires}=${input.expires}&${nonce}=${input.nonce}&${signature}=${input.signature}`;
+}
+
+/** The signing secret of a CDN's private side: 32 random bytes as 64 lowercase hex digits, safe in every server's quoting. */
+export function newPhisCdnSigningSecret() {
+  return randomBytes(32).toString("hex");
+}
+
+/** What a stored signing secret must be; anything else is refused rather than rendered into a server's file. */
+export const PHIS_CDN_SIGNING_SECRET_PATTERN = /^[0-9a-f]{64}$/u;
+
+/** The name of the `server_secrets` row a signing secret is kept under; a rotation writes a new one. */
+export function phisCdnSigningSecretName(generation: string) {
+  return `cdn.signing.${generation}`;
 }

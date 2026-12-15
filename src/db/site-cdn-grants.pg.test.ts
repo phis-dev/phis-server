@@ -11,8 +11,8 @@ import { closePhiTestPool, createPhiTestSite, dropPhiTestSites, requirePhiTestDa
 /**
  * `cdn:v1.grantCounts` against `phis.site_cdn_grants`: Core's own count of minted addresses per Private
  * file, Resume mints logged but not counted, distinct subjects, the window, `keys`, and the manifest's
- * `cdn.private` as the condition. Minting itself ships later; the rows here are written by hand as a mint
- * would write them.
+ * `cdn.private` as the condition. The rows here are written by hand as a mint would write them, so the
+ * window can lie in the past (minting itself: src/cli/cdn-private.pg.test.ts).
  */
 
 const sha = (value: string) => createHash("sha256").update(value).digest("hex");

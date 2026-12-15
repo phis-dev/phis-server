@@ -853,7 +853,7 @@ Site, bounded per run, and recorded in the ledger like any other job:
 | `payments.recover` | asks the Provider for the state of the payments with an unresolved operation, at most 100 a run; it replays no command and skips a payment another reconciliation holds | hourly |
 | `upload-sessions.prune` | releases the reservations of upload sessions that ran out | hourly |
 | `cdn-uploads.prune` | aborts CDN uploads and imports that ran out, finishes the ones whose hashing stalled, forgets ended ones after 30 days | hourly |
-| `queues.prune` | forgets sent mails, processed payment receipts and delivered Add-on events past their window | daily 02:10 |
+| `queues.prune` | forgets sent mails, processed payment receipts, delivered Add-on events and CDN grants (13 months) past their window | daily 02:10 |
 | `hook-deliveries.prune` | forgets webhook deliveries older than 30 days | daily 02:25 |
 | `addon-assets.collect` | collects the files of an Add-on that nothing links to any more | daily 02:40 |
 | `support-tickets.close` | writes down as closed the resolved tickets whose requester stayed silent for the window | daily 02:55 |
@@ -1269,6 +1269,7 @@ dispatch, by the job runner, and when its service factory is resolved.
 | `@phis/server/products:v1` | yes -- [`products:v1`](#productsv1) | the Site's product directory |
 | `@phis/server/cdn:v1` | yes -- [`cdn:v1`](#cdnv1) | the Site's CDN catalogue, read-only: copies and links |
 | `@phis/server/cdn-publish:v1` | yes -- [`cdn-publish:v1`](#cdn-publishv1) | importing a file into the Site's CDN from an address Core fetches, recording it as a link, or storing small bytes the Add-on generated |
+| `@phis/server/cdn-deliver:v1` | yes -- [`cdn-deliver:v1`](#cdn-deliverv1) | a short-lived signed address for a Private file of the Site's CDN, for a person Core finds entitled |
 | `@phis/server/media:v1` | yes -- [`media:v1`](#mediav1) | Media library Assets by id: `flags` (`Servable`), `path` and what a media tile draws |
 | `@phis/server/media-release:v1` | yes -- [`media-release:v1`](#media-releasev1) | giving up Media library Assets; Core deletes one nothing references |
 | `@phis/server/users:v1` | yes -- [`users:v1`](#usersv1) | a person of the Site, field by field by the acting person; the Site's address book |
@@ -2641,10 +2642,10 @@ reversed when money goes back. The capability: `listTaxProfiles`, `taxProfileFea
 
 ### `cdn:v1`
 
-The Site's CDN catalogue, read-only: `configured()`, `file(key)`, `files({ name?, limit? })` and
-`filesPage({ name?, limit?, cursor? })`, each file as `PhisCdnFileV1` with its key, name, version, file
-name, size, SHA-256, content type, publication time, `url`, `storage`, `os`, `arch` and `flags`. Bound to the Site of the call; nothing in it depends on who asks, so a
-public hook may read it.
+The Site's CDN catalogue, read-only: `configured()`, `file(key, { flags? })`, `files({ name?, limit?, flags? })`
+and `filesPage({ name?, limit?, cursor?, flags? })`, each file as `PhisCdnFileV1` with its key, name, version,
+file name, size, SHA-256, content type, publication time, `url`, `storage`, `os`, `arch`, `flags` and
+`requires`. Bound to the Site of the call; nothing in it depends on who asks, so a public hook may read it.
 
 Copies and links are read alike. `storage: "cdn"` is a file Core holds in the bucket, its `url` the CDN's
 base and the encoded key; `storage: "link"` is a file whose bytes stay at its source, its `url` the address
@@ -2656,14 +2657,14 @@ offer CDN files wherever the operator set one up. A withdrawn file is not listed
 is ordered by name, newest first within a name, and capped at 500, cut without saying so; `filesPage` reads
 the same order a page at a time (`limit` 100 by default, at most `PHIS_CDN_FILES_PAGE_MAX` 500) and answers
 `{ files, cursor }`, the cursor opaque and `null` on the last page, so a public listing passes it on rather
-than stopping at one page. Everything `cdn:v1` lists is public at its `url`: `PhisCdnFileFlag.Private` (paid
-downloads) has its schema from release 0.14 -- the private bucket on `site_cdns`, `site_cdn_file_requirements`,
-`site_cdn_grants` -- but the publish pipeline sets it on no file until the minting (`cdn-deliver:v1`) ships, so
-every file answers `flags: 0`; a listing an Add-on hands to the public skips a `Private` file whatever it was
-given. `grantCounts({ keys?, since, until? })` answers Core's own count of addresses minted per Private file in
+than stopping at one page. Without `flags` everything `cdn:v1` reads is public at its `url`: a Private file
+(`PhisCdnFileFlag.Private`, [GROUPS_AND_STORAGE.md](./GROUPS_AND_STORAGE.md#private-files)) reads as null and
+is not listed, whoever asks. `PhisCdnQueryFlag.IncludePrivate` takes it in -- `url: ""`, `flags: Private`, its
+`requires` -- and needs the manifest's `cdn.private` (`PhisCdnError` `forbidden` without it; a bit nothing names
+is `invalid_input`). A listing an Add-on hands to the public skips a `Private` file whatever it was given.
+`grantCounts({ keys?, since, until? })` answers Core's own count of addresses minted per Private file in
 `[since, until)` -- mints without `PhisCdnMintFlag.Resume` as `grants`, their distinct subjects as `subjects`,
-files without a grant left out -- and needs the manifest's `cdn.private` (`PhisCdnError` `forbidden` without
-it); until minting ships it truly finds nothing. Writing is not `cdn:v1`'s: it is
+files without a grant left out -- and needs `cdn.private` as well. Writing is not `cdn:v1`'s: it is
 [`cdn-publish:v1`](#cdn-publishv1), so being able to read the catalogue is not being able to publish under
 the Site's name. What a CDN is and how it is run is [GROUPS_AND_STORAGE.md](./GROUPS_AND_STORAGE.md#a-sites-cdn).
 
@@ -2713,6 +2714,33 @@ A job, a route and a command get it; an unverified hook gets a capability whose 
 nobody stands behind such a request. There is no withdraw and no delete: a file an Add-on published is
 withdrawn on the Site's CDN page or with `phis cdn withdraw`. A private source is not supported: a later
 optional `credential` field naming one of the Add-on's own secrets is meant for it.
+
+`import` and `put` take `flags: PhisCdnFileFlag.Private` with `requires` (1 to 20 products of the Site): the
+bytes go to the private bucket and the file is Private. A CDN without a private bucket answers
+`private-not-configured`, `requires` that is empty, too long, names an unknown product or one twice -- or comes
+without `Private` -- `requires-invalid`; a Private `link` is `link-not-private`. A bit `PhisCdnFileFlag` does not
+name throws.
+
+### `cdn-deliver:v1`
+
+`mint({ key, subject?, ttlSeconds?, fileName?, flags? })` hands out a Private file of the Site's CDN as a
+short-lived signed address (`PhisCdnSignedAddressV1`: `url`, `expiresAt`, `via: "cdn-host"`, `sizeBytes`,
+`sha256`, `contentType`, `fileName`). Core decides: the file's `requires` against `entitlements:v1` for the
+subject (`Entitled`, grace included) -- the acting user's when `subject` is absent; another subject needs the
+manifest's `cdn.deliver.onBehalf` (`on-behalf-refused` otherwise). The Add-on only says who the person is. A
+route answers `302` to `address.url` with `cache-control: no-store`; the address is a bearer for that one file
+until `expiresAt`, never stored or cached.
+
+- `ttlSeconds` 60 to 3600, 300 by default; outside, a key that is no key, a bit `PhisCdnMintFlag` does not name
+  or a `fileName` other than the file's own (the CDN host serves the key's name; another is not built) throw
+  `invalid_input`.
+- Refusals: `not-configured` (no private bucket or secret), `not-found` (unknown or withdrawn), `not-private`,
+  `subject-required` (nobody acting, no subject), `not-entitled` (with `requires`), `on-behalf-refused`.
+- `flags: PhisCdnMintFlag.Resume` for a continuation (`Range: bytes=N-` with N above 0, or a mint after the host
+  answered `410`): recorded, not counted by `cdn:v1.grantCounts`.
+- Every mint writes one `site_cdn_grants` row with the subject, the Add-on and the nonce; no address and no
+  signature is stored.
+- A job, a route and a command get it; an unverified hook gets calls that throw `forbidden`.
 
 ### `media:v1`
 

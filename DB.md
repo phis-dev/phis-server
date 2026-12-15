@@ -297,7 +297,7 @@ Contract:
 Contract:
 - A Site's CDN (GROUPS_AND_STORAGE.md, "A Site's CDN"): at most one per Site, written by `phis cdn attach`, removed by `phis cdn detach` (refused while a file is offered or an upload is open; the bytes its copies still hold leave the Site Space's `used_bytes` with it). The Profile carries the Cdn flag.
 - `flags` has no assigned bit.
-- Paid downloads (`PhisCdnFileFlag.Private`, `cdn-deliver:v1`): `private_storage_profile_id` is the second Cdn Profile whose bucket holds the Private files, which no public path reaches; `signing_secret_reference` names the `server_secrets` row the CDN host checks minted addresses with (never the value). `phis cdn attach --private-profile` sets both. The schema is in place from release 0.14; minting and the nginx block ship as a later patch, so until then both stay NULL.
+- Paid downloads (`PhisCdnFileFlag.Private`, `cdn-deliver:v1`): `private_storage_profile_id` is the second Cdn Profile whose bucket holds the Private files, which no public path reaches; `signing_secret_reference` names the `server_secrets` row the CDN host checks minted addresses with (never the value). `phis cdn attach --private-profile` sets both (the secret only where there is none), `phis cdn rotate-secret` moves the reference to a new secret; removing the CDN deletes the secret.
 
 ### `phis.site_cdn_files`
 
@@ -315,7 +315,7 @@ Contract:
 - The catalogue of the Site's CDN: every file offered under the Site's name, copied into the bucket or linked to its source. Written only by the pipeline (`src/lib/cdn-publish.mts`) -- `phis cdn publish`, `phis cdn check --adopt` and the CDN page's adopt after the object is in the bucket, a Maintainer's upload after it is hashed from the bucket, an Add-on's import (`cdn-publish:v1.import`) after its bytes matched, its link (`cdn-publish:v1.link`) and its put (`cdn-publish:v1.put`) after the bytes are in the bucket -- always together with its `site_cdn_file_origins` row. Read by `@phis/server/cdn:v1` and the CDN page.
 - A key is written once: a row is never deleted while the CDN stays attached, so a withdrawn or deleted key stays taken.
 - `flags`, three parts in one word (`src/lib/cdn-core.ts`):
-  - bits 0-7, the state: `1` Withdrawn (not offered, read as null by `cdn:v1`), `2` Deleted (withdrawn and the bytes removed from the bucket; for a link, withdrawn and the entry kept; always with Withdrawn), `4` Linked (the bytes are not in the bucket and never were: `site_cdn_file_origins.source_url` is where they are), `8` Private (a gated file: the bytes are in the private bucket, `site_cdn_file_requirements` holds at least one product, only a minted address reaches it; never with Linked; the wire's `PhisCdnFileFlag.Private` is mapped to it at the edge -- no row carries it before the paid-downloads implementation ships);
+  - bits 0-7, the state: `1` Withdrawn (not offered, read as null by `cdn:v1`), `2` Deleted (withdrawn and the bytes removed from the bucket; for a link, withdrawn and the entry kept; always with Withdrawn), `4` Linked (the bytes are not in the bucket and never were: `site_cdn_file_origins.source_url` is where they are), `8` Private (a gated file: the bytes are in the private bucket, `site_cdn_file_requirements` holds at least one product, only a minted address reaches it; never with Linked; the wire's `PhisCdnFileFlag.Private` is mapped to it at the edge; set by `phis cdn publish --private` and a Private `cdn-publish:v1` import or put, never changed after);
   - bits 8-15, the operating systems: `PhisCdnFileOs` of `@phis/contracts` shifted by 8 (Linux `1<<8`, Windows `1<<9`, macOS `1<<10`, Android `1<<11`, iOS `1<<12`, ChromeOS `1<<13`, Other `1<<15`);
   - bits 16-23, the architectures: `PhisCdnFileArch` shifted by 16 (x64 `1<<16`, arm64 `1<<17`, x86 `1<<18`, arm32 `1<<19`, riscv64 `1<<20`);
   - bits 24-30 reserved, bit 31 free. Zero in a part is "not stated". The wire carries `flags`, `os` and `arch` apart, each from bit 0.
@@ -341,7 +341,7 @@ Contract:
 
 Contract:
 - What a Private file requires (`PhisCdnFileV1.requires`): the products one of which a person must hold, any-of, 1 to `PHIS_CDN_REQUIRES_MAX` (20) rows per Private file and none for a public one, products of the file's own Site. The publish pipeline and the access update (`PhisCdnAccessUpdateV1`) keep that; a CHECK cannot count rows. The only thing about a Private file that changes after publishing.
-- NO ACTION towards the product: a product a gated file requires is not removed from under it; removing the Site removes both in one statement. Created after `phis.products` in the creation script.
+- NO ACTION towards the product: a product a gated file requires is not removed from under it. The key is immediate and the Site's cascade reaches `phis.products` in a statement of its own before it reaches these rows through the catalogue, so removing a Site deletes them first in the same transaction (`deletePhiSiteCdnFileRequirements`, `src/db/cli-sites.mts`; `phis site del` and the operator's Site removal both do). Created after `phis.products` in the creation script.
 
 ### `phis.site_cdn_grants`
 
@@ -357,7 +357,7 @@ Contract:
 
 Contract:
 - One row per address Core minted for a Private file (`cdn-deliver:v1`): Core's own count of who was handed which file. No address and no signature is stored; the nonce is what the address carries and the CDN host's private log records, so served bytes can be reconciled with grants.
-- `cdn:v1.grantCounts` reads it: per Private file in a window, mints without Resume as `grants` and their distinct subjects as `subjects`; it needs the manifest's `cdn.private`. Minting writes the rows once the paid-downloads implementation ships; until then the table is empty and the answer is the true one, nothing.
+- `cdn:v1.grantCounts` reads it: per Private file in a window, mints without Resume as `grants` and their distinct subjects as `subjects`; it needs the manifest's `cdn.private`. `cdn-deliver:v1.mint` writes one row per address; `queues.prune` forgets rows after 13 months (`PHI_CDN_GRANT_RETENTION_DAYS`, 396).
 - No foreign key on the subject or the Add-on: the record outlives both. Pruned after 13 months by a `phis maintain` task that ships with the minting.
 
 ### `phis.site_cdn_uploads`

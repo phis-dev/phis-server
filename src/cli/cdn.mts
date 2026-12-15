@@ -1,4 +1,4 @@
-import { randomUUID } from "node:crypto";
+import { randomBytes, randomUUID } from "node:crypto";
 import { existsSync, mkdirSync, symlinkSync, writeFileSync } from "node:fs";
 import path from "node:path";
 
@@ -11,24 +11,50 @@ import { changeMediaSpaceUsedBytesWithDb, readSiteMediaSpaceIdWithDb } from "../
 import {
   hasOpenSiteCdnUploads,
   listSiteCdnFiles,
+  listSiteCdnGrants,
   readSiteCdn,
+  readSiteCdnFile,
   readSiteCdnProfile,
+  replaceSiteCdnFileRequirements,
+  setSiteCdnPrivate,
   sumSiteCdnStoredBytes,
   type SiteCdnProfileRecord,
+  type SiteCdnRecord,
 } from "../db/site-cdn.mts";
 import { adoptPhisCdnObjects, checkPhisCdnBucket, withdrawPhisCdnFile } from "../lib/cdn-catalogue.mts";
 import {
   guessPhisCdnPlatform,
   isPhisCdnFileLinked,
+  isPhisCdnFilePrivate,
   namePhisCdnPlatform,
+  newPhisCdnSigningSecret,
+  PHIS_CDN_SIGNING_SECRET_PATTERN,
   phisCdnPublicUrl,
+  phisCdnSigningSecretName,
   presentPhisCdnAdminFile,
   readPhisCdnArchNames,
   readPhisCdnOsNames,
   readPhisCdnPublicBaseUrl,
 } from "../lib/cdn-core.ts";
-import { prunePhisCdnUploads, publishPhisCdnFileFromDisk, type PhisCdnTarget } from "../lib/cdn-publish.mts";
+import {
+  prunePhisCdnUploads,
+  publishPhisCdnFileFromDisk,
+  PhisCdnPublishRefusal,
+  resolvePhisCdnAccess,
+  type PhisCdnTarget,
+} from "../lib/cdn-publish.mts";
 import { PhiMediaStorageProfileFlags } from "../lib/constants/media.ts";
+import { buildPhiSecretReference } from "../lib/secrets/reference.ts";
+import {
+  defaultPhisCdnPrivateFiles,
+  readPhisCdnWebServerFormat,
+  renderPhisCdnNginxConfig,
+  renderPhisCdnSecretFile,
+  renderPhisCdnWebServer,
+  writePhisCdnServerFile,
+  type PhisCdnPrivateHostInput,
+  type PhisCdnWebServerFormat,
+} from "./cdn-webserver.mts";
 import { commandExists, obtainPhiCertificate, runPhiSystemCommand, type PhiCommandStep } from "./proxy.mts";
 import { describePhiLinuxOnly, reloadPhiWebServer } from "./service.mts";
 import { resolvePhiStorageAdapter, type StorageSecretReader } from "./storage.mts";
@@ -55,6 +81,10 @@ export type PhisCdnCommandDeps = {
   root: string;
   pool: Pool;
   readSecret: StorageSecretReader;
+  /** Stores a Core secret of the Site (the private side's signing secret), sealed as `phis secret set` seals. */
+  writeSecret?: (input: { reference: string; value: string; siteId: number }) => Promise<void>;
+  /** Removes a Core secret; true where there was one. */
+  deleteSecret?: (reference: string) => Promise<boolean>;
   /** The Provider for a Profile; the installed artifact's by default, a fake in tests. */
   adapterFor?: (profile: SiteCdnProfileRecord) => Promise<PhisMediaStorageAdapter | null>;
   /** Progress lines while a file uploads; stderr by default. */
@@ -93,6 +123,14 @@ async function adapterOf(deps: PhisCdnCommandDeps, profile: SiteCdnProfileRecord
   return adapter;
 }
 
+/** The private bucket of a CDN opened, or null where it has none. */
+async function openPrivateBucket(deps: PhisCdnCommandDeps, siteId: number, cdn: SiteCdnRecord) {
+  if (cdn.privateStorageProfileId === null) return null;
+  const profile = await readProfile(deps.pool, siteId, { id: cdn.privateStorageProfileId });
+  if (!profile) throw new Error(`The CDN names private Storage Profile #${cdn.privateStorageProfileId}, which is gone.`);
+  return { profile, storage: await adapterOf(deps, profile) };
+}
+
 /** A Site's CDN opened for the pipeline, by id; null where it has none. What `phis maintain` opens. */
 export async function openPhisCdnTargetForCli(deps: PhisCdnCommandDeps, siteId: number): Promise<PhisCdnTarget | null> {
   const { rows } = await deps.pool.query<{ key: string }>(`SELECT key FROM phis.sites WHERE id = $1`, [siteId]);
@@ -100,10 +138,13 @@ export async function openPhisCdnTargetForCli(deps: PhisCdnCommandDeps, siteId: 
   if (!rows[0] || !cdn) return null;
   const profile = await readProfile(deps.pool, siteId, { id: cdn.storageProfileId });
   if (!profile) return null;
-  return { siteId, siteKey: rows[0].key, cdn, profile, storage: await adapterOf(deps, profile) };
+  return {
+    siteId, siteKey: rows[0].key, cdn, profile, storage: await adapterOf(deps, profile),
+    private: await openPrivateBucket(deps, siteId, cdn),
+  };
 }
 
-/** The Site, its CDN, the Profile behind it and the Provider for that Profile. */
+/** The Site, its CDN, the Profile behind it and the Provider for that Profile, and the private bucket where there is one. */
 async function openCdn(deps: PhisCdnCommandDeps, flags: FlagMap) {
   const site = await requireSite(deps.pool, flags);
   const cdn = await readSiteCdn(deps.pool, site.id);
@@ -111,8 +152,36 @@ async function openCdn(deps: PhisCdnCommandDeps, flags: FlagMap) {
   const profile = await readProfile(deps.pool, site.id, { id: cdn.storageProfileId });
   if (!profile) throw new Error(`The CDN of ${site.key} names Storage Profile #${cdn.storageProfileId}, which is gone.`);
   const adapter = await adapterOf(deps, profile);
-  const target: PhisCdnTarget = { siteId: site.id, siteKey: site.key, cdn, profile, storage: adapter };
+  const target: PhisCdnTarget = {
+    siteId: site.id, siteKey: site.key, cdn, profile, storage: adapter, private: await openPrivateBucket(deps, site.id, cdn),
+  };
   return { site, cdn, profile, adapter, target };
+}
+
+/** A Cdn Profile of the Site that may hold files: flagged Cdn, not disabled. */
+async function requireCdnProfile(deps: PhisCdnCommandDeps, site: { id: number; key: string }, profileKey: string) {
+  const profile = await readProfile(deps.pool, site.id, { key: profileKey });
+  if (!profile) throw new Error(`Site ${site.key} has no Storage Profile "${profileKey}".`);
+  if ((profile.flags & PhiMediaStorageProfileFlags.Cdn) === 0) {
+    throw new Error(`Storage Profile "${profileKey}" is not a CDN Profile. Add the bucket with phis storage add --cdn.`);
+  }
+  if ((profile.flags & PhiMediaStorageProfileFlags.Disabled) !== 0) {
+    throw new Error(`Storage Profile "${profileKey}" is disabled. Enable it first (phis storage enable).`);
+  }
+  return profile;
+}
+
+/** A new signing secret stored under a reference of its own: a rotation never overwrites the one in use. */
+async function storeSigningSecret(deps: PhisCdnCommandDeps, site: { id: number; key: string }) {
+  if (!deps.writeSecret) throw new Error("This command cannot store a secret here.");
+  const reference = buildPhiSecretReference({
+    owner: { kind: "core" },
+    siteKey: site.key,
+    name: phisCdnSigningSecretName(randomBytes(6).toString("hex")),
+  });
+  const value = newPhisCdnSigningSecret();
+  await deps.writeSecret({ reference, value, siteId: site.id });
+  return { reference, value };
 }
 
 /*
@@ -141,15 +210,21 @@ export async function attachCdn(deps: PhisCdnCommandDeps, flags: FlagMap) {
   const site = await requireSite(deps.pool, flags);
   const profileKey = required(flags, "profile");
   const publicBaseUrl = readPhisCdnPublicBaseUrl(required(flags, "public-base-url"));
-  const profile = await readProfile(deps.pool, site.id, { key: profileKey });
-  if (!profile) throw new Error(`Site ${site.key} has no Storage Profile "${profileKey}".`);
-  if ((profile.flags & PhiMediaStorageProfileFlags.Cdn) === 0) {
-    throw new Error(`Storage Profile "${profileKey}" is not a CDN Profile. Add the bucket with phis storage add --cdn.`);
-  }
-  if ((profile.flags & PhiMediaStorageProfileFlags.Disabled) !== 0) {
-    throw new Error(`Storage Profile "${profileKey}" is disabled. Enable it first (phis storage enable).`);
+  const profile = await requireCdnProfile(deps, site, profileKey);
+  const privateKey = optional(flags, "private-profile");
+  const privateProfile = privateKey === undefined ? null : await requireCdnProfile(deps, site, privateKey);
+  if (privateProfile) {
+    if (privateProfile.id === profile.id) throw new Error("--private-profile must be another bucket than --profile: a prefix in one bucket is not private.");
+    const path = new URL(publicBaseUrl).pathname;
+    if (path !== "/" && path !== "") {
+      throw new Error(`A CDN with a private bucket is served from a host's root; ${publicBaseUrl} has a path, and ${"/.p/"} would not be its own.`);
+    }
   }
   const existing = await readSiteCdn(deps.pool, site.id);
+  if (existing && existing.privateStorageProfileId !== null && privateProfile && existing.privateStorageProfileId !== privateProfile.id) {
+    const gated = await listSiteCdnFiles(deps.pool, site.id, { limit: 1, includeWithdrawn: true, access: "private" });
+    if (gated.length > 0) throw new Error(`The CDN of ${site.key} holds Private files in another private bucket. A key is written once; they cannot move.`);
+  }
   if (existing && existing.storageProfileId !== profile.id) {
     const offered = await listSiteCdnFiles(deps.pool, site.id, { limit: 1 });
     if (offered.length > 0) {
@@ -157,18 +232,40 @@ export async function attachCdn(deps: PhisCdnCommandDeps, flags: FlagMap) {
     }
   }
   const adapter = await adapterOf(deps, profile);
+  if (privateProfile) await adapterOf(deps, privateProfile);
+  if (existing?.privateStorageProfileId != null && !privateProfile) {
+    const path = new URL(publicBaseUrl).pathname;
+    if (path !== "/" && path !== "") throw new Error(`The CDN of ${site.key} has a private bucket, so it is served from a host's root; ${publicBaseUrl} has a path.`);
+  }
   await deps.pool.query(
     `INSERT INTO phis.site_cdns (site_id, storage_profile_id, public_base_url) VALUES ($1, $2, $3)
      ON CONFLICT (site_id) DO UPDATE SET storage_profile_id = EXCLUDED.storage_profile_id,
        public_base_url = EXCLUDED.public_base_url, updated_at = NOW()`,
     [site.id, profile.id, publicBaseUrl],
   );
+  // The private side: the bucket, and a signing secret where the CDN has none yet; an existing one is kept.
+  let secretCreated = false;
+  if (privateProfile) {
+    let reference = existing?.signingSecretReference ?? null;
+    if (!reference) {
+      reference = (await storeSigningSecret(deps, site)).reference;
+      secretCreated = true;
+    }
+    await setSiteCdnPrivate(deps.pool, { siteId: site.id, privateStorageProfileId: privateProfile.id, signingSecretReference: reference });
+  }
+  const after = (await readSiteCdn(deps.pool, site.id))!;
+  const privateKeyNow = after.privateStorageProfileId === null
+    ? null
+    : (await readProfile(deps.pool, site.id, { id: after.privateStorageProfileId }))?.key ?? null;
   return {
     ok: true,
     action: "cdn.attach" as const,
     site: site.key,
     profile: profile.key,
     publicBaseUrl,
+    privateProfile: privateKeyNow,
+    signsAddresses: after.privateStorageProfileId !== null && after.signingSecretReference !== null,
+    secretCreated,
     delivery: await checkDelivery(adapter, publicBaseUrl),
   };
 }
@@ -198,7 +295,18 @@ export async function detachCdn(deps: PhisCdnCommandDeps, flags: FlagMap) {
   } finally {
     client.release();
   }
-  return { ok: true, action: "cdn.detach" as const, site: site.key };
+  // The signing secret signs nothing once the CDN is gone.
+  const secretRemoved = cdn.signingSecretReference !== null && deps.deleteSecret
+    ? await deps.deleteSecret(cdn.signingSecretReference)
+    : false;
+  return { ok: true, action: "cdn.detach" as const, site: site.key, secretRemoved };
+}
+
+/** `--requires a,b` as product ids, in the order given; undefined where it is not given. */
+function readRequires(flags: FlagMap) {
+  const value = optional(flags, "requires");
+  if (value === undefined) return undefined;
+  return value.split(",").map((entry) => entry.trim()).filter((entry) => entry.length > 0);
 }
 
 /** `--os`/`--arch` as stated, else what the file name makes obvious (`guessPhisCdnPlatform`). */
@@ -218,7 +326,12 @@ export async function publishCdnFile(deps: PhisCdnCommandDeps, flags: FlagMap) {
   const file = path.resolve(required(flags, "file"));
   const fileName = optional(flags, "as") ?? path.basename(file);
   const platform = readPlatform(flags, fileName);
+  const gated = flags.get("private") === true;
+  const requires = readRequires(flags);
+  if (!gated && requires !== undefined) throw new Error("--requires belongs to --private: a public file requires nothing.");
+  if (gated && requires === undefined) throw new Error("--private needs --requires <product>[,<product>]: the products one of which a person must hold.");
   const published = await publishPhisCdnFileFromDisk(deps.pool, target, {
+    private: gated ? { requires: requires! } : null,
     root: deps.root,
     file,
     name: required(flags, "name"),
@@ -244,10 +357,13 @@ export async function listCdnFiles(deps: PhisCdnCommandDeps, flags: FlagMap) {
   const cdn = await readSiteCdn(deps.pool, site.id);
   if (!cdn) throw new Error(`Site ${site.key} has no CDN.`);
   const profile = await readProfile(deps.pool, site.id, { id: cdn.storageProfileId });
+  const access = optional(flags, "access") ?? "all";
+  if (access !== "public" && access !== "private" && access !== "all") throw new Error(`--access "${access}" is not one of: public, private, all.`);
   const rows = await listSiteCdnFiles(deps.pool, site.id, {
     name: optional(flags, "name") ?? null,
     includeWithdrawn: flags.get("withdrawn") === true,
     all: true,
+    access,
   });
   return {
     ok: true,
@@ -261,6 +377,7 @@ export async function listCdnFiles(deps: PhisCdnCommandDeps, flags: FlagMap) {
         ...file,
         withdrawn: file.state !== "offered",
         deleted: file.state === "deleted",
+        private: isPhisCdnFilePrivate(row),
         platform: namePhisCdnPlatform(file.os, file.arch),
       };
     }),
@@ -317,72 +434,6 @@ export function prunePhisCdnUploadsForCli(deps: PhisCdnCommandDeps, options: { d
   });
 }
 
-/** The server block of the CDN's host: GET only, cached for good, never rendered, a proxy to the bucket. */
-export function renderPhisCdnNginxConfig(input: { host: string; upstream: string; tls: boolean }) {
-  // A map is http-wide, so its variable carries the host: two CDNs on one nginx must not clash.
-  const cacheVariable = `phis_cdn_cache_${input.host.replace(/[^A-Za-z0-9]/gu, "_")}`;
-  const proxy = [
-    "    location / {",
-    "        limit_except GET { deny all; }",
-    `        proxy_pass ${input.upstream};`,
-    "        proxy_http_version 1.1;",
-    "        # Garage serves the bucket named after the host it is asked for.",
-    "        proxy_set_header Host $host;",
-    "        proxy_buffering off;",
-    "        proxy_hide_header Cache-Control;",
-    "        proxy_hide_header Content-Disposition;",
-    "        # A key is written once, so its bytes never change; an answer without them may change.",
-    `        add_header Cache-Control $${cacheVariable} always;`,
-    "        # Downloaded, never rendered: a <video> or <img> still plays, a navigation saves the file.",
-    "        add_header Content-Disposition \"attachment\" always;",
-    "        add_header X-Content-Type-Options \"nosniff\" always;",
-    ...(input.tls ? ["        add_header Strict-Transport-Security \"max-age=31536000; includeSubDomains\" always;"] : []),
-    "    }",
-  ];
-  const acme = [
-    "    location /.well-known/acme-challenge/ {",
-    `        root ${NGINX_ACME_WEBROOT};`,
-    "    }",
-  ];
-  const lines = [
-    `# The CDN of a phis Site, written by phis cdn nginx. Written whole each time: change the flags, not the file.`,
-    "",
-    "# Only a file is cached for good. A 404 must not outlive the publish that ends it.",
-    `map $status $${cacheVariable} {`,
-    "    200 \"public, max-age=31536000, immutable\";",
-    "    206 \"public, max-age=31536000, immutable\";",
-    "    304 \"public, max-age=31536000, immutable\";",
-    "    default \"no-store\";",
-    "}",
-    "",
-    "server {",
-    "    listen 80;",
-    "    listen [::]:80;",
-    `    server_name ${input.host};`,
-    "",
-    ...acme,
-    "",
-    ...(input.tls ? ["    location / {", "        return 301 https://$host$request_uri;", "    }"] : proxy),
-    "}",
-  ];
-  if (input.tls) {
-    lines.push(
-      "",
-      "server {",
-      "    listen 443 ssl;",
-      "    listen [::]:443 ssl;",
-      `    server_name ${input.host};`,
-      "",
-      `    ssl_certificate /etc/letsencrypt/live/${input.host}/fullchain.pem;`,
-      `    ssl_certificate_key /etc/letsencrypt/live/${input.host}/privkey.pem;`,
-      "",
-      ...proxy,
-      "}",
-    );
-  }
-  return `${lines.join("\n")}\n`;
-}
-
 export function readUpstream(flags: FlagMap) {
   const upstream = required(flags, "upstream");
   let url: URL;
@@ -425,25 +476,157 @@ async function readCdnHost(deps: PhisCdnCommandDeps, flags: FlagMap) {
   if (url.pathname !== "/" && url.pathname !== "") {
     throw new Error(`The CDN of ${site.key} is served under a path (${cdn.publicBaseUrl}); its host is not this command's to configure.`);
   }
-  return { site, host: url.hostname };
+  return { site, cdn, host: url.hostname };
 }
 
-/** `phis cdn nginx`: prints the host's file, or with `--write` puts it in place and reloads. */
+/**
+ * The private bucket's name as the storage's web port serves it -- `--private-host`, else the private
+ * Profile's `bucket` -- and where the secret file (and Apache's Lua) lie. Null for a CDN without one.
+ */
+async function readPrivateHostInput(
+  deps: PhisCdnCommandDeps,
+  flags: FlagMap,
+  site: { id: number; key: string },
+  cdn: SiteCdnRecord,
+  format: PhisCdnWebServerFormat,
+  host: string,
+): Promise<PhisCdnPrivateHostInput | null> {
+  if (cdn.privateStorageProfileId === null) return null;
+  const profile = await readProfile(deps.pool, site.id, { id: cdn.privateStorageProfileId });
+  if (!profile) throw new Error(`The CDN of ${site.key} names private Storage Profile #${cdn.privateStorageProfileId}, which is gone.`);
+  const stated = optional(flags, "private-host");
+  const bucket = stated ?? (typeof profile.config.bucket === "string" ? profile.config.bucket : undefined);
+  if (!bucket || !/^[a-z0-9][a-z0-9.-]{1,252}$/u.test(bucket)) {
+    throw new Error(`Storage Profile "${profile.key}" names no bucket this command can serve by Host; state it with --private-host <bucket>.`);
+  }
+  const defaults = defaultPhisCdnPrivateFiles(format, host);
+  return { bucketHost: bucket, secretFile: optional(flags, "secret-file") ?? defaults.secretFile, ...(defaults.luaFile ? { luaFile: defaults.luaFile } : {}) };
+}
+
+/** The signing secret as stored, refused where it is missing or not one Core wrote. */
+async function readSigningSecret(deps: PhisCdnCommandDeps, cdn: SiteCdnRecord, siteKey: string) {
+  if (!cdn.signingSecretReference) throw new Error(`The CDN of ${siteKey} has no signing secret. Attach a private bucket: phis cdn attach --private-profile <key>.`);
+  const secret = await deps.readSecret(cdn.signingSecretReference);
+  if (!secret || !PHIS_CDN_SIGNING_SECRET_PATTERN.test(secret)) {
+    throw new Error(`The signing secret of ${siteKey} (${cdn.signingSecretReference}) is missing or not one phis wrote. Rotate it: phis cdn rotate-secret.`);
+  }
+  return secret;
+}
+
+/**
+ * `phis cdn nginx [--format nginx|apache|caddy]`: prints the host's file (and, for Apache with a private
+ * bucket, the Lua beside it). `--secret-file <path>` writes the signing secret there in the format's syntax;
+ * `--write` (nginx only, on this host) puts the file and the secret in place, checks and reloads. The secret
+ * is never printed.
+ */
 export async function configureCdnNginx(deps: PhisCdnCommandDeps, flags: FlagMap) {
-  const { site, host } = await readCdnHost(deps, flags);
-  const content = renderPhisCdnNginxConfig({ host, upstream: readUpstream(flags), tls: flags.get("tls") === true });
-  if (flags.get("write") !== true) return { ok: true, action: "cdn.nginx" as const, site: site.key, host, written: null, content };
-  return { ok: true, action: "cdn.nginx" as const, site: site.key, host, written: writeNginx(host, content), content };
+  const format = readPhisCdnWebServerFormat(optional(flags, "format"));
+  const { site, cdn, host } = await readCdnHost(deps, flags);
+  const gated = await readPrivateHostInput(deps, flags, site, cdn, format, host);
+  const write = flags.get("write") === true;
+  if (write && format !== "nginx") throw new Error(`--write writes nginx on this host; place the ${format} files yourself (leave out --write).`);
+  const rendered = renderPhisCdnWebServer(format, { host, upstream: readUpstream(flags), tls: flags.get("tls") === true, private: gated });
+  let secretFile: { path: string; group: string | null } | null = null;
+  if (gated && (write || optional(flags, "secret-file") !== undefined)) {
+    secretFile = writePhisCdnServerFile(gated.secretFile, renderPhisCdnSecretFile(format, host, await readSigningSecret(deps, cdn, site.key)));
+  }
+  const base = {
+    ok: true,
+    action: "cdn.nginx" as const,
+    format,
+    site: site.key,
+    host,
+    private: gated ? { bucketHost: gated.bucketHost, secretFile: gated.secretFile, luaFile: gated.luaFile ?? null } : null,
+    secretFile,
+    companions: rendered.companions,
+    content: rendered.content,
+  };
+  if (!write) return { ...base, written: null };
+  return { ...base, written: writeNginx(host, rendered.content) };
 }
 
-/** `phis cdn tls`: the plain file, a certificate over its challenge, then the HTTPS file. */
+/** `phis cdn tls`: the plain file, a certificate over its challenge, then the HTTPS file (nginx). */
 export async function obtainCdnTls(deps: PhisCdnCommandDeps, flags: FlagMap) {
-  const { site, host } = await readCdnHost(deps, flags);
+  const { site, cdn, host } = await readCdnHost(deps, flags);
   const upstream = readUpstream(flags);
-  writeNginx(host, renderPhisCdnNginxConfig({ host, upstream, tls: false }));
+  const gated = await readPrivateHostInput(deps, flags, site, cdn, "nginx", host);
+  if (gated) writePhisCdnServerFile(gated.secretFile, renderPhisCdnSecretFile("nginx", host, await readSigningSecret(deps, cdn, site.key)));
+  writeNginx(host, renderPhisCdnNginxConfig({ host, upstream, tls: false, private: gated }));
   const certificate = obtainPhiCertificate({ kind: "nginx", domain: host, email: optional(flags, "email") ?? null });
-  const written = writeNginx(host, renderPhisCdnNginxConfig({ host, upstream, tls: true }));
+  const written = writeNginx(host, renderPhisCdnNginxConfig({ host, upstream, tls: true, private: gated }));
   return { ok: true, action: "cdn.tls" as const, site: site.key, host, certificate: certificate.command, written };
+}
+
+/**
+ * `phis cdn rotate-secret`: a new signing secret under a new reference, the old one removed. Addresses minted
+ * before stop verifying once the web server reads the new one (`403`); a client mints again, and a minted
+ * address lives an hour at most. `--secret-file <path> [--format]` writes the new one there; `--write`
+ * writes nginx's default file on this host and reloads it.
+ */
+export async function rotateCdnSecret(deps: PhisCdnCommandDeps, flags: FlagMap) {
+  const site = await requireSite(deps.pool, flags);
+  const cdn = await readSiteCdn(deps.pool, site.id);
+  if (!cdn || cdn.privateStorageProfileId === null || !cdn.signingSecretReference) {
+    throw new Error(`The CDN of ${site.key} has no private bucket, so it signs nothing. Attach one: phis cdn attach --private-profile <key>.`);
+  }
+  const format = readPhisCdnWebServerFormat(optional(flags, "format"));
+  const write = flags.get("write") === true;
+  if (write && format !== "nginx") throw new Error(`--write writes nginx on this host; write the ${format} secret with --secret-file.`);
+  const host = new URL(cdn.publicBaseUrl).hostname;
+  const stored = await storeSigningSecret(deps, site);
+  await setSiteCdnPrivate(deps.pool, { siteId: site.id, privateStorageProfileId: cdn.privateStorageProfileId, signingSecretReference: stored.reference });
+  const previousRemoved = deps.deleteSecret ? await deps.deleteSecret(cdn.signingSecretReference) : false;
+  const path = optional(flags, "secret-file") ?? (write ? defaultPhisCdnPrivateFiles("nginx", host).secretFile : undefined);
+  const secretFile = path === undefined ? null : writePhisCdnServerFile(path, renderPhisCdnSecretFile(format, host, stored.value));
+  const reload = write ? [runPhiSystemCommand("nginx", ["-t"]), reloadPhiWebServer("nginx", "reload")] : null;
+  return {
+    ok: true,
+    action: "cdn.rotate-secret" as const,
+    site: site.key,
+    host,
+    reference: stored.reference,
+    previousRemoved,
+    secretFile,
+    reloaded: reload,
+    note: secretFile
+      ? format === "apache"
+        ? "Apache's Lua reads the secret per request: no reload needed."
+        : write ? "nginx was reloaded." : "Reload nginx to read the new secret."
+      : "Write the new secret where the CDN host reads it (--secret-file, or phis cdn nginx --write), then reload; until then it refuses new addresses.",
+  };
+}
+
+/**
+ * `phis cdn access`: what a Private file requires, replaced whole -- the one thing about it that changes.
+ * The bytes and the key never do.
+ */
+export async function setCdnFileAccess(deps: PhisCdnCommandDeps, flags: FlagMap) {
+  const { site, target } = await openCdn(deps, flags);
+  const key = required(flags, "key");
+  const row = await readSiteCdnFile(deps.pool, site.id, key, { includeWithdrawn: true });
+  if (!row) throw new Error(`${key} is not published on ${site.key}.`);
+  if (!isPhisCdnFilePrivate(row)) throw new Error(`${key} is a public file; only what a Private file requires can change.`);
+  const requires = readRequires(flags);
+  if (requires === undefined) throw new Error("Missing --requires <product>[,<product>].");
+  const access = await resolvePhisCdnAccess(deps.pool, target, { gated: true, requires });
+  if (!await replaceSiteCdnFileRequirements(deps.pool, { siteId: site.id, key, requiredProductIds: access.productIds })) {
+    throw new PhisCdnPublishRefusal("not-configured", `${key} is no Private file of ${site.key}.`);
+  }
+  const after = (await readSiteCdnFile(deps.pool, site.id, key, { includeWithdrawn: true }))!;
+  return { ok: true, action: "cdn.access" as const, site: site.key, key, before: row.requires ?? [], requires: after.requires ?? [] };
+}
+
+/** `phis cdn grants`: the addresses Core minted, newest first -- subject, Add-on, nonce, never an address. */
+export async function listCdnGrants(deps: PhisCdnCommandDeps, flags: FlagMap) {
+  const site = await requireSite(deps.pool, flags);
+  if (!await readSiteCdn(deps.pool, site.id)) throw new Error(`Site ${site.key} has no CDN.`);
+  const sinceText = optional(flags, "since");
+  const since = sinceText === undefined ? null : new Date(sinceText);
+  if (since && Number.isNaN(since.getTime())) throw new Error(`--since "${sinceText}" is not an ISO instant.`);
+  const limitText = optional(flags, "limit") ?? "100";
+  if (!/^[0-9]{1,4}$/u.test(limitText) || Number(limitText) < 1 || Number(limitText) > 1000) throw new Error("--limit is 1 to 1000.");
+  const grants = await listSiteCdnGrants(deps.pool, { siteId: site.id, key: optional(flags, "key") ?? null, since, limit: Number(limitText) });
+  return { ok: true, action: "cdn.grants" as const, site: site.key, grants };
 }
 
 export async function runPhisCdnCommand(deps: PhisCdnCommandDeps, command: string | undefined, flags: FlagMap) {
@@ -456,7 +639,10 @@ export async function runPhisCdnCommand(deps: PhisCdnCommandDeps, command: strin
     case "check": return checkCdn(deps, flags);
     case "nginx": return configureCdnNginx(deps, flags);
     case "tls": return obtainCdnTls(deps, flags);
+    case "rotate-secret": return rotateCdnSecret(deps, flags);
+    case "access": return setCdnFileAccess(deps, flags);
+    case "grants": return listCdnGrants(deps, flags);
     default:
-      throw new Error("Unknown cdn command. Use: attach, detach, publish, list, withdraw, check, nginx, tls");
+      throw new Error("Unknown cdn command. Use: attach, detach, publish, list, withdraw, check, access, grants, nginx, tls, rotate-secret");
   }
 }

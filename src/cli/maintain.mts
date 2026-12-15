@@ -172,7 +172,7 @@ export const PHI_MAINTENANCE_TASKS: readonly PhiMaintenanceTask[] = Object.freez
   },
   {
     id: "queue-retention",
-    summary: "Forget sent mails, processed payment receipts and delivered Add-on events past their window.",
+    summary: "Forget sent mails, processed payment receipts, delivered Add-on events and CDN grants past their window.",
     run: (pool, { dryRun }) => forgetSettledPhisQueueRows(pool, { dryRun }),
   },
   addonStorageCounters,

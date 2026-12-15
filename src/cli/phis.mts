@@ -337,6 +337,10 @@ function printCdnResult(result: Awaited<ReturnType<typeof runPhisCdnCommand>>) {
   switch (result.action) {
     case "cdn.attach":
       console.log(`The CDN of ${result.site} is Storage Profile "${result.profile}", served from ${result.publicBaseUrl}.`);
+      if (result.privateProfile) {
+        console.log(`  Private files go to Storage Profile "${result.privateProfile}"${result.secretCreated ? "; a new signing secret is stored" : ""}.`);
+        console.log("  Write the CDN host's file again: phis cdn nginx (it now checks minted addresses under /.p/).");
+      }
       console.log(result.delivery.delivers
         ? "  Delivery checked: a probe object came back through the public address."
         : `  WARNING: delivery not confirmed. ${result.delivery.finding}`);
@@ -348,14 +352,15 @@ function printCdnResult(result: Awaited<ReturnType<typeof runPhisCdnCommand>>) {
       console.log(`Published ${result.file.key} on ${result.site} (${formatBytes(result.file.sizeBytes)}, ${result.file.contentType}).`);
       console.log(`  sha256 ${result.file.sha256}${result.verified ? " (verified by the storage)" : ""}`);
       console.log(`  for ${formatCdnPlatform(result.platform)}`);
-      console.log(`  ${result.file.url}`);
+      console.log(result.file.url ? `  ${result.file.url}` : `  Private: requires one of ${result.file.requires.join(", ")}; reached only through a minted address.`);
       return;
     case "cdn.list":
       console.log(`CDN of ${result.site}: ${result.publicBaseUrl} (Profile "${result.profile ?? "?"}")`);
       for (const file of result.files) {
         const origin = file.origin.kind === "addon" ? `addon ${file.origin.addonId}` : file.origin.kind;
         console.log(`${file.key}  ${formatBytes(file.sizeBytes)}  ${file.publishedAt}  ${file.storage}  ${origin}  ` +
-          `${formatCdnPlatform(file.platform)}${file.state === "offered" ? "" : `  ${file.state.toUpperCase()}`}`);
+          `${formatCdnPlatform(file.platform)}${file.private ? `  PRIVATE (${(file.requires ?? []).join(", ")})` : ""}` +
+          `${file.state === "offered" ? "" : `  ${file.state.toUpperCase()}`}`);
         if (file.storage === "link") console.log(`    -> ${file.url}`);
       }
       if (result.files.length === 0) console.log("(no files)");
@@ -379,12 +384,33 @@ function printCdnResult(result: Awaited<ReturnType<typeof runPhisCdnCommand>>) {
     case "cdn.nginx":
       if (!result.written) {
         process.stdout.write(result.content);
+        for (const companion of result.companions) {
+          process.stdout.write(`\n# ---- ${companion.path} ----\n${companion.content}`);
+        }
+        if (result.secretFile) console.error(`Wrote the signing secret to ${result.secretFile.path} (0640${result.secretFile.group ? `, group ${result.secretFile.group}` : ""}).`);
+        else if (result.private) console.error(`The private side reads its secret from ${result.private.secretFile}: write it with --secret-file ${result.private.secretFile}.`);
         return;
       }
       console.log(`Wrote ${result.written.path} for ${result.host} and reloaded nginx.`);
+      if (result.secretFile) console.log(`  The signing secret is in ${result.secretFile.path}.`);
       return;
     case "cdn.tls":
       console.log(`Obtained a certificate for ${result.host} and wrote ${result.written.path}.`);
+      return;
+    case "cdn.rotate-secret":
+      console.log(`Rotated the signing secret of ${result.site} (${result.reference}).`);
+      if (result.secretFile) console.log(`  Wrote it to ${result.secretFile.path}.`);
+      console.log(`  ${result.note}`);
+      return;
+    case "cdn.access":
+      console.log(`${result.key} on ${result.site} now requires one of: ${result.requires.join(", ")} (was ${result.before.join(", ")}).`);
+      return;
+    case "cdn.grants":
+      for (const grant of result.grants) {
+        console.log(`${grant.mintedAt}  ${grant.key}  ${grant.subject}  ${grant.addonId ?? "-"}  n=${grant.nonce}` +
+          `${(grant.flags & 1) !== 0 ? "  resume" : ""}  until ${grant.expiresAt}`);
+      }
+      if (result.grants.length === 0) console.log("(no grants)");
       return;
   }
 }
@@ -545,17 +571,24 @@ Usage:
   phis storage probe --site <site key> [--key <profile key>]
 
   phis cdn attach   --site <site key> --profile <profile key> --public-base-url <https://host>
+                    [--private-profile <profile key>]
   phis cdn detach   --site <site key>
   phis cdn publish  --site <site key> --name <name> --version <version> --file <path>
                     [--as <file name>] [--content-type <type>]
                     [--os linux,windows,macos,android,ios,chromeos,other]
                     [--arch x64,arm64,x86,arm32,riscv64]
-  phis cdn list     --site <site key> [--name <name>] [--withdrawn]
+                    [--private --requires <product id>[,<product id>]]
+  phis cdn list     --site <site key> [--name <name>] [--withdrawn] [--access public|private|all]
   phis cdn withdraw --site <site key> --key <name/version/file> [--delete]
   phis cdn check    --site <site key> [--adopt]
-  phis cdn nginx    --site <site key> --upstream <origin> [--tls] [--write]
-  phis cdn tls      --site <site key> --upstream <origin> [--email <email>]
-  phis api nginx    --site <site key> --host <api host> --upstream <site origin> [--core <origin>] [--tls] [--write]
+  phis cdn access   --site <site key> --key <name/version/file> --requires <product id>[,<product id>]
+  phis cdn grants   --site <site key> [--key <name/version/file>] [--since <iso>] [--limit <n>]
+  phis cdn nginx    --site <site key> --upstream <origin> [--format nginx|apache|caddy] [--tls]
+                    [--secret-file <path>] [--private-host <bucket>] [--write]
+  phis cdn tls      --site <site key> --upstream <origin> [--email <email>] [--secret-file <path>] [--private-host <bucket>]
+  phis cdn rotate-secret --site <site key> [--format nginx|apache] [--secret-file <path>] [--write]
+  phis api nginx    --site <site key> --host <api host> --upstream <site origin> [--core <origin>]
+                    [--format nginx|apache] [--tls] [--write]
   phis api tls      --site <site key> --host <api host> --upstream <site origin> [--core <origin>] [--email <email>]
 
   phis payment profile list   --site <site key>
@@ -4230,7 +4263,15 @@ async function main() {
   if (group === "cdn") {
     const readStorageSecret = (reference: string) =>
       readPhisSecretWithDb(getPool(), reference, requireSecretKeyring());
-    const result = await runPhisCdnCommand({ root: configRoot, pool: getPool(), readSecret: readStorageSecret }, command, flags);
+    const result = await runPhisCdnCommand({
+      root: configRoot,
+      pool: getPool(),
+      readSecret: readStorageSecret,
+      writeSecret: async ({ reference, value, siteId }) => {
+        await writePhisSecretWithDb(getPool(), { reference, value, key: requireSecretKeyring().current, siteId });
+      },
+      deleteSecret: (reference) => deletePhisSecretWithDb(getPool(), reference),
+    }, command, flags);
     if (json) {
       printJson(result);
       return;

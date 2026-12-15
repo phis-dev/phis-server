@@ -5,7 +5,7 @@ import { NextResponse } from "next/server";
 import type { PhisCdnAdminFileV1, PhisCdnUploadStateV1 } from "@phis/contracts/addon";
 import { resolvePhiMediaUploadPartCount } from "@phis/contracts/addon";
 
-import { readSiteCdn, readSiteCdnFile, readSiteCdnProfile, readSiteKey, type SiteCdnUploadRecord } from "@/db/site-cdn.mts";
+import { readSiteCdn, readSiteCdnFile, readSiteCdnProfile, readSiteKey, type SiteCdnProfileRecord, type SiteCdnUploadRecord } from "@/db/site-cdn.mts";
 import { ensureSiteMediaConfig, ensureSiteMediaSpace } from "@/db/media-spaces";
 import { PhiServiceProviderUnavailableError } from "@/lib/addons/services";
 import { namePhisCdnUploadStatus, PhisCdnUploadStatusCode, presentPhisCdnAdminFile } from "@/lib/cdn-core";
@@ -61,31 +61,36 @@ export async function openPhisCdnTarget(siteId: number, siteKey?: string | null)
   const key = siteKey ?? await readSiteKey(pool, siteId);
   const profile = await readSiteCdnProfile(pool, siteId, { id: cdn.storageProfileId });
   if (!key || !profile) return null;
+  const privateProfile = cdn.privateStorageProfileId === null
+    ? null
+    : await readSiteCdnProfile(pool, siteId, { id: cdn.privateStorageProfileId });
+  const open = (bucket: SiteCdnProfileRecord) => lazyStorage(async () => {
+    try {
+      return await createPhisMediaStorageServiceForProfile({
+        providerId: bucket.providerId as PhisMediaStorageProviderId,
+        config: bucket.config,
+        secretReference: bucket.secretReference,
+        siteId,
+      }, key);
+    } catch (error) {
+      if (error instanceof PhiServiceProviderUnavailableError) {
+        logRuntimeEvent("error", "media.storage.provider_unavailable", {
+          message: `Storage Provider ${bucket.providerId} of the CDN cannot be opened on this Instance: ${error.reason}.`,
+          siteKey: key,
+          meta: { siteId, providerId: bucket.providerId, reason: error.reason },
+        });
+        throw new PhisCdnStorageUnavailableError("The CDN's storage is not available on this server.");
+      }
+      throw error;
+    }
+  });
   return {
     siteId,
     siteKey: key,
     cdn,
     profile,
-    storage: lazyStorage(async () => {
-      try {
-        return await createPhisMediaStorageServiceForProfile({
-          providerId: profile.providerId as PhisMediaStorageProviderId,
-          config: profile.config,
-          secretReference: profile.secretReference,
-          siteId,
-        }, key);
-      } catch (error) {
-        if (error instanceof PhiServiceProviderUnavailableError) {
-          logRuntimeEvent("error", "media.storage.provider_unavailable", {
-            message: `Storage Provider ${profile.providerId} of the CDN cannot be opened on this Instance: ${error.reason}.`,
-            siteKey: key,
-            meta: { siteId, providerId: profile.providerId, reason: error.reason },
-          });
-          throw new PhisCdnStorageUnavailableError("The CDN's storage is not available on this server.");
-        }
-        throw error;
-      }
-    }),
+    storage: open(profile),
+    private: privateProfile ? { profile: privateProfile, storage: open(privateProfile) } : null,
   };
 }
 
@@ -111,6 +116,8 @@ const REFUSAL_RESPONSES: Record<string, { error: string; status: number }> = {
   "part-digests": { error: "part_digests", status: 400 },
   "no-public-endpoint": { error: "no_public_endpoint", status: 503 },
   "storage-failed": { error: "storage_unavailable", status: 503 },
+  "private-not-configured": { error: "private_not_configured", status: 422 },
+  "requires-invalid": { error: "requires_invalid", status: 422 },
 };
 
 /** The answer to an error the pipeline threw, or null where it is not one it names. */

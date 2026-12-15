@@ -141,6 +141,7 @@ describe.skipIf(!configured)("cdn-publish:v1 and the CDN pipeline", () => {
       cdn: (await readSiteCdn(pool, site.id))!,
       profile: (await readSiteCdnProfile(pool, site.id, { id: rows[0]!.id }))!,
       storage: storage.adapter(),
+      private: null,
     };
     storage.reset();
     source.files.clear();
@@ -397,7 +398,10 @@ describe.skipIf(!configured)("cdn-publish:v1 and the CDN pipeline", () => {
       .toMatchObject({ refusal: "too-large" });
     await expect(putPhisCdnFile(pool, target, { ...put, body: "" }, caller())).rejects.toThrow(/at least one byte/u);
     await expect(putPhisCdnFile(pool, target, { ...put, body: 7 as unknown as string }, caller())).rejects.toThrow(/body/u);
-    await expect(putPhisCdnFile(pool, target, { ...put, flags: 1 }, caller())).rejects.toThrow(/flags/u);
+    await expect(putPhisCdnFile(pool, target, { ...put, flags: 2 }, caller())).rejects.toThrow(/flags/u);
+    // Private is a refusal on a CDN without a private bucket, not a fault of the caller.
+    expect(await putPhisCdnFile(pool, target, { ...put, flags: 1, requires: ["@pgtest/releases:beta"] }, caller()))
+      .toMatchObject({ ok: false, refusal: "private-not-configured" });
     await expect(putPhisCdnFile(pool, target, { ...put, arch: 1 << 9 }, caller())).rejects.toThrow(/arch/u);
 
     // A name of another origin is not the caller's.

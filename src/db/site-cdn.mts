@@ -21,6 +21,10 @@ export type SiteCdnRecord = {
   siteId: number;
   storageProfileId: number;
   publicBaseUrl: string;
+  /** The Storage Profile of the private bucket that holds Private files; null where none is attached. */
+  privateStorageProfileId: number | null;
+  /** The `server_secrets` reference of the signing secret; set exactly when the private Profile is. */
+  signingSecretReference: string | null;
 };
 
 /** The Storage Profile behind a CDN, with what its probe settled (`checksum_algorithm`). */
@@ -35,20 +39,71 @@ export type SiteCdnProfileRecord = {
   checksumAlgorithm: string | null;
 };
 
-/** A file row with its origin; a row the origin sweep missed reads `origin: null`, never as the CLI's. */
+/**
+ * A file row with its origin and what it requires; a row the origin sweep missed reads `origin: null`, never
+ * as the CLI's. `requires` is read only for a Private row, the one kind that has any.
+ */
 const FILE_SELECT = `SELECT f.id, f.object_key, f.name, f.version, f.file_name, f.size_bytes, f.sha256, f.content_type,
             f.flags, f.published_at, o.origin, o.addon_id AS origin_addon_id,
-            o.actor_user_id AS origin_actor_user_id, o.source_url
+            o.actor_user_id AS origin_actor_user_id, o.source_url,
+            CASE WHEN (f.flags & ${PhisCdnFileFlags.Private}) <> 0 THEN ARRAY(
+              SELECT p.supplier_addon_id || ':' || p.key
+                FROM phis.site_cdn_file_requirements r
+                JOIN phis.products p ON p.id = r.product_id
+               WHERE r.file_id = f.id
+               ORDER BY (p.supplier_addon_id || ':' || p.key) COLLATE "C") ELSE NULL END AS requires
        FROM phis.site_cdn_files f
        LEFT JOIN phis.site_cdn_file_origins o ON o.file_id = f.id`;
 
+/**
+ * Which files a listing takes by access: public ones, Private ones, or both. What an Add-on reads without
+ * `PhisCdnQueryFlag.IncludePrivate` is `public`; the operator's and the CDN page's listings are `all`.
+ */
+export type SiteCdnAccess = "public" | "private" | "all";
+
+function accessSql(access: SiteCdnAccess, column = "f.flags") {
+  if (access === "public") return `(${column} & ${PhisCdnFileFlags.Private}) = 0`;
+  if (access === "private") return `(${column} & ${PhisCdnFileFlags.Private}) <> 0`;
+  return "TRUE";
+}
+
 export async function readSiteCdn(db: Queryable, siteId: number): Promise<SiteCdnRecord | null> {
-  const { rows } = await db.query<{ site_id: number; storage_profile_id: number; public_base_url: string }>(
-    `SELECT site_id, storage_profile_id, public_base_url FROM phis.site_cdns WHERE site_id = $1`,
+  const { rows } = await db.query<{
+    site_id: number; storage_profile_id: number; public_base_url: string;
+    private_storage_profile_id: number | null; signing_secret_reference: string | null;
+  }>(
+    `SELECT site_id, storage_profile_id, public_base_url, private_storage_profile_id, signing_secret_reference
+       FROM phis.site_cdns WHERE site_id = $1`,
     [siteId],
   );
   const row = rows[0];
-  return row ? { siteId: row.site_id, storageProfileId: row.storage_profile_id, publicBaseUrl: row.public_base_url } : null;
+  return row
+    ? {
+      siteId: row.site_id,
+      storageProfileId: row.storage_profile_id,
+      publicBaseUrl: row.public_base_url,
+      privateStorageProfileId: row.private_storage_profile_id,
+      signingSecretReference: row.signing_secret_reference,
+    }
+    : null;
+}
+
+/**
+ * Binds the private bucket and the signing secret to a Site's CDN, or moves them (`phis cdn attach
+ * --private-profile`, `phis cdn rotate-secret`). The CHECK holds both together and the private Profile apart
+ * from the public one.
+ */
+export async function setSiteCdnPrivate(db: Queryable, input: {
+  siteId: number;
+  privateStorageProfileId: number;
+  signingSecretReference: string;
+}) {
+  const { rowCount } = await db.query(
+    `UPDATE phis.site_cdns SET private_storage_profile_id = $2, signing_secret_reference = $3, updated_at = NOW()
+      WHERE site_id = $1`,
+    [input.siteId, input.privateStorageProfileId, input.signingSecretReference],
+  );
+  return rowCount === 1;
 }
 
 export async function readSiteCdnProfile(
@@ -79,7 +134,10 @@ export async function readSiteCdnProfile(
   };
 }
 
-/** One file by key. Withdrawn files only where asked for: an Add-on never sees them. */
+/**
+ * One file by key, Private or not: whoever hands it on decides whether its caller may see a Private one.
+ * Withdrawn files only where asked for: an Add-on never sees them.
+ */
 export async function readSiteCdnFile(
   db: Queryable,
   siteId: number,
@@ -96,18 +154,21 @@ export async function readSiteCdnFile(
 
 /**
  * Ordered by name, then newest first; at most `PHIS_CDN_LIST_LIMIT` unless `all`. Copies and links alike,
- * unless `copiesOnly` -- what the bucket check compares, since a link has nothing in the bucket.
+ * unless `copiesOnly` -- what the bucket check compares, since a link has nothing in the bucket. `access`
+ * is `all` unless stated: what a caller hands to an Add-on states `public` or, with `IncludePrivate`, `all`.
  */
 export async function listSiteCdnFiles(
   db: Queryable,
   siteId: number,
-  options: { name?: string | null; limit?: number; includeWithdrawn?: boolean; all?: boolean; copiesOnly?: boolean } = {},
+  options: {
+    name?: string | null; limit?: number; includeWithdrawn?: boolean; all?: boolean; copiesOnly?: boolean; access?: SiteCdnAccess;
+  } = {},
 ): Promise<PhisCdnFileRow[]> {
   const limit = options.all ? null : Math.min(Math.max(1, Math.trunc(options.limit ?? PHIS_CDN_LIST_LIMIT)), PHIS_CDN_LIST_LIMIT);
   const { rows } = await db.query<PhisCdnFileRow>(
     `${FILE_SELECT}
       WHERE f.site_id = $1 AND ($2::text IS NULL OR f.name = $2) AND ($3::boolean OR (f.flags & $4::int) = 0)
-        AND (NOT $6::boolean OR (f.flags & $7::int) = 0)
+        AND (NOT $6::boolean OR (f.flags & $7::int) = 0) AND ${accessSql(options.access ?? "all")}
       ORDER BY f.name, f.published_at DESC, f.object_key
       LIMIT $5`,
     [
@@ -129,12 +190,12 @@ export type SiteCdnFilesPagePosition = { name: string; publishedMicros: string; 
 export async function listSiteCdnFilesPage(
   db: Queryable,
   siteId: number,
-  options: { name: string | null; limit: number; after: SiteCdnFilesPagePosition | null },
+  options: { name: string | null; limit: number; after: SiteCdnFilesPagePosition | null; access: Exclude<SiteCdnAccess, "private"> },
 ): Promise<{ rows: PhisCdnFileRow[]; next: SiteCdnFilesPagePosition | null }> {
   const { rows } = await db.query<PhisCdnFileRow & { published_us: string }>(
     `SELECT m.*, (EXTRACT(EPOCH FROM m.published_at) * 1000000)::bigint::text AS published_us FROM (
        ${FILE_SELECT}
-        WHERE f.site_id = $1 AND ($2::text IS NULL OR f.name = $2) AND (f.flags & $3::int) = 0
+        WHERE f.site_id = $1 AND ($2::text IS NULL OR f.name = $2) AND (f.flags & $3::int) = 0 AND ${accessSql(options.access)}
      ) m
      WHERE $4::text IS NULL
         OR m.name > $4
@@ -159,6 +220,7 @@ export type SiteCdnAdminListQuery = {
   q: string | null;
   name: string | null;
   state: "offered" | "withdrawn" | "deleted" | "all";
+  access: SiteCdnAccess;
   sort: "publishedAt" | "name";
   dir: "asc" | "desc";
   page: number;
@@ -189,7 +251,7 @@ export async function listSiteCdnFilesForAdmin(
   const { rows } = await db.query<PhisCdnFileRow & { total: number }>(
     `WITH matched AS (
        ${FILE_SELECT}
-        WHERE f.site_id = $1 AND ${state}
+        WHERE f.site_id = $1 AND ${state} AND ${accessSql(query.access)}
           AND ($2::text IS NULL OR f.name = $2)
           AND ($3::text IS NULL OR f.name ILIKE $3 ESCAPE '\\' OR f.file_name ILIKE $3 ESCAPE '\\')
      ), counted AS (SELECT COUNT(*)::int AS total FROM matched)
@@ -228,26 +290,87 @@ export async function insertSiteCdnFile(db: Queryable, input: {
   sizeBytes: number;
   sha256: string;
   contentType: string;
-  /** `PhisCdnFileFlags.Linked` for a link, and the platform bits (`encodePhisCdnPlatformFlags`). */
+  /**
+   * `PhisCdnFileFlags.Linked` for a link, `PhisCdnFileFlags.Private` for a gated file, and the platform bits
+   * (`encodePhisCdnPlatformFlags`).
+   */
   flags: number;
   origin: SiteCdnFileOriginInput;
+  /** `phis.products` ids a Private file requires (`readSiteCdnRequiredProducts`); empty for a public one. */
+  requiredProductIds?: readonly number[];
 }): Promise<boolean> {
-  const { rowCount } = await db.query(
+  const required = [...(input.requiredProductIds ?? [])];
+  const gated = (input.flags & PhisCdnFileFlags.Private) !== 0;
+  if (gated !== required.length > 0) {
+    throw new Error(`${input.key}: a Private file requires at least one product, and a public one none.`);
+  }
+  const { rows } = await db.query<{ id: string }>(
     `WITH inserted AS (
        INSERT INTO phis.site_cdn_files (site_id, object_key, name, version, file_name, size_bytes, sha256, content_type, flags)
        VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9)
        ON CONFLICT (site_id, object_key) DO NOTHING
        RETURNING id
+     ), origin AS (
+       INSERT INTO phis.site_cdn_file_origins (file_id, origin, addon_id, actor_user_id, source_url)
+       SELECT id, $10, $11, $12, $13 FROM inserted
+     ), required AS (
+       INSERT INTO phis.site_cdn_file_requirements (file_id, product_id)
+       SELECT inserted.id, product_id FROM inserted CROSS JOIN unnest($14::int[]) AS product_id
      )
-     INSERT INTO phis.site_cdn_file_origins (file_id, origin, addon_id, actor_user_id, source_url)
-     SELECT id, $10, $11, $12, $13 FROM inserted`,
+     SELECT id::text FROM inserted`,
     [
       input.siteId, input.key, input.name, input.version, input.fileName, input.sizeBytes, input.sha256,
       input.contentType, input.flags, input.origin.origin, input.origin.addonId, input.origin.actorUserId,
-      input.origin.sourceUrl,
+      input.origin.sourceUrl, required,
     ],
   );
-  return rowCount === 1;
+  return rows.length === 1;
+}
+
+/**
+ * The `phis.products` ids of the products a Private file is to require, in the order asked; null where one of
+ * them is not a product of this Site. Any state counts: what the file requires is the product, not its
+ * offer, and a locked product simply entitles nobody (`entitlements:v1`).
+ */
+export async function readSiteCdnRequiredProducts(db: Queryable, siteId: number, productIds: readonly string[]): Promise<number[] | null> {
+  if (productIds.length === 0) return [];
+  const { rows } = await db.query<{ id: number; product: string }>(
+    `SELECT id, supplier_addon_id || ':' || key AS product FROM phis.products
+      WHERE site_id = $1 AND supplier_addon_id || ':' || key = ANY($2::text[])`,
+    [siteId, [...productIds]],
+  );
+  const byProduct = new Map(rows.map((row) => [row.product, row.id]));
+  const ids = productIds.map((product) => byProduct.get(product));
+  return ids.every((id): id is number => id !== undefined) ? ids : null;
+}
+
+/**
+ * Replaces what a Private file requires (`phis cdn access`, the CDN page's access update): the one thing about
+ * it that changes after publishing. False where the key is no Private file of the Site.
+ */
+export async function replaceSiteCdnFileRequirements(db: Queryable, input: {
+  siteId: number;
+  key: string;
+  requiredProductIds: readonly number[];
+}): Promise<boolean> {
+  if (input.requiredProductIds.length === 0) throw new Error("A Private file requires at least one product.");
+  const { rows } = await db.query<{ id: string }>(
+    `WITH file AS (
+       SELECT id FROM phis.site_cdn_files
+        WHERE site_id = $1 AND object_key = $2 AND (flags & ${PhisCdnFileFlags.Private}) <> 0
+        FOR UPDATE
+     ), cleared AS (
+       DELETE FROM phis.site_cdn_file_requirements r USING file
+        WHERE r.file_id = file.id AND NOT (r.product_id = ANY($3::int[]))
+     ), added AS (
+       INSERT INTO phis.site_cdn_file_requirements (file_id, product_id)
+       SELECT file.id, product_id FROM file CROSS JOIN unnest($3::int[]) AS product_id
+       ON CONFLICT DO NOTHING
+     )
+     SELECT id::text FROM file`,
+    [input.siteId, input.key, [...input.requiredProductIds]],
+  );
+  return rows.length === 1;
 }
 
 /** Marks a file withdrawn. False where there is no such file or it already was. */
@@ -635,4 +758,66 @@ export async function countSiteCdnGrants(db: Queryable, input: {
     [input.siteId, input.since, input.until, input.keys ? [...input.keys] : null],
   );
   return rows.map((row) => ({ key: row.key, grants: Number(row.grants), subjects: Number(row.subjects) }));
+}
+
+/**
+ * Records one minted address (`cdn-deliver:v1`): Core's count of who was handed which file. False where the
+ * nonce was taken on this Site already -- twelve random bytes, so in practice never; the caller mints again.
+ */
+export async function insertSiteCdnGrant(db: Queryable, input: {
+  siteId: number;
+  fileId: string | number;
+  subject: string;
+  addonId: string | null;
+  nonce: string;
+  flags: number;
+  mintedAt: Date;
+  expiresAt: Date;
+}): Promise<boolean> {
+  const { rowCount } = await db.query(
+    `INSERT INTO phis.site_cdn_grants (site_id, file_id, subject, addon_id, nonce, flags, minted_at, expires_at)
+     VALUES ($1, $2, $3, $4, $5, $6, $7, $8)
+     ON CONFLICT (site_id, nonce) DO NOTHING`,
+    [input.siteId, input.fileId, input.subject, input.addonId, input.nonce, input.flags, input.mintedAt, input.expiresAt],
+  );
+  return rowCount === 1;
+}
+
+export type SiteCdnGrantRecord = {
+  key: string;
+  subject: string;
+  addonId: string | null;
+  nonce: string;
+  flags: number;
+  mintedAt: string;
+  expiresAt: string;
+};
+
+/** The newest grants of a Site, of one key or all, for `phis cdn grants`: newest first, at most `limit`. */
+export async function listSiteCdnGrants(db: Queryable, input: {
+  siteId: number;
+  key: string | null;
+  since: Date | null;
+  limit: number;
+}): Promise<SiteCdnGrantRecord[]> {
+  const { rows } = await db.query<{
+    key: string; subject: string; addon_id: string | null; nonce: string; flags: number; minted_at: Date; expires_at: Date;
+  }>(
+    `SELECT f.object_key AS key, g.subject, g.addon_id, g.nonce, g.flags, g.minted_at, g.expires_at
+       FROM phis.site_cdn_grants g
+       JOIN phis.site_cdn_files f ON f.id = g.file_id AND f.site_id = g.site_id
+      WHERE g.site_id = $1 AND ($2::text IS NULL OR f.object_key = $2) AND ($3::timestamptz IS NULL OR g.minted_at >= $3)
+      ORDER BY g.minted_at DESC, g.id DESC
+      LIMIT $4`,
+    [input.siteId, input.key, input.since, input.limit],
+  );
+  return rows.map((row) => ({
+    key: row.key,
+    subject: row.subject,
+    addonId: row.addon_id,
+    nonce: row.nonce,
+    flags: row.flags,
+    mintedAt: new Date(row.minted_at).toISOString(),
+    expiresAt: new Date(row.expires_at).toISOString(),
+  }));
 }
