@@ -540,7 +540,7 @@ export async function issuePhisBillingDocument(actor: PhisBillingActor, input: P
         paymentState: null, settlements: [], writtenOff: null, dueAt: content.payment?.dueAt ?? null, creditedMinor: "0",
         subject: input.subject ?? null, consumerAddonId, reference, payment, subscription, taxTransactionId, correctsId: corrected?.record.id ?? null,
         issuedBy: issuedBySubjectId === null ? null : input.issuedBy!,
-        retainUntil: phisBillingRetainUntil(calendar.year, await siteRetentionYears(db, actor.siteId)), flags: 0, createdAt: new Date().toISOString(), version: 1,
+        retainUntil: phisBillingRetainUntil(issuedAt, timeZone, await siteRetentionYears(db, actor.siteId)), flags: 0, createdAt: new Date().toISOString(), version: 1,
         delivery: checked.delivery,
       },
     };
@@ -582,6 +582,7 @@ export async function issuePhisBillingDocument(actor: PhisBillingActor, input: P
 export async function preparePhisBillingPreview(actor: PhisBillingActor, input: PhisBillingDocumentPreviewInput, rules: PhisBillingIssueRules)
 : Promise<{ record: PhisBillingDocument; corrected: PhisBillingDocument | null }> {
   const prepared = await prepareIssue(actor, input as PhisBillingDocumentIssueInput, rules, "preview");
+  const timeZone = await siteTimeZone(actor.siteId);
   let result: { record: PhisBillingDocument; corrected: PhisBillingDocument | null } | null = null;
   try {
     await withPoolTransaction(getPool(), async db => {
@@ -596,7 +597,7 @@ export async function preparePhisBillingPreview(actor: PhisBillingActor, input: 
           paymentId: prepared.settled.paymentId, reference: prepared.settled.reference, recordedBy: prepared.settled.given.recordedBy ?? null, recordedAt: new Date().toISOString() }] : [],
         subject: input.subject ?? null, consumerAddonId: prepared.consumerAddonId, reference: prepared.reference, payment: prepared.payment,
         subscription: prepared.subscription, taxTransactionId: prepared.taxTransactionId, correctsId: checked.corrected?.record.id ?? null,
-        issuedBy: checked.issuedBySubjectId === null ? null : input.issuedBy!, retainUntil: phisBillingRetainUntil(new Date(prepared.issuedAt).getUTCFullYear()),
+        issuedBy: checked.issuedBySubjectId === null ? null : input.issuedBy!, retainUntil: phisBillingRetainUntil(prepared.issuedAt, timeZone, await siteRetentionYears(db, actor.siteId)),
         flags: 0, createdAt: new Date().toISOString(), version: 1, delivery: checked.delivery,
       };
       if (prepared.hasState) record.paymentState = phisBillingDerivePaymentState(record);
@@ -929,7 +930,6 @@ export function phisProviderDocumentCollector(listeners: () => readonly string[]
       let stored = await withPoolTransaction(getPool(), async db => {
         const existing = await findPhisProviderBillingDocument(db, payment.siteId, profile.providerAddonId, listedDocument.reference, true);
         if (existing) return existing;
-        const calendar = phisBillingCalendarOf(new Date(listedDocument.issuedAt), timeZone);
         const document: PhisStoredBillingDocument = {
           siteId: payment.siteId, subjectId: payment.documentSubject ? await findPhisBillingSubjectId(db, payment.siteId, payment.documentSubject) : null,
           providerReference: listedDocument.reference, seriesId: null, seriesYear: null, storageKey: null, idempotencyKey: null, request: null, voidReason: null,
@@ -948,7 +948,7 @@ export function phisProviderDocumentCollector(listeners: () => readonly string[]
             // What the Provider's document prints is the payment's recorded tax (a sale), or its refund's (a reversal).
             taxTransactionId: task.refundId === null ? payment.record.taxTransactionId
               : refunds.find(refund => refund.record.id === task.refundId)?.record.taxTransactionId ?? null,
-            correctsId: null, retainUntil: phisBillingRetainUntil(calendar.year, await siteRetentionYears(db, payment.siteId)), flags: 0,
+            correctsId: null, retainUntil: phisBillingRetainUntil(listedDocument.issuedAt, timeZone, await siteRetentionYears(db, payment.siteId)), flags: 0,
             createdAt: new Date().toISOString(), version: 1,
             // A Provider's document is delivered by the Provider's own way, never by Core.
             delivery: null,

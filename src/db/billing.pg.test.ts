@@ -8,7 +8,7 @@ import { PhisPaymentDocumentFeatureFlag, type PhisPaymentProviderDocument, type 
 import {
   attachPhisBillingFile, closePhisBillingSeriesById, createPhisBillingSeries, editPhisBillingSeries,
   failPhisProviderDocuments, getPhisBillingDocumentFor, issuePhisBillingDocument, listPhisBillingDocumentsFor, listPhisBillingSeriesRecords,
-  openPhisBillingDocument, phisProviderDocumentCollector, previewPhisBillingSeries, readPhisBillingDocumentFile, recordPhisBillingSettlement,
+  openPhisBillingDocument, phisProviderDocumentCollector, preparePhisBillingPreview, previewPhisBillingSeries, readPhisBillingDocumentFile, recordPhisBillingSettlement,
   removeExpiredPhisBillingDocuments, retryPhisProviderDocument, verifyPhisBillingOpen, voidIncompletePhisBillingDocuments, voidPhisBillingDocument,
   writeOffPhisBillingDocument, type PhisBillingActor,
 } from "@/lib/billing/documents";
@@ -24,6 +24,7 @@ import { ensureEntitlementSubject } from "./entitlements.mts";
 import { readPhisPayment, readPhisPaymentProfile } from "./payments.mts";
 import { syncPhisPaymentSubscriptionPeriodDocument } from "./payment-subscriptions.mts";
 import { deletePhisAccount } from "./account-deletion.mts";
+import { updateSiteTimeZone } from "./sites";
 import { closePhiTestPool, createPhiTestSite, createPhiTestUser, dropPhiTestSites, requirePhiTestDatabase, type PhiTestSite } from "../../test/pg/harness";
 import { billingContent, billingPayment } from "../../test/billing-fixtures";
 
@@ -273,6 +274,26 @@ describe("billing:v1 documents and number series", () => {
         await setPhisBillingRetentionYears(pool, site.id, 10);
       }
       expect((await issue({ issuedAt: "2026-03-01T10:00:00Z" })).retainUntil).toBe("2037-01-01T00:00:00.000Z");
+    });
+
+    it("counts an Add-on document's retention in the Site's time zone with the Site's years, in its preview too", async () => {
+      const pool = await requirePhiTestDatabase();
+      const retained = async (issuedAt: string) => {
+        const { idempotencyKey: _key, file: _file, ...preview } = issueInput({ issuedAt });
+        return [(await issue({ issuedAt })).retainUntil, (await preparePhisBillingPreview(issuerActor(), preview, rules)).record.retainUntil];
+      };
+      await setPhisBillingRetentionYears(pool, site.id, 8);
+      try {
+        // 31 December in UTC, 1 January in Zurich: issued in 2027 there, kept until 1 January 2036 there.
+        await updateSiteTimeZone(site.id, "Europe/Zurich");
+        expect(await retained("2026-12-31T23:30:00Z")).toEqual(["2035-12-31T23:00:00.000Z", "2035-12-31T23:00:00.000Z"]);
+        // 1 January in UTC, still 31 December in New York: issued in 2026 there, kept until 1 January 2035 there.
+        await updateSiteTimeZone(site.id, "America/New_York");
+        expect(await retained("2027-01-01T03:00:00Z")).toEqual(["2035-01-01T05:00:00.000Z", "2035-01-01T05:00:00.000Z"]);
+      } finally {
+        await updateSiteTimeZone(site.id, "UTC");
+        await setPhisBillingRetentionYears(pool, site.id, 10);
+      }
     });
 
     it("tells payments:v1 when a subscription period's invoice becomes available, is credited in full, or is voided", async () => {

@@ -497,8 +497,8 @@ rows of a Site whose marker moved (`src/db/site-cache-signal.ts`) -- a new publi
 payment links and the passkey relying party at once. `--billing-quota-bytes <n|none>` and
 `--billing-quota-objects <n|none>` set the ceiling of Core's private billing store on the Site (PAYMENTS.md,
 section 16; none by default, `none` lifts it). `--billing-retention-years <1-30>` sets the Site's retention
-period of billing documents (default 10; 8 for a German Site): a document is kept until the end of its issue
-year plus this period, fixed when it is issued, so a change applies to documents issued afterwards. The Site-wide `--entitlement-grace-days` is gone with
+period of billing documents (default 10; 8 for a German Site): a document is kept until 1 January after its issue
+year plus this period, both in the Site's time zone (`--time-zone`), fixed when it is issued, so a change applies to documents issued afterwards. The Site-wide `--entitlement-grace-days` is gone with
 phis-contracts 0.9: every subscription carries its own grace. Also rewrites the mail sender
 (`no-reply@<hostname>`), the sender name and the contact recipient from the resulting values.
 

@@ -6,6 +6,7 @@ import type { PhisPaymentMoney } from "@phis/contracts/payments";
 import { PHIS_PAYMENT_CURRENCY_EXPONENTS } from "@phis/contracts/payments";
 import type { PhisTaxability } from "@phis/contracts/taxes";
 import { PHIS_PAYMENT_TAX_CATEGORIES } from "../constants/payments.ts";
+import { phisBillingCalendarOf } from "./number-template.ts";
 import {
   PHIS_BILLING_REFERENCE_TYPES, isPhisBillingIban, isPhisBillingIso11649, isPhisBillingQrIban, isPhisBillingQrReference, phisBillingCompactReference,
   phisBillingPaymentCodeIssue,
@@ -246,20 +247,31 @@ export function readPhisBillingIssuer(value: unknown, kind: "merchant" | "provid
   return { kind, name: readPhisBillingText(value.name, "issuer.name"), taxId: readOptionalText(value.taxId, "issuer.taxId", 64) };
 }
 
-/**
- * The end of the calendar year of the issue plus the Site's retention period, in the Site's time zone's year:
- * ten years unless the operator set another for the Site's law (OR 958f and MWSTG 70: ten; Germany: eight).
- */
-export function phisBillingRetainUntil(issueYear: number, retentionYears: number = PHIS_BILLING_RETENTION_YEARS_DEFAULT): string {
-  return new Date(Date.UTC(issueYear + 1 + retentionYears, 0, 1)).toISOString();
-}
-
 /** The offset of a time zone from UTC at an instant, in milliseconds (whole seconds). */
 function zoneOffsetMs(at: number, timeZone: string): number {
   const parts = new Intl.DateTimeFormat("en-US", { timeZone, hourCycle: "h23", year: "numeric", month: "2-digit", day: "2-digit",
     hour: "2-digit", minute: "2-digit", second: "2-digit" }).formatToParts(new Date(at));
   const part = (type: string) => Number(parts.find(entry => entry.type === type)!.value);
   return Date.UTC(part("year"), part("month") - 1, part("day"), part("hour"), part("minute"), part("second")) - Math.floor(at / 1000) * 1000;
+}
+
+/** The first moment of a day in a time zone, as an epoch instant. */
+function startOfDayIn(year: number, month: number, day: number, timeZone: string): number {
+  const midnight = Date.UTC(year, month - 1, day);
+  // Twice: the offset at the guess, then at the start the first answer found (a day that begins in a change).
+  const first = midnight - zoneOffsetMs(midnight, timeZone);
+  return midnight - zoneOffsetMs(first, timeZone);
+}
+
+/**
+ * Until when a billing document is kept, the same rule for every document, whoever issued it: 1 January
+ * after the calendar year of `issuedAt`, both in the Site's time zone, plus the Site's retention period in
+ * years (`phis site set --billing-retention-years`; ten unless the operator set another for the Site's law --
+ * OR 958f and MWSTG 70: ten; Germany: eight).
+ */
+export function phisBillingRetainUntil(issuedAt: string, timeZone: string, retentionYears: number): string {
+  const { year } = phisBillingCalendarOf(new Date(issuedAt), timeZone);
+  return new Date(startOfDayIn(year + 1 + retentionYears, 1, 1, timeZone)).toISOString();
 }
 
 /**
@@ -270,11 +282,8 @@ export function readPhisBillingDayOrInstant(value: unknown, field: string, timeZ
   let at: string;
   if (typeof value === "string" && /^[0-9]{4}-[0-9]{2}-[0-9]{2}$/u.test(value)) {
     const [year, month, day] = value.split("-").map(Number) as [number, number, number];
-    const midnight = Date.UTC(year, month - 1, day);
-    if (new Date(midnight).toISOString().slice(0, 10) !== value) invalid(`${field} is a day (YYYY-MM-DD) or an ISO instant with a zone.`);
-    // Twice: the offset at the guess, then at the start the first answer found (a day that begins in a change).
-    const first = midnight - zoneOffsetMs(midnight, timeZone);
-    at = new Date(midnight - zoneOffsetMs(first, timeZone)).toISOString();
+    if (new Date(Date.UTC(year, month - 1, day)).toISOString().slice(0, 10) !== value) invalid(`${field} is a day (YYYY-MM-DD) or an ISO instant with a zone.`);
+    at = new Date(startOfDayIn(year, month, day, timeZone)).toISOString();
   } else {
     if (typeof value !== "string" || !ISO_INSTANT.test(value) || !Number.isFinite(Date.parse(value))) invalid(`${field} is a day (YYYY-MM-DD) or an ISO instant with a zone.`);
     at = new Date(value as string).toISOString();

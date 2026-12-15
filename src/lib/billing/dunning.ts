@@ -420,7 +420,7 @@ async function issueReminder(db: Db, input: {
       paymentState: null, settlements: [], writtenOff: null, dueAt, creditedMinor: "0", subject: record.subject, consumerAddonId: record.consumerAddonId,
       // The reminder's own recorded tax, never the invoice's.
       reference: record.reference, payment: null, subscription: null, taxTransactionId: feeTax?.transactionId ?? null, correctsId: record.id, issuedBy: null,
-      retainUntil: phisBillingRetainUntil(calendar.year, await readPhisBillingRetentionYears(db, invoice.siteId, PHIS_BILLING_RETENTION_YEARS_DEFAULT)),
+      retainUntil: phisBillingRetainUntil(issuedAt, input.timeZone, await readPhisBillingRetentionYears(db, invoice.siteId, PHIS_BILLING_RETENTION_YEARS_DEFAULT)),
       flags: PhisBillingDocumentFlag.IssuedByCore, createdAt: issuedAt, version: 1,
       delivery: channel === null ? null : { channel, at: null },
     },

@@ -117,8 +117,19 @@ describe("issued document content", () => {
   it("reads the issuer of the kind asked and the retention to the end of the year plus the Site's period", () => {
     expect(readPhisBillingIssuer({ kind: "merchant", name: "Phisys AG", taxId: null }, "merchant")).toEqual({ kind: "merchant", name: "Phisys AG", taxId: null });
     expect(() => readPhisBillingIssuer({ kind: "provider", name: "Link", taxId: null }, "merchant")).toThrow(PhisBillingError);
-    expect(phisBillingRetainUntil(2026)).toBe("2037-01-01T00:00:00.000Z");
-    expect(phisBillingRetainUntil(2026, 8)).toBe("2035-01-01T00:00:00.000Z");
+    expect(phisBillingRetainUntil("2026-06-30T12:00:00.000Z", "UTC", 10)).toBe("2037-01-01T00:00:00.000Z");
+    expect(phisBillingRetainUntil("2026-06-30T12:00:00.000Z", "UTC", 8)).toBe("2035-01-01T00:00:00.000Z");
+  });
+
+  it("counts the retention in the Site's time zone: the year of the issue and the 1 January it ends on", () => {
+    // 31 December in UTC, already 1 January in Zurich: a document of 2027 there, kept until 1 January 2038 there.
+    expect(phisBillingRetainUntil("2026-12-31T23:30:00.000Z", "Europe/Zurich", 10)).toBe("2037-12-31T23:00:00.000Z");
+    expect(phisBillingRetainUntil("2026-12-31T23:30:00.000Z", "UTC", 10)).toBe("2037-01-01T00:00:00.000Z");
+    // 1 January in UTC, still 31 December in New York: a document of 2026 there.
+    expect(phisBillingRetainUntil("2027-01-01T03:00:00.000Z", "America/New_York", 10)).toBe("2037-01-01T05:00:00.000Z");
+    expect(phisBillingRetainUntil("2027-01-01T03:00:00.000Z", "UTC", 10)).toBe("2038-01-01T00:00:00.000Z");
+    // The Site's years, not ten.
+    expect(phisBillingRetainUntil("2026-12-31T23:30:00.000Z", "Europe/Berlin", 8)).toBe("2035-12-31T23:00:00.000Z");
   });
 
   it("answers its refusals with the status a route sends", () => {
