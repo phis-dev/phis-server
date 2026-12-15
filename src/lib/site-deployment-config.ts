@@ -13,6 +13,22 @@ import { renderCaddySiteBlock } from "./caddy-blocks.ts";
 
 const DEFAULT_LOCAL_HOST = "localhost";
 const DEFAULT_INSTANCE_PORT_BASE = 52000;
+
+/** `sites.staticPoolReleases`: how many of the newest releases a Site's static pool keeps (site-static-pool.mts). */
+export const PHIS_STATIC_POOL_RELEASES_DEFAULT = 3;
+export const PHIS_STATIC_POOL_RELEASES_MIN = 1;
+export const PHIS_STATIC_POOL_RELEASES_MAX = 50;
+/** The static pool's directory in the Site's source directory, unless `sites.staticPoolPathRoot` is set. */
+export const PHIS_SITE_STATIC_POOL_DIRECTORY = "static-pool";
+
+/** `--instances`: at most this many instances of one Site on one host. */
+export const PHIS_SITE_INSTANCES_MAX = 16;
+/** Instance n of a Site listens on its port plus (n - 1) times this, as PHIS-SITE-HOST-ARCHITECTURE's 53007/53107. */
+export const PHIS_SITE_INSTANCE_PORT_STEP = 100;
+/** How long a stopping instance may finish the requests it has (Next closes its listener on SIGTERM first). */
+const SITE_STOP_TIMEOUT_SECONDS = 30;
+/** The Site's readiness, answered by the Site itself (`@phis/ui`, `/api/site/ready`): 200, or 503 once drained. */
+export const PHIS_SITE_READY_PATH = "/api/site/ready";
 const DEFAULT_NGINX_CLIENT_MAX_BODY_SIZE = "2g";
 /** The same limit in Caddy's units. */
 const DEFAULT_CADDY_MAX_BODY_SIZE = "2GB";
@@ -82,6 +98,8 @@ export type SiteDeploymentSettings = {
   sourcePathRoot?: string;
   instancePathRoot?: string;
   basePort?: number;
+  staticPoolPathRoot?: string;
+  staticPoolReleases?: number;
   overrides?: Record<string, SiteDeploymentOverride>;
 };
 
@@ -89,6 +107,11 @@ export type SiteRenderOptions = {
   useSource?: boolean;
   /** Which instance a systemd unit is for, as `phis site config runtime` numbers them. */
   instanceIndex?: number;
+  /**
+   * `--instances <n>`: n numbered instances of the Site on this host (`resolveSiteLocalInstances`), one
+   * systemd template unit for all of them and a web server pool over all of them.
+   */
+  instances?: number;
   /**
    * nginx and Apache: serve the Site on 443 and redirect port 80 there, the way `phis proxy tls` serves
    * the server. Set when the stage's proxy record says `tls: true`, so a Site behind that web server
@@ -202,6 +225,73 @@ export function resolvePrimaryInstance(
   return localInstance ?? instances[0];
 }
 
+export type SiteLocalInstance = SiteLocation & { number: number; port: number };
+
+/**
+ * Several instances of one Site on this host, numbered from 1: instance n runs from `<instance path>@<n>`
+ * -- a link of its own, so one instance can switch to a new release while the others still run the old
+ * one -- and listens on the primary instance's port plus (n - 1) times `PHIS_SITE_INSTANCE_PORT_STEP`.
+ * `phis site config systemd|nginx|apache|caddy --instances <n>` all number them this way.
+ */
+export function resolveSiteLocalInstances(
+  site: SiteDeploymentRecord,
+  settings: SiteDeploymentSettings | undefined,
+  count: number,
+): SiteLocalInstance[] {
+  if (!Number.isInteger(count) || count < 1 || count > PHIS_SITE_INSTANCES_MAX) {
+    throw new Error(`--instances takes a number from 1 to ${PHIS_SITE_INSTANCES_MAX}, not ${count}.`);
+  }
+  const primary = resolvePrimaryInstance(site, settings);
+  if (!isLocalHost(primary.host)) {
+    throw new Error(`Site ${site.key} runs on ${primary.host}; --instances numbers the instances on this host.`);
+  }
+  const port = requireInstancePort(primary, "systemd");
+  return Array.from({ length: count }, (_, index) => {
+    const instancePort = port + index * PHIS_SITE_INSTANCE_PORT_STEP;
+    if (instancePort > 65535) {
+      throw new Error(`Instance ${index + 1} of Site ${site.key} would listen on ${instancePort}, past 65535.`);
+    }
+    return { number: index + 1, host: primary.host, port: instancePort, path: `${primary.path.replace(/\/+$/, "")}@${index + 1}` };
+  });
+}
+
+/**
+ * The directory under `/run` that systemd gives a Site's instance (`RuntimeDirectory=`), where
+ * `phis site drain` leaves the file the Site's readiness reads. systemd removes it when the instance
+ * stops, so a restart is never drained.
+ */
+export function resolveSiteRuntimeDirectoryName(siteKey: string, instance?: number) {
+  return instance === undefined ? `phis-site-${siteKey}` : `phis-site-${siteKey}-${instance}`;
+}
+
+/** Where a Site's static pool lies (site-static-pool.mts): `<sites.staticPoolPathRoot>/<key>`, else in its source. */
+export function resolveSiteStaticPool(site: Pick<SiteDeploymentRecord, "key" | "id">, settings?: SiteDeploymentSettings) {
+  const root = settings?.staticPoolPathRoot?.trim();
+  if (root) return `${normalizePathRoot(root, root)}/${site.key}`;
+  return `${resolveSiteSource(site as SiteDeploymentRecord, settings).path.replace(/\/+$/, "")}/${PHIS_SITE_STATIC_POOL_DIRECTORY}`;
+}
+
+/** `sites.staticPoolReleases`, read strictly: a value of another type or out of bounds is an error, not the default. */
+export function resolveSiteStaticPoolReleases(settings?: SiteDeploymentSettings) {
+  const value: unknown = settings?.staticPoolReleases;
+  if (value === undefined) return PHIS_STATIC_POOL_RELEASES_DEFAULT;
+  if (typeof value !== "number" || !Number.isInteger(value)
+    || value < PHIS_STATIC_POOL_RELEASES_MIN || value > PHIS_STATIC_POOL_RELEASES_MAX) {
+    throw new Error(
+      `sites.staticPoolReleases must be an integer from ${PHIS_STATIC_POOL_RELEASES_MIN} to ${PHIS_STATIC_POOL_RELEASES_MAX}, `
+        + `not ${JSON.stringify(value)}.`,
+    );
+  }
+  return value;
+}
+
+/** What the web server proxies to: the numbered instances with `--instances`, else every configured one. */
+function resolveProxyTargets(site: SiteDeploymentRecord, settings?: SiteDeploymentSettings, options?: SiteRenderOptions) {
+  return options?.instances === undefined
+    ? resolveSiteInstances(site, settings)
+    : resolveSiteLocalInstances(site, settings, options.instances);
+}
+
 function requireInstancePort(instance: SiteLocation, target: SiteConfigTarget) {
   if (!instance.port) {
     throw new Error(`No port configured for ${target} target on ${instance.host}:${instance.path}.`);
@@ -263,17 +353,26 @@ const COMPRESSED_TYPES = [
 const STATIC_CACHE_CONTROL = "public, max-age=31536000, immutable";
 
 /**
- * Where the web server reads `/_next/static/` from: the release behind the Site's instance path
- * (`phis update` copies `.next/static` there and writes a `.br` and a `.gz` beside every file worth one;
- * a release whose app Next nested links it to the same place). Only an instance on this host has its
- * files here, so a Site whose instances all run elsewhere proxies these requests like any other.
+ * Where the web server reads `/_next/static/` from: the Site's static pool (`src/lib/site-static-pool.mts`),
+ * which `phis update` fills with every release's `.next/static` -- the `.br` and `.gz` copies beside each
+ * file included -- and keeps for the newest `sites.staticPoolReleases` releases and every release an
+ * instance runs. So instances on different releases can stand behind one web server: a page from either
+ * names files that are there. Only a Site with an instance on this host builds here, so a Site whose
+ * instances all run elsewhere proxies these requests like any other.
  *
- * Every instance behind one web server serves the same release: the files on disk are the primary
- * instance's, and a page rendered by an instance on another release names files they do not hold.
+ * The one place the templates decide this. The pool's tree is the one an asset prefix addresses
+ * (`<prefix>/_next/static/...`); once a Site's build sets `assetPrefix` to a CDN in front of that tree
+ * (several hosts, Owner 15.12.), the browser no longer asks this web server, and this answers `null`.
  */
-function resolveStaticRoot(site: SiteDeploymentRecord, settings?: SiteDeploymentSettings) {
-  const instance = resolvePrimaryInstance(site, settings);
-  return isLocalHost(instance.host) ? `${instance.path.replace(/\/+$/, "")}/.next/static` : null;
+type SiteStaticSource = { kind: "pool"; directory: string };
+
+function resolveStaticSource(
+  site: SiteDeploymentRecord,
+  settings?: SiteDeploymentSettings,
+  options?: SiteRenderOptions,
+): SiteStaticSource | null {
+  if (!resolveProxyTargets(site, settings, options).some((target) => isLocalHost(target.host))) return null;
+  return { kind: "pool", directory: `${resolveSiteStaticPool(site, settings)}/_next/static` };
 }
 
 /**
@@ -319,9 +418,11 @@ function renderNginxBrotliNote() {
  */
 function renderNginxStaticLocation(staticRoot: string) {
   return `
-  # Next's build files, from the release on disk with the compressed copies \`phis update\` wrote beside
-  # them. All instances behind this file must run the same release. add_header here replaces any of the
-  # server block's: repeat a server-wide one (Strict-Transport-Security) in this location.
+  # Next's build files, from the Site's static pool: the files of the last releases side by side, with the
+  # compressed copies \`phis update\` wrote, so instances on different releases can share this server.
+  # \`phis update\` fills it; \`phis site static sync\` fills it from the releases the instances run.
+  # add_header here replaces any of the server block's: repeat a server-wide one
+  # (Strict-Transport-Security) in this location.
   location ^~ /_next/static/ {
     alias ${staticRoot}/;
     gzip_static on;
@@ -343,16 +444,26 @@ function renderNginxStaticLocation(staticRoot: string) {
  * The container profile is deliberately not the same: there, `0.0.0.0` is the interface the sibling
  * container reaches, and the boundary is `expose` rather than the bind address.
  *
- * One unit per instance: a Site with several gets one for each, chosen by `instanceIndex`, each on its own
- * port and path. There is no stop step. `phis instance drain` withdraws the readiness a Core instance
- * reports to the database; a Site reports none, and the proxy stops sending to it when it stops
- * answering.
+ * One unit per configured instance, chosen by `instanceIndex`, each on its own port and path; or, with
+ * `instances`, one template unit for n numbered instances on this host (`buildSystemdTemplateUnit`).
+ *
+ * Stopping is graceful: on SIGTERM Next closes its listener and finishes the requests it has, then exits
+ * with 143, which is a clean stop here; `TimeoutStopSec` bounds it. There is no `ExecStop`: a Site
+ * instance is taken out of rotation with `phis site drain`, which its readiness (`/api/site/ready`)
+ * reports, before it stops. The drain file lies in the unit's `RuntimeDirectory`, which systemd removes
+ * when the instance stops, so the next start is ready again.
  */
 export function buildSystemdUnit(
   site: SiteDeploymentRecord,
   settings?: SiteDeploymentSettings,
   options?: SiteRenderOptions,
 ) {
+  if (options?.instances !== undefined) {
+    if (options.instanceIndex !== undefined) {
+      throw new Error("--instance picks one configured instance and --instances numbers them; give one of them.");
+    }
+    return buildSystemdTemplateUnit(site, settings, options.instances);
+  }
   const instances = resolveSiteInstances(site, settings);
   const instance = options?.instanceIndex === undefined
     ? resolvePrimaryInstance(site, settings)
@@ -363,7 +474,12 @@ export function buildSystemdUnit(
     );
   }
   const port = requireInstancePort(instance, "systemd");
-  const credentialFile = `${resolveSiteSource(site, settings).path.replace(/\/+$/, "")}/${PHIS_SITE_CREDENTIAL_FILE}`;
+  // The drain file of the primary instance's unit; a unit picked by --instance has none, as two of them may share a host.
+  const runtimeDirectory = options?.instanceIndex === undefined
+    ? `# phis site drain --key ${site.key} leaves its file here; it goes when the instance stops.
+RuntimeDirectory=${resolveSiteRuntimeDirectoryName(site.key)}
+`
+    : "";
   return `[Unit]
 Description=${site.name} site runtime (${instance.host}:${port})
 After=network.target
@@ -374,14 +490,64 @@ WorkingDirectory=${instance.path}
 Environment=NODE_ENV=production
 Environment=HOSTNAME=127.0.0.1
 Environment=PORT=${port}
-# The Site's transport key (phis site credential), read by the Site from $CREDENTIALS_DIRECTORY/${PHIS_SITE_CREDENTIAL_NAME}.
+${renderSystemdServiceCommon(site, settings)}${runtimeDirectory}ExecStart=/usr/bin/node server.js
+${renderSystemdStopLines()}
+[Install]
+WantedBy=multi-user.target`;
+}
+
+function renderSystemdServiceCommon(site: SiteDeploymentRecord, settings?: SiteDeploymentSettings) {
+  const credentialFile = `${resolveSiteSource(site, settings).path.replace(/\/+$/, "")}/${PHIS_SITE_CREDENTIAL_FILE}`;
+  return `# The Site's transport key (phis site credential), read by the Site from $CREDENTIALS_DIRECTORY/${PHIS_SITE_CREDENTIAL_NAME}.
 LoadCredential=${PHIS_SITE_CREDENTIAL_NAME}:${credentialFile}
 # Rendered Public pages are kept in this process's memory, 128 MB unless set here. Every instance holds
 # its own, so size the host for all of them.
 #Environment=PHIS_RENDER_CACHE_MB=128
-ExecStart=/usr/bin/node server.js
-Restart=always
+`;
+}
 
+function renderSystemdStopLines() {
+  return `# On SIGTERM Next stops accepting, finishes the requests it has and exits with 143.
+SuccessExitStatus=143
+TimeoutStopSec=${SITE_STOP_TIMEOUT_SECONDS}
+Restart=always
+`;
+}
+
+/**
+ * One template unit, `phis-site-<key>@.service`, for the Site's n numbered instances on this host
+ * (`resolveSiteLocalInstances`): `systemctl enable --now phis-site-<key>@1 phis-site-<key>@2`.
+ *
+ * The instance number picks the port from the list in the unit itself -- systemd resolves `%i` when it
+ * reads the unit, and the variable it names when it starts the process -- so one file holds the whole
+ * mapping, and a number that is not listed refuses to start rather than fall back to Next's port 3000.
+ * Each instance runs from its own link, `<instance path>@<n>`, and has its own runtime directory for
+ * `phis site drain --instance <n>`.
+ */
+function buildSystemdTemplateUnit(site: SiteDeploymentRecord, settings: SiteDeploymentSettings | undefined, count: number) {
+  const instances = resolveSiteLocalInstances(site, settings, count);
+  const primaryPath = instances[0]!.path.replace(/@1$/u, "");
+  const ports = instances.map((instance) => `PHIS_SITE_PORT_${instance.number}=${instance.port}`).join(" ");
+  return `# /etc/systemd/system/phis-site-${site.key}@.service -- instances ${instances.map((instance) => instance.number).join(", ")}:
+#   systemctl enable --now ${instances.map((instance) => `phis-site-${site.key}@${instance.number}`).join(" ")}
+# Instance n runs the release ${primaryPath}@<n> links to.
+[Unit]
+Description=${site.name} site runtime, instance %i
+After=network.target
+
+[Service]
+User=phis
+WorkingDirectory=${primaryPath}@%i
+Environment=NODE_ENV=production
+Environment=HOSTNAME=127.0.0.1
+# Instance number to port. A number not listed here does not start.
+Environment=${ports}
+Environment=PHIS_SITE_INSTANCE=%i
+${renderSystemdServiceCommon(site, settings)}# phis site drain --key ${site.key} --instance <n> leaves its file here; it goes when the instance stops.
+RuntimeDirectory=${resolveSiteRuntimeDirectoryName(site.key)}-%i
+ExecStartPre=/usr/bin/test -n "\${PHIS_SITE_PORT_%i}"
+ExecStart=/usr/bin/env PORT=\${PHIS_SITE_PORT_%i} /usr/bin/node server.js
+${renderSystemdStopLines()}
 [Install]
 WantedBy=multi-user.target`;
 }
@@ -414,8 +580,13 @@ export function buildDockerCompose(site: SiteDeploymentRecord, settings?: SiteDe
  * several Sites can be included side by side.
  *
  * nginx compresses what it proxies (gzip, and Brotli where its module is installed) and sends
- * `/_next/static/` from the release on disk with the copies `phis update` compressed. A development
+ * `/_next/static/` from the Site's static pool with the copies `phis update` compressed. A development
  * server (`useSource`) builds no release, so there everything is proxied.
+ *
+ * nginx without NGINX Plus does not probe `/api/site/ready`. It takes an instance out of rotation by its
+ * failures alone (`max_fails`, `fail_timeout`): a stopping instance closes its listener, a refused
+ * connection sends the request -- a POST as well, since nothing was sent -- to the next instance, and the
+ * one that refused rests for `fail_timeout`. docs/CLI.md ("Several instances of a Site on one host").
  */
 export function buildNginxConfig(
   site: SiteDeploymentRecord,
@@ -426,7 +597,7 @@ export function buildNginxConfig(
     options?.useSource && hasSiteSourceOverride(site, settings)
       ? resolveSiteSource(site, settings)
       : null;
-  const targets = source ? [source] : resolveSiteInstances(site, settings);
+  const targets = source ? [source] : resolveProxyTargets(site, settings, options);
   const servers = targets.map((target) => {
     const port = requireInstancePort(target, "nginx");
     return `${isLocalHost(target.host) ? "127.0.0.1" : target.host}:${port}`;
@@ -444,7 +615,7 @@ ${buildProxyHeaderLines(connection, [`proxy_set_header Origin http://${servers[0
 `
     : "";
 
-  const staticRoot = source ? null : resolveStaticRoot(site, settings);
+  const staticRoot = source ? null : resolveStaticSource(site, settings, options)?.directory ?? null;
   const location = `${staticRoot ? renderNginxStaticLocation(staticRoot) : ""}
   location / {
     proxy_pass http://${name};
@@ -483,7 +654,8 @@ map $http_upgrade $${connection} {
 }
 
 upstream ${name} {
-${servers.map((server) => `  server ${server};`).join("\n")}
+  # An instance that refuses or fails a connection rests for fail_timeout; nginx tries the next one.
+${servers.map((server) => `  server ${server} max_fails=1 fail_timeout=10s;`).join("\n")}
   keepalive 64;
   # Below Node's keep-alive timeout of 5 s; otherwise a POST can land on a connection Node closed and fail with 502.
   keepalive_timeout 4s;
@@ -500,12 +672,12 @@ ${serverBlocks}`;
  * it and the type comes from the original's extension, with `.br`/`.gz` taken out of the type mapping
  * (Debian's `mime.conf` types `.gz` as `application/x-gzip`).
  */
-function renderApacheSiteBody(port: number, staticRoot: string | null) {
+function renderApacheSiteBody(site: SiteDeploymentRecord, targets: readonly string[], staticRoot: string | null) {
   const types = ["text/html", ...COMPRESSED_TYPES].join(" ");
   const staticBlock = staticRoot
     ? `
-  # Next's build files, from the release on disk with the compressed copies \`phis update\` wrote beside
-  # them. All instances behind this host must run the same release.
+  # Next's build files, from the Site's static pool: the files of the last releases side by side, with the
+  # compressed copies \`phis update\` wrote, so instances on different releases can share this host.
   ProxyPass /_next/static/ !
   Alias /_next/static/ ${staticRoot}/
   <Directory ${staticRoot}>
@@ -543,14 +715,40 @@ function renderApacheSiteBody(port: number, staticRoot: string | null) {
   RequestHeader unset Accept-Encoding "expr=%{REQUEST_URI} !~ m#^/_next/static/#"
 ${staticBlock}
   ProxyPreserveHost On
-  ProxyPass / http://127.0.0.1:${port}/
-  ProxyPassReverse / http://127.0.0.1:${port}/`;
+${renderApacheProxy(site, targets)}`;
 }
 
-const APACHE_MODULES_NOTE = `# Enable these modules first: a2enmod proxy proxy_http headers rewrite deflate (and brotli, for Brotli).`;
+/**
+ * One instance: `ProxyPass` to it. Several: a balancer over them, each member probed on the Site's
+ * readiness by `mod_proxy_hcheck` -- a drained or starting instance answers 503 there and gets no new
+ * requests until it answers 200 again. `ttl=4` closes idle backend connections below Node's keep-alive
+ * timeout of 5 s, as nginx's `keepalive_timeout 4s` (phis-host README).
+ */
+function renderApacheProxy(site: SiteDeploymentRecord, targets: readonly string[]) {
+  if (targets.length === 1) {
+    return `  ProxyPass / http://${targets[0]}/ ttl=4
+  ProxyPassReverse / http://${targets[0]}/`;
+  }
+  const balancer = `balancer://${nginxName(site)}`;
+  const members = targets.map((target) =>
+    `    BalancerMember http://${target} ttl=4 hcmethod=GET hcuri=${PHIS_SITE_READY_PATH} hcinterval=5 hcpasses=1 hcfails=1`);
+  return `  # Every instance, probed on ${PHIS_SITE_READY_PATH} every 5 s: 503 (drained, starting) takes it out.
+  <Proxy "${balancer}">
+${members.join("\n")}
+    ProxySet lbmethod=byrequests
+  </Proxy>
+  ProxyPass / ${balancer}/
+  ProxyPassReverse / ${balancer}/`;
+}
+
+function apacheModulesNote(targets: readonly string[]) {
+  const balancer = targets.length > 1 ? " proxy_balancer lbmethod_byrequests proxy_hcheck" : "";
+  return `# Enable these modules first: a2enmod proxy proxy_http${balancer} headers rewrite deflate (and brotli, for Brotli).`;
+}
 
 /**
- * The Apache virtual host for a Site, proxying to its primary instance.
+ * The Apache virtual host for a Site, proxying to its primary instance, or with `instances` to a balancer
+ * over the numbered instances on this host.
  *
  * With `tls`, port 80 answers only certbot's challenge and redirects the rest, and 443 tells the runtime
  * the request came in encrypted (`X-Forwarded-Proto`, which needs `headers` and `ssl` as `phis proxy tls`
@@ -561,11 +759,14 @@ export function buildApacheConfig(
   settings?: SiteDeploymentSettings,
   options?: SiteRenderOptions,
 ) {
-  const instance = resolvePrimaryInstance(site, settings);
-  const port = requireInstancePort(instance, "apache");
-  const body = renderApacheSiteBody(port, resolveStaticRoot(site, settings));
+  const targets = (options?.instances === undefined
+    ? [resolvePrimaryInstance(site, settings)]
+    : resolveSiteLocalInstances(site, settings, options.instances))
+    .map((target) => `${isLocalHost(target.host) ? "127.0.0.1" : target.host}:${requireInstancePort(target, "apache")}`);
+  const body = renderApacheSiteBody(site, targets, resolveStaticSource(site, settings, options)?.directory ?? null);
+  const modules = apacheModulesNote(targets);
   if (options?.tls) {
-    return `${APACHE_MODULES_NOTE}
+    return `${modules}
 
 <VirtualHost *:80>
   ServerName ${site.hostname}
@@ -584,7 +785,7 @@ ${body}
   RequestHeader set X-Forwarded-Proto "https"
 </VirtualHost>`;
   }
-  return `${APACHE_MODULES_NOTE}
+  return `${modules}
 
 <VirtualHost *:80>
   ServerName ${site.hostname}
@@ -594,8 +795,9 @@ ${body}
 }
 
 /**
- * The Caddyfile site block for a Site: every instance, balanced in turn, as the nginx pool does, and
- * `/_next/static/` from the release on disk when the primary instance is on this host.
+ * The Caddyfile site block for a Site: every instance, balanced in turn, as the nginx pool does, probed on
+ * the Site's readiness when there are several, and `/_next/static/` from the Site's static pool when an
+ * instance is on this host.
  *
  * - `file_server { precompressed br gzip }` sends the `.br` or `.gz` copy `phis update` wrote beside each
  *   file, and sets `Vary` itself.
@@ -610,7 +812,7 @@ export function buildCaddyConfig(
   settings?: SiteDeploymentSettings,
   options?: SiteRenderOptions,
 ) {
-  const upstreams = resolveSiteInstances(site, settings).map((target) => {
+  const upstreams = resolveProxyTargets(site, settings, options).map((target) => {
     const port = requireInstancePort(target, "caddy");
     return `${isLocalHost(target.host) ? "127.0.0.1" : target.host}:${port}`;
   });
@@ -620,8 +822,10 @@ export function buildCaddyConfig(
     upstreams,
     maxBodySize: DEFAULT_CADDY_MAX_BODY_SIZE,
     compress: true,
-    staticRoot: resolveStaticRoot(site, settings),
+    staticRoot: resolveStaticSource(site, settings, options)?.directory ?? null,
     staticCacheControl: STATIC_CACHE_CONTROL,
+    // Caddy probes each instance itself and leaves out one that answers 503 (drained, starting).
+    healthUri: upstreams.length > 1 ? PHIS_SITE_READY_PATH : null,
   });
   return `# A Caddyfile site block: a file of its own in Caddyfile.d beside the one phis proxy writes, which the
 # main Caddyfile imports (/etc/caddy on Debian, %ProgramData%/phis/caddy on Windows).

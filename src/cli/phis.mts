@@ -29,9 +29,11 @@ import {
   hasSiteSourceOverride,
   renderSiteConfig,
   resolveSiteInstances,
+  resolveSiteLocalInstances,
   resolveSiteSource,
   type SiteConfigTarget,
   type SiteDeploymentRecord,
+  type SiteDeploymentSettings,
 } from "../lib/site-deployment-config.ts";
 import {
   addPhiCliSiteLocale,
@@ -229,6 +231,9 @@ import { runPhisApiCommand } from "./api-host.mts";
 import { prunePhisCdnUploadsForCli, runPhisCdnCommand } from "./cdn.mts";
 import { ensurePhisSiteIdentityWithDb, rotatePhisSiteIdentityWithDb } from "../db/site-identity.mts";
 import {
+  addPhisSiteCredentialHashWithDb,
+  generatePhisSiteCredentialSecret,
+  hashPhisSiteCredentialSecret,
   issuePhisSiteCredentialWithDb,
   listPhisSiteCredentialsWithDb,
   PHIS_SITE_CREDENTIAL_FILE,
@@ -237,6 +242,12 @@ import {
   type PhisSiteCredentialView,
 } from "../db/site-credentials.mts";
 import { readPhisSiteCredentialFile } from "./module-media.mts";
+import {
+  ensurePhisSiteServerActionsKey,
+  runPhisSiteDrainCommand,
+  runPhisSiteStaticCommand,
+  syncPhisSiteStaticPool,
+} from "./site-instances.mts";
 import { PHI_MEDIA_STORAGE_LIFECYCLE_DAYS } from "../lib/media-storage-policies-core.ts";
 import { restoreFirstPartyAuthPreset } from "../db/auth-preset.mts";
 import { importPhiAuthSecrets } from "../db/auth-secret-import.mts";
@@ -570,15 +581,28 @@ Usage:
                          Issues the next key; the previous ones stay active until revoked (or --revoke-previous).
   phis site credential revoke --site <site key> --id <key id>
   phis site credential list --site <site key>
+  phis site credential generate --out <file>
+                         On the Site's host: a new key in <file> (must not exist, 0600); prints only its SHA-256.
+  phis site credential add --site <site key> --sha256 <hex> [--label <text>]
+                         Registers a key made elsewhere by its SHA-256; Core never sees the key.
   phis site config set source --key|-k <site key> [--source-host <host> --source-port <port> --source-path <path>]
   phis site config add --key|-k <site key> --instance-host <host> [--instance-port <port>] --instance-path <path>
   phis site config del --key|-k <site key> --instance-host <host>
-  phis site config nginx --key|-k <site key> [--source] [--tls]
-  phis site config apache --key|-k <site key> [--tls]
-  phis site config caddy --key|-k <site key> [--tls]
-  phis site config systemd --key|-k <site key> [--instance <n>]
+  phis site config nginx --key|-k <site key> [--source] [--tls] [--instances <n>]
+  phis site config apache --key|-k <site key> [--tls] [--instances <n>]
+  phis site config caddy --key|-k <site key> [--tls] [--instances <n>]
+  phis site config systemd --key|-k <site key> [--instance <n> | --instances <n>]
+                         --instances <n>: n instances on this host, instance i on the Site's port + 100 * (i - 1)
+                         from <instance path>@<i>; systemd prints one template unit phis-site-<key>@.service.
   phis site config docker-compose --key|-k <site key>
   phis site config runtime --key|-k <site key>
+  phis site static sync --key|-k <site key> [--release <release id>]... [--path <site source path>]
+                         Adds the releases' build files to the Site's static pool (default: the releases its
+                         instances here run) and keeps the newest sites.staticPoolReleases and the running ones.
+  phis site static list --key|-k <site key>
+  phis site drain --key|-k <site key> [--instance <n>]
+                         Takes an instance here out of rotation: /api/site/ready answers 503 until it restarts.
+  phis site undrain --key|-k <site key> [--instance <n>]
 
   phis init <site key> --api-base-url <url> [--path <site source path>] [--package-manager pnpm|npm|yarn|bun] [--install]
   phis reconcile <site key> [--path <site source path>] [--package-manager pnpm|npm|yarn|bun] [--install]
@@ -2846,6 +2870,8 @@ async function runSiteScaffoldCommand(
   if (shouldInstall) {
     await runPhiSitePackageCommand(result.root, manager, resolvePhiSiteInstallArgs(manager, false));
   }
+  // One key for every build of the Site, so its releases share Server Action ids and encrypted arguments.
+  const serverActionsKey = mode === "update" ? ensurePhisSiteServerActionsKey(result.root) : null;
   // The installed packages declare media and products; media failures warn without blocking the build.
   const updated = mode === "update" ? await runSiteUpdateAfterInstall({
     siteKey: site.key,
@@ -2854,15 +2880,33 @@ async function runSiteScaffoldCommand(
     manager,
     as: getOptionalFlag(flags, "as"),
     operatorToken: readCliMergedConfig().api?.internalToken?.trim() || undefined,
+    serverActionsKey: serverActionsKey!.key,
     json,
   }) : null;
   const moduleMedia = updated?.moduleMedia ?? null;
   const moduleProducts = updated?.moduleProducts ?? null;
   const release = updated?.release ?? null;
+  // The web server sends /_next/static/ from the pool, so the release's files are there before it runs.
+  const staticPool = release ? await syncPhisSiteStaticPool(site, mergedConfig.sites, [release.path]) : null;
   // The release links to this file rather than carrying it, so a release built without it starts and fails.
   const runtimeConfigMissing = mode === "update" && !existsSync(path.join(result.root, "config", "site-runtime.json"));
   if (json) {
-    printJson({ ok: true, action: `site.${mode}`, installed: shouldInstall, built: mode === "update", siteVersions, moduleMedia, moduleProducts, release, runtimeConfigMissing, directoryProblems, credential, ...result });
+    printJson({
+      ok: true,
+      action: `site.${mode}`,
+      installed: shouldInstall,
+      built: mode === "update",
+      siteVersions,
+      moduleMedia,
+      moduleProducts,
+      release,
+      staticPool,
+      serverActionsKey: serverActionsKey ? { file: serverActionsKey.file, created: serverActionsKey.created } : null,
+      runtimeConfigMissing,
+      directoryProblems,
+      credential,
+      ...result,
+    });
     return;
   }
   const changed = result.changes.filter((entry) => entry.action !== "unchanged");
@@ -2870,6 +2914,15 @@ async function runSiteScaffoldCommand(
   printDirectoryProblems(directoryProblems);
   if (credential) {
     console.log(`  The Site's key ${credential.id} is in ${credential.file}; its unit loads it (phis site config systemd).`);
+  }
+  if (serverActionsKey?.created) {
+    console.log(`  Made the Site's Server Actions key in ${serverActionsKey.file}; every later build uses it.`);
+  }
+  if (staticPool) {
+    console.log(
+      `  Static pool ${staticPool.pool}: release ${release!.releaseId} added, ${staticPool.kept.length} release(s) kept, `
+        + `${staticPool.removedFiles} file(s) of ${staticPool.removedReleases.length} older release(s) removed.`,
+    );
   }
   if (runtimeConfigMissing) {
     console.log(
@@ -2934,12 +2987,21 @@ async function printSiteConfig(targetInput: string, flags: FlagMap, json: boolea
   if (instanceIndex !== undefined && (!Number.isSafeInteger(instanceIndex) || instanceIndex < 0)) {
     throw new Error(`--instance takes an instance number as phis site config runtime lists them, not "${instanceFlag}".`);
   }
+  const instancesFlag = getOptionalFlag(flags, "instances");
+  const instances = instancesFlag === undefined ? undefined : Number(instancesFlag);
+  if (instancesFlag !== undefined) {
+    if (instancesFlag.trim() !== String(instances)) {
+      throw new Error(`--instances takes a number of instances, not "${instancesFlag}".`);
+    }
+    await refuseSiteInstancePortClash(site, siteSettings, instances!);
+  }
 
   // `--tls`: the 443 host and the redirect, for a host whose certificate `phis proxy tls` (or certbot) holds.
   const tls = (target === "nginx" || target === "apache" || target === "caddy") && flags.get("tls") === true;
   const config = renderSiteConfig(target, site, siteSettings, {
     useSource,
     instanceIndex,
+    instances,
     tls,
   });
 
@@ -2958,6 +3020,24 @@ async function printSiteConfig(targetInput: string, flags: FlagMap, json: boolea
   }
 
   console.log(config);
+}
+
+/**
+ * `--instances`: the numbered instances' ports (`resolveSiteLocalInstances`) must not be another Site's
+ * port on this stage. A Site whose ports lie closer than that sets its instances' ports itself
+ * (`phis site config add`).
+ */
+async function refuseSiteInstancePortClash(site: SiteDeploymentRecord, settings: SiteDeploymentSettings | undefined, count: number) {
+  const ports = new Map(resolveSiteLocalInstances(site, settings, count).map((instance) => [instance.port, instance.number]));
+  for (const other of await listSites()) {
+    if (other.key === site.key) continue;
+    for (const instance of resolveSiteInstances(other, settings)) {
+      const number = instance.port === null ? undefined : ports.get(instance.port);
+      if (number !== undefined) {
+        throw new Error(`Instance ${number} of ${site.key} would listen on ${instance.port}, the port of Site ${other.key}.`);
+      }
+    }
+  }
 }
 
 /** `--time-zone`, validated and in its canonical spelling, or undefined where the flag is absent. */
@@ -3169,6 +3249,26 @@ async function issueSiteCredentialIntoFile(
   }
 }
 
+/**
+ * `phis site credential generate --out <file>`: a key made on the Site's host, for `credential add` on the
+ * Core host. Written like an issued key -- a file that must not exist yet, 0600, the key alone without a
+ * newline -- and only its SHA-256 printed, which is what Core stores anyway. Needs neither the database nor
+ * the Site row: the host that runs the Site never has to reach Core's database to get its key.
+ */
+function generateSiteCredentialFile(flags: FlagMap, json: boolean) {
+  const secret = generatePhisSiteCredentialSecret();
+  const file = writePhisSiteCredentialFile(getRequiredFlag(flags, "out"), secret);
+  const sha256 = hashPhisSiteCredentialSecret(secret).toString("hex");
+  if (json) {
+    printJson({ ok: true, action: "site.credential.generate", file, sha256 });
+    return;
+  }
+  console.log(`Wrote a new key to ${file} (0600). Its SHA-256, for the Core host:`);
+  console.log(sha256);
+  console.log(`  On the Core host: phis site credential add --site <site key> --sha256 ${sha256} [--label <text>]`);
+  console.log(`  The Site's unit loads the file: LoadCredential=phis-site-credential:${file}.`);
+}
+
 function describeSiteCredential(credential: PhisSiteCredentialView) {
   return `${credential.id}  ${credential.state}  created ${credential.createdAt}  last used ${credential.lastUsedAt ?? "never"}${credential.label ? `  ${credential.label}` : ""}`;
 }
@@ -3183,10 +3283,28 @@ function describeSiteCredential(credential: PhisSiteCredentialView) {
  * ones active until `revoke --id` (or `--revoke-previous`, once the Site runs on the new one).
  */
 async function runSiteCredentialCommand(action: string | undefined, flags: FlagMap, json: boolean) {
-  if (action !== "issue" && action !== "rotate" && action !== "revoke" && action !== "list") {
-    throw new Error("Unsupported site credential command; use issue, rotate, revoke or list.");
+  if (action === "generate") {
+    generateSiteCredentialFile(flags, json);
+    return;
+  }
+  if (action !== "issue" && action !== "rotate" && action !== "revoke" && action !== "list" && action !== "add") {
+    throw new Error("Unsupported site credential command; use generate, add, issue, rotate, revoke or list.");
   }
   const site = await getSiteByKey(getRequiredFlag(flags, "site"));
+  if (action === "add") {
+    const credential = await addPhisSiteCredentialHashWithDb(getPool(), {
+      siteId: site.id,
+      sha256: getRequiredFlag(flags, "sha256"),
+      label: getOptionalFlag(flags, "label"),
+    });
+    if (json) {
+      printJson({ ok: true, action: "site.credential.add", site: site.key, credential });
+      return;
+    }
+    console.log(`Registered ${credential.id} for Site ${site.key} by its SHA-256; the key itself stays on the Site's host.`);
+    console.log("  Restart the Site on the file it was generated into; previous keys stay active until revoked.");
+    return;
+  }
   if (action === "list") {
     const credentials = await listPhisSiteCredentialsWithDb(getPool(), site.id);
     if (json) {
@@ -3968,6 +4086,31 @@ async function main() {
 
   if (group === "site" && command === "credential") {
     await runSiteCredentialCommand(remaining[0]?.trim().toLowerCase(), flags, json);
+    return;
+  }
+
+  if (group === "site" && command === "static") {
+    const site = await getSiteByKey(getRequiredFlag(flags, "key"));
+    await runPhisSiteStaticCommand({
+      action: remaining[0]?.trim().toLowerCase(),
+      site,
+      settings: readCliMergedConfig().sites,
+      releases: parsed.lists.get("release") ?? [],
+      sourcePath: getOptionalFlag(flags, "path"),
+      json,
+      printJson,
+    });
+    return;
+  }
+
+  if (group === "site" && (command === "drain" || command === "undrain")) {
+    runPhisSiteDrainCommand({
+      drain: command === "drain",
+      siteKey: getRequiredFlag(flags, "key"),
+      instance: getOptionalFlag(flags, "instance"),
+      json,
+      printJson,
+    });
     return;
   }
 

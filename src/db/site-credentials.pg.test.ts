@@ -5,11 +5,14 @@ import path from "node:path";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
 
 import {
+  addPhisSiteCredentialHashWithDb,
   findPhisSiteCredentialWithDb,
+  generatePhisSiteCredentialSecret,
   hashPhisSiteCredentialSecret,
   issuePhisSiteCredentialWithDb,
   listPhisSiteCredentialsWithDb,
   notePhisSiteCredentialUseWithDb,
+  parsePhisSiteCredentialSha256,
   PhisSiteCredentialFlag,
   revokePhisSiteCredentialsWithDb,
   writePhisSiteCredentialFile,
@@ -91,6 +94,29 @@ describe("Site transport keys", () => {
     expect(first).not.toBeNull();
     await notePhisSiteCredentialUseWithDb(pool, credential.id);
     expect((await listPhisSiteCredentialsWithDb(pool, alpha.id)).find((entry) => entry.id === credential.id)!.lastUsedAt).toBe(first);
+  });
+
+  it("registers a key made elsewhere by its SHA-256 alone, for its own Site, once", async () => {
+    const pool = await requirePhiTestDatabase();
+    // As the Site's host makes it: phis site credential generate, or openssl and sha256sum.
+    const secret = generatePhisSiteCredentialSecret();
+    const sha256 = hashPhisSiteCredentialSecret(secret).toString("hex");
+    const credential = await addPhisSiteCredentialHashWithDb(pool, { siteId: alpha.id, sha256: sha256.toUpperCase(), label: "made on the host" });
+    expect(credential).toMatchObject({ siteKey: alpha.key, label: "made on the host", state: "active", lastUsedAt: null });
+    await expect(find(alpha.key, secret)).resolves.toEqual({ id: credential.id, siteId: alpha.id });
+    await expect(find(beta.key, secret)).resolves.toBeNull();
+    // The same key twice -- for this Site or another -- is refused, and nothing is written.
+    const betaKeys = (await listPhisSiteCredentialsWithDb(pool, beta.id)).length;
+    await expect(addPhisSiteCredentialHashWithDb(pool, { siteId: beta.id, sha256 })).rejects.toThrow(/registered already/u);
+    expect(await listPhisSiteCredentialsWithDb(pool, beta.id)).toHaveLength(betaKeys);
+    await expect(addPhisSiteCredentialHashWithDb(pool, { siteId: alpha.id, sha256: "ab".repeat(31) })).rejects.toThrow(/64 hexadecimal/u);
+  });
+
+  it("reads --sha256 as exactly 64 hexadecimal digits", () => {
+    expect(parsePhisSiteCredentialSha256(` ${"aB".repeat(32)}\n`).toString("hex")).toBe("ab".repeat(32));
+    for (const wrong of ["", "ab".repeat(31), "zz".repeat(32), `${"ab".repeat(32)}00`, Buffer.alloc(32).toString("base64")]) {
+      expect(() => parsePhisSiteCredentialSha256(wrong)).toThrow(/64 hexadecimal/u);
+    }
   });
 
   it("writes the key into a new 0600 file only, never over an existing one", async () => {

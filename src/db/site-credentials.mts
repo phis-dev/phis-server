@@ -14,7 +14,8 @@ import type { PoolClient } from "pg";
  * hold a key to every Site.
  *
  * Core keeps the SHA-256 of a key, never the key. The key exists once, in the file it was issued into
- * (`writePhisSiteCredentialFile`), which the Site's systemd unit hands the Site as a credential
+ * (`writePhisSiteCredentialFile`) -- by Core, or on the Site's host, which hands Core only the SHA-256
+ * (`addPhisSiteCredentialHashWithDb`) -- and the Site's systemd unit hands the Site that file as a credential
  * (`LoadCredential=phis-site-credential:<file>`). Several keys of one Site may be active at once, so a
  * rotation overlaps: issue the next, restart the Site on it, revoke the previous.
  *
@@ -84,19 +85,70 @@ const SELECT = `SELECT c.id::text AS id, s.key AS site_key, c.label, c.flags,
                   FROM phis.site_credentials c
                   JOIN phis.sites s ON s.id = c.site_id`;
 
+/** A new key: 32 random bytes, base64url, behind a prefix that says what it is. Nothing is stored. */
+export function generatePhisSiteCredentialSecret() {
+  return `${SECRET_PREFIX}${randomBytes(32).toString("base64url")}`;
+}
+
+/**
+ * `--sha256` of `phis site credential add`: the SHA-256 of a key as 64 hexadecimal digits, in either case.
+ * Anything else is refused, so a hash of the wrong thing -- a file with a trailing newline hashed by
+ * `sha256sum`, a base64 digest -- does not become a key nobody holds.
+ */
+export function parsePhisSiteCredentialSha256(value: string): Buffer {
+  const hex = value.trim();
+  if (!/^[0-9a-f]{64}$/iu.test(hex)) {
+    throw new Error("--sha256 takes the key's SHA-256 as 64 hexadecimal digits.");
+  }
+  return Buffer.from(hex, "hex");
+}
+
+async function insertPhisSiteCredential(db: Db, input: { siteId: number; secretHash: Buffer; label?: string }) {
+  const id = randomUUID();
+  try {
+    await db.query(
+      `INSERT INTO phis.site_credentials (id, site_id, secret_hash, label) VALUES ($1::uuid, $2, $3, $4)`,
+      [id, input.siteId, input.secretHash, readLabel(input.label)],
+    );
+  } catch (error) {
+    // site_credentials_secret_hash_unique: the same key twice would open two Sites or name one key twice.
+    if ((error as { code?: string }).code === "23505") {
+      throw new Error("A key with this SHA-256 is registered already; generate a new key.");
+    }
+    throw error;
+  }
+  const { rows } = await db.query<Row>(`${SELECT} WHERE c.id = $1::uuid`, [id]);
+  return toView(rows[0]!);
+}
+
 /** A new key for the Site: the view, and the key itself, which nothing can read back afterwards. */
 export async function issuePhisSiteCredentialWithDb(
   db: Db,
   input: { siteId: number; label?: string },
 ): Promise<{ credential: PhisSiteCredentialView; secret: string }> {
-  const secret = `${SECRET_PREFIX}${randomBytes(32).toString("base64url")}`;
-  const id = randomUUID();
-  await db.query(
-    `INSERT INTO phis.site_credentials (id, site_id, secret_hash, label) VALUES ($1::uuid, $2, $3, $4)`,
-    [id, input.siteId, hashPhisSiteCredentialSecret(secret), readLabel(input.label)],
-  );
-  const { rows } = await db.query<Row>(`${SELECT} WHERE c.id = $1::uuid`, [id]);
-  return { credential: toView(rows[0]!), secret };
+  const secret = generatePhisSiteCredentialSecret();
+  const credential = await insertPhisSiteCredential(db, {
+    siteId: input.siteId,
+    secretHash: hashPhisSiteCredentialSecret(secret),
+    label: input.label,
+  });
+  return { credential, secret };
+}
+
+/**
+ * A key made elsewhere, registered by its SHA-256 alone (`phis site credential add --sha256`): the key was
+ * generated on the Site's host and never travels; Core learns only what it stores anyway. Active at once,
+ * like an issued key.
+ */
+export async function addPhisSiteCredentialHashWithDb(
+  db: Db,
+  input: { siteId: number; sha256: string; label?: string },
+): Promise<PhisSiteCredentialView> {
+  return insertPhisSiteCredential(db, {
+    siteId: input.siteId,
+    secretHash: parsePhisSiteCredentialSha256(input.sha256),
+    label: input.label,
+  });
 }
 
 export async function listPhisSiteCredentialsWithDb(db: Db, siteId: number): Promise<PhisSiteCredentialView[]> {

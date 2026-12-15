@@ -31,7 +31,7 @@ describe("the update sequence after package installation", () => {
   function packageMedia(media: unknown) {
     writeFileSync(path.join(root, "node_modules/@acme/pictures/package.json"), JSON.stringify({ name: PKG, phis: { media } }));
   }
-  const run = () => runSiteUpdateAfterInstall({ siteKey: "acme", siteRoot: root, packageNames: [PKG], manager: "npm", json: true });
+  const run = () => runSiteUpdateAfterInstall({ siteKey: "acme", siteRoot: root, packageNames: [PKG], manager: "npm", serverActionsKey: "actions-key", json: true });
 
   beforeEach(async () => {
     root = mkdtempSync(path.join(tmpdir(), "phis-update-media-"));
@@ -71,7 +71,11 @@ describe("the update sequence after package installation", () => {
   });
 
   function expectBuilt() {
-    expect(steps.command.mock.calls).toEqual([[root, "npm", ["run", "typecheck"]], [root, "npm", ["run", "build"]]]);
+    // The build, and only the build, gets the Site's Server Actions key.
+    expect(steps.command.mock.calls).toEqual([
+      [root, "npm", ["run", "typecheck"]],
+      [root, "npm", ["run", "build"], { NEXT_SERVER_ACTIONS_ENCRYPTION_KEY: "actions-key" }],
+    ]);
     expect(steps.release).toHaveBeenCalledWith(root);
   }
 

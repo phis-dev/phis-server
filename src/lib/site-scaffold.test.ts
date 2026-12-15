@@ -530,12 +530,14 @@ describe("site scaffold", () => {
     const root = await scaffoldRoot();
     await reconcilePhiSiteScaffold(root, context, "init");
     await writeFile(path.join(root, "config/phis-site-credential"), "server-secret", { mode: 0o600 });
+    await writeFile(path.join(root, "config/next-server-actions-key"), "actions-secret", { mode: 0o600 });
     await fakeStandaloneBuild(root, "");
 
     const release = await buildPhiSiteReleaseArtifact(root);
 
     expect(release.appDirectory).toBe("");
     expect(await listFiles(release.path)).not.toContain("server-secret");
+    expect(await listFiles(release.path)).not.toContain("actions-secret");
     const link = path.join(release.path, "config/site-runtime.json");
     expect((await lstat(link)).isSymbolicLink()).toBe(true);
     expect(await readlink(link)).toBe("../../../../config/site-runtime.json");
@@ -564,6 +566,8 @@ describe("site scaffold", () => {
     await access(path.join(release.path, ".next/static/chunks/main.js.br"));
     const link = path.join(release.path, "sites/acme/config/site-runtime.json");
     expect(JSON.parse(await readFile(link, "utf8")).site.key).toBe("example-site");
+    // The nested server runs in its own directory and reads its release there (the Site's readiness).
+    expect(JSON.parse(await readFile(path.join(release.path, "sites/acme/release.json"), "utf8")).releaseId).toBe(release.releaseId);
     expect(await listFiles(release.path)).not.toContain("server-secret");
   });
 });
@@ -574,10 +578,12 @@ async function fakeStandaloneBuild(root: string, appDirectory: string) {
   await mkdir(path.join(app, "config"), { recursive: true });
   await writeFile(path.join(app, "server.js"), "// next\n", "utf8");
   await writeFile(path.join(app, "config/site-runtime.json"), await readFile(path.join(root, "config/site-runtime.json")));
-  // The tracer copies whatever lies in config/, the Site's key included where there is one.
-  try {
-    await writeFile(path.join(app, "config/phis-site-credential"), await readFile(path.join(root, "config/phis-site-credential")));
-  } catch { /* no key in this Site */ }
+  // The tracer copies whatever lies in config/, the Site's keys included where there are any.
+  for (const key of ["config/phis-site-credential", "config/next-server-actions-key"]) {
+    try {
+      await writeFile(path.join(app, key), await readFile(path.join(root, key)));
+    } catch { /* no such key in this Site */ }
+  }
   const modules = path.join(root, ".next/standalone/node_modules");
   await mkdir(path.join(modules, ".pnpm/next/node_modules/next"), { recursive: true });
   const { symlink } = await import("node:fs/promises");

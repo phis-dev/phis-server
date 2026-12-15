@@ -14,6 +14,8 @@ export async function runSiteUpdateAfterInstall(input: {
   manager: PhiSiteScaffoldPackageManager;
   as?: string;
   operatorToken?: string;
+  /** The Site's Server Actions key, for the build only (src/cli/site-instances.mts). */
+  serverActionsKey: string;
   json: boolean;
 }) {
   const moduleMedia = await syncModuleMediaWithWarnings(input);
@@ -36,7 +38,9 @@ export async function runSiteUpdateAfterInstall(input: {
     }
   }
   await runPhiSitePackageCommand(input.siteRoot, input.manager, ["run", "typecheck"]);
-  await runPhiSitePackageCommand(input.siteRoot, input.manager, ["run", "build"]);
+  await runPhiSitePackageCommand(input.siteRoot, input.manager, ["run", "build"], {
+    NEXT_SERVER_ACTIONS_ENCRYPTION_KEY: input.serverActionsKey,
+  });
   const release = await buildPhiSiteReleaseArtifact(input.siteRoot);
   return { moduleMedia, moduleProducts, release };
 }

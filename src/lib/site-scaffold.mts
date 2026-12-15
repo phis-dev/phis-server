@@ -318,8 +318,12 @@ const PHI_SITE_GITIGNORE = [
   "tsconfig.tsbuildinfo",
   "config/site-runtime.json",
   PHIS_SITE_CREDENTIAL_FILE,
+  // The Server Actions key every build of the Site shares (`phis update`), a secret as the key above.
+  "config/next-server-actions-key",
   // Build output of `phis update`, one directory per release; nothing in it belongs in the history.
   ".phis/releases/",
+  // The build files of the last releases, which the web server sends (`phis site static`).
+  "static-pool/",
   /*
    * The Module projection. It is what an operator installed, rewritten by `phis module` from the desired
    * state in the phis root, so it is build state: committed, it would make every installation a commit
@@ -844,9 +848,14 @@ export async function reconcilePhiSiteScaffold(root: string, context: PhiSiteSca
   return { version: PHI_SITE_SCAFFOLD_VERSION, root: resolvedRoot, packageManager: manager, changes } satisfies PhiSiteScaffoldResult;
 }
 
-export function runPhiSitePackageCommand(root: string, manager: PhiSiteScaffoldPackageManager, args: string[]) {
+export function runPhiSitePackageCommand(
+  root: string,
+  manager: PhiSiteScaffoldPackageManager,
+  args: string[],
+  env: Record<string, string> = {},
+) {
   return new Promise<void>((resolve, reject) => {
-    const child = spawn(manager, args, { cwd: root, stdio: "inherit", env: { ...process.env, NEXT_TELEMETRY_DISABLED: "1" }, shell: process.platform === "win32" });
+    const child = spawn(manager, args, { cwd: root, stdio: "inherit", env: { ...process.env, NEXT_TELEMETRY_DISABLED: "1", ...env }, shell: process.platform === "win32" });
     child.on("error", reject);
     child.on("exit", (code) => code === 0 ? resolve() : reject(new Error(`${manager} ${args.join(" ")} failed with exit code ${code ?? "unknown"}.`)));
   });
@@ -880,6 +889,10 @@ async function findStandaloneAppDirectory(siteRoot: string, standaloneRoot: stri
 }
 
 const SITE_RUNTIME_CONFIG = "site-runtime.json";
+/** The Site's Server Actions key (`phis update`, src/cli/site-instances.mts); like the transport key, never in a release. */
+const SERVER_ACTIONS_KEY = "next-server-actions-key";
+/** What Next's file tracer copies out of `config/` and a release leaves out, by name. */
+const RELEASE_EXCLUDED_CONFIG = new Set([SITE_RUNTIME_CONFIG, PHIS_SITE_CREDENTIAL_NAME, SERVER_ACTIONS_KEY]);
 
 /**
  * Copies the build into `.phis/releases/<release id>/`.
@@ -913,7 +926,7 @@ export async function buildPhiSiteReleaseArtifact(root: string): Promise<PhiSite
     recursive: true,
     force: false,
     verbatimSymlinks: true,
-    filter: (source) => path.basename(source) !== SITE_RUNTIME_CONFIG && path.basename(source) !== PHIS_SITE_CREDENTIAL_NAME,
+    filter: (source) => !RELEASE_EXCLUDED_CONFIG.has(path.basename(source)),
   });
   await mkdir(path.join(stagingApp, ".next"), { recursive: true });
   await cp(path.join(resolvedRoot, ".next/static"), path.join(stagingApp, ".next/static"), { recursive: true, force: false });
@@ -948,6 +961,10 @@ export async function buildPhiSiteReleaseArtifact(root: string): Promise<PhiSite
     appDirectory,
     createdAt: new Date().toISOString(),
   }, null, 2)}\n`);
+  if (appDirectory) {
+    // The Site reads its release from the directory it runs in (`/api/site/ready`), the nested one here.
+    await symlink(path.relative(stagingApp, path.join(staging, "release.json")), path.join(stagingApp, "release.json"));
+  }
   await rename(staging, target);
   return { releaseId, path: target, buildId, appDirectory };
 }

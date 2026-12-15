@@ -108,6 +108,7 @@ not a property of the repository, so they are untracked and an absent one reads 
 | `media.storageKeyPrefix`, `media.local.rootDir` | Seed of a Site's Local Storage Profile; the root defaults to `/srv/phis/media`, which `phis install` creates. Storage Providers bind per Site in `media_storage_profiles` ([GROUPS_AND_STORAGE.md](./GROUPS_AND_STORAGE.md)). |
 | `media.defaults.userQuotaBytes`, `media.defaults.groupQuotaBytes` | Applied once when a Site's `site_media_config` row is materialized. |
 | `sites.sourcePathRoot`, `sites.instancePathRoot`, `sites.basePort` | Defaults for Site source and instance locations used by `phis site config`; the roots default to `/srv/phis/sites` and `/srv/phis/instances`, which `phis install` creates. |
+| `sites.staticPoolPathRoot`, `sites.staticPoolReleases` | Where each Site's static pool lies (`<root>/<key>`; unset: `static-pool` in the Site's source) and how many of the newest releases it keeps beside the running ones (1 to 50, default 3); `phis site static`, docs/CLI.md. |
 | `sites.overrides.<siteKey>.sourceLocale` | The immutable Site source locale, written by `phis site add`. |
 | `sites.overrides.<siteKey>.source`, `.instances` | `host`, `port`, `path` of the Site source and its instances, written by `phis site config`. |
 

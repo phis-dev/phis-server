@@ -216,6 +216,7 @@ In `phis-config.json`, check at least:
 | --- | --- |
 | `translation.supportedLocales`, `translation.sourceLocale` | `phis site add` accepts only supported locales. |
 | `sites.sourcePathRoot`, `sites.instancePathRoot`, `sites.basePort` | Default Site source path, instance path and port (`basePort + site id`). |
+| `sites.staticPoolPathRoot`, `sites.staticPoolReleases` | Where each Site's static pool lies (`<root>/<key>`; unset: `<source path>/static-pool`) and how many of the newest releases it keeps beside the running ones (1 to 50, default 3). The web server sends `/_next/static/` from there ([CLI.md](./CLI.md#phis-site-static-synclist)). |
 | `media.local.rootDir` | Where the Local Storage Profile writes media; default `/srv/phis/media`. |
 | `email.from`, `email.fromName`, `email.smtp.targets` | Outbound mail. `email.from` has no default, and nothing can be mailed until it is set; `phis setup status` warns. `phis email test --to <you>` (or "Send test email" under Infrastructure in the operator console) sends one message by exactly that path and prints each target's outcome. |
 | `email.smtp.auth.user`, `email.smtp.auth.password` | Login to the SMTP relay, for an installation without a local mail server. Both or neither (`phis config validate` refuses one alone). |
@@ -528,8 +529,13 @@ every file of 1 kB or more whose type compresses (scripts, styles, JSON, SVG, fo
 web server snippets of step 8 send those copies as they are. The names carry a content hash, so they are
 compressed once, at the highest setting, and never go stale. It takes a few seconds per release and about
 doubles the size of `.next/static` on disk (17 MB of scripts and styles came to 5 MB of `.br` and 5.7 MB of
-`.gz`). A release whose app Next nested links `.next/static` at its top as well, so the web server reads
-`<instance path>/.next/static` either way.
+`.gz`). A release whose app Next nested links `.next/static` at its top as well.
+
+`update` then adds the release's `.next/static`, copies included, to the Site's static pool,
+`/srv/phis/sites/acme/static-pool/`, which the web server snippets of step 8 serve `/_next/static/` from,
+and keeps the files of the newest three releases and of every release an instance runs there
+([CLI.md](./CLI.md#phis-site-static-synclist)). The build runs with the Site's Server Actions key,
+`config/next-server-actions-key`, which `update` makes the first time.
 
 The release holds no copy of `config/site-runtime.json` and never the Site's key, which reaches the
 running release only as its unit's credential. Its
@@ -605,13 +611,14 @@ Expose the operator UI (`/operator`) only to operators.
 
 Every web server snippet (`nginx`, `apache`, `caddy`) does two things the Site itself does not:
 
-- **`/_next/static/` is served from disk**, from `<instance path>/.next/static` of the primary instance --
-  the release the instance path links to -- with `Cache-Control: public, max-age=31536000, immutable`,
-  and the `.br` or `.gz` copy `phis update` wrote (step 7) when the browser accepts it. Only an instance on
-  this host has its files there; a Site whose instances all run elsewhere proxies these requests too, as
-  does `site config nginx --source`. Every instance behind one web server must run the same release: the
-  files on disk are one release's, and a page another release rendered names files it does not hold.
-  Switch the instance link and restart the instances together.
+- **`/_next/static/` is served from disk**, from the Site's static pool (`<source path>/static-pool/_next/static`),
+  with `Cache-Control: public, max-age=31536000, immutable`, and the `.br` or `.gz` copy `phis update` wrote
+  (step 7) when the browser accepts it. The pool holds the files of the last releases side by side, so
+  instances on different releases may share one web server and be updated one after the other
+  ([CLI.md, "Several instances of a Site on one host"](./CLI.md#several-instances-of-a-site-on-one-host)).
+  Only a Site with an instance on this host has its files there; a Site whose instances all run elsewhere
+  proxies these requests too, as does `site config nginx --source`. A Site whose release predates the
+  pool needs `phis site static sync --key <site>` once before its web server reads the new snippet.
 - **Everything else is compressed live by the web server.** The browser's `Accept-Encoding` is not passed
   on, so the Site answers uncompressed (Next would only offer gzip), and the web server picks the
   encoding: pages, RSC payloads (`text/x-component`), JSON, scripts and styles of 1 kB or more.

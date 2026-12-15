@@ -10,6 +10,7 @@ import {
   writePhiRuntimeConfigSync,
   type PhisConfig,
 } from "./config-core";
+import { resolveSiteStaticPoolReleases } from "./site-deployment-config";
 
 describe("writePhiRuntimeConfigSync", () => {
   let root: string;
@@ -82,5 +83,23 @@ describe("notices.resolvedRetentionDays", () => {
       expect(() => readPhiNoticeResolvedRetentionDays(config)).toThrow(/integer from 7 to 3650/u);
       expect(validatePhiConfig(config).some((issue) => issue.startsWith("notices.resolvedRetentionDays"))).toBe(true);
     }
+  });
+});
+
+describe("sites.staticPoolReleases", () => {
+  it("keeps 3 releases unless stated, and takes a whole number from 1 to 50", () => {
+    expect(resolveSiteStaticPoolReleases({})).toBe(3);
+    expect(resolveSiteStaticPoolReleases({ staticPoolReleases: 1 })).toBe(1);
+    expect(resolveSiteStaticPoolReleases({ staticPoolReleases: 50 })).toBe(50);
+    expect(validatePhiConfig({ sites: { staticPoolReleases: 5, staticPoolPathRoot: "/var/lib/phis/pools" } })).toEqual([]);
+  });
+
+  it("refuses another type or a value out of bounds instead of reading the default", () => {
+    for (const releases of [0, 51, 2.5, "3", null, -1]) {
+      const config = { sites: { staticPoolReleases: releases } } as unknown as PhisConfig;
+      expect(() => resolveSiteStaticPoolReleases(config.sites)).toThrow(/integer from 1 to 50/u);
+      expect(validatePhiConfig(config).some((issue) => issue.startsWith("sites.staticPoolReleases"))).toBe(true);
+    }
+    expect(validatePhiConfig({ sites: { staticPoolPathRoot: " " } })).toEqual(["sites.staticPoolPathRoot must be a non-empty string."]);
   });
 });

@@ -25,13 +25,18 @@ export type PhiCaddySiteInput = {
    */
   compress?: boolean;
   /**
-   * A Site's `.next/static` on this host: `/_next/static/` is then served from disk, cached for good, with
-   * `file_server { precompressed br gzip }` sending the `.br` or `.gz` copy `phis update` wrote beside each
-   * file (Caddy sets `Vary` itself). The rest goes to the instances.
+   * A Site's static pool on this host (`_next/static` in it): `/_next/static/` is then served from disk,
+   * cached for good, with `file_server { precompressed br gzip }` sending the `.br` or `.gz` copy
+   * `phis update` wrote beside each file (Caddy sets `Vary` itself). The rest goes to the instances.
    */
   staticRoot?: string | null;
   /** The `Cache-Control` for the files under `staticRoot`. */
   staticCacheControl?: string;
+  /**
+   * A path each upstream answers 200 on while it takes requests (a Site's `/api/site/ready`): Caddy asks
+   * every few seconds and sends nothing to an upstream that answers otherwise.
+   */
+  healthUri?: string | null;
 };
 
 /**
@@ -53,6 +58,7 @@ export function renderCaddySiteBlock(input: PhiCaddySiteInput) {
     ...(input.compress ? ["encode zstd gzip"] : []),
     `reverse_proxy ${input.upstreams.join(" ")} {`,
     "\tlb_policy round_robin",
+    ...(input.healthUri ? [`\thealth_uri ${input.healthUri}`, "\thealth_interval 5s", "\thealth_status 2xx"] : []),
     ...(input.compress ? ["\theader_up -Accept-Encoding"] : []),
     "\ttransport http {",
     ...(input.compress ? ["\t\tcompression off"] : []),
@@ -64,8 +70,8 @@ export function renderCaddySiteBlock(input: PhiCaddySiteInput) {
   ];
   if (input.staticRoot) {
     lines.push(
-      "\t# Next's build files, from the release on disk with the compressed copies `phis update` wrote beside",
-      "\t# them. All instances below must run the same release.",
+      "\t# Next's build files, from the static pool with the compressed copies `phis update` wrote beside",
+      "\t# them: the files of the last releases side by side, so the instances below may run different ones.",
       "\thandle_path /_next/static/* {",
       `\t\troot * ${input.staticRoot}`,
       ...(input.staticCacheControl ? [`\t\theader Cache-Control "${input.staticCacheControl}"`] : []),

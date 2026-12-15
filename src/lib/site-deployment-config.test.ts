@@ -5,6 +5,8 @@ import {
   buildCaddyConfig,
   buildNginxConfig,
   buildSystemdUnit,
+  resolveSiteLocalInstances,
+  resolveSiteStaticPool,
   type SiteDeploymentRecord,
 } from "./site-deployment-config.ts";
 
@@ -30,8 +32,8 @@ describe("the generated nginx configuration", () => {
     const config = buildNginxConfig(site, settings);
 
     expect(config).toContain("upstream phis_site_acme_shop {");
-    expect(config).toContain("  server 127.0.0.1:52007;");
-    expect(config).toContain("  server 10.0.0.2:52017;");
+    expect(config).toContain("  server 127.0.0.1:52007 max_fails=1 fail_timeout=10s;");
+    expect(config).toContain("  server 10.0.0.2:52017 max_fails=1 fail_timeout=10s;");
     expect(config).toMatch(/keepalive \d+;/);
     expect(config).toContain("keepalive_timeout 4s;");
     expect(config).toContain("proxy_pass http://phis_site_acme_shop;");
@@ -118,10 +120,10 @@ describe("compression and the build files on disk", () => {
    * server sends those from disk, cached for good, and compresses the rest itself: the Site is asked for
    * no encoding, so it answers uncompressed and the web server can choose Brotli, which Next cannot.
    */
-  it("nginx serves /_next/static/ from the primary instance's release with its compressed copies", () => {
+  it("nginx serves /_next/static/ from the Site's static pool with its compressed copies", () => {
     const config = buildNginxConfig(site, settings);
 
-    expect(config).toContain("location ^~ /_next/static/ {\n    alias /srv/phis/instances/acme-shop/.next/static/;");
+    expect(config).toContain("location ^~ /_next/static/ {\n    alias /srv/phis/sites/acme-shop/static-pool/_next/static/;");
     expect(config).toContain("gzip_static on;");
     expect(config).toContain('add_header Cache-Control "public, max-age=31536000, immutable";');
     expect(config.indexOf("location ^~ /_next/static/")).toBeLessThan(config.indexOf("location / {"));
@@ -164,7 +166,7 @@ describe("compression and the build files on disk", () => {
   it("Apache rewrites to the copy the browser accepts and labels it, and compresses the rest by filter", () => {
     for (const config of [buildApacheConfig(site, settings), buildApacheConfig(site, settings, { tls: true })]) {
       expect(config).toContain("a2enmod proxy proxy_http headers rewrite deflate");
-      expect(config).toContain("Alias /_next/static/ /srv/phis/instances/acme-shop/.next/static/");
+      expect(config).toContain("Alias /_next/static/ /srv/phis/sites/acme-shop/static-pool/_next/static/");
       // The exclusion comes before the catch-all, or mod_proxy takes the request first.
       expect(config.indexOf("ProxyPass /_next/static/ !")).toBeLessThan(config.indexOf("ProxyPass / "));
       expect(config).toContain(String.raw`RewriteCond %{HTTP:Accept-Encoding} \bbr\b`);
@@ -185,7 +187,7 @@ describe("compression and the build files on disk", () => {
     const config = buildCaddyConfig(site, settings);
 
     expect(config).toMatch(/^http:\/\/www\.acme\.test \{$/m);
-    expect(config).toContain("handle_path /_next/static/* {\n\t\troot * /srv/phis/instances/acme-shop/.next/static");
+    expect(config).toContain("handle_path /_next/static/* {\n\t\troot * /srv/phis/sites/acme-shop/static-pool/_next/static");
     expect(config).toContain("precompressed br gzip");
     expect(config).toContain('header Cache-Control "public, max-age=31536000, immutable"');
     expect(config).toContain("encode zstd gzip");
@@ -195,5 +197,85 @@ describe("compression and the build files on disk", () => {
     // Below Node's 5 s, as the nginx pool's.
     expect(config).toContain("keepalive 4s");
     expect(buildCaddyConfig(site, settings, { tls: true })).toMatch(/^www\.acme\.test \{$/m);
+  });
+});
+
+describe("the static pool's place", () => {
+  it("lies in the Site's source directory, or under sites.staticPoolPathRoot", () => {
+    expect(resolveSiteStaticPool(site, settings)).toBe("/srv/phis/sites/acme-shop/static-pool");
+    expect(resolveSiteStaticPool(site, { ...settings, staticPoolPathRoot: "/var/lib/phis/pools/" })).toBe("/var/lib/phis/pools/acme-shop");
+    // Every web server reads the same tree, the one an asset prefix would address.
+    const pooled = { ...settings, staticPoolPathRoot: "/var/lib/phis/pools" };
+    expect(buildNginxConfig(site, pooled)).toContain("alias /var/lib/phis/pools/acme-shop/_next/static/;");
+    expect(buildApacheConfig(site, pooled)).toContain("Alias /_next/static/ /var/lib/phis/pools/acme-shop/_next/static/");
+    expect(buildCaddyConfig(site, pooled)).toContain("root * /var/lib/phis/pools/acme-shop/_next/static");
+  });
+});
+
+describe("several instances of a Site on one host (--instances)", () => {
+  const single = { basePort: 53000 };
+  const phisys: SiteDeploymentRecord = { id: 1, key: "phisys", name: "phisys.com", hostname: "dev.phisys.com" };
+
+  it("numbers them from 1, each on its own port and link", () => {
+    expect(resolveSiteLocalInstances(phisys, single, 3)).toEqual([
+      { number: 1, host: "localhost", port: 53001, path: "/srv/phis/instances/phisys@1" },
+      { number: 2, host: "localhost", port: 53101, path: "/srv/phis/instances/phisys@2" },
+      { number: 3, host: "localhost", port: 53201, path: "/srv/phis/instances/phisys@3" },
+    ]);
+    for (const wrong of [0, 17, 1.5, Number.NaN]) {
+      expect(() => resolveSiteLocalInstances(phisys, single, wrong)).toThrow(/1 to 16/u);
+    }
+    // Only on this host: an instance elsewhere is not one systemd here starts.
+    const remote = { overrides: { phisys: { instances: [{ host: "10.0.0.2", port: 53001, path: "/srv/phis/instances/phisys" }] } } };
+    expect(() => resolveSiteLocalInstances(phisys, remote, 2)).toThrow(/runs on 10\.0\.0\.2/u);
+  });
+
+  it("is one systemd template unit whose instance number picks the port", () => {
+    const unit = buildSystemdUnit(phisys, single, { instances: 2 });
+
+    expect(unit).toContain("# /etc/systemd/system/phis-site-phisys@.service");
+    expect(unit).toContain("systemctl enable --now phis-site-phisys@1 phis-site-phisys@2");
+    expect(unit).toContain("WorkingDirectory=/srv/phis/instances/phisys@%i\n");
+    expect(unit).toContain("Environment=PHIS_SITE_PORT_1=53001 PHIS_SITE_PORT_2=53101\n");
+    expect(unit).toContain("Environment=PHIS_SITE_INSTANCE=%i\n");
+    // A number not listed refuses to start instead of taking Next's port 3000.
+    expect(unit).toContain('ExecStartPre=/usr/bin/test -n "${PHIS_SITE_PORT_%i}"');
+    expect(unit).toContain("ExecStart=/usr/bin/env PORT=${PHIS_SITE_PORT_%i} /usr/bin/node server.js");
+    expect(unit).toContain("RuntimeDirectory=phis-site-phisys-%i\n");
+    expect(unit).toContain("LoadCredential=phis-site-credential:/srv/phis/sites/phisys/config/phis-site-credential");
+    expect(unit).toContain("SuccessExitStatus=143");
+    expect(unit).toMatch(/^TimeoutStopSec=\d+$/mu);
+    expect(unit).not.toContain("Environment=PORT=");
+    expect(() => buildSystemdUnit(phisys, single, { instances: 2, instanceIndex: 0 })).toThrow(/one of them/u);
+  });
+
+  it("gives the single unit its drain directory and a graceful stop as well", () => {
+    const unit = buildSystemdUnit(phisys, single);
+    expect(unit).toContain("RuntimeDirectory=phis-site-phisys\n");
+    expect(unit).toContain("SuccessExitStatus=143");
+    expect(unit).not.toContain("PHIS_SITE_INSTANCE");
+  });
+
+  it("pools the numbered instances in every web server, and Apache and Caddy probe their readiness", () => {
+    const nginx = buildNginxConfig(phisys, single, { instances: 2 });
+    expect(nginx).toContain("  server 127.0.0.1:53001 max_fails=1 fail_timeout=10s;\n  server 127.0.0.1:53101 max_fails=1 fail_timeout=10s;");
+    expect(nginx).toContain("keepalive_timeout 4s;");
+    expect(nginx).toContain("alias /srv/phis/sites/phisys/static-pool/_next/static/;");
+
+    const apache = buildApacheConfig(phisys, single, { instances: 2, tls: true });
+    expect(apache).toContain("a2enmod proxy proxy_http proxy_balancer lbmethod_byrequests proxy_hcheck headers rewrite deflate");
+    expect(apache).toContain('<Proxy "balancer://phis_site_phisys">');
+    expect(apache).toContain(
+      "BalancerMember http://127.0.0.1:53101 ttl=4 hcmethod=GET hcuri=/api/site/ready hcinterval=5 hcpasses=1 hcfails=1",
+    );
+    expect(apache).toContain("ProxyPass / balancer://phis_site_phisys/");
+    expect(apache.indexOf("ProxyPass /_next/static/ !")).toBeLessThan(apache.indexOf("ProxyPass / balancer"));
+    // One instance needs no balancer; its connections close below Node's keep-alive all the same.
+    expect(buildApacheConfig(phisys, single)).toContain("ProxyPass / http://127.0.0.1:53001/ ttl=4");
+
+    const caddy = buildCaddyConfig(phisys, single, { instances: 2 });
+    expect(caddy).toContain("reverse_proxy 127.0.0.1:53001 127.0.0.1:53101 {");
+    expect(caddy).toContain("health_uri /api/site/ready");
+    expect(buildCaddyConfig(phisys, single)).not.toContain("health_uri");
   });
 });

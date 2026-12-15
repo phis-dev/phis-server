@@ -10,6 +10,7 @@ import {
   PHIS_DEFAULT_SITE_SOURCE_ROOT,
   PHIS_DEFAULT_STAGES_ROOT,
 } from "./host-layout.ts";
+import { resolveSiteStaticPoolReleases } from "./site-deployment-config.ts";
 
 export const PHIS_ROOT_ENV = "PHIS_ROOT";
 /**
@@ -52,6 +53,13 @@ export type PhiSitesConfig = {
   sourcePathRoot?: string;
   instancePathRoot?: string;
   basePort?: number;
+  /**
+   * Where each Site's static pool lies (`src/lib/site-static-pool.mts`): `<root>/<site key>`. Unset, the
+   * pool is `static-pool` in the Site's source directory.
+   */
+  staticPoolPathRoot?: string;
+  /** How many of the newest releases the static pool keeps beside the ones an instance runs (1 to 50, 3). */
+  staticPoolReleases?: number;
   overrides?: Record<string, PhiSiteOverrideConfig>;
 };
 
@@ -686,6 +694,19 @@ export function validatePhiConfig(config: PhisConfig) {
     (!Number.isInteger(config.sites.basePort) || config.sites.basePort <= 0)
   ) {
     issues.push("sites.basePort must be a positive integer.");
+  }
+
+  if (
+    config.sites?.staticPoolPathRoot !== undefined &&
+    (typeof config.sites.staticPoolPathRoot !== "string" || !config.sites.staticPoolPathRoot.trim())
+  ) {
+    issues.push("sites.staticPoolPathRoot must be a non-empty string.");
+  }
+
+  try {
+    resolveSiteStaticPoolReleases(config.sites);
+  } catch (error) {
+    issues.push((error as Error).message);
   }
 
   if (
