@@ -45,7 +45,7 @@ const manifest = {
       subject: line("Editors look"), lines: [line("Something.")], resolved: [line("Gone.")], parameters: [],
     },
     {
-      name: "admins-only", severity: "info", audience: { admins: true },
+      name: "admins-only", severity: "info", audience: "admins",
       subject: line("For the Admins"), lines: [line("Only them.")], resolved: [line("Done.")], parameters: [],
     },
     {

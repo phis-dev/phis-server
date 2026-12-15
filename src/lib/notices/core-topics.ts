@@ -1,6 +1,6 @@
 import type { PhiLadderKey } from "@phis/contracts/access";
 import type { PhisGroupLevel } from "@phis/contracts/addon";
-import type { PhisAddonNoticeDescriptor } from "@phis/contracts/notices";
+import type { PHIS_NOTICE_AUDIENCE_ADMINS, PhisAddonNoticeDescriptor } from "@phis/contracts/notices";
 
 import { PHI_CORE_ACCOUNTING_LADDER } from "@/lib/authorization";
 
@@ -12,7 +12,7 @@ import { PHI_CORE_ACCOUNTING_LADDER } from "@/lib/authorization";
  * (`core-topics.test.ts`), so `%n`, parameters and lengths keep the rules an Add-on is held to.
  */
 export type PhiCoreNoticeTopicDescriptor = Omit<PhisAddonNoticeDescriptor, "audience"> & {
-  audience: { ladder: PhiLadderKey; level: PhisGroupLevel } | { admins: true };
+  audience: { ladder: PhiLadderKey; level: PhisGroupLevel } | typeof PHIS_NOTICE_AUDIENCE_ADMINS;
 };
 
 export const PHI_CORE_NOTICE_TOPICS: readonly PhiCoreNoticeTopicDescriptor[] = [
@@ -44,7 +44,7 @@ export const PHI_CORE_NOTICE_TOPICS: readonly PhiCoreNoticeTopicDescriptor[] = [
   {
     name: "addon-events-stalled",
     severity: "error",
-    audience: { admins: true },
+    audience: "admins",
     subject: { text: "Events for %1 are not delivered", parameters: ["addon"] },
     lines: [
       { text: "%1 events wait for %2; the oldest has waited for more than 30 minutes.", parameters: ["waiting", "addon"] },
@@ -63,7 +63,7 @@ export const PHI_CORE_NOTICE_TOPICS: readonly PhiCoreNoticeTopicDescriptor[] = [
   {
     name: "notifications-undeliverable",
     severity: "error",
-    audience: { admins: true },
+    audience: "admins",
     subject: { text: "Mails from this Site could not be sent" },
     lines: [
       { text: "%1 mails were given up in the last 24 hours, each after eight attempts.", parameters: ["failed"] },

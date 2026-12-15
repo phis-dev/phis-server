@@ -2955,7 +2955,7 @@ Site needs a person -- one thread per topic and key (`PhisThreadKind.Notice`, [d
 **Declared, not composed.** The manifest's `notices` declares each topic: `name`, `severity`
 (`info` | `warning` | `error`), `audience`, `subject`, `lines`, `resolved` and `parameters` (`text` |
 `path`), the words source texts in `sourceLocale`. The audience is on the Add-on's own ladder only -- `{ level }`
-a level its `levels` offers, `{ duty }` one of its `duties`, or `{ admins: true }` (the one audience of an
+a level its `levels` offers, `{ duty }` one of its `duties`, or `"admins"` (the one audience of an
 Add-on without a ladder) -- and the call names nobody. `validatePhisAddonManifestAccess` reads the topics
 strictly at install and reconcile (`readPhisAddonNotices`: at most 32, every parameter a line names
 declared, `%n` matching) and requires `notices:v1` in `requiredCoreCapabilities` and `sourceLocale` beside

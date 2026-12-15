@@ -1,6 +1,6 @@
 import { describe, expect, it } from "vitest";
 
-import { readPhisAddonNotices } from "@phis/contracts/notices";
+import { PHIS_NOTICE_AUDIENCE_ADMINS, readPhisAddonNotices } from "@phis/contracts/notices";
 
 import { PHI_CORE_LADDERS, PHI_CORE_LADDER_LEVELS } from "@/lib/authorization";
 
@@ -15,10 +15,10 @@ describe("Core's notice topics", () => {
     expect(PHI_CORE_NOTICE_TOPICS.length).toBeGreaterThan(0);
     for (const topic of PHI_CORE_NOTICE_TOPICS) {
       const { audience, ...rest } = topic;
-      const ladder = "admins" in audience ? null : audience.ladder;
+      const ladder = audience === PHIS_NOTICE_AUDIENCE_ADMINS ? null : audience.ladder;
       if (ladder !== null) expect(PHI_CORE_LADDERS).toContain(ladder);
       const read = readPhisAddonNotices(
-        [{ ...rest, audience: "admins" in audience ? { admins: true } : { level: audience.level } }],
+        [{ ...rest, audience: audience === PHIS_NOTICE_AUDIENCE_ADMINS ? audience : { level: audience.level } }],
         ladder === null ? null : { levels: PHI_CORE_LADDER_LEVELS[ladder as keyof typeof PHI_CORE_LADDER_LEVELS], duties: new Set() },
       );
       expect(read.issues, topic.name).toEqual([]);

@@ -4,6 +4,7 @@ import type { PhiLadderKey } from "@phis/contracts/access";
 import type { PhisGroupLevel } from "@phis/contracts/addon";
 import { phisLevelValue } from "@phis/contracts/levels";
 import {
+  PHIS_NOTICE_AUDIENCE_ADMINS,
   PHIS_NOTICE_SEVERITY_BY_NAME,
   type PhisAddonNoticeDescriptor,
   type PhisNoticeSeverityValue,
@@ -54,7 +55,7 @@ export function phisAddonNoticeTopic(
     sourceLocale: manifest.sourceLocale,
     name: descriptor.name,
     severity: PHIS_NOTICE_SEVERITY_BY_NAME[descriptor.severity],
-    audience: audience.admins === true
+    audience: audience === PHIS_NOTICE_AUDIENCE_ADMINS
       ? ADMINS
       : audience.level !== undefined
         ? levelAudience(manifest.addonId, audience.level)
@@ -74,7 +75,7 @@ export function phiCoreNoticeTopic(descriptor: PhiCoreNoticeTopicDescriptor): Ph
     sourceLocale: PHI_CANONICAL_SOURCE_LOCALE,
     name: descriptor.name,
     severity: PHIS_NOTICE_SEVERITY_BY_NAME[descriptor.severity],
-    audience: "admins" in audience ? ADMINS : levelAudience(audience.ladder satisfies PhiLadderKey, audience.level),
+    audience: audience === PHIS_NOTICE_AUDIENCE_ADMINS ? ADMINS : levelAudience(audience.ladder satisfies PhiLadderKey, audience.level),
     subject: descriptor.subject,
     lines: descriptor.lines,
     resolved: descriptor.resolved,

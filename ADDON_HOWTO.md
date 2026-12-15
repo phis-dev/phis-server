@@ -88,7 +88,7 @@ Media Assets. Some that are easy to miss:
 - Telling the Site's staff that something needs a person -- a setting that names a number series nobody
   created, a transfer that failed, a renderer that is missing: `notices:v1`
   ([SERVER_ADDONS.md](./SERVER_ADDONS.md#noticesv1)). Declare each topic in the manifest's `notices` with its
-  words and its audience on your own ladder (a level you offer, one of your duties, or `{ admins: true }`),
+  words and its audience on your own ladder (a level you offer, one of your duties, or `"admins"`),
   `raise` it once per run and cause with a key, `resolve` it when the cause is gone (`listOpen` says what you
   raised). Not a sentence on each record nobody reads, not a thread of `threads:v1` to people you picked,
   and not a mail per staff member through `notifications:v1`: Core addresses the audience, falls back to the
