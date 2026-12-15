@@ -18,7 +18,7 @@ export type PhiCoreNoticeTopicDescriptor = Omit<PhisAddonNoticeDescriptor, "audi
 export const PHI_CORE_NOTICE_TOPICS: readonly PhiCoreNoticeTopicDescriptor[] = [
   /*
    * The Site's tax rate sources proposed changes to its rate table (TAXES.md 6.1): to the Managers of
-   * `core:accounting`, who confirm tax changes. Raised by every run of the sources that proposed some, with
+   * `core:accounting`, who confirm tax changes. Raised by every run of the sources after which some wait, with
    * the number waiting; resolved once no proposal waits any more (all confirmed or rejected). Replaces the
    * mail of each run (owner 2026-12-14, PLAN question 7).
    */

@@ -66,7 +66,8 @@ import {
 import { PHI_NESTED_CONNECTION_KEY } from "@/db/site-group-nesting.mts";
 import {
   mayReachPhisNotice,
-  phisNoticeAddressedSql,
+  phisNoticeInboxCtesSql,
+  phisNoticeInboxSql,
   phisNoticeReachSql,
   readPhisNoticeReaderLocale,
   type PhisNoticeMessageMeta,
@@ -340,11 +341,12 @@ const USER_MAY_REACH_SQL = (viewerParam: string) => `
 
 /**
  * Whether a thread is in one person's inbox: participation, and for a notice being addressed by it -- its
- * audience, or the Admins where nobody holds it (`phisNoticeAddressedSql`). A file is in nobody's.
+ * audience, or the Admins where nobody holds it (`phisNoticeInboxSql`, over the CTEs of
+ * `phisNoticeInboxCtesSql` and the `thread_notice` join). A file is in nobody's.
  */
 const USER_INBOX_SQL = (viewerParam: string, countingParam: string) => `
   (CASE WHEN t.kind = ${PhisThreadKind.Notice}
-    THEN ${phisNoticeAddressedSql("t", viewerParam, countingParam)}
+    THEN ${phisNoticeInboxSql("thread_notice", countingParam)}
     ELSE ${USER_MAY_SEE_SQL(viewerParam)}
   END)`;
 
@@ -905,25 +907,42 @@ export async function listThreadsForUser(
        AND ${pointer} > COALESCE(reads.last_read_message_id, 0)`
     : "";
 
-  // Unread among everything the listing matches, not only the page shown: what its footer says.
+  /*
+   * Unread among everything the listing matches, not only the page shown: what its footer says. The match
+   * reads only what it filters on, once per thread; the reader's standing and which notice audiences have a
+   * holder are read once for the whole listing (`phisNoticeInboxCtesSql`); the columns are read for the page.
+   */
   const { rows } = await pool.query<ThreadRow & { unread_count: number | string }>(
-    `SELECT ${threadColumns(isStaff)},
+    `WITH ${phisNoticeInboxCtesSql("$1", "$2", "$3")},
+     matching AS MATERIALIZED (
+       SELECT t.id, t.updated_at,
+              (${pointer} IS NOT NULL AND ${pointer} > COALESCE(reads.last_read_message_id, 0)) AS unread
+       FROM phis.threads t
+       LEFT JOIN phis.thread_reads reads
+         ON reads.thread_id = t.id
+        AND reads.user_id = $2
+       ${THREAD_NOTICE_JOIN}
+       WHERE ${conditions.join("\n         AND ")}
+         ${unreadCondition}
+     ),
+     page AS (
+       SELECT matching.id FROM matching
+       ORDER BY matching.updated_at DESC, matching.id DESC
+       LIMIT $${params.length - 1} OFFSET $${params.length}
+     )
+     SELECT ${threadColumns(isStaff)},
             reads.last_read_message_id,
-            COUNT(*) OVER () AS total_count,
-            COUNT(*) FILTER (
-              WHERE ${pointer} IS NOT NULL AND ${pointer} > COALESCE(reads.last_read_message_id, 0)
-            ) OVER () AS unread_count
-     FROM phis.threads t
+            (SELECT COUNT(*) FROM matching) AS total_count,
+            (SELECT COUNT(*) FILTER (WHERE matching.unread) FROM matching) AS unread_count
+     FROM page
+     JOIN phis.threads t ON t.id = page.id
      LEFT JOIN phis.thread_messages latest
        ON latest.id = ${pointer}
      LEFT JOIN phis.thread_reads reads
        ON reads.thread_id = t.id
       AND reads.user_id = $2
      ${THREAD_NOTICE_JOIN}
-     WHERE ${conditions.join("\n       AND ")}
-       ${unreadCondition}
-     ORDER BY t.updated_at DESC, t.id DESC
-     LIMIT $${params.length - 1} OFFSET $${params.length}`,
+     ORDER BY t.updated_at DESC, t.id DESC`,
     params,
   );
 

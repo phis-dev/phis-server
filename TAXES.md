@@ -99,15 +99,18 @@ asked 60 days ahead, so a monthly run still sees a change before it applies); `p
 
 A source is never asked during a checkout and changes nothing by itself. Adding a source that declares
 `Billed` shows how many pairs a run would ask and needs `--accept-billed`. A run that proposed changes -- the
-job's or a person's "Check now" -- logs `tax.rates.proposed` and raises Core's notice `tax-rates-proposed`
+job's or a person's "Check now" -- logs `tax.rates.proposed`; every run after which changes wait raises Core's
+notice `tax-rates-proposed`
 (design/THREADS.md, "Notices"; a Warning, so its opening is mailed as `staff_notice`) with the number of changes
 that wait. It is addressed to the enabled members who stand at **Manager** on Core's ladder
 `@phis/server/core:accounting` (holding the Accountant role) -- effective standing, their own grant and their
 Teams' folded as the evaluators fold them -- the people who confirm tax changes, and to the Site's Admins only
 where nobody does (owner, 2026-12-06, answer 3; 2026-12-09; the mail of each run became a notice 2026-12-14).
-A further run that proposes more counts a repeat. Confirming or rejecting the last waiting change (Accounting,
-`POST /api/site/accounting/taxes/changes/{id}/confirm|reject`), or a run after which nothing waits, resolves
-it. A notice that cannot be written or settled is logged (`tax.rates.notice_failed`) and the run or the
+A further run while changes wait counts a repeat (one UPDATE with the new number, no mail). Confirming or
+rejecting the last waiting change (Accounting, `POST /api/site/accounting/taxes/changes/{id}/confirm|reject`),
+or a run after which nothing waits, resolves it. Both count what waits under the notice sender's lock, on the
+transaction that writes the notice (`settlePhiCoreNotice`), so a decision and a run at the same moment cannot
+leave it resolved while changes wait or open while none does. A notice that cannot be written or settled is logged (`tax.rates.notice_failed`) and the run or the
 decision stands. `phis tax sources sync` asks
 the sources without a notice: the operator sees its answer.
 

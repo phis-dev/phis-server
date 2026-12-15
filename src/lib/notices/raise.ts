@@ -90,8 +90,9 @@ function readParams(topic: PhisNoticeTopic, params: unknown, part: "raise" | "re
     if (value.length > PHIS_NOTICE_PARAM_MAX_LENGTH || /[\u0000-\u0008\u000b\u000c\u000e-\u001f\u007f]/u.test(value)) {
       refuse(`Parameter "${name}" of notice "${topic.name}" is longer than ${PHIS_NOTICE_PARAM_MAX_LENGTH} characters or carries control characters.`);
     }
+    // A browser reads `\` as `/`, so `/\host` and `//host` both leave the Site: no backslash anywhere.
     if (type === "path" && (
-      !value.startsWith("/") || value.startsWith("//") || value.length > PATH_MAX_LENGTH || /[\s<>\u0000-\u001f\u007f]/u.test(value)
+      !value.startsWith("/") || value[1] === "/" || value.length > PATH_MAX_LENGTH || /[\\\s<>\u0000-\u001f\u007f]/u.test(value)
     )) {
       refuse(`Parameter "${name}" of notice "${topic.name}" is not a Site-relative path.`);
     }
@@ -148,6 +149,84 @@ function refuseOverLimit(topic: PhisNoticeTopic, siteId: number, counts: { open:
   }
 }
 
+type NoticeDb = Pick<PoolClient, "query">;
+
+/**
+ * A raise on the transaction that holds the sender's lock: opens the thread, counts a repeat, or reopens it.
+ * The words carry no reader's language (null), so rendering them asks nothing of the database.
+ */
+async function raiseLocked(
+  client: NoticeDb,
+  topic: PhisNoticeTopic,
+  input: { siteId: number; key: string | null; params: Record<string, string>; counting: readonly string[] },
+): Promise<PhisStoredNotice> {
+  const { siteId, key, params, counting } = input;
+  const existing = await readPhisNoticeForUpdate(client, { siteId, providerId: topic.providerId, topic: topic.name, key });
+  if (existing && (existing.flags & PhisNoticeFlag.Resolved) === 0) {
+    return repeatPhisNotice(client, { threadId: existing.threadId, audience: topic.audience, severity: topic.severity, params });
+  }
+  refuseOverLimit(topic, siteId, await countOpenPhisNotices(client, { siteId, providerId: topic.providerId, topic: topic.name }));
+  const [subject, body] = await Promise.all([
+    renderPhisNoticeForThread(topic, "subject", params, null),
+    renderPhisNoticeForThread(topic, "lines", params, null),
+  ]);
+  const message = (event: PhisNoticeMessageMeta["event"]) => ({
+    bodyText: body.text,
+    bodyMarkdown: body.markdown,
+    sourceLang: topic.sourceLocale,
+    meta: { topic: topic.name, key, event, params } satisfies PhisNoticeMessageMeta,
+  });
+  if (!existing) {
+    const mailed = mailsOnOpening(topic);
+    const opened = await insertPhisNotice(client, {
+      siteId, providerId: topic.providerId, topic: topic.name, key, audience: topic.audience,
+      severity: topic.severity, params, subject: subject.text, message: message("opened"), mailed,
+    });
+    if (mailed) {
+      await enqueueNoticeMail(client, { siteId, threadId: opened.notice.threadId, messageId: opened.messageId, counting });
+    }
+    return opened.notice;
+  }
+  const mailed = mailsOnOpening(topic) && (
+    existing.lastMailedAt === null || Date.now() - Date.parse(existing.lastMailedAt) >= REOPEN_MAIL_INTERVAL_MS
+  );
+  const reopened = await reopenPhisNotice(client, {
+    threadId: existing.threadId, audience: topic.audience, severity: topic.severity, params,
+    message: message("reopened"), mailed,
+  });
+  if (mailed) {
+    await enqueueNoticeMail(client, { siteId, threadId: existing.threadId, messageId: reopened.messageId, counting });
+  }
+  return reopened.notice;
+}
+
+/** A resolve on the transaction that holds the sender's lock; null where none is open. */
+async function resolveLocked(
+  client: NoticeDb,
+  topic: PhisNoticeTopic,
+  input: { siteId: number; key: string | null; params: Record<string, string>; counting: readonly string[] },
+): Promise<PhisStoredNotice | null> {
+  const { siteId, key, params, counting } = input;
+  const existing = await readPhisNoticeForUpdate(client, { siteId, providerId: topic.providerId, topic: topic.name, key });
+  if (!existing || (existing.flags & PhisNoticeFlag.Resolved) !== 0) return null;
+  const body = await renderPhisNoticeForThread(topic, "resolved", params, null);
+  const mailed = existing.lastMailedAt !== null && Date.parse(existing.lastMailedAt) >= Date.parse(existing.firstRaisedAt);
+  const resolved = await resolveStoredPhisNotice(client, {
+    threadId: existing.threadId,
+    message: {
+      bodyText: body.text,
+      bodyMarkdown: body.markdown,
+      sourceLang: topic.sourceLocale,
+      meta: { topic: topic.name, key, event: "resolved", params },
+    },
+    mailed,
+  });
+  if (mailed) {
+    await enqueueNoticeMail(client, { siteId, threadId: existing.threadId, messageId: resolved.messageId, counting });
+  }
+  return resolved.notice;
+}
+
 /**
  * Raises a notice of `topic` on a Site: opens its thread, counts a repeat, or reopens it (see above).
  * Answers its state. Refused for a key off the pattern, values the topic does not take or misses, and a
@@ -160,50 +239,10 @@ export async function raisePhisNotice(
 ): Promise<PhisNoticeState> {
   const key = readKey(topic, input.key);
   const params = readParams(topic, input.params, "raise");
-  const [subject, body, counting] = await Promise.all([
-    renderPhisNoticeForThread(topic, "subject", params, null),
-    renderPhisNoticeForThread(topic, "lines", params, null),
-    readCountingLadders(input.siteId),
-  ]);
-  const message = (event: PhisNoticeMessageMeta["event"]) => ({
-    bodyText: body.text,
-    bodyMarkdown: body.markdown,
-    sourceLang: topic.sourceLocale,
-    meta: { topic: topic.name, key, event, params } satisfies PhisNoticeMessageMeta,
-  });
-  const notice = await withTransaction(async (client): Promise<PhisStoredNotice> => {
+  const counting = await readCountingLadders(input.siteId);
+  const notice = await withTransaction(async (client) => {
     await lockPhisNoticeSender(client, input.siteId, topic.providerId);
-    const existing = await readPhisNoticeForUpdate(client, {
-      siteId: input.siteId, providerId: topic.providerId, topic: topic.name, key,
-    });
-    if (existing && (existing.flags & PhisNoticeFlag.Resolved) === 0) {
-      return repeatPhisNotice(client, { threadId: existing.threadId, audience: topic.audience, severity: topic.severity, params });
-    }
-    refuseOverLimit(topic, input.siteId, await countOpenPhisNotices(client, {
-      siteId: input.siteId, providerId: topic.providerId, topic: topic.name,
-    }));
-    if (!existing) {
-      const mailed = mailsOnOpening(topic);
-      const opened = await insertPhisNotice(client, {
-        siteId: input.siteId, providerId: topic.providerId, topic: topic.name, key, audience: topic.audience,
-        severity: topic.severity, params, subject: subject.text, message: message("opened"), mailed,
-      });
-      if (mailed) {
-        await enqueueNoticeMail(client, { siteId: input.siteId, threadId: opened.notice.threadId, messageId: opened.messageId, counting });
-      }
-      return opened.notice;
-    }
-    const mailed = mailsOnOpening(topic) && (
-      existing.lastMailedAt === null || Date.now() - Date.parse(existing.lastMailedAt) >= REOPEN_MAIL_INTERVAL_MS
-    );
-    const reopened = await reopenPhisNotice(client, {
-      threadId: existing.threadId, audience: topic.audience, severity: topic.severity, params,
-      message: message("reopened"), mailed,
-    });
-    if (mailed) {
-      await enqueueNoticeMail(client, { siteId: input.siteId, threadId: existing.threadId, messageId: reopened.messageId, counting });
-    }
-    return reopened.notice;
+    return raiseLocked(client, topic, { siteId: input.siteId, key, params, counting });
   });
   return projectPhisNoticeState(notice);
 }
@@ -219,31 +258,10 @@ export async function resolvePhisNotice(
 ): Promise<PhisNoticeState | null> {
   const key = readKey(topic, input.key);
   const params = readParams(topic, input.params, "resolve");
-  const [body, counting] = await Promise.all([
-    renderPhisNoticeForThread(topic, "resolved", params, null),
-    readCountingLadders(input.siteId),
-  ]);
+  const counting = await readCountingLadders(input.siteId);
   const notice = await withTransaction(async (client) => {
     await lockPhisNoticeSender(client, input.siteId, topic.providerId);
-    const existing = await readPhisNoticeForUpdate(client, {
-      siteId: input.siteId, providerId: topic.providerId, topic: topic.name, key,
-    });
-    if (!existing || (existing.flags & PhisNoticeFlag.Resolved) !== 0) return null;
-    const mailed = existing.lastMailedAt !== null && Date.parse(existing.lastMailedAt) >= Date.parse(existing.firstRaisedAt);
-    const resolved = await resolveStoredPhisNotice(client, {
-      threadId: existing.threadId,
-      message: {
-        bodyText: body.text,
-        bodyMarkdown: body.markdown,
-        sourceLang: topic.sourceLocale,
-        meta: { topic: topic.name, key, event: "resolved", params },
-      },
-      mailed,
-    });
-    if (mailed) {
-      await enqueueNoticeMail(client, { siteId: input.siteId, threadId: existing.threadId, messageId: resolved.messageId, counting });
-    }
-    return resolved.notice;
+    return resolveLocked(client, topic, { siteId: input.siteId, key, params, counting });
   });
   return notice ? projectPhisNoticeState(notice) : null;
 }
@@ -270,4 +288,36 @@ export async function raisePhiCoreNotice(input: { siteId: number; topic: string;
 /** Resolves one of Core's own notices; null where none is open. */
 export async function resolvePhiCoreNotice(input: { siteId: number; topic: string; key?: string | null; params?: Record<string, string> }) {
   return resolvePhisNotice(requireCoreTopic(input.topic), input);
+}
+
+/** What `settlePhiCoreNotice` writes: a raise with these values, a resolve with these, or nothing. */
+export type PhiCoreNoticeDecision = { raise: Record<string, string> } | { resolve: Record<string, string> } | null;
+
+/**
+ * Raises or resolves one of Core's notices by a fact read under the sender's lock, on the transaction that
+ * writes it: `decide` reads the fact on that transaction's connection. A caller that counted before the lock
+ * -- a run of the tax sources that found changes waiting, a person who decided the last one -- could write
+ * its answer after the other's and leave a notice resolved while something waits, or reopened while nothing
+ * does. Under the lock the last writer reads what the others committed. Answers the notice's state, null
+ * where nothing was written.
+ */
+export async function settlePhiCoreNotice(input: {
+  siteId: number;
+  topic: string;
+  key?: string | null;
+  decide: (db: NoticeDb) => Promise<PhiCoreNoticeDecision>;
+}): Promise<PhisNoticeState | null> {
+  const topic = requireCoreTopic(input.topic);
+  const key = readKey(topic, input.key);
+  const counting = await readCountingLadders(input.siteId);
+  const notice = await withTransaction(async (client) => {
+    await lockPhisNoticeSender(client, input.siteId, topic.providerId);
+    const decision = await input.decide(client);
+    if (decision === null) return null;
+    const scope = { siteId: input.siteId, key, counting };
+    return "raise" in decision
+      ? raiseLocked(client, topic, { ...scope, params: readParams(topic, decision.raise, "raise") })
+      : resolveLocked(client, topic, { ...scope, params: readParams(topic, decision.resolve, "resolve") });
+  });
+  return notice ? projectPhisNoticeState(notice) : null;
 }

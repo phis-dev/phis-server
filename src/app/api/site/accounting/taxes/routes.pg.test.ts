@@ -21,7 +21,8 @@ import { PHI_CORE_ACCOUNTING_LADDER, PHI_CORE_ROLE_PROVIDER_ID } from "@/lib/aut
 import { writePhiLadderGrant } from "@/db/ladder-grants.mts";
 import { readPhisTaxProfile, setPhisTaxProfileState, writePhisTaxGrant, writePhisTaxProfile } from "@/db/taxes.mts";
 import { PhisTaxEngine } from "@/lib/taxes/engine";
-import { noticePhisTaxRatesProposed } from "@/lib/taxes/notice";
+import { raisePhiCoreNotice } from "@/lib/notices/raise";
+import { noticePhisTaxRatesProposed, settlePhisTaxRatesNotice } from "@/lib/taxes/notice";
 import { addPhisTaxRegistrations, confirmPhisTaxRateChange, proposePhisTaxRateChange, recordPhisTaxRatesFeatures } from "@/lib/taxes/rate-table";
 import { GET as rates } from "./profiles/[key]/rates/route";
 import { GET as changes, POST as propose } from "./profiles/[key]/changes/route";
@@ -153,15 +154,16 @@ describe.skipIf(!configured)("Accounting > Taxes routes on the database", () => 
       "SELECT flags, params FROM phis.thread_notices WHERE site_id = $1 AND provider_id = '@phis/server/core' AND topic = 'tax-rates-proposed'", [site.id])).rows[0];
     const pending = await waiting();
     expect(pending).toBeGreaterThan(0);
-    expect(await noticePhisTaxRatesProposed(site.id, { proposed: 2 })).toBe(pending);
+    expect(await noticePhisTaxRatesProposed(site.id)).toBe(pending);
     expect(await notice()).toEqual({ flags: 0, params: { waiting: String(pending) } });
     // Addressed: the enabled Manager; the Admin only where nobody is one, the Editor and the disabled Manager never.
     const { rows } = await pool.query<{ recipient_user_id: number; provider_id: string; flags: number }>(
       "SELECT recipient_user_id, provider_id, flags FROM phis.notification_outbox WHERE site_id = $1 AND occasion = 'staff_notice'", [site.id]);
     expect(rows).toEqual([{ recipient_user_id: people.manager, provider_id: "@phis/server/core", flags: 0 }]);
-    // A run that proposed nothing new leaves it as it is.
-    expect(await noticePhisTaxRatesProposed(site.id, { proposed: 0 })).toBe(pending);
+    // A run that proposed nothing new counts a repeat: open, no second mail.
+    expect(await noticePhisTaxRatesProposed(site.id)).toBe(pending);
     expect((await notice())!.flags).toBe(0);
+    expect((await pool.query("SELECT 1 FROM phis.notification_outbox WHERE site_id = $1 AND occasion = 'staff_notice'", [site.id])).rowCount).toBe(1);
     // Deciding the last waiting proposal resolves it.
     const open = (await pool.query<{ id: string }>("SELECT id::text FROM phis.tax_rate_changes WHERE site_id = $1 AND state = 'proposed'", [site.id])).rows;
     for (const { id } of open) {
@@ -169,6 +171,50 @@ describe.skipIf(!configured)("Accounting > Taxes routes on the database", () => 
     }
     expect(await waiting()).toBe(0);
     expect((await notice())!.flags).toBe(1);
+  });
+
+  it("settles the notice by what waits once it holds the sender's lock, not by what waited when it was asked (M3)", async () => {
+    const notice = async () => (await pool.query<{ flags: number }>(
+      "SELECT flags FROM phis.thread_notices WHERE site_id = $1 AND provider_id = '@phis/server/core' AND topic = 'tax-rates-proposed'", [site.id])).rows[0];
+    const proposed = async () => (await pool.query<{ id: string }>(
+      "SELECT id::text FROM phis.tax_rate_changes WHERE site_id = $1 AND state = 'proposed'", [site.id])).rows;
+    for (const { id } of await proposed()) {
+      expect((await call(confirm, "/x", { method: "POST", body: {}, params: { id } })).status).toBe(200);
+    }
+    // Nothing waits; a run resolves the notice.
+    expect(await noticePhisTaxRatesProposed(site.id)).toBe(0);
+    expect((await notice())!.flags).toBe(1);
+
+    // A decision's settle is asked while nothing waits, but a run's proposal commits before it gets the lock:
+    // counted under the lock it sees the proposal and leaves the notice to the run.
+    await raisePhiCoreNotice({ siteId: site.id, topic: "tax-rates-proposed", params: { waiting: "1" } });
+    expect((await notice())!.flags).toBe(0);
+    const holder = await pool.connect();
+    try {
+      await holder.query("BEGIN");
+      await holder.query("SELECT pg_advisory_xact_lock(hashtext('phis.thread_notices'), hashtext($1::text || ':' || $2::text))", [site.id, PHI_CORE_ROLE_PROVIDER_ID]);
+      const settling = settlePhisTaxRatesNotice({ id: site.id, key: site.key });
+      // The settle waits on the lock now.
+      for (let tries = 0; ; tries += 1) {
+        const { rows } = await pool.query<{ n: number }>(
+          `SELECT count(*)::int AS n FROM pg_locks
+           WHERE locktype = 'advisory' AND NOT granted AND objsubid = 2
+             AND classid = (hashtext('phis.thread_notices')::bigint & 4294967295)::oid
+             AND objid = (hashtext($1::text || ':' || $2::text)::bigint & 4294967295)::oid`,
+          [site.id, PHI_CORE_ROLE_PROVIDER_ID]);
+        if (rows[0]!.n > 0) break;
+        if (tries > 200) throw new Error("The settle never waited on the sender's lock.");
+        await new Promise((resolve) => setTimeout(resolve, 10));
+      }
+      const row = (await (await call(rates, "/x?on=2029-06-01", { params: { key: "rates" } })).json()).rows[0];
+      expect((await call(propose, "/x", { method: "POST", body: { kind: "replace", rateId: row.id, validFrom: "2030-01-01", rate: "11" }, params: { key: "rates" } })).status).toBe(201);
+      await holder.query("COMMIT");
+      await settling;
+    } finally {
+      holder.release();
+    }
+    expect(await proposed()).toHaveLength(1);
+    expect((await notice())!.flags).toBe(0);
   });
 
   it("pages the live ledger by its cursor, and shows a sale with its reversal", async () => {

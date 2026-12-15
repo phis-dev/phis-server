@@ -158,37 +158,57 @@ export function phisNoticeHolderSql(noticeRef: string, userRef: string, counting
       WHERE holder_membership.site_id = ${noticeRef}.site_id AND holder_membership.user_id = ${userRef}
         AND (holder_membership.user_site_flags & ${USER_SITE_FLAG_DISABLED}) = 0
     )
-    AND (${phiEffectiveCoreRoleFlagsSql(`${noticeRef}.site_id`, userRef)} & ${requiredRoleMaskSql(noticeRef)}) <> 0
-    AND EXISTS (
-      SELECT 1 FROM (${phiLadderStandingRowsSql(`${noticeRef}.site_id`, userRef)}) AS notice_standing
-      WHERE notice_standing.ladder_key = ${noticeRef}.ladder_key
-        AND ((${noticeRef}.min_level > 0 AND notice_standing.level >= ${noticeRef}.min_level)
-          OR (${noticeRef}.duties <> 0 AND ((notice_standing.duties & ${noticeRef}.duties) <> 0
-            OR notice_standing.level >= ${PhiGroupMembershipFlags.Manager})))
-    )
+    AND ${holderStandsSql(noticeRef, userRef)}
   )`;
 }
 
+/** The half of `phisNoticeHolderSql` after the membership: the Core role the ladder needs, and the standing. */
+function holderStandsSql(noticeRef: string, userRef: string) {
+  return `((${phiEffectiveCoreRoleFlagsSql(`${noticeRef}.site_id`, userRef)} & ${requiredRoleMaskSql(noticeRef)}) <> 0
+    AND EXISTS (
+      SELECT 1 FROM (${phiLadderStandingRowsSql(`${noticeRef}.site_id`, userRef)}) AS notice_standing
+      WHERE ${standingMeetsSql("notice_standing", noticeRef)}
+    ))`;
+}
+
+/** Whether one row of standing (`phiLadderStandingRowsSql`) meets a notice's audience: its level, or one of its duties. */
+function standingMeetsSql(standingRef: string, noticeRef: string) {
+  return `(${standingRef}.ladder_key = ${noticeRef}.ladder_key
+    AND ((${noticeRef}.min_level > 0 AND ${standingRef}.level >= ${noticeRef}.min_level)
+      OR (${noticeRef}.duties <> 0 AND ((${standingRef}.duties & ${noticeRef}.duties) <> 0
+        OR ${standingRef}.level >= ${PhiGroupMembershipFlags.Manager}))))`;
+}
+
 /**
- * Whether anybody holds a notice's audience. Asked of the people who hold any grant on its ladder -- their
- * own, or a Team's they stand in -- rather than of every member of the Site, which is what keeps the
- * Admins' fallback from walking a Site's customers.
+ * Whether anybody holds a notice's audience (`phisNoticeHolderSql`). Asked of the people who hold any grant
+ * on its ladder -- their own, or a Team's they stand in -- rather than of every member of the Site, which is
+ * what keeps the Admins' fallback from walking a Site's customers; their membership is joined by user, so
+ * the walk starts at the grants.
  */
 function noticeHasHolderSql(noticeRef: string, countingParam: string) {
-  return `EXISTS (
+  // OFFSET 0 keeps the enabled candidates a set of their own: flattened, the planner may walk the Site's
+  // memberships and ask each candidate's standing once per membership row.
+  return `(${noticeRef}.ladder_key = ANY(${countingParam}::text[]) AND EXISTS (
     SELECT 1 FROM (
-      SELECT own_grant.user_id
-      FROM phis.site_ladder_grants own_grant
-      WHERE own_grant.site_id = ${noticeRef}.site_id AND own_grant.ladder_key = ${noticeRef}.ladder_key
-      UNION
-      SELECT team_member.user_id
-      FROM phis.site_team_ladder_grants team_grant
-      JOIN phis.site_group_members team_member
-        ON team_member.group_id = team_grant.group_id AND team_member.site_id = team_grant.site_id
-      WHERE team_grant.site_id = ${noticeRef}.site_id AND team_grant.ladder_key = ${noticeRef}.ladder_key
-    ) AS candidate
-    WHERE ${phisNoticeHolderSql(noticeRef, "candidate.user_id", countingParam)}
-  )`;
+      SELECT candidate.user_id
+      FROM (
+        SELECT own_grant.user_id
+        FROM phis.site_ladder_grants own_grant
+        WHERE own_grant.site_id = ${noticeRef}.site_id AND own_grant.ladder_key = ${noticeRef}.ladder_key
+        UNION
+        SELECT team_member.user_id
+        FROM phis.site_team_ladder_grants team_grant
+        JOIN phis.site_group_members team_member
+          ON team_member.group_id = team_grant.group_id AND team_member.site_id = team_grant.site_id
+        WHERE team_grant.site_id = ${noticeRef}.site_id AND team_grant.ladder_key = ${noticeRef}.ladder_key
+      ) AS candidate
+      JOIN phis.user_site_memberships holder_membership
+        ON holder_membership.user_id = candidate.user_id AND holder_membership.site_id = ${noticeRef}.site_id
+       AND (holder_membership.user_site_flags & ${USER_SITE_FLAG_DISABLED}) = 0
+      OFFSET 0
+    ) AS enabled_candidate
+    WHERE ${holderStandsSql(noticeRef, "enabled_candidate.user_id")}
+  ))`;
 }
 
 /** Whether `userRef` is an Admin of the notice's Site, with an enabled membership. */
@@ -201,19 +221,69 @@ function noticeAdminSql(noticeRef: string, userRef: string) {
     AND (${phiEffectiveCoreRoleFlagsSql(`${noticeRef}.site_id`, userRef)} & ${PhiBaseRole.Admin}) <> 0)`;
 }
 
-/**
- * Whether one person is addressed by the notice of thread `threadRef` -- listed in their inbox, counted
- * unread, mailed: they hold its audience, or they are an Admin and nobody holds it (no grant, the ladder
- * not counting, every holder disabled, or an audience of Admins only).
+/*
+ * Who is addressed by a notice -- listed in their inbox, counted unread, mailed: whoever holds its audience,
+ * and an Admin where nobody does (no grant, the ladder not counting, every holder disabled, or an audience of
+ * Admins only). Asked of one reader over all of a Site's notices (the inbox) and of all people over one
+ * notice (the mail), and in neither case per notice and person: for the inbox the reader's membership, Core
+ * roles and standing are read once (`notice_viewer`, `notice_viewer_standing`), and whether an audience has a
+ * holder once per distinct ladder, level and duties (`notice_held_audience`) -- a Site's notices share a
+ * handful of audiences. The CTEs are written by `phisNoticeInboxCtesSql` and read by `phisNoticeInboxSql`.
  */
-export function phisNoticeAddressedSql(threadRef: string, userRef: string, countingParam: string) {
-  return `EXISTS (
-    SELECT 1 FROM phis.thread_notices addressed_notice
-    WHERE addressed_notice.thread_id = ${threadRef}.id
-      AND (${phisNoticeHolderSql("addressed_notice", userRef, countingParam)}
-        OR (${noticeAdminSql("addressed_notice", userRef)}
-          AND NOT (addressed_notice.ladder_key IS NOT NULL AND ${noticeHasHolderSql("addressed_notice", countingParam)})))
+const INBOX_VIEWER = "notice_viewer";
+const INBOX_VIEWER_STANDING = "notice_viewer_standing";
+const INBOX_HELD_AUDIENCE = "notice_held_audience";
+
+/** Whether the inbox's reader is an enabled Admin of the Site, read from `notice_viewer`. */
+const INBOX_VIEWER_ADMIN_SQL = `EXISTS (
+    SELECT 1 FROM ${INBOX_VIEWER} viewer_admin
+    WHERE viewer_admin.enabled AND (viewer_admin.role_flags & ${PhiBaseRole.Admin}) <> 0
   )`;
+
+/**
+ * The CTEs (without `WITH`) one reader's inbox of notices reads: the reader on the Site, their standing, and
+ * the audiences on a counting ladder that somebody holds -- asked only where the reader is an Admin, the one
+ * reader the answer changes anything for.
+ */
+export function phisNoticeInboxCtesSql(siteParam: string, userParam: string, countingParam: string) {
+  return `${INBOX_VIEWER} AS MATERIALIZED (
+      SELECT EXISTS (
+               SELECT 1 FROM phis.user_site_memberships viewer_membership
+               WHERE viewer_membership.site_id = ${siteParam} AND viewer_membership.user_id = ${userParam}
+                 AND (viewer_membership.user_site_flags & ${USER_SITE_FLAG_DISABLED}) = 0
+             ) AS enabled,
+             ${phiEffectiveCoreRoleFlagsSql(siteParam, userParam)}::int AS role_flags
+    ),
+    ${INBOX_VIEWER_STANDING} AS MATERIALIZED (${phiLadderStandingRowsSql(siteParam, userParam)}),
+    ${INBOX_HELD_AUDIENCE} AS MATERIALIZED (
+      SELECT audience.ladder_key, audience.min_level, audience.duties
+      FROM (
+        SELECT DISTINCT notice_audience.site_id, notice_audience.ladder_key, notice_audience.min_level, notice_audience.duties
+        FROM phis.thread_notices notice_audience
+        WHERE notice_audience.site_id = ${siteParam} AND notice_audience.ladder_key = ANY(${countingParam}::text[])
+      ) AS audience
+      WHERE ${INBOX_VIEWER_ADMIN_SQL} AND ${noticeHasHolderSql("audience", countingParam)}
+    )`;
+}
+
+/**
+ * Whether the inbox's reader is addressed by the notice row `noticeRef` (a `thread_notices` row, or the
+ * nulls of a left join where a thread is no notice), over the CTEs of `phisNoticeInboxCtesSql`.
+ */
+export function phisNoticeInboxSql(noticeRef: string, countingParam: string) {
+  const holds = `(${noticeRef}.ladder_key IS NOT NULL
+      AND ${noticeRef}.ladder_key = ANY(${countingParam}::text[])
+      AND EXISTS (
+        SELECT 1 FROM ${INBOX_VIEWER} viewer_role
+        WHERE viewer_role.enabled AND (viewer_role.role_flags & ${requiredRoleMaskSql(noticeRef)}) <> 0
+      )
+      AND EXISTS (SELECT 1 FROM ${INBOX_VIEWER_STANDING} viewer_standing WHERE ${standingMeetsSql("viewer_standing", noticeRef)}))`;
+  const held = `EXISTS (
+      SELECT 1 FROM ${INBOX_HELD_AUDIENCE} held
+      WHERE held.ladder_key = ${noticeRef}.ladder_key AND held.min_level = ${noticeRef}.min_level AND held.duties = ${noticeRef}.duties
+    )`;
+  return `(${noticeRef}.thread_id IS NOT NULL
+    AND (${holds} OR (${INBOX_VIEWER_ADMIN_SQL} AND NOT (${noticeRef}.ladder_key IS NOT NULL AND ${held}))))`;
 }
 
 /**
@@ -245,18 +315,47 @@ export async function mayReachPhisNotice(
   return rows[0]?.reaches === true;
 }
 
-/** Everybody one notice addresses now, by user id: who is mailed about it. */
+/**
+ * Everybody one notice addresses now, by user id: who is mailed about it. Whether the audience has a holder
+ * is asked once, and only of who can be addressed at all: the people holding
+ * a grant on its ladder (their own or a Team's) and, where nobody holds it, the Site's Admins (an own claim:
+ * `PHI_TEAM_GRANTABLE_ROLE_MASK` keeps Admin from Teams) -- never every customer of the Site.
+ */
 export async function listPhisNoticeAddressees(
   db: DbQueryable,
   input: { siteId: number; threadId: number; counting: readonly string[] },
 ) {
   const { rows } = await db.query<{ user_id: number }>(
-    `SELECT membership.user_id
-     FROM phis.user_site_memberships membership
-     JOIN phis.threads t ON t.id = $2 AND t.site_id = membership.site_id
-     WHERE membership.site_id = $1
-       AND (membership.user_site_flags & ${USER_SITE_FLAG_DISABLED}) = 0
-       AND ${phisNoticeAddressedSql("t", "membership.user_id", "$3")}
+    `WITH notice AS MATERIALIZED (
+       SELECT addressed.*,
+              (addressed.ladder_key IS NOT NULL AND ${noticeHasHolderSql("addressed", "$3")}) AS held
+       FROM phis.thread_notices addressed
+       WHERE addressed.thread_id = $2 AND addressed.site_id = $1
+     ),
+     candidate AS (
+       SELECT own_grant.user_id FROM notice JOIN phis.site_ladder_grants own_grant
+         ON own_grant.site_id = notice.site_id AND own_grant.ladder_key = notice.ladder_key
+       UNION
+       SELECT team_member.user_id FROM notice
+       JOIN phis.site_team_ladder_grants team_grant
+         ON team_grant.site_id = notice.site_id AND team_grant.ladder_key = notice.ladder_key
+       JOIN phis.site_group_members team_member
+         ON team_member.group_id = team_grant.group_id AND team_member.site_id = team_grant.site_id
+       UNION
+       -- Admin is an account's own claim only: a Team never carries it.
+       SELECT own_claim.user_id FROM notice JOIN phis.user_site_role_claims own_claim
+         ON own_claim.site_id = notice.site_id AND own_claim.provider_id = '${PHI_CORE_ROLE_PROVIDER_ID}'
+        AND (own_claim.role_flags & ${PhiBaseRole.Admin}) <> 0
+       WHERE NOT notice.held
+     )
+     SELECT membership.user_id
+     FROM notice
+     JOIN candidate ON TRUE
+     JOIN phis.user_site_memberships membership
+       ON membership.site_id = notice.site_id AND membership.user_id = candidate.user_id
+     WHERE (membership.user_site_flags & ${USER_SITE_FLAG_DISABLED}) = 0
+       AND (${phisNoticeHolderSql("notice", "membership.user_id", "$3")}
+         OR (NOT notice.held AND ${noticeAdminSql("notice", "membership.user_id")}))
      ORDER BY membership.user_id`,
     [input.siteId, input.threadId, input.counting],
   );

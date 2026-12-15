@@ -308,6 +308,10 @@ describe("notices", () => {
     await expect(notices.raise({ topic: "series-missing", params: { kind: "invoice", settings: "/x" } })).rejects.toThrow(/"waiting" .* is missing/);
     await expect(notices.raise({ topic: "series-missing", params: { ...params, waiting: "x".repeat(501) } })).rejects.toThrow(/longer than 500/);
     await expect(notices.raise({ topic: "series-missing", params: { ...params, settings: "https://elsewhere" } })).rejects.toThrow(/Site-relative path/);
+    // A browser reads a backslash as a slash: each of these leaves the Site.
+    for (const settings of ["//elsewhere", "/\\elsewhere", "/admin\\..\\x", "\\\\elsewhere"]) {
+      await expect(notices.raise({ topic: "series-missing", params: { ...params, settings } })).rejects.toThrow(/Site-relative path/);
+    }
     await expect(notices.raise({ topic: "series-missing", key: "Not A Key", params })).rejects.toThrow(/key/);
     await expect(notices.resolve({ topic: "series-missing" })).rejects.toThrow(/"issued" .* is missing/);
     await expect(capability(site, true).raise({ topic: "series-missing", params })).rejects.toThrow(/unverified hook/);
