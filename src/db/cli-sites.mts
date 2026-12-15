@@ -292,3 +292,42 @@ export async function addPhiCliSiteLocale(pool: Pool, siteKey: string, locale: s
       : null;
   });
 }
+
+/**
+ * A Site's default and available locales, as one write the Admin's locale page
+ * (`/api/site/admin/locales`, through `updateSiteLocales`) and `phis site set --default-locale` /
+ * `phis site locale del` share. `supportedLocales` is the installation's `translation.supportedLocales`
+ * as the caller reads it.
+ *
+ * Every code is normalised and must be supported; the default is always among the available ones (it is
+ * put first). Taking a locale out of the list deletes nothing: its translations and the content written in
+ * it stay in the stores, and putting it back brings them back.
+ */
+export async function writePhiSiteLocalesWithDb(
+  db: Pick<PoolClient, "query">,
+  input: { siteId: number; defaultLocale: string; availableLocales: readonly string[]; supportedLocales: readonly string[] },
+) {
+  const supported = new Set(input.supportedLocales);
+  const normalize = (code: string) => {
+    const normalized = code.trim().toLowerCase().replace(/_/g, "-");
+    return supported.has(normalized) ? normalized : "";
+  };
+  const defaultLocale = normalize(input.defaultLocale);
+  if (!defaultLocale) {
+    throw new Error(`The default locale must be one of translation.supportedLocales (${[...supported].join(", ")}).`);
+  }
+  const availableLocales = [...new Set([defaultLocale, ...input.availableLocales.map(normalize).filter(Boolean)])];
+  const { rows } = await db.query<{ key: string }>(
+    `UPDATE phis.sites
+     SET default_locale = $2,
+         available_locales = $3::varchar(8)[],
+         updated_at = NOW()
+     WHERE id = $1
+     RETURNING key`,
+    [input.siteId, defaultLocale, availableLocales],
+  );
+  if (!rows[0]) {
+    throw new Error("Site not found.");
+  }
+  return { key: rows[0].key, defaultLocale, availableLocales };
+}

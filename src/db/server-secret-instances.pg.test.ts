@@ -230,6 +230,11 @@ describe("secret instances", () => {
     expect(await refusal(withdrawPhisSecretInstanceWithDb(pool, scopeFor(manager), adminOnly.id))).toBe("not_found");
     expect((await listPhisSecretInstancesWithDb(pool, scopeFor(manager))).every((entry) => entry.kind === relay.key)).toBe(true);
     expect((await listPhisSecretInstancesWithDb(pool, scopeFor(admin))).some((entry) => entry.id === adminOnly.id)).toBe(true);
+    // An Add-on switched off for the Site takes its instances out of the Manager's list, not the Admin's.
+    await pool.query("UPDATE phis.site_server_addons SET flags = flags & ~1 WHERE site_id = $1 AND addon_id = $2", [site.id, OWNER]);
+    expect(await listPhisSecretInstancesWithDb(pool, scopeFor(manager))).toEqual([]);
+    expect((await listPhisSecretInstancesWithDb(pool, scopeFor(admin))).some((entry) => entry.id === managed.id)).toBe(true);
+    await pool.query("UPDATE phis.site_server_addons SET flags = flags | 1 WHERE site_id = $1 AND addon_id = $2", [site.id, OWNER]);
     expect((await listPhisSecretKindViewsWithDb(pool, scopeFor(manager))).map((view) => `${view.addonId} ${view.kind.key} ${view.flags}`))
       .toEqual([`${OWNER} ${relay.key} 1`]);
     expect((await listPhisSecretKindViewsWithDb(pool, scopeFor(admin), { addonId: OWNER })).map((view) => [view.kind.key, view.flags, view.consumers]))

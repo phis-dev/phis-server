@@ -1,0 +1,45 @@
+import { afterAll, beforeAll, describe, expect, it } from "vitest";
+
+import {
+  closePhiTestPool,
+  createPhiTestSite,
+  dropPhiTestSites,
+  requirePhiTestDatabase,
+  type PhiTestSite,
+} from "../../test/pg/harness";
+import { getPool } from "@/lib/db";
+import { writePhiSiteLocalesWithDb } from "./cli-sites.mts";
+
+describe("a Site's locales against PostgreSQL", () => {
+  let site: PhiTestSite;
+  const supportedLocales = ["en", "de", "fr"];
+
+  beforeAll(async () => {
+    await requirePhiTestDatabase();
+    await dropPhiTestSites();
+    site = await createPhiTestSite("locales");
+  });
+
+  afterAll(async () => {
+    await dropPhiTestSites();
+    await closePhiTestPool();
+  });
+
+  it("puts the default first among the available locales, refuses an unsupported one, and deletes no translation", async () => {
+    const pool = getPool();
+    const set = await writePhiSiteLocalesWithDb(pool, { siteId: site.id, defaultLocale: "DE", availableLocales: ["en", "xx"], supportedLocales });
+    expect(set).toMatchObject({ defaultLocale: "de", availableLocales: ["de", "en"] });
+    await expect(writePhiSiteLocalesWithDb(pool, { siteId: site.id, defaultLocale: "xx", availableLocales: [], supportedLocales }))
+      .rejects.toThrow(/supportedLocales/);
+
+    const { rows: [msg] } = await pool.query<{ id: number }>(
+      "INSERT INTO phis.tr_site_msg (site_id, msg, msg_hash, ctx) VALUES ($1, 'Hello', sha256('Hello'::bytea), '') RETURNING id",
+      [site.id],
+    );
+    await pool.query("INSERT INTO phis.tr_site_lang (msg_id, locale, translation) VALUES ($1, 'en', 'Hello')", [msg!.id]);
+    const narrowed = await writePhiSiteLocalesWithDb(pool, { siteId: site.id, defaultLocale: "de", availableLocales: ["de"], supportedLocales });
+    expect(narrowed.availableLocales).toEqual(["de"]);
+    const { rows } = await pool.query("SELECT 1 FROM phis.tr_site_lang WHERE msg_id = $1 AND locale = 'en'", [msg!.id]);
+    expect(rows).toHaveLength(1);
+  });
+});

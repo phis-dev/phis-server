@@ -11,6 +11,13 @@ describe("persisted HTML sanitization", () => {
     );
   });
 
+  it("turns an h1 into an h2: the page frame holds the page's one h1", () => {
+    expect(sanitizePhiPersistedHtml('<h1 style="text-align: center">Title</h1><p>Text</p>')).toBe(
+      '<h2 style="text-align:center">Title</h2><p>Text</p>',
+    );
+    expect(sanitizePhiPersistedHtml("<h1>Title</h1>", { allowInternalReferences: true })).toBe("<h2>Title</h2>");
+  });
+
   it("removes executable markup, event handlers, and unsafe URLs", () => {
     expect(sanitizePhiPersistedHtml(
       '<script>alert(1)</script><p onclick="alert(2)">Safe <a href="javascript:alert(3)">link</a></p>',

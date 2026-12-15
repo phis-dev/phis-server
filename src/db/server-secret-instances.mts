@@ -56,7 +56,7 @@ type Connectable = Pick<Pool, "connect" | "query">;
 export type PhisSecretInstanceScope = {
   site: { id: number; key: string };
   actor: PhisSecretInstanceActor;
-  /** The manifests of the enabled Add-ons, by id. */
+  /** The manifests of the installed Add-ons, by id; which of them run on the Site is read per call. */
   manifests: ReadonlyMap<string, PhisSecretInstanceManifest>;
   /** The Add-ons `secret-instance.changed` is written for (`listPhisSecretInstanceListenersOf`). */
   listeners: readonly string[];
@@ -294,7 +294,8 @@ export async function listPhisSecretKindViewsWithDb(
 /**
  * The instances the actor may see on this Site (`GET /api/site/admin/secrets/instances`): all of them for
  * the Site Admin -- those of Add-ons no longer enabled too, so they can be withdrawn and deleted -- and
- * for a Manager those of the kinds they may manage. Newest first. Never a value.
+ * for a Manager those of the kinds they may manage of the Add-ons enabled here, as the kinds list answers
+ * them. Newest first. Never a value.
  */
 export async function listPhisSecretInstancesWithDb(
   db: Db,
@@ -304,7 +305,9 @@ export async function listPhisSecretInstancesWithDb(
   let pairs: { addonId: string; kind: string }[] | null = null;
   if (!isPhisSecretSiteAdmin(scope.actor)) {
     pairs = [];
+    const enabled = await enabledAddonIds(db, scope.site.id);
     for (const [addonId, manifest] of scope.manifests) {
+      if (!enabled.has(addonId)) continue;
       for (const kind of manifest.secretKinds ?? []) {
         if (mayManagePhisSecretKind(scope.actor, addonId, kind)) pairs.push({ addonId, kind: kind.key });
       }

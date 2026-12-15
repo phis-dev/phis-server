@@ -42,7 +42,9 @@ import {
   listPhiCliSites,
   setPhiCliSiteEnabled,
   updatePhiCliSite,
+  writePhiSiteLocalesWithDb,
 } from "../db/cli-sites.mts";
+import { PHI_CANONICAL_SOURCE_LOCALE, resolvePhiLocaleBase } from "../lib/locale.ts";
 import {
   grantPhiCliSiteAdmin,
   listPhiCliSiteAdmins,
@@ -136,10 +138,12 @@ import {
   type PhiSiteModuleEntry,
 } from "./modules.mts";
 import {
+  buildPhisAddonSettingViews,
   parsePhisAddonSettingValue,
   readPhisAddonSettings,
   writePhisAddonSetting,
 } from "../db/server-addon-settings.mts";
+import type { PhisAddonSettingView } from "@phis/contracts/addon";
 import {
   ensurePhisAddonSiteGroups,
   retirePhisAddonSiteGroups,
@@ -251,6 +255,7 @@ import {
 import { listPhisSecretInstanceListenersOf } from "../lib/secrets/instances.ts";
 import { buildPhiSecretReference, PHI_SECRET_SEGMENT_PATTERN } from "../lib/secrets/reference.ts";
 import { PHIS_TOKEN_HEADER } from "../lib/constants/http-headers.ts";
+import { renderPhisCommandHelp } from "./help.mts";
 import {
   editPhisAreaModules,
   exportPhisSite,
@@ -446,13 +451,19 @@ function printLifecycleRefusedWarning(identity: string) {
 }
 
 function printUsage() {
-  console.log(`phis-cli ${packageJson.version}
+  console.log(buildUsageText());
+}
+
+/** The whole usage text: what `phis --help` prints, and where `phis <command> --help` takes its lines from. */
+function buildUsageText() {
+  return (`phis-cli ${packageJson.version}
 
 Usage:
   phis help | --help | -h                 Show this text.
   phis --version | -v [--json]            Show the CLI version.
 
   Global flags, accepted by every command:
+    --help               Print the command's usage, the host it runs on and its flags (phis site set --help).
     --json|-j            Print the result as JSON.
     --root|-r <path>     The phis root (the directory holding config/). Defaults to $PHIS_ROOT, else the
                          current working directory. The ./phis wrapper sets $PHIS_ROOT to its own directory
@@ -506,12 +517,14 @@ Usage:
                 --source-locale <locale> --default-locale <locale> [--available-locales <csv>]
                 --support-email|-e <email> [--time-zone <iana zone>]
   phis site set --key|-k <site key> [--name|-n <site name>] [--hostname|-h <hostname>] [--public-base-url|-u <url>] [--support-email|-e <email>] [--time-zone <iana zone>]
+                 [--default-locale <locale>]
                  [--users-access-log-days <1-3650>] [--billing-quota-bytes <n|none>] [--billing-quota-objects <n|none>]
                  [--billing-retention-years <1-30>]
   phis site enable --key|-k <site key>
   phis site disable --key|-k <site key>
   phis site del --key|-k <site key>
   phis site locale add --key|-k <site key> --locale|-l <locale>
+  phis site locale del --key|-k <site key> --locale|-l <locale>   deletes no translation; not the default locale
   phis site member add --site <site key> --email <email> [--first-name <n> --last-name <n>] --api-base-url <url>
                          A member without a usable password; Core mails the password setup link.
   phis site role set --site <site key> --user <email|user id> --roles <role,...|none> --api-base-url <url>
@@ -583,7 +596,8 @@ Usage:
   phis addon site    --addon <@scope/name>
   phis addon site    --addon <@scope/name> --site <site key> --enable [--without-module]
   phis addon site    --addon <@scope/name> --site <site key> --disable
-  phis addon config  --addon <@scope/name> --site <site key> [--name <setting> [--value <value>]]
+  phis addon config  --addon <@scope/name> --site <site key> [--name <setting> [--value <value> | --clear]]
+                     Without --name lists the settings; --name alone shows one; --clear removes it.
   phis addon owner   --addon <@scope/name> --site <site key> [--from <user id>|none] --to <user id>
   phis addon storage --addon <@scope/name> --site <site key> [--quota-bytes <n>] [--max-objects <n>] [--unlimited]
                      [--sweep] [--recount]
@@ -1724,6 +1738,16 @@ async function runSiteMemberCommand(command: string, action: string | undefined,
     return;
   }
   throw new Error(`Unsupported site ${command} command. See phis --help.`);
+}
+
+/** One setting as `phis addon config` prints it: name, type, value and where the value comes from. */
+function formatAddonSettingView(setting: PhisAddonSettingView) {
+  const source = setting.value === null
+    ? setting.required ? "(required, not set) " : "(not set) "
+    : setting.value === setting.default ? "(default) " : "";
+  const value = `${source}${setting.value === null ? "" : String(setting.value)}`.trim();
+  return [setting.name, setting.type, value, setting.description ? `-- ${setting.description}` : ""]
+    .filter(Boolean).join("  ");
 }
 
 function isPhisRecordValue(value: unknown): value is Record<string, unknown> {
@@ -2905,6 +2929,7 @@ async function updateSiteFields(flags: FlagMap, json: boolean) {
   }
 
   const timeZone = readTimeZoneFlag(flags);
+  const defaultLocaleFlag = getOptionalFlag(flags, "default-locale");
 
   const accessLogFlag = getOptionalFlag(flags, "users-access-log-days");
   if (accessLogFlag !== undefined && (!/^\d{1,4}$/.test(accessLogFlag) || Number(accessLogFlag) < 1 || Number(accessLogFlag) > PHIS_USERS_ACCESS_LOG_MAX_DAYS)) {
@@ -2931,9 +2956,10 @@ async function updateSiteFields(flags: FlagMap, json: boolean) {
   const billingRetentionYears = retentionFlag === undefined ? undefined : Number(retentionFlag);
 
   if (!name && !supportEmail && !hostname && !publicBaseUrl && !timeZone && usersAccessLogDays === undefined
-    && billingQuotaBytes === undefined && billingQuotaObjects === undefined && billingRetentionYears === undefined) {
+    && billingQuotaBytes === undefined && billingQuotaObjects === undefined && billingRetentionYears === undefined
+    && defaultLocaleFlag === undefined) {
     throw new Error(
-      "Nothing to set. Provide at least --name, --hostname, --public-base-url, --support-email, --time-zone, --users-access-log-days, --billing-quota-bytes, --billing-quota-objects or --billing-retention-years.",
+      "Nothing to set. Provide at least --name, --hostname, --public-base-url, --support-email, --time-zone, --default-locale, --users-access-log-days, --billing-quota-bytes, --billing-quota-objects or --billing-retention-years.",
     );
   }
 
@@ -2967,6 +2993,15 @@ async function updateSiteFields(flags: FlagMap, json: boolean) {
   if (billingRetentionYears !== undefined) {
     await setPhisBillingRetentionYears(getPool(), updated.id, billingRetentionYears);
   }
+  // The default locale joins the available ones; the source language stays the installation's.
+  const locales = defaultLocaleFlag === undefined
+    ? { defaultLocale: updated.defaultLocale, availableLocales: updated.availableLocales }
+    : await writePhiSiteLocalesWithDb(getPool(), {
+      siteId: updated.id,
+      defaultLocale: defaultLocaleFlag,
+      availableLocales: [defaultLocaleFlag, ...updated.availableLocales],
+      supportedLocales: readCliSupportedSiteLocales(),
+    });
 
   if (json) {
     printJson({
@@ -2979,6 +3014,8 @@ async function updateSiteFields(flags: FlagMap, json: boolean) {
       supportEmail: updated.supportEmail,
       timeZone: updated.timeZone,
       usersAccessLogDays: updated.usersAccessLogDays,
+      defaultLocale: locales.defaultLocale,
+      availableLocales: locales.availableLocales,
     });
     return;
   }
@@ -3036,6 +3073,44 @@ async function runSiteIdentityCommand(action: string | undefined, flags: FlagMap
   if (identity.previous) {
     console.log(`Previous:   ${identity.previous.kid} ${identity.previous.publicKey} (retired ${identity.previous.retiredAt})`);
   }
+}
+
+/** The locales a Site may offer: `translation.supportedLocales` by base language, and the source language. */
+function readCliSupportedSiteLocales() {
+  const translation = readCliMergedConfig().translation;
+  const configured = translation?.supportedLocales ?? translation?.allowedLocales ?? [PHI_CANONICAL_SOURCE_LOCALE];
+  return [...new Set([PHI_CANONICAL_SOURCE_LOCALE, ...configured.map((value: string) => resolvePhiLocaleBase(value)).filter(Boolean)])];
+}
+
+/**
+ * `phis site locale del`: the locale leaves the ones the Site offers. Nothing is deleted -- its
+ * translations and the content written in it stay, and `site locale add` brings them back. The default
+ * locale cannot leave; make another one the default first.
+ */
+async function deleteSiteLocale(flags: FlagMap, json: boolean) {
+  const siteKey = getRequiredFlag(flags, "key").toLowerCase();
+  const locale = getRequiredFlag(flags, "locale").toLowerCase();
+  const site = await getPhiCliSiteByKey(getPool(), siteKey);
+  if (!site) {
+    throw new Error(`Site ${siteKey} does not exist.`);
+  }
+  if (site.defaultLocale === locale) {
+    throw new Error(`${locale} is the default locale of ${siteKey}; make another one the default first (phis site set --default-locale).`);
+  }
+  if (!site.availableLocales.includes(locale)) {
+    throw new Error(`${siteKey} does not offer ${locale}.`);
+  }
+  const updated = await writePhiSiteLocalesWithDb(getPool(), {
+    siteId: site.id,
+    defaultLocale: site.defaultLocale,
+    availableLocales: site.availableLocales.filter((code) => code !== locale),
+    supportedLocales: readCliSupportedSiteLocales(),
+  });
+  if (json) {
+    printJson({ ok: true, action: "site.locale.del", key: updated.key, locale, availableLocales: updated.availableLocales });
+    return;
+  }
+  console.log(`${updated.key} no longer offers ${locale}; its translations stay stored.`);
 }
 
 async function addSiteLocale(flags: FlagMap, json: boolean) {
@@ -3471,6 +3546,12 @@ async function main() {
   const parsed = parsePhisArgv(args);
   const flags = parsed.flags;
   const json = isJsonOutput(flags);
+
+  // `phis <command> --help`: that command's usage, where it runs and its flags, from one table (help.mts).
+  if (flags.get("help") === true) {
+    console.log(parsed.command ? renderPhisCommandHelp(parsed.command, buildUsageText()) : buildUsageText());
+    return;
+  }
   const root = getOptionalFlag(flags, "root");
 
   configRoot = root ? resolvePhiConfigPaths(root).root : getDefaultPhiRoot();
@@ -3736,6 +3817,10 @@ async function main() {
     const localeAction = remaining[0]?.trim().toLowerCase();
     if (localeAction === "add") {
       await addSiteLocale(flags, json);
+      return;
+    }
+    if (localeAction === "del") {
+      await deleteSiteLocale(flags, json);
       return;
     }
 
@@ -5057,7 +5142,7 @@ async function main() {
     } else if (response.ok) {
       console.log(JSON.stringify(outcome.result, null, 2));
     } else {
-      console.error(`${commandId} did not run for ${site.key}: ${outcome.error ?? response.status}`);
+      console.error(`${commandId} did not run for ${site.key}: ${outcome.error ?? response.status}${outcome.code ? ` (${outcome.code})` : ""}`);
     }
     if (!response.ok) {
       process.exitCode = 1;
@@ -5489,46 +5574,54 @@ async function main() {
   }
 
   if (group === "addon" && command === "config") {
+    /*
+     * Read, set, clear -- and clearing only when asked by name. Until 0.15 `--name X` without `--value`
+     * cleared the setting, which is how a go-live lost a configured value to a command meant to read it.
+     * The answers are the settings route's (`PhisAddonSettingView`), so a later Site CLI reads alike.
+     */
     const addonId = getRequiredFlag(flags, "addon");
     const site = await getSiteByKey(getRequiredFlag(flags, "site"));
     const declared = readInstalledAddonSettings(configRoot, addonId);
-    const action = getOptionalFlag(flags, "name") == null ? "list" : "set";
-    if (action === "list") {
-      const stored = await readPhisAddonSettings(getPool(), addonId, site.id);
-      const rows = declared.map((descriptor) => ({
-        name: descriptor.name,
-        type: descriptor.type,
-        description: descriptor.description ?? null,
-        value: stored[descriptor.name] ?? descriptor.default ?? null,
-        configured: descriptor.name in stored,
-      }));
+    const name = getOptionalFlag(flags, "name");
+    const raw = flags.get("value");
+    const clear = flags.get("clear") === true;
+    if (name == null) {
+      if (raw !== undefined || clear) {
+        throw new Error("--value and --clear name a setting: add --name <setting>.");
+      }
+      const settings = buildPhisAddonSettingViews(declared, await readPhisAddonSettings(getPool(), addonId, site.id));
       if (json) {
-        printJson({ ok: true, addon: addonId, site: site.key, settings: rows });
-      } else if (rows.length === 0) {
+        printJson({ ok: true, addon: addonId, site: site.key, settings });
+      } else if (settings.length === 0) {
         console.log(`${addonId} declares nothing configurable.`);
       } else {
-        for (const row of rows) {
-          console.log(
-            `${row.name}  ${row.type}  ${row.configured ? "" : "(default) "}${String(row.value)}` +
-            (row.description ? `  -- ${row.description}` : ""),
-          );
-        }
+        for (const line of settings.map(formatAddonSettingView)) console.log(line);
       }
       return;
     }
-    const name = getRequiredFlag(flags, "name");
     const descriptor = declared.find((entry) => entry.name === name);
     if (!descriptor) {
       throw new Error(
         `${addonId} declares no setting named "${name}". Run without --name to see what it does.`,
       );
     }
-    const raw = getOptionalFlag(flags, "value");
-    // Absent `--value` clears the setting, which is how a Site goes back to the declared default.
-    const value = raw == null
+    if (raw !== undefined && clear) {
+      throw new Error("--value sets the setting and --clear removes it; give one of them.");
+    }
+    const readView = async () => buildPhisAddonSettingViews(
+      [descriptor],
+      await readPhisAddonSettings(getPool(), addonId, site.id),
+    )[0]!;
+    if (raw === undefined && !clear) {
+      const setting = await readView();
+      if (json) printJson({ ok: true, addon: addonId, site: site.key, setting });
+      else console.log(formatAddonSettingView(setting));
+      return;
+    }
+    const value = clear
       ? null
       : (() => {
-        const parsed = parsePhisAddonSettingValue(descriptor, raw);
+        const parsed = parsePhisAddonSettingValue(descriptor, String(raw));
         if ("error" in parsed) {
           throw new Error(`${name}: ${parsed.error}`);
         }
@@ -5546,12 +5639,13 @@ async function main() {
         `${addonId} is not activated for ${site.key}; there is no row to configure. Enable it first.`,
       );
     }
+    const setting = await readView();
     if (json) {
-      printJson({ ok: true, addon: addonId, site: site.key, name, value });
+      printJson({ ok: true, addon: addonId, site: site.key, setting });
     } else {
       console.log(
-        value === null
-          ? `Cleared ${name} for ${addonId} on ${site.key}; the declared default applies.`
+        clear
+          ? `Cleared ${name} for ${addonId} on ${site.key}; ${setting.default === null ? "it has no default" : "the declared default applies"}.`
           : `Set ${name} for ${addonId} on ${site.key}.`,
       );
     }

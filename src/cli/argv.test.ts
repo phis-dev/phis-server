@@ -95,6 +95,7 @@ describe("the phis command line", () => {
     const listed = new Set([
       "json",
       "root",
+      "help",
       ...Object.values(PHIS_COMMAND_FLAGS).flatMap((spec) => Object.keys(spec)),
     ]);
     const read = new Set<string>();

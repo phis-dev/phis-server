@@ -9,7 +9,6 @@ const PHI_SAFE_HTML_TAGS = [
   "br",
   "code",
   "em",
-  "h1",
   "h2",
   "h3",
   "i",
@@ -112,14 +111,16 @@ export function sanitizePhiPersistedHtml(
       },
     },
     allowedSchemes: [...PHI_SAFE_HTML_SCHEMES, ...(allowInternalReferences ? ["phis"] : [])],
-    ...(allowInternalReferences
-      ? {
-          transformTags: {
+    transformTags: {
+      // A page has one h1, and the page frame sets it from the page title; content starts at h2.
+      h1: "h2",
+      ...(allowInternalReferences
+        ? {
             a: (tagName, attribs) => sanitizePhiReferenceAttribute(tagName, attribs, "href"),
             img: (tagName, attribs) => sanitizePhiReferenceAttribute(tagName, attribs, "src"),
-          },
-        }
-      : {}),
+          }
+        : {}),
+    },
     disallowedTagsMode: "discard",
     parseStyleAttributes: true,
   })

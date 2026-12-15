@@ -1,5 +1,7 @@
 import type { Pool, PoolClient } from "pg";
 
+import type { PhisAddonSettingView } from "@phis/contracts/addon";
+
 import type { PhisAddonSettingDescriptor } from "../lib/addons/contract.ts";
 import { PHI_SITE_SERVER_ADDON_FLAG_REQUESTED_ENABLED } from "../lib/constants/server-addons.ts";
 import { listPhisAddonMissingSettings, resolvePhisAddonConfigurationStatus } from "./server-addon-sites.mts";
@@ -177,4 +179,41 @@ export function parsePhisAddonSettingValue(
       return { error: `"${raw}" is not true or false.` };
     }
   }
+}
+
+type SettingValue = string | number | boolean | null;
+
+/** Whether a value is of a setting's declared type. */
+export function fitsPhisAddonSettingType(type: PhisAddonSettingDescriptor["type"], value: unknown) {
+  switch (type) {
+    case "text": return typeof value === "string";
+    case "integer": return typeof value === "number" && Number.isSafeInteger(value);
+    case "boolean": return typeof value === "boolean";
+  }
+}
+
+/**
+ * What an operator or a Manager reads of an Add-on's settings (`PhisAddonSettingView`): `value` the stored
+ * value of the declared type, else the default, else null -- a stored value of another type reads as
+ * unset, as `settings:v1` does; `required` the descriptor's. The settings route and `phis addon config`
+ * answer with these, so the two read alike.
+ */
+export function buildPhisAddonSettingViews(
+  declared: readonly PhisAddonSettingDescriptor[],
+  stored: Record<string, unknown>,
+): PhisAddonSettingView[] {
+  return declared.map((descriptor) => {
+    const held = stored[descriptor.name];
+    const value = held !== undefined && held !== null && fitsPhisAddonSettingType(descriptor.type, held)
+      ? held as SettingValue
+      : undefined;
+    return {
+      name: descriptor.name,
+      type: descriptor.type,
+      description: descriptor.description ?? null,
+      default: descriptor.default ?? null,
+      value: value ?? descriptor.default ?? null,
+      required: descriptor.required === true,
+    };
+  });
 }

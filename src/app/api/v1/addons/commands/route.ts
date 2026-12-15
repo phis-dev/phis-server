@@ -23,6 +23,10 @@ const PHIS_ADDON_COMMAND_BODY_LIMIT_BYTES = 1_048_576;
  *
  * `as` is an address or an account id, and it must be a member of the Site and not disabled: a person
  * who cannot sign in here is a person who could not have done this in the browser either.
+ *
+ * A command refused before it ran is `409 { error }`; refused because of the person named, with `code`:
+ * `area_not_entered` (they do not enter the command's Area) or `requires_not_held` (they lack the level
+ * or duty it requires).
  */
 export async function POST(request: NextRequest) {
   const guardError = await guardApiV1(request, { requireInternalToken: true });
@@ -83,7 +87,7 @@ export async function POST(request: NextRequest) {
     return NextResponse.json(answer, { status: outcome.ok ? 200 : 422 });
   } catch (error) {
     if (error instanceof PhisAddonCommandError) {
-      return NextResponse.json({ error: error.message }, { status: 409 });
+      return NextResponse.json({ error: error.message, ...(error.code ? { code: error.code } : {}) }, { status: 409 });
     }
     throw error;
   }

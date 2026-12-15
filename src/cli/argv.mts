@@ -33,7 +33,7 @@ export const SHORT_FLAG_ALIASES = new Map<string, string>([
   ["r", "root"],
 ]);
 
-const GLOBAL_FLAGS: FlagSpec = { json: "boolean", root: "string" };
+const GLOBAL_FLAGS: FlagSpec = { json: "boolean", root: "string", help: "boolean" };
 
 const S = "string" as const;
 const B = "boolean" as const;
@@ -87,11 +87,12 @@ export const PHIS_COMMAND_FLAGS: Record<string, FlagSpec> = {
     key: S, name: S, hostname: S, "public-base-url": S, "source-locale": S, "default-locale": S,
     "available-locales": S, "support-email": S, email: S, "time-zone": S,
   },
-  "site set": { key: S, name: S, hostname: S, "public-base-url": S, "support-email": S, email: S, "time-zone": S, "users-access-log-days": S, "billing-quota-bytes": S, "billing-quota-objects": S, "billing-retention-years": S },
+  "site set": { key: S, name: S, hostname: S, "public-base-url": S, "support-email": S, email: S, "time-zone": S, "default-locale": S, "users-access-log-days": S, "billing-quota-bytes": S, "billing-quota-objects": S, "billing-retention-years": S },
   "site enable": { key: S },
   "site disable": { key: S },
   "site del": { key: S },
   "site locale add": { key: S, locale: S },
+  "site locale del": { key: S, locale: S },
   "site member add": { site: S, email: S, "first-name": S, "last-name": S, "api-base-url": S },
   "site role set": { site: S, user: S, roles: S, "api-base-url": S },
   "site export": { site: S, out: S, parts: S, "api-base-url": S },
@@ -140,7 +141,7 @@ export const PHIS_COMMAND_FLAGS: Record<string, FlagSpec> = {
   "addon purge": { addon: S },
   "addon forget": { addon: S },
   "addon site": { addon: S, site: S, enable: B, disable: B, "without-module": B },
-  "addon config": { addon: S, site: S, name: S, value: S },
+  "addon config": { addon: S, site: S, name: S, value: S, clear: B },
   "grant show": { site: S, user: S },
   "grant set": { site: S, user: S, ladder: S, level: S, duties: S },
   "grant remove": { site: S, user: S, ladder: S },

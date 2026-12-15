@@ -8,7 +8,7 @@ import { SITE_FLAG_ACTIVE } from "@/lib/site-flags";
 import { clearSiteConfigCache } from "@/db/site-config";
 import { getMediaAssetsByIds } from "@/db/media";
 import { getConfiguredTranslationSupportedLocalesSync } from "@/lib/translation-locale-options";
-import { deletePhiSiteCdnFileRequirements, insertPhiSite } from "@/db/cli-sites.mts";
+import { deletePhiSiteCdnFileRequirements, insertPhiSite, writePhiSiteLocalesWithDb } from "@/db/cli-sites.mts";
 import { normalizePhiEmail, normalizePhiSiteKey } from "@/lib/helpers/normalize";
 import { phiPrepared } from "@/lib/db-prepared";
 
@@ -478,42 +478,23 @@ export async function updateSiteLocales(input: {
   defaultLocale: string;
   availableLocales: string[];
 }) {
-  const siteId = input.siteId;
-  const { defaultLocale, availableLocales } = normalizeSiteLocaleCodes(
-    input.defaultLocale,
-    input.availableLocales,
-  );
-
-  if (!Number.isInteger(siteId) || siteId <= 0) {
+  if (!Number.isInteger(input.siteId) || input.siteId <= 0) {
     throw new Error("A valid site id is required.");
   }
 
-  if (!defaultLocale || availableLocales.length === 0 || !availableLocales.includes(defaultLocale)) {
-    throw new Error("A valid default locale and available locale selection are required.");
-  }
-
-  const pool = getPool();
-  const { rows } = await pool.query<{ key: string; hostname: string }>(
-    `UPDATE phis.sites
-     SET default_locale = $2,
-         available_locales = $3::varchar(8)[],
-         updated_at = NOW()
-     WHERE id = $1
-     RETURNING key, hostname`,
-    [siteId, defaultLocale, availableLocales],
-  );
-
-  const updated = rows[0];
-  if (!updated) {
-    throw new Error("Site not found.");
-  }
+  const updated = await writePhiSiteLocalesWithDb(getPool(), {
+    siteId: input.siteId,
+    defaultLocale: input.defaultLocale,
+    availableLocales: input.availableLocales,
+    supportedLocales: getConfiguredTranslationSupportedLocalesSync(),
+  });
 
   siteByKeyCache.delete(updated.key);
-  clearSiteConfigCache(siteId);
+  clearSiteConfigCache(input.siteId);
 
   return {
-    defaultLocale,
-    availableLocales: buildLocaleOptions(availableLocales),
+    defaultLocale: updated.defaultLocale,
+    availableLocales: buildLocaleOptions(updated.availableLocales),
   };
 }
 

@@ -7,6 +7,10 @@ manages server Add-ons and Site Modules. This file lists every command the dispa
 
 For a first installation, read [INSTALL.md](./INSTALL.md) instead; it runs these commands in order.
 
+**Changes in 0.15 that break scripts:** `phis addon config --name <setting>` without `--value` now shows
+the setting instead of clearing it -- clearing takes `--clear` -- and its `--json` answers carry the
+setting as `setting` (`PhisAddonSettingView`).
+
 - [Running the CLI](#running-the-cli)
 - [Global flags, output and exit codes](#global-flags-output-and-exit-codes)
 - [Environment variables](#environment-variables)
@@ -147,10 +151,26 @@ server keeps the old values for up to four hours.
 | `database.uri` (serving role) | `schema check|apply`, all `site` commands except `config set|add|del`, `init|reconcile|update`, `module add|del|sync|check` (`check` reads the taken product proposals), `module media sync|list|bind` and `module products sync|list` without `--path` (only to find the Site's directory), `addon reconcile|site|config|role|owner|storage|job`, `storage`, `secret set|check|list|del`, `auth`, `media check`, `page list|reset`, `translations usage|status|export|import`, `maintain`, `payment profile`, `tax`, `instance` |
 | `database.migrationUri` (migration role) | `schema drop --force`, `addon migrate`, `addon purge` |
 | `secrets.encryptionKey` | `secret set|check`, `auth import-secrets`, `storage` commands that reach a Provider credential, `addon purge` and `addon storage --sweep|--recount` on a Site with an external store, `payment profile probe|enable`, `tax profile probe|enable`, `tax sources add|probe|sync` and `tax rates import` of an Add-on that needs credentials, and `maintain --task payments` (they reach the Provider's credential) |
-| `api.internalToken` | `init` (copied into the Site), `site check` (running Site), `addon job`, `addon command` and `mail drain` (running server) |
+| `api.internalToken` | `init` (copied into the Site), `site check` (running Site), `addon job`, `addon command`, `mail drain`, `site export|import|member add|role set`, `area`, `theme use` (running server) |
 | The Site's `config/site-runtime.json` (`phis.apiBaseUrl`, `phis.internalToken`) and a running Core | `module media sync|list|bind`, `module products sync|list`, and `update` when an installed package declares media (or proposes products and `--as` is given) |
 
 There is no fallback from `database.migrationUri` to `database.uri`.
+
+## Commands by host
+
+Where each command runs, from the table `phis <command> --help` prints from (`src/cli/help.mts`):
+**core** needs the Core host (database, stage configuration, secrets), **site** the Site host (the
+Site's source, build and Modules), **edge** the web server that answers the public names. A command
+marked *(site)* is one a Site's own administrator may run through a later Site CLI; every other stays
+the operator's. `phis <command> --help` prints the command's usage, its host and its flags.
+
+<!-- commands-by-host:start -->
+**core** (177): `config`, `config paths`, `config validate`, `config init-keys`, `setup enable`, `setup disable`, `setup status`, `install`, `schema check`, `schema apply`, `schema drop`, `db drop`, `stage remove`, `db bootstrap`, `site list`, `site add`, `site set`, `site enable`, `site disable`, `site del`, `site locale add` (site), `site locale del` (site), `site member add` (site), `site role set` (site), `site export` (site), `site import` (site), `area show` (site), `area modules` (site), `area set` (site), `area revert` (site), `theme use` (site), `site admin` (site), `site user`, `user delete` (site), `site config set source`, `site config add`, `site config del`, `site config systemd`, `site config docker-compose`, `site config runtime`, `addon list`, `addon check`, `addon install`, `addon upgrade`, `addon migrate`, `addon enable`, `addon disable`, `addon reconcile`, `addon remove`, `addon purge`, `addon forget`, `addon site`, `addon config` (site), `grant show` (site), `grant set` (site), `grant remove` (site), `grant team` (site), `addon owner`, `addon storage`, `addon job`, `addon jobs`, `addon commands`, `addon command`, `addon users`, `mail drain`, `email test`, `storage list`, `storage add`, `storage set`, `storage use`, `storage disable`, `storage enable`, `storage del`, `storage cors`, `storage probe`, `cdn attach`, `cdn detach`, `cdn publish`, `cdn list`, `cdn withdraw`, `cdn check`, `cdn access`, `cdn grants`, `payment profile list`, `payment profile add`, `payment profile set`, `payment profile probe`, `payment profile enable`, `payment profile retire`, `product list` (site), `product show` (site), `product release`, `product lock`, `product unlock`, `product withdraw`, `product deliverer release`, `billing source list`, `billing source allow`, `billing source deny`, `billing series list`, `billing series preview`, `billing series add`, `billing series edit`, `billing series close`, `billing documents list`, `billing documents retry`, `tax profile list`, `tax profile add`, `tax profile set`, `tax profile probe`, `tax profile enable`, `tax profile disable`, `tax profile retire`, `tax profile grant`, `tax profile revoke`, `tax registrations list`, `tax registrations add`, `tax registrations end`, `tax rates list`, `tax rates propose`, `tax rates changes`, `tax rates confirm`, `tax rates reject`, `tax rates import`, `tax sources list`, `tax sources add`, `tax sources remove`, `tax sources order`, `tax sources probe`, `tax sources sync`, `tax sources schedule`, `tax journal`, `tax report`, `entitlement source list`, `entitlement source allow`, `entitlement source deny`, `entitlement list` (site), `entitlement grant` (site), `entitlement revoke` (site), `entitlement delivery` (site), `secret init-key`, `secret set`, `secret check`, `secret list`, `secret del`, `secret export`, `secret rotate-key`, `secret reencrypt`, `secret drop-previous-keys`, `secret instance list`, `secret instance create`, `secret instance replace`, `secret instance withdraw`, `secret instance delete`, `secret instance grant`, `secret instance revoke`, `auth restore-preset` (site), `auth import-secrets`, `operator list`, `operator add`, `operator passwd`, `operator enable`, `operator disable`, `operator del`, `media check`, `media import` (site), `page list` (site), `page reset` (site), `translations usage`, `translations status` (site), `translations export` (site), `translations import` (site), `maintain`, `licenses check` (site), `instance list`, `instance drain`, `instance prune`
+
+**site** (12): `site check` (site), `init` (site), `reconcile` (site), `update` (site), `module list` (site), `module add` (site), `module del` (site), `module sync` (site), `module check` (site), `module media sync` (site), `module media list` (site), `module media bind` (site)
+
+**edge** (10): `proxy config`, `proxy tls`, `site config nginx`, `site config apache`, `site config caddy`, `cdn nginx`, `cdn tls`, `cdn rotate-secret`, `api nginx`, `api tls`
+<!-- commands-by-host:end -->
 
 ## install
 
@@ -462,9 +482,11 @@ the runtime file is restored. Refuses when an override with a `sourceLocale` alr
 key. Then creates the configured directories that are missing, as `phis install` does; one that cannot
 be made or is wrong is a warning (JSON `directoryProblems`), and the Site stays created.
 
-### `phis site set --key <site key> [--name] [--hostname] [--public-base-url] [--support-email] [--time-zone] [--users-access-log-days] [--billing-quota-bytes] [--billing-quota-objects] [--billing-retention-years]`
+### `phis site set --key <site key> [--name] [--hostname] [--public-base-url] [--support-email] [--time-zone] [--default-locale] [--users-access-log-days] [--billing-quota-bytes] [--billing-quota-objects] [--billing-retention-years]`
 
-Updates the given fields; at least one is required. `--billing-quota-bytes <n|none>` and
+Updates the given fields; at least one is required. `--default-locale <l>` makes `l` the default locale
+and adds it to the available ones (it must be in `translation.supportedLocales`); the source language
+stays the installation's (`sites.overrides`). `--billing-quota-bytes <n|none>` and
 `--billing-quota-objects <n|none>` set the ceiling of Core's private billing store on the Site (PAYMENTS.md,
 section 16; none by default, `none` lifts it). `--billing-retention-years <1-30>` sets the Site's retention
 period of billing documents (default 10; 8 for a German Site): a document is kept until the end of its issue
@@ -487,6 +509,14 @@ There is no confirmation.
 
 Adds a locale to the Site's available locales. The locale must be in
 `translation.supportedLocales`.
+
+### `phis site locale del --key <site key> --locale <locale>`
+
+Takes a locale out of the Site's available locales. Nothing is deleted: its translations and the content
+written in it stay in the stores, and `site locale add` brings the locale back with them. The default
+locale cannot be taken out; make another one the default first (`site set --default-locale`). The
+Admin's locale page writes the same list through the same function. `--json`:
+`{ ok, action: "site.locale.del", key, locale, availableLocales }`.
 
 ### Site export and import
 
@@ -1269,14 +1299,19 @@ phis addon site --addon <@scope/name> --site <site key> --disable
 - `--disable`: withdraws the request, retires the Add-on's groups on that Site and withdraws its active
   products there (products and entitlement entries stay). Refuses when the Add-on was never activated there.
 
-### `phis addon config --addon <@scope/name> --site <site key> [--name <setting> [--value <value>]]`
+### `phis addon config --addon <@scope/name> --site <site key> [--name <setting> [--value <value> | --clear]]`
 
-- Without `--name`: lists the declared settings with the stored value or the default.
+- Without `--name`: lists the declared settings.
+- `--name` alone: shows that one setting. **Changed in 0.15:** until 0.14 this cleared the setting.
 - `--name` with `--value`: validates and stores the value. An empty value (`--value ""` or
   `--value=`) is a value and is validated like any other.
-- `--name` without `--value`: clears the stored value, so the declared default applies.
+- `--name` with `--clear`: removes the stored value, so the declared default applies (or none).
 
-Refuses when the Add-on is not activated for the Site (`addon site --enable` first).
+The answers are the settings route's (`PhisAddonSettingView`: `name`, `type`, `description`, `default`,
+`value` -- the stored value of the declared type, else the default, else null -- and `required`).
+`--json`: `{ ok, addon, site, settings: [...] }` for the list, `{ ok, addon, site, setting }` for one
+setting shown, set or cleared (**changed in 0.15**: a set answered `{ ok, addon, site, name, value }`).
+Refuses to set or clear when the Add-on is not activated for the Site (`addon site --enable` first).
 
 ### `phis grant`
 
@@ -1377,7 +1412,9 @@ the command can do what they could do in the browser and nothing more. `--input`
 after `@` (resolved against the working directory) or `-` for standard input; without it the input is
 `null`. Needs `api.internalToken`. The answer is printed as JSON; `--json` prints the whole outcome with
 the run id and the actor. Exits `1` when the command was refused, by Core (`409`: not installed, not
-declared, not enabled for the Site) or by the Add-on (`422`, with its message).
+declared, not enabled for the Site; `code: "area_not_entered"` when the person does not enter the
+command's Area, `code: "requires_not_held"` when they lack its level or duty) or by the Add-on (`422`,
+with its message).
 
 ## storage (Storage Profiles)
 

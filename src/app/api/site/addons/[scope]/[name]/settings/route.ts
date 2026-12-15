@@ -1,9 +1,14 @@
 import { NextRequest, NextResponse } from "next/server";
 
 import type { PhiLadderKey } from "@phis/contracts/access";
-import type { PhisAddonSettingView, PhisAddonSettingsResponse } from "@phis/contracts/addon";
+import type { PhisAddonSettingsResponse } from "@phis/contracts/addon";
 
-import { readPhisAddonSettings, writePhisAddonSetting } from "@/db/server-addon-settings.mts";
+import {
+  buildPhisAddonSettingViews,
+  fitsPhisAddonSettingType,
+  readPhisAddonSettings,
+  writePhisAddonSetting,
+} from "@/db/server-addon-settings.mts";
 import { isPhiLadderManager } from "@/lib/addons/ladders";
 import { getPhisAddonInstalledManifest } from "@/lib/addons/installed";
 import { getPool } from "@/lib/db";
@@ -27,14 +32,7 @@ export async function GET(request: NextRequest, { params }: Params) {
   const found = await resolve(request, params);
   if (found.error) return found.error;
   const stored = await readPhisAddonSettings(getPool(), found.addonId, found.siteId);
-  const settings: PhisAddonSettingView[] = found.declared.map((descriptor) => ({
-    name: descriptor.name,
-    type: descriptor.type,
-    description: descriptor.description ?? null,
-    default: descriptor.default ?? null,
-    value: readStored(descriptor.type, stored[descriptor.name]) ?? descriptor.default ?? null,
-    required: descriptor.required === true,
-  }));
+  const settings = buildPhisAddonSettingViews(found.declared, stored);
   return NextResponse.json({ settings } satisfies PhisAddonSettingsResponse);
 }
 
@@ -57,7 +55,7 @@ export async function PUT(request: NextRequest, { params }: Params) {
   for (const [name, value] of Object.entries(values as Record<string, unknown>)) {
     const descriptor = byName.get(name);
     if (!descriptor) return NextResponse.json({ error: `${found.addonId} declares no setting named "${name}".` }, { status: 400 });
-    if (value !== null && !fits(descriptor.type, value)) {
+    if (value !== null && !fitsPhisAddonSettingType(descriptor.type, value)) {
       return NextResponse.json({ error: `${name} must be ${{ text: "a string", integer: "a whole number", boolean: "true or false" }[descriptor.type]}.` }, { status: 400 });
     }
     writes.push([name, value as SettingValue]);
@@ -85,18 +83,6 @@ export async function PUT(request: NextRequest, { params }: Params) {
   return GET(request, { params });
 }
 
-function fits(type: "text" | "integer" | "boolean", value: unknown) {
-  switch (type) {
-    case "text": return typeof value === "string";
-    case "integer": return typeof value === "number" && Number.isSafeInteger(value);
-    case "boolean": return typeof value === "boolean";
-  }
-}
-
-/** A stored value of the declared type, else undefined (a value of another type reads as unset, as `settings:v1` does). */
-function readStored(type: "text" | "integer" | "boolean", stored: unknown): SettingValue | undefined {
-  return stored !== undefined && stored !== null && fits(type, stored) ? stored as SettingValue : undefined;
-}
 
 async function resolve(request: NextRequest, params: Params["params"]) {
   const guarded = await requireSiteAuthenticatedApiContext(request);

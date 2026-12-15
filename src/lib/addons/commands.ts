@@ -25,8 +25,24 @@ export type PhisAddonCommandOutcome =
   | { ok: true; runId: string; result: unknown }
   | { ok: false; runId: string; error: string };
 
-/** A command that was refused before it ran: not installed, not declared, not ready. The caller's mistake. */
-export class PhisAddonCommandError extends Error {}
+/**
+ * Why a command was refused before it ran, where a caller can act on the reason: the person named does
+ * not enter the command's Area, or does not hold the level or duty it `requires`.
+ */
+export type PhisAddonCommandErrorCode = "area_not_entered" | "requires_not_held";
+
+/**
+ * A command that was refused before it ran: not installed, not declared, not ready, or not this person's
+ * to run. The caller's mistake; `code` names the last two.
+ */
+export class PhisAddonCommandError extends Error {
+  readonly code: PhisAddonCommandErrorCode | null;
+
+  constructor(message: string, code: PhisAddonCommandErrorCode | null = null) {
+    super(message);
+    this.code = code;
+  }
+}
 
 /** How long a command may take. A bulk change is the Add-on's loop, and one bounded run is still one. */
 const PHIS_ADDON_COMMAND_TIMEOUT_MS = 120_000;
@@ -74,11 +90,9 @@ export async function runPhisAddonCommand(input: {
     descriptor.requires,
   );
   if (!admission.admitted) {
-    throw refuse(
-      admission.reason === "area"
-        ? `The person named does not enter the ${descriptor.area} Area, which ${commandId} runs in.`
-        : `The person named does not hold the level or duty ${commandId} requires.`,
-    );
+    throw admission.reason === "area"
+      ? new PhisAddonCommandError(`The person named does not enter the ${descriptor.area} Area, which ${commandId} runs in.`, "area_not_entered")
+      : new PhisAddonCommandError(`The person named does not hold the level or duty ${commandId} requires.`, "requires_not_held");
   }
 
   const runtime = (await entry.load()).phisAddon;
