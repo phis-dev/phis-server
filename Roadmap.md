@@ -79,27 +79,9 @@ live in [design/](./design/README.md). Nothing here describes current behaviour.
 
 ## Site rendering
 
-- **One tree instead of a static and a dynamic one.** An anonymous Public page without a query is served
-  from the prerendered `static-render` tree, with a query from the dynamic `(site)` tree. The two have
-  separate root layouts, so a query-only navigation between them is a full document load: scroll position,
-  open dialogs and typed input are lost (investigation 2026-12-15, measured in a replica on Next 16.5).
-  Inside one tree Next keeps the layouts and swaps only the page and its parallel-route slots
-  (`@hero`, `@siderRight`, `@footerTop`, `@drawer`, `@headerBottom`).
-- **Next 16 Cache Components** (`cacheComponents`, formerly Partial Prerendering, stable only since Next 16)
-  are the direction for that one tree: a prerendered shell, with the parts that read the query rendered
-  dynamically behind `<Suspense>`; Next then re-renders only the segments that read `searchParams`, so the
-  slots become the natural boundaries of what reloads. It is a global switch with a large footprint: about
-  130 route files export `dynamic`/`revalidate`, three `generateStaticParams` return `[]`, the CMS root
-  request reads `headers()`/`cookies()` at the top, the query would have to reach Widgets through
-  `runtime.request.searchParams` (a contract change), `use cache` needs a cache handler of a different
-  shape than the Site's current one, `useSearchParams`/`usePathname` need Suspense boundaries, and Builder
-  and Editor are affected as well. First step: a spike of a few days with a production measurement, then
-  a decision.
-- **Until then**, Public pages keep query state in the browser: `history.pushState`/`replaceState` stays in
-  the static tree without a request (Shop checkout since 0.15), and query-dependent Widgets read
-  `useSearchParams` on the client and load their data themselves. The rule and a related finding -- Providers
-  and Shell sit inside the static tree's catch-all `[...path]`, so a guest loses Shell state on every page
-  change -- are in `@phis/ui` `STATIC_RENDERING.md`.
+- Rendering belongs to `@phis/ui`: the direction toward one tree for Public pages with Next 16 Cache
+  Components is in `@phis/ui` `design/ONE_TREE_RENDERING.md`. For `phis` it would mean only that the query
+  reaches Widgets as part of the request contract.
 
 ## Logging
 
