@@ -1428,9 +1428,9 @@ redirect. Without `--write` the file is printed; with it, it is written to
 `phis-proxy.json`, so `phis stage remove` leaves it.
 
 Where the CDN has a private bucket, the file also serves `location ^~ /.p/`: nginx `secure_link` checks the
-minted address (`s` = base64url MD5 of `"<e><uri><n> <secret>"`, `phisCdnSignedPayload`), answers `403` for a
-nonce that is not exactly 16 base64url characters (checked first: path and nonce meet without a separator, so
-only the fixed length keeps the address of `x.zip.sig` from opening `x.zip` with `n=.sig<nonce>`), `403` for a
+minted address (`s` = base64url MD5 of `"<e>|<uri>|<n> <secret>"`, `phisCdnSignedPayload`; the `|` stands in
+no key and no nonce, so the address of `x.zip.sig` does not open `x.zip` with `n=.sig<nonce>`), answers `403` for
+a nonce that is not exactly 16 base64url characters (checked before the signature), `403` for a
 missing or wrong signature and `410` for an expired one, and proxies to the private bucket by `Host`
 `--private-host` (default: the private Profile's `bucket`), GET only, `Cache-Control: private, no-store`,
 `Referrer-Policy: no-referrer`, attachment, the query not passed on. Its log

@@ -38,11 +38,11 @@ const gated = (rest: Partial<PhisCdnHostInput> = {}): PhisCdnHostInput => ({
 });
 
 describe("a minted address", () => {
-  it("signs base64url(md5(\"<e><uri><n> <secret>\")) over the decoded path, as nginx secure_link does", () => {
+  it("signs base64url(md5(\"<e>|<uri>|<n> <secret>\")) over the decoded path, as nginx secure_link does", () => {
     const uri = phisCdnSignedUri(KEY);
     expect(uri).toBe("/.p/app/1:2.0+beta~rc.1/App_1.dmg");
     const signature = signPhisCdnAddress({ expires: 1767225600, uri, nonce: "AbCdEfGh12345678", secret: SECRET });
-    expect(signature).toBe("QACfB9cDwycoVKEModfKpQ");
+    expect(signature).toBe("Bb-RTZYSBgXIuy2zToUiRA");
 
     // Apache's way: the hex digest to bytes, base64, then the URL-safe alphabet without padding.
     const hex = createHash("md5").update(phisCdnSignedPayload(1767225600, uri, "AbCdEfGh12345678", SECRET)).digest("hex");
@@ -51,17 +51,19 @@ describe("a minted address", () => {
   });
 
   it("encodes each segment in the address while the signature covers the decoded one", () => {
-    const url = buildPhisCdnSignedUrl("https://cdn.example.com", KEY, { expires: 1767225600, nonce: "AbCdEfGh12345678", signature: "QACfB9cDwycoVKEModfKpQ" });
-    expect(url).toBe("https://cdn.example.com/.p/app/1%3A2.0%2Bbeta~rc.1/App_1.dmg?e=1767225600&n=AbCdEfGh12345678&s=QACfB9cDwycoVKEModfKpQ");
+    const url = buildPhisCdnSignedUrl("https://cdn.example.com", KEY, { expires: 1767225600, nonce: "AbCdEfGh12345678", signature: "Bb-RTZYSBgXIuy2zToUiRA" });
+    expect(url).toBe("https://cdn.example.com/.p/app/1%3A2.0%2Bbeta~rc.1/App_1.dmg?e=1767225600&n=AbCdEfGh12345678&s=Bb-RTZYSBgXIuy2zToUiRA");
     expect(decodeURIComponent(new URL(url).pathname)).toBe(phisCdnSignedUri(KEY));
   });
 
-  it("leaves path and nonce without a separator, so the CDN host must hold the nonce to its minted length", () => {
-    // The address of x.zip.sig carries the signature of x.zip with the nonce ".sig<nonce>": the same payload.
+  it("parts expiry, path and nonce, and the CDN host still holds the nonce to its minted length", () => {
+    // The address of x.zip.sig no longer carries the signature of x.zip with the nonce ".sig<nonce>".
     const nonce = "AbCdEfGh12345678";
     const signed = signPhisCdnAddress({ expires: 1767225600, uri: phisCdnSignedUri("app/1/x.zip.sig"), nonce, secret: SECRET });
-    expect(signPhisCdnAddress({ expires: 1767225600, uri: phisCdnSignedUri("app/1/x.zip"), nonce: `.sig${nonce}`, secret: SECRET })).toBe(signed);
-    // Both files refuse that nonce before they look at the signature; a minted one passes.
+    expect(signPhisCdnAddress({ expires: 1767225600, uri: phisCdnSignedUri("app/1/x.zip"), nonce: `.sig${nonce}`, secret: SECRET })).not.toBe(signed);
+    // Nor does a shorter expiry lend its digits to the path's front: the separator stands between them.
+    expect(phisCdnSignedPayload(17672256, "00/.p/app/1/x.zip", nonce, SECRET)).not.toBe(phisCdnSignedPayload(1767225600, "/.p/app/1/x.zip", nonce, SECRET));
+    // Both files refuse a nonce Core did not mint before they look at the signature; a minted one passes.
     const nginx = renderPhisCdnNginxConfig(gated());
     const rule = /if \(\$arg_n !~ "([^"]+)"\) \{ return 403; \}/u.exec(nginx);
     expect(rule?.[1]).toBe("^[A-Za-z0-9_-]{16}$");
@@ -94,7 +96,7 @@ describe("the CDN host's files", () => {
     expect(file).toContain("include /etc/nginx/phis-cdn/cdn.example.com.secret.conf;");
     expect(file).toContain("location ^~ /.p/ {");
     expect(file).toContain("secure_link $arg_s,$arg_e;");
-    expect(file).toContain("secure_link_md5 \"$arg_e$uri$arg_n $phis_cdn_secret_cdn_example_com\";");
+    expect(file).toContain("secure_link_md5 \"$arg_e|$uri|$arg_n $phis_cdn_secret_cdn_example_com\";");
     expect(file).toContain("if ($secure_link = \"\") { return 403; }");
     expect(file).toContain("if ($secure_link = \"0\") { return 410; }");
     expect(file).toContain("proxy_set_header Host private.cdn.example.com;");
@@ -150,7 +152,7 @@ describe("the CDN host's files", () => {
       host: "cdn.example.com", secretFile: "/etc/apache2/phis-cdn/cdn.example.com.secret",
     }) }]);
     const lua = rendered.companions[0]!.content;
-    expect(lua).toContain("local hex = r:md5(e .. r.uri .. n .. \" \" .. secret)");
+    expect(lua).toContain("local hex = r:md5(e .. \"|\" .. r.uri .. \"|\" .. n .. \" \" .. secret)");
     expect(lua).toContain("if signature ~= s then\n    return 403");
     expect(lua).toContain("if tonumber(e) < os.time() then\n    return 410");
     expect(lua).not.toContain(SECRET);

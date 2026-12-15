@@ -135,7 +135,7 @@ exports[`the CDN host's files > apache: the same vhost, the Lua check on /.p/ an
 exports[`the CDN host's files > apache: the same vhost, the Lua check on /.p/ and the Lua beside it 2`] = `
 "-- The check of a minted address on the CDN cdn.example.com, written by phis cdn nginx --format apache.
 -- Written whole each time. The secret is not in this file: it is read from /etc/apache2/phis-cdn/cdn.example.com.secret.
--- Scheme (phisCdnSignedPayload in @phis/contracts): s = base64url(md5(e .. uri .. n .. " " .. secret)).
+-- Scheme (phisCdnSignedPayload in @phis/contracts): s = base64url(md5(e .. "|" .. uri .. "|" .. n .. " " .. secret)).
 
 local SECRET_FILE = "/etc/apache2/phis-cdn/cdn.example.com.secret"
 
@@ -145,8 +145,7 @@ function phis_cdn_check(r)
   if type(e) ~= "string" or type(n) ~= "string" or type(s) ~= "string" or not e:match("^%d+$") then
     return 403
   end
-  -- The nonce has its minted length, checked first: path and nonce meet without a separator, so
-  -- /.p/x.zip with n=.sig<nonce> would carry the signature of /.p/x.zip.sig.
+  -- The nonce has its minted length, checked first: what Core did not mint never reaches the digest.
   if #n ~= 16 or not n:match("^[A-Za-z0-9_%-]+$") then
     return 403
   end
@@ -159,7 +158,7 @@ function phis_cdn_check(r)
   end
   local secret = file:read("*l")
   file:close()
-  local hex = r:md5(e .. r.uri .. n .. " " .. secret)
+  local hex = r:md5(e .. "|" .. r.uri .. "|" .. n .. " " .. secret)
   local raw = hex:gsub("%x%x", function(pair) return string.char(tonumber(pair, 16)) end)
   local signature = r:base64_encode(raw):gsub("%+", "-"):gsub("/", "_"):gsub("=", "")
   if signature ~= s then
@@ -270,15 +269,15 @@ server {
     }
 
     # A Private file: only a minted address (cdn-deliver:v1) reaches the private bucket. The signature is
-    # base64url(md5("<e><uri><n> <secret>")), uri the decoded path (phisCdnSignedPayload in @phis/contracts).
+    # base64url(md5("<e>|<uri>|<n> <secret>")), uri the decoded path (phisCdnSignedPayload in @phis/contracts).
     location ^~ /.p/ {
         limit_except GET { deny all; }
         secure_link $arg_s,$arg_e;
-        secure_link_md5 "$arg_e$uri$arg_n $phis_cdn_secret_cdn_example_com";
+        secure_link_md5 "$arg_e|$uri|$arg_n $phis_cdn_secret_cdn_example_com";
         # The nonce is logged, never the signature: served bytes are reconciled with Core's grants.
         set $phis_cdn_nonce_cdn_example_com $arg_n;
-        # The nonce has its minted length, checked before the signature: path and nonce meet without a
-        # separator, so /.p/x.zip with n=.sig<nonce> would carry the signature of /.p/x.zip.sig.
+        # The nonce has its minted length, checked before the signature: what Core did not mint never
+        # reaches the digest.
         if ($arg_n !~ "^[A-Za-z0-9_-]{16}$") { return 403; }
         # No signature or a wrong one: 403. Signed but expired: 410, and the client mints again.
         if ($secure_link = "") { return 403; }

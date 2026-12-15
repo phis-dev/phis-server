@@ -1,7 +1,7 @@
 import { chownSync, existsSync, mkdirSync, readFileSync, renameSync, writeFileSync } from "node:fs";
 import path from "node:path";
 
-import { PHIS_CDN_MINT_NONCE_LENGTH, PHIS_CDN_SIGNED_PATH_PREFIX } from "@phis/contracts/addon";
+import { PHIS_CDN_MINT_NONCE_LENGTH, PHIS_CDN_SIGNED_PATH_PREFIX, PHIS_CDN_SIGNED_PAYLOAD_SEPARATOR } from "@phis/contracts/addon";
 
 import { PHIS_CDN_SIGNING_SECRET_PATTERN } from "../lib/cdn-core.ts";
 import { PHI_ACME_WEBROOT, renderApacheAcmeChallenge, renderApacheHttpsRedirect, renderApacheSslLines } from "../lib/proxy-tls-blocks.ts";
@@ -12,8 +12,8 @@ import { PHI_ACME_WEBROOT, renderApacheAcmeChallenge, renderApacheHttpsRedirect,
  * else, `attachment`, `nosniff` -- and, where the CDN has a private bucket, `/.p/<key>?e&n&s`: a minted
  * address (`cdn-deliver:v1`) checked against the contract's scheme before the private bucket is asked.
  *
- * The scheme is `phisCdnSignedPayload`: `s` is the base64url MD5 of `"<e><uri><n> <secret>"`, `uri` the
- * decoded path. nginx checks it with `secure_link`; Apache has no such module and no expression that turns
+ * The scheme is `phisCdnSignedPayload`: `s` is the base64url MD5 of `"<e>|<uri>|<n> <secret>"`, `uri` the
+ * decoded path, `|` the contract's separator, which no key and no nonce holds. nginx checks it with `secure_link`; Apache has no such module and no expression that turns
  * an MD5 into base64, so a few lines of Lua (mod_lua, shipped with Apache) compute it; Caddy has neither
  * and is refused for a CDN with a private bucket rather than rendered without its check.
  *
@@ -26,8 +26,8 @@ import { PHI_ACME_WEBROOT, renderApacheAcmeChallenge, renderApacheHttpsRedirect,
  * answers unknown names, reads a Private file without a signature.
  *
  * A minted nonce is exactly `PHIS_CDN_MINT_NONCE_LENGTH` base64url characters, and each file checks that
- * before the signature: the scheme puts no separator between path and nonce, so only a fixed length keeps
- * the address of `x.zip.sig` from opening `x.zip` with `n=.sig<nonce>`.
+ * before the signature. The separator already keeps the address of `x.zip.sig` from opening `x.zip` with
+ * `n=.sig<nonce>`; the length check refuses any nonce Core did not mint before a digest is computed.
  */
 
 export type PhisCdnWebServerFormat = "nginx" | "apache" | "caddy";
@@ -55,6 +55,9 @@ export type PhisCdnHostInput = {
   tls: boolean;
   private: PhisCdnPrivateHostInput | null;
 };
+
+/** Between expiry, path and nonce in the signed text (`phisCdnSignedPayload`). */
+const SEP = PHIS_CDN_SIGNED_PAYLOAD_SEPARATOR;
 
 /** What a minted nonce is, as a regular expression nginx reads: base64url, of exactly the minted length. */
 const NONCE_PATTERN = `^[A-Za-z0-9_-]{${PHIS_CDN_MINT_NONCE_LENGTH}}$`;
@@ -122,15 +125,15 @@ export function renderPhisCdnNginxConfig(input: PhisCdnHostInput) {
     ? [
       "",
       "    # A Private file: only a minted address (cdn-deliver:v1) reaches the private bucket. The signature is",
-      "    # base64url(md5(\"<e><uri><n> <secret>\")), uri the decoded path (phisCdnSignedPayload in @phis/contracts).",
+      "    # base64url(md5(\"<e>|<uri>|<n> <secret>\")), uri the decoded path (phisCdnSignedPayload in @phis/contracts).",
       `    location ^~ ${PHIS_CDN_SIGNED_PATH_PREFIX} {`,
       "        limit_except GET { deny all; }",
       "        secure_link $arg_s,$arg_e;",
-      `        secure_link_md5 "$arg_e$uri$arg_n $${phisCdnNginxSecretVariable(input.host)}";`,
+      `        secure_link_md5 "$arg_e${SEP}$uri${SEP}$arg_n $${phisCdnNginxSecretVariable(input.host)}";`,
       "        # The nonce is logged, never the signature: served bytes are reconciled with Core's grants.",
       `        set $phis_cdn_nonce_${token} $arg_n;`,
-      "        # The nonce has its minted length, checked before the signature: path and nonce meet without a",
-      "        # separator, so /.p/x.zip with n=.sig<nonce> would carry the signature of /.p/x.zip.sig.",
+      "        # The nonce has its minted length, checked before the signature: what Core did not mint never",
+      "        # reaches the digest.",
       `        if ($arg_n !~ "${NONCE_PATTERN}") { return 403; }`,
       "        # No signature or a wrong one: 403. Signed but expired: 410, and the client mints again.",
       "        if ($secure_link = \"\") { return 403; }",
@@ -229,7 +232,7 @@ export function renderPhisCdnApacheSecretFile(secret: string) {
 export function renderPhisCdnApacheLua(input: { host: string; secretFile: string }) {
   return `-- The check of a minted address on the CDN ${input.host}, written by phis cdn nginx --format apache.
 -- Written whole each time. The secret is not in this file: it is read from ${input.secretFile}.
--- Scheme (phisCdnSignedPayload in @phis/contracts): s = base64url(md5(e .. uri .. n .. " " .. secret)).
+-- Scheme (phisCdnSignedPayload in @phis/contracts): s = base64url(md5(e .. "${SEP}" .. uri .. "${SEP}" .. n .. " " .. secret)).
 
 local SECRET_FILE = "${input.secretFile}"
 
@@ -239,8 +242,7 @@ function phis_cdn_check(r)
   if type(e) ~= "string" or type(n) ~= "string" or type(s) ~= "string" or not e:match("^%d+$") then
     return 403
   end
-  -- The nonce has its minted length, checked first: path and nonce meet without a separator, so
-  -- /.p/x.zip with n=.sig<nonce> would carry the signature of /.p/x.zip.sig.
+  -- The nonce has its minted length, checked first: what Core did not mint never reaches the digest.
   if #n ~= ${PHIS_CDN_MINT_NONCE_LENGTH} or not n:match("^[A-Za-z0-9_%-]+$") then
     return 403
   end
@@ -253,7 +255,7 @@ function phis_cdn_check(r)
   end
   local secret = file:read("*l")
   file:close()
-  local hex = r:md5(e .. r.uri .. n .. " " .. secret)
+  local hex = r:md5(e .. "${SEP}" .. r.uri .. "${SEP}" .. n .. " " .. secret)
   local raw = hex:gsub("%x%x", function(pair) return string.char(tonumber(pair, 16)) end)
   local signature = r:base64_encode(raw):gsub("%+", "-"):gsub("/", "_"):gsub("=", "")
   if signature ~= s then

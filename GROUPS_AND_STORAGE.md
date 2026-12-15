@@ -1209,7 +1209,8 @@ is; the bytes never pass Core.
   for the acting user's subject, or another one where the manifest declares `cdn.deliver.onBehalf`, Core checks
   `requires` against `entitlements:v1` (`Entitled`, grace included) and answers
   `https://<cdn host>/.p/<key>?e=<unix>&n=<nonce>&s=<signature>`, `s` the base64url MD5 of
-  `"<e><uri><n> <secret>"` (`phisCdnSignedPayload`), `uri` the decoded path. TTL 60 to 3600 s, 300 by default;
+  `"<e>|<uri>|<n> <secret>"` (`phisCdnSignedPayload`), `uri` the decoded path, `|` a character no key and no
+  nonce holds, so a longer path cannot borrow the nonce's first characters. TTL 60 to 3600 s, 300 by default;
   the CDN host checks the expiry when a request starts, so a running transfer is not cut. An unverified hook
   is `forbidden`; refusals are `not-configured`, `not-found`, `not-private`, `subject-required`,
   `not-entitled` (with `requires`) and `on-behalf-refused`. A `fileName` other than the file's own is not built:
@@ -1218,8 +1219,7 @@ is; the bytes never pass Core.
   counts those without `Resume`. No address and no signature is stored. `phis cdn grants` lists them; they are
   forgotten after 13 months (`queues.prune`).
 - **The CDN host.** `phis cdn nginx` adds `location ^~ /.p/` with `secure_link` (403 for a nonce that is not
-  exactly 16 base64url characters -- path and nonce meet without a separator, so only that length keeps the
-  address of `x.zip.sig` from opening `x.zip` --, 403 wrong, 410 expired), the
+  exactly 16 base64url characters, before the signature is computed; 403 wrong, 410 expired), the
   private bucket by `Host`, `private, no-store`, `no-referrer`, the query not passed on, and a private log with
   the nonce. The secret sits in a file of its own the vhost includes. `--format apache` checks the same scheme
   with a few lines of Lua (mod_lua), because Apache's expressions hash to hex only. Caddy cannot compute it
