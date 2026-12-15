@@ -201,7 +201,7 @@ export type PhisConfig = {
     /**
      * After how many minutes the oldest event an Add-on is owed on a Site counts as stalled (notice
      * `addon-events-stalled`), by Site key and then Add-on id: a whole number from
-     * `PHIS_ADDON_EVENTS_STALL_MINUTES_MIN` (5) to `_MAX` (1440). It replaces what the Add-on's manifest
+     * `PHIS_ADDON_EVENTS_STALL_MINUTES_MIN` (10) to `_MAX` (1440). It replaces what the Add-on's manifest
      * suggests (`eventDelivery.stallAfterMinutes`, else `PHIS_ADDON_EVENTS_STALL_MINUTES_DEFAULT`, 30), longer
      * or shorter. Per Site and Add-on, because the stream judged is one Add-on's on one Site; a Site key no Site
      * has fails `phis config validate`. Absent: the manifest's value.

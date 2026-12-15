@@ -956,12 +956,12 @@ while it is open and is resolved once nothing is owed to the Add-on. An Add-on s
 its events wait for it on purpose.
 
 The threshold is 30 minutes -- six runs of `addon-events.deliver` -- unless the manifest suggests another
-beside its `eventHandlers`: `eventDelivery: { stallAfterMinutes }`, a whole number from 5 to 1440
+beside its `eventHandlers`: `eventDelivery: { stallAfterMinutes }`, a whole number from 10 to 1440
 (`PHIS_ADDON_EVENTS_STALL_MINUTES_*`, phis-contracts 0.15), for an Add-on whose handlers wait on a slow outside
 system by design or whose delay a person should hear of sooner; `validatePhisAddonManifestAccess` refuses it
 out of bounds or without `eventHandlers`. The operator decides per Site and Add-on in the stage configuration,
 longer or shorter, and that value counts instead (`notices.addonEventsStallAfterMinutes`, keyed by Site key and
-Add-on id, 5 to 1440; [INSTALL.md](docs/INSTALL.md)). Per Site and Add-on because the stream judged is one
+Add-on id, 10 to 1440; [INSTALL.md](docs/INSTALL.md)). Per Site and Add-on because the stream judged is one
 Add-on's on one Site: a Site whose integration waits on a slow partner is not the measure of another. Both are
 read strictly -- a value of another type or out of bounds fails `phis config validate` and the judgement of that
 Site and Add-on (logged, `notice.core_failed`; the others are judged), and is never read as the default; a Site
