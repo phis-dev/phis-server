@@ -12,7 +12,9 @@ import { hasPhiFlag } from "@/lib/helpers/flags";
 import { isPhiRecord } from "@/lib/helpers/record";
 import { logRuntimeEvent } from "@/lib/log";
 import type { PhisSiteImportActor } from "@/lib/site-transfer/apply";
-import { PhisOperatorConflictError, PhisOperatorRequestError, type PhisOperatorSite } from "@/lib/site-transfer/operator-route";
+import { PhisOperatorConflictError, PhisOperatorRequestError } from "@/lib/site-transfer/operator-route";
+
+type PhisOperatorSite = { id: number; key: string };
 
 /*
  * `phis theme use` and `phis area revert`: the two Area and Theme commands that are not an import of a

@@ -8,7 +8,7 @@ public or internal token, and `session` is the visitor's Site session with the a
 passes (see [AUTHORIZATION.md](../AUTHORIZATION.md)). A route with no access entry performs its own checks
 or none; read its source. Request and response shapes are not listed; the source is linked per route.
 
-275 routes.
+277 routes.
 
 ## Contents
 
@@ -28,7 +28,7 @@ or none; read its source. Request and response shapes are not listed; the source
 - [`/api/v1/module-media`](#apiv1modulemedia) (4)
 - [`/api/v1/module-products`](#apiv1moduleproducts) (1)
 - [`/api/v1/notifications`](#apiv1notifications) (2)
-- [`/api/v1/operator`](#apiv1operator) (4)
+- [`/api/v1/operator`](#apiv1operator) (6)
 - [`/api/v1/site`](#apiv1site) (20)
 - [`/api/v1/tr`](#apiv1tr) (1)
 
@@ -492,6 +492,8 @@ Route class `operator`: called by the operator's `phis` CLI with the internal to
 | POST | [`/api/v1/operator/sites/{siteKey}/areas/{area}/revert`](../src/app/api/v1/operator/sites/[siteKey]/areas/[area]/revert/route.ts) | internal token | Takes an Area back to an earlier revision, for `phis area revert`. Route class `operator`. |
 | POST | [`/api/v1/operator/sites/{siteKey}/export`](../src/app/api/v1/operator/sites/[siteKey]/export/route.ts) | internal token | Reads a Site's published Builder state as a transfer file, for `phis site export`. Route class `operator`. |
 | POST | [`/api/v1/operator/sites/{siteKey}/import`](../src/app/api/v1/operator/sites/[siteKey]/import/route.ts) | internal token | Plans, and unless it is a dry run applies, a transfer file on a Site, for `phis site import`. Route class `operator`. |
+| POST | [`/api/v1/operator/sites/{siteKey}/members`](../src/app/api/v1/operator/sites/[siteKey]/members/route.ts) | internal token | Adds a person to the Site as a plain member, for `phis site member add`. Route class `operator`. |
+| POST | [`/api/v1/operator/sites/{siteKey}/members/roles`](../src/app/api/v1/operator/sites/[siteKey]/members/roles/route.ts) | internal token | Sets a member's own Core roles, for `phis site role set`. Route class `operator`. |
 | POST | [`/api/v1/operator/sites/{siteKey}/theme`](../src/app/api/v1/operator/sites/[siteKey]/theme/route.ts) | internal token | Makes one of the Site's stored Themes its live Theme, for `phis theme use`. Route class `operator`. |
 
 ## `/api/v1/site`

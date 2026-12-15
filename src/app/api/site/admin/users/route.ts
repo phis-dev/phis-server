@@ -2,11 +2,7 @@ import { randomBytes } from "node:crypto";
 
 import { NextRequest, NextResponse } from "next/server";
 
-import {
-  ensureUserAccount,
-  getUserAccountByEmail,
-  getUserAccountById,
-} from "@/db/user-accounts";
+import { getUserAccountByEmail, getUserAccountById } from "@/db/user-accounts";
 import { PhisAccountDeletionRefused, removePhisPerson } from "@/lib/account-deletion";
 import {
   readPhiLadderStandingRows,
@@ -14,16 +10,16 @@ import {
 } from "@/db/ladder-grants.mts";
 import { saveSiteUser } from "@/db/user-admin-save";
 import { listAdminUsersForSite, setAdminUserEnabled } from "@/db/user-admin";
-import { getUserProfileByUserId, upsertUserProfile } from "@/db/user-profiles";
-import { getUserSiteMembership, upsertUserSiteMembership } from "@/db/user-site-memberships";
+import { getUserProfileByUserId } from "@/db/user-profiles";
+import { getUserSiteMembership } from "@/db/user-site-memberships";
 import { readAvailablePhisProviderIds } from "@/lib/addons/capability-snapshot";
 import { listPhiCountingLadders, projectPhiUserStanding } from "@/lib/addons/ladders";
 import { getPool } from "@/lib/db";
 import { readPhiGrantLocale, translatePhiLadderLabels } from "@/lib/grants-api";
 import { requireSiteAdminOnlyApiContext, requireSiteMaintainerApiContext } from "@/lib/guards/site-admin-api";
 import { PHI_BASE_ROLE_OPTIONS } from "@/lib/constants/phi-base-role-metadata";
-import { PhiUserAccountFlag } from "@/lib/constants/user-account-flags";
 import { sendPhiPasswordSetupMail } from "@/lib/notifications/password-setup";
+import { addPhisSiteMember, PhisSiteMemberError, setPhisSiteMemberCoreRoles } from "@/lib/site-members";
 import { logRuntimeEvent, normalizeLogThrowable } from "@/lib/log";
 import { hashPassword } from "@/lib/password";
 import { hasPhiFlag } from "@/lib/helpers/flags";
@@ -39,7 +35,7 @@ import {
   readRequestBody,
 } from "@/lib/helpers/request";
 
-import { PhiBaseRole, PhiUserEmailSource, isPhiAdminExclusiveViolation, isPhiLadderKey } from "@phis/contracts/access";
+import { PhiBaseRole, isPhiAdminExclusiveViolation, isPhiLadderKey } from "@phis/contracts/access";
 import { PHI_LADDER_DUTY_MASK } from "@phis/contracts/levels";
 import { readPhiGroupMembershipLevel } from "@phis/contracts/site-groups";
 
@@ -349,120 +345,29 @@ export async function POST(request: NextRequest) {
     return NextResponse.json({ error: "Missing required fields." }, { status: 400 });
   }
 
-  if (isPhiAdminExclusiveViolation(roleFlags)) {
-    return NextResponse.json(ADMIN_EXCLUSIVE_RESPONSE, { status: 400 });
-  }
-
-  const existingUser = await getUserAccountByEmail(email);
-  if (existingUser && existingUser.siteIds.includes(site.id)) {
-    return NextResponse.json({ error: "Account already exists." }, { status: 409 });
-  }
-
-  if (existingUser) {
-    /*
-     * The address already has an account, on other Sites. This Site gains a member and nothing else:
-     * the password, the account flags and the profile stay as the person left them, since overwriting
-     * them here would reach every Site they use. No reset mail either -- they can sign in already.
-     * A profile is written only where none exists, which takes nothing from anybody.
-     */
-    await upsertUserSiteMembership({
-      userId: existingUser.id,
-      siteId: site.id,
-      coreRoleFlags: roleFlags,
-    });
-    if (!await getUserProfileByUserId(existingUser.id)) {
-      await upsertUserProfile({ userId: existingUser.id, firstName, lastName, displayName, companyName });
-    }
-
-    return NextResponse.json({
-      userId: existingUser.id,
-      email: existingUser.emailNormalized,
-      coreRoleFlags: roleFlags,
-      roleTags: buildRoleTags(roleFlags),
-      changePassword: false,
-      linkedExistingAccount: true,
-    });
-  }
-
-  const passwordHash = await hashPassword(randomBytes(32).toString("hex"));
-  let account: Awaited<ReturnType<typeof ensureUserAccount>>;
   try {
-    account = await ensureUserAccount({
-      email,
-      siteId: site.id,
-      emailSource: PhiUserEmailSource.Admin,
-      passwordHash,
-      // Nobody has asked this person which language they want, so the column stays empty and their
-      // browser answers for them. Writing the Site default here said they had chosen it.
-      preferredLocale: null,
-      flags: PhiUserAccountFlag.MustChangePassword,
-      reuseExisting: false,
+    const added = await addPhisSiteMember(
+      site,
+      { email, firstName, lastName, displayName, companyName, roleFlags },
+      { kind: "member", userId: context.session.userId },
+    );
+    return NextResponse.json({
+      userId: added.userId,
+      email: added.email,
+      coreRoleFlags: added.coreRoleFlags,
+      roleTags: added.roleTags,
+      changePassword: added.changePassword,
+      ...(added.linkedExistingAccount ? { linkedExistingAccount: true } : {}),
     });
-  } catch (ensureError) {
-    // Somebody registered the address between the lookup above and this write.
-    if (ensureError instanceof Error && ensureError.message === "ACCOUNT_EXISTS") {
+  } catch (addError) {
+    if (addError instanceof PhisSiteMemberError && addError.code === "admin_exclusive") {
+      return NextResponse.json(ADMIN_EXCLUSIVE_RESPONSE, { status: 400 });
+    }
+    if (addError instanceof PhisSiteMemberError && addError.code === "account_exists") {
       return NextResponse.json({ error: "Account already exists." }, { status: 409 });
     }
-    throw ensureError;
+    throw addError;
   }
-
-  await upsertUserProfile({
-    userId: account.id,
-    firstName,
-    lastName,
-    displayName,
-    companyName,
-  });
-
-  await upsertUserSiteMembership({
-    userId: account.id,
-    siteId: site.id,
-    coreRoleFlags: roleFlags,
-  });
-
-  try {
-    const messageId = await sendPhiPasswordSetupMail({
-      site,
-      userId: account.id,
-      locale: site.defaultLocale,
-    });
-
-    logRuntimeEvent("info", "mail.sent", {
-      siteKey: site.key,
-      area: "admin-users",
-      userId: account.id,
-      targetType: "user",
-      targetId: account.id,
-      message: "Password reset mail sent.",
-      meta: {
-        email,
-        messageId,
-        template: "password-reset",
-      },
-    });
-    } catch (mailError) {
-      logRuntimeEvent("error", "mail.failed", {
-        siteKey: site.key,
-        area: "admin-users",
-        userId: account.id,
-        targetType: "user",
-        targetId: account.id,
-        message: "Password reset mail failed.",
-        error: normalizeLogThrowable(mailError),
-        meta: {
-          email,
-          template: "password-reset",
-      },
-    });
-  }
-
-  return NextResponse.json({
-    userId: account.id,
-    email,
-    coreRoleFlags: roleFlags,
-    roleTags: buildRoleTags(roleFlags),
-    changePassword: true,
-  });
 }
 
 /**
@@ -719,11 +624,22 @@ async function patchStaff(request: NextRequest, body: Record<string, unknown>) {
   const coreRoleFlags = body.staff === true
     ? membership.coreRoleFlags | PhiBaseRole.Staff
     : membership.coreRoleFlags & ~PhiBaseRole.Staff;
-  if (isPhiAdminExclusiveViolation(coreRoleFlags)) {
-    return NextResponse.json(ADMIN_EXCLUSIVE_RESPONSE, { status: 400 });
+  try {
+    const saved = await setPhisSiteMemberCoreRoles(
+      context.site,
+      { userId, roleFlags: coreRoleFlags },
+      { kind: "member", userId: context.session.userId },
+    );
+    return NextResponse.json({ userId, coreRoleFlags: saved.coreRoleFlags, roleTags: saved.roleTags });
+  } catch (saveError) {
+    if (saveError instanceof PhisSiteMemberError && saveError.code === "admin_exclusive") {
+      return NextResponse.json(ADMIN_EXCLUSIVE_RESPONSE, { status: 400 });
+    }
+    if (saveError instanceof PhisSiteMemberError && saveError.code === "not_member") {
+      return NextResponse.json({ error: "User not found." }, { status: 404 });
+    }
+    throw saveError;
   }
-  await upsertUserSiteMembership({ userId, siteId: context.site.id, coreRoleFlags });
-  return NextResponse.json({ userId, coreRoleFlags, roleTags: buildRoleTags(coreRoleFlags) });
 }
 
 export async function DELETE(request: NextRequest) {

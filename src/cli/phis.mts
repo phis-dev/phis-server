@@ -258,6 +258,8 @@ import {
   patchPhisAreaNode,
   PhisCoreAnswerError,
   PHIS_SITE_TRANSFER_DEFAULT_PARTS,
+  postToCore,
+  siteRoute,
   readPhisPartsFlag,
   readPhisSiteTransferFileFrom,
   revertPhisArea,
@@ -508,6 +510,11 @@ Usage:
   phis site disable --key|-k <site key>
   phis site del --key|-k <site key>
   phis site locale add --key|-k <site key> --locale|-l <locale>
+  phis site member add --site <site key> --email <email> [--first-name <n> --last-name <n>] --api-base-url <url>
+                         A member without a usable password; Core mails the password setup link.
+  phis site role set --site <site key> --user <email|user id> --roles <role,...|none> --api-base-url <url>
+                         Replaces the member's own Core roles (admin, maintainer, builder, publisher, author,
+                         supporter, accountant, staff); Admin with another role is refused.
   phis site export --site <site key> --out <file.json> [--parts <part,...>] --api-base-url <url>
   phis site import --site <site key> --file <file.json> [--parts <part,...>] [--dry-run] [--publish] [--force]
                    --api-base-url <url>
@@ -1670,6 +1677,48 @@ async function runSiteTransferCommand(
   }
 
   throw new Error(`Unsupported area command: ${command ?? ""}. See phis --help.`);
+}
+
+/**
+ * `phis site member add` and `phis site role set`: the Users page's add and role save, carried out by Core
+ * with the operator as the one who acts (`src/lib/site-members.ts`). Core sends the password setup mail.
+ */
+async function runSiteMemberCommand(command: string, action: string | undefined, flags: FlagMap, json: boolean) {
+  const siteKey = getRequiredFlag(flags, "site").toLowerCase();
+  if (command === "member" && action === "add") {
+    const core = readCoreAccess(flags, "site member add");
+    const firstName = getOptionalFlag(flags, "first-name");
+    const lastName = getOptionalFlag(flags, "last-name");
+    const result = await postToCore(core, siteRoute(siteKey, "/members"), {
+      email: getRequiredFlag(flags, "email"),
+      ...(firstName !== undefined ? { firstName } : {}),
+      ...(lastName !== undefined ? { lastName } : {}),
+    }) as Record<string, unknown>;
+    if (json) printJson(result);
+    else if (result.linkedExistingAccount) {
+      console.log(`${String(result.email)} (user ${String(result.userId)}) has an account already and is now a member of ${siteKey}.`);
+    } else {
+      console.log(`Added ${String(result.email)} (user ${String(result.userId)}) to ${siteKey}; ` +
+        (result.setupMailSent ? "the password setup mail is on its way." : "the password setup mail could not be sent (see the server log)."));
+    }
+    return;
+  }
+  if (command === "role" && action === "set") {
+    const core = readCoreAccess(flags, "site role set");
+    const raw = getRequiredFlag(flags, "roles");
+    const roles = raw === "none" ? [] : raw.split(",").map((role) => role.trim()).filter(Boolean);
+    const result = await postToCore(core, siteRoute(siteKey, "/members/roles"), {
+      user: getRequiredFlag(flags, "user"),
+      roles,
+    }) as Record<string, unknown>;
+    if (json) printJson(result);
+    else {
+      const tags = (value: unknown) => (Array.isArray(value) && value.length > 0 ? value.join(", ") : "none");
+      console.log(`${String(result.email)} on ${siteKey}: ${tags(result.roleTags)} (was ${tags(result.previousRoleTags)}).`);
+    }
+    return;
+  }
+  throw new Error(`Unsupported site ${command} command. See phis --help.`);
 }
 
 function isPhisRecordValue(value: unknown): value is Record<string, unknown> {
@@ -3659,6 +3708,11 @@ async function main() {
 
   if (group === "site" && command === "user") {
     await siteUserPassword(flags, json);
+    return;
+  }
+
+  if (group === "site" && (command === "member" || command === "role")) {
+    await runSiteMemberCommand(command, remaining[0]?.trim().toLowerCase(), flags, json);
     return;
   }
 

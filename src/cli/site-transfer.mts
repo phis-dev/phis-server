@@ -46,7 +46,8 @@ export class PhisCoreAnswerError extends Error {
   }
 }
 
-async function postToCore(core: PhisCoreAccess, route: string, body: unknown) {
+/** POSTs to Core with the internal token; a refusal is `PhisCoreAnswerError` with Core's answer as `body`. */
+export async function postToCore(core: PhisCoreAccess, route: string, body: unknown) {
   let response: Response;
   try {
     response = await fetch(`${core.apiBaseUrl}${route}`, {
@@ -65,7 +66,7 @@ async function postToCore(core: PhisCoreAccess, route: string, body: unknown) {
   return answer;
 }
 
-function siteRoute(siteKey: string, suffix: string) {
+export function siteRoute(siteKey: string, suffix: string) {
   return `/api/v1/operator/sites/${encodeURIComponent(siteKey)}${suffix}`;
 }
 

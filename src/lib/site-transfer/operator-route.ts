@@ -20,12 +20,17 @@ import { buildPhisModulePackages, type PhisSiteTransferModulePackages } from "@/
  * what these routes are for.
  */
 
-export type PhisOperatorSite = { id: number; key: string; sourceLocale: string };
+export type PhisOperatorSite = { id: number; key: string; sourceLocale: string; defaultLocale: string };
 
 export async function resolvePhisOperatorSite(siteKey: string): Promise<PhisOperatorSite | null> {
   const site = await getPhiCliSiteByKey(getPool(), siteKey.trim().toLowerCase());
   if (!site) return null;
-  return { id: site.id, key: site.key, sourceLocale: resolvePhiSiteSourceLocale(getPhisConfigSync(), site.key) };
+  return {
+    id: site.id,
+    key: site.key,
+    sourceLocale: resolvePhiSiteSourceLocale(getPhisConfigSync(), site.key),
+    defaultLocale: site.defaultLocale,
+  };
 }
 
 /** `{ packages: [{ name, spec }] }`, strictly: the operator's statement of what the Site is built with. */

@@ -641,6 +641,24 @@ Sets the password of an existing account that is a member of the Site. Refuses w
 already has a password unless `--overwrite` is given. The credential belongs to the account, not to
 the Site, so it opens every Site the account is a member of; the command prints how many.
 
+### `phis site member add --site <site key> --email <email> [--first-name <n> --last-name <n>] --api-base-url <url>`
+
+Makes a person a plain member of the Site, as the Admin's Users page does (`src/lib/site-members.ts`,
+with the operator as the one who acts). A new address gets an account nobody can sign in to yet -- an
+unknown random password and the must-change flag -- and Core mails the password setup link; once signed
+in the person can add a passkey. An address with an account on another Site only becomes a member here:
+its password, flags and profile are the person's on every Site and stay as they are. A member already is
+refused (`account_exists`). Carried out by Core, which sends the mail, so it needs `--api-base-url`.
+`--json`: `{ userId, email, coreRoleFlags, roleTags, changePassword, linkedExistingAccount, setupMailSent }`.
+
+### `phis site role set --site <site key> --user <email|user id> --roles <role,...|none> --api-base-url <url>`
+
+Sets the member's own Core roles to exactly the ones named (`admin`, `maintainer`, `builder`, `publisher`,
+`author`, `supporter`, `accountant`, `staff`; `none` takes them all). The rules are the Users page's: Admin
+together with another role is refused (`admin_exclusive`), roles a person holds through a Team are the
+Team's and stay. Once someone is `staff`, `phis grant set` can give them levels on Add-on ladders.
+`--json`: `{ userId, email, coreRoleFlags, roleTags, previousCoreRoleFlags, previousRoleTags }`.
+
 ### `phis user delete --user <user id> [--site <site key>]`
 
 Deletes a person's account on every Site it belongs to, or with `--site` removes the person from that one

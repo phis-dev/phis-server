@@ -92,6 +92,8 @@ export const PHIS_COMMAND_FLAGS: Record<string, FlagSpec> = {
   "site disable": { key: S },
   "site del": { key: S },
   "site locale add": { key: S, locale: S },
+  "site member add": { site: S, email: S, "first-name": S, "last-name": S, "api-base-url": S },
+  "site role set": { site: S, user: S, roles: S, "api-base-url": S },
   "site export": { site: S, out: S, parts: S, "api-base-url": S },
   "site import": { site: S, file: S, parts: S, "dry-run": B, publish: B, force: B, "api-base-url": S },
   "area show": { site: S, area: S, "api-base-url": S },
