@@ -87,6 +87,7 @@ describe("activating an Add-on for a Site", () => {
 
   it("creates the declared groups, and says which were new", async () => {
     const first = await ensurePhisAddonSiteGroups(pool, {
+      providers: () => [],
       addonId: ADDON,
       siteId: site.id,
       declared: DECLARED,
@@ -94,6 +95,7 @@ describe("activating an Add-on for a Site", () => {
     expect(first).toEqual([{ key: "market", groupId: expect.any(Number), action: "created" }]);
 
     const again = await ensurePhisAddonSiteGroups(pool, {
+      providers: () => [],
       addonId: ADDON,
       siteId: site.id,
       declared: DECLARED,
@@ -104,6 +106,7 @@ describe("activating an Add-on for a Site", () => {
 
   it("keeps one Site's group apart from another's", async () => {
     await ensurePhisAddonSiteGroups(pool, {
+      providers: () => [],
       addonId: ADDON,
       siteId: other.id,
       declared: DECLARED,
@@ -118,6 +121,7 @@ describe("activating an Add-on for a Site", () => {
   it("retires a group rather than deleting it, and finds it again on the way back", async () => {
     const before = await readPhisAddonSiteGroups(pool, { addonId: ADDON, siteId: site.id });
     const retired = await retirePhisAddonSiteGroups(pool, {
+      providers: () => [],
       addonId: ADDON,
       siteId: site.id,
     });
@@ -132,6 +136,7 @@ describe("activating an Add-on for a Site", () => {
     expect(rows).toHaveLength(1);
 
     const restored = await ensurePhisAddonSiteGroups(pool, {
+      providers: () => [],
       addonId: ADDON,
       siteId: site.id,
       declared: DECLARED,

@@ -80,7 +80,7 @@ describe.skipIf(!configured)("entitlements", () => {
       siteId: site.id, supplier: SUPPLIER, listeners: [],
       draft: normalizePhisProductDraft({ key, type: "licence", title: key, summary: "", flags: input.counted === true ? PhisProductFlag.Counted : 0 }),
     });
-    await setProductState(pool, { siteId: site.id, supplier: SUPPLIER, key, state: input.state ?? "active", listeners: [] });
+    await setProductState(pool, { siteId: site.id, supplier: SUPPLIER, key, state: input.state ?? "active", listeners: [], providers: () => [] });
     return id;
   }
 
@@ -312,7 +312,7 @@ describe.skipIf(!configured)("entitlements", () => {
 
     const active = await product("@pgtest/licenses:fading" as PhisProductId);
     const first = await grant({ product: active, reference: "r-fade" });
-    await setProductState(pool, { siteId: site.id, supplier: SUPPLIER, key: "fading", state: "withdrawn", listeners: [] });
+    await setProductState(pool, { siteId: site.id, supplier: SUPPLIER, key: "fading", state: "withdrawn", listeners: [], providers: () => [] });
     // A payment handler delivered again after the withdrawal still finds its entry; a new one is refused.
     expect((await grant({ product: active, reference: "r-fade" })).id).toBe(first.id);
     expect(await grantEntitlement(pool, {

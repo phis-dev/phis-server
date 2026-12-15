@@ -101,7 +101,7 @@ describe.skipIf(!configured)("entitlements bound to a subscription", () => {
     seq += 1;
     const key = `lone-${seq}`;
     await registerProduct(pool, { siteId: site.id, supplier: SUPPLIER, listeners: [], draft: normalizePhisProductDraft({ key, type: "plan", title: key, summary: "" }) });
-    await setProductState(pool, { siteId: site.id, supplier: SUPPLIER, key, state: "active", listeners: [] });
+    await setProductState(pool, { siteId: site.id, supplier: SUPPLIER, key, state: "active", listeners: [], providers: () => [] });
     const product = `${SUPPLIER}:${key}` as PhisProductId;
     const id = await subscription(input);
     const entry = (await grantEntitlement(pool, {
@@ -133,7 +133,7 @@ describe.skipIf(!configured)("entitlements bound to a subscription", () => {
     }
     await pool.query(`INSERT INTO phis.payment_profiles (site_id, key, provider_addon_id, draft) VALUES ($1, 'sub', $2, '{}'::jsonb)`, [site.id, SHOP]);
     await registerProduct(pool, { siteId: site.id, supplier: SUPPLIER, listeners: [], draft: normalizePhisProductDraft({ key: "plan", type: "plan", title: "Plan", summary: "" }) });
-    await setProductState(pool, { siteId: site.id, supplier: SUPPLIER, key: "plan", state: "active", listeners: [] });
+    await setProductState(pool, { siteId: site.id, supplier: SUPPLIER, key: "plan", state: "active", listeners: [], providers: () => [] });
   });
 
   afterAll(async () => {
@@ -358,7 +358,7 @@ describe.skipIf(!configured)("entitlements bound to a subscription", () => {
     const bundle = `${SUPPLIER}:bundle-${seq}` as PhisProductId;
     for (const [key, parts] of [[`part-${seq}`, []], [`bundle-${seq}`, [part]]] as const) {
       await registerProduct(pool, { siteId: site.id, supplier: SUPPLIER, listeners: [], draft: normalizePhisProductDraft({ key, type: "plan", title: key, summary: "", parts: [...parts] }) });
-      await setProductState(pool, { siteId: site.id, supplier: SUPPLIER, key, state: "active", listeners: [] });
+      await setProductState(pool, { siteId: site.id, supplier: SUPPLIER, key, state: "active", listeners: [], providers: () => [] });
     }
     const id = await subscription({ status: "pending", periodEnd: null });
     await grantEntitlement(pool, {
@@ -419,7 +419,7 @@ describe.skipIf(!configured)("entitlements bound to a subscription", () => {
     const bundle = `${SUPPLIER}:gbundle-${seq}` as PhisProductId;
     for (const [key, parts] of [[`gpart-${seq}`, []], [`gbundle-${seq}`, [part]]] as const) {
       await registerProduct(pool, { siteId: site.id, supplier: SUPPLIER, listeners: [], draft: normalizePhisProductDraft({ key, type: "plan", title: key, summary: "", parts: [...parts] }) });
-      await setProductState(pool, { siteId: site.id, supplier: SUPPLIER, key, state: "active", listeners: [] });
+      await setProductState(pool, { siteId: site.id, supplier: SUPPLIER, key, state: "active", listeners: [], providers: () => [] });
     }
     const period = at(-DAY);
     const id = await subscription({ status: "past_due", periodEnd: period });

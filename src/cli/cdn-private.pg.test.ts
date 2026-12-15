@@ -81,7 +81,7 @@ describe.skipIf(!configured)("private CDN files", () => {
       siteId: site.id, supplier: SUPPLIER, listeners: [],
       draft: normalizePhisProductDraft({ key, type: "access", title: key, summary: "", flags: PhisProductFlag.Free }),
     });
-    await setProductState(pool, { siteId: site.id, supplier: SUPPLIER, key, state: "active", listeners: [] });
+    await setProductState(pool, { siteId: site.id, supplier: SUPPLIER, key, state: "active", listeners: [], providers: () => [] });
   }
 
   async function entitle(userId: number, id: PhisProductId) {

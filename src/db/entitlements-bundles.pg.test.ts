@@ -61,7 +61,7 @@ describe.skipIf(!configured)("entitlements through bundles", () => {
       siteId: site.id, supplier, listeners: [],
       draft: normalizePhisProductDraft({ key, type: "licence", title: key, summary: "", flags: input.counted === true ? PhisProductFlag.Counted : 0, parts: input.parts ?? [] }),
     });
-    await setProductState(pool, { siteId: site.id, supplier, key, state: "active", listeners: [] });
+    await setProductState(pool, { siteId: site.id, supplier, key, state: "active", listeners: [], providers: () => [] });
     return `${supplier}:${key}` as PhisProductId;
   }
 

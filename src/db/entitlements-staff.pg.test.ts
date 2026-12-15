@@ -46,7 +46,7 @@ describe.skipIf(!configured)("a member's entitlements for staff", () => {
     const key = `p${seq}`;
     await registerProduct(pool, { siteId: site.id, supplier: SUPPLIER, listeners: [],
       draft: normalizePhisProductDraft({ key, type: "licence", title, summary: "", parts }) });
-    await setProductState(pool, { siteId: site.id, supplier: SUPPLIER, key, state: "active", listeners: [] });
+    await setProductState(pool, { siteId: site.id, supplier: SUPPLIER, key, state: "active", listeners: [], providers: () => [] });
     return `${SUPPLIER}:${key}` as PhisProductId;
   }
   const grant = async (id: PhisProductId, endsAt: string | null = null) =>

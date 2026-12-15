@@ -14,6 +14,7 @@ import { listEntitlementListenersOf, listProductListenersOf, type PhisInstalledM
 import { isPhisProductId } from "../lib/addons/product-draft.ts";
 import { PHIS_ADDON_ID_PATTERN } from "../lib/addons/schema-name.ts";
 import { readAddonDesiredState } from "./addons.mts";
+import { cliInstalledProviders } from "./group-rule-providers.mts";
 import {
   announcePhisGroupRuleEntitlements, listPhisGroupRules, removePhisGroupRule, setPhisGroupRule, type PhisStoredGroupRule,
 } from "../db/entitlement-group-rules.mts";
@@ -261,6 +262,7 @@ export async function runPhisEntitlementCommand(root: string, pool: Pool, words:
     }
     const result = await setPhisGroupRule(pool, {
       siteId: selectedSite.id, groupId: group, product, setBy: PHIS_ENTITLEMENT_CORE_SOURCE, setByUserId: null,
+      providers: cliInstalledProviders(addons),
     });
     if (result === "no-group") throw new Error(`${selectedSite.key} has no group ${group}.`);
     if (result === "no-product") throw new Error(`${selectedSite.key} has no product ${product}; phis product list shows what it has.`);

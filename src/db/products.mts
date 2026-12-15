@@ -20,7 +20,13 @@ import { withPoolTransaction } from "../lib/db-transaction.ts";
 import { splitPhisProductId, type PhisNormalizedProductDraft } from "../lib/addons/product-draft.ts";
 import { PhisProductError } from "../lib/addons/product-error.ts";
 import { computePhiMessageHash, ensurePhiSiteMessageId } from "./translation-message.mts";
+import {
+  lockPhisGroupRulesOfProducts,
+  syncPhisGroupRuleEntitlements,
+  type PhisInstalledProviders,
+} from "./entitlement-group-rule-sync.mts";
 import { PhiCmsReferenceSourceKind } from "./site-revision-pointers.mts";
+import { lockPhiGroupNesting } from "./site-group-nesting-lock.mts";
 import { buildTranslationContext } from "../lib/translation-context.ts";
 
 /** Pool or client alike: every read here is equally correct inside a caller's transaction and outside. */
@@ -738,7 +744,9 @@ export type RegisterOutcome = "created" | "updated" | "unchanged";
  * another order is a change, which raises the version and owes `product.changed` like any other.
  *
  * A new product is `draft`, or `active` where its manifest declared it (`declared`): the operator who
- * switched the Add-on on chose it, and it belongs to the Site. On a publisher's product that is already
+ * switched the Add-on on chose it, and it belongs to the Site -- and a group rule left on its id from before
+ * it was removed gives the rule's members their entries (`providers`, as every move to `active` does). On a
+ * publisher's product that is already
  * released, changed `sale`, `referralUrl`, `Free`, `AccountRequired` or `parts` wait in `pending_terms`; before the first
  * release every field changes at once. A publisher is fixed: changing it would turn a released product
  * into the Site's own, which needs no release.
@@ -747,9 +755,8 @@ export async function registerProduct(pool: Pool, input: {
   siteId: number;
   supplier: string;
   draft: PhisNormalizedProductDraft;
-  declared?: boolean;
   listeners: readonly string[];
-}): Promise<{ product: PhisStoredProduct; outcome: RegisterOutcome }> {
+} & ({ declared?: false } | { declared: true; providers: PhisInstalledProviders })): Promise<{ product: PhisStoredProduct; outcome: RegisterOutcome }> {
   const { siteId, supplier, draft } = input;
   const id = `${supplier}:${draft.key}` as PhisProductId;
   return withPoolTransaction(pool, async (client) => {
@@ -784,6 +791,11 @@ export async function registerProduct(pool: Pool, input: {
         if (draft.link) await writeLink(client, siteId, productId, draft.link);
         await recordProductTexts(client, { siteId, productId, texts: draftTexts(draft) });
         await enqueueProductChanged(client, { siteId, recipients: input.listeners, productId: id });
+        if (input.declared) {
+          // Created `active`. The nesting lock comes after the row here, which no other transaction sees before the commit.
+          const ruleIds = await lockPhisGroupRulesOfProducts(client, siteId, [id]);
+          if (ruleIds.length > 0) await syncPhisGroupRuleEntitlements(client, siteId, { ruleIds }, input.providers);
+        }
         return { product: (await readProduct(client, siteId, id))!, outcome: "created" as const };
       }
       row = (await selectRow(client, siteId, id, true))!;
@@ -906,7 +918,8 @@ async function writeState(
 /**
  * Moves a supplier's own product between `draft`, `active` and `withdrawn`; null where it has none by
  * that key. `active` is refused for a publisher's product that is not released, and every move on a
- * locked product. Moving to the state it is in changes nothing.
+ * locked product. Moving to the state it is in changes nothing. A move to `active` gives the members of
+ * the group rules on the product what they are due, in the move's transaction (`providers`).
  */
 export async function setProductState(pool: Pool, input: {
   siteId: number;
@@ -914,9 +927,11 @@ export async function setProductState(pool: Pool, input: {
   key: string;
   state: "draft" | "active" | "withdrawn";
   listeners: readonly string[];
+  providers: PhisInstalledProviders;
 }): Promise<PhisStoredProduct | null> {
   const id = `${input.supplier}:${input.key}` as PhisProductId;
   return withPoolTransaction(pool, async (client) => {
+    const ruleIds = input.state === "active" ? await lockPhisGroupRulesOfProducts(client, input.siteId, [id]) : [];
     const row = await selectRow(client, input.siteId, id, true);
     if (!row) return null;
     if (row.state === "locked") throw new PhisProductRuleError("invalid_state", `${id} is locked; only the Site operator moves it.`);
@@ -925,6 +940,7 @@ export async function setProductState(pool: Pool, input: {
     }
     if (row.state !== input.state) {
       await writeState(client, { siteId: input.siteId, row, state: input.state, listeners: input.listeners });
+      if (ruleIds.length > 0) await syncPhisGroupRuleEntitlements(client, input.siteId, { ruleIds }, input.providers);
     }
     return readProduct(client, input.siteId, id);
   });
@@ -1081,12 +1097,31 @@ export type ProductSupplyChange = { siteId: number; id: PhisProductId; to: "with
  * the supplier left in draft, or the operator moved, is not touched. Products and entries stay. It reads
  * the same predicate as `supplied`, and is safe to run twice. Answers what it changed, so the caller can
  * ask for delivery on those Sites.
+ *
+ * A product back to `active` gives the members of the group rules on it what they are due (`providers`).
+ * The Sites where a product with rules comes back are read first and their nesting locks taken before any
+ * product row (`lockPhisGroupRulesOfProducts`); a product that became one to bring back after that read
+ * comes back all the same, and its members are given by the next `entitlements.expire`.
  */
-export async function reconcileProductSupply(pool: Pool, listeners: readonly string[], siteId?: number): Promise<ProductSupplyChange[]> {
+export async function reconcileProductSupply(
+  pool: Pool,
+  listeners: readonly string[],
+  providers: PhisInstalledProviders,
+  siteId?: number,
+): Promise<ProductSupplyChange[]> {
   return withPoolTransaction(pool, async (client) => {
     const changes: ProductSupplyChange[] = [];
     const scope = siteId === undefined ? "" : "AND p.site_id = $1::smallint";
     const params = siteId === undefined ? [] : [siteId];
+    const comingBack = `WHERE p.state = 'withdrawn' AND (p.flags & ${FLAG.SupplierOff}) <> 0 AND ${suppliedSql("p")} ${scope}`;
+    const { rows: ruled } = await client.query<{ site_id: number }>(
+      `SELECT DISTINCT p.site_id FROM phis.products p
+       JOIN phis.entitlement_group_rules r ON r.site_id = p.site_id AND r.product = p.supplier_addon_id || ':' || p.key
+       ${comingBack}
+       ORDER BY p.site_id`,
+      params,
+    );
+    for (const row of ruled) await lockPhiGroupNesting(client, row.site_id, "exclusive");
     const lost = await client.query<{ site_id: number; supplier_addon_id: string; key: string }>(
       `UPDATE phis.products p
        SET state = 'withdrawn', flags = p.flags | ${FLAG.SupplierOff}, version = p.version + 1, updated_at = NOW()
@@ -1094,13 +1129,27 @@ export async function reconcileProductSupply(pool: Pool, listeners: readonly str
        RETURNING p.site_id, p.supplier_addon_id, p.key`,
       params,
     );
-    const back = await client.query<{ site_id: number; supplier_addon_id: string; key: string }>(
-      `UPDATE phis.products p
-       SET state = 'active', flags = p.flags & ~${FLAG.SupplierOff}, version = p.version + 1, updated_at = NOW()
-       WHERE p.state = 'withdrawn' AND (p.flags & ${FLAG.SupplierOff}) <> 0 AND ${suppliedSql("p")} ${scope}
-       RETURNING p.site_id, p.supplier_addon_id, p.key`,
+    const back = await client.query<{ site_id: number; supplier_addon_id: string; key: string; rule_ids: number[] }>(
+      `WITH back AS (
+         UPDATE phis.products p
+         SET state = 'active', flags = p.flags & ~${FLAG.SupplierOff}, version = p.version + 1, updated_at = NOW()
+         ${comingBack}
+         RETURNING p.site_id, p.supplier_addon_id, p.key
+       )
+       SELECT b.site_id, b.supplier_addon_id, b.key,
+              ARRAY(SELECT r.id FROM phis.entitlement_group_rules r
+                    WHERE r.site_id = b.site_id AND r.product = b.supplier_addon_id || ':' || b.key ORDER BY r.id)::int[] AS rule_ids
+       FROM back b`,
       params,
     );
+    const locked = new Set(ruled.map((row) => row.site_id));
+    const ruleIdsBySite = new Map<number, number[]>();
+    for (const row of back.rows) {
+      if (row.rule_ids.length > 0 && locked.has(row.site_id)) {
+        ruleIdsBySite.set(row.site_id, [...ruleIdsBySite.get(row.site_id) ?? [], ...row.rule_ids]);
+      }
+    }
+    for (const [site, ruleIds] of ruleIdsBySite) await syncPhisGroupRuleEntitlements(client, site, { ruleIds }, providers);
     for (const [rows, to] of [[lost.rows, "withdrawn"], [back.rows, "active"]] as const) {
       for (const row of rows) {
         const id = `${row.supplier_addon_id}:${row.key}` as PhisProductId;
@@ -1129,6 +1178,7 @@ export async function syncManifestProducts(pool: Pool, input: {
   supplier: string;
   declared: readonly PhisNormalizedProductDraft[];
   listeners: readonly string[];
+  providers: PhisInstalledProviders;
 }): Promise<ManifestProductAction[]> {
   const actions: ManifestProductAction[] = [];
   const ordered: PhisNormalizedProductDraft[] = [];
@@ -1140,7 +1190,9 @@ export async function syncManifestProducts(pool: Pool, input: {
   }
   for (const draft of ordered) {
     try {
-      const { outcome } = await registerProduct(pool, { siteId: input.siteId, supplier: input.supplier, draft, declared: true, listeners: input.listeners });
+      const { outcome } = await registerProduct(pool, {
+        siteId: input.siteId, supplier: input.supplier, draft, declared: true, listeners: input.listeners, providers: input.providers,
+      });
       actions.push({ key: draft.key, action: outcome });
     } catch (error) {
       if (!(error instanceof PhisProductRuleError)) throw error;

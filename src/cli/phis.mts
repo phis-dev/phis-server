@@ -180,6 +180,7 @@ import { setPhisBillingRetentionYears, setPhisBillingStorageQuota } from "../db/
 import { runPhisAddonUsersCommand } from "./users.mts";
 import { listBillingListenersOf, listEntitlementListenersOf, listUserListenersOf, listUserRemovedListenersOf } from "../lib/addons/commerce-listeners.ts";
 import { announcePhisGroupRuleEntitlements } from "../db/entitlement-group-rules.mts";
+import { cliInstalledProviders } from "./group-rule-providers.mts";
 import { PhisAccountDeletionRefused, deletePhisAccount } from "../db/account-deletion.mts";
 import { PHIS_USERS_ACCESS_LOG_MAX_DAYS } from "../lib/constants/users.ts";
 import { runPhisProductCommand } from "./products.mts";
@@ -5834,30 +5835,34 @@ async function main() {
     if (!state) {
       throw new Error(`${addonId} was not activated for ${site.key}; there was nothing to disable.`);
     }
+    /*
+     * The product directory follows the Add-on: its declared products are registered for the Site, and
+     * its products are withdrawn when it goes and come back when it does (COMMERCE_COORDINATION.md
+     * section 9). Read from the desired state, as the groups are; so are the providers group rules judge
+     * availability by, as the server's snapshot does.
+     */
+    const desiredAddons = readAddonDesiredState(configRoot).addons;
+    const providers = cliInstalledProviders(desiredAddons);
     const groups = wantsEnable
       ? await ensurePhisAddonSiteGroups(getPool(), {
         addonId,
         siteId: site.id,
         declared: readInstalledAddonGroups(configRoot, addonId),
+        providers,
       })
-      : await retirePhisAddonSiteGroups(getPool(), { addonId, siteId: site.id });
-    /*
-     * The product directory follows the Add-on: its declared products are registered for the Site, and
-     * its products are withdrawn when it goes and come back when it does (COMMERCE_COORDINATION.md
-     * section 9). Read from the desired state, as the groups are.
-     */
+      : await retirePhisAddonSiteGroups(getPool(), { addonId, siteId: site.id, providers });
     const productEntries = Object.fromEntries(
-      readAddonDesiredState(configRoot).addons.map((entry) => [entry.addonId, { flags: entry.flags, manifest: entry.manifest }]),
+      desiredAddons.map((entry) => [entry.addonId, { flags: entry.flags, manifest: entry.manifest }]),
     );
-    // Retired or restored groups took back or gave again what group rules give their members: the events now.
-    await announcePhisGroupRuleEntitlements(getPool(), { listeners: listEntitlementListenersOf(productEntries), siteId: site.id });
     const products = wantsEnable
       ? await syncAddonProductsAtSite(getPool(), {
         addonId, siteId: site.id, declared: productEntries[addonId]?.manifest.products ?? [],
-        sourceLocale: productEntries[addonId]?.manifest.sourceLocale, entries: productEntries, configRoot,
+        sourceLocale: productEntries[addonId]?.manifest.sourceLocale, entries: productEntries, configRoot, providers,
       })
       : [];
-    const productSupply = await reconcileProductSupplyAfterChange(getPool(), productEntries, site.id);
+    const productSupply = await reconcileProductSupplyAfterChange(getPool(), productEntries, providers, site.id);
+    // Retired or restored groups, and products back to `active`, took back or gave what group rules give: the events now.
+    await announcePhisGroupRuleEntitlements(getPool(), { listeners: listEntitlementListenersOf(productEntries), siteId: site.id });
     // Reported, not refused: the operator sets what is missing next (`phis secret set`), and the Add-on reads null until then.
     const missingSecrets = wantsEnable && productEntries[addonId]
       ? await findPhisAddonMissingSecrets(getPool(), productEntries[addonId].manifest, [site.key])

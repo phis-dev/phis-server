@@ -10,7 +10,8 @@ import type {
 } from "@phis/contracts/addon";
 import { PhisProductText } from "@phis/contracts/products";
 
-import { schedulePhisAddonEventDelivery } from "./event-trigger.ts";
+import { schedulePhisAddonEventDelivery, schedulePhisGroupRuleAnnouncement } from "./event-trigger.ts";
+import { readPhisInstalledProviders } from "./group-rule-providers.ts";
 import { listProductListenersOf } from "./commerce-listeners.ts";
 import { getPhisAddonInstalledManifest } from "./installed.ts";
 import { isPhisProductId, isPhisProductKey, normalizePhisProductDraft, phisProductSourceLocaleAtSite } from "./product-draft.ts";
@@ -318,9 +319,12 @@ export function buildPhisAddonProductsCapability(input: {
           "state is draft, active or withdrawn; locking is the operator's.",
         );
       }
-      return written(present(await setProductState(getPool(), {
-        siteId, supplier: addonId, key: readKey(key), state, listeners: listPhisProductListeners(),
-      }), siteSourceLocale));
+      const moved = await setProductState(getPool(), {
+        siteId, supplier: addonId, key: readKey(key), state, listeners: listPhisProductListeners(), providers: readPhisInstalledProviders,
+      });
+      // A product back to `active` gave the members of its group rules their entries: their events now.
+      if (state === "active") schedulePhisGroupRuleAnnouncement(siteId);
+      return written(present(moved, siteSourceLocale));
     },
 
     async remove({ key }) {

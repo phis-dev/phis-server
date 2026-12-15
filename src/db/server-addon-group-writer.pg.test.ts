@@ -196,6 +196,7 @@ describe("an Add-on that makes its own groups", () => {
   it("leaves the groups the manifest declares to the Site", async () => {
     // Declared groups are the Site's to fill; a writer below its administrators must not reach them.
     const [declared] = await ensurePhisAddonSiteGroups(getPool(), {
+      providers: () => [],
       addonId: ADDON, siteId: site.id, declared: [{ key: "staff", name: "Staff", kind: 2 }],
     });
     await expect(groups(curator).create({ key: "staff", name: "Renamed", kind: 2 }))

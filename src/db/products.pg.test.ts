@@ -65,7 +65,7 @@ describe.skipIf(!configured)("products", () => {
     registerProduct(pool, { siteId: site.id, supplier, draft: draft(key, rest), listeners: recipients });
 
   const state = (key: string, to: "draft" | "active" | "withdrawn", supplier = SUPPLIER, recipients: readonly string[] = []) =>
-    setProductState(pool, { siteId: site.id, supplier, key, state: to, listeners: recipients });
+    setProductState(pool, { siteId: site.id, supplier, key, state: to, listeners: recipients, providers: () => [] });
 
   const get = (productId: PhisProductId) => readProduct(pool, site.id, productId);
 
@@ -131,7 +131,7 @@ describe.skipIf(!configured)("products", () => {
     expect((await get(id(SUPPLIER, "mine")))!.title).toBe("Title mine");
 
     expect(await state("nothing-of-mine", "active", OTHER)).toBeNull();
-    expect(await setProductState(pool, { siteId: site.id, supplier: OTHER, key: "idem", state: "active", listeners: [] })).toBeNull();
+    expect(await setProductState(pool, { siteId: site.id, supplier: OTHER, key: "idem", state: "active", listeners: [], providers: () => [] })).toBeNull();
     expect(await removeProduct(pool, { siteId: site.id, supplier: OTHER, key: "idem" })).toBe(false);
     expect((await get(id(SUPPLIER, "idem")))!.state).toBe("draft");
   });
@@ -718,7 +718,7 @@ describe.skipIf(!configured)("products", () => {
       await registerProduct(pool, { siteId: lister.id, supplier: SUPPLIER, draft: draft(key, rest), listeners: [] });
       if (to !== "draft") {
         if (rest.publisher) await releaseProduct(pool, { siteId: lister.id, productId: id(SUPPLIER, key), listeners: [] });
-        await setProductState(pool, { siteId: lister.id, supplier: SUPPLIER, key, state: to, listeners: [] });
+        await setProductState(pool, { siteId: lister.id, supplier: SUPPLIER, key, state: to, listeners: [], providers: () => [] });
       }
     };
     await add("l1");
@@ -826,7 +826,7 @@ describe.skipIf(!configured)("products", () => {
     await activatePhiTestAddonForSite(site, supplier);
     await switchSupplier(supplier, true);
     const add = (key: string, to?: "active" | "draft" | "withdrawn") => registerProduct(pool, { siteId: site.id, supplier, draft: draft(key), listeners: [] })
-      .then(() => to ? setProductState(pool, { siteId: site.id, supplier, key, state: to, listeners: [] }) : null);
+      .then(() => to ? setProductState(pool, { siteId: site.id, supplier, key, state: to, listeners: [], providers: () => [] }) : null);
     await add("f-active", "active");
     await add("f-draft", "draft");
     await add("f-operator", "active");
@@ -837,29 +837,29 @@ describe.skipIf(!configured)("products", () => {
     });
     expect((await get(id(supplier, "f-active")))!.flags & F.Supplied).toBe(F.Supplied);
     // Nothing to do while the supplier is on.
-    expect(await reconcileProductSupply(pool, listeners, site.id)).toEqual([]);
+    expect(await reconcileProductSupply(pool, listeners, () => [], site.id)).toEqual([]);
 
     await clearOutbox();
     await switchSupplier(supplier, false);
     expect((await get(id(supplier, "f-active")))!.flags & F.Supplied).toBe(0);
-    const lost = await reconcileProductSupply(pool, listeners, site.id);
+    const lost = await reconcileProductSupply(pool, listeners, () => [], site.id);
     expect(lost).toEqual([{ siteId: site.id, id: id(supplier, "f-active"), to: "withdrawn" }]);
     expect((await get(id(supplier, "f-active")))).toMatchObject({ state: "withdrawn", flags: F.Released });
     expect((await get(id(supplier, "f-draft")))!.state).toBe("draft");
     expect((await outbox()).map((row) => row.payload.productId)).toEqual([id(supplier, "f-active")]);
-    expect(await reconcileProductSupply(pool, listeners, site.id)).toEqual([]);
+    expect(await reconcileProductSupply(pool, listeners, () => [], site.id)).toEqual([]);
     // Product and entry stay.
     const { rows: entries } = await pool.query(`SELECT 1 FROM phis.entitlements WHERE site_id = $1 AND product = $2`, [site.id, id(supplier, "f-active")]);
     expect(entries).toHaveLength(1);
 
     // A globally disabled Add-on is off as well, however the Site asked.
     await pool.query(`UPDATE phis.site_server_addons SET flags = 1 WHERE site_id = $1 AND addon_id = $2`, [site.id, supplier]);
-    expect(await reconcileProductSupply(pool, listeners, site.id)).toEqual([]);
+    expect(await reconcileProductSupply(pool, listeners, () => [], site.id)).toEqual([]);
     expect((await get(id(supplier, "f-active")))!.flags & F.Supplied).toBe(0);
 
     await clearOutbox();
     await switchSupplier(supplier, true);
-    const back = await reconcileProductSupply(pool, listeners, site.id);
+    const back = await reconcileProductSupply(pool, listeners, () => [], site.id);
     expect(back).toEqual([{ siteId: site.id, id: id(supplier, "f-active"), to: "active" }]);
     expect((await get(id(supplier, "f-active")))).toMatchObject({ state: "active", flags: F.Supplied | F.Released });
     // What the operator withdrew stays withdrawn, and a draft stays a draft.
@@ -871,6 +871,7 @@ describe.skipIf(!configured)("products", () => {
   it("registers manifest products as active, reconciles existing ones, and withdraws what a manifest dropped", async () => {
     const supplier = "@pgtest/prod-manifest";
     const sync = (declared: PhisProductDraft[], recipients: readonly string[] = []) => syncManifestProducts(pool, {
+      providers: () => [],
       siteId: site.id, supplier, declared: declared.map((entry) => normalizePhisProductDraft(entry, id(supplier, entry.key))), listeners: recipients,
     });
     const entry = (key: string, rest: Partial<PhisProductDraft> = {}): PhisProductDraft => ({ key, type: "addon", title: `T ${key}`, summary: "S", ...rest });
@@ -903,7 +904,7 @@ describe.skipIf(!configured)("products", () => {
 
     // A product the supplier made at runtime is not the manifest's to withdraw.
     await registerProduct(pool, { siteId: site.id, supplier, draft: draft("runtime"), listeners: [] });
-    await setProductState(pool, { siteId: site.id, supplier, key: "runtime", state: "active", listeners: [] });
+    await setProductState(pool, { siteId: site.id, supplier, key: "runtime", state: "active", listeners: [], providers: () => [] });
     await sync([]);
     expect((await get(id(supplier, "runtime")))!.state).toBe("active");
     expect((await get(id(supplier, "m-new")))!.state).toBe("withdrawn");
@@ -918,6 +919,7 @@ describe.skipIf(!configured)("products", () => {
     await activatePhiTestAddonForSite(site, supplier);
     await switchSupplier(supplier, true);
     const sync = (title: string, recipients: readonly string[] = []) => syncManifestProducts(pool, {
+      providers: () => [],
       siteId: site.id, supplier, listeners: recipients,
       declared: [normalizePhisProductDraft({ key: "shop", type: "addon", title, summary: "S" }, id(supplier, "shop"))],
     });
@@ -960,7 +962,7 @@ describe.skipIf(!configured)("products", () => {
       ["registered", () => registerProduct(pool, { siteId: site.id, supplier, draft: draft("ev", { publisher: "acme" }), listeners })],
       ["changed", () => registerProduct(pool, { siteId: site.id, supplier, draft: draft("ev", { publisher: "acme", title: "New" }), listeners })],
       ["released", () => releaseProduct(pool, { siteId: site.id, productId, listeners })],
-      ["state changed", () => setProductState(pool, { siteId: site.id, supplier, key: "ev", state: "active", listeners })],
+      ["state changed", () => setProductState(pool, { siteId: site.id, supplier, key: "ev", state: "active", listeners, providers: () => [] })],
       ["operator withdrew", () => moveProductsAsOperator(pool, { siteId: site.id, to: "withdrawn", productId, listeners })],
       ["operator locked", () => moveProductsAsOperator(pool, { siteId: site.id, to: "locked", productId, listeners })],
       ["operator unlocked", () => moveProductsAsOperator(pool, { siteId: site.id, to: "unlocked", productId, listeners })],
@@ -974,12 +976,12 @@ describe.skipIf(!configured)("products", () => {
       expect(await count(), label).toBe(expected);
     }
     // Lost and regained supplier.
-    await setProductState(pool, { siteId: site.id, supplier, key: "ev", state: "active", listeners });
+    await setProductState(pool, { siteId: site.id, supplier, key: "ev", state: "active", listeners, providers: () => [] });
     expected += 1;
     await switchSupplier(supplier, false);
-    await reconcileProductSupply(pool, listeners, site.id);
+    await reconcileProductSupply(pool, listeners, () => [], site.id);
     await switchSupplier(supplier, true);
-    await reconcileProductSupply(pool, listeners, site.id);
+    await reconcileProductSupply(pool, listeners, () => [], site.id);
     expect(await count()).toBe(expected + 2);
 
     // Nothing that changed nothing, and nothing for a listener that is not ready.

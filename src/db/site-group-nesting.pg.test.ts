@@ -48,7 +48,7 @@ describe.skipIf(!configured)("nested groups on the database", () => {
 
   const group = (kind: number = PhiSiteGroupKind.Company) => createPhiTestGroup(site, `nest-${++sequence}`, kind);
   const nest = (groupId: number, memberGroupId: number, membershipFlags: 1 | 3 | 7 = Member, providerId = CORE) =>
-    writePhiGroupEdge(pool, { siteId: site.id, groupId, memberGroupId, membershipFlags, providerId });
+    writePhiGroupEdge(pool, { siteId: site.id, groupId, memberGroupId, membershipFlags, providerId, providers: () => [] });
   const refusal = async (promise: Promise<unknown>) => {
     try {
       await promise;
@@ -206,9 +206,9 @@ describe.skipIf(!configured)("nested groups on the database", () => {
     expect(await rows(person, a)).toEqual([]);
     await join(b, person);
     expect(await nested(person, a)).toHaveLength(1);
-    expect(await removePhiGroupEdge(pool, { siteId: site.id, groupId: a, memberGroupId: b, providerId: CORE })).toBe(true);
+    expect(await removePhiGroupEdge(pool, { siteId: site.id, groupId: a, memberGroupId: b, providerId: CORE, providers: () => [] })).toBe(true);
     expect(await rows(person, a)).toEqual([]);
-    expect(await removePhiGroupEdge(pool, { siteId: site.id, groupId: a, memberGroupId: b, providerId: CORE })).toBe(false);
+    expect(await removePhiGroupEdge(pool, { siteId: site.id, groupId: a, memberGroupId: b, providerId: CORE, providers: () => [] })).toBe(false);
   });
 
   it("relays nothing through a retired group, either end, and brings it back on restore", async () => {
@@ -239,6 +239,7 @@ describe.skipIf(!configured)("nested groups on the database", () => {
 
   it("drops what an unavailable Add-on's group relays, however far up a Core group sits", async () => {
     const [made] = await ensurePhisAddonSiteGroups(pool, {
+      providers: () => [],
       addonId: ADDON, siteId: site.id, declared: [{ key: "firm", name: "Firm", kind: PhiSiteGroupKind.Company }],
     });
     const firm = made!.groupId;
@@ -263,6 +264,7 @@ describe.skipIf(!configured)("nested groups on the database", () => {
 
   it("retires and restores an Add-on's group with its relays and moves the revisions it never moved", async () => {
     const [made] = await ensurePhisAddonSiteGroups(pool, {
+      providers: () => [],
       addonId: ADDON, siteId: site.id, declared: [{ key: "firm-retire", name: "Firm", kind: PhiSiteGroupKind.Company }],
     });
     const firm = made!.groupId;
@@ -271,11 +273,12 @@ describe.skipIf(!configured)("nested groups on the database", () => {
     await setLocalSiteGroupMembership({ siteId: site.id, groupId: firm, userId: person, membershipFlags: Member, providerId: ADDON });
     await nest(a, firm);
     const before = await revision(person);
-    expect(await retirePhisAddonSiteGroup(pool, { addonId: ADDON, siteId: site.id, groupId: firm })).toBe(true);
+    expect(await retirePhisAddonSiteGroup(pool, { addonId: ADDON, siteId: site.id, groupId: firm, providers: () => [] })).toBe(true);
     expect(await nested(person, a)).toEqual([]);
     expect(await revision(person)).toBeGreaterThan(before);
     const retired = await revision(person);
     const [restored] = await ensurePhisAddonSiteGroups(pool, {
+      providers: () => [],
       addonId: ADDON, siteId: site.id, declared: [{ key: "firm-retire", name: "Firm", kind: PhiSiteGroupKind.Company }],
     });
     expect(restored!.action).toBe("restored");
@@ -304,6 +307,6 @@ describe.skipIf(!configured)("nested groups on the database", () => {
     const [a, b] = [await group(), await group()];
     await nest(a, b, Member, CORE);
     expect(await refusal(nest(a, b, Author, ADDON))).toBe("nesting_refused");
-    expect(await removePhiGroupEdge(pool, { siteId: site.id, groupId: a, memberGroupId: b, providerId: ADDON })).toBe(false);
+    expect(await removePhiGroupEdge(pool, { siteId: site.id, groupId: a, memberGroupId: b, providerId: ADDON, providers: () => [] })).toBe(false);
   });
 });

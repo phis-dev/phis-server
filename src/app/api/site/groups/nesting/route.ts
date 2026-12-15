@@ -11,6 +11,7 @@ import {
 import { getSiteGroupById } from "@/db/site-groups";
 import { PHI_CORE_GROUP_PROVIDER_ID } from "@/lib/constants/site-groups";
 import { schedulePhisGroupRuleAnnouncement } from "@/lib/addons/event-trigger";
+import { readPhisInstalledProviders } from "@/lib/addons/group-rule-providers";
 import { getPool } from "@/lib/db";
 import {
   requireSiteGroupManagerApiContext,
@@ -141,7 +142,7 @@ export async function PUT(request: NextRequest) {
   try {
     const edge = await writePhiGroupEdge(getPool(), {
       siteId, groupId, memberGroupId, membershipFlags: level,
-      providerId: PHI_CORE_GROUP_PROVIDER_ID, createdByUserId: context.session!.userId,
+      providerId: PHI_CORE_GROUP_PROVIDER_ID, createdByUserId: context.session!.userId, providers: readPhisInstalledProviders,
     });
     schedulePhisGroupRuleAnnouncement(siteId);
     logRuntimeEvent("info", "site.groups.nested", {
@@ -176,7 +177,7 @@ export async function DELETE(request: NextRequest) {
     }, { status: 403 });
   }
   const removed = await removePhiGroupEdge(getPool(), {
-    siteId: context.site!.id, groupId, memberGroupId, providerId: PHI_CORE_GROUP_PROVIDER_ID,
+    siteId: context.site!.id, groupId, memberGroupId, providerId: PHI_CORE_GROUP_PROVIDER_ID, providers: readPhisInstalledProviders,
   });
   if (removed) {
     schedulePhisGroupRuleAnnouncement(context.site!.id);

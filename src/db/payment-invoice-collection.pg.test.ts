@@ -51,7 +51,7 @@ describe("subscriptions collected by invoice", () => {
     await setPhisPaymentProfileEnabled(pool, (await readPhisPaymentProfile(pool, site.id, "sandbox"))!, true);
     subjectId = (await findEntitlementSubject(pool, site.id, subject = await ensureEntitlementSubject(pool, site.id, await createPhiTestUser(site))))!.id;
     await registerProduct(pool, { siteId: site.id, supplier: SUPPLIER, listeners: [], draft: normalizePhisProductDraft({ key: "hosting", type: "service", title: "Hosting", summary: "" }) });
-    await setProductState(pool, { siteId: site.id, supplier: SUPPLIER, key: "hosting", state: "active", listeners: [] });
+    await setProductState(pool, { siteId: site.id, supplier: SUPPLIER, key: "hosting", state: "active", listeners: [], providers: () => [] });
   });
   afterAll(async () => {
     const pool = await requirePhiTestDatabase();

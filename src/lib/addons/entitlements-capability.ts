@@ -17,6 +17,7 @@ import type { PhisProduct, PhisProductId } from "@phis/contracts/addon";
 
 import { PhisEntitlementError } from "./entitlement-error.ts";
 import { schedulePhisAddonEventDelivery, schedulePhisGroupRuleAnnouncement } from "./event-trigger.ts";
+import { readPhisInstalledProviders } from "./group-rule-providers.ts";
 import { listEntitlementListenersOf, listProductListenersOf } from "./commerce-listeners.ts";
 import { getPhisAddonInstalledManifest } from "./installed.ts";
 import { isPhisProductId, splitPhisProductId } from "./product-draft.ts";
@@ -463,7 +464,9 @@ export function buildPhisAddonEntitlementsCapability(input: {
         throw new PhisEntitlementError("not_found", `${addonId} called entitlements.setGroupRule for product "${id}", which this Site does not have.`);
       }
       await requireWritable("setGroupRule", id, found);
-      const result = await setPhisGroupRule(getPool(), { siteId, groupId, product: id, setBy: addonId, setByUserId: null, provider: addonId });
+      const result = await setPhisGroupRule(getPool(), {
+        siteId, groupId, product: id, setBy: addonId, setByUserId: null, provider: addonId, providers: readPhisInstalledProviders,
+      });
       if (typeof result === "string") throw groupRuleRefusal("setGroupRule", result, groupId, id);
       if (result.created) schedulePhisGroupRuleAnnouncement(siteId);
       return asGroupRule(result.rule);

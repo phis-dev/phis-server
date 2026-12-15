@@ -49,7 +49,7 @@ describe.skipIf(!configured)("delivery claims and replaced entries", () => {
     seq += 1;
     const key = `p${seq}`;
     await registerProduct(pool, { siteId: site.id, supplier: SUPPLIER, listeners: [], draft: normalizePhisProductDraft({ key, type: "licence", title: key, summary: "" }) });
-    await setProductState(pool, { siteId: site.id, supplier: SUPPLIER, key, state: "active", listeners: [] });
+    await setProductState(pool, { siteId: site.id, supplier: SUPPLIER, key, state: "active", listeners: [], providers: () => [] });
     return `${SUPPLIER}:${key}` as PhisProductId;
   }
   const grant = async (id: PhisProductId, reference = `order-${(seq += 1)}`, replaces: { product: PhisProductId; reference: string } | null = null) =>

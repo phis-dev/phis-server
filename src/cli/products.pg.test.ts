@@ -50,7 +50,7 @@ describe.skipIf(!configured)("phis product and phis entitlement", () => {
       siteId: site.id, supplier: SUPPLIER, listeners: [],
       draft: normalizePhisProductDraft({ key, type: "licence", title: `Title ${key}`, summary: "S", publisher: rest.publisher, flags: rest.counted ? PhisProductFlag.Counted : 0 }),
     });
-    if (rest.active) await setProductState(pool, { siteId: site.id, supplier: SUPPLIER, key, state: "active", listeners: [] });
+    if (rest.active) await setProductState(pool, { siteId: site.id, supplier: SUPPLIER, key, state: "active", listeners: [], providers: () => [] });
   }
 
   async function outbox(event: string) {
@@ -141,7 +141,7 @@ describe.skipIf(!configured)("phis product and phis entitlement", () => {
     await make("d", { active: true });
     await make("e", { publisher: "pub-e" });
     await product(["release"], { product: id("e") });
-    await setProductState(pool, { siteId: site.id, supplier: SUPPLIER, key: "e", state: "active", listeners: [] });
+    await setProductState(pool, { siteId: site.id, supplier: SUPPLIER, key: "e", state: "active", listeners: [], providers: () => [] });
 
     const one = await product(["withdraw"], { product: id("d") });
     expect(one.lines[0]).toBe(`Withdrew ${id("d")} (was active).`);
@@ -273,6 +273,7 @@ describe.skipIf(!configured)("phis product and phis entitlement", () => {
 
     await pool.query(`DELETE FROM phis.addon_event_outbox WHERE site_id = $1`, [site.id]);
     const first = await syncAddonProductsAtSite(pool, {
+      providers: () => [],
       addonId: supplier, siteId: site.id, entries, sourceLocale: "en", configRoot: process.cwd(),
       declared: [{ key: "pass", type: "addon", title: "Pass", summary: "S" }, { key: "plan", type: "plan", title: "Plan", summary: "S", flags: PhisProductFlag.Free }],
     });
@@ -283,14 +284,14 @@ describe.skipIf(!configured)("phis product and phis entitlement", () => {
 
     // Switched off: withdrawn; switched on: back, and nothing else is registered twice.
     await pool.query(`UPDATE phis.site_server_addons SET flags = 0 WHERE site_id = $1 AND addon_id = $2`, [site.id, supplier]);
-    const lost = await reconcileProductSupplyAfterChange(pool, entries, site.id);
+    const lost = await reconcileProductSupplyAfterChange(pool, entries, () => [], site.id);
     // The Site-wide run also catches the other test supplier, which is off.
     expect(lost.filter((change) => change.id.startsWith(`${supplier}:`)).map((change) => change.to)).toEqual(["withdrawn", "withdrawn"]);
     expect((await product(["list"], { supplier, state: "withdrawn" })).lines.every((line) => line.includes("supplier off"))).toBe(true);
     await pool.query(`UPDATE phis.site_server_addons SET flags = 1 WHERE site_id = $1 AND addon_id = $2`, [site.id, supplier]);
-    const again = await syncAddonProductsAtSite(pool, { addonId: supplier, siteId: site.id, entries, sourceLocale: "en", configRoot: process.cwd(), declared: [{ key: "pass", type: "addon", title: "Pass", summary: "S" }] });
+    const again = await syncAddonProductsAtSite(pool, { addonId: supplier, siteId: site.id, entries, sourceLocale: "en", configRoot: process.cwd(), declared: [{ key: "pass", type: "addon", title: "Pass", summary: "S" }], providers: () => [] });
     expect(Object.fromEntries(again.map((a) => [a.key, a.action]))).toEqual({ pass: "unchanged", plan: "withdrawn" });
-    const back = await reconcileProductSupplyAfterChange(pool, entries, site.id);
+    const back = await reconcileProductSupplyAfterChange(pool, entries, () => [], site.id);
     expect(back.filter((change) => change.id.startsWith(`${supplier}:`))).toEqual([{ siteId: site.id, id: `${supplier}:pass`, to: "active" }]);
   });
 });

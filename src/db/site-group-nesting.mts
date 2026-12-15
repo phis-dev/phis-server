@@ -3,7 +3,7 @@ import type { Pool, PoolClient } from "pg";
 import { PhiSiteGroupKind } from "@phis/contracts/site-groups";
 
 import { withPoolTransaction } from "../lib/db-transaction.ts";
-import { syncPhisGroupRuleEntitlements } from "./entitlement-group-rule-sync.mts";
+import { syncPhisGroupRuleEntitlements, type PhisInstalledProviders } from "./entitlement-group-rule-sync.mts";
 import { bumpPhiAuthorizationRevision } from "./ladder-grants.mts";
 import { lockPhiGroupNesting } from "./site-group-nesting-lock.mts";
 
@@ -151,13 +151,14 @@ export async function listPhiNestingReachUserIds(db: Queryable, siteId: number, 
  * The people's Site memberships are locked first, in id order, so two writes for one person serialize and
  * the revision bump follows the write that made the change. `bump` moves the authorization revision of
  * everybody whose rows changed (default); a caller that compares claims itself and bumps with `sessions`
- * passes false. The entries group rules give these people follow last (`syncPhisGroupRuleEntitlements`).
+ * passes false. The entries group rules give these people follow last (`syncPhisGroupRuleEntitlements`, which
+ * reads the installed `providers` where the Site has rules).
  */
 export async function recomputePhiNestedMemberships(
   db: Queryable,
   siteId: number,
   userIds: readonly number[],
-  options?: { bump?: boolean },
+  options: { bump?: boolean; providers: PhisInstalledProviders },
 ): Promise<number[]> {
   if (userIds.length === 0) return [];
   const ids = [...new Set(userIds)].sort((left, right) => left - right);
@@ -230,7 +231,7 @@ export async function recomputePhiNestedMemberships(
     [siteId, ids, PHI_NESTED_CONNECTION_KEY, PHI_GROUP_NESTING_MAX_DEPTH],
   );
   const changed = rows.map((row) => row.user_id).sort((left, right) => left - right);
-  if (options?.bump !== false) {
+  if (options.bump !== false) {
     // No Team gains anything through an edge (a Team is never A), so no Core role moves: no `sessions`.
     await bumpPhiAuthorizationRevision(db, { siteId, userIds: changed });
   }
@@ -240,7 +241,7 @@ export async function recomputePhiNestedMemberships(
    * now stand. Their direct rows too, so a person who joined or left directly is judged as well as one whose
    * derived rows moved.
    */
-  await syncPhisGroupRuleEntitlements(db, siteId, { userIds: ids });
+  await syncPhisGroupRuleEntitlements(db, siteId, { userIds: ids }, options.providers);
   return changed;
 }
 
@@ -254,13 +255,13 @@ export async function refreshPhiNestingForGroups(
   db: Queryable,
   siteId: number,
   groupIds: readonly number[],
-  options?: { bumpAll?: boolean },
+  options: { bumpAll?: boolean; providers: PhisInstalledProviders },
 ) {
   if (groupIds.length === 0) return [];
   await lockPhiGroupNesting(db, siteId, "shared");
   const reach = await listPhiNestingReachUserIds(db, siteId, groupIds);
-  const changed = await recomputePhiNestedMemberships(db, siteId, reach, { bump: options?.bumpAll !== true });
-  if (options?.bumpAll === true) await bumpPhiAuthorizationRevision(db, { siteId, userIds: reach });
+  const changed = await recomputePhiNestedMemberships(db, siteId, reach, { bump: options.bumpAll !== true, providers: options.providers });
+  if (options.bumpAll === true) await bumpPhiAuthorizationRevision(db, { siteId, userIds: reach });
   return changed;
 }
 
@@ -303,6 +304,7 @@ export async function writePhiGroupEdge(db: Queryable, input: {
   membershipFlags: PhiGroupEdgeFlags;
   providerId: string;
   createdByUserId?: number | null;
+  providers: PhisInstalledProviders;
 }): Promise<PhiGroupEdgeRecord> {
   if (readPhiGroupEdgeFlags(input.membershipFlags) === null) {
     throw new PhiGroupNestingError("nesting_refused", "An edge carries Member, Author or Editor, never Manager.");
@@ -372,6 +374,7 @@ export async function writePhiGroupEdge(db: Queryable, input: {
     }
     await recomputePhiNestedMemberships(
       client, input.siteId, await listPhiNestingReachUserIds(client, input.siteId, [input.memberGroupId]),
+      { providers: input.providers },
     );
     return mapEdge(rows[0]);
   });
@@ -403,6 +406,7 @@ export async function removePhiGroupEdge(db: Queryable, input: {
   groupId: number;
   memberGroupId: number;
   providerId: string;
+  providers: PhisInstalledProviders;
 }) {
   return withPhiNestingTransaction(db, async (client) => {
     await lockPhiGroupNesting(client, input.siteId, "exclusive");
@@ -414,6 +418,7 @@ export async function removePhiGroupEdge(db: Queryable, input: {
     if (!rowCount) return false;
     await recomputePhiNestedMemberships(
       client, input.siteId, await listPhiNestingReachUserIds(client, input.siteId, [input.memberGroupId]),
+      { providers: input.providers },
     );
     return true;
   });

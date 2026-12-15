@@ -2,6 +2,7 @@ import type { Pool, PoolClient } from "pg";
 
 import { phiSiteGroupInitialFlags } from "../lib/constants/site-groups.ts";
 import type { PhisAddonGroupDescriptor } from "../lib/addons/contract.ts";
+import type { PhisInstalledProviders } from "./entitlement-group-rule-sync.mts";
 import { refreshPhiNestingForGroups, withPhiNestingTransaction } from "./site-group-nesting.mts";
 
 /**
@@ -28,7 +29,7 @@ export type PhisAddonGroupAction = {
 
 export async function ensurePhisAddonSiteGroups(
   db: Queryable,
-  input: { addonId: string; siteId: number; declared: PhisAddonGroupDescriptor[] },
+  input: { addonId: string; siteId: number; declared: PhisAddonGroupDescriptor[]; providers: PhisInstalledProviders },
 ): Promise<PhisAddonGroupAction[]> {
   /*
    * One transaction, because a group that comes back from retirement relays its members through its edges
@@ -38,7 +39,7 @@ export async function ensurePhisAddonSiteGroups(
   return withPhiNestingTransaction(db, async (client) => {
     const actions = await upsertPhisAddonSiteGroups(client, input);
     const restored = actions.filter((action) => action.action === "restored").map((action) => action.groupId);
-    await refreshPhiNestingForGroups(client, input.siteId, restored, { bumpAll: true });
+    await refreshPhiNestingForGroups(client, input.siteId, restored, { bumpAll: true, providers: input.providers });
     return actions;
   });
 }
@@ -97,12 +98,15 @@ async function upsertPhisAddonSiteGroups(
  */
 export async function createPhisAddonSiteGroup(
   db: Queryable,
-  input: { addonId: string; siteId: number; key: string; name: string; kind: PhisAddonGroupDescriptor["kind"] },
+  input: {
+    addonId: string; siteId: number; key: string; name: string; kind: PhisAddonGroupDescriptor["kind"]; providers: PhisInstalledProviders;
+  },
 ) {
   const [action] = await ensurePhisAddonSiteGroups(db, {
     addonId: input.addonId,
     siteId: input.siteId,
     declared: [{ key: input.key, name: input.name, kind: input.kind }],
+    providers: input.providers,
   });
   return action!;
 }
@@ -116,7 +120,7 @@ export async function createPhisAddonSiteGroup(
  */
 export async function retirePhisAddonSiteGroup(
   db: Queryable,
-  input: { addonId: string; siteId: number; groupId: number },
+  input: { addonId: string; siteId: number; groupId: number; providers: PhisInstalledProviders },
 ) {
   return withPhiNestingTransaction(db, async (client) => {
     const { rows } = await client.query<{ id: number }>(
@@ -125,7 +129,7 @@ export async function retirePhisAddonSiteGroup(
        RETURNING id`,
       [input.addonId, input.siteId, input.groupId],
     );
-    await refreshPhiNestingForGroups(client, input.siteId, rows.map((row) => row.id), { bumpAll: true });
+    await refreshPhiNestingForGroups(client, input.siteId, rows.map((row) => row.id), { bumpAll: true, providers: input.providers });
     return rows.length > 0;
   });
 }
@@ -146,14 +150,16 @@ export async function readPhisAddonSiteGroupKey(
 
 export async function retirePhisAddonSiteGroups(
   db: Queryable,
-  input: { addonId: string; siteId?: number },
+  input: { addonId: string; siteId?: number; providers: PhisInstalledProviders },
 ): Promise<PhisAddonGroupAction[]> {
   // As one group: the members' derived rows and revisions move with the retirement.
   return withPhiNestingTransaction(db, async (client) => {
     const actions = await retireAllPhisAddonSiteGroups(client, input);
     const bySite = new Map<number, number[]>();
     for (const action of actions) bySite.set(action.siteId, [...bySite.get(action.siteId) ?? [], action.groupId]);
-    for (const [siteId, groupIds] of bySite) await refreshPhiNestingForGroups(client, siteId, groupIds, { bumpAll: true });
+    for (const [siteId, groupIds] of bySite) {
+      await refreshPhiNestingForGroups(client, siteId, groupIds, { bumpAll: true, providers: input.providers });
+    }
     return actions.map(({ key, groupId, action }) => ({ key, groupId, action }));
   });
 }

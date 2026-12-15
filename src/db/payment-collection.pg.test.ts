@@ -231,7 +231,7 @@ describe("subscriptions collected by request, changed, and what payments settled
       const pool = await requirePhiTestDatabase();
       // An entry bound to the subscription, as a Shop writes one.
       await registerProduct(pool, { siteId: site.id, supplier: SUPPLIER, listeners: [], draft: normalizePhisProductDraft({ key: `plan-${id.slice(0, 8)}`, type: "plan", title: "Plan", summary: "" }) });
-      await setProductState(pool, { siteId: site.id, supplier: SUPPLIER, key: `plan-${id.slice(0, 8)}`, state: "active", listeners: [] });
+      await setProductState(pool, { siteId: site.id, supplier: SUPPLIER, key: `plan-${id.slice(0, 8)}`, state: "active", listeners: [], providers: () => [] });
       const product = `${SUPPLIER}:plan-${id.slice(0, 8)}` as PhisProductId;
       const subjectId = (await findEntitlementSubject(pool, site.id, await ensureEntitlementSubject(pool, site.id, await createPhiTestUser(site))))!.id;
       await grantEntitlement(pool, { siteId: site.id, subjectId, product, source: CONSUMER, reference: subscription.reference, startsAt: null, endsAt: null, quantity: null,

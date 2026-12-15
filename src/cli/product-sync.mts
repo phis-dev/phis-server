@@ -8,6 +8,7 @@ import {
   type ManifestProductAction,
   type ProductSupplyChange,
 } from "../db/products.mts";
+import type { PhisInstalledProviders } from "../db/entitlement-group-rule-sync.mts";
 import { listProductListenersOf, type PhisInstalledManifestEntries } from "../lib/addons/commerce-listeners.ts";
 import { normalizePhisProductDraft, phisProductSourceLocaleAtSite } from "../lib/addons/product-draft.ts";
 import { readMergedPhiConfigSync, resolvePhiSiteSourceLocale } from "../lib/config-files-cli.ts";
@@ -37,10 +38,14 @@ export async function syncAddonProductsAtSite(
     entries: PhisInstalledManifestEntries;
     /** Where the configuration naming the Site's source language lives. */
     configRoot: string;
+    /** A product created `active` gives the members of group rules left on its id (`cliInstalledProviders`). */
+    providers: PhisInstalledProviders;
   },
 ): Promise<ManifestProductAction[]> {
   if (input.declared.length === 0) {
-    return syncManifestProducts(pool, { siteId: input.siteId, supplier: input.addonId, declared: [], listeners: listProductListenersOf(input.entries) });
+    return syncManifestProducts(pool, {
+      siteId: input.siteId, supplier: input.addonId, declared: [], listeners: listProductListenersOf(input.entries), providers: input.providers,
+    });
   }
   if (!input.sourceLocale) throw new Error(`${input.addonId} declares products and no sourceLocale; its manifest is not valid.`);
   const { rows } = await pool.query<{ key: string }>(`SELECT key FROM phis.sites WHERE id = $1`, [input.siteId]);
@@ -54,14 +59,19 @@ export async function syncAddonProductsAtSite(
       return { ...draft, sourceLocale: phisProductSourceLocaleAtSite(draft.sourceLocale, siteSourceLocale) };
     }),
     listeners: listProductListenersOf(input.entries),
+    providers: input.providers,
   });
 }
 
-/** Withdraws the products whose supplier is off and restores those whose supplier is back. */
+/**
+ * Withdraws the products whose supplier is off and restores those whose supplier is back; a restored product
+ * gives the members of its group rules their entries (`providers`).
+ */
 export async function reconcileProductSupplyAfterChange(
   pool: Pool,
   entries: PhisInstalledManifestEntries,
+  providers: PhisInstalledProviders,
   siteId?: number,
 ): Promise<ProductSupplyChange[]> {
-  return reconcileProductSupply(pool, listProductListenersOf(entries), siteId);
+  return reconcileProductSupply(pool, listProductListenersOf(entries), providers, siteId);
 }

@@ -5,11 +5,15 @@ import type { PhisProductId } from "@phis/contracts/products";
 
 import { withPoolTransaction } from "../lib/db-transaction.ts";
 import { splitPhisProductId } from "../lib/addons/product-draft.ts";
-import { enqueueEntitlementChanged } from "./entitlements.mts";
+import { PHI_SITE_SERVER_ADDON_FLAG_REQUESTED_ENABLED } from "../lib/constants/server-addons.ts";
 import {
   PHIS_GROUP_RULE_REFERENCE_PREFIX,
   PhisEntitlementOriginFlag,
+  describePhisInstalledProviders,
+  findPhisGroupRuleDrift,
   syncPhisGroupRuleEntitlements,
+  type PhisInstalledProvider,
+  type PhisInstalledProviders,
 } from "./entitlement-group-rule-sync.mts";
 import { lockPhiGroupNesting } from "./site-group-nesting-lock.mts";
 
@@ -27,9 +31,15 @@ import { lockPhiGroupNesting } from "./site-group-nesting-lock.mts";
  * membership, an edge or a retirement ends in `recomputePhiNestedMemberships`, which hands its people here
  * (`syncPhisGroupRuleEntitlements`). Joining gives the entry (or takes a revoked one back into force), leaving
  * revokes it and nothing else the subject holds. A rule set on a group that has members gives each of them an
- * entry in the rule's own transaction, one statement for all; removing it revokes what it gave. A membership
- * that runs out (`valid_until`) or ends with the person's Site membership changes no row on the write path;
- * the job `entitlements.expire` finds those entries and revokes them (`revokeLapsedPhisGroupRuleEntitlements`).
+ * entry in the rule's own transaction, one statement for all; removing it revokes what it gave. A product
+ * that moves to `active` (`products.mts`: a supplier's move, its supplier back on, a declared product
+ * registered) gives the members of the rules on it what they are due, in the move's transaction. A member
+ * counts as the authorization projection counts them (`projectPhiEffectiveGroupClaims`): only while the
+ * group's provider and the row's source provider are available on the Site. What changes without a write --
+ * a membership that runs out (`valid_until`), one that ends with the person's Site membership, a provider
+ * that stops or starts being available -- and what a write could not give, the job `entitlements.expire`
+ * settles (`reconcilePhisGroupRuleEntitlements`): it revokes what is no longer due and gives what is due
+ * and missing.
  *
  * Each change marks the entry's `entitlement.changed` owed (origin flag `EventOwed`). The listeners are read
  * from the installed manifests, which the database layer does not have and the CLI reads from disk, so the
@@ -37,8 +47,8 @@ import { lockPhiGroupNesting } from "./site-group-nesting-lock.mts";
  * the write where the server made it, and by `entitlements.expire` for whatever is still owed.
  *
  * Every write takes the Site's nesting lock (`site-group-nesting-lock.mts`): shared on the membership paths,
- * which hold it already, exclusive for a rule's set and removal, so a rule never misses a member who joins
- * while it is written.
+ * which hold it already, exclusive for a rule's set and removal and for a product's move to `active`, so a
+ * rule never misses a member who joins while it is written.
  *
  * Plain `.mts` with the queryable passed in, as the nesting is: the CLI retires and restores an Add-on's groups
  * and sets rules for staff, and has to give and take as the server does.
@@ -46,12 +56,19 @@ import { lockPhiGroupNesting } from "./site-group-nesting-lock.mts";
 
 type Queryable = Pick<Pool | PoolClient, "query">;
 
-export { PHIS_GROUP_RULE_REFERENCE_PREFIX, PhisEntitlementOriginFlag, syncPhisGroupRuleEntitlements };
+export {
+  PHIS_GROUP_RULE_REFERENCE_PREFIX,
+  PhisEntitlementOriginFlag,
+  describePhisInstalledProviders,
+  syncPhisGroupRuleEntitlements,
+  type PhisInstalledProvider,
+  type PhisInstalledProviders,
+};
 
 /** How many entries' events one batch of `announcePhisGroupRuleEntitlements` writes. */
 const ANNOUNCE_BATCH = 500;
-/** How many people one run of `revokeLapsedPhisGroupRuleEntitlements` judges. */
-const LAPSED_BATCH = 500;
+/** How many people one run of `reconcilePhisGroupRuleEntitlements` judges. */
+const DRIFT_BATCH = 500;
 
 /** A rule as Core keeps it: the contract's fields, the Site, and the person staff acted as (null: an Add-on, the shell). */
 export type PhisStoredGroupRule = PhisEntitlementGroupRule & { siteId: number; setByUserId: number | null };
@@ -121,6 +138,7 @@ export async function setPhisGroupRule(pool: Pool, input: {
   setByUserId: number | null;
   /** The group has to be this provider's (an Add-on's own); absent for staff, who set rules on any group. */
   provider?: string | null;
+  providers: PhisInstalledProviders;
 }): Promise<{ rule: PhisStoredGroupRule; created: boolean } | PhisGroupRuleRefusal> {
   return withPoolTransaction(pool, async (client) => {
     await lockPhiGroupNesting(client, input.siteId, "exclusive");
@@ -151,7 +169,7 @@ export async function setPhisGroupRule(pool: Pool, input: {
       [input.siteId, input.groupId, input.product, input.setBy, input.setByUserId],
     );
     const rule = mapRule(rows[0]!);
-    await syncPhisGroupRuleEntitlements(client, input.siteId, { ruleIds: [rule.id] });
+    await syncPhisGroupRuleEntitlements(client, input.siteId, { ruleIds: [rule.id] }, input.providers);
     return { rule, created: true };
   });
 }
@@ -203,10 +221,12 @@ export async function removePhisGroupRule(pool: Pool, input: {
 
 /**
  * Writes the owed `entitlement.changed` of group rules' entries to the outbox, for one Site or every one, in
- * batches of `ANNOUNCE_BATCH`, each batch with its marks in one transaction -- an event is written or still
- * owed, never lost. Rows another transaction holds are left to the next call. `listeners` is the caller's
- * reading of the installed manifests; `entitlement.changed` reaches the parts of a bundle as every entry's
- * does. Answers the Sites that now have something to deliver.
+ * batches of `ANNOUNCE_BATCH`, each batch one statement that clears its marks and writes its events together
+ * -- an event is written or still owed, never lost. Rows another transaction holds are left to the next call.
+ * `listeners` is the caller's reading of the installed manifests; the events are those `enqueueEntitlementChanged`
+ * writes -- per subject and product, the parts of a bundle reached too, for the listeners asked for and
+ * configured on the Site -- for every subject of the batch at once. Answers the Sites that now have
+ * something to deliver.
  */
 export async function announcePhisGroupRuleEntitlements(pool: Pool, input: {
   listeners: readonly string[];
@@ -216,71 +236,70 @@ export async function announcePhisGroupRuleEntitlements(pool: Pool, input: {
 }): Promise<number[]> {
   const sites = new Set<number>();
   for (let batch = 0; input.maxBatches === undefined || batch < input.maxBatches; batch += 1) {
-    const written = await withPoolTransaction(pool, async (client) => {
-      const { rows } = await client.query<{ site_id: number; subject: string; product: string }>(
-        `WITH owed AS (
-           SELECT o.entitlement_id FROM phis.entitlement_group_origins o
-           WHERE (o.flags & ${PhisEntitlementOriginFlag.EventOwed}) <> 0 AND ($1::smallint IS NULL OR o.site_id = $1)
-           ORDER BY o.entitlement_id
-           LIMIT ${ANNOUNCE_BATCH}
-           FOR UPDATE SKIP LOCKED
-         ),
-         cleared AS (
-           UPDATE phis.entitlement_group_origins o
-           SET flags = o.flags & ~${PhisEntitlementOriginFlag.EventOwed}
-           FROM owed WHERE o.entitlement_id = owed.entitlement_id
-           RETURNING o.entitlement_id, o.site_id
-         )
-         SELECT c.site_id, s.reference AS subject, e.product
+    const { rows } = await pool.query<{ cleared: number; sites: number[] }>(
+      `WITH RECURSIVE owed AS (
+         SELECT o.entitlement_id FROM phis.entitlement_group_origins o
+         WHERE (o.flags & ${PhisEntitlementOriginFlag.EventOwed}) <> 0 AND ($1::smallint IS NULL OR o.site_id = $1)
+         ORDER BY o.entitlement_id
+         LIMIT ${ANNOUNCE_BATCH}
+         FOR UPDATE SKIP LOCKED
+       ),
+       cleared AS (
+         UPDATE phis.entitlement_group_origins o
+         SET flags = o.flags & ~${PhisEntitlementOriginFlag.EventOwed}
+         FROM owed WHERE o.entitlement_id = owed.entitlement_id
+         RETURNING o.entitlement_id, o.site_id
+       ),
+       announced AS (
+         SELECT DISTINCT c.site_id, s.reference::text AS subject, e.product::text AS product
          FROM cleared c
          JOIN phis.entitlements e ON e.id = c.entitlement_id
          JOIN phis.entitlement_subjects s ON s.id = e.subject_id
-         ORDER BY c.entitlement_id`,
-        [input.siteId ?? null],
-      );
-      const bySubject = new Map<string, { siteId: number; subject: string; products: Set<string> }>();
-      for (const row of rows) {
-        const key = `${row.site_id}|${row.subject}`;
-        const entry = bySubject.get(key) ?? { siteId: row.site_id, subject: row.subject, products: new Set<string>() };
-        entry.products.add(row.product);
-        bySubject.set(key, entry);
-      }
-      for (const entry of bySubject.values()) {
-        await enqueueEntitlementChanged(client, {
-          siteId: entry.siteId, recipients: input.listeners, subject: entry.subject, products: [...entry.products],
-        });
-        sites.add(entry.siteId);
-      }
-      return rows.length;
-    });
-    if (written < ANNOUNCE_BATCH) break;
+       ),
+       reach(site_id, subject, product) AS (
+         SELECT site_id, subject, product FROM announced
+         UNION
+         SELECT r.site_id, r.subject, part.product::text
+         FROM reach r
+         JOIN phis.products b ON b.site_id = r.site_id
+           AND b.supplier_addon_id = regexp_replace(r.product, ':[^:]+$', '') AND b.key = substring(r.product from '[^:]+$')
+         CROSS JOIN LATERAL unnest(b.parts) AS part(product)
+       ),
+       written AS (
+         INSERT INTO phis.addon_event_outbox (site_id, addon_id, event, subject_kind, payload)
+         SELECT r.site_id, installed.addon_id, 'entitlement.changed', 'entitlement',
+                jsonb_build_object('subject', r.subject, 'product', r.product)
+         FROM reach r
+         JOIN phis.site_server_addons installed ON installed.site_id = r.site_id
+         WHERE installed.addon_id = ANY($2::text[])
+           AND (installed.flags & ${PHI_SITE_SERVER_ADDON_FLAG_REQUESTED_ENABLED}) <> 0
+           AND installed.configuration_status = 'ready'
+         ORDER BY r.site_id, r.subject,
+           EXISTS (SELECT 1 FROM announced a WHERE a.site_id = r.site_id AND a.subject = r.subject AND a.product = r.product) DESC,
+           r.product COLLATE "C", installed.addon_id
+         RETURNING 1
+       )
+       SELECT (SELECT COUNT(*) FROM cleared)::int AS cleared,
+              ARRAY(SELECT DISTINCT site_id FROM cleared ORDER BY site_id)::int[] AS sites`,
+      [input.siteId ?? null, input.listeners],
+    );
+    const written = rows[0]!;
+    for (const siteId of written.sites) sites.add(siteId);
+    if (written.cleared < ANNOUNCE_BATCH) break;
   }
   return [...sites];
 }
 
 /**
- * Revokes the entries of group rules whose subject is no longer due them although no write said so: the
- * membership ran out (`valid_until`), or the person left the Site and their membership rows went with it. At
- * most `LAPSED_BATCH` people a run, each Site under its nesting lock (shared) and the people's Site memberships
- * locked as the recompute locks them, then judged by `syncPhisGroupRuleEntitlements` -- which also gives what
- * is due, so a person in the group by another row keeps the entry. Answers how many entries changed.
+ * Settles the entries of group rules that no write settled (`findPhisGroupRuleDrift`): revokes what is no
+ * longer due -- the membership ran out, the person left the Site with their rows, a provider is no longer
+ * available -- and gives what is due and missing -- joined while the product was not `active`, a provider
+ * available again. At most `DRIFT_BATCH` people a run, each Site under its nesting lock (shared) and the
+ * people's Site memberships locked as the recompute locks them, then judged by `syncPhisGroupRuleEntitlements`.
+ * Answers how many entries changed.
  */
-export async function revokeLapsedPhisGroupRuleEntitlements(pool: Pool): Promise<number> {
-  const { rows } = await pool.query<{ site_id: number; user_id: number }>(
-    `SELECT DISTINCT o.site_id, s.user_id
-     FROM phis.entitlement_group_origins o
-     JOIN phis.entitlements e ON e.id = o.entitlement_id AND (e.flags & ${PhisEntitlementFlag.Revoked}) = 0
-     JOIN phis.entitlement_subjects s ON s.id = o.subject_id
-     JOIN phis.entitlement_group_rules r ON r.id = o.rule_id
-     WHERE NOT EXISTS (
-       SELECT 1 FROM phis.site_group_members m
-       JOIN phis.site_groups g ON g.id = m.group_id AND g.site_id = m.site_id AND g.retired_at IS NULL
-       WHERE m.site_id = o.site_id AND m.group_id = r.group_id AND m.user_id = s.user_id
-         AND (m.valid_until IS NULL OR m.valid_until > NOW())
-     )
-     ORDER BY o.site_id, s.user_id
-     LIMIT ${LAPSED_BATCH}`,
-  );
+export async function reconcilePhisGroupRuleEntitlements(pool: Pool, providers: PhisInstalledProviders): Promise<number> {
+  const rows = await findPhisGroupRuleDrift(pool, providers, DRIFT_BATCH);
   const bySite = new Map<number, number[]>();
   for (const row of rows) bySite.set(row.site_id, [...bySite.get(row.site_id) ?? [], row.user_id]);
   let changed = 0;
@@ -292,7 +311,7 @@ export async function revokeLapsedPhisGroupRuleEntitlements(pool: Pool): Promise
          WHERE site_id = $1 AND user_id = ANY($2::int[]) ORDER BY user_id FOR UPDATE`,
         [siteId, userIds],
       );
-      return syncPhisGroupRuleEntitlements(client, siteId, { userIds });
+      return syncPhisGroupRuleEntitlements(client, siteId, { userIds }, providers);
     });
   }
   return changed;

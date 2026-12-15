@@ -16,6 +16,7 @@ import {
 } from "@/db/site-group-nesting.mts";
 import { getPool, withTransaction, withTransactionOn } from "@/lib/db";
 import { schedulePhisGroupRuleAnnouncement } from "@/lib/addons/event-trigger";
+import { readPhisInstalledProviders } from "@/lib/addons/group-rule-providers";
 import {
   PHI_CORE_GROUP_PROVIDER_ID,
   PhiGroupMembershipFlags,
@@ -609,7 +610,7 @@ export async function setLocalSiteGroupMembership(input: {
       );
     }
     // What the person's groups relay through edges follows; the claim comparison below bumps for both.
-    await recomputePhiNestedMemberships(client, input.siteId, [input.userId], { bump: false });
+    await recomputePhiNestedMemberships(client, input.siteId, [input.userId], { bump: false, providers: readPhisInstalledProviders });
     const after = await readEffectiveGroupFlagsWithDb(client, input.siteId, input.userId);
     if (JSON.stringify(before) !== JSON.stringify(after)) {
       // A Team's Core roles come and go with its membership, and a factor policy scoped to them may reach
@@ -644,7 +645,7 @@ export async function removeLocalSiteGroupMembership(input: {
       ],
     );
     // Rows the person holds in this group through an edge stay: they follow the member group, not this write.
-    await recomputePhiNestedMemberships(client, input.siteId, [input.userId], { bump: false });
+    await recomputePhiNestedMemberships(client, input.siteId, [input.userId], { bump: false, providers: readPhisInstalledProviders });
     const after = await readEffectiveGroupFlagsWithDb(client, input.siteId, input.userId);
     if (JSON.stringify(before) !== JSON.stringify(after)) {
       // A Team's Core roles come and go with its membership, and a factor policy scoped to them may reach
@@ -700,7 +701,7 @@ export async function setSiteGroupRetirement(input: {
      * A retired group relays nothing and takes nothing relayed, and one put back in service does both again:
      * the derived rows of everybody it reaches are rewritten, and whoever's changed is bumped.
      */
-    await refreshPhiNestingForGroups(client, input.siteId, [input.groupId]);
+    await refreshPhiNestingForGroups(client, input.siteId, [input.groupId], { providers: readPhisInstalledProviders });
     return mapGroup(rows[0]!);
   });
   if (changed) schedulePhisGroupRuleAnnouncement(input.siteId);

@@ -16,7 +16,10 @@ const state = vi.hoisted(() => ({
   external: vi.fn(async (input: { locale: string; msgs: string[] }) => input.msgs.map((msg) => `${input.locale.toUpperCase()} ${msg}`)),
 }));
 vi.mock("./installed.ts", () => ({ getPhisAddonInstalledManifest: () => state.installed }));
-vi.mock("./event-trigger.ts", () => ({ schedulePhisAddonEventDelivery: (...args: unknown[]) => state.deliver(...args) }));
+vi.mock("./event-trigger.ts", () => ({
+  schedulePhisAddonEventDelivery: (...args: unknown[]) => state.deliver(...args),
+  schedulePhisGroupRuleAnnouncement: () => {},
+}));
 vi.mock("@/lib/db", () => ({ getPool: () => ({}) }));
 vi.mock("@/lib/config", () => ({ getPhisConfigSync: () => ({ sites: { overrides: { acme: { sourceLocale: "en" } } } }) }));
 vi.mock("@/lib/translations", () => ({

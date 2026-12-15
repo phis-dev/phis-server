@@ -46,6 +46,9 @@ import {
   type PhisAddonConfigurationState,
 } from "../db/server-addon-settings.mts";
 import { reconcileProductSupplyAfterChange, syncAddonProductsAtSite } from "./product-sync.mts";
+import { cliInstalledProviders } from "./group-rule-providers.mts";
+import { announcePhisGroupRuleEntitlements } from "../db/entitlement-group-rules.mts";
+import { listEntitlementListenersOf } from "../lib/addons/commerce-listeners.ts";
 import {
   isPhiSiteMember,
   transferPhisAddonOwnership,
@@ -843,6 +846,8 @@ export async function reconcileAddons(
     });
   }
 
+  // What group rules give follows the groups and products below, judged as the server judges providers.
+  const providers = cliInstalledProviders(loaded.map(({ desired }) => desired));
   const groups: Array<{ addonId: string; siteId: number; key: string; action: string }> = [];
   for (const { desired, manifest } of loaded) {
     const declared = manifest.groups ?? [];
@@ -854,6 +859,7 @@ export async function reconcileAddons(
         addonId: desired.addonId,
         siteId,
         declared,
+        providers,
       });
       groups.push(
         ...applied.map((entry) => ({
@@ -888,11 +894,14 @@ export async function reconcileAddons(
         sourceLocale: manifest.sourceLocale,
         entries: productEntries,
         configRoot: root,
+        providers,
       });
       products.push(...applied.map((entry) => ({ addonId: desired.addonId, siteId, ...entry })));
     }
   }
-  const productSupply = await reconcileProductSupplyAfterChange(pool, productEntries);
+  const productSupply = await reconcileProductSupplyAfterChange(pool, productEntries, providers);
+  // Restored groups and products back to `active` gave what group rules owe: the events are written here, delivered by the server.
+  await announcePhisGroupRuleEntitlements(pool, { listeners: listEntitlementListenersOf(productEntries) });
 
   return {
     ok: true,

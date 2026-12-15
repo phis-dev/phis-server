@@ -162,11 +162,12 @@ describe.skipIf(!configured)("delegated member administration and nested groups 
       siteId: site.id, userId: people.shopManager, grant: { ladder: SHOP, level: 15, duties: 0 }, grantedByUserId: null,
     });
     customers = (await ensurePhisAddonSiteGroups(pool, {
+      providers: () => [],
       addonId: SHOP, siteId: site.id, declared: [{ key: "customers", name: "Customers", kind: PhiSiteGroupKind.Company }],
     }))[0]!.groupId;
-    firmA = (await createPhisAddonSiteGroup(pool, { addonId: SHOP, siteId: site.id, key: "firm-a", name: "Firm A", kind: 2 })).groupId;
-    firmB = (await createPhisAddonSiteGroup(pool, { addonId: SHOP, siteId: site.id, key: "firm-b", name: "Firm B", kind: 2 })).groupId;
-    keeperFirm = (await createPhisAddonSiteGroup(pool, { addonId: KEEPER, siteId: site.id, key: "kept", name: "Kept", kind: 2 })).groupId;
+    firmA = (await createPhisAddonSiteGroup(pool, { addonId: SHOP, siteId: site.id, key: "firm-a", name: "Firm A", kind: 2, providers: () => [] })).groupId;
+    firmB = (await createPhisAddonSiteGroup(pool, { addonId: SHOP, siteId: site.id, key: "firm-b", name: "Firm B", kind: 2, providers: () => [] })).groupId;
+    keeperFirm = (await createPhisAddonSiteGroup(pool, { addonId: KEEPER, siteId: site.id, key: "kept", name: "Kept", kind: 2, providers: () => [] })).groupId;
     coreProject = await createPhiTestGroup(site, "core-project", PhiSiteGroupKind.Project);
     coreTeam = await createPhiTestGroup(site, "core-team", PhiSiteGroupKind.Team);
     await addPhiTestGroupMember({ site, groupId: coreProject, userId: people.firmManager, membershipFlags: Manager });

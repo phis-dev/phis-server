@@ -2371,7 +2371,15 @@ neither, and a grant by hand under a `group-rule:` reference is refused): it is 
 
 - **Joining** -- a membership of one's own, or one an edge relays -- writes the entry in the transaction of the
   membership, or takes a revoked one of the same rule back into force. While the product is not `active`
-  joining gives nothing, as a `grant` would be refused; what was given before stays.
+  joining gives nothing, as a `grant` would be refused; what was given before stays. The product's move back to
+  `active` -- the supplier's `setState`, its supplier switched on again -- gives every member without an entry
+  one in the move's transaction, and `entitlements.expire` gives whatever is still due and missing.
+- **Availability.** A member counts as their group claims do (`projectPhiEffectiveGroupClaims`): only while the
+  group's provider and the provider the membership came from are available on the Site (Core always). An Add-on
+  that stops being available -- misconfigured, globally disabled, its build disabled, its deployment not
+  matching the registry -- takes back what its groups and the rows it relayed gave, and gives it again once
+  available; the write paths judge it as they move a membership, `entitlements.expire` within five minutes
+  otherwise.
 - **Leaving** -- the membership removed, an edge removed, the group (or the group it relays through) retired,
   the Add-on that provides it disabled or purged (which retires its groups) -- revokes that entry and nothing
   else: what the subject holds by a purchase, an invitation or staff's hand stays, and so does an entry another
@@ -2383,7 +2391,7 @@ neither, and a grant by hand under a `group-rule:` reference is refused): it is 
   joins meanwhile is either seen by the rule or judged after it.
 - **Events.** Each change is announced as `entitlement.changed` (subject and product, the parts of a bundle
   too). The database marks it owed (`entitlement_group_origins.flags` 1) in the change's transaction; the
-  server writes the outbox rows right after the commit, in batches of 500, and `entitlements.expire` writes
+  server writes the outbox rows right after the commit, in batches of 500 (one statement each), and `entitlements.expire` writes
   whatever is still owed (the CLI's changes among them) -- an event is written or owed, never lost, and the
   dispatcher delivers them in its own batches.
 - **Who sets rules.** An Add-on, through `setGroupRule({ groupId, product })`, on its own groups in service
