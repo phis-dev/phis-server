@@ -61,6 +61,7 @@ describe("housekeeping through the clock and through `phis maintain`", () => {
   afterAll(async () => {
     const pool = await requirePhiTestDatabase();
     await pool.query(`DELETE FROM phis.addon_hook_deliveries WHERE addon_id = $1`, [ADDON]);
+    await pool.query(`DELETE FROM phis.addon_hook_delivery_attempts WHERE addon_id = $1`, [ADDON]);
     await dropPhiTestSites();
     await pool.query(`DELETE FROM phis.server_addons WHERE addon_id = $1`, [ADDON]);
     await closePhiTestPool();
@@ -150,6 +151,27 @@ describe("housekeeping through the clock and through `phis maintain`", () => {
         );
         expect(rows.map((row) => row.delivery_id)).toEqual(["recent"]);
         await pool.query(`DELETE FROM phis.addon_hook_deliveries WHERE addon_id = $1`, [ADDON]);
+      });
+
+      it("hook-deliveries: forgets old redelivery attempts, never one that still holds its lease", async () => {
+        const pool = await requirePhiTestDatabase();
+        const digest = Buffer.alloc(32, 1);
+        await pool.query(
+          `INSERT INTO phis.addon_hook_delivery_attempts
+             (addon_id, delivery_id, site_id, hook_id, body_sha256, state, token, lease_until, received_at, completed_at)
+           VALUES ($1, 'old', $2, 'hook', $3, 3, NULL, NULL, NOW() - make_interval(days => 31), NOW()),
+                  ($1, 'held', $2, 'hook', $3, 1, gen_random_uuid(), NOW() + interval '1 minute', NOW() - make_interval(days => 31), NULL),
+                  ($1, 'recent', $2, 'hook', $3, 2, NULL, NULL, NOW() - make_interval(days => 29), NULL)`,
+          [ADDON, site.id, digest],
+        );
+
+        await run("hook-deliveries.prune", "hook-deliveries");
+
+        const { rows } = await pool.query<{ delivery_id: string }>(
+          `SELECT delivery_id FROM phis.addon_hook_delivery_attempts WHERE addon_id = $1 ORDER BY delivery_id`, [ADDON],
+        );
+        expect(rows.map((row) => row.delivery_id)).toEqual(["held", "recent"]);
+        await pool.query(`DELETE FROM phis.addon_hook_delivery_attempts WHERE addon_id = $1`, [ADDON]);
       });
 
       it("support-requester-window: writes down as closed a resolved ticket past its window", async () => {

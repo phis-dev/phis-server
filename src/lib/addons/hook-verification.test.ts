@@ -1,4 +1,4 @@
-import { createHmac } from "node:crypto";
+import { createHash, createHmac } from "node:crypto";
 import { beforeEach, describe, expect, it, vi } from "vitest";
 
 vi.mock("server-only", () => ({}));
@@ -8,6 +8,8 @@ const state = vi.hoisted(() => ({
   secretUnavailable: false,
   claimReceipt: null as string | null,
   claimCalls: [] as Array<[string, string]>,
+  attemptCalls: [] as Array<Record<string, unknown>>,
+  attemptAnswer: { outcome: "claimed", token: "token-1" } as Record<string, unknown>,
 }));
 
 vi.mock("@/lib/secrets/resolver", () => ({
@@ -21,6 +23,10 @@ vi.mock("@/db/addon-hook-deliveries", () => ({
     state.claimCalls.push([addonId, deliveryId]);
     return state.claimReceipt;
   },
+  claimPhisAddonHookDeliveryAttempt: async (input: Record<string, unknown>) => {
+    state.attemptCalls.push(input);
+    return state.attemptAnswer;
+  },
 }));
 
 import { verifyPhisAddonHookDelivery } from "./hook-verification";
@@ -33,17 +39,21 @@ function signature(key = secret) {
   return `sha256=${createHmac("sha256", key).update(body).digest("hex")}`;
 }
 
-function verify(options: { signature?: string; includeDeliveryId?: boolean; declared?: boolean } = {}) {
+function verify(options: { signature?: string; includeDeliveryId?: boolean; declared?: boolean; retry?: boolean } = {}) {
   const headers = new Headers({ "x-github-signature-256": options.signature ?? signature() });
   if (options.includeDeliveryId !== false) headers.set("x-github-delivery", deliveryId);
   return verifyPhisAddonHookDelivery({
     addonId: "@acme/github",
+    hookId: "webhook",
+    timeoutMs: 15_000,
+    siteId: 3,
     siteKey: "demo",
     descriptor: {
       secret: "webhook-secret",
       header: "x-github-signature-256",
       prefix: "sha256=",
       ...(options.includeDeliveryId === false ? {} : { deliveryIdHeader: "x-github-delivery" }),
+      ...(options.retry ? { deliveryRetry: "onFailure" } : {}),
     } as never,
     declaredSecrets: options.declared === false ? [] : [{ name: "webhook-secret", scope: "site" }] as never,
     headers,
@@ -56,13 +66,15 @@ beforeEach(() => {
   state.secretUnavailable = false;
   state.claimReceipt = "2026-12-12 20:00:00.123456+00";
   state.claimCalls = [];
+  state.attemptCalls = [];
+  state.attemptAnswer = { outcome: "claimed", token: "token-1" };
 });
 
 describe("verified hook claims", () => {
   it("returns the exact database receipt with a valid signature and delivery id", async () => {
     await expect(verify()).resolves.toEqual({
       outcome: "verified",
-      claim: { deliveryId, receivedAt: "2026-12-12 20:00:00.123456+00" },
+      claim: { kind: "once", deliveryId, receivedAt: "2026-12-12 20:00:00.123456+00" },
     });
     expect(state.claimCalls).toEqual([["@acme/github", deliveryId]]);
   });
@@ -91,5 +103,35 @@ describe("verified hook claims", () => {
   it("verifies a hook without a delivery-id header and does not create a claim", async () => {
     await expect(verify({ includeDeliveryId: false })).resolves.toEqual({ outcome: "verified" });
     expect(state.claimCalls).toEqual([]);
+  });
+
+  it("claims an attempt bound to Site, hook and body digest for deliveryRetry onFailure", async () => {
+    await expect(verify({ retry: true })).resolves.toEqual({
+      outcome: "verified",
+      claim: { kind: "attempt", deliveryId, token: "token-1" },
+    });
+    expect(state.claimCalls).toEqual([]);
+    expect(state.attemptCalls).toEqual([{
+      addonId: "@acme/github",
+      deliveryId,
+      siteId: 3,
+      hookId: "webhook",
+      bodySha256: createHash("sha256").update(body).digest(),
+      leaseMs: 75_000,
+    }]);
+  });
+
+  it.each([
+    { outcome: "duplicate" },
+    { outcome: "running", retryAfterSeconds: 12 },
+    { outcome: "mismatch" },
+  ])("passes the attempt store's answer $outcome through", async (answer) => {
+    state.attemptAnswer = answer;
+    await expect(verify({ retry: true })).resolves.toEqual(answer);
+  });
+
+  it("checks the signature before every attempt claim", async () => {
+    await expect(verify({ retry: true, signature: signature("wrong-secret") })).resolves.toMatchObject({ outcome: "rejected" });
+    expect(state.attemptCalls).toEqual([]);
   });
 });

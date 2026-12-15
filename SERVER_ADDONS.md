@@ -580,6 +580,7 @@ verification?: {
   prefix?: string;           // "sha256="
   secret: string;            // a secret name an operator has set for this Add-on on this Site
   deliveryIdHeader?: string; // "x-github-delivery"
+  deliveryRetry?: "onFailure"; // only beside deliveryIdHeader
 }
 ```
 
@@ -591,20 +592,37 @@ signature compared in variable time.
 
 - `secret` is resolved per Site, through the same reference machinery `secrets:v1` uses, so a verified
   hook is necessarily `siteScoped: true` -- the manifest refuses one that is not.
-- `deliveryIdHeader`, where stated, is claimed in `phis.addon_hook_deliveries` after the signature
-  matched and before the handler runs. A successful **2xx** handler response keeps the claim; a repeat
-  answers `200 {"ok":true,"duplicate":true}` without invoking the handler. A failed runtime load,
-  thrown handler error, invalid response or non-2xx response releases only that attempt's claim so
-  the same signed delivery ID can be processed again. Partial side effects still need idempotent
-  Add-on operations; Core does not roll them back.
-- A timeout stops Core waiting, not necessarily the handler. While the handler is still running its
-  claim stays reserved and duplicates are acknowledged without starting concurrent work. Its eventual
-  2xx response keeps the claim; eventual failure releases it. A process crash, a handler that never
-  settles or a failed database release leaves the claim conservatively reserved; this change adds no
-  automatic recovery for those unknown outcomes or for historical claims.
-- Claim release matches the original `received_at` at full database precision, so stale cleanup cannot
-  delete a later reservation. Signature verification still precedes every duplicate check. Providers
-  decide when to redeliver; GitHub requires manual or separately automated redelivery.
+- `deliveryIdHeader`, where stated, is claimed after the signature matched and before the handler runs.
+  The claim is keyed by (Add-on, delivery id). A repeat answers `200 {"ok":true,"duplicate":true}`
+  without invoking the handler. Signature verification precedes every claim and every duplicate check.
+- **Without `deliveryRetry`** the claim (`phis.addon_hook_deliveries`) stays once the handler started,
+  whatever it answers -- a throw, a non-2xx, a timeout: the delivery is handled at most once and lost
+  when its handler fails. Only a claim whose handler never ran (the runtime failed to load, the handler
+  is missing) is given back, matched on its own `received_at`, so stale cleanup cannot delete a later
+  reservation.
+- **`deliveryRetry: "onFailure"`** (phis-contracts 0.15; the manifest refuses it without
+  `deliveryIdHeader`) makes a delivery the handler did not complete deliverable again
+  (`phis.addon_hook_delivery_attempts`):
+  - The first claim binds the id to the Site, the hook and the SHA-256 of the raw body. A delivery of the
+    id for another Site, hook or body answers **422** and is not handled.
+  - Each attempt holds a lease (the hook's `timeoutMs` plus a minute) with a completion token of its own.
+    Only the current token settles the claim.
+  - A **2xx** answer, or a permanent refusal (**4xx** other than 408 and 429), completes the claim; later
+    deliveries are duplicates.
+  - A throw, an answer that is not a Response, a retryable status (**408, 429, 5xx**, also 1xx/3xx) and a
+    run past `timeoutMs` release it; the next signed delivery of the id takes it with a new token. A
+    handler still running after its timeout settles nothing when it finishes: its token no longer holds.
+  - While an attempt holds an unexpired lease, a delivery of the id answers **409** with `Retry-After`
+    (the lease's remaining seconds): not done yet, not acknowledged.
+  - A lease that ran out (the process died) is taken over by the next delivery.
+  - A delivery id claimed in `addon_hook_deliveries` -- before the hook opted in -- is a duplicate; such
+    claims have no outcome on record and are never replayed. Likewise an id claimed with the opt-in stays
+    taken if a later version drops it.
+  - Core never redelivers by itself; it only stops refusing a redelivery. GitHub requires manual or
+    separately automated redelivery. The handler must be safe to run again after a partial run --
+    idempotent on what it writes; Core does not roll its side effects back.
+- Both tables are forgotten 30 days after the first claim by the Core job `hook-deliveries.prune` (or
+  `phis maintain --task hook-deliveries`), never an attempt that still holds its lease.
 - A missing or unreadable secret answers **503**, not 401. The caller did nothing wrong, and 503 is what
   makes the sender try again once the operator has finished configuring the Add-on.
 - A bad signature answers **401** and nothing else happens.

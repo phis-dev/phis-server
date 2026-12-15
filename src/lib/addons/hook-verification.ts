@@ -1,9 +1,9 @@
 import "server-only";
 
-import { createHmac, timingSafeEqual } from "node:crypto";
+import { createHash, createHmac, timingSafeEqual } from "node:crypto";
 
 import type { PhisAddonHookVerificationDescriptor, PhisAddonSecretDescriptor } from "./contract.ts";
-import { claimPhisAddonHookDelivery } from "@/db/addon-hook-deliveries";
+import { claimPhisAddonHookDelivery, claimPhisAddonHookDeliveryAttempt } from "@/db/addon-hook-deliveries";
 import { buildPhiSecretReference } from "@/lib/secrets/reference";
 import { resolvePhiSecret } from "@/lib/secrets/resolver";
 
@@ -24,13 +24,37 @@ import { resolvePhiSecret } from "@/lib/secrets/resolver";
 
 export type PhisAddonHookVerificationOutcome =
   /** The signature matched and this delivery had not been taken before. The handler may write. */
-  | { outcome: "verified"; claim?: { deliveryId: string; receivedAt: string } }
-  /** A successful delivery or an attempt that is still running already holds this delivery id. */
+  | { outcome: "verified"; claim?: PhisAddonHookClaim }
+  /** The delivery id was claimed before -- completed, or taken by a hook without `deliveryRetry`. */
   | { outcome: "duplicate" }
+  /** `deliveryRetry`: another attempt holds the delivery's lease. Not done yet; ask again later. */
+  | { outcome: "running"; retryAfterSeconds: number }
+  /** `deliveryRetry`: the id was first claimed for another Site, hook or body. */
+  | { outcome: "mismatch" }
   /** The caller failed the check. */
   | { outcome: "rejected"; reason: string }
   /** The check could not be made -- no secret configured, no Site. The caller did nothing wrong. */
   | { outcome: "unavailable"; reason: string };
+
+/**
+ * What a verified delivery holds while its handler runs.
+ *
+ * `once`: a hook without `deliveryRetry`; the claim stays once the handler started, whatever it answers,
+ * and is released only when the handler never ran. `attempt`: `deliveryRetry: "onFailure"`; the token
+ * completes or releases the claim by what the handler did.
+ */
+export type PhisAddonHookClaim =
+  | { kind: "once"; deliveryId: string; receivedAt: string }
+  | { kind: "attempt"; deliveryId: string; token: string };
+
+/**
+ * How long an attempt holds a `deliveryRetry` claim: the handler's own time and a minute beyond it. The
+ * dispatcher settles the claim when the handler answers or runs out of time; the lease is what frees a
+ * claim whose process died before it could.
+ */
+export function phisAddonHookAttemptLeaseMs(timeoutMs: number) {
+  return timeoutMs + 60_000;
+}
 
 function decodeSignature(value: string, prefix: string | undefined) {
   const trimmed = value.trim();
@@ -48,6 +72,11 @@ function decodeSignature(value: string, prefix: string | undefined) {
 
 export async function verifyPhisAddonHookDelivery(input: {
   addonId: string;
+  /** The hook's descriptor id, which a `deliveryRetry` claim is bound to. */
+  hookId: string;
+  /** How long the hook's handler may run (`timeoutMs`), which a `deliveryRetry` lease outlasts. */
+  timeoutMs: number;
+  siteId: number | null;
   siteKey: string | null;
   descriptor: PhisAddonHookVerificationDescriptor;
   /** The manifest's `secrets`: the hook's secret is one of them, read per Site. */
@@ -63,7 +92,7 @@ export async function verifyPhisAddonHookDelivery(input: {
     return { outcome: "unavailable", reason: `${descriptor.secret} is not declared as a Site secret in the manifest's secrets.` };
   }
 
-  if (!input.siteKey) {
+  if (!input.siteKey || input.siteId == null) {
     // The secret is the operator's, set per Site. A hook that cannot name its Site has no secret to be
     // checked against, which the manifest already refuses -- this is the case that should not arise.
     return { outcome: "unavailable", reason: "A verified hook needs a Site." };
@@ -120,8 +149,22 @@ export async function verifyPhisAddonHookDelivery(input: {
   }
   // Claimed only after the signature matched: an unsigned request must not be able to fill this table,
   // nor to spend somebody else's delivery id before the real delivery arrives.
+  if (descriptor.deliveryRetry === "onFailure") {
+    const claim = await claimPhisAddonHookDeliveryAttempt({
+      addonId,
+      deliveryId,
+      siteId: input.siteId,
+      hookId: input.hookId,
+      bodySha256: createHash("sha256").update(body).digest(),
+      leaseMs: phisAddonHookAttemptLeaseMs(input.timeoutMs),
+    });
+    if (claim.outcome === "claimed") {
+      return { outcome: "verified", claim: { kind: "attempt", deliveryId, token: claim.token } };
+    }
+    return claim;
+  }
   const receivedAt = await claimPhisAddonHookDelivery(addonId, deliveryId);
   return receivedAt != null
-    ? { outcome: "verified", claim: { deliveryId, receivedAt } }
+    ? { outcome: "verified", claim: { kind: "once", deliveryId, receivedAt } }
     : { outcome: "duplicate" };
 }

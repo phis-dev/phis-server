@@ -20,8 +20,8 @@ import {
   type PhisAddonRequestContext } from "@/lib/addons/contract";
 import { buildPhisAddonCapabilities } from "@/lib/addons/capabilities";
 import { PhisAddonAssetError } from "@/lib/addons/assets-capability";
-import { verifyPhisAddonHookDelivery } from "@/lib/addons/hook-verification";
-import { releasePhisAddonHookDelivery } from "@/db/addon-hook-deliveries";
+import { type PhisAddonHookClaim, verifyPhisAddonHookDelivery } from "@/lib/addons/hook-verification";
+import { releasePhisAddonHookDelivery, settlePhisAddonHookDeliveryAttempt } from "@/db/addon-hook-deliveries";
 import {
   } from "@/lib/addons/manifest";
 import { guardApiV1 } from "@/lib/api-v1-guard";
@@ -440,6 +440,19 @@ async function resolveHookIdentity(
   return { error: null, site, actor: null };
 }
 
+/**
+ * How a `deliveryRetry` attempt ends by what its handler answered: 2xx and a permanent refusal (4xx but
+ * 408 and 429) complete it, since asking again would be answered the same; anything else -- a throw (no
+ * answer), a retryable status, an answer that is not a Response -- releases it for the next delivery.
+ */
+export function phisAddonHookAttemptSettlement(response: unknown): "complete" | "release" {
+  if (!(response instanceof Response)) return "release";
+  const status = response.status;
+  if (status >= 200 && status < 300) return "complete";
+  if (status >= 400 && status < 500 && status !== 408 && status !== 429) return "complete";
+  return "release";
+}
+
 async function invokeHandler(
   handler: PhisAddonHandler,
   context: PhisAddonRequestContext,
@@ -564,15 +577,27 @@ async function dispatchAddonRequest(
     }
   }
 
-  let hookClaim: { deliveryId: string; receivedAt: string } | undefined;
+  let hookClaim: PhisAddonHookClaim | undefined;
   let hookHandlerStarted = false;
-  const releaseHookClaim = async () => {
-    if (!hookClaim) return;
+  let hookHandlerSettled = false;
+  /*
+   * What becomes of the claim (SERVER_ADDONS.md, "A hook that needs to write says how it can be believed").
+   * A claim whose handler never ran is given back either way. Once the handler ran, a hook without
+   * `deliveryRetry` keeps its claim whatever it answered; one with it completes or releases by the answer.
+   */
+  const settleHookClaim = async (settlement: "complete" | "release") => {
+    const claim = hookClaim;
+    if (!claim) return;
     try {
-      await releasePhisAddonHookDelivery(addonId, hookClaim.deliveryId, hookClaim.receivedAt);
+      if (claim.kind === "attempt") {
+        await settlePhisAddonHookDeliveryAttempt({ addonId, deliveryId: claim.deliveryId, token: claim.token, settlement });
+      } else if (settlement === "release" && !hookHandlerStarted) {
+        await releasePhisAddonHookDelivery(addonId, claim.deliveryId, claim.receivedAt);
+      }
     } catch (error) {
-      // Unknown database state must not erase a later claim or hide the original dispatch failure.
-      logger.error("addon.hook.claim_release.failed", { error });
+      // Unknown database state must not erase a later claim or hide the original dispatch failure. An
+      // attempt's lease runs out by itself; a claim without retry stays taken.
+      logger.error("addon.hook.claim_settle.failed", { error });
     }
   };
 
@@ -614,6 +639,9 @@ async function dispatchAddonRequest(
     if (verification) {
       const result = await verifyPhisAddonHookDelivery({
         addonId,
+        hookId: (descriptor as PhisAddonHookDescriptor).id,
+        timeoutMs: descriptor.timeoutMs ?? DEFAULT_API_TIMEOUT_MS,
+        siteId: identity.site?.id ?? null,
         siteKey: identity.site?.key ?? null,
         descriptor: verification,
         declaredSecrets: entry.manifest.secrets,
@@ -631,9 +659,26 @@ async function dispatchAddonRequest(
         return unavailable(requestId);
       }
       if (result.outcome === "duplicate") {
-        // A successful delivery, or an attempt that is still running, already owns this ID.
+        // A delivery that completed -- or, without `deliveryRetry`, one whose handler ran -- owns this ID.
         logger.info("addon.hook.duplicate");
         return NextResponse.json({ ok: true, duplicate: true });
+      }
+      if (result.outcome === "running") {
+        // `deliveryRetry`: not done yet, so not acknowledged; a sender that retries comes back later.
+        logger.info("addon.hook.attempt_running");
+        return NextResponse.json(
+          { error: "This delivery is still being handled.", requestId },
+          { status: 409, headers: { "Retry-After": String(result.retryAfterSeconds) } },
+        );
+      }
+      if (result.outcome === "mismatch") {
+        // `deliveryRetry`: the id belongs to a delivery for another Site, hook or body. Asking again
+        // would be refused again.
+        logger.warn("addon.hook.attempt_mismatch");
+        return NextResponse.json(
+          { error: "This delivery id belongs to another delivery.", requestId },
+          { status: 422 },
+        );
       }
       hookClaim = result.claim;
       verified = true;
@@ -657,15 +702,14 @@ async function dispatchAddonRequest(
 
     const dispatchHandler: PhisAddonHandler = hookClaim ? async (context) => {
       hookHandlerStarted = true;
-      let succeeded = false;
+      let response: unknown;
       try {
-        const response = await handler(context);
-        succeeded = response instanceof Response && response.ok;
-        return response;
+        response = await handler(context);
+        return response as Response;
       } finally {
-        // A timeout only ends Core's wait. Keep the reservation until the actual handler settles,
-        // so an uncooperative late handler cannot race another attempt with the same delivery ID.
-        if (!succeeded) await releaseHookClaim();
+        hookHandlerSettled = true;
+        // After a timeout the claim was already released below, and this attempt's token settles nothing.
+        await settleHookClaim(phisAddonHookAttemptSettlement(response));
       }
     } : handler;
 
@@ -721,6 +765,11 @@ async function dispatchAddonRequest(
       },
       descriptor.timeoutMs ?? DEFAULT_API_TIMEOUT_MS,
     );
+    if (hookClaim?.kind === "attempt" && !hookHandlerSettled) {
+      // Ran past its `timeoutMs`: the attempt failed, and a redelivery may take the claim with a new
+      // token. The handler may still be running; whatever it answers late settles nothing.
+      await settleHookClaim("release");
+    }
 
     if (!(response instanceof Response)) {
       logger.error("addon.handler.invalid_response");
@@ -733,6 +782,6 @@ async function dispatchAddonRequest(
     return unavailable(requestId);
   } finally {
     // Runtime loading, manifest checks and capability construction can fail before invocation.
-    if (hookClaim && !hookHandlerStarted) await releaseHookClaim();
+    if (hookClaim && !hookHandlerStarted) await settleHookClaim("release");
   }
 }

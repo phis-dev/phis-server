@@ -424,7 +424,7 @@ Versioned API a Site calls server-to-server with its token (`x-phis-token`), and
 
 ## `/api/v1/hooks`
 
-Versioned API a Site calls server-to-server with its token (`x-phis-token`), and the public endpoints under it.
+Add-on hooks: unauthenticated by construction, Site from `x-phis-site-key` where the hook is Site-scoped. A hook with `verification` answers what Core decided before its handler ran: **401** for a missing or wrong signature, **503** while the Site's secret is missing or unreadable, **200** `{"ok":true,"duplicate":true}` for a delivery id already claimed (with `deliveryRetry: "onFailure"`: completed by a 2xx or a permanent refusal). With `deliveryRetry: "onFailure"` also **409** with `Retry-After` while another attempt holds the delivery's lease (retryable), and **422** when the id was first claimed for another Site, hook or body (not retryable). Otherwise the handler's answer, or **504** when it ran past `timeoutMs` (SERVER_ADDONS.md, "A hook that needs to write says how it can be believed").
 
 | Method | Address | Access | Description |
 |---|---|---|---|

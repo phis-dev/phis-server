@@ -2926,18 +2926,41 @@ Contract:
   thread, and it is done once for every Add-on rather than in each handler.
 - The insert is the claim. Two instances handed the same retry both reach the statement and exactly one
   inserts, which is the primary key's answer and not a read followed by a write.
-- A 2xx handler response keeps the row. Dispatch failures before the handler, handler exceptions,
-  invalid responses and non-2xx handler responses release only that reservation, matched on its
-  original `received_at` without losing timestamp precision. The same signed delivery can then retry.
-  A timed-out handler retains its reservation until it actually settles; a late success remains
-  deduplicated and a late failure releases it. Partial side effects remain the Add-on's idempotency
-  responsibility. Crashes, unsettled handlers and database release failures remain conservatively
-  claimed; no recovery state or schema change is introduced.
-- Only a hook whose descriptor states `verification.deliveryIdHeader` produces rows. No Site column: a
-  delivery id is the sender's and is unique in their system, not per Site.
-- The Core job `hook-deliveries.prune` (daily; by hand `phis maintain`, `hook-deliveries`) drops rows older than 30 days (batches of 1000, at most 50 per run) -- far past any sender's retry
-  window, because the cost of holding one too long is a row and the cost of dropping one too early is a
-  duplicate that will look like the Add-on's fault.
+- Only hooks **without** `deliveryRetry`. Once the handler started the row stays, whatever it answered:
+  such a delivery is handled at most once. A reservation whose handler never ran (runtime load failed,
+  handler missing) is released, matched on its original `received_at` without losing timestamp
+  precision, so stale cleanup cannot delete a later reservation.
+- The insert skips a delivery id that `addon_hook_delivery_attempts` already holds for the Add-on: one key
+  for both kinds of claim.
+- Forgotten 30 days after `received_at` by `hook-deliveries.prune`.
+
+### `phis.addon_hook_delivery_attempts`
+
+- `addon_id VARCHAR(255) NOT NULL REFERENCES phis.server_addons(addon_id) ON DELETE CASCADE`
+- `delivery_id VARCHAR(255) NOT NULL` (CHECK `<> ''`)
+- `site_id SMALLINT NOT NULL REFERENCES phis.sites(id) ON DELETE CASCADE`
+- `hook_id VARCHAR(255) NOT NULL` (the hook descriptor's `id`)
+- `body_sha256 BYTEA NOT NULL` (CHECK 32 bytes: SHA-256 of the raw body)
+- `state SMALLINT NOT NULL`: 1 Running, 2 Failed, 3 Completed (`PhisAddonHookAttemptState`)
+- `token UUID`, `lease_until TIMESTAMPTZ`: set exactly while Running
+- `attempts INTEGER NOT NULL DEFAULT 1` (CHECK `>= 1`)
+- `received_at TIMESTAMPTZ NOT NULL DEFAULT NOW()` (the first claim)
+- `completed_at TIMESTAMPTZ`: set exactly when Completed
+- `PRIMARY KEY (addon_id, delivery_id)`; indexes on `received_at` and `site_id`
+- CHECK `addon_hook_delivery_attempts_state_check` ties `token`/`lease_until`/`completed_at` to `state`
+
+Contract:
+- The claims of verified hooks with `deliveryRetry: "onFailure"` (phis-contracts 0.15), written by
+  `claimPhisAddonHookDeliveryAttempt` after the signature verified. The first claim binds the id to Site,
+  hook and body digest; a later delivery with another binding is refused (`mismatch`, HTTP 422).
+- A claim is taken over only from Failed, or from Running whose `lease_until` passed, in one transaction
+  under the row lock, with a new token and `attempts + 1`. Concurrent claimers: one inserts, the others
+  see Running (HTTP 409 with `Retry-After`).
+- Settling is `UPDATE ... WHERE token = <the attempt's> AND state = 1`: 2xx and permanent 4xx complete
+  (3), throws, timeouts and 408/429/5xx release (2). An attempt taken over settles nothing.
+- A delivery id claimed in `addon_hook_deliveries` (before the opt-in) is a duplicate here; no claim
+  without an outcome is replayed.
+- Forgotten 30 days after `received_at` by `hook-deliveries.prune`, except a row whose lease still holds.
 
 ## Payment execution
 

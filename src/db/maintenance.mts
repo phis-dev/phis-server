@@ -236,9 +236,11 @@ export async function forgetSettledPhisHookDeliveries(
 ): Promise<PhiMaintenanceOutcome> {
   if (dryRun) {
     const { rows } = await pool.query<{ count: string }>(
-      `SELECT COUNT(*)::text AS count
-         FROM phis.addon_hook_deliveries
-        WHERE received_at < NOW() - make_interval(days => $1::int)`,
+      `SELECT ((SELECT COUNT(*) FROM phis.addon_hook_deliveries
+                 WHERE received_at < NOW() - make_interval(days => $1::int))
+             + (SELECT COUNT(*) FROM phis.addon_hook_delivery_attempts
+                 WHERE received_at < NOW() - make_interval(days => $1::int)
+                   AND (lease_until IS NULL OR lease_until < NOW())))::text AS count`,
       [PHI_HOOK_DELIVERY_RETENTION_DAYS],
     );
     const count = Number(rows[0]?.count ?? "0");
@@ -250,22 +252,33 @@ export async function forgetSettledPhisHookDeliveries(
   const key = "addon_id, delivery_id";
   let cleared = 0;
   let more = false;
-  for (let batch = 0; batch < PHI_MAINTENANCE_MAX_BATCHES; batch += 1) {
-    if (signal?.aborted) break;
-    const { rowCount } = await pool.query(
-      `DELETE FROM phis.addon_hook_deliveries
-        WHERE (${key}) IN (
-          SELECT ${key} FROM phis.addon_hook_deliveries
-           WHERE received_at < NOW() - make_interval(days => $1::int)
-           ORDER BY received_at
-           LIMIT $2::int
-             FOR UPDATE SKIP LOCKED)`,
-      [PHI_HOOK_DELIVERY_RETENTION_DAYS, PHI_MAINTENANCE_BATCH_ROWS],
-    );
-    const removed = rowCount ?? 0;
-    cleared += removed;
-    if (removed < PHI_MAINTENANCE_BATCH_ROWS) break;
-    if (batch === PHI_MAINTENANCE_MAX_BATCHES - 1) more = true;
+  /*
+   * Both kinds of claim, by the time of the first: a hook without `deliveryRetry` in
+   * `addon_hook_deliveries`, one with it in `addon_hook_delivery_attempts` -- there never an attempt that
+   * still holds its lease.
+   */
+  const tables = [
+    { table: "phis.addon_hook_deliveries", held: "" },
+    { table: "phis.addon_hook_delivery_attempts", held: "AND (lease_until IS NULL OR lease_until < NOW())" },
+  ];
+  for (const { table, held } of tables) {
+    for (let batch = 0; batch < PHI_MAINTENANCE_MAX_BATCHES; batch += 1) {
+      if (signal?.aborted) break;
+      const { rowCount } = await pool.query(
+        `DELETE FROM ${table}
+          WHERE (${key}) IN (
+            SELECT ${key} FROM ${table}
+             WHERE received_at < NOW() - make_interval(days => $1::int) ${held}
+             ORDER BY received_at
+             LIMIT $2::int
+               FOR UPDATE SKIP LOCKED)`,
+        [PHI_HOOK_DELIVERY_RETENTION_DAYS, PHI_MAINTENANCE_BATCH_ROWS],
+      );
+      const removed = rowCount ?? 0;
+      cleared += removed;
+      if (removed < PHI_MAINTENANCE_BATCH_ROWS) break;
+      if (batch === PHI_MAINTENANCE_MAX_BATCHES - 1) more = true;
+    }
   }
   return {
     cleared,

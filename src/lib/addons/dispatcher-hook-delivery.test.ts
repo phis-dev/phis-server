@@ -7,8 +7,15 @@ const fixture = vi.hoisted(() => {
   const state = {
     verificationMode: "verified" as "verified" | "rejected" | "unavailable" | "duplicate",
     claimOnVerify: true,
+    /** `deliveryRetry: "onFailure"`: claims go through the attempt store below. */
+    retry: false,
     claim: null as null | { deliveryId: string; receivedAt: string },
     releases: [] as Array<[string, string, string]>,
+    attempt: null as null | { state: "running" | "failed" | "completed"; token: string | null; site: number; body: string },
+    attemptTokens: 0,
+    settles: [] as Array<{ token: string; settlement: string; held: boolean }>,
+    requestSite: 3,
+    requestBody: "{}",
     releaseFails: false,
     loadFails: false,
     mismatch: false,
@@ -59,14 +66,26 @@ vi.mock("@/lib/addons/registry-state", () => ({ verifyPhisAddonRegistryState: as
 vi.mock("@/lib/addons/capabilities", () => ({ buildPhisAddonCapabilities: () => ({}) }));
 vi.mock("@/lib/addons/core-capabilities", () => ({ isPhisAddonCapabilityDeliverable: () => true }));
 vi.mock("@/lib/addons/hook-verification", () => ({
-  verifyPhisAddonHookDelivery: async () => {
+  verifyPhisAddonHookDelivery: async (input: { siteId: number; body: Uint8Array }) => {
     if (state.verificationMode === "rejected") return { outcome: "rejected", reason: "bad signature" };
     if (state.verificationMode === "unavailable") return { outcome: "unavailable", reason: "missing secret" };
     if (state.verificationMode === "duplicate") return { outcome: "duplicate" };
+    if (state.retry) {
+      // The attempt store's answers, as `claimPhisAddonHookDeliveryAttempt` gives them (pg-tested there).
+      const body = new TextDecoder().decode(input.body);
+      const current = state.attempt;
+      if (current && (current.site !== input.siteId || current.body !== body)) return { outcome: "mismatch" };
+      if (current?.state === "completed") return { outcome: "duplicate" };
+      if (current?.state === "running") return { outcome: "running", retryAfterSeconds: 61 };
+      state.attemptTokens += 1;
+      const token = `token-${state.attemptTokens}`;
+      state.attempt = { state: "running", token, site: input.siteId, body };
+      return { outcome: "verified", claim: { kind: "attempt", deliveryId: "delivery-1", token } };
+    }
     if (!state.claimOnVerify) return { outcome: "verified" };
     if (state.claim) return { outcome: "duplicate" };
     state.claim = { deliveryId: "delivery-1", receivedAt: "2026-12-12 20:00:00.123456+00" };
-    return { outcome: "verified", claim: state.claim };
+    return { outcome: "verified", claim: { kind: "once", ...state.claim } };
   },
 }));
 vi.mock("@/db/addon-hook-deliveries", () => ({
@@ -75,12 +94,20 @@ vi.mock("@/db/addon-hook-deliveries", () => ({
     if (state.releaseFails) throw new Error("claim cleanup failed");
     if (state.claim?.deliveryId === deliveryId && state.claim.receivedAt === receivedAt) state.claim = null;
   },
+  settlePhisAddonHookDeliveryAttempt: async (input: { token: string; settlement: "complete" | "release" }) => {
+    const held = state.attempt?.state === "running" && state.attempt.token === input.token;
+    state.settles.push({ token: input.token, settlement: input.settlement, held });
+    if (held && state.attempt) {
+      state.attempt = { ...state.attempt, state: input.settlement === "complete" ? "completed" : "failed", token: null };
+    }
+    return held;
+  },
 }));
 vi.mock("@/lib/api-v1-guard", () => ({ guardApiV1: async () => null }));
 vi.mock("@/lib/rate-limit", () => ({ checkRateLimit: async () => null, getClientIp: () => "127.0.0.1" }));
 vi.mock("@/lib/site-context", () => ({
   requireSiteFromRequest: async () => ({
-    id: 3, key: "demo", publicBaseUrl: "https://demo.example", timeZone: "UTC",
+    id: state.requestSite, key: "demo", publicBaseUrl: "https://demo.example", timeZone: "UTC",
   }),
 }));
 vi.mock("@/lib/config", () => ({ getPhisConfigSync: () => ({}) }));
@@ -101,14 +128,14 @@ vi.mock("@/lib/addons/levels-capability", () => ({
   readPhisActingSubject: async () => null,
 }));
 
-import { dispatchPhisAddonRequest } from "./dispatcher";
+import { dispatchPhisAddonRequest, phisAddonHookAttemptSettlement } from "./dispatcher";
 
 function send() {
   return dispatchPhisAddonRequest(
     new NextRequest("http://localhost/api/v1/hooks/acme/github/push", {
       method: "POST",
       headers: { "x-phis-site-key": "demo", "x-delivery-id": "delivery-1", "x-signature": "verified" },
-      body: "{}",
+      body: state.requestBody,
     }),
     "hook",
     { scope: "acme", name: "github", path: ["push"] },
@@ -122,8 +149,14 @@ function ok() {
 beforeEach(() => {
   state.verificationMode = "verified";
   state.claimOnVerify = true;
+  state.retry = false;
   state.claim = null;
   state.releases = [];
+  state.attempt = null;
+  state.attemptTokens = 0;
+  state.settles = [];
+  state.requestSite = 3;
+  state.requestBody = "{}";
   state.releaseFails = false;
   state.loadFails = false;
   state.mismatch = false;
@@ -132,11 +165,12 @@ beforeEach(() => {
   state.handler = () => ok();
 });
 
-describe("verified hook delivery claim settlement", () => {
+const tick = () => new Promise((resolve) => setTimeout(resolve, 0));
+
+describe("a verified hook without deliveryRetry", () => {
   it("keeps a successful claim and answers the repeated delivery as a duplicate", async () => {
     expect((await send()).status).toBe(200);
     expect(state.claim).toEqual({ deliveryId: "delivery-1", receivedAt: "2026-12-12 20:00:00.123456+00" });
-    expect(state.releases).toEqual([]);
 
     const duplicate = await send();
     expect(duplicate.status).toBe(200);
@@ -145,35 +179,38 @@ describe("verified hook delivery claim settlement", () => {
     expect(state.releases).toEqual([]);
   });
 
-  it("releases a handler throw so the same signed delivery can run again", async () => {
-    let attempts = 0;
-    state.handler = () => {
-      attempts += 1;
-      if (attempts === 1) throw new Error("temporary handler failure");
-      return ok();
-    };
-
-    expect((await send()).status).toBe(503);
-    expect(state.claim).toBeNull();
-    expect(state.releases).toHaveLength(1);
-    expect((await send()).status).toBe(200);
-    expect(attempts).toBe(2);
-  });
-
-  it.each([400, 500])("releases a handler response with status %i", async (status) => {
-    state.handler = () => Response.json({ retry: true }, { status });
+  it.each([
+    ["a throw", () => { throw new Error("handler failure"); }, 503],
+    ["a 400", () => Response.json({}, { status: 400 }), 400],
+    ["a 500", () => Response.json({}, { status: 500 }), 500],
+    ["an invalid response", () => "not a Response", 503],
+  ])("keeps the claim after %s, so the delivery is not handled twice", async (_label, handler, status) => {
+    state.handler = handler;
 
     expect((await send()).status).toBe(status);
-    expect(state.claim).toBeNull();
-    expect(state.releases).toHaveLength(1);
+    expect(state.claim).not.toBeNull();
+    expect(state.releases).toEqual([]);
+    state.handler = () => ok();
+    expect(await (await send()).json()).toMatchObject({ duplicate: true });
+    expect(state.starts).toBe(1);
+  });
+
+  it("keeps the claim of a handler that ran past its time, whatever it answers late", async () => {
+    let rejectHandler!: (error: Error) => void;
+    state.handler = () => new Promise((_resolve, reject) => { rejectHandler = reject; });
+
+    expect((await send()).status).toBe(504);
+    rejectHandler(new Error("late handler failure"));
+    await tick();
+    expect(state.claim).not.toBeNull();
+    expect(state.releases).toEqual([]);
   });
 
   it.each([
     ["runtime load failure", () => { state.loadFails = true; }],
     ["runtime manifest mismatch", () => { state.mismatch = true; }],
     ["missing handler", () => { state.missingHandler = true; }],
-    ["invalid handler response", () => { state.handler = () => "not a Response"; }],
-  ])("releases a verified claim on %s", async (_label, arrange) => {
+  ])("gives back a claim whose handler never ran (%s)", async (_label, arrange) => {
     arrange();
 
     expect((await send()).status).toBe(503);
@@ -181,58 +218,146 @@ describe("verified hook delivery claim settlement", () => {
     expect(state.releases).toHaveLength(1);
   });
 
-  it("does not release an invalid signature or a verified hook without a delivery claim", async () => {
-    state.claim = { deliveryId: "delivery-1", receivedAt: "2026-12-12 20:00:00.123456+00" };
+  it("claims nothing for an invalid signature or a verified hook without a delivery id", async () => {
     state.verificationMode = "rejected";
     expect((await send()).status).toBe(401);
-    expect(state.claim).not.toBeNull();
-    expect(state.releases).toEqual([]);
+    expect(state.claim).toBeNull();
+    expect(state.starts).toBe(0);
 
     state.verificationMode = "verified";
-    state.claim = null;
     state.claimOnVerify = false;
     expect((await send()).status).toBe(200);
     expect(state.releases).toEqual([]);
   });
+});
 
-  it("keeps a claim when cleanup fails and suppresses a duplicate", async () => {
-    state.releaseFails = true;
-    state.handler = () => { throw new Error("handler failed"); };
+describe("a verified hook with deliveryRetry onFailure", () => {
+  beforeEach(() => { state.retry = true; });
 
-    expect((await send()).status).toBe(503);
-    expect(state.claim).not.toBeNull();
+  it("refuses an invalid signature before any claim", async () => {
+    state.verificationMode = "rejected";
+    expect((await send()).status).toBe(401);
+    expect(state.attempt).toBeNull();
+    expect(state.starts).toBe(0);
+  });
+
+  it("completes on 2xx and acknowledges the next delivery of the id as a duplicate", async () => {
     expect((await send()).status).toBe(200);
+    expect(state.attempt?.state).toBe("completed");
+    expect(state.settles).toEqual([{ token: "token-1", settlement: "complete", held: true }]);
+
+    const duplicate = await send();
+    expect(duplicate.status).toBe(200);
+    expect(await duplicate.json()).toMatchObject({ ok: true, duplicate: true });
     expect(state.starts).toBe(1);
   });
 
-  it("keeps the in-flight claim after timeout, then releases it after a late failure", async () => {
-    let rejectHandler!: (error: Error) => void;
-    state.handler = () => new Promise((_resolve, reject) => { rejectHandler = reject; });
+  it("completes on a permanent refusal: a redelivery is a duplicate", async () => {
+    state.handler = () => Response.json({ error: "unknown repository" }, { status: 422 });
 
-    expect((await send()).status).toBe(504);
-    expect(state.claim).not.toBeNull();
+    expect((await send()).status).toBe(422);
+    expect(state.attempt?.state).toBe("completed");
     expect(await (await send()).json()).toMatchObject({ duplicate: true });
     expect(state.starts).toBe(1);
-    expect(state.releases).toEqual([]);
+  });
 
-    rejectHandler(new Error("late handler failure"));
-    await new Promise((resolve) => setTimeout(resolve, 0));
-    expect(state.claim).toBeNull();
-    state.handler = () => ok();
+  it.each([408, 429, 500, 503])("releases on a retryable %i and handles the redelivery", async (status) => {
+    let calls = 0;
+    state.handler = () => { calls += 1; return calls === 1 ? Response.json({}, { status }) : ok(); };
+
+    expect((await send()).status).toBe(status);
+    expect(state.attempt?.state).toBe("failed");
     expect((await send()).status).toBe(200);
+    expect(state.attempt?.state).toBe("completed");
+    expect(calls).toBe(2);
+    expect(state.settles.map((settle) => settle.token)).toEqual(["token-1", "token-2"]);
+  });
+
+  it("releases a handler that threw or answered no Response", async () => {
+    state.handler = () => { throw new Error("temporary failure"); };
+    expect((await send()).status).toBe(503);
+    expect(state.attempt?.state).toBe("failed");
+
+    state.handler = () => "not a Response";
+    expect((await send()).status).toBe(503);
+    expect(state.attempt?.state).toBe("failed");
     expect(state.starts).toBe(2);
   });
 
-  it("keeps a claim when the timed-out handler eventually succeeds", async () => {
+  it("releases a claim whose handler never ran", async () => {
+    state.loadFails = true;
+    expect((await send()).status).toBe(503);
+    expect(state.attempt?.state).toBe("failed");
+    expect(state.starts).toBe(0);
+  });
+
+  it("answers a delivery while an attempt runs with a retryable 409", async () => {
     let resolveHandler!: (response: Response) => void;
     state.handler = () => new Promise((resolve) => { resolveHandler = resolve; });
+    const first = send();
+    await tick();
+    await tick();
+
+    const second = await send();
+    expect(second.status).toBe(409);
+    expect(second.headers.get("retry-after")).toBe("61");
+    expect(state.starts).toBe(1);
+
+    resolveHandler(ok());
+    expect((await first).status).toBe(200);
+    expect(state.attempt?.state).toBe("completed");
+  });
+
+  it("releases on timeout; the late worker's old token settles nothing", async () => {
+    let resolveLate!: (response: Response) => void;
+    state.handler = () => new Promise((resolve) => { resolveLate = resolve; });
 
     expect((await send()).status).toBe(504);
-    resolveHandler(ok());
-    await new Promise((resolve) => setTimeout(resolve, 0));
+    expect(state.attempt?.state).toBe("failed");
 
-    expect(state.claim).not.toBeNull();
-    expect(state.releases).toEqual([]);
-    expect(await (await send()).json()).toMatchObject({ duplicate: true });
+    // The redelivery takes the claim with a new token and fails.
+    state.handler = () => Response.json({}, { status: 500 });
+    expect((await send()).status).toBe(500);
+    // A third delivery is running when the first worker finally answers.
+    let resolveThird!: (response: Response) => void;
+    state.handler = () => new Promise((resolve) => { resolveThird = resolve; });
+    const third = send();
+    await tick();
+    await tick();
+    expect(state.attempt?.token).toBe("token-3");
+
+    resolveLate(ok());
+    await tick();
+    expect(state.attempt).toMatchObject({ state: "running", token: "token-3" });
+    expect(state.settles.filter((settle) => settle.token === "token-1")).toEqual([
+      { token: "token-1", settlement: "release", held: true },
+      { token: "token-1", settlement: "complete", held: false },
+    ]);
+
+    resolveThird(ok());
+    expect((await third).status).toBe(200);
+    expect(state.attempt?.state).toBe("completed");
+  });
+
+  it("refuses a redelivery of the id for another Site or body with 422", async () => {
+    state.handler = () => Response.json({}, { status: 500 });
+    expect((await send()).status).toBe(500);
+
+    state.requestBody = '{"other":true}';
+    expect((await send()).status).toBe(422);
+    state.requestBody = "{}";
+    state.requestSite = 4;
+    expect((await send()).status).toBe(422);
+    expect(state.starts).toBe(1);
+  });
+
+  it("states the settlement for each kind of answer", () => {
+    expect(phisAddonHookAttemptSettlement(new Response(null, { status: 204 }))).toBe("complete");
+    expect(phisAddonHookAttemptSettlement(new Response(null, { status: 404 }))).toBe("complete");
+    expect(phisAddonHookAttemptSettlement(new Response(null, { status: 408 }))).toBe("release");
+    expect(phisAddonHookAttemptSettlement(new Response(null, { status: 429 }))).toBe("release");
+    expect(phisAddonHookAttemptSettlement(new Response(null, { status: 502 }))).toBe("release");
+    expect(phisAddonHookAttemptSettlement(new Response(null, { status: 302 }))).toBe("release");
+    expect(phisAddonHookAttemptSettlement(undefined)).toBe("release");
   });
 });

@@ -2892,10 +2892,10 @@ CREATE TABLE IF NOT EXISTS phis.server_addon_migrations (
 -- and an integration would have to make every handler idempotent by itself -- which is exactly the work
 -- Core can do once, at the door, for every Add-on.
 --
--- The row reserves the delivery before the handler runs. A successful 2xx handler keeps it; a failed
--- handler releases its own reservation. A timeout alone keeps it until the actual handler settles,
--- so a late handler cannot race another attempt. Partial side effects still need Add-on idempotency.
--- A crashed process leaves an unknown outcome claimed; these rows have no automatic recovery state.
+-- The row reserves the delivery before the handler runs, for a hook without `deliveryRetry`. Once the
+-- handler started it stays, whatever the handler answered: such a delivery is handled at most once. Only
+-- a reservation whose handler never ran is released. Hooks with `deliveryRetry: "onFailure"` claim in
+-- `addon_hook_delivery_attempts` below.
 --
 -- No Site column. A delivery id is the sender's, unique in their system and not per Site, and a hook
 -- that is not Site-scoped has no Site to record anyway.
@@ -2911,6 +2911,46 @@ CREATE TABLE IF NOT EXISTS phis.addon_hook_deliveries (
 -- the sender has stopped retrying.
 CREATE INDEX IF NOT EXISTS addon_hook_deliveries_received_at_idx
   ON phis.addon_hook_deliveries (received_at);
+
+-- The claims of verified hooks that opted in to redelivery after failure (`deliveryRetry: "onFailure"`).
+-- A hook without the opt-in keeps its claims in `addon_hook_deliveries` above; the key is the same
+-- (Add-on, delivery id), and a delivery id already claimed there is acknowledged as a duplicate here too,
+-- so nothing claimed before the opt-in is replayed.
+--
+-- The first claim binds the delivery to its Site, hook and the SHA-256 of the raw body: a redelivery of
+-- that id for another Site, hook or body is refused, so a retry cannot retarget the original delivery.
+-- `state` is 1 Running (an attempt holds `token` until `lease_until`), 2 Failed (released: the next
+-- signed delivery of the id takes a new token) or 3 Completed (2xx or a permanent refusal; later
+-- deliveries are duplicates). Only the current token settles; an attempt taken over after its lease ran
+-- out settles nothing. Forgotten by `hook-deliveries.prune` with `addon_hook_deliveries`.
+CREATE TABLE IF NOT EXISTS phis.addon_hook_delivery_attempts (
+  addon_id VARCHAR(255) NOT NULL REFERENCES phis.server_addons(addon_id) ON DELETE CASCADE,
+  delivery_id VARCHAR(255) NOT NULL,
+  site_id SMALLINT NOT NULL REFERENCES phis.sites(id) ON DELETE CASCADE,
+  hook_id VARCHAR(255) NOT NULL,
+  body_sha256 BYTEA NOT NULL,
+  state SMALLINT NOT NULL,
+  token UUID,
+  lease_until TIMESTAMPTZ,
+  attempts INTEGER NOT NULL DEFAULT 1,
+  received_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+  completed_at TIMESTAMPTZ,
+  CONSTRAINT addon_hook_delivery_attempts_pkey PRIMARY KEY (addon_id, delivery_id),
+  CONSTRAINT addon_hook_delivery_attempts_delivery_id_check CHECK (delivery_id <> ''),
+  CONSTRAINT addon_hook_delivery_attempts_body_sha256_check CHECK (octet_length(body_sha256) = 32),
+  CONSTRAINT addon_hook_delivery_attempts_attempts_check CHECK (attempts >= 1),
+  CONSTRAINT addon_hook_delivery_attempts_state_check CHECK (
+    (state = 1 AND token IS NOT NULL AND lease_until IS NOT NULL AND completed_at IS NULL)
+    OR (state = 2 AND token IS NULL AND lease_until IS NULL AND completed_at IS NULL)
+    OR (state = 3 AND token IS NULL AND lease_until IS NULL AND completed_at IS NOT NULL)
+  )
+);
+
+CREATE INDEX IF NOT EXISTS addon_hook_delivery_attempts_received_at_idx
+  ON phis.addon_hook_delivery_attempts (received_at);
+
+CREATE INDEX IF NOT EXISTS addon_hook_delivery_attempts_site_id_idx
+  ON phis.addon_hook_delivery_attempts (site_id);
 
 -- What Core owes an Add-on, written in the transaction that caused it.
 --

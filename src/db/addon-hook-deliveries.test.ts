@@ -20,7 +20,7 @@ describe("verified Add-on hook delivery claims", () => {
     await expect(claimPhisAddonHookDelivery("@acme/github", "delivery-1"))
       .resolves.toBe("2026-12-12 20:00:00.123456+00");
     expect(query).toHaveBeenCalledWith(
-      expect.stringMatching(/INSERT INTO phis\.addon_hook_deliveries[\s\S]*ON CONFLICT \(addon_id, delivery_id\) DO NOTHING[\s\S]*RETURNING received_at::text/u),
+      expect.stringMatching(/INSERT INTO phis\.addon_hook_deliveries[\s\S]*NOT EXISTS[\s\S]*addon_hook_delivery_attempts[\s\S]*ON CONFLICT \(addon_id, delivery_id\) DO NOTHING[\s\S]*RETURNING received_at::text/u),
       ["@acme/github", "delivery-1"],
     );
   });
