@@ -15,7 +15,7 @@ export const dynamic = "force-dynamic";
  * is validated here, not by the caller: it has to lie in this Site's Site Space. Internal token only.
  */
 export async function POST(request: Request) {
-  const guardError = await guardApiV1(request, { requireInternalToken: true });
+  const guardError = await guardApiV1(request, { token: "site" });
   if (guardError) return guardError;
   const site = await requireSiteFromRequest(request);
   if (!site) return NextResponse.json({ error: "site_not_found" }, { status: 404 });

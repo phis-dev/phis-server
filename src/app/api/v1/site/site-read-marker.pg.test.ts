@@ -8,7 +8,7 @@ import { afterAll, beforeAll, describe, expect, it, vi } from "vitest";
 
 vi.mock("@/lib/api-v1-guard", () => ({
   guardApiV1: () => null,
-  getApiV1TokenMode: () => "internal",
+  readApiV1TokenMode: async () => "site",
 }));
 
 import {

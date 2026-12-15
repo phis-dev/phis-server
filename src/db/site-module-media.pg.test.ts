@@ -21,7 +21,7 @@ vi.mock("@/lib/guards/site-media-api", () => ({
   readRequestedMediaSpaceId: () => null,
 }));
 
-vi.mock("@/lib/api-v1-guard", () => ({ guardApiV1: () => null, getApiV1TokenMode: () => "internal" }));
+vi.mock("@/lib/api-v1-guard", () => ({ guardApiV1: () => null, readApiV1TokenMode: async () => "site" }));
 vi.mock("@/lib/media-storage", async (importOriginal) => ({
   ...(await importOriginal<typeof import("@/lib/media-storage")>()),
   createPhisMediaStorageServiceForProfile: async () => ({

@@ -19,11 +19,14 @@ API; the only pages it renders are the operator pages described under [Operator 
   - `/api/hooks/*` to `/api/v1/hooks/*`, without the Site token
   - `/api/site/forms` through the Form gateway
 - Server-rendered reads call `/api/v1/site`, `/api/v1/site/area`, `/api/v1/site/page` and the other
-  `/api/v1/*` reads directly with the Site token.
+  `/api/v1/*` reads directly with the Site's own key.
 - `/api/v1/*` guards read the token from `x-phis-token`, or from `Authorization: Bearer <token>` when
-  that header is absent; the Site runtime sends the Bearer form. `api.internalToken` has internal scope;
-  `api.publicToken`, when set, is accepted where a route does not require internal scope. Requests
-  without internal scope are rate limited unless `api.disableRateLimit` is `true`. See
+  that header is absent; the Site runtime sends the Bearer form. A route that takes a token names its
+  class: `site` takes only a transport key of exactly the Site `x-phis-site-key` names
+  (`phis.site_credentials`, `phis site credential`, loaded by the Site's unit as a systemd credential),
+  `operator` only `api.internalToken`, which the `phis` CLI uses and no Site holds. `api.publicToken`, when
+  set, is accepted where a route names no class. Public callers are rate limited per address unless
+  `api.disableRateLimit` is `true`; a Site's key is counted per visitor where it relays a form submission. See
   `src/lib/api-v1-guard.ts`.
 - Site-scoped endpoints require `x-phis-site-key`. A request without it is not Site-scoped.
 - No route emits `Access-Control-Allow-*`; browser traffic stays same-origin to the Site.
@@ -77,7 +80,7 @@ not a property of the repository, so they are untracked and an absent one reads 
 | --- | --- |
 | `database.uri` | Connection of the serving role: the running server, and `phis schema check`/`apply` for the Core schema. |
 | `database.migrationUri` | Connection of the migration role, which owns Add-on schemas: `phis addon migrate`, `phis addon purge`, `phis schema drop`. There is no fallback to `database.uri`. |
-| `api.internalToken` | Token with internal scope, used by Site runtimes. The setup pages generate one. |
+| `api.internalToken` | The operator's token: the `phis` CLI carries out commands through the serving instance with it (route class `operator`). No Site holds it and it opens none of a Site's routes; each Site has its own key (`phis site credential`). The setup pages generate one. |
 | `api.publicToken` | Optional token without internal scope. An installation that serves as a translation mirror needs one, or it refuses every reader with `403` ([TRANSLATIONS.md](./TRANSLATIONS.md), "How a mirror is served"). |
 | `api.phisCdnPublicToken` | Token this installation sends when it reads global translations from `translation.mirrorBaseUrl`. |
 | `api.disableRateLimit` | Turns off the per-address rate limit of `/api/v1/*`. |

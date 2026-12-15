@@ -24,7 +24,7 @@ const MAX_REFERENCES_PER_REQUEST = 256;
  * authorized as a preview; the token is the caller's, so the flag says what the render is, not who may.
  */
 export async function POST(request: NextRequest) {
-  const guardError = await guardApiV1(request, { requireInternalToken: true });
+  const guardError = await guardApiV1(request, { token: "site" });
   if (guardError) return guardError;
   const site = await requireSiteFromRequest(request);
   if (!site) return NextResponse.json({ error: "Site not found." }, { status: 404 });

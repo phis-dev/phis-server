@@ -18,6 +18,16 @@ vi.mock("@/lib/config", async (importOriginal) => ({
 }));
 vi.mock("@/lib/site-context", () => ({ requireSiteFromRequest: mocks.site }));
 vi.mock("@/lib/db", () => ({ getPool: () => ({}) }));
+// "site-key" is a key of whichever Site the request names; nothing else is one.
+vi.mock("@/db/site-credentials.mts", async () => {
+  const { createHash } = await import("node:crypto");
+  const siteKeyHash = createHash("sha256").update("site-key").digest();
+  return {
+    findPhisSiteCredentialWithDb: async (_db: unknown, input: { secretHash: Buffer }) =>
+      input.secretHash.equals(siteKeyHash) ? { id: "key-1", siteId: 1 } : null,
+    notePhisSiteCredentialUseWithDb: async () => undefined,
+  };
+});
 vi.mock("@/db/site-module-products.mts", () => ({ listSiteModuleProducts: mocks.rows, listSiteModuleProductProposals: mocks.proposals }));
 vi.mock("@/lib/addons/command-actor", () => ({ resolvePhisCommandActor: mocks.actor }));
 vi.mock("@/lib/module-products-apply", () => ({ applyModuleProductProposal: mocks.apply, recordModuleProductProposals: mocks.record }));
@@ -25,9 +35,12 @@ vi.mock("@/lib/module-products-apply", () => ({ applyModuleProductProposal: mock
 import { GET, POST } from "./route";
 
 const SITE = { id: 1, key: "acme", publicBaseUrl: "https://acme.test", timeZone: "UTC" };
-const INTERNAL = { "user-agent": "t", "x-phis-token": "internal-token", "x-phis-site-key": "acme", "content-type": "application/json" };
+/** The Site's own key: reading, and handing proposals over. */
+const INTERNAL = { "user-agent": "t", "x-phis-token": "site-key", "x-phis-site-key": "acme", "content-type": "application/json" };
+/** The operator's token: taking a proposal now `as` a member. */
+const OPERATOR = { ...INTERNAL, "x-phis-token": "internal-token" };
 
-function post(body: unknown, headers: Record<string, string> = INTERNAL) {
+function post(body: unknown, headers: Record<string, string> = (body as { as?: unknown }).as === undefined ? INTERNAL : OPERATOR) {
   return POST(new Request("https://core.test/api/v1/module-products", { method: "POST", headers, body: JSON.stringify(body) }));
 }
 
@@ -50,6 +63,15 @@ describe("the Module products routes", () => {
       expect((await post({}, headers)).status).toBe(403);
     }
     expect(mocks.site).not.toHaveBeenCalled();
+    expect(mocks.apply).not.toHaveBeenCalled();
+  });
+
+  it("read and take hand-overs by the Site's key only, and take a proposal `as` a member by the operator's only", async () => {
+    expect((await GET(new Request("https://core.test/api/v1/module-products", { headers: OPERATOR }))).status).toBe(403);
+    expect((await post({ package: "@acme/site", proposals: [] }, OPERATOR)).status).toBe(403);
+    expect((await post({ package: "@acme/site", proposal: { key: "pro", sourceLocale: "en", title: "Pro" }, as: "9" }, INTERNAL)).status).toBe(403);
+    expect(mocks.site).not.toHaveBeenCalled();
+    expect(mocks.record).not.toHaveBeenCalled();
     expect(mocks.apply).not.toHaveBeenCalled();
   });
 

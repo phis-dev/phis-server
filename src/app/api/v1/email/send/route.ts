@@ -1,12 +1,13 @@
 import { NextResponse } from "next/server";
 
-import { guardApiV1 } from "@/lib/api-v1-guard";
+import { guardApiV1, readApiV1TokenMode } from "@/lib/api-v1-guard";
 import { notifyPhiPerson } from "@/lib/notifications/enqueue";
 import { resolveSiteFromHeaders } from "@/lib/site-context";
 import { normalizeLocale } from "@/lib/locale";
 import { getSiteByKey } from "@/db/sites";
 import { stripHtml, type SupportedEmailTemplate } from "@/lib/email-templates";
-import { isPhiEmailAddress, normalizePhiEmail } from "@/lib/helpers/normalize";
+import { isPhiEmailAddress, normalizePhiEmail, normalizePhiSiteKey } from "@/lib/helpers/normalize";
+import { PHIS_SITE_KEY_HEADER } from "@/lib/constants/http-headers";
 import { normalizeString } from "@/lib/helpers/request";
 
 type GenericEmailMessage = {
@@ -94,8 +95,17 @@ function resolveSiteOrFail(siteKey: string | null | undefined, headers: Headers)
   return resolveSiteFromHeaders(headers);
 }
 
+/**
+ * A mail Core sends: a registration template, or a verbatim message.
+ *
+ * Two classes in one route. With a Site's key (`site`) the mail is that Site's: the Site is the one
+ * `x-phis-site-key` names and the key belongs to, `siteKey` in the body may only repeat it, and the sender
+ * is the Site's own -- a `from` is refused. A free sender, and a Site named only in the body, are the
+ * operator's (`operator`, `api.internalToken`).
+ */
 export async function POST(request: Request) {
-  const guardError = await guardApiV1(request, { requireInternalToken: true });
+  const operator = (await readApiV1TokenMode(request)) === "operator";
+  const guardError = await guardApiV1(request, { token: operator ? "operator" : "site" });
   if (guardError) {
     return guardError;
   }
@@ -122,9 +132,19 @@ export async function POST(request: Request) {
   );
   const recipientName = normalizeText(payload.name) || "there";
   const requestedSiteKey = normalizeText(payload.siteKey);
-  const site = template
-    ? await resolveSiteOrFail(requestedSiteKey, request.headers)
-    : (requestedSiteKey ? await getSiteByKey(requestedSiteKey) : null);
+  if (!operator) {
+    if (genericBody?.from) {
+      return formatError("A Site sends from its own address; a free from needs the operator's token.", 403);
+    }
+    if (requestedSiteKey && normalizePhiSiteKey(requestedSiteKey) !== normalizePhiSiteKey(request.headers.get(PHIS_SITE_KEY_HEADER))) {
+      return formatError("A Site's key sends for its own Site only.", 403);
+    }
+  }
+  const site = !operator
+    ? await resolveSiteFromHeaders(request.headers)
+    : template
+      ? await resolveSiteOrFail(requestedSiteKey, request.headers)
+      : (requestedSiteKey ? await getSiteByKey(requestedSiteKey) : null);
 
   if (template && !site) {
     return formatError("Missing site context.");

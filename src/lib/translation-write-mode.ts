@@ -59,7 +59,7 @@ export function resolvePhisTranslationWriteMode(input: {
   named: boolean;
   now?: number;
 }): PhisTranslationWriteMode {
-  if (input.tokenMode === "internal") {
+  if (input.tokenMode === "site" || input.tokenMode === "operator") {
     return "extend";
   }
   if (getPhisConfigSync().translation?.allowPublicWrites !== true) {

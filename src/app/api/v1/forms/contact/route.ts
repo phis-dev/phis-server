@@ -51,7 +51,7 @@ function sanitizeHeaderValue(value: string) {
 }
 
 export async function POST(request: Request) {
-  const guardError = await guardApiV1(request, { requireInternalToken: true });
+  const guardError = await guardApiV1(request, { token: "site" });
   if (guardError) {
     return guardError;
   }

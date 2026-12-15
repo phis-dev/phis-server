@@ -17,7 +17,7 @@ const PROVIDER = "https://translation-provider.invalid/translate";
 
 vi.mock("@/lib/api-v1-guard", () => ({
   guardApiV1: () => null,
-  getApiV1TokenMode: () => "internal",
+  readApiV1TokenMode: async () => "site",
 }));
 
 vi.mock("@/lib/config", async (importOriginal) => {

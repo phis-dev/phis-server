@@ -11,7 +11,7 @@ const mocks = vi.hoisted(() => ({
   assets: vi.fn(),
 }));
 
-vi.mock("@/lib/api-v1-guard", () => ({ guardApiV1: mocks.guard, getApiV1TokenMode: () => "internal" }));
+vi.mock("@/lib/api-v1-guard", () => ({ guardApiV1: mocks.guard, readApiV1TokenMode: async () => "site" }));
 vi.mock("@/lib/site-context", () => ({ requireSiteFromRequest: mocks.site }));
 // The route asks for the named scopes only; the fixtures stay catalogue rows, narrowed the way the query does.
 vi.mock("@/db/site-pages", () => ({

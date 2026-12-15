@@ -4,7 +4,7 @@ import { NextRequest, NextResponse } from "next/server";
 
 import { getSiteRequestActorFromRequest } from "@/db/site-request-actor";
 import { touchSession } from "@/db/user-sessions";
-import { getApiV1TokenMode, guardApiV1 } from "@/lib/api-v1-guard";
+import { type ApiV1TokenMode, guardApiV1, readApiV1TokenMode } from "@/lib/api-v1-guard";
 import { PhiBaseRole } from "@/lib/constants/phi-base-roles";
 import {
   canPhiManageAccounting,
@@ -28,7 +28,7 @@ import { requireSiteFromRequest } from "@/lib/site-context";
 
 export type SiteAdminApiContext = {
   site: Awaited<ReturnType<typeof requireSiteFromRequest>>;
-  tokenMode: ReturnType<typeof getApiV1TokenMode>;
+  tokenMode: ApiV1TokenMode;
   session:
     | NonNullable<Awaited<ReturnType<typeof getSiteRequestActorFromRequest>>>["session"]
     | null;
@@ -79,7 +79,7 @@ export async function resolveSiteRoleApiContext(
   },
 ): Promise<SiteRoleApiResolution> {
   const refuse = (error: NextResponse) => ({ context: null, error, refusedByPolicy: false });
-  const guardError = await guardApiV1(request, { requireInternalToken: true });
+  const guardError = await guardApiV1(request, { token: "site" });
   if (guardError) {
     return refuse(guardError);
   }
@@ -89,7 +89,7 @@ export async function resolveSiteRoleApiContext(
     return refuse(NextResponse.json({ error: "Site not found." }, { status: 404 }));
   }
 
-  const tokenMode = getApiV1TokenMode(request);
+  const tokenMode = await readApiV1TokenMode(request);
   // Session and authorization from one statement (`getSiteRequestActorFromRequest`).
   const actor = await getSiteRequestActorFromRequest(request, site.id);
   if (!actor) {

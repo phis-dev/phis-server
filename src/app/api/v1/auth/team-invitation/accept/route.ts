@@ -17,7 +17,7 @@ export const dynamic = "force-dynamic";
  * `409 invitation_used | invitation_revoked | group_retired`.
  */
 export async function POST(request: NextRequest) {
-  const guardError = await guardApiV1(request, { requireInternalToken: true });
+  const guardError = await guardApiV1(request, { token: "site" });
   if (guardError) return guardError;
   const checked = await requireCsrfCheckedSite(request);
   if (!checked.ok) return checked.response;

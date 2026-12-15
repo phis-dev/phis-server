@@ -21,7 +21,7 @@ export const dynamic = "force-dynamic";
  * the account's passkeys for this host; good for one `workflow/passkey/verify` within five minutes.
  */
 export async function POST(request: NextRequest) {
-  const guardError = await guardApiV1(request, { requireInternalToken: true });
+  const guardError = await guardApiV1(request, { token: "site" });
   if (guardError) return guardError;
   const siteContext = await requireSiteFromExplicitKeyRequest(request);
   if (siteContext.error || !siteContext.site) return siteContext.error;

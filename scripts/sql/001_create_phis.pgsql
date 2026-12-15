@@ -4178,6 +4178,31 @@ CREATE UNIQUE INDEX IF NOT EXISTS site_identity_keys_current_unique
   ON phis.site_identity_keys (site_id)
   WHERE retired_at IS NULL;
 
+-- A Site's transport keys (T1): what a Site runtime proves itself with when it calls Core on its own
+-- behalf -- `x-phis-token` (or `Authorization: Bearer`) beside `x-phis-site-key`. Core keeps the SHA-256
+-- of the key, never the key; the key itself exists once, in the file `phis site credential issue`
+-- (or `phis init`) wrote 0600 and the Site's systemd unit loads as a credential. A key is good for its own
+-- Site only. Several may be active at once, so a rotation overlaps; `flags` bit 1 is Revoked, after
+-- which the key is refused. `last_used_at` is written at most once an hour per key and instance, not per
+-- request. The operator's `api.internalToken` is not here and opens none of a Site's routes.
+CREATE TABLE IF NOT EXISTS phis.site_credentials (
+  id UUID PRIMARY KEY,
+  site_id SMALLINT NOT NULL REFERENCES phis.sites(id) ON DELETE CASCADE,
+  secret_hash BYTEA NOT NULL,
+  label VARCHAR(128) NOT NULL DEFAULT '',
+  flags INTEGER NOT NULL DEFAULT 0,
+  created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+  last_used_at TIMESTAMPTZ NULL,
+  CONSTRAINT site_credentials_secret_hash_check CHECK (octet_length(secret_hash) = 32),
+  CONSTRAINT site_credentials_flags_check CHECK (flags >= 0 AND (flags & ~1) = 0)
+);
+
+CREATE UNIQUE INDEX IF NOT EXISTS site_credentials_secret_hash_unique
+  ON phis.site_credentials (secret_hash);
+
+CREATE INDEX IF NOT EXISTS site_credentials_site_id_idx
+  ON phis.site_credentials (site_id);
+
 CREATE TABLE IF NOT EXISTS phis.server_instances (
   instance_id VARCHAR(255) PRIMARY KEY,
   release_build_id VARCHAR(255) NOT NULL,

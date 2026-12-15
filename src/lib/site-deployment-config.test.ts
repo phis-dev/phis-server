@@ -66,6 +66,15 @@ describe("the generated systemd unit", () => {
     expect(first).not.toContain("ExecStop");
     expect(() => buildSystemdUnit(site, settings, { instanceIndex: 2 })).toThrow(/0 to 1/);
   });
+
+  it("loads the Site's key from its source root as the credential the Site reads, for every instance", () => {
+    const credential = /^LoadCredential=phis-site-credential:(\S+)\/config\/phis-site-credential$/m;
+    const first = buildSystemdUnit(site, settings).match(credential);
+    const second = buildSystemdUnit(site, settings, { instanceIndex: 1 }).match(credential);
+    expect(first?.[1]).toBeTruthy();
+    expect(second?.[1]).toBe(first?.[1]);
+    expect(buildSystemdUnit(site, settings)).not.toMatch(/internalToken|PHIS_TOKEN/);
+  });
 });
 
 describe("the web server snippets behind TLS", () => {

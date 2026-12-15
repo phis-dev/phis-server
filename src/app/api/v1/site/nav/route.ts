@@ -11,7 +11,7 @@ import { requireSiteCmsPreviewApiContext } from "@/lib/guards/site-admin-api";
 import { requireSiteFromRequest } from "@/lib/site-context";
 
 export async function GET(request: NextRequest) {
-  const guardError = await guardApiV1(request, { requireInternalToken: true });
+  const guardError = await guardApiV1(request, { token: "site" });
   if (guardError) {
     return guardError;
   }
@@ -37,7 +37,7 @@ export async function GET(request: NextRequest) {
     return NextResponse.json({ error: "Invalid nav revision." }, { status: 400 });
   }
   // Any stored revision may be a draft, so asking for one by id takes the same session a review does.
-  // The internal token alone only proves the Site is asking, not that the visitor may see unpublished work.
+  // The Site's key alone only proves the Site is asking, not that the visitor may see unpublished work.
   if (hasRevision) {
     const { error } = await requireSiteCmsPreviewApiContext(request);
     if (error) {

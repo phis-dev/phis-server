@@ -7,7 +7,7 @@ const mocks = vi.hoisted(() => ({
   search: vi.fn(),
 }));
 
-vi.mock("@/lib/api-v1-guard", () => ({ guardApiV1: mocks.guard, getApiV1TokenMode: () => "internal" }));
+vi.mock("@/lib/api-v1-guard", () => ({ guardApiV1: mocks.guard, readApiV1TokenMode: async () => "site" }));
 vi.mock("@/lib/site-context", () => ({ requireSiteFromRequest: mocks.site }));
 vi.mock("@/db/site-search", () => ({ searchSiteDocuments: mocks.search }));
 
@@ -81,6 +81,6 @@ describe("the Site search read", () => {
     const response = await GET(new NextRequest("https://site.test/api/v1/site/search?q=install"));
 
     expect(response).toBe(refused);
-    expect(mocks.guard).toHaveBeenCalledWith(expect.anything(), { requireInternalToken: true });
+    expect(mocks.guard).toHaveBeenCalledWith(expect.anything(), { token: "site" });
   });
 });

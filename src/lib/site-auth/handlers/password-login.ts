@@ -80,7 +80,7 @@ export async function POST(request: NextRequest) {
   const email = normalizeString(payload.email).toLowerCase();
   const password = normalizeString(payload.password);
 
-  // Measured per account, because the internal token this route arrives with is exempt from the
+  // Measured per account, because the Site's key this route arrives with is exempt from the
   // per-address limit and nothing else counted the guesses.
   const retryAfter = email ? await checkAuthAttemptLimit(request, [`login:${site.id}:${email}`]) : null;
   if (retryAfter !== null) {

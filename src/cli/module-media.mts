@@ -2,6 +2,7 @@ import { createHash } from "node:crypto";
 import { existsSync, readFileSync, realpathSync, statSync } from "node:fs";
 import path from "node:path";
 
+import { PHIS_SITE_CREDENTIAL_FILE } from "../db/site-credentials.mts";
 import { PHIS_SITE_KEY_HEADER, PHIS_TOKEN_HEADER } from "../lib/constants/http-headers.ts";
 import {
   orderPhisModuleMediaFolders,
@@ -18,8 +19,8 @@ import {
  * Everything here reads files and talks HTTP, and nothing reaches the database or the storage: writing an
  * object goes through Core's storage service, which lives in the server process (design/MODULE_MEDIA.md,
  * section 5). The CLI reads each installed package's `phis.media` declaration as text, runs no package code,
- * and posts one folder or one file per request to Core's internal routes with the Site's own token, from the
- * Site's `config/site-runtime.json`.
+ * and posts one folder or one file per request to Core's Site routes with the Site's own key, from the
+ * Site's `config/phis-site-credential`, at the address in its `config/site-runtime.json`.
  */
 
 export type ModuleMediaFileEntry = {
@@ -102,32 +103,54 @@ function throwOnIssues(packages: readonly ModuleMediaPackage[]) {
   }
 }
 
-/** Core's address and the internal token as the Site itself holds them. */
+/**
+ * The Site's transport key, from the file in its source root that its unit loads as a credential
+ * (`config/phis-site-credential`, written by `phis init` or `phis site credential issue`). For the
+ * operator's CLI on the Site host, calling Core on the Site's behalf; the Site runtime itself reads it
+ * from `$CREDENTIALS_DIRECTORY`.
+ */
+export function readPhisSiteCredentialFile(siteRoot: string) {
+  const file = path.join(siteRoot, PHIS_SITE_CREDENTIAL_FILE);
+  if (!existsSync(file)) {
+    throw new Error(`${file} does not exist; the Site's key is read from it (phis site credential issue --out ${file}).`);
+  }
+  const key = readFileSync(file, "utf8").trim();
+  if (!key) {
+    throw new Error(`${file} is empty; issue the Site a key (phis site credential issue).`);
+  }
+  return key;
+}
+
+/** Core's address as the Site holds it (`config/site-runtime.json`), and the Site's own key. */
 export function readSiteRuntimeCore(siteRoot: string) {
   const file = path.join(siteRoot, "config", "site-runtime.json");
   if (!existsSync(file)) {
-    throw new Error(`${file} does not exist; the Site's Core address and token are read from it.`);
+    throw new Error(`${file} does not exist; the Site's Core address is read from it.`);
   }
-  let parsed: { phis?: { apiBaseUrl?: unknown; internalToken?: unknown } };
+  let parsed: { phis?: { apiBaseUrl?: unknown } };
   try {
     parsed = JSON.parse(readFileSync(file, "utf8"));
   } catch (error) {
     throw new Error(`Could not parse ${file}: ${error instanceof Error ? error.message : String(error)}`);
   }
   const apiBaseUrl = typeof parsed.phis?.apiBaseUrl === "string" ? parsed.phis.apiBaseUrl.trim().replace(/\/+$/, "") : "";
-  const internalToken = typeof parsed.phis?.internalToken === "string" ? parsed.phis.internalToken.trim() : "";
-  if (!apiBaseUrl || !internalToken) {
-    throw new Error(`${file} needs phis.apiBaseUrl and phis.internalToken.`);
+  if (!apiBaseUrl) {
+    throw new Error(`${file} needs phis.apiBaseUrl.`);
   }
-  return { apiBaseUrl, internalToken };
+  return { apiBaseUrl, siteToken: readPhisSiteCredentialFile(siteRoot) };
 }
 
 export type Core = ReturnType<typeof readSiteRuntimeCore> & { siteKey: string };
 
 /** One call to an internal route of the Site's Core; the Module products step talks to Core the same way. */
-export async function callCore(core: Core, route: string, init: { method: "GET" | "POST"; json?: unknown; form?: FormData }) {
+export async function callCore(
+  core: Core,
+  route: string,
+  init: { method: "GET" | "POST"; json?: unknown; form?: FormData; token?: string },
+) {
   const headers: Record<string, string> = {
-    [PHIS_TOKEN_HEADER]: core.internalToken,
+    // The Site's own key, unless the call is the operator's (`token`).
+    [PHIS_TOKEN_HEADER]: init.token ?? core.siteToken,
     [PHIS_SITE_KEY_HEADER]: core.siteKey,
     "user-agent": "phis-cli/module-media",
     accept: "application/json",

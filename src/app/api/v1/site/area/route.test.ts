@@ -11,7 +11,7 @@ const mocks = vi.hoisted(() => ({
   previewContext: vi.fn(),
 }));
 
-vi.mock("@/lib/api-v1-guard", () => ({ guardApiV1: mocks.guard, getApiV1TokenMode: () => "internal" }));
+vi.mock("@/lib/api-v1-guard", () => ({ guardApiV1: mocks.guard, readApiV1TokenMode: async () => "site" }));
 vi.mock("@/lib/site-context", () => ({ requireSiteFromRequest: mocks.site }));
 vi.mock("@/lib/guards/site-admin-api", () => ({ requireSiteCmsPreviewApiContext: mocks.previewContext }));
 vi.mock("@/db/site-pages", () => ({

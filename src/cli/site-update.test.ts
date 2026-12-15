@@ -61,7 +61,8 @@ describe("the update sequence after package installation", () => {
     await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));
     const { port } = server.address() as { port: number };
     mkdirSync(path.join(root, "config"));
-    writeFileSync(path.join(root, "config/site-runtime.json"), JSON.stringify({ phis: { apiBaseUrl: `http://127.0.0.1:${port}`, internalToken: "test-token" } }));
+    writeFileSync(path.join(root, "config/site-runtime.json"), JSON.stringify({ phis: { apiBaseUrl: `http://127.0.0.1:${port}` } }));
+    writeFileSync(path.join(root, "config", "phis-site-credential"), "test-token");
   });
   afterEach(async () => {
     warn.mockRestore();
@@ -75,7 +76,8 @@ describe("the update sequence after package installation", () => {
   }
 
   it("warns on unreachable Core, defers products and completes the build even with JSON output", async () => {
-    writeFileSync(path.join(root, "config/site-runtime.json"), JSON.stringify({ phis: { apiBaseUrl: "http://127.0.0.1:1", internalToken: "test-token" } }));
+    writeFileSync(path.join(root, "config/site-runtime.json"), JSON.stringify({ phis: { apiBaseUrl: "http://127.0.0.1:1" } }));
+    writeFileSync(path.join(root, "config", "phis-site-credential"), "test-token");
     expect(await run()).toMatchObject({ moduleMedia: null, moduleProducts: null, release: { releaseId: "test-release" } });
     expect(warn.mock.calls[0]![0]).toMatch(/@acme\/pictures.*not reachable.*Continuing.*phis module media sync --site acme/);
     expect(warn.mock.calls[1]![0]).toMatch(/proposals deferred.*phis module products sync --site acme/);

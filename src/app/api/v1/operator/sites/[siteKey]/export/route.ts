@@ -23,7 +23,7 @@ export const dynamic = "force-dynamic";
  * the Site is the one in the address.
  */
 export async function POST(request: NextRequest, context: { params: Promise<{ siteKey: string }> }) {
-  const guardError = await guardApiV1(request, { requireInternalToken: true });
+  const guardError = await guardApiV1(request, { token: "operator" });
   if (guardError) {
     return guardError;
   }

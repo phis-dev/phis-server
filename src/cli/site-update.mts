@@ -13,6 +13,7 @@ export async function runSiteUpdateAfterInstall(input: {
   packageNames: readonly string[];
   manager: PhiSiteScaffoldPackageManager;
   as?: string;
+  operatorToken?: string;
   json: boolean;
 }) {
   const moduleMedia = await syncModuleMediaWithWarnings(input);

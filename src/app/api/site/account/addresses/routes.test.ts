@@ -16,7 +16,7 @@ const mocks = vi.hoisted(() => {
 });
 
 // The guard is the real one; only what it reads is stood in for.
-vi.mock("@/lib/api-v1-guard", () => ({ guardApiV1: async () => null, getApiV1TokenMode: () => "internal" }));
+vi.mock("@/lib/api-v1-guard", () => ({ guardApiV1: async () => null, readApiV1TokenMode: async () => "site" }));
 vi.mock("@/lib/site-context", () => ({ requireSiteFromRequest: async () => ({ id: 4, key: "example" }) }));
 vi.mock("@/db/site-request-actor", () => ({ getSiteRequestActorFromRequest: mocks.actor }));
 vi.mock("@/db/user-sessions", () => ({ touchSession: async () => undefined }));

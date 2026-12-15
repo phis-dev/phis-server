@@ -1,12 +1,17 @@
 import "server-only";
 
+import { createHash, timingSafeEqual } from "node:crypto";
+
 import { NextResponse } from "next/server";
 
 import { getPhisConfigSync } from "@/lib/config";
 import { SESSION_COOKIE_NAME, sha256Hex } from "@/lib/auth";
 import { readPhiClientIp } from "@/lib/helpers/request";
 import { checkRateLimit, getClientIp } from "@/lib/rate-limit";
-import { PHIS_FORM_RELAY_HEADER, PHIS_TOKEN_HEADER } from "@/lib/constants/http-headers";
+import { PHIS_FORM_RELAY_HEADER, PHIS_SITE_KEY_HEADER, PHIS_TOKEN_HEADER } from "@/lib/constants/http-headers";
+import { findPhisSiteCredentialWithDb, notePhisSiteCredentialUseWithDb } from "@/db/site-credentials.mts";
+import { getPool } from "@/lib/db";
+import { normalizePhiSiteKey } from "@/lib/helpers/normalize";
 
 const AUTH_HEADER = "authorization";
 
@@ -20,7 +25,7 @@ const AUTH_HEADER = "authorization";
  * shuts out precisely the caller a mirror exists for.
  *
  * It was exempt altogether until now, which was never a limit for anybody it applied to: the internal
- * token is already exempt one condition below, so the exemption only ever covered a public caller. The
+ * token was already exempt one condition below, so the exemption only ever covered a public caller. The
  * README has described the intended behaviour the whole time.
  *
  * This bounds load, not spend. A public request reaches a provider only where
@@ -95,23 +100,38 @@ function isCrossOriginBrowserWrite(request: Request) {
   }
 }
 
+/**
+ * The class of a route that takes a token (SPLIT-HOST-AND-SITE-CLI.md, T1).
+ *
+ * `site`: a Site runtime's own calls -- `auth/*`, `site/*`, `forms/*`, `/api/site/*`, Module media and
+ * products, Add-on routes with `auth: "internal"`. Only a transport key of exactly the Site
+ * `x-phis-site-key` names opens it (`phis.site_credentials`); the operator's token does not.
+ *
+ * `operator`: what the operator's `phis` CLI carries out through the serving instance -- Add-on commands
+ * and jobs, the mail outbox, Media imports and repairs, `/api/v1/operator/sites/*`. Only
+ * `api.internalToken` opens it; a Site's key does not.
+ */
+export type ApiV1TokenClass = "site" | "operator";
+
 type GuardOptions = {
-  requireInternalToken?: boolean;
+  /** The route's class. Absent, any token -- the public one included -- passes, and with `allowMissingToken` none. */
+  token?: ApiV1TokenClass;
   allowMissingToken?: boolean;
 };
 
-export type ApiV1TokenMode = "internal" | "public" | null;
+/** Who presented which token: the operator, a Site by its own key, the public read token, or nobody. */
+export type ApiV1TokenMode = "operator" | "site" | "public" | null;
 
 function getPublicToken() {
   return getPhisConfigSync().api?.publicToken?.trim() ?? "";
 }
 
-function getInternalToken() {
+function getOperatorToken() {
   return getPhisConfigSync().api?.internalToken?.trim() ?? "";
 }
 
 function readProvidedToken(request: Request) {
-  const tokenFromHeader = request.headers.get(PHIS_TOKEN_HEADER);
+  const tokenFromHeader = request.headers.get(PHIS_TOKEN_HEADER)?.trim();
   const tokenFromAuth = request.headers.get(AUTH_HEADER);
   const authMatch =
     tokenFromAuth?.toLowerCase().startsWith("bearer ") ? tokenFromAuth.slice(7).trim() : "";
@@ -119,29 +139,89 @@ function readProvidedToken(request: Request) {
   return tokenFromHeader || authMatch || "";
 }
 
-export function getApiV1TokenMode(request: Request): ApiV1TokenMode {
+/** Equal without saying how far apart: both sides are digested first, so their lengths leak nothing either. */
+function sameSecret(provided: Buffer, expected: string) {
+  return expected !== "" && timingSafeEqual(provided, createHash("sha256").update(expected, "utf8").digest());
+}
+
+/*
+ * A Site key Core has just confirmed, so a page's dozen calls cost one lookup rather than twelve. Held
+ * for SITE_KEY_CACHE_MS: a revoked key is refused by every instance within that time. A key that is not
+ * found is not remembered -- the lookup is one unique index -- and the map is cleared, not grown, past
+ * SITE_KEY_CACHE_MAX entries.
+ */
+const SITE_KEY_CACHE_MS = 30_000;
+const SITE_KEY_CACHE_MAX = 512;
+const SITE_KEY_USE_NOTE_MS = 60 * 60_000;
+const siteKeyCache = new Map<string, { id: string; until: number }>();
+const siteKeyUseNoted = new Map<string, number>();
+
+/** For tests: forget the confirmed keys. */
+export function resetApiV1SiteKeyCacheForTest() {
+  siteKeyCache.clear();
+  siteKeyUseNoted.clear();
+}
+
+async function confirmSiteKey(siteKey: string, secretHash: Buffer) {
+  const cacheKey = `${secretHash.toString("hex")}\n${siteKey}`;
+  const now = Date.now();
+  const cached = siteKeyCache.get(cacheKey);
+  if (cached && cached.until > now) return cached.id;
+  const found = await findPhisSiteCredentialWithDb(getPool(), { siteKey, secretHash });
+  if (!found) {
+    siteKeyCache.delete(cacheKey);
+    return null;
+  }
+  if (siteKeyCache.size >= SITE_KEY_CACHE_MAX) siteKeyCache.clear();
+  siteKeyCache.set(cacheKey, { id: found.id, until: now + SITE_KEY_CACHE_MS });
+  // `last_used_at` to within an hour: one write per key, instance and hour, never one per request.
+  if ((siteKeyUseNoted.get(found.id) ?? 0) + SITE_KEY_USE_NOTE_MS <= now) {
+    siteKeyUseNoted.set(found.id, now);
+    void notePhisSiteCredentialUseWithDb(getPool(), found.id).catch(() => {});
+  }
+  return found.id;
+}
+
+async function resolveTokenMode(request: Request): Promise<ApiV1TokenMode> {
   const providedToken = readProvidedToken(request);
   if (!providedToken) {
     return null;
   }
-
-  if (providedToken === getInternalToken()) {
-    return "internal";
+  const provided = createHash("sha256").update(providedToken, "utf8").digest();
+  if (sameSecret(provided, getOperatorToken())) {
+    return "operator";
   }
-
-  if (providedToken === getPublicToken()) {
+  if (sameSecret(provided, getPublicToken())) {
     return "public";
   }
-
+  const siteKey = normalizePhiSiteKey(request.headers.get(PHIS_SITE_KEY_HEADER));
+  if (siteKey && await confirmSiteKey(siteKey, provided)) {
+    return "site";
+  }
   return null;
 }
 
+const tokenModes = new WeakMap<Request, Promise<ApiV1TokenMode>>();
+
+/**
+ * Which token this request carries, decided once per request: the guard and the handler after it ask
+ * the same question and get the same answer for one lookup.
+ */
+export function readApiV1TokenMode(request: Request): Promise<ApiV1TokenMode> {
+  let mode = tokenModes.get(request);
+  if (!mode) {
+    mode = resolveTokenMode(request);
+    tokenModes.set(request, mode);
+  }
+  return mode;
+}
+
 export async function guardApiV1(request: Request, options: GuardOptions = {}) {
-  const tokenMode = getApiV1TokenMode(request);
+  const tokenMode = await readApiV1TokenMode(request);
 
   if (
-    options.requireInternalToken
-      ? tokenMode !== "internal"
+    options.token
+      ? tokenMode !== options.token
       : !options.allowMissingToken && tokenMode === null
   ) {
     return NextResponse.json({ error: "Forbidden." }, { status: 403 });
@@ -167,14 +247,16 @@ export async function guardApiV1(request: Request, options: GuardOptions = {}) {
   }
 
   const config = getPhisConfigSync();
-  const shouldRateLimit = tokenMode !== "internal" && config.api?.disableRateLimit !== true;
-
   /*
-   * The internal token passes the per-address limit below, and the form relay holds it for every
-   * visitor at once. What it marks as a visitor's submission is counted per visitor instead.
+   * The operator and a Site pass the per-address limit below. A Site's key speaks for every visitor of the
+   * Site at once -- its server-side reads carry no visitor's address, so one bucket would be the whole
+   * Site's -- and the one place it relays a visitor's own act, a form submission, is counted per visitor
+   * instead. The operator's token is never a relay.
    */
+  const shouldRateLimit = tokenMode !== "operator" && tokenMode !== "site" && config.api?.disableRateLimit !== true;
+
   if (
-    tokenMode === "internal" &&
+    tokenMode === "site" &&
     request.headers.get(PHIS_FORM_RELAY_HEADER) === "1" &&
     getPhisConfigSync().api?.disableRateLimit !== true
   ) {

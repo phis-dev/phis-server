@@ -1,4 +1,5 @@
 import { PHIS_DEFAULT_SITE_INSTANCE_ROOT, PHIS_DEFAULT_SITE_SOURCE_ROOT } from "./host-layout.ts";
+import { PHIS_SITE_CREDENTIAL_FILE, PHIS_SITE_CREDENTIAL_NAME } from "./site-credential-names.ts";
 import {
   PHI_ACME_WEBROOT,
   renderApacheAcmeChallenge,
@@ -362,6 +363,7 @@ export function buildSystemdUnit(
     );
   }
   const port = requireInstancePort(instance, "systemd");
+  const credentialFile = `${resolveSiteSource(site, settings).path.replace(/\/+$/, "")}/${PHIS_SITE_CREDENTIAL_FILE}`;
   return `[Unit]
 Description=${site.name} site runtime (${instance.host}:${port})
 After=network.target
@@ -372,6 +374,8 @@ WorkingDirectory=${instance.path}
 Environment=NODE_ENV=production
 Environment=HOSTNAME=127.0.0.1
 Environment=PORT=${port}
+# The Site's transport key (phis site credential), read by the Site from $CREDENTIALS_DIRECTORY/${PHIS_SITE_CREDENTIAL_NAME}.
+LoadCredential=${PHIS_SITE_CREDENTIAL_NAME}:${credentialFile}
 # Rendered Public pages are kept in this process's memory, 128 MB unless set here. Every instance holds
 # its own, so size the host for all of them.
 #Environment=PHIS_RENDER_CACHE_MB=128

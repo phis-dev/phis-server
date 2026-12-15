@@ -19,7 +19,7 @@ import { requireSiteFromRequest } from "@/lib/site-context";
  * `GET /api/v1/site/search?q=&areas=public,app&limit=` -- the Site's Pages matching a visitor's query
  * (SEARCH.md), in the language of the request.
  *
- * Asked by the Site while it draws its results Page, with the internal token: the Site has already
+ * Asked by the Site while it draws its results Page, with its own key: the Site has already
  * decided which Areas this visitor may search -- a Public Page searches Public, an App Page searches App
  * and Public, and nobody reaches an App Page without signing in -- and names them in `areas`. An Area
  * outside the indexed two is a mistake in the request, not a thing to search less of.
@@ -28,7 +28,7 @@ import { requireSiteFromRequest } from "@/lib/site-context";
  * so to the visitor, and the one request that still arrives is a link somebody typed.
  */
 export async function GET(request: NextRequest) {
-  const guardError = await guardApiV1(request, { requireInternalToken: true });
+  const guardError = await guardApiV1(request, { token: "site" });
   if (guardError) return guardError;
 
   const site = await requireSiteFromRequest(request);

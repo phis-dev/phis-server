@@ -104,14 +104,14 @@ beforeEach(() => {
 });
 
 describe("canonical Auth endpoints", () => {
-  it("returns the site-specific public manifest without bypassing the internal guard", async () => {
+  it("returns the site-specific public manifest without bypassing the Site key guard", async () => {
     mocks.manifest.mockResolvedValue({ siteId: 7, methods: [{ key: "password" }] });
     const request = new Request("https://server.test/api/v1/auth/manifest?site=example");
     const response = await getManifest(request);
 
     expect(response.status).toBe(200);
     expect(await response.json()).toEqual({ siteId: 7, methods: [{ key: "password" }] });
-    expect(mocks.guard).toHaveBeenCalledWith(request, { requireInternalToken: true });
+    expect(mocks.guard).toHaveBeenCalledWith(request, { token: "site" });
   });
 
   it("short-circuits every canonical endpoint when the internal guard rejects", async () => {

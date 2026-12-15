@@ -36,7 +36,9 @@ describe("what a request may write to the global store", () => {
   it("lets the platform itself do both, whatever the flags say", () => {
     configure({ allowPublicWrites: false });
 
-    expect(resolvePhisTranslationWriteMode({ tokenMode: "internal", named: false, now: NOW }))
+    expect(resolvePhisTranslationWriteMode({ tokenMode: "site", named: false, now: NOW }))
+      .toBe("extend");
+    expect(resolvePhisTranslationWriteMode({ tokenMode: "operator", named: false, now: NOW }))
       .toBe("extend");
   });
 

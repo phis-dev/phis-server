@@ -19,7 +19,7 @@ vi.mock("@/db/media-spaces", async (importOriginal) => ({
   isEffectiveMediaGroupMember: mocks.groupMember,
 }));
 vi.mock("@/db/user-sessions", () => ({ getSessionFromRequest: mocks.session }));
-vi.mock("@/lib/api-v1-guard", () => ({ getApiV1TokenMode: mocks.tokenMode }));
+vi.mock("@/lib/api-v1-guard", () => ({ readApiV1TokenMode: async (request: Request) => mocks.tokenMode(request) }));
 
 import {
   PhiMediaDeliveryPolicy,
@@ -54,7 +54,7 @@ function protectedAsset(overrides: Partial<MediaAssetRecord> = {}): MediaAssetRe
 const delivery = () => new NextRequest("https://site.test/api/site/media/9/content");
 
 function visitor(options: {
-  token?: "internal" | "public" | null;
+  token?: "site" | "operator" | "public" | null;
   userId?: number | null;
   space?: { kind: number; userId?: number | null; groupId?: number | null } | null;
   member?: boolean;
@@ -113,7 +113,7 @@ describe("Who may be delivered a Media Asset", () => {
       PhiMediaLifecycleStatus.Failed,
     ]) {
       for (const deliveryPolicy of Object.values(PhiMediaDeliveryPolicy)) {
-        visitor({ token: "internal", userId: 7, space: { kind: PhisMediaSpaceKind.Site } });
+        visitor({ token: "site", userId: 7, space: { kind: PhisMediaSpaceKind.Site } });
         await expect(
           canDeliverMediaAsset(delivery(), protectedAsset({ lifecycleStatus, deliveryPolicy })),
           `${lifecycleStatus}/${deliveryPolicy}`,
@@ -122,10 +122,13 @@ describe("Who may be delivered a Media Asset", () => {
     }
   });
 
-  it("delivers an internal Asset to the internal token alone", async () => {
+  it("delivers an internal Asset to the Site's key alone", async () => {
     const internal = protectedAsset({ deliveryPolicy: PhiMediaDeliveryPolicy.Internal });
-    visitor({ token: "internal" });
+    visitor({ token: "site" });
     await expect(canDeliverMediaAsset(delivery(), internal)).resolves.toBe(true);
+    // The operator's token is not the Site's.
+    visitor({ token: "operator" });
+    await expect(canDeliverMediaAsset(delivery(), internal)).resolves.toBe(false);
     // A signed-in person is not an internal caller: the session does not stand in for the token.
     visitor({ token: "public", userId: 7 });
     await expect(canDeliverMediaAsset(delivery(), internal)).resolves.toBe(false);
@@ -175,7 +178,7 @@ describe("Who may be delivered a Media Asset", () => {
   });
 
   it("refuses a delivery policy it does not know", async () => {
-    visitor({ token: "internal", userId: 7, space: { kind: PhisMediaSpaceKind.Site } });
+    visitor({ token: "site", userId: 7, space: { kind: PhisMediaSpaceKind.Site } });
     await expect(canDeliverMediaAsset(delivery(), protectedAsset({ deliveryPolicy: 99 }))).resolves.toBe(false);
   });
 

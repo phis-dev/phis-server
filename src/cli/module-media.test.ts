@@ -119,7 +119,8 @@ describe("sync talks to Core over HTTP only", () => {
     const { port } = server.address() as { port: number };
     base = `http://127.0.0.1:${port}`;
     mkdirSync(path.join(root, "config"), { recursive: true });
-    writeFileSync(path.join(root, "config", "site-runtime.json"), JSON.stringify({ phis: { apiBaseUrl: base, internalToken: "tok-test" } }));
+    writeFileSync(path.join(root, "config", "site-runtime.json"), JSON.stringify({ phis: { apiBaseUrl: base } }));
+    writeFileSync(path.join(root, "config", "phis-site-credential"), "tok-test");
     writePackage({
       folders: [{ key: "root", name: "Acme" }],
       files: [{ key: "icon", file: "dist/icon.png", folder: "root", alt: "Icon" }],
@@ -205,7 +206,8 @@ describe("sync talks to Core over HTTP only", () => {
   });
 
   it("fails with a clear message when Core is not reachable", async () => {
-    writeFileSync(path.join(root, "config", "site-runtime.json"), JSON.stringify({ phis: { apiBaseUrl: "http://127.0.0.1:1", internalToken: "t" } }));
+    writeFileSync(path.join(root, "config", "site-runtime.json"), JSON.stringify({ phis: { apiBaseUrl: "http://127.0.0.1:1" } }));
+    writeFileSync(path.join(root, "config", "phis-site-credential"), "t");
     await expect(syncModuleMedia({ siteKey: "acme", siteRoot: root, packageNames: [PKG] })).rejects.toThrow(/not reachable/);
   });
 
@@ -267,7 +269,8 @@ describe("sync talks to Core over HTTP only", () => {
   });
 
   it("warns if the read-only media check cannot reach Core", async () => {
-    writeFileSync(path.join(root, "config", "site-runtime.json"), JSON.stringify({ phis: { apiBaseUrl: "http://127.0.0.1:1", internalToken: "t" } }));
+    writeFileSync(path.join(root, "config", "site-runtime.json"), JSON.stringify({ phis: { apiBaseUrl: "http://127.0.0.1:1" } }));
+    writeFileSync(path.join(root, "config", "phis-site-credential"), "t");
     const warn = vi.fn();
     await checkModuleMedia({ siteKey: "acme", siteRoot: root, packageNames: [PKG] }, warn);
     expect(warn).toHaveBeenCalledWith(expect.stringMatching(/Could not check Module media.*not reachable.*phis module media sync --site acme/));

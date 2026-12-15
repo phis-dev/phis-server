@@ -4,7 +4,7 @@ import { readPhisSitePackageProductProposal } from "@phis/contracts/products";
 
 import { listSiteModuleProductProposals, listSiteModuleProducts } from "@/db/site-module-products.mts";
 import { resolvePhisCommandActor } from "@/lib/addons/command-actor";
-import { guardApiV1 } from "@/lib/api-v1-guard";
+import { guardApiV1, readApiV1TokenMode } from "@/lib/api-v1-guard";
 import { getPool } from "@/lib/db";
 import { resolvePhiLocaleCapability } from "@/lib/locale";
 import { logRuntimeEvent } from "@/lib/log";
@@ -32,10 +32,10 @@ function readKnownProposal(packageName: string, value: unknown) {
  * proposals Core keeps for the Builder's activation with why each still waits (`proposals`).
  *
  * What `phis module products sync` reads to post only what is not taken yet, and what `list` reads to say
- * what became of each. Internal token only, the Site named by `x-phis-site-key`, as the Module media routes.
+ * what became of each. The Site's own key only, the Site named by `x-phis-site-key`, as the Module media routes.
  */
 export async function GET(request: Request) {
-  const guardError = await guardApiV1(request, { requireInternalToken: true });
+  const guardError = await guardApiV1(request, { token: "site" });
   if (guardError) return guardError;
   const site = await requireSiteFromRequest(request);
   if (!site) return NextResponse.json({ error: "site_not_found" }, { status: 404 });
@@ -63,12 +63,19 @@ export async function GET(request: Request) {
  * proposal; waiting and refused are answers, not HTTP errors, so a run can go on and report every one.
  */
 export async function POST(request: Request) {
-  const guardError = await guardApiV1(request, { requireInternalToken: true });
+  // Neither a Site's key nor the operator's: refused before the body is read.
+  const mode = await readApiV1TokenMode(request);
+  if (mode !== "site" && mode !== "operator") return NextResponse.json({ error: "Forbidden." }, { status: 403 });
+  const body = await request.json().catch(() => null) as Record<string, unknown> | null;
+  /*
+   * Handing over is the Site's own (its key). Taking a proposal now `as` a member acts as that person,
+   * which is the operator's (`api.internalToken`), as `phis addon command --as` is.
+   */
+  const guardError = await guardApiV1(request, { token: body?.as === undefined ? "site" : "operator" });
   if (guardError) return guardError;
   const site = await requireSiteFromRequest(request);
   if (!site) return NextResponse.json({ error: "site_not_found" }, { status: 404 });
 
-  const body = await request.json().catch(() => null) as Record<string, unknown> | null;
   if (isPhisModuleMediaPackageName(body?.package) && body.as === undefined && body.proposal === undefined && Array.isArray(body.proposals)) {
     const handedOver = body.package;
     const read = body.proposals.map((entry) => readKnownProposal(handedOver, entry));

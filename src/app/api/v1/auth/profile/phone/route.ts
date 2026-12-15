@@ -12,5 +12,5 @@ export const dynamic = "force-dynamic";
  * with `phone` on every Site the person is a member of (users:v1).
  */
 export async function PATCH(request: NextRequest) {
-  return (await guardApiV1(request, { requireInternalToken: true })) ?? handleProfilePhone(request);
+  return (await guardApiV1(request, { token: "site" })) ?? handleProfilePhone(request);
 }

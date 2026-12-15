@@ -87,14 +87,15 @@ describe("sync talks to Core over HTTP only", () => {
     await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));
     base = `http://127.0.0.1:${(server.address() as { port: number }).port}`;
     mkdirSync(path.join(root, "config"), { recursive: true });
-    writeFileSync(path.join(root, "config", "site-runtime.json"), JSON.stringify({ phis: { apiBaseUrl: base, internalToken: "tok-test" } }));
+    writeFileSync(path.join(root, "config", "site-runtime.json"), JSON.stringify({ phis: { apiBaseUrl: base } }));
+    writeFileSync(path.join(root, "config", "phis-site-credential"), "tok-test");
   });
   afterEach(() => new Promise<void>((resolve) => server.close(() => resolve())));
 
   it("hands the package's proposals over, then posts each one not taken yet with the member it is taken as, and nothing for one that is", async () => {
     writePackage({ products: [{ key: "pro", title: "Pro" }, { key: "basic", title: "Basic" }] });
     rows = [{ packageName: PKG, key: "basic", productKey: "acme.site.basic", flags: 0, createdAt: "x" }];
-    const report = await syncModuleProducts({ siteKey: "acme", siteRoot: root, packageNames: [PKG], as: "ops@acme.test" });
+    const report = await syncModuleProducts({ siteKey: "acme", siteRoot: root, packageNames: [PKG], as: "ops@acme.test", operatorToken: "operator-test" });
     expect(report.items.map((item) => `${item.key}:${item.status}`)).toEqual(["pro:created", "basic:taken"]);
     expect(seen.map((entry) => `${entry.method} ${entry.url}`)).toEqual(["GET /api/v1/module-products", "POST /api/v1/module-products", "POST /api/v1/module-products"]);
     // The hand-over carries the package's language on every proposal.
@@ -102,10 +103,15 @@ describe("sync talks to Core over HTTP only", () => {
       package: PKG, proposals: [{ key: "pro", sourceLocale: "en", title: "Pro" }, { key: "basic", sourceLocale: "en", title: "Basic" }],
     });
     expect(JSON.parse(seen[2]!.body)).toEqual({ package: PKG, proposal: { key: "pro", sourceLocale: "en", title: "Pro" }, as: "ops@acme.test" });
-    for (const entry of seen) {
-      expect(entry.token).toBe("tok-test");
-      expect(entry.site).toBe("acme");
-    }
+    // Reading and handing over by the Site's own key; taking it as a member by the operator's token.
+    expect(seen.map((entry) => entry.token)).toEqual(["tok-test", "tok-test", "operator-test"]);
+    for (const entry of seen) expect(entry.site).toBe("acme");
+  });
+
+  it("refuses to take a proposal as a member without the operator's token", async () => {
+    writePackage({ products: [{ key: "pro", title: "Pro" }] });
+    await expect(syncModuleProducts({ siteKey: "acme", siteRoot: root, packageNames: [PKG], as: "ops@acme.test" }))
+      .rejects.toThrow(/operator's/);
   });
 
   it("without a member only hands the proposals over, each waiting for the Builder's activation", async () => {

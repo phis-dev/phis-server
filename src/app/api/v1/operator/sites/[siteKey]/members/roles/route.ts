@@ -22,7 +22,7 @@ export const dynamic = "force-dynamic";
  * the Users page's (`setPhisSiteMemberCoreRoles`). Internal token only.
  */
 export async function POST(request: NextRequest, context: { params: Promise<{ siteKey: string }> }) {
-  const guardError = await guardApiV1(request, { requireInternalToken: true });
+  const guardError = await guardApiV1(request, { token: "operator" });
   if (guardError) {
     return guardError;
   }

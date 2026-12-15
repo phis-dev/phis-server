@@ -2,7 +2,7 @@ import { NextResponse } from "next/server";
 
 import { getSiteRuntimeConfig } from "@/db/sites";
 import { createJsonResponse } from "@/lib/api-response";
-import { getApiV1TokenMode, guardApiV1 } from "@/lib/api-v1-guard";
+import { guardApiV1, readApiV1TokenMode } from "@/lib/api-v1-guard";
 import { getPhisConfig } from "@/lib/config";
 import { PHI_CANONICAL_SOURCE_LOCALE } from "@/lib/locale";
 import { requireSiteFromRequest } from "@/lib/site-context";
@@ -16,7 +16,7 @@ export async function GET(request: Request) {
     return guardError;
   }
 
-  const tokenMode = getApiV1TokenMode(request);
+  const tokenMode = await readApiV1TokenMode(request);
   if (tokenMode === "public") {
     const config = await getPhisConfig();
     if (config.translation?.allowPublicReads !== true) {

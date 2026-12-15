@@ -22,7 +22,7 @@ The shapes both sides read are in `@phis/contracts/search`.
 
 ## Endpoints
 
-All three take the internal token and `x-phis-site-key`; a browser never reaches them.
+All three take the Site's own transport key and `x-phis-site-key` (route class `site`); a browser never reaches them.
 
 | | |
 |---|---|

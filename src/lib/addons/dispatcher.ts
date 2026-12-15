@@ -152,7 +152,7 @@ async function resolveApiIdentity(
     };
   }
 
-  const guardError = await guardApiV1(request, { requireInternalToken: true });
+  const guardError = await guardApiV1(request, { token: "site" });
   if (guardError) {
     return { error: guardError, site: null, actor: null };
   }

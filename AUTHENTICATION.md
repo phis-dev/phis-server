@@ -440,10 +440,11 @@ server-validated relative Site paths.
 
 ## 11. HTTP boundary
 
-The canonical `@phis/server` API lives under `/api/v1/auth/*` and requires the internal API token. A Site
-mounts the browser-facing same-origin facade `/api/auth/*` from `@phis/ui/next/route-handlers`; it forwards
-`/api/auth/<path>` to `/api/v1/auth/<path>`, injects the Site key and the internal token, and transports the
-host-bound session cookie. Browser code never receives the server API token or provider secret.
+The canonical `@phis/server` API lives under `/api/v1/auth/*` and requires the Site's own transport key
+(route class `site`: a key of exactly the Site `x-phis-site-key` names; the operator's `api.internalToken`
+is refused). A Site mounts the browser-facing same-origin facade `/api/auth/*` from
+`@phis/ui/next/route-handlers`; it forwards `/api/auth/<path>` to `/api/v1/auth/<path>`, injects the Site key
+header and the Site's transport key, and transports the host-bound session cookie. Browser code never receives the server API token or provider secret.
 
 The `/api/v1/auth/*` operations are:
 
@@ -470,7 +471,7 @@ The request and response schemas are listed in the generated [API reference](./d
 
 The implementations of `csrf`, `password/login`, `logout`, `me`, `password/reset/*` and `profile/*` live
 in `src/lib/site-auth/handlers/` and are reachable only through the matching `/api/v1/auth/*` routes, which
-require the internal token. A Site's `/api/auth` door forwards to them. The operator console asks
+require the Site's key. A Site's `/api/auth` door forwards to them. The operator console asks
 `/api/operator/auth/csrf` for its own token.
 
 Unknown method keys, stages, callback origins, and fields are rejected. Redirect destinations are

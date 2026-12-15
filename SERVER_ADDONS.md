@@ -321,9 +321,10 @@ because a hook has no authentication policy to fall back on and Core will not gu
 
 `auth` takes one of three values (`PhisAddonAuthPolicy`):
 
-- `internal` -- the caller holds the internal API token, which is what a Site's server presents. No user
-  is resolved; the handler sees an internal actor.
-- `site-user` -- the internal API token and a signed-in user of the Site. `siteScoped` must be `true`, and
+- `internal` -- the caller holds the transport key of the Site `x-phis-site-key` names, which is what that
+  Site's server presents (route class `site`; the operator's `api.internalToken` is refused, as is another
+  Site's key). No user is resolved; the handler sees an internal actor.
+- `site-user` -- the Site's transport key and a signed-in user of the Site. `siteScoped` must be `true`, and
   the route names its `area` and, in a staff Area, `requires`, which Core checks before the handler
   ([Areas and levels](#areas-and-levels)); refused with `403` otherwise. (`site-admin` is gone since 0.12.)
 - `operator` -- an operator session. `siteScoped` is the descriptor's choice here, since an operator is
@@ -913,8 +914,9 @@ who is not disabled, and the command's capabilities are bound to that person as 
 are: the command's `area` and `requires` are checked for them before its handler, `levels:v1` answers for
 them, the guarded queries refuse what they may not do, and what
 they write carries them as its author. A command can therefore do nothing that person could not do in
-the browser. Naming somebody is safe because the route takes only the internal token, which only the
-operator holds; no request to an Add-on's own routes reaches it.
+the browser. Naming somebody is safe because the route takes only the operator's token
+(`api.internalToken`, route class `operator`), which no Site holds; no request to an Add-on's own routes
+reaches it.
 
 A handler throws to refuse, and its message is what the operator reads (`422`). A command Core would
 not start -- not installed, not declared, not enabled for the Site, a build the registry does not
@@ -2200,7 +2202,8 @@ since neither part may hold a dot.
 
 Core cannot read a Site's packages (its files may be elsewhere), so the CLI hands them over: `phis update`
 (after the media import) and `phis module products sync` post each installed package's whole list to `POST
-/api/v1/module-products` as `{ package, proposals }` (internal token), and Core keeps it
+/api/v1/module-products` as `{ package, proposals }` (the Site's key; taking one now `as` a member needs the
+operator's token), and Core keeps it
 (`site_module_product_proposals`), replacing what it kept of that package. **They are taken when a Site Admin
 activates the package in the Builder**: publishing an Area's Module selection (`POST
 /api/site/cms/area/modules/publish`) that holds one of the package's Modules (`<package>/…`) takes every kept

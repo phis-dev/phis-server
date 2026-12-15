@@ -33,7 +33,7 @@ const state = vi.hoisted(() => ({
   manifests: {} as Record<string, { manifest: unknown; flags: number }>,
 }));
 
-vi.mock("@/lib/api-v1-guard", () => ({ guardApiV1: async () => null, getApiV1TokenMode: () => null }));
+vi.mock("@/lib/api-v1-guard", () => ({ guardApiV1: async () => null, readApiV1TokenMode: async () => null }));
 vi.mock("@/lib/site-context", () => ({ requireSiteFromRequest: async () => state.site }));
 vi.mock("@/lib/site-auth/authenticated-site-user", () => ({
   requireCsrfCheckedSite: async () => ({ ok: true, site: state.site }),

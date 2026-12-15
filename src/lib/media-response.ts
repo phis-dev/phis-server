@@ -217,7 +217,7 @@ function projectFontCoverage(value: unknown): PhiFontCoverage | null {
  * The public rendering projection for a resolved `phis:asset/<id>` reference.
  *
  * This is deliberately not the management record minus storage internals. It carries only what a
- * public page already reveals once the Asset is rendered, so a caller holding just the internal token
+ * public page already reveals once the Asset is rendered, so a caller holding just the Site's key
  * cannot learn ownership, Folder placement, audit attribution, checksums, or byte sizes. `meta` never
  * travels as a blob; its one render-relevant entry is projected as the typed `focalRect`. Lifecycle
  * and delivery policy are absent because the resolver only ever emits Site Space Assets that are Ready

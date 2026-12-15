@@ -288,9 +288,10 @@ phis config init-keys         # api.internalToken, auth.transactionEncryptionKey
 phis config validate
 ```
 
-`api.internalToken` is what Sites authenticate with; `phis init` (step 6) copies it into the Site and
-refuses to run while it is unset. `operator.sessionSecret` signs the operator session cookies; it is
-deliberately not the internal token, which every Site holds. The `/setup` finish step makes every key that is
+`api.internalToken` is the operator's token: the `phis` CLI carries out commands through the serving
+instance with it (route class `operator`). It is never copied into a Site and opens none of a Site's routes;
+every Site has a transport key of its own, which `phis init` (step 6) issues (`phis site credential`).
+`operator.sessionSecret` signs the operator session cookies; it is deliberately not the internal token. The `/setup` finish step makes every key that is
 still missing, too.
 
 An Add-on that imports files into a Site's CDN, or links to them (`cdn-publish:v1`, for example
@@ -445,7 +446,9 @@ phis init acme --path /srv/phis/sites/acme --api-base-url http://127.0.0.1:5301
 
 - The Site row must exist, and the target must not exist or be an empty directory; otherwise use
   `phis reconcile`.
-- `api.internalToken` must be set in the phis root (step 2); `init` refuses otherwise.
+- `init` issues the Site its own key into `config/phis-site-credential` (mode `0600`); the Site's unit loads it
+  as a systemd credential (step 7, `phis site config systemd`: `LoadCredential=phis-site-credential:<file>`),
+  and the Site reads it from `$CREDENTIALS_DIRECTORY` only. Without the credential the Site does not start.
 - `--path` defaults to `<sites.sourcePathRoot>/<site key>`.
 - `--api-base-url` is required: the address the Site's server-side code uses to reach
   `@phis/server`, as seen from the host the Site runs on. The Debian package serves on
@@ -460,9 +463,10 @@ What `init` writes (scaffold version 3):
 | --- | --- |
 | `package.json` | Scripts `dev`, `build`, `start`, `typecheck`; exact pins of `@phis/ui` and of the versions it was tested with (`next`, `react`, `react-dom`, `antd`, `@ant-design/icons`, `typescript`, `@types/*`), see below; `engines.node >=24.21.0`; `packageManager`. |
 | `tsconfig.json`, `next.config.ts` | `output: "standalone"`, the in-memory render cache handler from `@phis/ui/next/cache-handler`, `transpilePackages` with `@phis/ui` and the installed Module packages from `src/generated/site-module-packages.json`. The configuration is wrapped in `withPhiNextConfig` from `@phis/ui/next/config`, which generates Ant Design's structure from the Ant Design installed in the Site. |
-| `.gitignore` | Ignores `node_modules/`, `.next/`, build output, `.phis/releases/` and `config/site-runtime.json`. |
-| `config/site-runtime.json` | `site.key`, `site.publicUrl`, `phis.apiBaseUrl`, `phis.internalToken` (from `api.internalToken`), `network.internalApiTimeoutMs` (`8000`). Mode `0600`; run as root, `init` gives it the owner of the nearest directory that existed before (the Sites root `phis install` made for `phis`). |
-| `config/site-runtime.example.json` | The same keys with `site.publicUrl`, `phis.apiBaseUrl` and `phis.internalToken` empty. |
+| `.gitignore` | Ignores `node_modules/`, `.next/`, build output, `.phis/releases/`, `config/site-runtime.json` and `config/phis-site-credential`. |
+| `config/site-runtime.json` | `site.key`, `site.publicUrl`, `phis.apiBaseUrl`, `network.internalApiTimeoutMs` (`8000`); no token. Mode `0600`; run as root, `init` gives it the owner of the nearest directory that existed before (the Sites root `phis install` made for `phis`). |
+| `config/phis-site-credential` | The Site's transport key, issued by `init` (`phis site credential issue`), the key alone. Mode `0600`, owner of `config/`. Loaded by the Site's unit as the credential `phis-site-credential`; the operator's CLI reads it for `phis update` and `phis site check`. |
+| `config/site-runtime.example.json` | The same keys with `site.publicUrl` and `phis.apiBaseUrl` empty. |
 | `src/proxy.ts` | Request routing (`@phis/ui/next/site-proxy`). |
 | `src/app/(site)/` | Route group for everything that reads the request: root layout, index page, `not-found`, `forbidden`, `unauthorized`; the Public Area under `[root]/` and the Areas `accounting`, `admin`, `app`, `builder`, `editor`, `intra`, each with a `(root)` and a `(pages)` branch and their region slots; `builder/api/[[...path]]`. |
 | `src/app/(static)/static-render/[marker]/[mode]/[root]/` | Route group for the anonymous Public Area render that is cached per page, locale and colour scheme. |
@@ -527,7 +531,8 @@ doubles the size of `.next/static` on disk (17 MB of scripts and styles came to 
 `.gz`). A release whose app Next nested links `.next/static` at its top as well, so the web server reads
 `<instance path>/.next/static` either way.
 
-The release holds no copy of `config/site-runtime.json` and so no internal token. Its
+The release holds no copy of `config/site-runtime.json` and never the Site's key, which reaches the
+running release only as its unit's credential. Its
 `config/site-runtime.json` is a relative link to `/srv/phis/sites/acme/config/site-runtime.json`,
 which the release reads when it starts. A release copied to another host needs that host's own file
 in place of the link.
@@ -570,7 +575,9 @@ phis site config nginx   --key acme > /etc/nginx/sites-available/acme.conf
 The systemd unit runs `/usr/bin/node server.js` as `phis` in the instance path with
 `NODE_ENV=production`, `HOSTNAME=127.0.0.1`, `PORT=<port>` and `Restart=always`. It carries
 `#Environment=PHIS_RENDER_CACHE_MB=128` commented out; uncomment and change it if the default does not
-fit. Check the Node path, then:
+fit. `LoadCredential=phis-site-credential:/srv/phis/sites/acme/config/phis-site-credential` hands the
+Site its key (step 6); systemd reads the file as root and gives the process a copy under
+`$CREDENTIALS_DIRECTORY`, so the file itself may stay root's. Check the Node path, then:
 
 ```sh
 systemctl daemon-reload
@@ -723,9 +730,9 @@ server {
 
 Exact matches, so `/api/v1/tr/anything` is not a door too. The `404` is the point of the block: the
 `location /` the templates above carry would publish the operator UI, the setup pages and every internal
-`/api/v1` route under this host name as well. They refuse a caller without the internal token, so an
-unfiltered mirror is surface rather than a leak, but the setup pages have no login of their own. A mirror
-is never published through a Site's proxy routes -- they set the internal token, which turns every
+`/api/v1` route under this host name as well. They refuse a caller without a Site's key or the operator's
+token, so an unfiltered mirror is surface rather than a leak, but the setup pages have no login of their own.
+A mirror is never published through a Site's proxy routes -- they set the Site's key, which turns every
 caller into a trusted one; [TRANSLATIONS.md](../TRANSLATIONS.md), "How a mirror is served", has the
 reasoning and what an edge cache in front would have to respect.
 

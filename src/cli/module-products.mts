@@ -77,6 +77,8 @@ export async function syncModuleProducts(input: {
   packageNames: readonly string[];
   /** The member to take them as now; absent, they are only handed over. */
   as?: string;
+  /** The operator's token (`api.internalToken`), which taking a proposal `as` a member needs. */
+  operatorToken?: string;
 }): Promise<ModuleProductSyncReport> {
   const packages = readModuleProductPackages(input.siteRoot, input.packageNames);
   const issues = packages.flatMap((entry) => entry.issues);
@@ -105,6 +107,9 @@ export async function syncModuleProducts(input: {
     }
   }
   if (proposed === 0) return { site: input.siteKey, proposed: 0, items: [], refused: [] };
+  if (input.as !== undefined && !input.operatorToken) {
+    throw new Error("--as acts as a member, which is the operator's: it needs api.internalToken.");
+  }
 
   const taken = new Map(mapping.rows.map((row) => [rowKey(row.packageName, row.key), row]));
   const items: PhisModuleProductOutcome[] = [];
@@ -123,6 +128,7 @@ export async function syncModuleProducts(input: {
       const answer = await callCore(core, "/api/v1/module-products", {
         method: "POST",
         json: { package: entry.packageName, proposal, as: input.as },
+        token: input.operatorToken,
       });
       items.push(answer!.result as PhisModuleProductOutcome);
     }

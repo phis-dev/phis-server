@@ -28,7 +28,6 @@ const context = {
   runtime: {
     publicBaseUrl: "https://example.test",
     apiBaseUrl: "https://api.example.test",
-    internalToken: "server-secret",
   },
 };
 /** What `reconcile` and `update` pass: no manager named, no runtime values. */
@@ -387,22 +386,29 @@ describe("site scaffold", () => {
     await expect(reconcilePhiSiteScaffold(root, context, "init")).rejects.toThrow(/use phis reconcile/);
   });
 
-  it("refuses init without Core's address and the internal token", async () => {
+  it("refuses init without Core's address", async () => {
     const root = await scaffoldRoot();
-    await expect(reconcilePhiSiteScaffold(root, { siteKey: "example-site", packageVersions }, "init")).rejects.toThrow(/internal token/);
+    await expect(reconcilePhiSiteScaffold(root, { siteKey: "example-site", packageVersions }, "init")).rejects.toThrow(/Core's address/);
     await expect(reconcilePhiSiteScaffold(root, {
       ...context,
-      runtime: { ...context.runtime, internalToken: " " },
-    }, "init")).rejects.toThrow(/internal token/);
+      runtime: { ...context.runtime, apiBaseUrl: " " },
+    }, "init")).rejects.toThrow(/Core's address/);
+  });
+
+  it("ignores the Site's key file in git and writes no key itself", async () => {
+    const root = await scaffoldRoot();
+    await reconcilePhiSiteScaffold(root, context, "init");
+    expect((await readFile(path.join(root, ".gitignore"), "utf8")).split("\n")).toContain("config/phis-site-credential");
+    await expect(access(path.join(root, "config/phis-site-credential"))).rejects.toThrow();
   });
 
   it("writes the runtime config on init only, and keeps no instance value in the example", async () => {
     const root = await scaffoldRoot();
     await reconcilePhiSiteScaffold(root, context, "init");
     const written = JSON.parse(await readFile(path.join(root, "config/site-runtime.json"), "utf8"));
-    expect(written.phis).toEqual({ apiBaseUrl: "https://api.example.test", internalToken: "server-secret" });
+    expect(written.phis).toEqual({ apiBaseUrl: "https://api.example.test" });
     const example = JSON.parse(await readFile(path.join(root, "config/site-runtime.example.json"), "utf8"));
-    expect(example.phis).toEqual({ apiBaseUrl: "", internalToken: "" });
+    expect(example.phis).toEqual({ apiBaseUrl: "" });
 
     // A clone has no runtime config (it is ignored); reconcile does not invent one.
     await rm(path.join(root, "config/site-runtime.json"));
@@ -412,8 +418,9 @@ describe("site scaffold", () => {
   });
 
   /*
-   * The file holds `phis.internalToken`. Written with the umask's mode it was 0644 on a clean install, and
-   * any account on the host could read the token (phisys test, 2026-11-25).
+   * The file held `phis.internalToken` until the Site had a key of its own. Written with the umask's mode it
+   * was 0644 on a clean install, and any account on the host could read the token (phisys test, 2026-11-25).
+   * It stays the Site account's alone.
    */
   // Windows has no Unix modes: the file is not restricted to its owner there.
   it.runIf(process.platform !== "win32")("writes the runtime config readable by its owner alone, and keeps it so", async () => {
@@ -519,9 +526,10 @@ describe("site scaffold", () => {
    * release that carried it was one `git add .` or one copied directory away from publishing it.
    */
   // The release links the Site's runtime config, a file, and Windows lets only an administrator or Developer Mode make that.
-  it.runIf(CAN_LINK_FILES)("builds a release that holds no runtime config and still reads the Site's", async () => {
+  it.runIf(CAN_LINK_FILES)("builds a release that holds no runtime config nor key and still reads the Site's", async () => {
     const root = await scaffoldRoot();
     await reconcilePhiSiteScaffold(root, context, "init");
+    await writeFile(path.join(root, "config/phis-site-credential"), "server-secret", { mode: 0o600 });
     await fakeStandaloneBuild(root, "");
 
     const release = await buildPhiSiteReleaseArtifact(root);
@@ -531,7 +539,7 @@ describe("site scaffold", () => {
     const link = path.join(release.path, "config/site-runtime.json");
     expect((await lstat(link)).isSymbolicLink()).toBe(true);
     expect(await readlink(link)).toBe("../../../../config/site-runtime.json");
-    expect(JSON.parse(await readFile(link, "utf8")).phis.internalToken).toBe("server-secret");
+    expect(JSON.parse(await readFile(link, "utf8")).phis.apiBaseUrl).toBe("https://api.example.test");
     await access(path.join(release.path, ".next/static/chunk.js"));
     // The web server sends the build files compressed once, at the highest setting.
     await access(path.join(release.path, ".next/static/chunks/main.js.br"));
@@ -566,6 +574,10 @@ async function fakeStandaloneBuild(root: string, appDirectory: string) {
   await mkdir(path.join(app, "config"), { recursive: true });
   await writeFile(path.join(app, "server.js"), "// next\n", "utf8");
   await writeFile(path.join(app, "config/site-runtime.json"), await readFile(path.join(root, "config/site-runtime.json")));
+  // The tracer copies whatever lies in config/, the Site's key included where there is one.
+  try {
+    await writeFile(path.join(app, "config/phis-site-credential"), await readFile(path.join(root, "config/phis-site-credential")));
+  } catch { /* no key in this Site */ }
   const modules = path.join(root, ".next/standalone/node_modules");
   await mkdir(path.join(modules, ".pnpm/next/node_modules/next"), { recursive: true });
   const { symlink } = await import("node:fs/promises");

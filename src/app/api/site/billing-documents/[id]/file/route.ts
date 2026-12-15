@@ -17,7 +17,7 @@ export const dynamic = "force-dynamic";
  * it, and nothing is cached. `404` for a signature that does not hold, a document gone or not available.
  */
 export async function GET(request: NextRequest, { params }: { params: Promise<{ id: string }> }) {
-  const guard = await guardApiV1(request, { requireInternalToken: true });
+  const guard = await guardApiV1(request, { token: "site" });
   if (guard) return guard;
   const site = await requireSiteFromRequest(request);
   const id = (await params).id;

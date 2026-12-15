@@ -17,7 +17,7 @@ export const dynamic = "force-dynamic";
  * upload meets (`importModuleMediaFile`); a refusal is an answer in the body, not an HTTP error.
  */
 export async function POST(request: Request) {
-  const guardError = await guardApiV1(request, { requireInternalToken: true });
+  const guardError = await guardApiV1(request, { token: "site" });
   if (guardError) return guardError;
   const site = await requireSiteFromRequest(request);
   if (!site) return NextResponse.json({ error: "site_not_found" }, { status: 404 });

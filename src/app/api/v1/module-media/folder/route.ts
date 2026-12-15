@@ -16,7 +16,7 @@ export const dynamic = "force-dynamic";
  * refusal is an answer, not an HTTP error, so a run can go on and report every item.
  */
 export async function POST(request: Request) {
-  const guardError = await guardApiV1(request, { requireInternalToken: true });
+  const guardError = await guardApiV1(request, { token: "site" });
   if (guardError) return guardError;
   const site = await requireSiteFromRequest(request);
   if (!site) return NextResponse.json({ error: "site_not_found" }, { status: 404 });

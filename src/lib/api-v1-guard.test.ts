@@ -1,15 +1,138 @@
+import { createHash } from "node:crypto";
+
 import { beforeEach, describe, expect, it, vi } from "vitest";
 
 import type { PhisConfig } from "@/lib/config-core";
 
-const mocks = vi.hoisted(() => ({ getPhisConfigSync: vi.fn() }));
+const mocks = vi.hoisted(() => ({
+  getPhisConfigSync: vi.fn(),
+  /** The active keys, as `phis.site_credentials` holds them: SHA-256 hex of the key -> its Site and id. */
+  keys: new Map<string, { siteKey: string; id: string; siteId: number }>(),
+  lookups: 0,
+  notes: [] as string[],
+}));
 
 vi.mock("@/lib/config", async (importOriginal) => ({
   ...(await importOriginal<typeof import("@/lib/config")>()),
   getPhisConfigSync: mocks.getPhisConfigSync,
 }));
+vi.mock("@/lib/db", () => ({ getPool: () => ({}) }));
+vi.mock("@/db/site-credentials.mts", () => ({
+  findPhisSiteCredentialWithDb: async (_db: unknown, input: { siteKey: string; secretHash: Buffer }) => {
+    mocks.lookups += 1;
+    const key = mocks.keys.get(input.secretHash.toString("hex"));
+    return key && key.siteKey === input.siteKey ? { id: key.id, siteId: key.siteId } : null;
+  },
+  notePhisSiteCredentialUseWithDb: async (_db: unknown, id: string) => { mocks.notes.push(id); },
+}));
 
-const { guardApiV1 } = await import("@/lib/api-v1-guard");
+const { guardApiV1, readApiV1TokenMode, resetApiV1SiteKeyCacheForTest } = await import("@/lib/api-v1-guard");
+
+const sha256 = (value: string) => createHash("sha256").update(value).digest("hex");
+
+/** Makes `secret` an active key of `siteKey`; `revoke` takes it away again, as `phis site credential revoke` does. */
+function activeKey(secret: string, siteKey: string, id = `id-${secret}`) {
+  mocks.keys.set(sha256(secret), { siteKey, id, siteId: siteKey === "alpha" ? 1 : 2 });
+  return { revoke: () => mocks.keys.delete(sha256(secret)) };
+}
+
+beforeEach(() => {
+  mocks.keys.clear();
+  mocks.lookups = 0;
+  mocks.notes = [];
+  resetApiV1SiteKeyCacheForTest();
+});
+
+/*
+ * T1: a route of class `site` opens to a key of exactly the Site the request names, `operator` to the
+ * operator's token alone.
+ */
+describe("the token classes", () => {
+  const CONFIG = { api: { internalToken: "operator-token", publicToken: "public-token" } };
+
+  const call = (token: string | null, options: Parameters<typeof guardApiV1>[1], siteKey: string | null = "alpha") => {
+    const headers: Record<string, string> = { "user-agent": "phis-ui/test" };
+    if (token) headers.authorization = `Bearer ${token}`;
+    if (siteKey) headers["x-phis-site-key"] = siteKey;
+    return guardApiV1(new Request("https://core.test/api/v1/site/page", { headers }), options);
+  };
+
+  beforeEach(() => {
+    vi.clearAllMocks();
+    mocks.getPhisConfigSync.mockReturnValue(CONFIG as PhisConfig);
+  });
+
+  it("opens a site route to the Site's own key", async () => {
+    activeKey("alpha-key", "alpha");
+    expect(await call("alpha-key", { token: "site" })).toBeNull();
+  });
+
+  it("refuses the operator's global token on a site route", async () => {
+    expect((await call("operator-token", { token: "site" }))?.status).toBe(403);
+    expect((await call("operator-token", { token: "site" }, null))?.status).toBe(403);
+  });
+
+  it("refuses Site A's key for Site B, and a key without the Site named", async () => {
+    activeKey("alpha-key", "alpha");
+    activeKey("beta-key", "beta");
+    expect((await call("alpha-key", { token: "site" }, "beta"))?.status).toBe(403);
+    expect((await call("beta-key", { token: "site" }, "alpha"))?.status).toBe(403);
+    expect((await call("alpha-key", { token: "site" }, null))?.status).toBe(403);
+  });
+
+  it("refuses a revoked key once the confirmed one has run out", async () => {
+    vi.useFakeTimers();
+    try {
+      const key = activeKey("alpha-key", "alpha");
+      expect(await call("alpha-key", { token: "site" })).toBeNull();
+      key.revoke();
+      vi.advanceTimersByTime(30_001);
+      expect((await call("alpha-key", { token: "site" }))?.status).toBe(403);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it("refuses a key revoked before it was ever confirmed at once", async () => {
+    activeKey("alpha-key", "alpha").revoke();
+    expect((await call("alpha-key", { token: "site" }))?.status).toBe(403);
+  });
+
+  it("refuses a Site's key and the public token on an operator route, and takes the operator's", async () => {
+    activeKey("alpha-key", "alpha");
+    expect((await call("alpha-key", { token: "operator" }))?.status).toBe(403);
+    expect((await call("public-token", { token: "operator" }))?.status).toBe(403);
+    expect(await call("operator-token", { token: "operator" })).toBeNull();
+  });
+
+  it("takes either of two active keys of one Site, so a rotation overlaps", async () => {
+    activeKey("alpha-old", "alpha");
+    const newer = activeKey("alpha-new", "alpha");
+    expect(await call("alpha-old", { token: "site" })).toBeNull();
+    expect(await call("alpha-new", { token: "site" })).toBeNull();
+    newer.revoke();
+    resetApiV1SiteKeyCacheForTest();
+    expect(await call("alpha-old", { token: "site" })).toBeNull();
+    expect((await call("alpha-new", { token: "site" }))?.status).toBe(403);
+  });
+
+  it("looks a confirmed key up once, and notes its use once an hour, not per request", async () => {
+    activeKey("alpha-key", "alpha", "key-1");
+    for (let index = 0; index < 5; index += 1) expect(await call("alpha-key", { token: "site" })).toBeNull();
+    expect(mocks.lookups).toBe(1);
+    expect(mocks.notes).toEqual(["key-1"]);
+  });
+
+  it("names the mode once per request, for the handler after the guard", async () => {
+    activeKey("alpha-key", "alpha");
+    const request = new Request("https://core.test/api/v1/tr", {
+      headers: { "user-agent": "phis-ui/test", "x-phis-token": "alpha-key", "x-phis-site-key": "alpha" },
+    });
+    expect(await guardApiV1(request)).toBeNull();
+    expect(await readApiV1TokenMode(request)).toBe("site");
+    expect(mocks.lookups).toBe(1);
+  });
+});
 
 /*
  * The limit a public caller meets, and the one it must not meet.
@@ -64,7 +187,7 @@ describe("the rate limit of a public caller", () => {
     expect(await ask("/api/v1/site", "public-token", "203.0.113.3")).toBeNull();
   });
 
-  it("does not count the internal caller at all", async () => {
+  it("does not count the operator at all", async () => {
     const answers = await askRepeatedly("/api/v1/tr", "internal-token", "203.0.113.4", 200);
 
     expect(answers.every((answer) => answer === null)).toBe(true);
@@ -72,23 +195,25 @@ describe("the rate limit of a public caller", () => {
 });
 
 /*
- * The form relay holds the internal token for every visitor of a Site, so what it marks as a visitor's
+ * A Site's key speaks for every visitor of the Site, so what the form relay marks as a visitor's
  * submission is counted per visitor -- and nothing else it sends is.
  */
 describe("the limit on relayed form submissions", () => {
   const CONFIG = { api: { internalToken: "internal-token", publicToken: "public-token" } };
 
-  const relay = (headers: Record<string, string>) => guardApiV1(
+  const relay = (headers: Record<string, string>, token = "alpha-key") => guardApiV1(
     new Request("https://core.test/api/site/threads/messages", {
       method: "POST",
-      headers: { "x-phis-token": "internal-token", "user-agent": "phis-ui/test", ...headers },
+      headers: { "x-phis-token": token, "x-phis-site-key": "alpha", "user-agent": "phis-ui/test", ...headers },
     }),
+    { token: "site" },
   );
 
   beforeEach(() => {
     vi.clearAllMocks();
     vi.stubEnv("TRUST_PROXY", "1");
     mocks.getPhisConfigSync.mockReturnValue(CONFIG as PhisConfig);
+    activeKey("alpha-key", "alpha");
   });
 
   it("counts one session's submissions and refuses the thirty-first in a minute", async () => {
@@ -109,7 +234,7 @@ describe("the limit on relayed form submissions", () => {
     expect((await relay(visitor))?.status).toBe(429);
   });
 
-  it("leaves the Site runtime's own internal requests alone", async () => {
+  it("leaves the Site runtime's own requests alone", async () => {
     const answers = await Promise.all(Array.from({ length: 100 }, () => relay({ cookie: "phis_session=session-c" })));
     expect(answers.every((answer) => answer === null)).toBe(true);
   });
@@ -125,13 +250,14 @@ describe("cross-origin writes to /api/site", () => {
   const write = (headers: Record<string, string>, method = "POST", path = "/api/site/groups") => guardApiV1(
     new Request(`https://core.test${path}`, {
       method,
-      headers: { "x-phis-token": "internal-token", "user-agent": "phis-ui/test", ...headers },
+      headers: { "x-phis-token": "alpha-key", "x-phis-site-key": "alpha", "user-agent": "phis-ui/test", ...headers },
     }),
   );
 
   beforeEach(() => {
     vi.clearAllMocks();
     mocks.getPhisConfigSync.mockReturnValue(CONFIG as PhisConfig);
+    activeKey("alpha-key", "alpha");
   });
 
   it("takes a write the browser marks as same-origin", async () => {

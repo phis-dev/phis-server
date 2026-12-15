@@ -1,5 +1,5 @@
 import { NextResponse } from "next/server";
-import { getApiV1TokenMode, guardApiV1 } from "@/lib/api-v1-guard";
+import { guardApiV1, readApiV1TokenMode } from "@/lib/api-v1-guard";
 import { getPhisConfig } from "@/lib/config";
 import { logRuntimeEvent, normalizeLogThrowable } from "@/lib/log";
 import { PHI_CANONICAL_SOURCE_LOCALE, resolvePhiLocaleBase } from "@/lib/locale";
@@ -160,7 +160,7 @@ async function readTranslationCaller(request: Request) {
   if (guardError) {
     return { error: guardError };
   }
-  const tokenMode = getApiV1TokenMode(request);
+  const tokenMode = await readApiV1TokenMode(request);
   const explicitSiteKey = request.headers.get(PHIS_SITE_KEY_HEADER)?.trim() ?? "";
   if (tokenMode === "public" && explicitSiteKey) {
     return { error: NextResponse.json({ error: "Forbidden." }, { status: 403 }) };
@@ -226,7 +226,7 @@ async function handleTranslation(request: Request, payload: TranslationPayload) 
 
   try {
     const site =
-      tokenMode === "internal" && explicitSiteKey
+      (tokenMode === "site" || tokenMode === "operator") && explicitSiteKey
         ? await resolveSiteFromHeaders(request.headers)
         : null;
     const effectiveSourceLocale = sourceLocale?.trim() || site?.sourceLocale || PHI_CANONICAL_SOURCE_LOCALE;
@@ -295,7 +295,7 @@ async function handleBatchTranslation(request: Request, payload: TranslationPayl
 
   try {
     const site =
-      tokenMode === "internal" && explicitSiteKey
+      (tokenMode === "site" || tokenMode === "operator") && explicitSiteKey
         ? await resolveSiteFromHeaders(request.headers)
         : null;
     const effectiveSourceLocale = sourceLocale?.trim() || site?.sourceLocale || PHI_CANONICAL_SOURCE_LOCALE;

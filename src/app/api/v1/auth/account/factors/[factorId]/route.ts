@@ -28,7 +28,7 @@ const REFUSALS = {
  * and no linked provider it offers. An unfinished TOTP enrollment always goes. Answers `{ ok }`.
  */
 export async function DELETE(request: NextRequest, context: Context) {
-  const guardError = await guardApiV1(request, { requireInternalToken: true });
+  const guardError = await guardApiV1(request, { token: "site" });
   if (guardError) return guardError;
   const siteContext = await requireSiteFromExplicitKeyRequest(request);
   if (siteContext.error || !siteContext.site) return siteContext.error;

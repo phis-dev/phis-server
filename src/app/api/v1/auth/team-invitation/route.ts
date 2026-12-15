@@ -15,7 +15,7 @@ export const dynamic = "force-dynamic";
  * nothing about any account.
  */
 export async function GET(request: NextRequest) {
-  const guardError = await guardApiV1(request, { requireInternalToken: true });
+  const guardError = await guardApiV1(request, { token: "site" });
   if (guardError) return guardError;
   const site = await requireSiteFromRequest(request);
   if (!site) return NextResponse.json({ error: "Missing site context." }, { status: 400 });

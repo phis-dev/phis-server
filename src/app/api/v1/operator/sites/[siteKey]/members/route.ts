@@ -27,7 +27,7 @@ function readOptionalName(body: Record<string, unknown>, key: string) {
  * the one who acts (`addPhisSiteMember`). 409 `account_exists` for a member already. Internal token only.
  */
 export async function POST(request: NextRequest, context: { params: Promise<{ siteKey: string }> }) {
-  const guardError = await guardApiV1(request, { requireInternalToken: true });
+  const guardError = await guardApiV1(request, { token: "operator" });
   if (guardError) {
     return guardError;
   }

@@ -29,7 +29,7 @@ const PHIS_ADDON_COMMAND_BODY_LIMIT_BYTES = 1_048_576;
  * or duty it requires).
  */
 export async function POST(request: NextRequest) {
-  const guardError = await guardApiV1(request, { requireInternalToken: true });
+  const guardError = await guardApiV1(request, { token: "operator" });
   if (guardError) {
     return guardError;
   }

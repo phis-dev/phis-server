@@ -8,7 +8,7 @@ import { checkRateLimit } from "@/lib/rate-limit";
 /**
  * How many guesses a minute one subject gets at a credential.
  *
- * `/api/v1/auth/*` is reached with the internal token, and the internal token is exempt from the
+ * `/api/v1/auth/*` is reached with the Site's key, and a Site's key is exempt from the
  * per-address limit in `guardApiV1` -- rightly, because that limit measures a Site runtime, not the
  * person behind it. So nothing measured the person: a password, a TOTP code or a reset request could be
  * tried as fast as the wire allowed, and six digits at a hundred a second is an hour's work.

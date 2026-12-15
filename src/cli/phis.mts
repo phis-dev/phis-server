@@ -1,7 +1,7 @@
 #!/usr/bin/env node
 
 import { randomBytes } from "node:crypto";
-import { existsSync, readFileSync, writeFileSync } from "node:fs";
+import { existsSync, readFileSync, statSync, writeFileSync } from "node:fs";
 import path from "node:path";
 import process from "node:process";
 import { Pool } from "pg";
@@ -228,6 +228,15 @@ import {
 import { runPhisApiCommand } from "./api-host.mts";
 import { prunePhisCdnUploadsForCli, runPhisCdnCommand } from "./cdn.mts";
 import { ensurePhisSiteIdentityWithDb, rotatePhisSiteIdentityWithDb } from "../db/site-identity.mts";
+import {
+  issuePhisSiteCredentialWithDb,
+  listPhisSiteCredentialsWithDb,
+  PHIS_SITE_CREDENTIAL_FILE,
+  revokePhisSiteCredentialsWithDb,
+  writePhisSiteCredentialFile,
+  type PhisSiteCredentialView,
+} from "../db/site-credentials.mts";
+import { readPhisSiteCredentialFile } from "./module-media.mts";
 import { PHI_MEDIA_STORAGE_LIFECYCLE_DAYS } from "../lib/media-storage-policies-core.ts";
 import { restoreFirstPartyAuthPreset } from "../db/auth-preset.mts";
 import { importPhiAuthSecrets } from "../db/auth-secret-import.mts";
@@ -552,7 +561,15 @@ Usage:
   phis site admin --site <site key> --email <email> --revoke
   phis site user --site <site key> --email <email> --password <pw> [--overwrite]
   phis user delete --user <user id> [--site <site key>]   deletes the account on every Site, or removes the person from one
-  phis site check --key|-k <site key> [--url <base url>]
+  phis site check --key|-k <site key> [--url <base url>] [--path <site source path>]
+                         Asks the running Site with its own key, read from <path>/config/phis-site-credential.
+  phis site credential issue --site <site key> --out <file> [--label <text>]
+                         A new transport key for the Site, written to <file> (must not exist, 0600), never to
+                         standard output; the Site's unit loads it: LoadCredential=phis-site-credential:<file>.
+  phis site credential rotate --site <site key> --out <file> [--label <text>] [--revoke-previous]
+                         Issues the next key; the previous ones stay active until revoked (or --revoke-previous).
+  phis site credential revoke --site <site key> --id <key id>
+  phis site credential list --site <site key>
   phis site config set source --key|-k <site key> [--source-host <host> --source-port <port> --source-path <path>]
   phis site config add --key|-k <site key> --instance-host <host> [--instance-port <port>] --instance-path <path>
   phis site config del --key|-k <site key> --instance-host <host>
@@ -1834,10 +1851,12 @@ function readApiBaseUrlFlag(flags: FlagMap, command: string) {
 async function runSiteCheckCommand(flags: FlagMap, json: boolean) {
   const site = await getSiteByKey(getRequiredFlag(flags, "key"));
   const mergedConfig = readCliMergedConfig();
-  const token = mergedConfig.api?.internalToken?.trim() ?? "";
-  if (!token) {
-    throw new Error("Missing api.internalToken; the Site refuses an unauthenticated check.");
-  }
+  /*
+   * The Site answers its own key only, the one its unit loads (B7): read here from the Site's source root,
+   * which is where `phis init` and the rollout put it. The operator's token is not the Site's any more.
+   */
+  const siteRoot = getOptionalFlag(flags, "path") ?? resolveSiteSource(site, mergedConfig.sites).path;
+  const token = readPhisSiteCredentialFile(siteRoot);
   const override = getOptionalFlag(flags, "url");
   const instance = resolveSiteInstances(site, mergedConfig.sites)[0];
   if (!override && !instance) {
@@ -2107,7 +2126,10 @@ async function runSiteModuleProductsCommand(subcommand: string | undefined, flag
     return;
   }
 
-  const report = await syncModuleProducts({ siteKey, siteRoot, packageNames, as: getOptionalFlag(flags, "as") });
+  const report = await syncModuleProducts({
+    siteKey, siteRoot, packageNames, as: getOptionalFlag(flags, "as"),
+    operatorToken: readCliMergedConfig().api?.internalToken?.trim() || undefined,
+  });
   if (json) {
     printJson({ ok: report.refused.length === 0, action: "module.products.sync", ...report });
   } else if (report.proposed === 0) {
@@ -2783,15 +2805,7 @@ async function runSiteScaffoldCommand(
     : [];
   if (mode === "init") {
     const apiBaseUrl = readApiBaseUrlFlag(flags, "init");
-    const internalToken = mergedConfig.api?.internalToken?.trim() ?? "";
-    // A Site with an empty token is refused by Core on every call, and nothing says why until one fails.
-    if (!internalToken) {
-      throw new Error(
-        `Missing api.internalToken in ${getConfigPaths().runtime}. phis init copies it into the Site's ` +
-        "config/site-runtime.json; set it first (openssl rand -hex 32), then restart the server.",
-      );
-    }
-    runtime = { publicBaseUrl: site.publicBaseUrl ?? `https://${site.hostname}`, apiBaseUrl, internalToken };
+    runtime = { publicBaseUrl: site.publicBaseUrl ?? `https://${site.hostname}`, apiBaseUrl };
   }
   // The pins come from `@phis/ui`, never from this CLI: the newest of the Server's line and the versions it
   // states it was tested with, both from the registry at runtime (src/lib/site-versions.mts).
@@ -2810,6 +2824,23 @@ async function runSiteScaffoldCommand(
     packageVersions: flattenPhiSiteVersions(siteVersions),
     runtime,
   }, mode === "init" ? "init" : "reconcile");
+  /*
+   * The Site's own transport key, never the operator's token: issued here into `config/phis-site-credential`
+   * (0600, the Site's account, ignored by git), which the Site's unit loads as its credential
+   * (`phis site config systemd`).
+   */
+  const credential = mode === "init"
+    ? await (async () => {
+      const configDirectory = statSync(path.join(result.root, "config"));
+      const issued = await issueSiteCredentialIntoFile(
+        site,
+        "phis init",
+        path.join(result.root, PHIS_SITE_CREDENTIAL_FILE),
+        { uid: configDirectory.uid, gid: configDirectory.gid },
+      );
+      return { id: issued.credential.id, file: issued.file };
+    })()
+    : null;
   const manager = result.packageManager;
   const shouldInstall = mode === "update" || flags.get("install") === true;
   if (shouldInstall) {
@@ -2822,6 +2853,7 @@ async function runSiteScaffoldCommand(
     packageNames: (readSiteModuleDesiredState(configRoot).sites[site.key]?.modules ?? []).map((entry) => entry.packageName),
     manager,
     as: getOptionalFlag(flags, "as"),
+    operatorToken: readCliMergedConfig().api?.internalToken?.trim() || undefined,
     json,
   }) : null;
   const moduleMedia = updated?.moduleMedia ?? null;
@@ -2830,12 +2862,15 @@ async function runSiteScaffoldCommand(
   // The release links to this file rather than carrying it, so a release built without it starts and fails.
   const runtimeConfigMissing = mode === "update" && !existsSync(path.join(result.root, "config", "site-runtime.json"));
   if (json) {
-    printJson({ ok: true, action: `site.${mode}`, installed: shouldInstall, built: mode === "update", siteVersions, moduleMedia, moduleProducts, release, runtimeConfigMissing, directoryProblems, ...result });
+    printJson({ ok: true, action: `site.${mode}`, installed: shouldInstall, built: mode === "update", siteVersions, moduleMedia, moduleProducts, release, runtimeConfigMissing, directoryProblems, credential, ...result });
     return;
   }
   const changed = result.changes.filter((entry) => entry.action !== "unchanged");
   console.log(`${mode === "init" ? "Initialized" : mode === "update" ? `Updated and built release ${release?.releaseId}` : "Reconciled"} ${site.key} at ${result.root} with ${manager}; ${changed.length} file(s) changed.`);
   printDirectoryProblems(directoryProblems);
+  if (credential) {
+    console.log(`  The Site's key ${credential.id} is in ${credential.file}; its unit loads it (phis site config systemd).`);
+  }
   if (runtimeConfigMissing) {
     console.log(
       `  note: ${path.join(result.root, "config", "site-runtime.json")} does not exist. The release reads it from ` +
@@ -3111,6 +3146,85 @@ async function runSiteIdentityCommand(action: string | undefined, flags: FlagMap
   console.log(`Public key: ${identity.publicKey}`);
   if (identity.previous) {
     console.log(`Previous:   ${identity.previous.kid} ${identity.previous.publicKey} (retired ${identity.previous.retiredAt})`);
+  }
+}
+
+/**
+ * Issues a key into a new file and, should that fail, revokes it again: a key nobody holds is no key.
+ * `owner` receives the file (the account the Site runs as).
+ */
+async function issueSiteCredentialIntoFile(
+  site: { id: number; key: string },
+  label: string | undefined,
+  out: string,
+  owner?: { uid: number; gid: number },
+) {
+  const { credential, secret } = await issuePhisSiteCredentialWithDb(getPool(), { siteId: site.id, label });
+  try {
+    const file = writePhisSiteCredentialFile(out, secret, owner);
+    return { credential, file };
+  } catch (error) {
+    await revokePhisSiteCredentialsWithDb(getPool(), { siteId: site.id, id: credential.id });
+    throw error;
+  }
+}
+
+function describeSiteCredential(credential: PhisSiteCredentialView) {
+  return `${credential.id}  ${credential.state}  created ${credential.createdAt}  last used ${credential.lastUsedAt ?? "never"}${credential.label ? `  ${credential.label}` : ""}`;
+}
+
+/**
+ * `phis site credential issue|rotate|revoke|list`: a Site's transport keys (T1, `src/db/site-credentials.mts`).
+ *
+ * A key is what the Site runtime calls Core with; it opens that Site's routes and no other's, and none of
+ * the operator's. `issue` writes a new key into a file that must not exist yet, mode 0600 -- never to
+ * standard output, and `--json` names the file, not the key. The Site's unit loads that file as the
+ * credential `phis-site-credential`. `rotate` issues the next key the same way and leaves the previous
+ * ones active until `revoke --id` (or `--revoke-previous`, once the Site runs on the new one).
+ */
+async function runSiteCredentialCommand(action: string | undefined, flags: FlagMap, json: boolean) {
+  if (action !== "issue" && action !== "rotate" && action !== "revoke" && action !== "list") {
+    throw new Error("Unsupported site credential command; use issue, rotate, revoke or list.");
+  }
+  const site = await getSiteByKey(getRequiredFlag(flags, "site"));
+  if (action === "list") {
+    const credentials = await listPhisSiteCredentialsWithDb(getPool(), site.id);
+    if (json) {
+      printJson({ ok: true, action: "site.credential.list", site: site.key, credentials });
+      return;
+    }
+    if (credentials.length === 0) console.log(`Site ${site.key} has no key; phis site credential issue makes one.`);
+    for (const credential of credentials) console.log(describeSiteCredential(credential));
+    return;
+  }
+  if (action === "revoke") {
+    const id = getRequiredFlag(flags, "id");
+    const revoked = await revokePhisSiteCredentialsWithDb(getPool(), { siteId: site.id, id });
+    if (revoked.length === 0) {
+      throw new Error(`Site ${site.key} has no active key ${id}.`);
+    }
+    if (json) {
+      printJson({ ok: true, action: "site.credential.revoke", site: site.key, revoked });
+      return;
+    }
+    console.log(`Revoked ${id} of Site ${site.key}; Core refuses it within 30 seconds.`);
+    return;
+  }
+  const revokePrevious = action === "rotate" && flags.get("revoke-previous") === true;
+  const { credential, file } = await issueSiteCredentialIntoFile(site, getOptionalFlag(flags, "label"), getRequiredFlag(flags, "out"));
+  const revoked = revokePrevious
+    ? await revokePhisSiteCredentialsWithDb(getPool(), { siteId: site.id, allBut: credential.id })
+    : [];
+  if (json) {
+    printJson({ ok: true, action: `site.credential.${action}`, site: site.key, credential, file, revoked });
+    return;
+  }
+  console.log(`Issued ${credential.id} for Site ${site.key} into ${file} (0600).`);
+  console.log(`  The Site's unit loads it: LoadCredential=phis-site-credential:${file}; restart the Site on it.`);
+  if (revoked.length > 0) {
+    console.log(`  Revoked ${revoked.length} previous key(s): ${revoked.map((entry) => entry.id).join(", ")}.`);
+  } else if (action === "rotate") {
+    console.log("  The previous keys stay active until phis site credential revoke --id <id>.");
   }
 }
 
@@ -3849,6 +3963,11 @@ async function main() {
 
   if (group === "site" && command === "identity") {
     await runSiteIdentityCommand(remaining[0]?.trim().toLowerCase(), flags, json);
+    return;
+  }
+
+  if (group === "site" && command === "credential") {
+    await runSiteCredentialCommand(remaining[0]?.trim().toLowerCase(), flags, json);
     return;
   }
 

@@ -7,6 +7,7 @@ import { PHI_CMS_AREA_KEYS, type PhiCmsAreaKey } from "@phis/contracts/cms";
 
 import { buildSiteModuleProjection, siteModuleClientProjectionFile } from "../cli/modules.mts";
 import { toPhiRecord } from "./helpers/record.ts";
+import { PHIS_SITE_CREDENTIAL_FILE, PHIS_SITE_CREDENTIAL_NAME } from "./site-credential-names.ts";
 import { precompressStaticDirectory } from "./static-precompress.mts";
 
 export const PHI_SITE_SCAFFOLD_VERSION = 3;
@@ -82,13 +83,13 @@ export const PHI_SITE_SCAFFOLD_PACKAGE_MANAGERS: readonly PhiSiteScaffoldPackage
  * What `init` writes into `config/site-runtime.json`, and nothing else does.
  *
  * Only `init` takes it. The file is per instance and the Site owns it from then on, so `reconcile` has no
- * business knowing Core's address or the token -- and a value it did not need is a value it could write
- * over the right one with.
+ * business knowing Core's address -- and a value it did not need is a value it could write over the right
+ * one with. It holds no secret: the Site's key is its own file (`config/phis-site-credential`), which
+ * `init` issues after the scaffold and the Site's unit loads as a credential.
  */
 export type PhiSiteScaffoldRuntime = {
   publicBaseUrl: string;
   apiBaseUrl: string;
-  internalToken: string;
 };
 
 export type PhiSiteScaffoldContext = {
@@ -302,9 +303,9 @@ export const PHI_SITE_MODULE_PROJECTION_FILES = [
 /**
  * The ignore file a generated Site starts with.
  *
- * `config/site-runtime.json` is the reason it is scaffolded at all rather than left to the operator: it
- * carries the internal token, and a Site whose first commit includes it has published a credential
- * before anyone looked. The build outputs are the ordinary rest.
+ * `config/phis-site-credential` is the reason it is scaffolded at all rather than left to the operator: it
+ * is the Site's key, and a Site whose first commit includes it has published a credential before anyone
+ * looked. `config/site-runtime.json` is per instance. The build outputs are the ordinary rest.
  *
  * It is written once and never repaired, on the same terms as the runtime config -- a Site that adds
  * its own entries owns the file from then on.
@@ -316,6 +317,7 @@ const PHI_SITE_GITIGNORE = [
   "build/",
   "tsconfig.tsbuildinfo",
   "config/site-runtime.json",
+  PHIS_SITE_CREDENTIAL_FILE,
   // Build output of `phis update`, one directory per release; nothing in it belongs in the history.
   ".phis/releases/",
   /*
@@ -572,12 +574,12 @@ export function buildPhiSiteScaffoldFiles(
     "next.config.ts": `import type { NextConfig } from "next";\nimport { withPhiNextConfig } from "@phis/ui/next/config";\n\nconst siteModulePackages = require("./src/generated/site-module-packages.json") as string[];\n\nconst nextConfig: NextConfig = {\n  output: "standalone",\n  reactStrictMode: true,\n  images: { localPatterns: [{ pathname: "/api/site/media/**" }] },\n  // Rendered Public pages live in this process's memory, addressed by the Site's change marker.\n  cacheHandler: require.resolve("@phis/ui/next/cache-handler"),\n  cacheMaxMemorySize: 0,\n  experimental: {\n    authInterrupts: true,\n    // A cached page the browser already holds is asked for again after this long, so a publish reaches an open tab.\n    staleTimes: { static: 30 },\n  },\n  // The installed Module packages, written by \`phis module\`; one from a tarball is compiled only when named.\n  transpilePackages: ["@phis/ui", ...siteModulePackages],\n};\n// Ant Design's structure, generated from the Ant Design installed here.\nexport default withPhiNextConfig(nextConfig, { dir: __dirname });\n`,
     "tsconfig.json": `${JSON.stringify({ compilerOptions: { target: "ES2022", lib: ["dom", "dom.iterable", "esnext"], allowJs: false, skipLibCheck: true, strict: true, noEmit: true, esModuleInterop: true, module: "esnext", moduleResolution: "bundler", resolveJsonModule: true, isolatedModules: true, jsx: "react-jsx", incremental: true, plugins: [{ name: "next" }], paths: { "@/*": ["./src/*"] } }, include: ["next-env.d.ts", "**/*.ts", "**/*.tsx", ".next/types/**/*.ts", ".next/dev/types/**/*.ts"], exclude: ["node_modules"] }, null, 2)}\n`,
     "package.json": packageJson(context, manager),
-    // Canonical, so it holds nothing that differs per instance: the address and the token are filled in
-    // where the Site runs.
-    "config/site-runtime.example.json": `${JSON.stringify({ site: { key: context.siteKey, publicUrl: "" }, phis: { apiBaseUrl: "", internalToken: "" }, network: { internalApiTimeoutMs: 8000 } }, null, 2)}\n`,
+    // Canonical, so it holds nothing that differs per instance: the address is filled in where the Site
+    // runs. The key is no part of it (`config/phis-site-credential`, loaded by the Site's unit).
+    "config/site-runtime.example.json": `${JSON.stringify({ site: { key: context.siteKey, publicUrl: "" }, phis: { apiBaseUrl: "" }, network: { internalApiTimeoutMs: 8000 } }, null, 2)}\n`,
   };
   if (context.runtime) {
-    files["config/site-runtime.json"] = `${JSON.stringify({ site: { key: context.siteKey, publicUrl: context.runtime.publicBaseUrl }, phis: { apiBaseUrl: context.runtime.apiBaseUrl, internalToken: context.runtime.internalToken }, network: { internalApiTimeoutMs: 8000 } }, null, 2)}\n`;
+    files["config/site-runtime.json"] = `${JSON.stringify({ site: { key: context.siteKey, publicUrl: context.runtime.publicBaseUrl }, phis: { apiBaseUrl: context.runtime.apiBaseUrl }, network: { internalApiTimeoutMs: 8000 } }, null, 2)}\n`;
   }
   return files;
 }
@@ -587,8 +589,9 @@ async function exists(target: string) {
 }
 
 /**
- * The files the scaffold writes that carry a secret: `config/site-runtime.json` holds `phis.internalToken`.
- * Readable by their owner alone, the account the Site runs as.
+ * The files the scaffold writes that are the Site's own: `config/site-runtime.json` names where Core
+ * listens. Readable by their owner alone, the account the Site runs as. (The Site's key,
+ * `config/phis-site-credential`, is written by `init` itself, 0600, never by the scaffold.)
  */
 const PHI_SITE_SECRET_FILES: readonly string[] = ["config/site-runtime.json"];
 
@@ -780,8 +783,8 @@ async function removeRetiredScaffoldFiles(
 export async function reconcilePhiSiteScaffold(root: string, context: PhiSiteScaffoldContext, mode: "init" | "reconcile") {
   const resolvedRoot = path.resolve(root);
   if (mode === "init") {
-    if (!context.runtime?.apiBaseUrl.trim() || !context.runtime.internalToken.trim()) {
-      throw new Error("phis init writes config/site-runtime.json and needs Core's address and the internal token.");
+    if (!context.runtime?.apiBaseUrl.trim()) {
+      throw new Error("phis init writes config/site-runtime.json and needs Core's address.");
     }
     if (await exists(resolvedRoot)) {
       const info = await stat(resolvedRoot);
@@ -881,9 +884,10 @@ const SITE_RUNTIME_CONFIG = "site-runtime.json";
 /**
  * Copies the build into `.phis/releases/<release id>/`.
  *
- * The release holds no `config/site-runtime.json`. That file carries the internal token and is per
- * instance, and Next's file tracer copies it into the standalone output all the same -- so it is left out
- * of the copy by name, wherever the tracer put it. The standalone server changes into its own directory
+ * The release holds no `config/site-runtime.json`, and never the Site's key. The runtime file is per
+ * instance, and Next's file tracer copies it -- and whatever else lies in `config/` -- into the standalone
+ * output all the same, so both are left out of the copy by name, wherever the tracer put them. The key
+ * reaches the release only as the unit's credential. The standalone server changes into its own directory
  * before it reads anything, so the release answers for the file with a relative link to the Site root's
  * copy instead: a release run from where `phis update` built it reads the Site's current file, and one
  * moved to another host is given that host's file at the link's place.
@@ -909,7 +913,7 @@ export async function buildPhiSiteReleaseArtifact(root: string): Promise<PhiSite
     recursive: true,
     force: false,
     verbatimSymlinks: true,
-    filter: (source) => path.basename(source) !== SITE_RUNTIME_CONFIG,
+    filter: (source) => path.basename(source) !== SITE_RUNTIME_CONFIG && path.basename(source) !== PHIS_SITE_CREDENTIAL_NAME,
   });
   await mkdir(path.join(stagingApp, ".next"), { recursive: true });
   await cp(path.join(resolvedRoot, ".next/static"), path.join(stagingApp, ".next/static"), { recursive: true, force: false });

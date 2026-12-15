@@ -14,7 +14,7 @@ export const dynamic = "force-dynamic";
  * position in the set (1 to 10), in that order -- or `null` where the account has none; never the codes.
  */
 export async function GET(request: NextRequest) {
-  const guardError = await guardApiV1(request, { requireInternalToken: true });
+  const guardError = await guardApiV1(request, { token: "site" });
   if (guardError) return guardError;
   const siteContext = await requireSiteFromExplicitKeyRequest(request);
   if (siteContext.error || !siteContext.site) return siteContext.error;

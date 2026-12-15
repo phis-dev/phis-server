@@ -14,6 +14,17 @@ vi.mock("@/lib/config", async (importOriginal) => ({
   getPhisConfigSync: mocks.getPhisConfigSync,
 }));
 vi.mock("@/lib/site-context", () => ({ requireSiteFromRequest: mocks.site }));
+vi.mock("@/lib/db", () => ({ getPool: () => ({}) }));
+// "site-key" is a key of whichever Site the request names: a Site's key, which these routes refuse.
+vi.mock("@/db/site-credentials.mts", async () => {
+  const { createHash } = await import("node:crypto");
+  const siteKeyHash = createHash("sha256").update("site-key").digest();
+  return {
+    findPhisSiteCredentialWithDb: async (_db: unknown, input: { secretHash: Buffer }) =>
+      input.secretHash.equals(siteKeyHash) ? { id: "key-1", siteId: 1 } : null,
+    notePhisSiteCredentialUseWithDb: async () => undefined,
+  };
+});
 vi.mock("@/lib/site-media-import", () => ({
   ensureSiteMediaImportFolder: mocks.folder,
   importSiteMediaFile: mocks.file,
@@ -26,7 +37,7 @@ import { POST as folderRoute } from "./folder/route";
  * `phis media import` writes the Site's library on the operator's word: internal token only, as the Module
  * media routes, checked before the Site is even looked up.
  */
-describe("the media import routes' internal-token guard", () => {
+describe("the media import routes' operator-token guard", () => {
   const routes = [
     ["POST /api/v1/media/import", (headers: HeadersInit) => importRoute(new Request("https://core.test/api/v1/media/import?name=a.png", { method: "POST", headers, body: "x" }))],
     ["POST /api/v1/media/import/folder", (headers: HeadersInit) => folderRoute(new Request("https://core.test/x", { method: "POST", headers, body: JSON.stringify({ path: ["A"] }) }))],
@@ -46,6 +57,8 @@ describe("the media import routes' internal-token guard", () => {
         { "user-agent": "t", "x-phis-site-key": "acme" },
         { "user-agent": "t", "x-phis-site-key": "acme", "x-phis-token": "public-token" },
         { "user-agent": "t", "x-phis-site-key": "acme", "x-phis-token": "wrong" },
+        // The Site's own key: importing is the operator's.
+        { "user-agent": "t", "x-phis-site-key": "acme", "x-phis-token": "site-key" },
       ]) {
         expect((await call(headers)).status).toBe(403);
       }
@@ -54,7 +67,7 @@ describe("the media import routes' internal-token guard", () => {
       expect(mocks.file).not.toHaveBeenCalled();
     });
 
-    it(`${name} answers 404 for a Site it does not know, and runs with the internal token`, async () => {
+    it(`${name} answers 404 for a Site it does not know, and runs with the operator's token`, async () => {
       mocks.site.mockResolvedValueOnce(null);
       const headers = { "user-agent": "t", "x-phis-token": "internal-token", "x-phis-site-key": "acme", "content-length": "1" };
       expect((await call(headers)).status).toBe(404);

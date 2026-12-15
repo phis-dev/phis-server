@@ -23,7 +23,7 @@ export const dynamic = "force-dynamic";
  * too_many_attempts` (with `Retry-After`) past 30 requests a minute from one client address.
  */
 export async function POST(request: NextRequest) {
-  const guardError = await guardApiV1(request, { requireInternalToken: true });
+  const guardError = await guardApiV1(request, { token: "site" });
   if (guardError) return guardError;
   const siteContext = await requireSiteFromExplicitKeyRequest(request);
   if (siteContext.error || !siteContext.site) return siteContext.error;

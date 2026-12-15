@@ -14,7 +14,7 @@ export const dynamic = "force-dynamic";
  * session-guarded /api/site/admin/settings route; this endpoint is internal-token read-only.
  */
 export async function GET(request: Request) {
-  const guardError = await guardApiV1(request, { requireInternalToken: true });
+  const guardError = await guardApiV1(request, { token: "site" });
   if (guardError) {
     return guardError;
   }

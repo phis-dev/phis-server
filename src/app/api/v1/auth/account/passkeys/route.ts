@@ -15,7 +15,7 @@ export const dynamic = "force-dynamic";
  * (a synced passkey), 4 registered for a host the Site no longer answers on (it cannot sign in).
  */
 export async function GET(request: NextRequest) {
-  const guardError = await guardApiV1(request, { requireInternalToken: true });
+  const guardError = await guardApiV1(request, { token: "site" });
   if (guardError) return guardError;
   const siteContext = await requireSiteFromExplicitKeyRequest(request);
   if (siteContext.error || !siteContext.site) return siteContext.error;

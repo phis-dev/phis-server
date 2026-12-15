@@ -9,7 +9,7 @@ import { requireSiteFromRequest } from "@/lib/site-context";
 import { getTranslationChangeMarkers } from "@/lib/translations";
 
 export async function GET(request: Request) {
-  const guardError = await guardApiV1(request, { requireInternalToken: true });
+  const guardError = await guardApiV1(request, { token: "site" });
   if (guardError) {
     return guardError;
   }

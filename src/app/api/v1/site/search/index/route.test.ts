@@ -8,7 +8,7 @@ const mocks = vi.hoisted(() => ({
   states: vi.fn(),
 }));
 
-vi.mock("@/lib/api-v1-guard", () => ({ guardApiV1: mocks.guard, getApiV1TokenMode: () => "internal" }));
+vi.mock("@/lib/api-v1-guard", () => ({ guardApiV1: mocks.guard, readApiV1TokenMode: async () => "site" }));
 vi.mock("@/lib/site-context", () => ({ requireSiteFromRequest: mocks.site }));
 vi.mock("@/db/site-search", async () => {
   const actual = await vi.importActual<typeof import("@/db/site-search")>("@/db/site-search");

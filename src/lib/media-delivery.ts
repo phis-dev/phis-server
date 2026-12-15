@@ -5,12 +5,12 @@ import type { NextRequest } from "next/server";
 import type { MediaAssetRecord } from "@/db/media";
 import { getMediaSpaceById, isEffectiveMediaGroupMember, PhiMediaDeliveryPolicy, PhiMediaLifecycleStatus, PhisMediaSpaceKind } from "@/db/media-spaces";
 import { getSessionFromRequest } from "@/db/user-sessions";
-import { getApiV1TokenMode } from "@/lib/api-v1-guard";
+import { readApiV1TokenMode } from "@/lib/api-v1-guard";
 
 export async function canDeliverMediaAsset(request: NextRequest, asset: MediaAssetRecord) {
   if (asset.lifecycleStatus !== PhiMediaLifecycleStatus.Ready) return false;
-  const tokenMode = getApiV1TokenMode(request);
-  if (asset.deliveryPolicy === PhiMediaDeliveryPolicy.Internal) return tokenMode === "internal";
+  // Internal: the Site's own server-side reads, by its key (the key is of the Site the request names).
+  if (asset.deliveryPolicy === PhiMediaDeliveryPolicy.Internal) return (await readApiV1TokenMode(request)) === "site";
   if (asset.deliveryPolicy === PhiMediaDeliveryPolicy.Public) return true;
   const session = await getSessionFromRequest(request, asset.siteId);
   if (!session) return false;

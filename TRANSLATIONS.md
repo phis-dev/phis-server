@@ -95,7 +95,7 @@ exactly what the Site proxy refuses to do, which is to overwrite a choice nobody
 
 - `GET /api/v1/tr` translates one `msg`. `POST /api/v1/tr` accepts one `msg` or a `msgs` array.
 - Both accept `format=text|html`; `text` is the default and `html` marks intentional translatable HTML.
-- A request with the internal token and `x-phis-site-key` uses the Site store (`tr_site_msg`,
+- A request with the Site's key (or the operator's token) and `x-phis-site-key` uses the Site store (`tr_site_msg`,
   `tr_site_lang`). A request without `x-phis-site-key` uses the global store (`tr_msg`, `tr_lang`).
 - A request with the public token must not send `x-phis-site-key` (`403`) and uses the global store only.
   Public requests are refused unless `translation.allowPublicReads` is `true`, and they store new
@@ -106,7 +106,7 @@ exactly what the Site proxy refuses to do, which is to overwrite a choice nobody
   message except that it is not here.
 - Public requests to `/api/v1/tr` are rate limited per address with an allowance of their own, because a
   batch of up to 50 messages is not a page fetching its own data and a cold caller asks once per Label
-  Set. The internal token is not counted. A refused request answers `429` with `Retry-After`, which a
+  Set. A Site's key and the operator's token are not counted. A refused request answers `429` with `Retry-After`, which a
   CDN step reads as "not held there": it falls through to its own provider rather than failing.
 - A target locale outside `translation.supportedLocales` answers with the source text.
 

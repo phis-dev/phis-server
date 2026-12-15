@@ -16,6 +16,16 @@ vi.mock("@/lib/config", async (importOriginal) => ({
 }));
 vi.mock("@/lib/site-context", () => ({ requireSiteFromRequest: mocks.site }));
 vi.mock("@/lib/db", () => ({ getPool: () => ({}) }));
+// "site-key" is a key of whichever Site the request names; nothing else is one.
+vi.mock("@/db/site-credentials.mts", async () => {
+  const { createHash } = await import("node:crypto");
+  const siteKeyHash = createHash("sha256").update("site-key").digest();
+  return {
+    findPhisSiteCredentialWithDb: async (_db: unknown, input: { secretHash: Buffer }) =>
+      input.secretHash.equals(siteKeyHash) ? { id: "key-1", siteId: 1 } : null,
+    notePhisSiteCredentialUseWithDb: async () => undefined,
+  };
+});
 vi.mock("@/db/site-module-media", () => ({
   listSiteModuleMediaFiles: async () => [],
   listSiteModuleMediaFolders: async () => [],
@@ -37,7 +47,7 @@ import { GET as siteMapping } from "../site/module-media/route";
  * Every Module media route is the operator's or the Site's server's, never a browser's and never the public
  * token's: the same guard as `/api/v1/addons/jobs`, checked before the Site is even looked up.
  */
-describe("the Module media routes' internal-token guard", () => {
+describe("the Module media routes' guard: the Site's own key", () => {
   const routes = [
     ["GET /api/v1/module-media", (headers: HeadersInit) => operatorMapping(new Request("https://core.test/api/v1/module-media", { headers }))],
     ["POST /api/v1/module-media/folder", (headers: HeadersInit) => folderRoute(new Request("https://core.test/x", { method: "POST", headers, body: "{}" }))],
@@ -58,6 +68,8 @@ describe("the Module media routes' internal-token guard", () => {
         { "user-agent": "t", "x-phis-site-key": "acme" },
         { "user-agent": "t", "x-phis-site-key": "acme", "x-phis-token": "public-token" },
         { "user-agent": "t", "x-phis-site-key": "acme", "x-phis-token": "wrong" },
+        // The operator's token is not the Site's.
+        { "user-agent": "t", "x-phis-site-key": "acme", "x-phis-token": "internal-token" },
       ]) {
         expect((await call(headers)).status).toBe(403);
       }
@@ -67,15 +79,15 @@ describe("the Module media routes' internal-token guard", () => {
       expect(mocks.bind).not.toHaveBeenCalled();
     });
 
-    it(`${name} answers 404 for a Site it does not know, with the internal token`, async () => {
+    it(`${name} answers 404 for a Site it does not know, with the Site's key`, async () => {
       mocks.site.mockResolvedValue(null);
-      expect((await call({ "user-agent": "t", "x-phis-token": "internal-token", "x-phis-site-key": "nobody" })).status).toBe(404);
+      expect((await call({ "user-agent": "t", "x-phis-token": "site-key", "x-phis-site-key": "nobody" })).status).toBe(404);
     });
   }
 
-  it("passes the internal token on to the import, and takes only what it declares: no path in the file route", async () => {
+  it("passes the Site's key on to the import, and takes only what it declares: no path in the file route", async () => {
     mocks.folder.mockResolvedValue({ kind: "folder", packageName: "@a/b", key: "k", status: "created" });
-    const headers = { "user-agent": "t", "x-phis-token": "internal-token", "x-phis-site-key": "acme", "content-type": "application/json" };
+    const headers = { "user-agent": "t", "x-phis-token": "site-key", "x-phis-site-key": "acme", "content-type": "application/json" };
     const ok = await folderRoute(new Request("https://core.test/x", {
       method: "POST", headers, body: JSON.stringify({ package: "@a/b", key: "k", name: "K" }),
     }));

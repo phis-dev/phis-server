@@ -24,7 +24,7 @@ export const dynamic = "force-dynamic";
  * Profile, a full quota -- is made without reading it.
  */
 export async function POST(request: Request) {
-  const guardError = await guardApiV1(request, { requireInternalToken: true });
+  const guardError = await guardApiV1(request, { token: "operator" });
   if (guardError) return guardError;
   const site = await requireSiteFromRequest(request);
   if (!site) return NextResponse.json({ error: "site_not_found" }, { status: 404 });

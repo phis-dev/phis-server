@@ -2760,7 +2760,7 @@ Contract:
   description `B`, body `C`; GIN index `site_search_documents_vector_idx`
 
 Contract (SEARCH.md):
-- Written only by `PUT /api/v1/site/search/index` (internal token), one set per Area and language,
+- Written only by `PUT /api/v1/site/search/index` (the Site's key), one set per Area and language,
   replaced whole in one transaction. A set offered with the fingerprint already held is not written and
   the answer says so. A Site never reads these rows; it asks `GET /api/v1/site/search`.
 - The documents are the Site's reading of its published Pages, not derived from the CMS tables: the
@@ -3651,6 +3651,28 @@ ALTER TABLE phis.addon_event_outbox ADD CONSTRAINT addon_event_outbox_subject_ch
 ```
 
 The secret rows need no schema change for AAD: `phis secret rotate-key` and `reencrypt` convert them.
+
+### `phis.site_credentials`
+
+- `id UUID PRIMARY KEY`
+- `site_id SMALLINT NOT NULL REFERENCES phis.sites(id) ON DELETE CASCADE`
+- `secret_hash BYTEA NOT NULL` (CHECK 32 bytes; unique index `site_credentials_secret_hash_unique`)
+- `label VARCHAR(128) NOT NULL DEFAULT ''`
+- `flags INTEGER NOT NULL DEFAULT 0` (CHECK only bit 1, `Revoked`)
+- `created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()`, `last_used_at TIMESTAMPTZ NULL`
+- index on `site_id`
+
+Contract:
+- A Site's transport keys (T1, `src/db/site-credentials.mts`): what a Site runtime calls Core with. Core
+  keeps the SHA-256 of the key, never the key; `phis site credential issue|rotate` (and `phis init`) write
+  the key once, into a new 0600 file the Site's unit loads as the systemd credential `phis-site-credential`.
+- The guard (`src/lib/api-v1-guard.ts`) takes a key for a route of class `site` only where the Site
+  `x-phis-site-key` names is the key's and `Revoked` is not set; a confirmed key is held 30 seconds per
+  instance, so a revocation is refused everywhere within that. The operator's `api.internalToken` is not
+  here and opens no route of class `site`; a key opens no route of class `operator`.
+- Several keys of one Site may be active at once, so a rotation overlaps. `Revoked` is set by `phis site
+  credential revoke` or `rotate --revoke-previous` and never cleared.
+- `last_used_at` is written at most once an hour per key and instance, never per request.
 
 ### `phis.site_identities`
 

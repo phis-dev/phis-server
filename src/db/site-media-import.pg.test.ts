@@ -14,7 +14,7 @@ import sharp from "sharp";
 const stored = vi.hoisted(() => new Map<string, Buffer>());
 const streamed = vi.hoisted(() => ({ count: 0 }));
 
-vi.mock("@/lib/api-v1-guard", () => ({ guardApiV1: () => null, getApiV1TokenMode: () => "internal" }));
+vi.mock("@/lib/api-v1-guard", () => ({ guardApiV1: () => null, readApiV1TokenMode: async () => "site" }));
 vi.mock("@/lib/media-storage", async (importOriginal) => ({
   ...(await importOriginal<typeof import("@/lib/media-storage")>()),
   createPhisMediaStorageServiceForProfile: async () => ({

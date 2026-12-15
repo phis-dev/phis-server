@@ -58,7 +58,7 @@ const FORM_POST_CALLBACK_PARAMETERS = ["code", "state", "error"] as const;
  * origin is the one the transaction was started for.
  */
 export async function POST(request: NextRequest, context: Context) {
-  const guardError = await guardApiV1(request, { requireInternalToken: true });
+  const guardError = await guardApiV1(request, { token: "site" });
   if (guardError) {
     return guardError;
   }
@@ -89,7 +89,7 @@ export async function POST(request: NextRequest, context: Context) {
 }
 
 export async function GET(request: NextRequest, context: Context) {
-  const guardError = await guardApiV1(request, { requireInternalToken: true });
+  const guardError = await guardApiV1(request, { token: "site" });
   if (guardError) {
     return guardError;
   }

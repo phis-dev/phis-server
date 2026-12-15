@@ -15,10 +15,10 @@ export const dynamic = "force-dynamic";
  * Ids only (package, key -> id), and only names whose target exists; a name that is gone is absent, which
  * the preset builder reads as `null`. It changes on `phis module media sync` and on a rebind, so the Site
  * reads it again after a restart and after a short time. Same access rule as the precedent `@phis/ui` calls
- * the same way, `/api/v1/site/capabilities`: the internal token and the Site named by `x-phis-site-key`.
+ * the same way, `/api/v1/site/capabilities`: the Site's own key and the Site named by `x-phis-site-key`.
  */
 export async function GET(request: Request) {
-  const guardError = await guardApiV1(request, { requireInternalToken: true });
+  const guardError = await guardApiV1(request, { token: "site" });
   if (guardError) return guardError;
   const site = await requireSiteFromRequest(request);
   if (!site) return NextResponse.json({ error: "Site not found." }, { status: 404 });

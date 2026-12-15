@@ -18,7 +18,7 @@ type Context = { params: Promise<{ passkeyId: string }> };
  * `{ passkey }` as `GET account/passkeys` lists it. Removal is `DELETE account/factors/:id`.
  */
 export async function PATCH(request: NextRequest, context: Context) {
-  const guardError = await guardApiV1(request, { requireInternalToken: true });
+  const guardError = await guardApiV1(request, { token: "site" });
   if (guardError) return guardError;
   const siteContext = await requireSiteFromExplicitKeyRequest(request);
   if (siteContext.error || !siteContext.site) return siteContext.error;

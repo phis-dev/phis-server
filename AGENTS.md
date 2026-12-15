@@ -135,12 +135,14 @@
 
 ## Internal Endpoint Hardening
 
-- Server-side calls from a Site runtime to `phis` carry a static shared token, read by
+- Server-side calls from a Site runtime to `phis` carry the Site's own transport key, read by
   `src/lib/api-v1-guard.ts` from `x-phis-token` (`PHIS_TOKEN_HEADER` in `@phis/contracts/http`) or, when
-  that header is absent, from `Authorization: Bearer <token>`.
-  - `api.internalToken` grants internal scope; `api.publicToken` is optional and grants only routes
-    that do not require internal scope.
-  - Both are read from `config/phis-runtime.json` and never exposed to browser code.
+  that header is absent, from `Authorization: Bearer <token>`, beside `x-phis-site-key`.
+  - Every guarded route names its class: `guardApiV1(request, { token: "site" })` takes only a key of
+    exactly the named Site (`phis.site_credentials`), `{ token: "operator" }` only `api.internalToken`
+    (the `phis` CLI). `api.publicToken` is optional and grants only routes that name no class.
+  - The operator token is read from `config/phis-runtime.json`, a Site's key from its systemd credential;
+    neither is ever exposed to browser code, and no Site holds the operator token.
 - No env aliases or fallback token variables are allowed.
 - Any token name or guard-path change requires prior approval.
 
