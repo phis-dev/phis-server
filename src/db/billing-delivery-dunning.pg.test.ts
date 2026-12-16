@@ -267,9 +267,10 @@ describe("billing documents Core delivers, reminds of, and previews", () => {
     it("reminds level by level, waits for each to go out and its period to pass, then ends; once per day", async () => {
       await settings({ interest: "5" });
       const pool = await requirePhiTestDatabase();
-      await pool.query("UPDATE phis.sites SET customer_number_prefix = 'PGD' WHERE id = $1", [site.id]);
-      const invoice = await openInvoice().finally(() => pool.query("UPDATE phis.sites SET customer_number_prefix = NULL WHERE id = $1", [site.id]));
-      expect(invoice.customerNumber).toBe(`PGD-${String(userId).padStart(7, "0")}`);
+      // The invoice gives its buyer a customer number from the Site's series; every reminder prints it.
+      const customers = await createPhisBillingSeries(site.id, { key: "customer", label: "Customer numbers", template: "PGD-{xxxxx}", reset: "none" }, []);
+      const invoice = await openInvoice().finally(() => pool.query("UPDATE phis.billing_number_series SET flags = flags | 1, closed_at = NOW() WHERE id = $1", [customers.id]));
+      expect(invoice.customerNumber).toBe("PGD-00001");
       expect(await dunPhisBillingInvoice(site.id, invoice.id, day("2026-06-30"))).toEqual({ outcome: "waiting" });
 
       const first = await dunPhisBillingInvoice(site.id, invoice.id, day("2026-07-02"));

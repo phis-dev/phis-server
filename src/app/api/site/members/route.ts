@@ -1,7 +1,6 @@
 import { NextRequest, NextResponse } from "next/server";
 
 import { searchSiteMembers } from "@/db/user-admin";
-import { getSiteConfigBySiteId } from "@/db/site-config";
 import { requireSiteAuthenticatedApiContext } from "@/lib/guards/site-admin-api";
 import { canPhiViewerAccess, getPhiViewerLevel, isPhiCoreLadder, PHI_ACCESS_ACCOUNTING_OR_SUPPORT } from "@/lib/authorization";
 import { PhiGroupMembershipFlags } from "@/lib/constants/site-groups";
@@ -16,8 +15,8 @@ const SITE_MEMBERS_DEFAULT_PER_PAGE = 20;
 /**
  * The Site's members, for a picker that names a person by user id (a licence granted on somebody's
  * behalf): `q` matched on the name and the e-mail addresses, a `q` that is a telephone number on the
- * digits of the business telephone and the mobile number, and a `q` that is a customer number of this Site
- * on that one account's id, `page` and `pageSize` (at most 50). Answers
+ * digits of the business telephone and the mobile number, and a `q` that is a stored customer number of this
+ * Site (any case, hyphens optional) on its holder, `page` and `pageSize` (at most 50). Answers
  * `{ items }`, each `{ userId, displayName }`, ordered by name -- the name the person is shown under, or
  * `#<id>` without one, never the address or number that may have been searched by. For the staff who act on a
  * member's behalf: the holders of the Site access `accounting` or `support`, and whoever holds at least Editor
@@ -44,7 +43,6 @@ export async function GET(request: NextRequest) {
     items: await searchSiteMembers({
       siteId: guarded.context.site.id,
       query: (params.get("q") ?? "").slice(0, 200),
-      customerNumberPrefix: (await getSiteConfigBySiteId(guarded.context.site.id))?.customerNumberPrefix ?? null,
       page: parsePositiveIntWithFallback(params.get("page"), 1),
       pageSize: Math.min(
         parsePositiveIntWithFallback(params.get("pageSize"), SITE_MEMBERS_DEFAULT_PER_PAGE),

@@ -2,8 +2,8 @@ import { NextRequest, NextResponse } from "next/server";
 
 import { readSiteLocaleCodes } from "@/db/sites";
 import { getUserProfileByUserId } from "@/db/user-profiles";
-import { getSiteConfigBySiteId } from "@/db/site-config";
-import { formatCustomerNumber } from "@/lib/customer-number";
+import { readPhisCustomerNumber } from "@/db/customer-numbers.mts";
+import { getPool } from "@/lib/db";
 import { getSiteRequestActorFromRequest } from "@/db/site-request-actor";
 import { touchSession } from "@/db/user-sessions";
 import { resolveSignedInLocale } from "@/lib/auth";
@@ -46,12 +46,12 @@ export async function GET(request: NextRequest) {
     return NextResponse.json({ authenticated: false }, { status: 401 });
   }
   // The locale codes and nothing else: the full runtime config also resolves the theme and the logos.
-  // Three independent statements; the answer needs all of them and none needs another.
-  const [availableLocales, , profile, siteConfig] = await Promise.all([
+  // Four independent statements; the answer needs all of them and none needs another.
+  const [availableLocales, , profile, customerNumber] = await Promise.all([
     readSiteLocaleCodes(site.id),
     touchSession(session),
     getUserProfileByUserId(user.id),
-    getSiteConfigBySiteId(site.id),
+    readPhisCustomerNumber(getPool(), site.id, user.id),
   ]);
 
   let name = user.emailNormalized;
@@ -107,10 +107,11 @@ export async function GET(request: NextRequest) {
        */
       mustChangePassword,
       /*
-       * The person's own customer number on this Site (`formatCustomerNumber`): the one the registration mail
-       * told them and their billing documents print, shown read-only on their profile; null without a prefix.
+       * The person's own customer number on this Site, as given once (`site_customer_numbers`): the one the
+       * registration mail told them and their billing documents print, shown read-only on their profile;
+       * null where they were given none. Read only -- nothing is given here.
        */
-      customerNumber: formatCustomerNumber(siteConfig?.customerNumberPrefix, user.id),
+      customerNumber,
       authentication: {
         authenticatedAt: session.authenticatedAt,
         assuranceLevel: session.assuranceLevel,

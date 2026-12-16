@@ -703,16 +703,6 @@ export async function readCurrentPhisBillingAddress(db: Db, siteId: number, id: 
   return rows[0] ? addressEntryFromRow(rows[0]) : null;
 }
 
-/**
- * What a buyer's customer number is made of (`PhisBillingDocument.customerNumber`): the Site's customer number
- * prefix as stored and the account behind the subject; `null` where the subject is nobody on the Site.
- */
-export async function readPhisBillingCustomerNumberParts(db: Db, siteId: number, subjectId: number): Promise<{ prefix: string | null; userId: number } | null> {
-  const { rows } = await db.query<{ prefix: string | null; user_id: number }>(`SELECT s.customer_number_prefix AS prefix, es.user_id
-    FROM phis.entitlement_subjects es JOIN phis.sites s ON s.id = es.site_id WHERE es.site_id = $1 AND es.id = $2`, [siteId, subjectId]);
-  return rows[0] ? { prefix: rows[0].prefix, userId: rows[0].user_id } : null;
-}
-
 /** The person behind a subject row of a Site; `null` for none. */
 export async function readPhisBillingSubjectUserId(db: Db, siteId: number, subjectId: number): Promise<number | null> {
   const { rows } = await db.query<{ user_id: number }>("SELECT user_id FROM phis.entitlement_subjects WHERE site_id = $1 AND id = $2", [siteId, subjectId]);

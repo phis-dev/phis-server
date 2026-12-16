@@ -1167,11 +1167,12 @@ merchant's own, issued by Add-ons -- and shows a person all of theirs and Admin 
   checked while it is stored, once); a receipt or confirmation may be issued with `file: "none"` and is
   `available` at once, served as Core's page of its content. Core sets the buyer's customer number
   (`customerNumber`, owner 2026-12-16) itself in the same transaction, never the issuer -- an input naming
-  one is refused (`invalid_input`), for `preview` too: an invoice's is its subject's on the Site,
-  `formatCustomerNumber(sites.customer_number_prefix, user id)` (`src/lib/customer-number.ts`, the format of
-  the registration mail), a credit note's and a reminder's -- Core's own reminders included -- the one of the
-  invoice they refer to, as printed there; `null` for a guest's invoice, where the Site has no prefix, and for
-  a receipt, a confirmation and a Provider's document. A preview carries the one `issue` would set. The renderer
+  one is refused (`invalid_input`), for `preview` too: an invoice's is its subject's stored customer number on
+  the Site (below, customer numbers), given in the same transaction where the person has none yet, a credit
+  note's and a reminder's -- Core's own reminders included -- the one of the invoice they refer to, as printed
+  there; `null` for a guest's invoice, for a person without one where the Site has no open customer number
+  series, and for a receipt, a confirmation and a Provider's document. A preview carries the one `issue` would
+  set, and keeps nothing. The renderer
   is handed it (`PhisBillingRenderDocument.customerNumber`) and prints it with the buyer's address under its
   own translated word; Core's page of a document's content prints it below the buyer ("Customer number",
   "Kundennummer"). Core's delivery mail names no buyer data and stays as it is. From `issue` on nothing of it changes but the
@@ -1381,6 +1382,25 @@ merchant's own, issued by Add-ons -- and shows a person all of theirs and Admin 
   the template; the number at the serial's minimum width fits 40 characters. Once a series numbered a
   document (`Used`) its key, template and reset never change and its kinds only grow; a new template is a new
   series of the same key that closes the old one in the same step (`replaces`). At most one open series per key.
+- **Customer numbers** (owner 2026-12-16, for 0.15). The key `customer` (`PHIS_BILLING_CUSTOMER_NUMBER_SERIES_KEY`)
+  is the Site's customer number series: the same template, counter, `Used` and versioning, but it numbers
+  people, not documents -- no kinds, no sources (`invalid_input` otherwise; a database check holds `kinds = 0`
+  exactly for it), nothing is issued from it, and no Add-on lists it. A person is given a number once
+  (`assignPhisCustomerNumber`, `src/lib/customer-number.ts`) and keeps it in `site_customer_numbers`: when
+  their membership is created, by every road that creates one (registration, an admin's or the CLI's member
+  add, a Team join, a first sign-in on the Site, `phis site admin`), and when an invoice is issued to them
+  before they have one -- each in that transaction, under the series key's lock (the one replacing the series
+  takes) and the counter row's, so a rollback leaves no gap and two people never share a number. The year and
+  month are those of the day the number is given, in the Site's time zone. A new template numbers only those
+  without one; a number another person holds (an earlier template rendering the same text) is passed over.
+  Without an open series nobody is given one and every reader answers `null`; no GET route gives one. `phis
+  site add` starts a Site with `<KEY>-{YY}{xxxxx}`, yearly; members who joined before a Site had a series are
+  numbered by `phis site customer-numbers assign --key <site> [--dry-run]`, in the order they joined, which
+  the operator runs. The number is read, never derived: by the billing documents above, the `users:v1` field
+  `customerNumber`, `GET /api/v1/auth/me`, `GET /api/site/admin/users` (each row, and `?userId=`),
+  `GET /api/site/members/{userId}/file` and the registration answer; the searches of the user list, the
+  members picker and the grant candidates find its holder by it -- upper case, hyphens dropped, an equality
+  over `site_customer_numbers_search_idx`.
 - **Access.** The person reads and opens their own documents, never a detached one; Admin and Accountant
   (the Site roles, kept apart from the Site access `accounting`) every document of the
   Site; a Supporter the list of an open ticket's requester (`/api/site/support/tickets/:id/billing-documents`),

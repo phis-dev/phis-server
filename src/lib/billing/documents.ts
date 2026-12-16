@@ -21,7 +21,7 @@ import {
   type PhisStoredBillingSeries, type PhisStoredBillingSettlement,
   enqueuePhisBillingRenderTask, finishPhisBillingRenderTask, readPhisBillingRenderer, skipPhisBillingRenderTask, type PhisBillingRenderTask,
   enqueuePhisBillingDocumentMail, readCurrentPhisBillingAddress, readPhisBillingAddress, readPhisBillingSettingsRow, readPhisBillingSubjectUserId,
-  readPhisBillingCustomerNumberParts, type PhisBillingAddressEntry,
+  type PhisBillingAddressEntry,
 } from "@/db/billing.mts";
 import { listPhisPaymentRefunds } from "@/db/payments.mts";
 import { retryPhisPaymentRecordTasks } from "@/db/payment-records.mts";
@@ -35,7 +35,7 @@ import { withPoolTransaction } from "@/lib/db-transaction";
 import { getPhisConfigSync } from "@/lib/config";
 import type { PhisPaymentRecordCollector } from "@/lib/payments/records";
 import { PhisPaymentError } from "@/lib/payments/validation";
-import { formatCustomerNumber } from "../customer-number.ts";
+import { assignPhisCustomerNumber } from "../customer-number.ts";
 import {
   parsePhisBillingTemplate, phisBillingCalendarOf, phisBillingCounterYear, renderPhisBillingNumber,
 } from "./number-template.ts";
@@ -466,17 +466,18 @@ async function checkIssue(db: Db, actor: PhisBillingActor, input: PhisBillingDoc
 
 /**
  * The buyer's customer number a document is issued with (`PhisBillingDocument.customerNumber`): an invoice's
- * from its subject and the Site's prefix (`formatCustomerNumber`); a credit note's and a reminder's the one of
- * the invoice they refer to, as it was printed there. `null` for a receipt or a confirmation, an invoice
- * without a subject, and where the Site has no prefix.
+ * its subject's (`assignPhisCustomerNumber`), given in this transaction where they have none yet -- `issue`
+ * keeps it, `preview` rolls it back; a credit note's and a reminder's the one of the invoice they refer to,
+ * as it was printed there. `null` for a receipt or a confirmation, an invoice without a subject, and where
+ * the person has none and the Site no open customer number series.
  */
 async function customerNumberOf(db: Db, siteId: number, input: { kind: PhisBillingDocumentKind; subjectId: number | null;
   corrected: PhisStoredBillingDocument | null }): Promise<string | null> {
   if (input.kind === "credit-note" || input.kind === "reminder") return input.corrected!.record.customerNumber;
   if (input.kind !== "invoice" || input.subjectId === null) return null;
-  const parts = await readPhisBillingCustomerNumberParts(db, siteId, input.subjectId);
-  if (!parts) throw new Error(`Subject ${input.subjectId} is nobody on Site ${siteId}.`);
-  return formatCustomerNumber(parts.prefix, parts.userId);
+  const userId = await readPhisBillingSubjectUserId(db, siteId, input.subjectId);
+  if (userId === null) throw new Error(`Subject ${input.subjectId} is nobody on Site ${siteId}.`);
+  return assignPhisCustomerNumber(db, siteId, userId);
 }
 
 /**

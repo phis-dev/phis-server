@@ -10,16 +10,17 @@ import {
   REGISTRATION_INTENT_STATUS_PENDING,
   REGISTRATION_INTENT_STATUS_VERIFIED,
 } from "@/db/registration-intents";
+import { readPhisCustomerNumber } from "@/db/customer-numbers.mts";
 import { ensureUserAccount, getUserAccountById, getUserAccountByEmail, updateUserAccountProfileFields } from "@/db/user-accounts";
 import { upsertUserSiteMembership } from "@/db/user-site-memberships";
 import { getUserProfileByUserId, upsertUserProfile } from "@/db/user-profiles";
 import { guardApiV1 } from "@/lib/api-v1-guard";
+import { getPool } from "@/lib/db";
 import { notifyPhiPerson } from "@/lib/notifications/enqueue";
 import { getSiteMailConfig } from "@/lib/form-config";
 import { logRuntimeEvent } from "@/lib/log";
 import { hashPassword } from "@/lib/password";
 import { decryptRegistrationPassword } from "@/lib/registration-secret";
-import { formatCustomerNumber } from "@/lib/customer-number";
 import { requireSiteFromRequest } from "@/lib/site-context";
 
 import { PhiUserEmailSource } from "@phis/contracts/access";
@@ -242,7 +243,9 @@ export async function POST(request: Request) {
         persistSource: "user_profiles",
       },
     });
-    const customerNumber = formatCustomerNumber(siteConfig.customerNumberPrefix, user.id);
+    // Given when the membership was created (`assignPhisCustomerNumber`); null where the Site has no open
+    // customer number series.
+    const customerNumber = await readPhisCustomerNumber(getPool(), site.id, user.id);
     const profile = await getUserProfileByUserId(user.id);
     const profileRecipientName = profile
       ? buildRecipientName(profile.firstName, profile.lastName)

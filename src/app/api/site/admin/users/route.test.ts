@@ -26,7 +26,7 @@ const mocks = vi.hoisted(() => ({
   save: vi.fn(),
   teamRoles: vi.fn(),
   ladderRows: vi.fn(),
-  siteConfig: vi.fn(),
+  customerNumber: vi.fn(),
 }));
 
 vi.mock("@/lib/guards/site-admin-api", () => ({
@@ -52,7 +52,7 @@ vi.mock("@/db/ladder-grants.mts", () => ({
   readPhiLadderStandingRows: mocks.ladderRows,
 }));
 vi.mock("@/db/user-admin-save", () => ({ saveSiteUser: mocks.save }));
-vi.mock("@/db/site-config", () => ({ getSiteConfigBySiteId: mocks.siteConfig }));
+vi.mock("@/db/customer-numbers.mts", () => ({ readPhisCustomerNumber: mocks.customerNumber }));
 vi.mock("@/lib/addons/capability-snapshot", () => ({ readAvailablePhisProviderIds: mocks.available }));
 vi.mock("@/lib/addons/installed", () => ({ getPhisAddonInstalledManifest: mocks.installed }));
 vi.mock("@/lib/db", () => ({ getPool: () => ({}) }));
@@ -132,7 +132,7 @@ beforeEach(() => {
   mocks.installed.mockReturnValue({});
   mocks.teamRoles.mockResolvedValue([]);
   mocks.ladderRows.mockResolvedValue([]);
-  mocks.siteConfig.mockResolvedValue({ customerNumberPrefix: "EXA" });
+  mocks.customerNumber.mockResolvedValue("EXA-2600041");
 });
 
 describe("POST /api/site/admin/users", () => {
@@ -378,33 +378,30 @@ describe("GET /api/site/admin/users", () => {
     expect(listAdminUsersForSite).not.toHaveBeenCalled();
   });
 
-  it("hands the list the Site's customer number prefix, so a customer number finds its account", async () => {
+  it("hands the list the search as typed; the list finds a customer number's holder itself", async () => {
     vi.mocked(listAdminUsersForSite).mockResolvedValue(
       { rows: [], total: 0, siteTotal: 0, page: 1, pageSize: 20 } as never,
     );
-    await GET(request("GET", undefined, "?search=exa-0000041"));
-    expect(listAdminUsersForSite).toHaveBeenCalledWith(7, expect.objectContaining({ search: "exa-0000041", customerNumberPrefix: "EXA" }));
+    await GET(request("GET", undefined, "?search=exa-2600041"));
+    expect(listAdminUsersForSite).toHaveBeenCalledWith(7, expect.objectContaining({ search: "exa-2600041" }));
   });
 
-  it("gives every listed row its customer number, null where the Site has no prefix", async () => {
+  it("gives every listed row its stored customer number, null where none was given", async () => {
     vi.mocked(listAdminUsersForSite).mockResolvedValue(
-      { rows: [{ ...listRow(41) }, { ...listRow(42) }], total: 2, siteTotal: 2, page: 1, pageSize: 20 } as never,
+      { rows: [{ ...listRow(41), customerNumber: "EXA-2600041" }, { ...listRow(42), customerNumber: null }], total: 2, siteTotal: 2, page: 1, pageSize: 20 } as never,
     );
     expect((await (await GET(request("GET"))).json()).rows.map((row: { customerNumber: string | null }) => row.customerNumber))
-      .toEqual(["EXA-0000041", "EXA-0000042"]);
-
-    mocks.siteConfig.mockResolvedValue({ customerNumberPrefix: null });
-    expect((await (await GET(request("GET"))).json()).rows.map((row: { customerNumber: string | null }) => row.customerNumber))
-      .toEqual([null, null]);
+      .toEqual(["EXA-2600041", null]);
   });
 
-  it("answers a user's record with the customer number, null where the Site has no prefix", async () => {
+  it("answers a user's record with the stored customer number, null where none was given", async () => {
     mocks.getById.mockResolvedValue(account([7]));
     const response = await GET(request("GET", undefined, "?userId=41"));
     expect(response.status).toBe(200);
-    expect((await response.json()).user).toMatchObject({ id: 41, customerNumber: "EXA-0000041" });
+    expect((await response.json()).user).toMatchObject({ id: 41, customerNumber: "EXA-2600041" });
+    expect(mocks.customerNumber).toHaveBeenCalledWith(expect.anything(), 7, 41);
 
-    mocks.siteConfig.mockResolvedValue({ customerNumberPrefix: null });
+    mocks.customerNumber.mockResolvedValue(null);
     expect((await (await GET(request("GET", undefined, "?userId=41"))).json()).user.customerNumber).toBeNull();
   });
 

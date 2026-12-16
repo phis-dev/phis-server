@@ -32,6 +32,7 @@ export const PHIS_BILLING_USAGE = `Use:
   phis billing series list    --site <site key>
   phis billing series preview --site <site key> --template <text> --reset <none|yearly>
   phis billing series add     --site <site key> --key <slug> --label <text> --template <text> --reset <none|yearly> --kinds <...> [--sources <@a/b,...>] [--replaces <series id>]
+                              --key customer: the Site's customer number series, without --kinds and --sources
   phis billing series edit    --site <site key> --id <series id> [--label <text>] [--kinds <...>] [--sources <@a/b,...>]
   phis billing series close   --site <site key> --id <series id>
   phis billing documents list  --site <site key> [--failed] [--limit <n>]
@@ -216,7 +217,7 @@ async function run(root: string, pool: Pool, words: readonly string[], flags: Fl
   if (group === "series") {
     const timeZone = selected.time_zone;
     const describe = (series: Awaited<ReturnType<typeof listPhisBillingSeriesOf>>[number]) =>
-      `${series.id}  ${series.key}  ${series.template} (${series.reset})  next ${series.next}  ${series.kinds.join(",")}  sources ${series.sources.join(",") || "-"}`
+      `${series.id}  ${series.key}  ${series.template} (${series.reset})  next ${series.next}  ${series.kinds.join(",") || "customers"}  sources ${series.sources.join(",") || "-"}`
       + `${series.closedAt ? `  closed ${series.closedAt}` : ""}  ${series.label}`;
     if (command === "list") {
       const series = await listPhisBillingSeriesOf(pool, selected.id, timeZone);
@@ -228,7 +229,8 @@ async function run(root: string, pool: Pool, words: readonly string[], flags: Fl
     }
     if (command === "add") {
       const series = await createPhisBillingSeriesOf(pool, selected.id, timeZone, {
-        key: flag(flags, "key"), label: flag(flags, "label"), template: flag(flags, "template"), reset: flag(flags, "reset"), kinds: list(flag(flags, "kinds")),
+        key: flag(flags, "key"), label: flag(flags, "label"), template: flag(flags, "template"), reset: flag(flags, "reset"),
+        kinds: optional(flags, "kinds") === undefined ? undefined : list(optional(flags, "kinds")!),
         sources: optional(flags, "sources") === undefined ? [] : list(optional(flags, "sources")!), replaces: optional(flags, "replaces"),
       }, issuers(root));
       return { data: { site: selected.key, series }, lines: [`Added: ${describe(series)}`] };

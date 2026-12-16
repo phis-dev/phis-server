@@ -9,6 +9,9 @@ import {
   type PhiTestSite,
 } from "../../test/pg/harness";
 import { listAdminUsersForSite, phisPhoneQueryDigits, searchSiteMembers } from "./user-admin";
+import { readPhisCustomerNumber } from "./customer-numbers.mts";
+import { createPhisBillingSeriesOf } from "@/lib/billing/series";
+import { assignPhisCustomerNumbersToMembers } from "@/lib/customer-number";
 
 /**
  * The Site's members for a picker that names a person by user id (`GET /api/site/members`): found by name,
@@ -57,8 +60,18 @@ describe("searching the Site's members", () => {
     await closePhiTestPool();
   });
 
-  const search = (query: string, page = 1, pageSize = 20, customerNumberPrefix: string | null = null) =>
-    searchSiteMembers({ siteId: site.id, query, page, pageSize, customerNumberPrefix });
+  const search = (query: string, page = 1, pageSize = 20) =>
+    searchSiteMembers({ siteId: site.id, query, page, pageSize });
+
+  /** Both Sites number their members from the same template, so a number of the other Site is one of this Site's too. */
+  async function numberEveryone() {
+    const pool = await requirePhiTestDatabase();
+    for (const target of [site, other]) {
+      await createPhisBillingSeriesOf(pool, target.id, "UTC", { key: "customer", label: "Customer numbers", template: "PGM-{xxxxx}", reset: "none" }, []);
+      await assignPhisCustomerNumbersToMembers(pool, target.id, { dryRun: false });
+    }
+  }
+  const numberOf = async (target: PhiTestSite, userId: number) => (await readPhisCustomerNumber(await requirePhiTestDatabase(), target.id, userId))!;
 
   it("answers every member of this Site, ordered by name, and nobody of another", async () => {
     expect(await search("")).toEqual([
@@ -98,25 +111,46 @@ describe("searching the Site's members", () => {
     expect(phisPhoneQueryDigits("+41 (0)44")).toBe("41044");
   });
 
-  it("finds exactly the member a customer number of this Site names, in any case and without the hyphen, and nobody by another Site's", async () => {
-    const number = `PGM-${String(ada).padStart(7, "0")}`;
-    expect(await search(number, 1, 20, "pgm")).toEqual([{ userId: ada, displayName: "Ada Lovelace" }]);
-    expect(await search(`pgm${ada}`, 1, 20, "PGM")).toEqual([{ userId: ada, displayName: "Ada Lovelace" }]);
-    // Another Site's prefix, a Site without one, and a member of another Site: nobody.
-    expect(await search(`XYZ-${String(ada).padStart(7, "0")}`, 1, 20, "PGM")).toEqual([]);
-    expect(await search(number)).toEqual([]);
-    expect(await search(`PGM-${String(stranger).padStart(7, "0")}`, 1, 20, "PGM")).toEqual([]);
+  it("finds by a customer number nobody, while nobody was given one", async () => {
+    expect(await search("PGM-00001")).toEqual([]);
   });
 
-  it("finds the one account a customer number names in the Site's user list too, by its id", async () => {
-    const list = async (search: string, customerNumberPrefix: string | null) =>
-      (await listAdminUsersForSite(site.id, { ladders: new Map(), search, customerNumberPrefix })).rows.map((row) => row.id);
-    expect(await list(`pgm-${String(alan).padStart(7, "0")}`, "PGM")).toEqual([alan]);
-    expect(await list(`PGM${alan}`, " pgm ")).toEqual([alan]);
-    expect(await list(`ABC-${String(alan).padStart(7, "0")}`, "PGM")).toEqual([]);
-    expect(await list(`PGM-${String(stranger).padStart(7, "0")}`, "PGM")).toEqual([]);
-    // Without a prefix on the Site it is text like any other, which names nobody here.
-    expect(await list(`PGM-${String(alan).padStart(7, "0")}`, null)).toEqual([]);
+  it("finds exactly the member a stored customer number of this Site names, in any case and without the hyphen, over its index", async () => {
+    await numberEveryone();
+    const number = await numberOf(site, ada);
+    expect(number).toMatch(/^PGM-[0-9]{5}$/u);
+    expect(await search(number)).toEqual([{ userId: ada, displayName: "Ada Lovelace" }]);
+    expect(await search(` ${number.toLowerCase().replace("-", "")} `)).toEqual([{ userId: ada, displayName: "Ada Lovelace" }]);
+    // A number only part of it, or of another template, names nobody: an equality, not a pattern.
+    expect(await search(number.slice(0, -1))).toEqual([]);
+    expect(await search(number.replace("PGM", "XYZ"))).toEqual([]);
+    // The stranger's number on the other Site is a number this Site gave somebody else, or nobody.
+    const theirs = await numberOf(other, stranger);
+    expect((await search(theirs)).map((row) => row.userId)).not.toContain(stranger);
+    // The search compares over `site_customer_numbers_search_idx`, never a scan with a pattern.
+    const client = await (await requirePhiTestDatabase()).connect();
+    await client.query("BEGIN");
+    try {
+      await client.query("SET LOCAL enable_seqscan = off");
+      const { rows } = await client.query<{ "QUERY PLAN": string }>(`EXPLAIN SELECT cn.user_id FROM phis.site_customer_numbers cn
+        WHERE cn.site_id = $1 AND upper(replace(cn.number, '-', '')) = $2`, [site.id, "PGM00001"]);
+      expect(rows.map((row) => row["QUERY PLAN"]).join("\n")).toMatch(/site_customer_numbers_search_idx/u);
+    } finally {
+      await client.query("ROLLBACK");
+      client.release();
+    }
+  });
+
+  it("finds the account a customer number names in the Site's user list too, and lists every row with its number", async () => {
+    const list = async (search: string) =>
+      (await listAdminUsersForSite(site.id, { ladders: new Map(), search })).rows;
+    const number = await numberOf(site, alan);
+    expect((await list(number.toLowerCase())).map((row) => row.id)).toEqual([alan]);
+    expect((await list(number.replace("-", ""))).map((row) => [row.id, row.customerNumber])).toEqual([[alan, number]]);
+    expect(await list(number.replace("PGM", "ABC"))).toEqual([]);
+    expect((await list("")).map((row) => row.customerNumber)).toEqual(
+      await Promise.all((await list("")).map((row) => numberOf(site, row.id))),
+    );
   });
 
   it("answers one page at a time", async () => {

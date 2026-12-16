@@ -2,7 +2,7 @@ import { randomUUID } from "node:crypto";
 
 import type { Pool, PoolClient } from "pg";
 import {
-  PhisBillingNumberSeriesFlag, type PhisBillingNumberSeries, type PhisBillingNumberSeriesReset, type PhisBillingNumberedDocumentKind,
+  PHIS_BILLING_CUSTOMER_NUMBER_SERIES_KEY, PhisBillingNumberSeriesFlag, type PhisBillingNumberSeries, type PhisBillingNumberSeriesReset, type PhisBillingNumberedDocumentKind,
 } from "@phis/contracts/billing";
 
 import {
@@ -17,7 +17,7 @@ import { PHIS_BILLING_NUMBERED_KINDS, PhisBillingError, readPhisBillingText } fr
 
 /**
  * A Site's number series (`billing:v1`, PAYMENTS.md, number series): defining, changing, closing, listing
- * with the next number, and the preview. Not `server-only`: the Accounting routes and `phis billing series`
+ * with the next number, and the preview -- the customer number series (`src/lib/customer-number.ts`) too. Not `server-only`: the Accounting routes and `phis billing series`
  * do the same through these functions, each handing in the pool and the Site's time zone.
  */
 
@@ -31,6 +31,19 @@ function readSeriesKinds(value: unknown): PhisBillingNumberedDocumentKind[] {
     throw new PhisBillingError("invalid_input", "kinds is at least one of invoice, credit-note, reminder.");
   }
   return [...new Set(value as PhisBillingNumberedDocumentKind[])];
+}
+
+/**
+ * The customer number series (`PHIS_BILLING_CUSTOMER_NUMBER_SERIES_KEY`) numbers people, not documents: it
+ * names no kinds and no Add-on, and a list of either given for it is refused unless it is empty.
+ */
+function refuseCustomerSeriesKindsAndSources(input: { kinds?: unknown; sources?: unknown }) {
+  for (const name of ["kinds", "sources"] as const) {
+    const value = input[name];
+    if (value !== undefined && value !== null && (!Array.isArray(value) || value.length > 0)) {
+      throw new PhisBillingError("invalid_input", `The customer number series numbers people, not documents: it names no ${name}.`);
+    }
+  }
 }
 
 function readReset(value: unknown): PhisBillingNumberSeriesReset {
@@ -76,14 +89,16 @@ export async function previewPhisBillingSeriesOf(pool: Pool, siteId: number, tim
  * manifest declares `billing.issues`, the only ones a series may name.
  */
 export async function createPhisBillingSeriesOf(pool: Pool, siteId: number, timeZone: string,
-  input: { key: unknown; label: unknown; template: unknown; reset: unknown; kinds: unknown; sources?: unknown; replaces?: unknown },
+  input: { key: unknown; label: unknown; template: unknown; reset: unknown; kinds?: unknown; sources?: unknown; replaces?: unknown },
   issuers: readonly string[]): Promise<PhisBillingNumberSeries> {
   if (typeof input?.key !== "string" || !SERIES_KEY.test(input.key)) throw new PhisBillingError("invalid_input", "key is a slug of 1 to 64 lowercase letters, digits and dashes.");
   const label = readPhisBillingText(input.label, "label");
   const reset = readReset(input.reset);
   readTemplate(input.template, reset);
-  const kinds = readSeriesKinds(input.kinds);
-  const sources = readSources(input.sources ?? [], issuers);
+  const customer = input.key === PHIS_BILLING_CUSTOMER_NUMBER_SERIES_KEY;
+  if (customer) refuseCustomerSeriesKindsAndSources(input);
+  const kinds = customer ? [] : readSeriesKinds(input.kinds);
+  const sources = customer ? [] : readSources(input.sources ?? [], issuers);
   return withPoolTransaction(pool, async db => {
     await lockPhisBillingSeriesKey(db, siteId, input.key as string);
     const open = await readOpenPhisBillingSeriesByKey(db, siteId, input.key as string, true);
@@ -114,6 +129,12 @@ export async function editPhisBillingSeriesOf(pool: Pool, siteId: number, timeZo
     const series = await readPhisBillingSeries(db, siteId, id, true);
     if (!series) return null;
     if ((series.flags & PhisBillingNumberSeriesFlag.Closed) !== 0) throw new PhisBillingError("invalid_state", "A closed series is not changed.");
+    if (series.key === PHIS_BILLING_CUSTOMER_NUMBER_SERIES_KEY) {
+      refuseCustomerSeriesKindsAndSources(input);
+      const label = input.label === undefined ? series.label : readPhisBillingText(input.label, "label");
+      await updatePhisBillingSeries(db, id, { label, kinds: [] });
+      return seriesRecord(db, (await readPhisBillingSeries(db, siteId, id))!, timeZone);
+    }
     const label = input.label === undefined ? series.label : readPhisBillingText(input.label, "label");
     const kinds = input.kinds === undefined ? series.kinds : readSeriesKinds(input.kinds);
     if ((series.flags & PhisBillingNumberSeriesFlag.Used) !== 0 && series.kinds.some(kind => !kinds.includes(kind))) {

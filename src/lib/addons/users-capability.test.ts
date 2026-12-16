@@ -49,8 +49,9 @@ function capability(overrides: Partial<Parameters<typeof buildPhisAddonUsersCapa
   });
 }
 
-const member = (subject: string, userId: number, customerNumberPrefix: string | null = "PHI") => ({
-  subject, userId, member: true, customerNumberPrefix,
+// The stored customer number (`site_customer_numbers`), as the describe statement joins it.
+const member = (subject: string, userId: number, customerNumber: string | null = `PHI-26${String(userId).padStart(5, "0")}`) => ({
+  subject, userId, member: true, customerNumber,
   profile: { firstName: "Ada", lastName: "L", displayName: null, companyName: null, phone: "+41 79", mobile: null },
   email: `${subject}@example.invalid`,
 });
@@ -99,7 +100,7 @@ describe("users capability", () => {
     const [supported] = await capability().describe({ subjects: ["sub_a"], fields: ALL });
     expect(supported).toEqual({
       subject: "sub_a",
-      customerNumber: "PHI-0000012",
+      customerNumber: "PHI-2600012",
       name: { firstName: "Ada", lastName: "L", displayName: null, companyName: null },
       email: "sub_a@example.invalid",
       phone: { phone: "+41 79", mobile: null },
@@ -109,7 +110,7 @@ describe("users capability", () => {
     expect(state.log).toHaveBeenCalledWith(null, expect.objectContaining({ road: PhisUsersAccessRoad.Staff, subjects: ["sub_a"], fields: 1 | 2 | 4 | 16, actorUserId: 9 }));
 
     state.siteAccess = new Set(["accounting"]);
-    state.describe.mockResolvedValueOnce([member("sub_a", 12), { subject: "sub_gone", userId: 31, member: false, customerNumberPrefix: "PHI", profile: null, email: null }]);
+    state.describe.mockResolvedValueOnce([member("sub_a", 12), { subject: "sub_gone", userId: 31, member: false, customerNumber: null, profile: null, email: null }]);
     state.current.mockResolvedValueOnce(new Map([[12, [{ id: 3 }]]]));
     const [accounted, gone] = await capability().describe({ subjects: ["sub_a", "sub_gone"], fields: ["address"] });
     expect(accounted).toEqual({ subject: "sub_a", addresses: [{ id: 3 }] });
@@ -130,12 +131,12 @@ describe("users capability", () => {
     expect(state.log).toHaveBeenLastCalledWith(null, expect.objectContaining({ road: PhisUsersAccessRoad.Background, actorUserId: null, fields: 1 }));
   });
 
-  it("answers the customer number only as an asked and readable field, null where the Site has no prefix, and logs it", async () => {
+  it("answers the customer number only as an asked and readable field, null where none was given, and logs it", async () => {
     state.siteAccess = new Set(["support"]);
     state.log.mockClear();
-    state.describe.mockResolvedValueOnce([member("sub_a", 12, null), member("sub_b", 13, " ab ")]);
+    state.describe.mockResolvedValueOnce([member("sub_a", 12, null), member("sub_b", 13, "AB-2600013")]);
     expect(await capability().describe({ subjects: ["sub_a", "sub_b"], fields: ["customerNumber"] }))
-      .toEqual([{ subject: "sub_a", customerNumber: null }, { subject: "sub_b", customerNumber: "AB-0000013" }]);
+      .toEqual([{ subject: "sub_a", customerNumber: null }, { subject: "sub_b", customerNumber: "AB-2600013" }]);
     expect(state.log).toHaveBeenLastCalledWith(null, expect.objectContaining({ road: PhisUsersAccessRoad.Staff, subjects: ["sub_a", "sub_b"], fields: 16 }));
     // Not asked: not answered.
     state.describe.mockResolvedValueOnce([member("sub_b", 13)]);
@@ -149,7 +150,7 @@ describe("users capability", () => {
     state.grant = 16;
     state.describe.mockResolvedValueOnce([member("sub_b", 13)]);
     expect(await capability({ actorUserId: null, background: true, access: { fields: ALL, background: ["customerNumber"] } })
-      .describe({ subjects: ["sub_b"], fields: ["customerNumber"] })).toEqual([{ subject: "sub_b", customerNumber: "PHI-0000013" }]);
+      .describe({ subjects: ["sub_b"], fields: ["customerNumber"] })).toEqual([{ subject: "sub_b", customerNumber: "PHI-2600013" }]);
     expect(state.log).toHaveBeenLastCalledWith(null, expect.objectContaining({ road: PhisUsersAccessRoad.Background, fields: 16 }));
   });
 

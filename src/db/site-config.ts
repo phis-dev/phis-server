@@ -17,7 +17,6 @@ export type SiteConfigRecord = {
   mailFromName: string;
   supportEmail: string;
   contactRecipient: string;
-  customerNumberPrefix: string | null;
   formGuardSecret: string;
 };
 
@@ -48,7 +47,6 @@ function mapSiteConfigRow(
     mail_from_name: string;
     support_email: string;
     contact_recipient: string;
-    customer_number_prefix: string | null;
     form_guard_secret: string;
   },
 ): SiteConfigRecord {
@@ -60,7 +58,6 @@ function mapSiteConfigRow(
     mailFromName: row.mail_from_name,
     supportEmail: row.support_email,
     contactRecipient: row.contact_recipient,
-    customerNumberPrefix: row.customer_number_prefix,
     formGuardSecret: row.form_guard_secret,
   };
 }
@@ -81,7 +78,6 @@ export async function getSiteConfigBySiteId(siteId: number) {
     mail_from_name: string;
     support_email: string;
     contact_recipient: string;
-    customer_number_prefix: string | null;
     form_guard_secret: string;
   }>(
     `SELECT id,
@@ -91,7 +87,6 @@ export async function getSiteConfigBySiteId(siteId: number) {
             mail_from_name,
             support_email,
             contact_recipient,
-            customer_number_prefix,
             form_guard_secret
      FROM phis.sites
      WHERE id = $1

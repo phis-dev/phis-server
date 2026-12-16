@@ -41,6 +41,9 @@ import { updateUserAccountProfileFields } from "./user-accounts";
 import { recordUserSiteLogin, upsertUserSiteMembership } from "./user-site-memberships";
 import { forgetExpiredPhisUsersAccessLog } from "./maintenance.mts";
 import { readPhisSiteAccessHolder } from "@/lib/addons/site-access";
+import { createPhisBillingSeriesOf } from "@/lib/billing/series";
+import { assignPhisCustomerNumber } from "@/lib/customer-number";
+import { withPoolTransaction } from "@/lib/db-transaction";
 import { buildPhisAddonUsersCapability } from "@/lib/addons/users-capability";
 import { PHIS_SITE_ADDRESS_FLAG_HANDED_OUT, PhisUsersAccessRoad } from "@/lib/constants/users";
 
@@ -134,9 +137,10 @@ describe.skipIf(process.env.PHIS_PG_TEST !== "1")("users:v1", () => {
       [ada],
     );
     subject = await ensureEntitlementSubject(pool, site.id, ada);
-    // The Site's customer number prefix as an operator may type it; the other Site has none.
-    await pool.query(`UPDATE phis.sites SET customer_number_prefix = CASE WHEN id = $1 THEN ' pgu ' ELSE NULL END WHERE id = ANY($2::smallint[])`, [site.id, [site.id, other.id]]);
-    customerNumber = `PGU-${String(ada).padStart(7, "0")}`;
+    // The Site's customer number series gives Ada hers; the other Site has none.
+    await createPhisBillingSeriesOf(pool, site.id, "UTC", { key: "customer", label: "Customer numbers", template: "PGU-{xxxxx}", reset: "none" }, []);
+    customerNumber = (await withPoolTransaction(pool, (db) => assignPhisCustomerNumber(db, site.id, ada)))!;
+    expect(customerNumber).toMatch(/^PGU-[0-9]{5}$/u);
   });
 
   beforeEach(clear);
@@ -212,7 +216,7 @@ describe.skipIf(process.env.PHIS_PG_TEST !== "1")("users:v1", () => {
       } finally {
         await revokePhisAddonUsersBackground(pool, { siteId: site.id, addonId: READER });
       }
-      // A member of a Site without a prefix: the field, null.
+      // A member of a Site without a customer number series: the field, null.
       const there = await ensureEntitlementSubject(pool, other.id, await createPhiTestUser(other));
       const otherStaff = await createPhiTestUser(other);
       await pool.query(`INSERT INTO phis.user_site_role_claims (site_id, user_id, provider_id, role_flags) VALUES ($1, $2, '@phis/server/core', $3)`,
@@ -496,9 +500,10 @@ describe.skipIf(process.env.PHIS_PG_TEST !== "1")("users:v1", () => {
       siteId: site.id, actorUserId: actor, holds: await readPhisSiteAccessHolder(site.id, actor), userId: person, page: 1, pageSize: 25,
     });
 
+    const given = await withPoolTransaction(pool, (db) => assignPhisCustomerNumber(db, site.id, person));
     const bySupport = (await read(supporter))!;
     expect(bySupport.person).toEqual({
-      userId: person, displayName: "Mary Somerville", customerNumber: `PGU-${String(person).padStart(7, "0")}`,
+      userId: person, displayName: "Mary Somerville", customerNumber: given,
       name: { firstName: "Mary", lastName: "Somerville", displayName: null, companyName: null },
       email: expect.stringContaining("@example.invalid"), phone: { phone: null, mobile: null },
     });

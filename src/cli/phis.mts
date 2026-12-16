@@ -232,6 +232,7 @@ import {
 import { runPhisApiCommand } from "./api-host.mts";
 import { prunePhisCdnUploadsForCli, runPhisCdnCommand } from "./cdn.mts";
 import { ensurePhisSiteIdentityWithDb, rotatePhisSiteIdentityWithDb } from "../db/site-identity.mts";
+import { assignPhisCustomerNumbersToMembers } from "../lib/customer-number.ts";
 import {
   addPhisSiteCredentialHashWithDb,
   generatePhisSiteCredentialSecret,
@@ -576,6 +577,9 @@ Usage:
                     [--dry-run] [--publish] [--force] --api-base-url <url>
   phis area revert  --site <site key> --area <area> --revision <id> [--publish] --api-base-url <url>
   phis theme use    --site <site key> --key <theme key> --api-base-url <url>
+  phis site customer-numbers assign --key|-k <site key> [--dry-run]
+                    gives every member without a customer number one from the Site's open customer number
+                    series, in the order they joined; --dry-run lists the numbers and keeps none
   phis site identity show --site <site key>      the Site's UUID and public key (site-identity:v1); made on first use
   phis site identity rotate --site <site key>    a new key; the old public key stays readable as previous for 30 days
   phis site admin --site <site key> --email <email> [--password <pw>] [--first-name <n>] [--last-name <n>]
@@ -3279,6 +3283,30 @@ async function setSiteEnabled(flags: FlagMap, enabled: boolean, json: boolean) {
  * key: the old private key is destroyed, its public key stays `previous` for the grace. There is no HTTP
  * route for either.
  */
+/**
+ * `phis site customer-numbers assign`: the members who joined before the Site had a customer number series
+ * get theirs, in the order they joined (`assignPhisCustomerNumbersToMembers`). Run by the operator once,
+ * never by itself; a Site without an open series is told so and given nothing.
+ */
+async function runSiteCustomerNumbersCommand(action: string | undefined, flags: FlagMap, json: boolean) {
+  if (action !== "assign") {
+    throw new Error("Unsupported site customer-numbers command; use assign.");
+  }
+  const site = await getSiteByKey(getRequiredFlag(flags, "key"));
+  const result = await assignPhisCustomerNumbersToMembers(getPool(), site.id, { dryRun: flags.get("dry-run") === true });
+  if (!result.series) {
+    throw new Error(`Site ${site.key} has no open customer number series; add one first (phis billing series add --site ${site.key} --key customer ...). ${result.pending} member(s) have no number.`);
+  }
+  if (json) {
+    printJson({ ok: true, action: "site.customer-numbers.assign", site: site.key, ...result });
+    return;
+  }
+  for (const entry of result.assigned) console.log(`${entry.number}  user ${entry.userId}  joined ${entry.joinedAt}`);
+  console.log(result.dryRun
+    ? `Dry run: ${result.assigned.length} member(s) of ${site.key} would be numbered from ${result.series.template}; nothing was kept.`
+    : `Numbered ${result.assigned.length} member(s) of ${site.key} from ${result.series.template}.`);
+}
+
 async function runSiteIdentityCommand(action: string | undefined, flags: FlagMap, json: boolean) {
   if (action !== "show" && action !== "rotate") {
     throw new Error("Unsupported site identity command; use show or rotate.");
@@ -4150,6 +4178,11 @@ async function main() {
   if ((group === "site" && (command === "export" || command === "import"))
     || group === "area" || (group === "theme" && command === "use")) {
     await runSiteTransferCommand(group, command, flags, parsed.lists, json);
+    return;
+  }
+
+  if (group === "site" && command === "customer-numbers") {
+    await runSiteCustomerNumbersCommand(remaining[0]?.trim().toLowerCase(), flags, json);
     return;
   }
 

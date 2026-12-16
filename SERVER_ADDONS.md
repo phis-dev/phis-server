@@ -2590,11 +2590,12 @@ call. The accesses are asked from the request's one read of the actor's authoriz
 Fields that may not be read are absent from the answer, not an error. `describe` takes at most
 `PHIS_USERS_DESCRIBE_MAX` (100) subjects, answers in the order asked with duplicates where they stand, and
 answers a subject that is unknown, of another Site or of somebody who is no member here as `{ subject }`.
-`customerNumber` (bit 16, owner 2026-12-16) is the Site's prefix and the account id as `formatCustomerNumber`
-(`src/lib/customer-number.ts`) writes it -- the number the registration mail tells and the billing documents
-print -- `null` where the Site has no prefix. It reveals the account id, which holds for every Site of the
-Core, so an Add-on reading it on several Sites could recognise a person across them: it is a field like the
-others, listed in the manifest, granted for `background`, logged, and read by the roads that read `name`.
+`customerNumber` (bit 16, owner 2026-12-16) is the person's customer number on the Site as it was given once
+from the Site's customer number series and stored (`site_customer_numbers`; PAYMENTS.md, customer numbers)
+-- the number the registration answer tells and the billing documents print -- `null` where none was given.
+It is a personal identifier, naming the same person on every document and record that carries it: a field
+like the others, listed in the manifest, granted for `background`, logged, and read by the roads that read
+`name`.
 `name` is the profile's names and company (absent where the person has no profile yet), `email` the
 primary address, `phone` `{ phone, mobile }` from the profile, `addresses` the person's current addresses
 on this Site. Nothing is read that nobody on the call may be told.

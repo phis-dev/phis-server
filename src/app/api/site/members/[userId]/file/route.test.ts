@@ -22,7 +22,7 @@ const actorWith = (flags: number) => ({
 });
 const ask = (userId: string, query = "") =>
   GET(new NextRequest(`https://server.test/api/site/members/${userId}/file${query}`), { params: Promise.resolve({ userId }) });
-const FILE = { person: { userId: 12, displayName: "Ada Lovelace", customerNumber: "EXA-0000012" }, fileThreadId: 81, threads: [] };
+const FILE = { person: { userId: 12, displayName: "Ada Lovelace", customerNumber: "EXA-2600012" }, fileThreadId: 81, threads: [] };
 
 beforeEach(() => {
   vi.clearAllMocks();

@@ -24,6 +24,7 @@ import { ensureEntitlementSubject } from "./entitlements.mts";
 import { readPhisPayment, readPhisPaymentProfile } from "./payments.mts";
 import { syncPhisPaymentSubscriptionPeriodDocument } from "./payment-subscriptions.mts";
 import { deletePhisAccount } from "./account-deletion.mts";
+import { readPhisCustomerNumber } from "./customer-numbers.mts";
 import { updateSiteTimeZone } from "./sites";
 import { closePhiTestPool, createPhiTestSite, createPhiTestUser, dropPhiTestSites, requirePhiTestDatabase, type PhiTestSite } from "../../test/pg/harness";
 import { billingContent, billingPayment } from "../../test/billing-fixtures";
@@ -248,40 +249,56 @@ describe("billing:v1 documents and number series", () => {
       expect(await refusal(issue({ kind: "reminder", correctsId: invoice.id, content: reminderContent("3600", "0", 3) }))).toBe("invalid_state");
     });
 
-    it("sets the buyer's customer number itself: an invoice's from its subject and the Site's prefix, a credit note's and a reminder's the invoice's", async () => {
+    it("sets the buyer's customer number itself: an invoice's from its subject's stored number, given at issue where it had none; a credit note's and a reminder's the invoice's", async () => {
       const pool = await requirePhiTestDatabase();
-      const prefix = (value: string | null) => pool.query("UPDATE phis.sites SET customer_number_prefix = $2 WHERE id = $1", [site.id, value]);
       const content = (minor: string) => chf(minor, { payment: billingPayment() }) as PhisBillingDocumentIssueInput["content"];
-      try {
-        // No prefix on the Site: none, and its credit notes carry none either.
-        const unnumbered = await issue({ content: content("3600") });
-        expect(unnumbered.customerNumber).toBeNull();
-        await prefix(" pgb ");
-        const number = `PGB-${String(owner).padStart(7, "0")}`;
-        expect((await issue({ kind: "credit-note", correctsId: unnumbered.id, content: chf("100") as PhisBillingDocumentIssueInput["content"] })).customerNumber).toBeNull();
+      const strangerSubject = await ensureEntitlementSubject(pool, site.id, stranger);
+      // No customer number series on the Site: none is given, and its credit notes carry none either.
+      const unnumbered = await issue({ content: content("3600") });
+      expect(unnumbered.customerNumber).toBeNull();
+      expect(await readPhisCustomerNumber(pool, site.id, owner)).toBeNull();
+      expect((await issue({ kind: "credit-note", correctsId: unnumbered.id, content: chf("100") as PhisBillingDocumentIssueInput["content"] })).customerNumber).toBeNull();
 
+      // The customer number series numbers people: no kinds, no Add-ons, nothing issued from it.
+      expect(await refusal(createPhisBillingSeries(site.id, { key: "customer", label: "Customers", template: "PGB-{xxxxx}", reset: "none", kinds: ["invoice"] }, [ISSUER]))).toBe("invalid_input");
+      expect(await refusal(createPhisBillingSeries(site.id, { key: "customer", label: "Customers", template: "PGB-{xxxxx}", reset: "none", sources: [ISSUER] }, [ISSUER]))).toBe("invalid_input");
+      expect(await refusal(createPhisBillingSeries(site.id, { key: "plain", label: "Plain", template: "PL-{x}", reset: "none" }, [ISSUER]))).toBe("invalid_input");
+      const customers = await createPhisBillingSeries(site.id, { key: "customer", label: "Customer numbers", template: "PGB-{xxxxx}", reset: "none" }, [ISSUER]);
+      expect(customers).toMatchObject({ key: "customer", kinds: [], sources: [], next: "PGB-00001" });
+      expect(await refusal(editPhisBillingSeries(site.id, customers.id, { kinds: ["invoice"] }, [ISSUER]))).toBe("invalid_input");
+      expect((await editPhisBillingSeries(site.id, customers.id, { label: "Customers" }, [ISSUER]))!).toMatchObject({ label: "Customers", kinds: [] });
+      expect(await refusal(issue({ series: "customer", content: content("100") }))).toBe("forbidden");
+      try {
+        // The preview carries what issue would set, and keeps nothing.
+        const { idempotencyKey: _key, file: _file, ...preview } = issueInput({ content: content("3600") });
+        expect((await preparePhisBillingPreview(issuerActor(), preview, rules)).record.customerNumber).toBe("PGB-00001");
+        expect(await readPhisCustomerNumber(pool, site.id, owner)).toBeNull();
+
+        // The first invoice gives the subject their number in its transaction; every later one reads it.
         const invoice = await issue({ content: content("3600") });
-        expect(invoice.customerNumber).toBe(number);
-        expect((await readPhisBillingDocument(pool, site.id, invoice.id))!.record.customerNumber).toBe(number);
+        expect(invoice.customerNumber).toBe("PGB-00001");
+        expect(await readPhisCustomerNumber(pool, site.id, owner)).toBe("PGB-00001");
+        expect((await readPhisBillingDocument(pool, site.id, invoice.id))!.record.customerNumber).toBe("PGB-00001");
+        expect((await issue({ content: content("200") })).customerNumber).toBe("PGB-00001");
         // A guest's purchase, a receipt and a confirmation carry none.
         expect((await issue({ subject: null, content: content("100") })).customerNumber).toBeNull();
         expect((await issue({ kind: "receipt", series: undefined, number: `R-${randomUUID()}`, file: "none" })).customerNumber).toBeNull();
         expect((await issue({ kind: "confirmation", series: undefined, file: "none" })).customerNumber).toBeNull();
-        // The preview carries what issue would set.
-        const { idempotencyKey: _key, file: _file, ...preview } = issueInput({ content: content("3600") });
-        expect((await preparePhisBillingPreview(issuerActor(), preview, rules)).record.customerNumber).toBe(number);
 
-        // A credit note and a reminder print the invoice's, even after the Site's prefix changed.
-        await prefix("NEW");
-        expect((await issue({ kind: "credit-note", correctsId: invoice.id, content: chf("100") as PhisBillingDocumentIssueInput["content"] })).customerNumber).toBe(number);
-        expect((await issue({ kind: "reminder", correctsId: invoice.id, content: reminderContent("3500") })).customerNumber).toBe(number);
-        expect((await issue({ content: content("100") })).customerNumber).toBe(`NEW-${String(owner).padStart(7, "0")}`);
+        // A new template is a new series: the numbers given stay, the next person is numbered by it.
+        const replaced = await createPhisBillingSeries(site.id, { key: "customer", label: "Customer numbers", template: "NEW-{xxxx}", reset: "none", replaces: customers.id }, [ISSUER]);
+        expect((await issue({ kind: "credit-note", correctsId: invoice.id, content: chf("100") as PhisBillingDocumentIssueInput["content"] })).customerNumber).toBe("PGB-00001");
+        expect((await issue({ kind: "reminder", correctsId: invoice.id, content: reminderContent("3500") })).customerNumber).toBe("PGB-00001");
+        expect((await issue({ content: content("100") })).customerNumber).toBe("PGB-00001");
+        expect((await issue({ subject: strangerSubject, content: content("100") })).customerNumber).toBe("NEW-0001");
+        expect(await readPhisCustomerNumber(pool, site.id, stranger)).toBe("NEW-0001");
 
         // An issuer names none, neither to issue nor to preview.
         expect(await refusal(issue({ customerNumber: "PGB-0000001" } as Partial<PhisBillingDocumentIssueInput>))).toBe("invalid_input");
         expect(await refusal(preparePhisBillingPreview(issuerActor(), { ...preview, customerNumber: null } as typeof preview, rules))).toBe("invalid_input");
+        await closePhisBillingSeriesById(site.id, replaced.id);
       } finally {
-        await prefix(null);
+        await pool.query("UPDATE phis.billing_number_series SET flags = flags | 1, closed_at = NOW() WHERE site_id = $1 AND key = 'customer' AND (flags & 1) = 0", [site.id]);
       }
     });
 

@@ -224,10 +224,10 @@ describe("billing:v1 documents Core renders through the Site's billing renderer"
   it("hands a credit note the invoice it corrects, as printed, and both the buyer's customer number", async () => {
     const renderer = fakeRenderer();
     const pool = await requirePhiTestDatabase();
-    await pool.query("UPDATE phis.sites SET customer_number_prefix = 'PGR' WHERE id = $1", [site.id]);
-    const invoice = await issue().finally(() => pool.query("UPDATE phis.sites SET customer_number_prefix = NULL WHERE id = $1", [site.id]));
+    const customers = await createPhisBillingSeries(site.id, { key: "customer", label: "Customer numbers", template: "PGR-{xxxxx}", reset: "none" }, []);
+    const invoice = await issue().finally(() => pool.query("UPDATE phis.billing_number_series SET flags = flags | 1, closed_at = NOW() WHERE id = $1", [customers.id]));
     await run(renderer, invoice.id);
-    const customerNumber = `PGR-${String(buyer).padStart(7, "0")}`;
+    const customerNumber = "PGR-00001";
     expect(renderer.calls[0]!.document.customerNumber).toBe(customerNumber);
     const credit = await issue({ kind: "credit-note", correctsId: invoice.id, content: billingContent({
       lines: [{ description: "Refund", quantity: "1", unit: null, unitMinor: "3600", lineMinor: "3600", taxRate: null, taxCategory: "general", servicePeriod: null }],

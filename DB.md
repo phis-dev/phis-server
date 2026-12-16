@@ -226,13 +226,14 @@ The target PostgreSQL schema for `phis` is:
 - `mail_from_name VARCHAR(160) NOT NULL`
 - `support_email VARCHAR(320) NOT NULL`
 - `contact_recipient VARCHAR(320) NOT NULL`
-- `customer_number_prefix VARCHAR(32) NULL`
 - `form_guard_secret CHAR(64) NOT NULL`
 - `created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()`
 - `updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()`
 
 Contract:
-- `sites` stores the Site-wide runtime and business configuration: canonical hostname, locales, public URL, mail identity, the customer number prefix, and the form guard secret.
+- `sites` stores the Site-wide runtime and business configuration: canonical hostname, locales, public URL, mail identity, and the form guard secret. It holds no customer number prefix since 2026-12-16: the Site's
+  customer number series (`billing_number_series`, key `customer`) holds the template, and `phis site add`
+  starts it from the key (an existing database drops `customer_number_prefix` by hand).
 - Core carries no Medusa connection: `medusa_base_url` and `medusa_publishable_key` went with the built-in Medusa integration (owner, 2026-11-24; a Medusa Add-on is to bind its customers through `user.registered` and `users:v1`), and so did `phis.user_site_external_accounts`, whose Medusa customer mappings were its only rows (sign-in identities are `phis.user_auth_identities`). An existing database drops them by hand, as the serving role (the development database `phi_server_dev` received it so):
 
   ```sql
@@ -3924,9 +3925,9 @@ routes and `phis billing`. Kinds are stored as bits wherever a set of them is: 1
   period; unique `(site_id, series_id, number)`); an issuer's own number for a receipt or confirmation is
   unique per Site, source and kind.
 - `customer_number VARCHAR(48) NULL`: the buyer's customer number as printed (`PhisBillingDocument.customerNumber`),
-  set by Core at issue -- an invoice's from the subject's account and `sites.customer_number_prefix`, a credit
-  note's and a reminder's from their invoice -- and never changed; NULL for a guest's, a Site without a prefix,
-  a receipt, a confirmation and a Provider's document. Added 2026-12-16 before v1; an existing database adds
+  set by Core at issue -- an invoice's from the subject's `site_customer_numbers` row (given then where it had
+  none), a credit note's and a reminder's from their invoice -- and never changed; NULL for a guest's, a person
+  given none (no open customer number series), a receipt, a confirmation and a Provider's document. Added 2026-12-16 before v1; an existing database adds
   the column by hand, documents issued before keep NULL (`phi_server_dev` received it so).
 - `issued_at`; `currency`, `total_minor BIGINT`; `presentment_currency`/`presentment_minor` (both or neither).
 - `status` `pending`, `available`, `voided` (only with the `Voided` bit), `failed`; `content JSONB NULL` (an
@@ -3979,12 +3980,28 @@ routes and `phis billing`. Kinds are stored as bits wherever a set of them is: 1
 ### `phis.billing_number_series`, `phis.billing_series_sources`, `phis.billing_number_counters`
 
 - A series: `id UUID`, `site_id`, `key` (slug, at most one open series per key: partial unique index where
-  `(flags & 1) = 0`), `label`, `template VARCHAR(80)`, `reset` (`none` or `yearly`), `kinds` (bits 1 to 4),
-  `flags` (1 `Closed`, set with `closed_at`; 2 `Used`, set by the first number), `created_at`, `closed_at`.
+  `(flags & 1) = 0`), `label`, `template VARCHAR(80)`, `reset` (`none` or `yearly`), `kinds` (bits 1 to 4;
+  `0` exactly for the key `customer`, the Site's customer number series, held by
+  `billing_number_series_customer_kinds_check`), `flags` (1 `Closed`, set with `closed_at`; 2 `Used`, set by the
+  first number), `created_at`, `closed_at`. Before 2026-12-16 `kinds` was checked `BETWEEN 1 AND 7`; an existing
+  database replaces `billing_number_series_kinds_check` and adds the key check by hand.
 - `billing_series_sources (series_id, addon_id)`: the Add-ons that may number from a series.
 - `billing_number_counters (series_id, period_year, next_value)`: one row per series and counter period (the
   issue year for a yearly reset, 0 for none), created at 1 and advanced by `UPDATE ... SET next_value =
   next_value + 1 RETURNING` in the issuing transaction -- gap-free, serialized on the row, never a sequence.
+
+### `phis.site_customer_numbers`
+
+- `site_id SMALLINT` (cascades with the Site), `user_id INT` (cascades with the account), primary key
+  `(site_id, user_id)`: one number per person and Site.
+- `number VARCHAR(48) NOT NULL`, unique per Site (`site_customer_numbers_number_idx`); `series_id UUID` (the
+  `customer` series that gave it, never deleted but with the Site); `assigned_at`.
+- `site_customer_numbers_search_idx` on `(site_id, upper(replace(number, '-', '')))`: what a search compares
+  with, an equality, never a pattern.
+- Contract (PAYMENTS.md, customer numbers): written once by `assignPhisCustomerNumber`, in the transaction that
+  creates the membership or issues an invoice to a person without one, or by `phis site customer-numbers
+  assign`; never changed and never written by a GET route. A new series template leaves every row as it is.
+  Added 2026-12-16 before v1; an existing database creates the table by hand (`phi_server_dev` received it so).
 
 ### `phis.billing_settings`
 

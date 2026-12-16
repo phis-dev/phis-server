@@ -29,7 +29,6 @@ CREATE TABLE IF NOT EXISTS phis.sites (
   mail_from_name VARCHAR(160) NOT NULL,
   support_email VARCHAR(320) NOT NULL,
   contact_recipient VARCHAR(320) NOT NULL,
-  customer_number_prefix VARCHAR(32) NULL,
   form_guard_secret CHAR(64) NOT NULL,
   created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
   updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
@@ -4463,7 +4462,8 @@ CREATE TABLE IF NOT EXISTS phis.billing_document_sources (
 );
 
 -- A Site's number series, defined by Admin or Accountant (or `phis billing series`). flags: 1 = Closed,
--- 2 = Used (key, template and reset are fixed, kinds only grow). At most one open series per key.
+-- 2 = Used (key, template and reset are fixed, kinds only grow). At most one open series per key. The key
+-- `customer` is the Site's customer number series (`site_customer_numbers`): it numbers people, no kinds.
 CREATE TABLE IF NOT EXISTS phis.billing_number_series (
   id UUID PRIMARY KEY,
   site_id SMALLINT NOT NULL REFERENCES phis.sites(id) ON DELETE CASCADE,
@@ -4471,11 +4471,12 @@ CREATE TABLE IF NOT EXISTS phis.billing_number_series (
   label VARCHAR(200) NOT NULL CHECK (label <> ''),
   template VARCHAR(80) NOT NULL,
   reset VARCHAR(8) NOT NULL CHECK (reset IN ('none','yearly')),
-  kinds SMALLINT NOT NULL CHECK (kinds BETWEEN 1 AND 7),
+  kinds SMALLINT NOT NULL CHECK (kinds BETWEEN 0 AND 7),
   flags SMALLINT NOT NULL DEFAULT 0 CHECK (flags BETWEEN 0 AND 3),
   created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
   closed_at TIMESTAMPTZ NULL,
-  CHECK (((flags & 1) <> 0) = (closed_at IS NOT NULL))
+  CHECK (((flags & 1) <> 0) = (closed_at IS NOT NULL)),
+  CONSTRAINT billing_number_series_customer_kinds_check CHECK ((key = 'customer') = (kinds = 0))
 );
 CREATE UNIQUE INDEX IF NOT EXISTS billing_number_series_open_key_idx
   ON phis.billing_number_series (site_id, key) WHERE (flags & 1) = 0;
@@ -4497,14 +4498,32 @@ CREATE TABLE IF NOT EXISTS phis.billing_number_counters (
   PRIMARY KEY (series_id, period_year)
 );
 
+-- A person's customer number on a Site (`PhisBillingDocument.customerNumber`, the users:v1 field
+-- `customerNumber`): given once from the Site's open `customer` series -- when the membership is created, or
+-- when an invoice is issued to a person without one -- in that transaction, and never changed. A new template
+-- numbers only those without one. A search finds it by `upper(replace(number, '-', ''))`, over its own index.
+CREATE TABLE IF NOT EXISTS phis.site_customer_numbers (
+  site_id SMALLINT NOT NULL REFERENCES phis.sites(id) ON DELETE CASCADE,
+  user_id INT NOT NULL REFERENCES phis.user_accounts(id) ON DELETE CASCADE,
+  number VARCHAR(48) NOT NULL CHECK (number <> ''),
+  series_id UUID NOT NULL REFERENCES phis.billing_number_series(id),
+  assigned_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+  PRIMARY KEY (site_id, user_id)
+);
+CREATE UNIQUE INDEX IF NOT EXISTS site_customer_numbers_number_idx
+  ON phis.site_customer_numbers (site_id, number);
+CREATE INDEX IF NOT EXISTS site_customer_numbers_search_idx
+  ON phis.site_customer_numbers (site_id, (upper(replace(number, '-', ''))));
+
 CREATE TABLE IF NOT EXISTS phis.billing_documents (
   id UUID PRIMARY KEY,
   site_id SMALLINT NOT NULL REFERENCES phis.sites(id) ON DELETE CASCADE,
   kind VARCHAR(16) NOT NULL CHECK (kind IN ('invoice','credit-note','reminder','receipt','confirmation')),
   number VARCHAR(40) NULL,
   -- The buyer's customer number as printed (`PhisBillingDocument.customerNumber`): set by Core at issue from the
-  -- Site's prefix and the subject's account, a credit note's and a reminder's from their invoice; never changed.
-  -- NULL for a guest's, a Site without a prefix, a receipt, a confirmation and a Provider's document.
+  -- subject's `site_customer_numbers` row (given then where it had none), a credit note's and a reminder's from
+  -- their invoice; never changed. NULL for a guest's, a person given none (no open `customer` series), a
+  -- receipt, a confirmation and a Provider's document.
   customer_number VARCHAR(48) NULL,
   label VARCHAR(200) NOT NULL,
   issuer_kind VARCHAR(8) NOT NULL CHECK (issuer_kind IN ('merchant','provider')),

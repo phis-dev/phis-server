@@ -14,7 +14,7 @@ import { PhiBaseRole } from "@/lib/constants/phi-base-roles";
 import { phiEffectiveCoreRoleFlagsSql, phiLadderStandingRowsSql } from "@/db/ladder-grants.mts";
 import { phiEffectiveOriginLevel, type PhiCountingLadder } from "@/lib/addons/ladders";
 import { PHI_NESTED_CONNECTION_KEY } from "@/db/site-group-nesting.mts";
-import { parseCustomerNumber } from "@/lib/customer-number";
+import { findPhisCustomerNumberHolders } from "@/db/customer-numbers.mts";
 
 /**
  * `staff`: holds at least one Core role, their own or a Team's (effective flags not 0); `customer`: holds
@@ -37,11 +37,9 @@ export type ListAdminUsersOptions = {
   ladders: ReadonlyMap<string, PhiCountingLadder>;
   /**
    * Matched on the e-mail address and the names; a search that is a customer number of this Site
-   * (`parseCustomerNumber` with `customerNumberPrefix`) matches that one account by its id instead.
+   * (`findPhisCustomerNumberHolders`) matches its holder instead.
    */
   search?: string;
-  /** The Site's customer number prefix as stored (`sites.customer_number_prefix`); null: none. */
-  customerNumberPrefix?: string | null;
   accountType?: AdminUserAccountType | "all";
   enabled?: "all" | "enabled" | "disabled";
   /**
@@ -71,6 +69,7 @@ type ListAdminUsersQueryResult = UserAccountRow & {
   user_site_flags: number;
   last_login_at: string | null;
   display_name: string;
+  customer_number: string | null;
   account_type: AdminUserAccountType;
   enabled: boolean;
   total_count: number;
@@ -146,11 +145,11 @@ export async function listAdminUsersForSite(siteId: number, options: ListAdminUs
   const conditions: string[] = [];
 
   const search = normalizeSearch(options.search);
-  const numbered = search ? parseCustomerNumber(options.customerNumberPrefix, search) : null;
-  if (numbered !== null) {
-    // A customer number names one account: found by its id, never by a pattern.
+  const numbered = search ? await findPhisCustomerNumberHolders(pool, siteId, search) : [];
+  if (numbered.length > 0) {
+    // A customer number names its holder: found by the stored number's index, never by a pattern.
     params.push(numbered);
-    conditions.push(`ua.id = $${params.length}`);
+    conditions.push(`ua.id = ANY($${params.length}::int[])`);
   } else if (search) {
     const searchParam = `%${escapeLike(search)}%`;
     params.push(searchParam);
@@ -245,6 +244,7 @@ export async function listAdminUsersForSite(siteId: number, options: ListAdminUs
         usr.user_site_flags,
         usr.last_login_at,
         COALESCE(${userDisplayNameSql("up")}, email.email_normalized) AS display_name,
+        cn.number AS customer_number,
         CASE
           WHEN effective_roles.flags <> 0 THEN 'staff'
           ELSE 'customer'
@@ -269,6 +269,9 @@ export async function listAdminUsersForSite(siteId: number, options: ListAdminUs
       ) membership_sites ON TRUE
       LEFT JOIN phis.user_profiles up
         ON up.user_id = ua.id
+      LEFT JOIN phis.site_customer_numbers cn
+        ON cn.site_id = $1
+       AND cn.user_id = ua.id
       LEFT JOIN phis.user_site_role_claims core_claim
         ON core_claim.user_id = ua.id
        AND core_claim.site_id = $1
@@ -330,6 +333,8 @@ export async function listAdminUsersForSite(siteId: number, options: ListAdminUs
       siteFlags: row.user_site_flags,
       lastLoginAt: row.last_login_at,
       displayName: row.display_name,
+      /** Their customer number on the Site as given (`site_customer_numbers`); null where none was. */
+      customerNumber: row.customer_number,
       accountType: row.account_type,
       enabled: row.enabled,
       /** Their effective level on each counting ladder (`AdminUserLadderLevel`), in the Site's ladder order. */
@@ -403,8 +408,7 @@ export function phisPhoneQueryDigits(query: string): string | null {
  * One page of the Site's members, for a picker that names a person by user id (`GET /api/site/members`):
  * matched on the name, any of the person's e-mail addresses or -- for a query that is a telephone number
  * (`phisPhoneQueryDigits`) -- the digits of their business telephone or mobile number; a query that is a
- * customer number of this Site (`parseCustomerNumber` with `customerNumberPrefix`) matches that one account
- * by its id and nothing else. Ordered by name and
+ * customer number of this Site (`findPhisCustomerNumberHolders`) matches its holder and nothing else. Ordered by name and
  * id, and answered with the id and the name only. The name is the one a person is shown under
  * (`userDisplayNameSql`) and, where they have none, `#<id>` -- never an address or a number, which the
  * staff this answers do not see in user administration either. Every membership counts, a disabled one
@@ -425,11 +429,10 @@ export async function searchSiteMembers(input: {
    * Core ladder needs of its grantees (`PHI_CORE_LADDER_ROLES`, `holdsPhiLadderRequiredRole`). 0: any role.
    */
   roleFlags?: number;
-  /** The Site's customer number prefix as stored (`sites.customer_number_prefix`); null: none. */
-  customerNumberPrefix: string | null;
 }) {
   const query = input.query.trim();
-  const numbered = query ? parseCustomerNumber(input.customerNumberPrefix, query) : null;
+  const holders = query ? await findPhisCustomerNumberHolders(getPool(), input.siteId, query) : [];
+  const numbered = holders.length > 0 ? holders : null;
   const pattern = `%${query.replace(/[%_\\]/gu, (match) => `\\${match}`)}%`;
   const digits = numbered === null ? phisPhoneQueryDigits(query) : null;
   const roleFlags = input.roleFlags ? input.roleFlags | PhiBaseRole.Admin : 0;
@@ -439,7 +442,7 @@ export async function searchSiteMembers(input: {
      JOIN phis.user_accounts ua ON ua.id = usm.user_id
      LEFT JOIN phis.user_profiles up ON up.user_id = ua.id
      WHERE usm.site_id = $1
-       AND (($9::int IS NOT NULL AND ua.id = $9) OR ($9::int IS NULL AND ($2 = ''
+       AND (($9::int[] IS NOT NULL AND ua.id = ANY($9::int[])) OR ($9::int[] IS NULL AND ($2 = ''
          OR COALESCE(${userDisplayNameSql("up")}, '') ILIKE $3 ESCAPE '\\'
          OR EXISTS (
            SELECT 1 FROM phis.user_emails email

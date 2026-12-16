@@ -18,7 +18,7 @@ vi.mock("@/lib/db", () => ({
       // The row as the query saw it when it ran, before it is held back.
       const row = {
         id: 5, hostname: "five.invalid", public_base_url: db.publicBaseUrl, mail_from: "", mail_from_name: "",
-        support_email: "", contact_recipient: "", customer_number_prefix: null, form_guard_secret: "",
+        support_email: "", contact_recipient: "", form_guard_secret: "",
       };
       if (db.holdConfigRead) await db.holdConfigRead;
       return { rows: [row] };

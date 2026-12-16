@@ -1,8 +1,11 @@
-import { randomBytes } from "node:crypto";
+import { randomBytes, randomUUID } from "node:crypto";
 
 import type { Pool, PoolClient } from "pg";
 
+import { PHIS_BILLING_CUSTOMER_NUMBER_SERIES_KEY } from "@phis/contracts/billing";
+
 import { withPoolTransaction } from "../lib/db-transaction.ts";
+import { insertPhisBillingSeries } from "./billing.mts";
 import { SITE_FLAG_ACTIVE } from "../lib/site-flags.ts";
 
 export type PhiCliSiteRecord = {
@@ -56,9 +59,15 @@ function mapSiteRow(row: SiteRow): PhiCliSiteRecord {
   };
 }
 
-function buildCustomerNumberPrefix(siteKey: string) {
-  const prefix = siteKey.toUpperCase().replace(/[^A-Z0-9]/g, "").slice(0, 3);
-  return prefix || "PHS";
+/**
+ * The customer number series a new Site starts with (`PHIS_BILLING_CUSTOMER_NUMBER_SERIES_KEY`): the first
+ * three letters and digits of its key in capitals, the year of the number and a five-digit serial counted
+ * per year (`SKE-2600001`). Admin or Accountant replace it in the Accounting Area before anybody joins
+ * where the Site wants another; numbers given stay as they were.
+ */
+export function phiSiteCustomerNumberTemplate(siteKey: string) {
+  const prefix = siteKey.toUpperCase().replace(/[^A-Z0-9]/g, "").slice(0, 3) || "PHS";
+  return `${prefix}-{YY}{xxxxx}`;
 }
 
 export type PhiSiteInsertInput = {
@@ -75,7 +84,8 @@ export type PhiSiteInsertInput = {
 };
 
 /**
- * Writes a new Site and the Auth configuration row every Site has, on whatever connection it is given.
+ * Writes a new Site, the Auth configuration row every Site has and its customer number series
+ * (`phiSiteCustomerNumberTemplate`), on whatever connection it is given.
  *
  * The operator console, the CLI and the setup flow each wrote this statement -- the setup flow over a
  * bare `pg.Client` before any pool exists -- so the values a new Site starts with were stated three
@@ -97,10 +107,9 @@ export async function insertPhiSite(db: Pick<PoolClient, "query">, input: PhiSit
        mail_from_name,
        support_email,
        contact_recipient,
-       customer_number_prefix,
        form_guard_secret
      )
-     VALUES ($1, $2, $3, $4, $5::varchar(8)[], $13, $6, '{}'::jsonb, $7, $8, $9, $10, $10, $11, $12)
+     VALUES ($1, $2, $3, $4, $5::varchar(8)[], $12, $6, '{}'::jsonb, $7, $8, $9, $10, $10, $11)
      RETURNING id, key, name, hostname, flags, public_base_url, support_email, default_locale,
                available_locales, time_zone, users_access_log_days, mail_from, contact_recipient`,
     [
@@ -114,7 +123,6 @@ export async function insertPhiSite(db: Pick<PoolClient, "query">, input: PhiSit
       `no-reply@${input.mailHost}`,
       input.name,
       input.supportEmail,
-      buildCustomerNumberPrefix(input.key),
       randomBytes(32).toString("hex"),
       input.timeZone ?? "UTC",
     ],
@@ -127,6 +135,10 @@ export async function insertPhiSite(db: Pick<PoolClient, "query">, input: PhiSit
      ON CONFLICT (site_id) DO NOTHING`,
     [created.id],
   );
+  await insertPhisBillingSeries(db, {
+    id: randomUUID(), siteId: created.id, key: PHIS_BILLING_CUSTOMER_NUMBER_SERIES_KEY, label: "Customer numbers",
+    template: phiSiteCustomerNumberTemplate(input.key), reset: "yearly", kinds: [], sources: [],
+  });
   return mapSiteRow(created);
 }
 

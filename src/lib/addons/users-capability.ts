@@ -26,7 +26,6 @@ import {
   sharePhisSiteAddress,
 } from "@/db/site-users";
 import { PhisSiteAddressInputError, readPhisSiteAddressFlags, readPhisSiteAddressInput } from "@/lib/site-address-input";
-import { formatCustomerNumber } from "@/lib/customer-number";
 import {
   isPhisUserField,
   PHIS_SITE_ADDRESS_DEFAULT_FLAGS,
@@ -190,7 +189,7 @@ export function buildPhisAddonUsersCapability(input: {
           ...((bits & EMAIL) !== 0 ? { email: row.email } : {}),
           ...((bits & PHONE) !== 0 ? { phone: { phone: profile?.phone ?? null, mobile: profile?.mobile ?? null } } : {}),
           ...((bits & ADDRESS) !== 0 ? { addresses: addresses.get(row.userId!) ?? [] } : {}),
-          ...((bits & CUSTOMER_NUMBER) !== 0 ? { customerNumber: formatCustomerNumber(row.customerNumberPrefix, row.userId!) } : {}),
+          ...((bits & CUSTOMER_NUMBER) !== 0 ? { customerNumber: row.customerNumber } : {}),
         };
       });
 

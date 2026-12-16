@@ -76,14 +76,16 @@
   identities, and Site membership follow the normalized target contract in `AUTHENTICATION.md` and must
   not be collapsed back into the global user row.
 - `registration_intents` is workflow history only; after `consumed`, personal snapshot fields may be minimized to `NULL` while `user_id` remains as the durable link.
-- Default customer numbers are derived per Site from `sites.customer_number_prefix` and
-  `user_accounts.id`; any explicit override is Site-scoped, never stored on the global user row.
-  One format in one place, `src/lib/customer-number.ts` (`formatCustomerNumber`, `parseCustomerNumber`):
-  the registration mail, billing documents (`customerNumber`, set at issue), the `users:v1` field `customerNumber`, the
-  answers `GET /api/v1/auth/me` (`user.customerNumber`), `GET /api/site/admin/users?userId=`
-  (`user.customerNumber`) and `GET /api/site/members/{userId}/file` (`person.customerNumber`), and the
-  searches of `GET /api/site/admin/users`, `GET /api/site/members` and `GET /api/site/grants/candidates`,
-  where a customer number of the Site finds its account by id.
+- Customer numbers are given once per Site from the Site's customer number series (the `customer` key of
+  `billing_number_series`) and stored in `site_customer_numbers`, never on the global user row and never
+  derived from the account id. One place gives them, `assignPhisCustomerNumber` in
+  `src/lib/customer-number.ts`, inside the transaction that creates a membership or issues an invoice; every
+  other reader reads the stored number (`null` where none was given) -- the registration answer, billing
+  documents (`customerNumber`, set at issue), the `users:v1` field `customerNumber`, `GET /api/v1/auth/me`
+  (`user.customerNumber`), `GET /api/site/admin/users` (each row, and `?userId=`) and
+  `GET /api/site/members/{userId}/file` (`person.customerNumber`) -- and the searches of
+  `GET /api/site/admin/users`, `GET /api/site/members` and `GET /api/site/grants/candidates` find its holder
+  through `findPhisCustomerNumberHolders`. A GET route never gives one.
 - CMS instance identities follow the `PhiCmsInstanceId` contract in `DB.md`.
 
 ## Maintenance contract

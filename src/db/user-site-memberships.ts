@@ -24,6 +24,7 @@ import {
 import { readAvailablePhisProviderIds } from "@/lib/addons/capability-snapshot";
 import { listPhiCountingLadders, projectPhiViewerLevelClaims } from "@/lib/addons/ladders";
 import { toPhiIsoString } from "@/lib/helpers/timestamp";
+import { assignPhisCustomerNumber } from "@/lib/customer-number";
 
 export type UserSiteMembershipRecord = {
   id: number;
@@ -226,8 +227,9 @@ export async function upsertUserSiteMembership(input: {
                  last_login_at, created_at, updated_at, (xmax = 0) AS inserted`,
       [input.userId, input.siteId, input.userSiteFlags ?? null],
     );
-    // Becoming a member owes `user.registered` on this Site (users:v1).
+    // Becoming a member owes `user.registered` on this Site (users:v1) and gives the customer number.
     if (rows[0]?.inserted) {
+      await assignPhisCustomerNumber(client, input.siteId, input.userId);
       registered = await announcePhisUserEvent(client, { userId: input.userId, siteIds: [input.siteId], event: "user.registered" });
     }
     if (input.coreRoleFlags !== undefined) {
@@ -267,7 +269,10 @@ export async function upsertUserSiteMembership(input: {
   return membership;
 }
 
-/** Records a sign-in; one that makes the person a member of the Site owes `user.registered` there. */
+/**
+ * Records a sign-in; one that makes the person a member of the Site owes `user.registered` there and gives
+ * them their customer number.
+ */
 export async function recordUserSiteLogin(userId: number, siteId: number) {
   const registered = await withTransaction(async (client) => {
     const { rows } = await client.query<{ inserted: boolean }>(
@@ -280,9 +285,9 @@ export async function recordUserSiteLogin(userId: number, siteId: number) {
        RETURNING (xmax = 0) AS inserted`,
       [userId, siteId],
     );
-    return rows[0]?.inserted
-      ? announcePhisUserEvent(client, { userId, siteIds: [siteId], event: "user.registered" })
-      : [];
+    if (!rows[0]?.inserted) return [];
+    await assignPhisCustomerNumber(client, siteId, userId);
+    return announcePhisUserEvent(client, { userId, siteIds: [siteId], event: "user.registered" });
   });
   schedulePhisUserEventDelivery(registered);
 }
