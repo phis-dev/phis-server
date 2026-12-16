@@ -14,6 +14,7 @@ import { PhiBaseRole } from "@/lib/constants/phi-base-roles";
 import { phiEffectiveCoreRoleFlagsSql, phiLadderStandingRowsSql } from "@/db/ladder-grants.mts";
 import { phiEffectiveOriginLevel, type PhiCountingLadder } from "@/lib/addons/ladders";
 import { PHI_NESTED_CONNECTION_KEY } from "@/db/site-group-nesting.mts";
+import { parseCustomerNumber } from "@/lib/customer-number";
 
 /**
  * `staff`: holds at least one Core role, their own or a Team's (effective flags not 0); `customer`: holds
@@ -34,7 +35,13 @@ export type AdminUserLadderLevel = { ladder: string; level: number };
 export type ListAdminUsersOptions = {
   /** The ladders that count on the Site (`listPhiCountingLadders`): what `levels` and the ladder filter read. */
   ladders: ReadonlyMap<string, PhiCountingLadder>;
+  /**
+   * Matched on the e-mail address and the names; a search that is a customer number of this Site
+   * (`parseCustomerNumber` with `customerNumberPrefix`) matches that one account by its id instead.
+   */
   search?: string;
+  /** The Site's customer number prefix as stored (`sites.customer_number_prefix`); null: none. */
+  customerNumberPrefix?: string | null;
   accountType?: AdminUserAccountType | "all";
   enabled?: "all" | "enabled" | "disabled";
   /**
@@ -139,7 +146,12 @@ export async function listAdminUsersForSite(siteId: number, options: ListAdminUs
   const conditions: string[] = [];
 
   const search = normalizeSearch(options.search);
-  if (search) {
+  const numbered = search ? parseCustomerNumber(options.customerNumberPrefix, search) : null;
+  if (numbered !== null) {
+    // A customer number names one account: found by its id, never by a pattern.
+    params.push(numbered);
+    conditions.push(`ua.id = $${params.length}`);
+  } else if (search) {
     const searchParam = `%${escapeLike(search)}%`;
     params.push(searchParam);
     const index = params.length;
@@ -390,7 +402,9 @@ export function phisPhoneQueryDigits(query: string): string | null {
 /**
  * One page of the Site's members, for a picker that names a person by user id (`GET /api/site/members`):
  * matched on the name, any of the person's e-mail addresses or -- for a query that is a telephone number
- * (`phisPhoneQueryDigits`) -- the digits of their business telephone or mobile number, ordered by name and
+ * (`phisPhoneQueryDigits`) -- the digits of their business telephone or mobile number; a query that is a
+ * customer number of this Site (`parseCustomerNumber` with `customerNumberPrefix`) matches that one account
+ * by its id and nothing else. Ordered by name and
  * id, and answered with the id and the name only. The name is the one a person is shown under
  * (`userDisplayNameSql`) and, where they have none, `#<id>` -- never an address or a number, which the
  * staff this answers do not see in user administration either. Every membership counts, a disabled one
@@ -411,10 +425,13 @@ export async function searchSiteMembers(input: {
    * Core ladder needs of its grantees (`PHI_CORE_LADDER_ROLES`, `holdsPhiLadderRequiredRole`). 0: any role.
    */
   roleFlags?: number;
+  /** The Site's customer number prefix as stored (`sites.customer_number_prefix`); null: none. */
+  customerNumberPrefix: string | null;
 }) {
   const query = input.query.trim();
+  const numbered = query ? parseCustomerNumber(input.customerNumberPrefix, query) : null;
   const pattern = `%${query.replace(/[%_\\]/gu, (match) => `\\${match}`)}%`;
-  const digits = phisPhoneQueryDigits(query);
+  const digits = numbered === null ? phisPhoneQueryDigits(query) : null;
   const roleFlags = input.roleFlags ? input.roleFlags | PhiBaseRole.Admin : 0;
   const { rows } = await getPool().query<{ id: number; display_name: string | null }>(
     `SELECT ua.id, ${userDisplayNameSql("up")} AS display_name
@@ -422,13 +439,13 @@ export async function searchSiteMembers(input: {
      JOIN phis.user_accounts ua ON ua.id = usm.user_id
      LEFT JOIN phis.user_profiles up ON up.user_id = ua.id
      WHERE usm.site_id = $1
-       AND ($2 = ''
+       AND (($9::int IS NOT NULL AND ua.id = $9) OR ($9::int IS NULL AND ($2 = ''
          OR COALESCE(${userDisplayNameSql("up")}, '') ILIKE $3 ESCAPE '\\'
          OR EXISTS (
            SELECT 1 FROM phis.user_emails email
            WHERE email.user_id = ua.id AND email.email_normalized ILIKE $3 ESCAPE '\\'
          )
-         OR ($6::text IS NOT NULL AND (up.phone_digits LIKE '%' || $6 || '%' OR up.mobile_digits LIKE '%' || $6 || '%')))
+         OR ($6::text IS NOT NULL AND (up.phone_digits LIKE '%' || $6 || '%' OR up.mobile_digits LIKE '%' || $6 || '%')))))
        AND (NOT $7 OR (
          ${phiEffectiveCoreRoleFlagsSql("usm.site_id", "usm.user_id")} <> 0
          AND ($8::int = 0 OR (${phiEffectiveCoreRoleFlagsSql("usm.site_id", "usm.user_id")} & $8::int) <> 0)
@@ -436,7 +453,7 @@ export async function searchSiteMembers(input: {
        ))
      ORDER BY LOWER(COALESCE(${userDisplayNameSql("up")}, '')), ua.id
      LIMIT $4 OFFSET $5`,
-    [input.siteId, query, pattern, input.pageSize, (input.page - 1) * input.pageSize, digits, input.staffOnly === true, roleFlags],
+    [input.siteId, query, pattern, input.pageSize, (input.page - 1) * input.pageSize, digits, input.staffOnly === true, roleFlags, numbered],
   );
   return rows.map((row) => ({ userId: row.id, displayName: row.display_name ?? `#${row.id}` }));
 }

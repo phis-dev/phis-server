@@ -26,6 +26,7 @@ const mocks = vi.hoisted(() => ({
   save: vi.fn(),
   teamRoles: vi.fn(),
   ladderRows: vi.fn(),
+  siteConfig: vi.fn(),
 }));
 
 vi.mock("@/lib/guards/site-admin-api", () => ({
@@ -51,6 +52,7 @@ vi.mock("@/db/ladder-grants.mts", () => ({
   readPhiLadderStandingRows: mocks.ladderRows,
 }));
 vi.mock("@/db/user-admin-save", () => ({ saveSiteUser: mocks.save }));
+vi.mock("@/db/site-config", () => ({ getSiteConfigBySiteId: mocks.siteConfig }));
 vi.mock("@/lib/addons/capability-snapshot", () => ({ readAvailablePhisProviderIds: mocks.available }));
 vi.mock("@/lib/addons/installed", () => ({ getPhisAddonInstalledManifest: mocks.installed }));
 vi.mock("@/lib/db", () => ({ getPool: () => ({}) }));
@@ -130,6 +132,7 @@ beforeEach(() => {
   mocks.installed.mockReturnValue({});
   mocks.teamRoles.mockResolvedValue([]);
   mocks.ladderRows.mockResolvedValue([]);
+  mocks.siteConfig.mockResolvedValue({ customerNumberPrefix: "EXA" });
 });
 
 describe("POST /api/site/admin/users", () => {
@@ -369,6 +372,24 @@ describe("GET /api/site/admin/users", () => {
 
     expect(response.status).toBe(403);
     expect(listAdminUsersForSite).not.toHaveBeenCalled();
+  });
+
+  it("hands the list the Site's customer number prefix, so a customer number finds its account", async () => {
+    vi.mocked(listAdminUsersForSite).mockResolvedValue(
+      { rows: [], total: 0, siteTotal: 0, page: 1, pageSize: 20 } as never,
+    );
+    await GET(request("GET", undefined, "?search=exa-0000041"));
+    expect(listAdminUsersForSite).toHaveBeenCalledWith(7, expect.objectContaining({ search: "exa-0000041", customerNumberPrefix: "EXA" }));
+  });
+
+  it("answers a user's record with the customer number, null where the Site has no prefix", async () => {
+    mocks.getById.mockResolvedValue(account([7]));
+    const response = await GET(request("GET", undefined, "?userId=41"));
+    expect(response.status).toBe(200);
+    expect((await response.json()).user).toMatchObject({ id: 41, customerNumber: "EXA-0000041" });
+
+    mocks.siteConfig.mockResolvedValue({ customerNumberPrefix: null });
+    expect((await (await GET(request("GET", undefined, "?userId=41"))).json()).user.customerNumber).toBeNull();
   });
 
   it("keeps a user's record to the Admin-only guard", async () => {

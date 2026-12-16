@@ -8,7 +8,7 @@ import {
   requirePhiTestDatabase,
   type PhiTestSite,
 } from "../../test/pg/harness";
-import { phisPhoneQueryDigits, searchSiteMembers } from "./user-admin";
+import { listAdminUsersForSite, phisPhoneQueryDigits, searchSiteMembers } from "./user-admin";
 
 /**
  * The Site's members for a picker that names a person by user id (`GET /api/site/members`): found by name,
@@ -57,8 +57,8 @@ describe("searching the Site's members", () => {
     await closePhiTestPool();
   });
 
-  const search = (query: string, page = 1, pageSize = 20) =>
-    searchSiteMembers({ siteId: site.id, query, page, pageSize });
+  const search = (query: string, page = 1, pageSize = 20, customerNumberPrefix: string | null = null) =>
+    searchSiteMembers({ siteId: site.id, query, page, pageSize, customerNumberPrefix });
 
   it("answers every member of this Site, ordered by name, and nobody of another", async () => {
     expect(await search("")).toEqual([
@@ -96,6 +96,27 @@ describe("searching the Site's members", () => {
     expect(phisPhoneQueryDigits("44")).toBeNull();
     expect(phisPhoneQueryDigits("007")).toBeNull();
     expect(phisPhoneQueryDigits("+41 (0)44")).toBe("41044");
+  });
+
+  it("finds exactly the member a customer number of this Site names, in any case and without the hyphen, and nobody by another Site's", async () => {
+    const number = `PGM-${String(ada).padStart(7, "0")}`;
+    expect(await search(number, 1, 20, "pgm")).toEqual([{ userId: ada, displayName: "Ada Lovelace" }]);
+    expect(await search(`pgm${ada}`, 1, 20, "PGM")).toEqual([{ userId: ada, displayName: "Ada Lovelace" }]);
+    // Another Site's prefix, a Site without one, and a member of another Site: nobody.
+    expect(await search(`XYZ-${String(ada).padStart(7, "0")}`, 1, 20, "PGM")).toEqual([]);
+    expect(await search(number)).toEqual([]);
+    expect(await search(`PGM-${String(stranger).padStart(7, "0")}`, 1, 20, "PGM")).toEqual([]);
+  });
+
+  it("finds the one account a customer number names in the Site's user list too, by its id", async () => {
+    const list = async (search: string, customerNumberPrefix: string | null) =>
+      (await listAdminUsersForSite(site.id, { ladders: new Map(), search, customerNumberPrefix })).rows.map((row) => row.id);
+    expect(await list(`pgm-${String(alan).padStart(7, "0")}`, "PGM")).toEqual([alan]);
+    expect(await list(`PGM${alan}`, " pgm ")).toEqual([alan]);
+    expect(await list(`ABC-${String(alan).padStart(7, "0")}`, "PGM")).toEqual([]);
+    expect(await list(`PGM-${String(stranger).padStart(7, "0")}`, "PGM")).toEqual([]);
+    // Without a prefix on the Site it is text like any other, which names nobody here.
+    expect(await list(`PGM-${String(alan).padStart(7, "0")}`, null)).toEqual([]);
   });
 
   it("answers one page at a time", async () => {

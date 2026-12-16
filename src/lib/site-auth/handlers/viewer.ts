@@ -2,6 +2,8 @@ import { NextRequest, NextResponse } from "next/server";
 
 import { readSiteLocaleCodes } from "@/db/sites";
 import { getUserProfileByUserId } from "@/db/user-profiles";
+import { getSiteConfigBySiteId } from "@/db/site-config";
+import { formatCustomerNumber } from "@/lib/customer-number";
 import { getSiteRequestActorFromRequest } from "@/db/site-request-actor";
 import { touchSession } from "@/db/user-sessions";
 import { resolveSignedInLocale } from "@/lib/auth";
@@ -45,10 +47,11 @@ export async function GET(request: NextRequest) {
   }
   // The locale codes and nothing else: the full runtime config also resolves the theme and the logos.
   // Three independent statements; the answer needs all of them and none needs another.
-  const [availableLocales, , profile] = await Promise.all([
+  const [availableLocales, , profile, siteConfig] = await Promise.all([
     readSiteLocaleCodes(site.id),
     touchSession(session),
     getUserProfileByUserId(user.id),
+    getSiteConfigBySiteId(site.id),
   ]);
 
   let name = user.emailNormalized;
@@ -103,6 +106,11 @@ export async function GET(request: NextRequest) {
        * and the Site shows the password change in front of whatever page was asked for.
        */
       mustChangePassword,
+      /*
+       * The person's own customer number on this Site (`formatCustomerNumber`): the one the registration mail
+       * told them and their billing documents print, shown read-only on their profile; null without a prefix.
+       */
+      customerNumber: formatCustomerNumber(siteConfig?.customerNumberPrefix, user.id),
       authentication: {
         authenticatedAt: session.authenticatedAt,
         assuranceLevel: session.assuranceLevel,

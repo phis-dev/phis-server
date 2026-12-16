@@ -9,8 +9,9 @@ import { readPhisCustomerFile } from "@/lib/site-customer-file";
 export const dynamic = "force-dynamic";
 
 /**
- * Staff's customer file on one member of the Site: `{ person: { userId, displayName, name?, email?, phone?,
- * addresses? }, fileThreadId, threads }`. The person's fields follow the staff road of `users:v1` -- the Site
+ * Staff's customer file on one member of the Site: `{ person: { userId, displayName, customerNumber, name?, email?,
+ * phone?, addresses? }, fileThreadId, threads }`. `customerNumber` is the person's on the Site (the Site's prefix
+ * and the account id, `formatCustomerNumber`), for every reader of the file, null without a prefix. The person's fields follow the staff road of `users:v1` -- the Site
  * access `support` reads name, e-mail and telephone, `accounting` (and a Site Admin) also the Site's current
  * addresses -- and the read is written to the access log. `fileThreadId` is the person's file
  * (`PhisThreadKind.File`), opened on first asking; `threads` are the inbox rows of the threads the person

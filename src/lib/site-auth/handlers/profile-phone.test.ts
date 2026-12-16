@@ -8,6 +8,7 @@ const mocks = vi.hoisted(() => ({
   setPhones: vi.fn(async (_input: Record<string, unknown>) => true),
   actor: vi.fn(),
   profile: vi.fn(),
+  siteConfig: vi.fn(() => ({ customerNumberPrefix: "exa" as string | null })),
 }));
 
 vi.mock("@/lib/site-auth/authenticated-site-user", () => ({ requireAuthenticatedSiteUser: mocks.guard }));
@@ -18,6 +19,7 @@ vi.mock("@/db/user-sessions", () => ({ touchSession: async () => undefined }));
 vi.mock("@/db/sites", () => ({ readSiteLocaleCodes: async () => ["en"] }));
 vi.mock("@/lib/addons/viewer-roles", () => ({ readPhiViewerAddonRoleClaims: async () => [] }));
 vi.mock("@/lib/auth", () => ({ resolveSignedInLocale: () => "en" }));
+vi.mock("@/db/site-config", () => ({ getSiteConfigBySiteId: async () => mocks.siteConfig() }));
 
 import { PATCH } from "./profile-phone";
 import { GET as viewer } from "./viewer";
@@ -68,5 +70,9 @@ describe("GET /api/v1/auth/me", () => {
     mocks.profile.mockResolvedValue({ userId: 9, firstName: "Ada", lastName: "L", displayName: null, companyName: null, phone: "+44 20", mobile: null });
     const body = await (await viewer(new NextRequest("https://server.test/api/v1/auth/me"))).json();
     expect(body.user.profile).toEqual({ firstName: "Ada", lastName: "L", displayName: null, companyName: null, phone: "+44 20", mobile: null });
+    // The person's own customer number, read-only on their profile; none where the Site has no prefix.
+    expect(body.user.customerNumber).toBe("EXA-0000009");
+    mocks.siteConfig.mockReturnValueOnce({ customerNumberPrefix: null });
+    expect((await (await viewer(new NextRequest("https://server.test/api/v1/auth/me"))).json()).user.customerNumber).toBeNull();
   });
 });

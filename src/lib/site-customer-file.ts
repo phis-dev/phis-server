@@ -6,6 +6,7 @@ import { ensureEntitlementSubject } from "@/db/entitlements.mts";
 import { readPhisCurrentSiteAddresses, readPhisSiteMember, readPhisUserDescriptions, recordPhisUsersAccess } from "@/db/site-users";
 import { ensureThreadFile, listThreadsForUser } from "@/db/threads";
 import { getPool } from "@/lib/db";
+import { formatCustomerNumber } from "@/lib/customer-number";
 import { PHIS_SITE_ACCESS } from "@/lib/addons/contract";
 import type { PhisSiteAccessHolder } from "@/lib/addons/site-access";
 import {
@@ -25,6 +26,8 @@ export type PhisCustomerFile = {
   person: {
     userId: number;
     displayName: string;
+    /** The person's customer number on the Site (`formatCustomerNumber`), for every reader of the file; null without a prefix. */
+    customerNumber: string | null;
     name?: PhisUserDescription["name"];
     email?: string | null;
     phone?: PhisUserDescription["phone"];
@@ -87,6 +90,7 @@ export async function readPhisCustomerFile(input: {
     person: {
       userId: member.userId,
       displayName: member.displayName,
+      customerNumber: formatCustomerNumber(described.customerNumberPrefix, member.userId),
       ...((bits & NAME) !== 0 && profile
         ? { name: { firstName: profile.firstName, lastName: profile.lastName, displayName: profile.displayName, companyName: profile.companyName } }
         : {}),

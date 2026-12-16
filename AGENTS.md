@@ -78,6 +78,12 @@
 - `registration_intents` is workflow history only; after `consumed`, personal snapshot fields may be minimized to `NULL` while `user_id` remains as the durable link.
 - Default customer numbers are derived per Site from `sites.customer_number_prefix` and
   `user_accounts.id`; any explicit override is Site-scoped, never stored on the global user row.
+  One format in one place, `src/lib/customer-number.ts` (`formatCustomerNumber`, `parseCustomerNumber`):
+  the registration mail, billing documents (`customerNumber`, set at issue), `users:v1` `describe`, the
+  answers `GET /api/v1/auth/me` (`user.customerNumber`), `GET /api/site/admin/users?userId=`
+  (`user.customerNumber`) and `GET /api/site/members/{userId}/file` (`person.customerNumber`), and the
+  searches of `GET /api/site/admin/users`, `GET /api/site/members` and `GET /api/site/grants/candidates`,
+  where a customer number of the Site finds its account by id.
 - CMS instance identities follow the `PhiCmsInstanceId` contract in `DB.md`.
 
 ## Maintenance contract

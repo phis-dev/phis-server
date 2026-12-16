@@ -483,7 +483,7 @@ describe.skipIf(process.env.PHIS_PG_TEST !== "1")("users:v1", () => {
 
     const bySupport = (await read(supporter))!;
     expect(bySupport.person).toEqual({
-      userId: person, displayName: "Mary Somerville",
+      userId: person, displayName: "Mary Somerville", customerNumber: `PGU-${String(person).padStart(7, "0")}`,
       name: { firstName: "Mary", lastName: "Somerville", displayName: null, companyName: null },
       email: expect.stringContaining("@example.invalid"), phone: { phone: null, mobile: null },
     });

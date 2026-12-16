@@ -4,6 +4,7 @@ import { isPhiLadderKey, type PhiLadderKey } from "@phis/contracts/access";
 
 import { isPhiLadderManager } from "@/lib/addons/ladders";
 import { searchSiteMembers } from "@/db/user-admin";
+import { getSiteConfigBySiteId } from "@/db/site-config";
 import { phiGrantRefusalResponse, requirePhiGrantContext } from "@/lib/grants-api";
 import { parsePositiveIntWithFallback } from "@/lib/helpers/request";
 import { readPhiLadderRequiredRoleFlags } from "@/lib/authorization";
@@ -31,6 +32,7 @@ export async function GET(request: NextRequest) {
   const items = await searchSiteMembers({
     siteId: context.site.id,
     query: (params.get("q") ?? "").slice(0, 200),
+    customerNumberPrefix: (await getSiteConfigBySiteId(context.site.id))?.customerNumberPrefix ?? null,
     page: parsePositiveIntWithFallback(params.get("page"), 1),
     pageSize: Math.min(parsePositiveIntWithFallback(params.get("pageSize"), 20), MOST_PER_PAGE),
     staffOnly: true,

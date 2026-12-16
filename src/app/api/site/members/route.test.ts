@@ -13,6 +13,7 @@ vi.mock("@/lib/site-context", () => ({ requireSiteFromRequest: async () => ({ id
 vi.mock("@/db/site-request-actor", () => ({ getSiteRequestActorFromRequest: mocks.actor }));
 vi.mock("@/db/user-sessions", () => ({ touchSession: async () => undefined }));
 vi.mock("@/db/user-admin", () => ({ searchSiteMembers: mocks.search }));
+vi.mock("@/db/site-config", () => ({ getSiteConfigBySiteId: async () => ({ customerNumberPrefix: "EXA" }) }));
 
 import { GET } from "./route";
 
@@ -51,7 +52,8 @@ describe("GET /api/site/members", () => {
 
     expect(response.status).toBe(200);
     expect(await response.json()).toEqual({ items: [{ userId: 12, displayName: "Ada Lovelace" }] });
-    expect(mocks.search).toHaveBeenCalledWith({ siteId: 4, query: "ada", page: 1, pageSize: 20 });
+    // The Site's prefix travels along: a customer number of this Site finds its account.
+    expect(mocks.search).toHaveBeenCalledWith({ siteId: 4, query: "ada", page: 1, pageSize: 20, customerNumberPrefix: "EXA" });
   });
 
   it.each([
@@ -91,8 +93,8 @@ describe("GET /api/site/members", () => {
   it("pages, and caps the page at fifty", async () => {
     mocks.actor.mockResolvedValue(actor(PhiBaseRole.Accountant));
     await ask("?page=3&pageSize=500");
-    expect(mocks.search).toHaveBeenCalledWith({ siteId: 4, query: "", page: 3, pageSize: 50 });
+    expect(mocks.search).toHaveBeenCalledWith({ siteId: 4, query: "", page: 3, pageSize: 50, customerNumberPrefix: "EXA" });
     await ask("?page=nope&pageSize=-1");
-    expect(mocks.search).toHaveBeenLastCalledWith({ siteId: 4, query: "", page: 1, pageSize: 20 });
+    expect(mocks.search).toHaveBeenLastCalledWith({ siteId: 4, query: "", page: 1, pageSize: 20, customerNumberPrefix: "EXA" });
   });
 });

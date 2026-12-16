@@ -11,6 +11,8 @@ import {
 import { saveSiteUser } from "@/db/user-admin-save";
 import { listAdminUsersForSite, setAdminUserEnabled } from "@/db/user-admin";
 import { getUserProfileByUserId } from "@/db/user-profiles";
+import { getSiteConfigBySiteId } from "@/db/site-config";
+import { formatCustomerNumber } from "@/lib/customer-number";
 import { getUserSiteMembership } from "@/db/user-site-memberships";
 import { readAvailablePhisProviderIds } from "@/lib/addons/capability-snapshot";
 import { listPhiCountingLadders, projectPhiUserStanding } from "@/lib/addons/ladders";
@@ -175,8 +177,10 @@ async function readUserStanding(siteId: number, userId: number, personalCoreRole
  * somebody who is not Staff or lacks a Core ladder's Area role -- the Admin's standing on every ladder is not
  * listed) and the ladder's label as `GET /api/site/grants` names it (`?locale=` translates Core's). Filterable by
  * account type (on the effective roles), enabled state and `ladder` (with `minLevel` and/or `duties`: who
- * stands on that ladder at that effective level, their own grant or a Team's, and every enabled Admin). `?userId=` answers the one
- * user, with `standing` (`PhiUserStanding`: Core roles and ladders with their origins). `?historyUserId=` answers that user's login history on the Site (every session, revoked and expired ones too). The list and the history are open to a Site Maintainer as well, to read; `?userId=` is the Site Admin's.
+ * stands on that ladder at that effective level, their own grant or a Team's, and every enabled Admin); a `search` that is a
+ * customer number of this Site (its prefix in any case, the hyphen optional, the digits) finds that one account by its id.
+ * `?userId=` answers the one user, with `customerNumber` (the Site's prefix and the account id, null without a prefix,
+ * read-only) and `standing` (`PhiUserStanding`: Core roles and ladders with their origins). `?historyUserId=` answers that user's login history on the Site (every session, revoked and expired ones too). The list and the history are open to a Site Maintainer as well, to read; `?userId=` is the Site Admin's.
  */
 export async function GET(request: NextRequest) {
   const { searchParams } = new URL(request.url);
@@ -222,10 +226,11 @@ export async function GET(request: NextRequest) {
     return NextResponse.json({ error: "Invalid userId." }, { status: 400 });
   }
   if (userId) {
-    const [target, profile, membership] = await Promise.all([
+    const [target, profile, membership, siteConfig] = await Promise.all([
       getUserAccountById(userId),
       getUserProfileByUserId(userId),
       getUserSiteMembership(userId, site.id),
+      getSiteConfigBySiteId(site.id),
     ]);
     if (!target || !target.siteIds.includes(site.id) || !membership) {
       return NextResponse.json({ error: "User not found." }, { status: 404 });
@@ -239,6 +244,8 @@ export async function GET(request: NextRequest) {
         lastName: profile?.lastName ?? "",
         displayName: profile?.displayName ?? "",
         companyName: profile?.companyName ?? "",
+        // Read-only: the Site's prefix and the account id (`formatCustomerNumber`); null without a prefix.
+        customerNumber: formatCustomerNumber(siteConfig?.customerNumberPrefix, target.id),
         enabled: membership.enabled,
         coreRoleFlags: membership.coreRoleFlags,
         roleTags: buildRoleTags(membership.coreRoleFlags),
@@ -282,7 +289,9 @@ export async function GET(request: NextRequest) {
   const result = await listAdminUsersForSite(site.id, {
     ladders,
     ladder,
+    // A search that is one of this Site's customer numbers finds that account by its id.
     search: normalize(searchParams.get("search")) || normalize(searchParams.get("q")),
+    customerNumberPrefix: (await getSiteConfigBySiteId(site.id))?.customerNumberPrefix ?? null,
     accountType: parseAccountType(searchParams.get("accountType")),
     enabled: parseEnabledFilter(searchParams.get("enabled")),
     sortKey: normalize(searchParams.get("sortKey")),
