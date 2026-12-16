@@ -55,6 +55,13 @@ export type PhiConfiguredDirectoryResult = PhiConfiguredDirectoryCheck & {
 };
 
 export const PHI_MEDIA_ROOT_MODE = 0o750;
+/**
+ * The Local media files and the directories below the root: 0640 and 0750, set by the server as it writes
+ * them (`src/lib/media-storage.ts`), with the service account's group. Only the Core reads them -- no web
+ * server is configured to read media from disk -- and a Site's own account is never in that group.
+ */
+export const PHI_MEDIA_FILE_MODE = 0o640;
+export const PHI_MEDIA_DIRECTORY_MODE = 0o750;
 export const PHI_SITE_ROOT_MODE = 0o755;
 
 /**

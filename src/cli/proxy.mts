@@ -13,6 +13,7 @@ import {
   renderNginxSslLines,
 } from "../lib/proxy-tls-blocks.ts";
 import { renderCaddySiteBlock } from "../lib/caddy-blocks.ts";
+import { writePhiStageConfigFileSync } from "../lib/config-core.ts";
 import {
   type PhiServerProxyRecord,
   readPhiServerProxyRecord,
@@ -361,8 +362,7 @@ export function mergePhiServerProxyRecord(
 
 export function writePhiServerProxyRecord(root: string, record: PhiServerProxyRecord) {
   const file = resolvePhiProxyRecordPath(root);
-  mkdirSync(path.dirname(file), { recursive: true });
-  writeFileSync(file, `${JSON.stringify(record, null, 2)}\n`, { mode: 0o644 });
+  writePhiStageConfigFileSync(file, `${JSON.stringify(record, null, 2)}\n`);
   return file;
 }
 

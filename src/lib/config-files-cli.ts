@@ -6,12 +6,16 @@ import {
   type PhisConfig,
   readMergedPhiConfigSync as readMergedPhiConfigFromPathsSync,
   readPhiRuntimeConfigSync as readPhiRuntimeConfigFromPathsSync,
+  readPhiSiteHostConfigSync as readPhiSiteHostConfigFromPathsSync,
+  readPhiStaticConfigSync as readPhiStaticConfigFromPathsSync,
   writePhiRuntimeConfigSync as writePhiRuntimeConfigToPathsSync,
 } from "./config-core.ts";
 
 export {
+  describePhiSiteUserOverrideIssues,
   listPhiAddonEventsStallSiteKeys,
   loadConfigFileSync,
+  mergePhiConfigLayers,
   type PlatformSuperUser,
   readPhiNoticeResolvedRetentionDays,
   resolvePhiSiteSourceLocale,
@@ -35,6 +39,15 @@ export function resolvePhiConfigPaths(root = getDefaultPhiRoot()): PhiConfigPath
 
 export function readMergedPhiConfigSync(root?: string) {
   return readMergedPhiConfigFromPathsSync(resolvePhiConfigPaths(root ?? getDefaultPhiRoot()));
+}
+
+export function readPhiStaticConfigSync(root?: string) {
+  return readPhiStaticConfigFromPathsSync(resolvePhiConfigPaths(root ?? getDefaultPhiRoot()));
+}
+
+/** The configuration of the commands on a Site's host (`readPhiSiteHostConfigSync` in config-core.ts). */
+export function readPhiSiteHostConfigSync(root?: string) {
+  return readPhiSiteHostConfigFromPathsSync(resolvePhiConfigPaths(root ?? getDefaultPhiRoot()));
 }
 
 export function readPhiRuntimeConfigSync(root?: string) {

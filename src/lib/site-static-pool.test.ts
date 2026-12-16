@@ -1,6 +1,6 @@
 import { spawn, spawnSync } from "node:child_process";
 import { createHash } from "node:crypto";
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
+import { chmodSync, chownSync, existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, statSync, symlinkSync, writeFileSync } from "node:fs";
 import os from "node:os";
 import path from "node:path";
 
@@ -15,6 +15,8 @@ import {
   readSiteRunningReleaseDirectories,
   readSiteRunningReleases,
   readSiteStaticPoolManifests,
+  PHIS_STATIC_POOL_DIRECTORY_MODE,
+  PHIS_STATIC_POOL_FILE_MODE,
   withSiteStaticPoolLock,
 } from "./site-static-pool.mts";
 
@@ -200,6 +202,53 @@ describe("a Site's static pool", () => {
       directory,
       instancePaths: [path.join(instances, "acme@1"), path.join(instances, "acme@2")],
     }]);
+  });
+
+  /** Every entry below `directory` with its mode and group, the directory itself first. */
+  function walkModes(directory: string): Array<{ path: string; directory: boolean; mode: number; gid: number }> {
+    const info = statSync(directory);
+    const found = [{ path: directory, directory: true, mode: info.mode & 0o7777, gid: info.gid }];
+    for (const entry of readdirSync(directory, { withFileTypes: true })) {
+      const full = path.join(directory, entry.name);
+      if (entry.isDirectory()) found.push(...walkModes(full));
+      else {
+        const file = statSync(full);
+        found.push({ path: full, directory: false, mode: file.mode & 0o7777, gid: file.gid });
+      }
+    }
+    return found;
+  }
+
+  it.runIf(process.platform !== "win32")("sets its own modes, 2750 and 0640, whatever the umask and the release's modes", async () => {
+    const directory = release("2026-12-10-modes", { "chunks/a.js": "a", "chunks/deep/b.css": "b" });
+    chmodSync(path.join(directory, ".next/static/chunks/a.js"), 0o604);
+    const previous = process.umask(0o077);
+    try {
+      await withSiteStaticPoolLock(pool, () => addReleaseToSiteStaticPool({ pool, release: directory }));
+    } finally {
+      process.umask(previous);
+    }
+    for (const entry of walkModes(pool)) {
+      expect({ path: entry.path, mode: entry.mode })
+        .toEqual({ path: entry.path, mode: entry.directory ? PHIS_STATIC_POOL_DIRECTORY_MODE : PHIS_STATIC_POOL_FILE_MODE });
+    }
+  });
+
+  /*
+   * The operator makes the pool's directory `<Site account>:www-data` 2750; the setgid bit hands the web
+   * server's group to all below it -- also to directories made by an account outside that group, which a
+   * chmod of theirs would strip of the bit. A group of the test's account stands in for www-data.
+   */
+  const otherGroup = process.getgroups?.().find((gid) => gid !== process.getgid?.());
+  it.runIf(process.platform !== "win32" && otherGroup !== undefined)("hands the pool directory's group to everything below it", async () => {
+    mkdirSync(pool, { recursive: true });
+    chownSync(pool, process.getuid!(), otherGroup!);
+    chmodSync(pool, 0o2750);
+    await withSiteStaticPoolLock(pool, () => addReleaseToSiteStaticPool({ pool, release: release("2026-12-11-group", { "chunks/c/d.js": "d" }) }));
+    for (const entry of walkModes(pool)) {
+      expect({ path: entry.path, gid: entry.gid, mode: entry.mode })
+        .toEqual({ path: entry.path, gid: otherGroup, mode: entry.directory ? PHIS_STATIC_POOL_DIRECTORY_MODE : PHIS_STATIC_POOL_FILE_MODE });
+    }
   });
 
   it("refuses a release id that would leave the pool", async () => {

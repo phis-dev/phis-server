@@ -92,6 +92,10 @@ export type SiteDeploymentOverride = {
   sourceLocale?: string;
   source?: SiteLocationOverride;
   instances?: SiteLocationOverride[];
+  /** The Linux account the Site's unit runs as (`resolveSiteServiceAccount`). */
+  user?: string;
+  /** The unit's group; the account's own group where unset. */
+  group?: string;
 };
 
 export type SiteDeploymentSettings = {
@@ -119,6 +123,12 @@ export type SiteRenderOptions = {
    * certificate it obtains itself; without it the address is `http://<host>`.
    */
   tls?: boolean;
+  /**
+   * systemd: the Core's directories the Site's unit cannot see (`InaccessiblePaths=`): the stage root and
+   * every Local media root (`resolveSiteUnitInaccessiblePaths`). Required for the systemd target, so no
+   * unit is ever rendered that silently leaves them open.
+   */
+  inaccessiblePaths?: readonly string[];
 };
 
 /**
@@ -293,6 +303,108 @@ export function resolveSiteLocalInstances(
  */
 export function resolveSiteRuntimeDirectoryName(siteKey: string, instance?: number) {
   return instance === undefined ? `phis-site-${siteKey}` : `phis-site-${siteKey}@${instance}`;
+}
+
+/** The account a Site's unit runs as where `sites.overrides.<key>.user` names none, as before 0.15. */
+export const PHIS_SITE_DEFAULT_USER = "phis";
+
+/**
+ * A Linux account or group name as `useradd` and `groupadd` take it on Debian and Ubuntu by default: a
+ * lower-case letter or `_` first, then lower-case letters, digits, `_` and `-`, 32 at most. Nothing a unit
+ * file would read as something else.
+ */
+const LINUX_ACCOUNT_NAME_PATTERN = /^[a-z_][a-z0-9_-]{0,31}$/u;
+
+export type SiteServiceAccount = { user: string; group: string | null };
+
+function readSiteAccountName(value: unknown, setting: string) {
+  if (typeof value !== "string" || !LINUX_ACCOUNT_NAME_PATTERN.test(value)) {
+    throw new Error(
+      `${setting} must be a Linux account name (a lower-case letter or _, then lower-case letters, digits, _ or -; `
+        + `at most 32), not ${JSON.stringify(value)}.`,
+    );
+  }
+  if (value === "root") {
+    throw new Error(`${setting} must not be root: a Site runs as an account of its own, or as phis.`);
+  }
+  return value;
+}
+
+/**
+ * Whom a Site's unit runs as: `sites.overrides.<key>.user` and `.group`, read strictly -- a value that is no
+ * account name, or `root`, is an error, not the default. Without them the unit runs as `phis` with that
+ * account's own group, which is how every Site ran before 0.15 (documented, not a fallback).
+ */
+export function resolveSiteServiceAccount(
+  site: Pick<SiteDeploymentRecord, "key">,
+  settings?: SiteDeploymentSettings,
+): SiteServiceAccount {
+  const override = resolveSiteOverride(site as SiteDeploymentRecord, settings);
+  const prefix = `sites.overrides.${site.key}`;
+  return {
+    user: override?.user === undefined ? PHIS_SITE_DEFAULT_USER : readSiteAccountName(override.user, `${prefix}.user`),
+    group: override?.group === undefined ? null : readSiteAccountName(override.group, `${prefix}.group`),
+  };
+}
+
+function isSameOrInside(candidate: string, directory: string) {
+  const relative = posixRelative(directory, candidate);
+  return relative === "" || (!relative.startsWith("..") && !relative.startsWith("/"));
+}
+
+/** `path.posix.relative` without importing `node:path`: this module also reaches the operator's browser. */
+function posixRelative(from: string, to: string) {
+  const split = (value: string) => value.split("/").filter((segment) => segment && segment !== ".");
+  const fromParts = split(from);
+  const toParts = split(to);
+  let common = 0;
+  while (common < fromParts.length && common < toParts.length && fromParts[common] === toParts[common]) common += 1;
+  return [...fromParts.slice(common).map(() => ".."), ...toParts.slice(common)].join("/");
+}
+
+/**
+ * What a Site's unit hides from the Site's process (`InaccessiblePaths=`): the Core stage's root -- its
+ * configuration with the database passwords and the operator's token, the Add-ons, the secrets -- and every
+ * Local media root, the configured one (`media.local.rootDir`) and those Storage Profiles name. The Site
+ * reads none of them: it asks the Core over HTTP, its key comes as the unit's credential, and it reads only
+ * `config/site-runtime.json`, `release.json` and `.next/BUILD_ID` in its release and its runtime directory.
+ *
+ * A path that holds the Site's source, an instance or its static pool is refused rather than left out: the
+ * Site could not start under it, and leaving it open is not the answer either.
+ */
+/** The Core's directories a Site's unit hides: the stage root, and the Local media roots. */
+export type SiteUnitCoreDirectories = {
+  stageRoot: string;
+  mediaRoots: readonly (string | null | undefined)[];
+};
+
+export function resolveSiteUnitInaccessiblePaths(input: {
+  site: Pick<SiteDeploymentRecord, "key">;
+  settings?: SiteDeploymentSettings;
+} & SiteUnitCoreDirectories) {
+  const paths = [input.stageRoot, ...input.mediaRoots]
+    .map((value) => value?.trim().replace(/\/+$/u, "") ?? "")
+    .filter((value) => value !== "");
+  for (const value of paths) {
+    if (!value.startsWith("/") || /[\s"'\\]/u.test(value)) {
+      throw new Error(`${JSON.stringify(value)} is no absolute path a unit can name in InaccessiblePaths=.`);
+    }
+  }
+  const siteDirectories = [
+    resolveSiteSourcePath(input.site, input.settings),
+    resolveSiteStaticPool(input.site, input.settings),
+    ...resolveSiteLocalInstancePaths(input.site, input.settings),
+  ];
+  for (const value of paths) {
+    const inside = siteDirectories.find((directory) => isSameOrInside(directory, value));
+    if (inside) {
+      throw new Error(
+        `Site ${input.site.key}'s ${inside} lies in ${value}, which its unit hides from the Site: move the Site's `
+          + "directories out of the Core's (sites.sourcePathRoot, sites.instancePathRoot, sites.staticPoolPathRoot).",
+      );
+    }
+  }
+  return [...new Set(paths)].sort();
 }
 
 /** Where a Site's static pool lies (site-static-pool.mts): `<sites.staticPoolPathRoot>/<key>`, else in its source. */
@@ -507,7 +619,7 @@ export function buildSystemdUnit(
     if (options.instanceIndex !== undefined) {
       throw new Error("--instance picks one configured instance and --instances numbers them; give one of them.");
     }
-    return buildSystemdTemplateUnit(site, settings, options.instances);
+    return buildSystemdTemplateUnit(site, settings, options.instances, options);
   }
   const instances = resolveSiteInstances(site, settings);
   const instance = options?.instanceIndex === undefined
@@ -530,22 +642,46 @@ Description=${site.name} site runtime (${instance.host}:${port})
 After=network.target
 
 [Service]
-User=phis
-WorkingDirectory=${instance.path}
+${renderSystemdAccountLines(site, settings)}WorkingDirectory=${instance.path}
 Environment=NODE_ENV=production
 Environment=HOSTNAME=127.0.0.1
 Environment=PORT=${port}
-${renderSystemdServiceCommon(site, settings)}${runtimeDirectory}ExecStart=/usr/bin/node server.js
+${renderSystemdServiceCommon(site, settings, options)}${runtimeDirectory}ExecStart=/usr/bin/node server.js
 ${renderSystemdStopLines()}
 [Install]
 WantedBy=multi-user.target`;
 }
 
-function renderSystemdServiceCommon(site: SiteDeploymentRecord, settings?: SiteDeploymentSettings) {
+/**
+ * `User=` and `Group=`: the Site's own account where `sites.overrides.<key>.user` names one, else `phis`;
+ * `Group=` only where `.group` is set, so the account's own group applies otherwise.
+ */
+function renderSystemdAccountLines(site: SiteDeploymentRecord, settings?: SiteDeploymentSettings) {
+  const account = resolveSiteServiceAccount(site, settings);
+  return `User=${account.user}\n${account.group ? `Group=${account.group}\n` : ""}`;
+}
+
+/**
+ * The Site's process gains no privileges (`NoNewPrivileges`), has a /tmp of its own (`PrivateTmp`) and sees
+ * none of the Core's directories (`InaccessiblePaths`, `resolveSiteUnitInaccessiblePaths`); each prefixed
+ * with `-`, so a media root not made yet does not stop the Site from starting. systemd reads the credential
+ * before it applies them.
+ */
+function renderSystemdHardeningLines(options: SiteRenderOptions | undefined) {
+  if (!options?.inaccessiblePaths) {
+    throw new Error("A Site's unit names the Core's directories it hides from the Site (inaccessiblePaths).");
+  }
+  return `# The Site gains no privileges, has its own /tmp and sees none of the Core's directories.
+NoNewPrivileges=yes
+PrivateTmp=yes
+${options.inaccessiblePaths.map((value) => `InaccessiblePaths=-${value}`).join("\n")}${options.inaccessiblePaths.length ? "\n" : ""}`;
+}
+
+function renderSystemdServiceCommon(site: SiteDeploymentRecord, settings: SiteDeploymentSettings | undefined, options: SiteRenderOptions | undefined) {
   const credentialFile = `${resolveSiteSource(site, settings).path.replace(/\/+$/, "")}/${PHIS_SITE_CREDENTIAL_FILE}`;
   return `# The Site's transport key (phis site credential), read by the Site from $CREDENTIALS_DIRECTORY/${PHIS_SITE_CREDENTIAL_NAME}.
 LoadCredential=${PHIS_SITE_CREDENTIAL_NAME}:${credentialFile}
-# Rendered Public pages are kept in this process's memory, 128 MB unless set here. Every instance holds
+${renderSystemdHardeningLines(options)}# Rendered Public pages are kept in this process's memory, 128 MB unless set here. Every instance holds
 # its own, so size the host for all of them.
 #Environment=PHIS_RENDER_CACHE_MB=128
 `;
@@ -569,7 +705,12 @@ Restart=always
  * Each instance runs from its own link, `<instance path>@<n>`, and has its own runtime directory for
  * `phis site drain --instance <n>`.
  */
-function buildSystemdTemplateUnit(site: SiteDeploymentRecord, settings: SiteDeploymentSettings | undefined, count: number) {
+function buildSystemdTemplateUnit(
+  site: SiteDeploymentRecord,
+  settings: SiteDeploymentSettings | undefined,
+  count: number,
+  options: SiteRenderOptions,
+) {
   const instances = resolveSiteLocalInstances(site, settings, count);
   const primaryPath = instances[0]!.path.replace(/@1$/u, "");
   const ports = instances.map((instance) => `PHIS_SITE_PORT_${instance.number}=${instance.port}`).join(" ");
@@ -581,14 +722,13 @@ Description=${site.name} site runtime, instance %i
 After=network.target
 
 [Service]
-User=phis
-WorkingDirectory=${primaryPath}@%i
+${renderSystemdAccountLines(site, settings)}WorkingDirectory=${primaryPath}@%i
 Environment=NODE_ENV=production
 Environment=HOSTNAME=127.0.0.1
 # Instance number to port. A number not listed here does not start.
 Environment=${ports}
 Environment=PHIS_SITE_INSTANCE=%i
-${renderSystemdServiceCommon(site, settings)}# phis site drain --key ${site.key} --instance <n> leaves its file here; it goes when the instance stops.
+${renderSystemdServiceCommon(site, settings, options)}# phis site drain --key ${site.key} --instance <n> leaves its file here; it goes when the instance stops.
 RuntimeDirectory=${resolveSiteRuntimeDirectoryName(site.key)}@%i
 ExecStartPre=/usr/bin/test -n "\${PHIS_SITE_PORT_%i}"
 ExecStart=/usr/bin/env PORT=\${PHIS_SITE_PORT_%i} /usr/bin/node server.js

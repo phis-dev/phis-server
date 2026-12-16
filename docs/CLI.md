@@ -138,6 +138,14 @@ All paths are relative to the root.
 | `config/phis-email-test.json` | `email test`, the operator's "Send test email" | The last test email a target accepted: when, to whom, from which sender, which target, its answer and queue id. Read by `setup status`. Absent means none was sent. |
 | `addons/<scope>/<name>/<version>/addon.mjs` | `addon install|upgrade` | Installed Add-on artifacts. |
 
+Each of these is written through a temporary file and a rename, with a fixed mode whoever writes it, and
+as root handed to the owner of the file it replaces (else of `config/`): `phis-runtime.json` `0600` (it
+holds the secrets), `phis-modules.json` and `phis-instance.json` `0644` (a Site's own account reads them
+for `update`), `phis-addons.json`, `phis-email-test.json` and `phis-proxy.json` `0640`. `phis-config.json`
+is the package's (a link to `/usr/share/phis/phis-config.json`) or the operator's own and stays `0644`: the
+commands on a Site's host read it. A file the CLI or the server cannot read is an error naming the file and
+the account; only a missing file counts as empty.
+
 The CLI writes `phis-runtime.json` through a temporary file and a rename. A running server caches the
 merged configuration for up to four hours; restart it after a CLI command that changes
 `phis-runtime.json` (`db bootstrap`, `install --email-from`, `operator add|passwd|enable|disable|del`, `site add|del` and `site
@@ -149,8 +157,8 @@ server keeps the old values for up to four hours.
 | Needs | Commands |
 | --- | --- |
 | An administrative database connection, passed in | `db bootstrap` — it creates what every row below already expects to exist |
-| Configuration files only | `config`, `operator`, `secret init-key`, `module list`, `module media sync|list|bind` and `module products sync|list` with `--path` (the Site's files and a running Core, no database), `addon list|check|install|upgrade|enable|disable|remove|forget`, `site config set|add|del` (also read the Site row, so a database), `licenses check` |
-| `database.uri` (serving role) | `schema check|apply`, all `site` commands except `config set|add|del`, `init|reconcile|update`, `module add|del|sync|check` (`check` reads the taken product proposals), `module media sync|list|bind` and `module products sync|list` without `--path` (only to find the Site's directory), `addon reconcile|site|config|role|owner|storage|job`, `storage`, `secret set|check|list|del`, `auth`, `media check`, `page list|reset`, `translations usage|status|export|import`, `maintain`, `payment profile`, `tax`, `instance` |
+| Configuration files only | `config`, `operator`, `secret init-key`, `reconcile` and `update` (the Site's key and the configuration give its paths; `update --as` also `api.internalToken`), `site static|actions-key|drain|undrain`, `module list`, `module media sync|list|bind` and `module products sync|list` with `--path` (the Site's files and a running Core, no database), `addon list|check|install|upgrade|enable|disable|remove|forget`, `site config set|add|del` (also read the Site row, so a database), `licenses check` |
+| `database.uri` (serving role) | `schema check|apply`, all `site` commands except `config set|add|del`, `static`, `actions-key`, `drain|undrain` and `credential generate`, `init`, `module add|del|sync|check` (`check` reads the taken product proposals), `module media sync|list|bind` and `module products sync|list` without `--path` (only to find the Site's directory), `addon reconcile|site|config|role|owner|storage|job`, `storage`, `secret set|check|list|del`, `auth`, `media check`, `page list|reset`, `translations usage|status|export|import`, `maintain`, `payment profile`, `tax`, `instance` |
 | `database.migrationUri` (migration role) | `schema drop --force`, `addon migrate`, `addon purge` |
 | `secrets.encryptionKey` | `secret set|check`, `auth import-secrets`, `storage` commands that reach a Provider credential, `addon purge` and `addon storage --sweep|--recount` on a Site with an external store, `payment profile probe|enable`, `tax profile probe|enable`, `tax sources add|probe|sync` and `tax rates import` of an Add-on that needs credentials, and `maintain --task payments` (they reach the Provider's credential) |
 | `api.internalToken` (the operator's token; route class `operator`) | `addon job`, `addon command`, `mail drain`, `media import`, `site export|import|member add|role set`, `area`, `theme use` (running server), and `module products sync|update --as` (taking a proposal as a member). Never copied into a Site, and refused by every route of a Site's own |
@@ -167,7 +175,7 @@ marked *(site)* is one a Site's own administrator may run through a later Site C
 the operator's. `phis <command> --help` prints the command's usage, its host and its flags.
 
 <!-- commands-by-host:start -->
-**core** (186): `config`, `config paths`, `config validate`, `config init-keys`, `setup enable`, `setup disable`, `setup status`, `install`, `schema check`, `schema apply`, `schema drop`, `db drop`, `stage remove`, `db bootstrap`, `site list`, `site add`, `site set`, `site enable`, `site disable`, `site del`, `site locale add` (site), `site locale del` (site), `site member add` (site), `site role set` (site), `site export` (site), `site import` (site), `area show` (site), `area modules` (site), `area set` (site), `area revert` (site), `theme use` (site), `site admin` (site), `site user`, `user delete` (site), `site customer-numbers assign`, `site credential issue`, `site credential rotate`, `site credential revoke`, `site credential list`, `site credential add`, `site config set source`, `site config add`, `site config del`, `site config systemd`, `site config docker-compose`, `site config runtime`, `addon list`, `addon check`, `addon install`, `addon upgrade`, `addon migrate`, `addon enable`, `addon disable`, `addon reconcile`, `addon remove`, `addon purge`, `addon forget`, `addon site`, `addon config` (site), `grant show` (site), `grant set` (site), `grant remove` (site), `grant team` (site), `addon owner`, `addon storage`, `addon job`, `addon jobs`, `addon commands`, `addon command`, `addon users`, `mail drain`, `email test`, `storage list`, `storage add`, `storage set`, `storage use`, `storage disable`, `storage enable`, `storage del`, `storage cors`, `storage probe`, `cdn attach`, `cdn detach`, `cdn publish`, `cdn list`, `cdn withdraw`, `cdn check`, `cdn access`, `cdn grants`, `payment profile list`, `payment profile add`, `payment profile set`, `payment profile probe`, `payment profile enable`, `payment profile retire`, `product list` (site), `product show` (site), `product release`, `product lock`, `product unlock`, `product withdraw`, `product deliverer release`, `billing source list`, `billing source allow`, `billing source deny`, `billing series list`, `billing series preview`, `billing series add`, `billing series edit`, `billing series close`, `billing documents list`, `billing documents retry`, `tax profile list`, `tax profile add`, `tax profile set`, `tax profile probe`, `tax profile enable`, `tax profile disable`, `tax profile retire`, `tax profile grant`, `tax profile revoke`, `tax registrations list`, `tax registrations add`, `tax registrations end`, `tax rates list`, `tax rates propose`, `tax rates changes`, `tax rates confirm`, `tax rates reject`, `tax rates import`, `tax sources list`, `tax sources add`, `tax sources remove`, `tax sources order`, `tax sources probe`, `tax sources sync`, `tax sources schedule`, `tax journal`, `tax report`, `entitlement source list`, `entitlement source allow`, `entitlement source deny`, `entitlement list` (site), `entitlement grant` (site), `entitlement revoke` (site), `entitlement delivery` (site), `entitlement group-rule list` (site), `entitlement group-rule set` (site), `entitlement group-rule remove` (site), `secret init-key`, `secret set`, `secret check`, `secret list`, `secret del`, `secret export`, `secret rotate-key`, `secret reencrypt`, `secret drop-previous-keys`, `secret instance list`, `secret instance create`, `secret instance replace`, `secret instance withdraw`, `secret instance delete`, `secret instance grant`, `secret instance revoke`, `auth restore-preset` (site), `auth import-secrets`, `operator list`, `operator add`, `operator passwd`, `operator enable`, `operator disable`, `operator del`, `media check`, `media import` (site), `page list` (site), `page reset` (site), `translations usage`, `translations status` (site), `translations export` (site), `translations import` (site), `maintain`, `licenses check` (site), `instance list`, `instance drain`, `instance prune`
+**core** (187): `config`, `config paths`, `config validate`, `config init-keys`, `setup enable`, `setup disable`, `setup status`, `install`, `schema check`, `schema apply`, `schema drop`, `db drop`, `stage remove`, `db bootstrap`, `site list`, `site add`, `site set`, `site enable`, `site disable`, `site del`, `site locale add` (site), `site locale del` (site), `site member add` (site), `site role set` (site), `site export` (site), `site import` (site), `area show` (site), `area modules` (site), `area set` (site), `area revert` (site), `theme use` (site), `site admin` (site), `site user`, `user delete` (site), `site customer-numbers assign`, `site credential issue`, `site credential rotate`, `site credential revoke`, `site credential list`, `site credential add`, `site config set source`, `site config set user`, `site config add`, `site config del`, `site config systemd`, `site config docker-compose`, `site config runtime`, `addon list`, `addon check`, `addon install`, `addon upgrade`, `addon migrate`, `addon enable`, `addon disable`, `addon reconcile`, `addon remove`, `addon purge`, `addon forget`, `addon site`, `addon config` (site), `grant show` (site), `grant set` (site), `grant remove` (site), `grant team` (site), `addon owner`, `addon storage`, `addon job`, `addon jobs`, `addon commands`, `addon command`, `addon users`, `mail drain`, `email test`, `storage list`, `storage add`, `storage set`, `storage use`, `storage disable`, `storage enable`, `storage del`, `storage cors`, `storage probe`, `cdn attach`, `cdn detach`, `cdn publish`, `cdn list`, `cdn withdraw`, `cdn check`, `cdn access`, `cdn grants`, `payment profile list`, `payment profile add`, `payment profile set`, `payment profile probe`, `payment profile enable`, `payment profile retire`, `product list` (site), `product show` (site), `product release`, `product lock`, `product unlock`, `product withdraw`, `product deliverer release`, `billing source list`, `billing source allow`, `billing source deny`, `billing series list`, `billing series preview`, `billing series add`, `billing series edit`, `billing series close`, `billing documents list`, `billing documents retry`, `tax profile list`, `tax profile add`, `tax profile set`, `tax profile probe`, `tax profile enable`, `tax profile disable`, `tax profile retire`, `tax profile grant`, `tax profile revoke`, `tax registrations list`, `tax registrations add`, `tax registrations end`, `tax rates list`, `tax rates propose`, `tax rates changes`, `tax rates confirm`, `tax rates reject`, `tax rates import`, `tax sources list`, `tax sources add`, `tax sources remove`, `tax sources order`, `tax sources probe`, `tax sources sync`, `tax sources schedule`, `tax journal`, `tax report`, `entitlement source list`, `entitlement source allow`, `entitlement source deny`, `entitlement list` (site), `entitlement grant` (site), `entitlement revoke` (site), `entitlement delivery` (site), `entitlement group-rule list` (site), `entitlement group-rule set` (site), `entitlement group-rule remove` (site), `secret init-key`, `secret set`, `secret check`, `secret list`, `secret del`, `secret export`, `secret rotate-key`, `secret reencrypt`, `secret drop-previous-keys`, `secret instance list`, `secret instance create`, `secret instance replace`, `secret instance withdraw`, `secret instance delete`, `secret instance grant`, `secret instance revoke`, `auth restore-preset` (site), `auth import-secrets`, `operator list`, `operator add`, `operator passwd`, `operator enable`, `operator disable`, `operator del`, `media check`, `media import` (site), `page list` (site), `page reset` (site), `translations usage`, `translations status` (site), `translations export` (site), `translations import` (site), `maintain`, `licenses check` (site), `instance list`, `instance drain`, `instance prune`
 
 **site** (18): `site check` (site), `site credential generate`, `site static sync`, `site static list`, `site actions-key rotate`, `site drain`, `site undrain`, `init` (site), `reconcile` (site), `update` (site), `module list` (site), `module add` (site), `module del` (site), `module sync` (site), `module check` (site), `module media sync` (site), `module media list` (site), `module media bind` (site)
 
@@ -687,9 +695,10 @@ and the operator's `api.internalToken` opens none of a Site's ([API.md](./API.md
 - `issue` makes a key and writes it into `--out`, a file that must not exist yet, mode `0600`, the key alone
   without a newline. Never standard output; `--json` prints `{ ok, action, site, credential, file, revoked }`
   with `credential` as `list` shows it, never the key. Core keeps only its SHA-256. The Site's unit loads
-  the file: `LoadCredential=phis-site-credential:<file>`; restart the Site. Run as root, the file is root's,
-  which is all systemd needs; the operator's CLI reads `config/phis-site-credential` in the Site's source
-  root for `phis update` and `phis site check`, so put it there for the Site's account.
+  the file: `LoadCredential=phis-site-credential:<file>`; restart the Site. Run as root, the file goes to
+  the owner of the directory it is written into (the Site's `config/`, so its account's, as after `init`);
+  `phis update` and `phis site check` read `config/phis-site-credential` in the Site's source root, so put
+  it there for the Site's account.
 - `rotate` issues the next key the same way. The previous keys stay active, so the Site keeps working until
   it restarts on the new one; then `revoke --id` them -- or pass `--revoke-previous` to revoke every other
   active key of the Site at once, for a Site that already runs on the new file.
@@ -846,6 +855,18 @@ The source path is also the default `--path` of `init`, `reconcile`, `update` an
 Writes `sites.overrides.<key>.source` in `phis-runtime.json`. All three flags together set it; none
 removes it. Used by `site config nginx --source` to proxy to a development server.
 
+#### `phis site config set user --key <site key> [--user <account>] [--group <group>]`
+
+Writes `sites.overrides.<key>.user` and `.group` in `phis-runtime.json`: the Linux account the Site's
+unit runs as, and its group. What is given is set and what is left out removed; neither flag removes both,
+and the unit runs as `phis` with that account's own group again, as every Site did before 0.15. A name is
+read strictly, here and wherever the unit is made: a lower-case letter or `_`, then lower-case letters,
+digits, `_` or `-`, at most 32; anything else, and `root`, is an error (`config validate` reports it too).
+Refused while the Site's `source` or `instances` override lies in `phis-runtime.json`, which the Site's
+own account cannot read (see [Running a Site as its own user](#running-a-site-as-its-own-user));
+`set source` and `add` refuse the same for a Site that has a `user`. `--json`: `{ ok, action:
+"site.config.set.user", key, user, group, account: { user, group } }`. Render the unit again afterwards.
+
 #### `phis site config add --key <site key> --instance-host <host> [--instance-port <port>] --instance-path <path>`
 
 Appends an instance to `sites.overrides.<key>.instances`. Once any instance is listed, the derived
@@ -931,12 +952,23 @@ configuration its `/_next/static/` answers 404 until `site static sync` adds it.
 nothing is installed, and the pool is commonly filled between writing the file and reloading the server.
 
 The copies the web servers send are written by `phis update` ([INSTALL.md](./INSTALL.md), steps 7 and 8).
-- `systemd`: a unit for one instance, running `/usr/bin/node server.js` as user `phis` in the
+- `systemd`: a unit for one instance, running `/usr/bin/node server.js` as `User=<account>` --
+  `sites.overrides.<key>.user`, else `phis` -- with `Group=<group>` where `sites.overrides.<key>.group` is
+  set ([`site config set user`](#phis-site-config-set-user---key-site-key---user-account---group-group)) in the
   instance path, with `NODE_ENV=production`, `HOSTNAME=127.0.0.1`, `PORT=<port>`, `Restart=always`,
   and a commented `Environment=PHIS_RENDER_CACHE_MB=128` (the per-process memory bound of the render
   cache), and `LoadCredential=phis-site-credential:<source path>/config/phis-site-credential`: the Site's
   key, which the Site reads from `$CREDENTIALS_DIRECTORY/phis-site-credential` and nowhere else
-  ([`site credential`](#phis-site-credential-issuerotaterevokelistgenerateadd)). `HOSTNAME` keeps the Site bound to loopback so only the proxy reaches it. Without
+  ([`site credential`](#phis-site-credential-issuerotaterevokelistgenerateadd)). `HOSTNAME` keeps the Site bound to loopback so only the proxy reaches it.
+  Both kinds of unit are hardened: `NoNewPrivileges=yes`, `PrivateTmp=yes`, and one
+  `InaccessiblePaths=-<path>` each for this stage's root (its `config/`, Add-ons and secrets), the
+  configured media root (`media.local.rootDir`) and every Local Storage Profile's `rootDir` -- read from
+  the configuration and the database, never written into the code; `-` lets the Site start while a
+  media root does not exist yet. The Site reads none of them: it reads `config/site-runtime.json`,
+  `release.json` and `.next/BUILD_ID` in the directory it runs in, its key from
+  `$CREDENTIALS_DIRECTORY` and the drain file from `$RUNTIME_DIRECTORY`. A Site whose source, instance or
+  static pool lies inside one of those directories is refused (move it out). The operator's Sites panel
+  shows the same unit. Without
   `--instance` the unit is for the primary instance and has `RuntimeDirectory=phis-site-<key>`, where
   [`site drain`](#phis-site-drainundrain---key-site-key---instance-n) leaves its file; `--instance <n>`
   picks the n-th (from 0) as `site config runtime` lists them, so a Site with several instances gets one
@@ -987,7 +1019,14 @@ files, a browser that loaded a page before the switch asks for them after it, an
   names files it lacks. Hosts without `flock(1)` (Windows) are refused.
 - Written by the Site's account, never root (refused): root writing in a tree that account owns follows
   the links it placed there, and leaves files that account can no longer prune. Run it as the owner of the
-  Site's source (`sudo -u phis phis site static sync ...`).
+  Site's source (`sudo -u phis phis site static sync ...`, or the Site's own account).
+- Modes are set, not taken from the umask or the release: directories `2750`, files `0640` (manifests and
+  `.lock` too), each file written afresh so it takes the group of the directory it is made in. The web
+  server reads the pool through that group, never through "other": make the pool's directory
+  `<Site account>:www-data` (`www-data` on Debian and Ubuntu) with `2750`, and the setgid bit hands
+  `www-data` to everything below it, without the Site's account being in that group. A pool directory
+  `update` makes itself gets the Site account's own group. A pool made before 0.15 keeps its modes until
+  the commands in [Running a Site as its own user](#running-a-site-as-its-own-user) set them.
 - `appDirectory` in a release's `release.json` is read strictly: `""`, or a relative path below the release
   without `.`, `..` or empty segments; anything else is an error.
 - Pruning keeps the newest `sites.staticPoolReleases` releases (default 3) and **every release an
@@ -1136,6 +1175,81 @@ sudo -u phis phis site static sync --key "$SITE"   # keeps the newest releases a
 
 A rollback is the same script with the previous release id: `site static sync --release` puts its files
 back where the pool has dropped them.
+
+### Running a Site as its own user
+
+A Site can run under a Linux account of its own instead of `phis` (0.15: one account per Site, which both
+builds and runs it). The account owns the Site's tree, builds it with `phis update` and runs it through
+its unit; it reads none of the Core's secrets, no other Site's files and no media. Rules:
+
+- **A Site's account is never in the group `phis`**, nor in `www-data`. The Core's `config/`, its
+  Add-ons and the media are `phis`'s and its group's; the web server reads the Site's static pool through
+  the pool directory's group.
+- **As the Site's account:** `phis update`, `phis reconcile` (no database: the Site's key and
+  `phis-config.json` give its paths), `phis site static sync|list`, `phis site actions-key rotate`,
+  `phis site drain|undrain`, `phis site credential generate`. They read `phis-runtime.json` only where
+  the account may, which a Site's own account may not; then they say so (`Note: ... is not this account's
+  to read`) and take the Site's settings from `phis-config.json` alone. Any other failure to read a
+  configuration file stops them.
+- **As the operator (root or `phis`):** everything with the database or the Core's files -- `phis init`
+  (registers the Site's key), `phis site config set|add|del|systemd|nginx|apache|caddy`, `phis site
+  credential issue|rotate|revoke|add`, `phis module add|del|sync|check` (they change `phis-modules.json`;
+  run as root they hand what they write in the Site's tree to its owner), `phis update --as` (it needs
+  `api.internalToken` and says so when it cannot read it), and the web server and the unit themselves.
+- **A Site with a `user` keeps its path overrides out of `phis-runtime.json`.** Its account cannot read
+  that file, so `sites.overrides.<key>.source` and `.instances` for it there are refused (by `site config
+  set user`, `set source`, `add`, `config validate` and by every command on the Site's host that can read
+  the file); put them under `sites.overrides.<key>` in `phis-config.json`, or use the derived paths.
+
+Steps, as root, for a Site `acme` (account `phis-acme`):
+
+```bash
+# 1. The account, with a home for its pnpm store and npm cache; no login shell, not in the group phis.
+adduser --system --group --home /var/lib/phis-sites/acme --shell /usr/sbin/nologin phis-acme
+
+# 2. The Site's tree is the account's: source, releases, build output, config/ with its key.
+install -d -o phis-acme -g phis-acme -m 0750 /srv/phis/sites/acme
+#    an existing Site: chown -R phis-acme:phis-acme /srv/phis/sites/acme
+#    phis init acme --api-base-url <core url>   (as root: every file it writes goes to phis-acme)
+
+# 3. The unit runs as the account.
+phis site config set user --key acme --user phis-acme --group phis-acme
+
+# 4. The static pool outside the Site's tree, read by the web server through its group.
+#    In phis-config.json: "sites": { "staticPoolPathRoot": "/srv/phis/static", ... }
+install -d -o root -g root -m 0755 /srv/phis/static
+install -d -o phis-acme -g www-data -m 2750 /srv/phis/static/acme
+#    The instance links stay under sites.instancePathRoot (/srv/phis/instances, root- or phis-owned);
+#    the operator switches them (ln -sfn) as before.
+
+# 5. The Site's key, written as the account (0600), and its digest registered with the Core.
+sudo -u phis-acme phis site credential generate --out /srv/phis/sites/acme/config/phis-site-credential
+phis site credential add --site acme --sha256 <digest printed above> --label "own user"
+#    (phis init does both itself; phis site credential issue --site acme --out <file>, run as root,
+#    writes a new key and hands the file to the owner of its directory.)
+
+# 6. Build as the account, then fill the pool before the web server reads from it.
+sudo -u phis-acme -H phis update acme
+sudo -u phis-acme -H phis site static sync --key acme
+
+# 7. The web server and the unit, rendered again.
+phis site config nginx --key acme --tls > /etc/nginx/sites-available/acme.conf   # alias <pool>/_next/static
+nginx -t && systemctl reload nginx
+phis site config systemd --key acme > /etc/systemd/system/phis-site-acme.service
+systemctl daemon-reload && systemctl restart phis-site-acme
+```
+
+The web server reaches the pool only through `/srv/phis/static` (`0755`) and the Site's directory there
+(group `www-data`, `2750`); a pool inside the Site's tree (`<source>/static-pool`, the default) is behind
+the Site's `0750` directories and answers 403. The web server never reads a release: everything but
+`/_next/static/` is proxied, so releases stay `0750`. Media is delivered by the Core alone; its files are
+`0640` and its directories `0750`, the service account's group (`phis`), which no Site's account is in.
+
+Not in 0.15, planned for 0.16: the Modules a Site was built with recorded in the database instead of
+`phis-modules.json` (H4); two accounts per Site, one that builds and owns the source and one that only runs
+it (H6), with `phis-site`, a Site CLI of its own; `phis-site check` on the Site's host (H8); a `current` link
+in the Site's own tree instead of the instance link under `/srv/phis/instances` (H12); and
+`sites.overrides` out of `phis-runtime.json`, so a Site's account reads its own settings.
 
 ## area and theme
 
@@ -1296,6 +1410,12 @@ Product synchronization errors after successful media import retain their existi
 can stop the update. Warnings are printed to stderr, including with `--json`.
 `update` does not raise dependency versions; change them in the Site first (e.g. `npm install @phis/ui@<version>`),
 then run `update`.
+`reconcile` and `update` need no database: they take the Site from its key and the configuration (its source
+path, instance links and static pool), as `site static` does, so the Site's own account runs them
+([Running a Site as its own user](#running-a-site-as-its-own-user)); a key that is none is refused, one
+the Core does not know fails at the first Core request. `--as` is the operator's: it reads
+`api.internalToken` from `phis-runtime.json` before anything is built and stops with the file and the
+account named when it cannot.
 
 The release:
 

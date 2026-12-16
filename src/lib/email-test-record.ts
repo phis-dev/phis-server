@@ -6,7 +6,7 @@
  * server can both load it.
  */
 
-import { chownSync, existsSync, mkdirSync, readFileSync, renameSync, rmSync, statSync, writeFileSync } from "node:fs";
+import { chmodSync, chownSync, existsSync, mkdirSync, readFileSync, renameSync, rmSync, statSync, writeFileSync } from "node:fs";
 import path from "node:path";
 
 import type { PhiMailDeliveryReport } from "./email-transport.ts";
@@ -61,7 +61,8 @@ export function buildPhiEmailTestRecord(
 
 /**
  * Written as the runtime configuration is: a temporary file beside it, handed to the owner of `config/`
- * when root writes it, then renamed over the old one.
+ * when root writes it, then renamed over the old one. 0640 past the umask: the stage's account and its group
+ * read it, a Site's own account has no use for it (`PHI_STAGE_CONFIG_FILE_MODES` in config-core.ts).
  */
 export function writePhiEmailTestRecord(root: string, record: PhiEmailTestRecord) {
   const file = resolvePhiEmailTestRecordPath(root);
@@ -69,7 +70,8 @@ export function writePhiEmailTestRecord(root: string, record: PhiEmailTestRecord
   mkdirSync(directory, { recursive: true });
   const tempPath = `${file}.tmp`;
   rmSync(tempPath, { force: true });
-  writeFileSync(tempPath, `${JSON.stringify(record, null, 2)}\n`, { encoding: "utf-8", mode: 0o644 });
+  writeFileSync(tempPath, `${JSON.stringify(record, null, 2)}\n`, { encoding: "utf-8", mode: PHI_EMAIL_TEST_RECORD_MODE });
+  chmodSync(tempPath, PHI_EMAIL_TEST_RECORD_MODE);
   if (process.getuid?.() === 0) {
     const owner = statSync(directory);
     chownSync(tempPath, owner.uid, owner.gid);
@@ -77,6 +79,8 @@ export function writePhiEmailTestRecord(root: string, record: PhiEmailTestRecord
   renameSync(tempPath, file);
   return file;
 }
+
+const PHI_EMAIL_TEST_RECORD_MODE = 0o640;
 
 /** One line for `phis setup status` and the operator panel. */
 export function describePhiEmailTestRecord(record: PhiEmailTestRecord | null) {

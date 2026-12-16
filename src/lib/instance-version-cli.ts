@@ -1,5 +1,7 @@
-import { chownSync, existsSync, mkdirSync, readFileSync, statSync, writeFileSync } from "node:fs";
+import { existsSync, readFileSync } from "node:fs";
 import path from "node:path";
+
+import { writePhiStageConfigFileSync } from "./config-core.ts";
 
 /**
  * A phis CLI belongs to exactly one server instance. Running an older one against a newer
@@ -61,13 +63,9 @@ export function writePhiInstanceStamp(
 
   const stampPath = resolvePhiInstanceStampPath(root);
   try {
-    mkdirSync(path.dirname(stampPath), { recursive: true });
     const stamp: PhiInstanceStamp = { formatVersion: 1, phisVersion };
-    writeFileSync(stampPath, `${JSON.stringify(stamp, null, 2)}\n`, "utf8");
-    if (process.getuid?.() === 0) {
-      const owner = statSync(path.dirname(stampPath));
-      if (owner.uid !== 0) chownSync(stampPath, owner.uid, owner.gid);
-    }
+    // 0644: a Site's own account runs `phis update`, which reads the stamp like every command.
+    writePhiStageConfigFileSync(stampPath, `${JSON.stringify(stamp, null, 2)}\n`);
   } catch (error) {
     const cause = error instanceof Error ? error.message : String(error);
     warn(`Note: could not record phis ${phisVersion} in ${stampPath}: ${cause}`);

@@ -1,7 +1,7 @@
 import "server-only";
 
 import { createHash, randomUUID } from "node:crypto";
-import { copyFile, mkdir, open, readFile, readdir, rm, stat, writeFile } from "node:fs/promises";
+import { chmod, copyFile, mkdir, open, readFile, readdir, rm, stat, writeFile } from "node:fs/promises";
 import type { FileHandle } from "node:fs/promises";
 import path from "node:path";
 import { Readable, Transform } from "node:stream";
@@ -9,6 +9,7 @@ import { pipeline } from "node:stream/promises";
 
 import { PHIS_DEFAULT_MEDIA_ROOT } from "./config-core";
 import { readMergedPhiConfigSync } from "./config-files";
+import { PHI_MEDIA_DIRECTORY_MODE, PHI_MEDIA_FILE_MODE } from "./configured-directories";
 import { buildPhiMediaUploadStagingKeyPrefix } from "./media-storage-policies-core";
 import { resolvePhiSecret } from "./secrets/resolver";
 
@@ -216,6 +217,24 @@ export function buildPhisMediaUploadTempStorageKey(input: {
   return normalizeStorageKey(`${stagingPrefix}${token}/${nameStem}${ext}`);
 }
 
+/**
+ * The directory a Local object goes into, and the parents it lacks, 0750 each whatever the umask: the
+ * service account and its group read media, nobody else (`PHI_MEDIA_DIRECTORY_MODE`).
+ */
+async function makeLocalMediaDirectory(directory: string) {
+  const first = await mkdir(directory, { recursive: true, mode: PHI_MEDIA_DIRECTORY_MODE });
+  if (!first) return;
+  for (let current = directory; ; current = path.dirname(current)) {
+    await chmod(current, PHI_MEDIA_DIRECTORY_MODE);
+    if (current === first || path.dirname(current) === current) return;
+  }
+}
+
+/** A Local object's file or its metadata, 0640 whatever the umask or the mode of the file copied. */
+async function closeLocalMediaFile(file: string) {
+  await chmod(file, PHI_MEDIA_FILE_MODE);
+}
+
 export class PhisLocalMediaStorageAdapter implements PhisMediaStorageAdapter {
   constructor(private readonly config: PhisMediaStorageConfig) {}
 
@@ -246,10 +265,10 @@ export class PhisLocalMediaStorageAdapter implements PhisMediaStorageAdapter {
     const hash = createHash("sha256");
     let byteSize = 0;
 
-    await mkdir(path.dirname(filePath), { recursive: true });
+    await makeLocalMediaDirectory(path.dirname(filePath));
 
     const fileStream = await import("node:fs").then(({ createWriteStream }) =>
-      createWriteStream(filePath, { flags: "w" }),
+      createWriteStream(filePath, { flags: "w", mode: PHI_MEDIA_FILE_MODE }),
     );
 
     const hashingTransform = new Transform({
@@ -270,6 +289,8 @@ export class PhisLocalMediaStorageAdapter implements PhisMediaStorageAdapter {
       await rm(metaPath, { force: true }).catch(() => {});
       throw error;
     }
+    // An object written over keeps the mode of the file it replaced; `mode` above applies to a new one only.
+    await closeLocalMediaFile(filePath);
 
     const etag = hash.digest("hex");
     await writeFile(
@@ -285,8 +306,9 @@ export class PhisLocalMediaStorageAdapter implements PhisMediaStorageAdapter {
         null,
         2,
       ),
-      "utf-8",
+      { encoding: "utf-8", mode: PHI_MEDIA_FILE_MODE },
     );
+    await closeLocalMediaFile(metaPath);
 
     return {
       storageKey: normalizedStorageKey,
@@ -414,8 +436,9 @@ export class PhisLocalMediaStorageAdapter implements PhisMediaStorageAdapter {
     try {
       const existing = await this.headObject(input.sourceKey);
       if (!existing) return null;
-      await mkdir(path.dirname(target), { recursive: true });
+      await makeLocalMediaDirectory(path.dirname(target));
       await copyFile(source, target);
+      await closeLocalMediaFile(target);
       await writeFile(
         buildLocalMetaPath(target),
         JSON.stringify(
@@ -429,8 +452,9 @@ export class PhisLocalMediaStorageAdapter implements PhisMediaStorageAdapter {
           null,
           2,
         ),
-        "utf-8",
+        { encoding: "utf-8", mode: PHI_MEDIA_FILE_MODE },
       );
+      await closeLocalMediaFile(buildLocalMetaPath(target));
       return this.headObject(targetKey);
     } catch {
       return null;

@@ -1,8 +1,9 @@
 import { spawn } from "node:child_process";
 import { createHash, randomBytes } from "node:crypto";
-import { createReadStream } from "node:fs";
-import { copyFile, link, lstat, mkdir, readdir, readFile, readlink, realpath, rename, rmdir, stat, unlink, writeFile } from "node:fs/promises";
+import { chmodSync, createReadStream, createWriteStream, mkdirSync, statSync } from "node:fs";
+import { chmod, link, lstat, readdir, readFile, readlink, realpath, rename, rmdir, stat, unlink, writeFile } from "node:fs/promises";
 import path from "node:path";
+import { pipeline } from "node:stream/promises";
 
 /**
  * A Site's static pool: Next's build files (`.next/static`) of several releases side by side, so that
@@ -29,7 +30,16 @@ import path from "node:path";
  *
  * Two writers never meet: adding and pruning run under `flock` on `<pool>/.lock`
  * (`withSiteStaticPoolLock`), which a rollout script can take as well (`flock <pool>/.lock ...`).
+ *
+ * Modes are set, never left to the umask or copied from the release: directories 2750, files 0640. The web
+ * server reads the pool through its group, never through "other" -- the operator makes the pool's directory
+ * `<the Site's account>:www-data` 2750 (docs/CLI.md, "Running a Site as its own user"), and the setgid bit
+ * hands that group to everything made below it. The Site's account need not be in that group to make it so.
  */
+export const PHIS_STATIC_POOL_DIRECTORY_MODE = 0o2750;
+export const PHIS_STATIC_POOL_FILE_MODE = 0o640;
+/** The setgid bit of a mode (S_ISGID), which Node's typed constants do not name. */
+const SET_GROUP_ID = 0o2000;
 
 export const PHIS_STATIC_POOL_FILES = path.join("_next", "static");
 const MANIFESTS = "releases";
@@ -142,10 +152,32 @@ async function readRelease(releaseDirectory: string) {
   };
 }
 
+/**
+ * Makes `directory` and the parents it lacks, 2750 each. Under a umask of 027 for the call, so a directory
+ * below a setgid one keeps the setgid bit and the group it inherited: a chmod by an account outside that
+ * group (the Site's, outside www-data) would clear the bit. A directory that inherited none -- the pool's
+ * own, made here -- has this account's group, and the chmod that sets the bit keeps it.
+ */
+export function makeSiteStaticPoolDirectory(directory: string) {
+  const previous = process.umask(0o027);
+  let first: string | undefined;
+  try {
+    first = mkdirSync(directory, { recursive: true, mode: 0o750 });
+  } finally {
+    process.umask(previous);
+  }
+  if (!first) return;
+  for (let current = directory; ; current = path.dirname(current)) {
+    if ((statSync(current).mode & SET_GROUP_ID) === 0) chmodSync(current, PHIS_STATIC_POOL_DIRECTORY_MODE);
+    if (current === first || path.dirname(current) === current) return;
+  }
+}
+
 async function writeFileAtomic(file: string, content: string) {
-  await mkdir(path.dirname(file), { recursive: true });
+  makeSiteStaticPoolDirectory(path.dirname(file));
   const pending = `${file}.${process.pid}.${randomBytes(4).toString("hex")}.tmp`;
-  await writeFile(pending, content);
+  await writeFile(pending, content, { mode: PHIS_STATIC_POOL_FILE_MODE });
+  await chmod(pending, PHIS_STATIC_POOL_FILE_MODE);
   await rename(pending, file);
 }
 
@@ -155,9 +187,12 @@ async function writeFileAtomic(file: string, content: string) {
  * a file that appeared all the same is accepted only with the same bytes.
  */
 export async function placeSiteStaticPoolFile(source: string, target: string, sha256: string, relative: string) {
-  await mkdir(path.dirname(target), { recursive: true });
+  makeSiteStaticPoolDirectory(path.dirname(target));
   const pending = `${target}.${process.pid}.${randomBytes(4).toString("hex")}.tmp`;
-  await copyFile(source, pending);
+  // Written afresh rather than with copyFile, which gives the copy the release file's group and mode: a new
+  // file takes the group of the setgid directory it is made in, the web server's.
+  await pipeline(createReadStream(source), createWriteStream(pending, { flags: "wx", mode: PHIS_STATIC_POOL_FILE_MODE }));
+  await chmod(pending, PHIS_STATIC_POOL_FILE_MODE);
   try {
     await link(pending, target);
   } catch (error) {
@@ -211,8 +246,11 @@ export async function withSiteStaticPoolLock<T>(pool: string, work: () => Promis
     throw new Error("The static pool is locked with flock(1), which Windows does not have; build and serve the Site on Linux.");
   }
   assertSiteStaticPoolWriter(pool);
-  await mkdir(pool, { recursive: true });
+  makeSiteStaticPoolDirectory(pool);
   const lockFile = path.join(pool, PHIS_STATIC_POOL_LOCK_FILE);
+  // Made here rather than by flock, which would leave it to the umask.
+  await writeFile(lockFile, "", { flag: "a", mode: PHIS_STATIC_POOL_FILE_MODE });
+  await chmod(lockFile, PHIS_STATIC_POOL_FILE_MODE);
   const holder = spawn(
     "flock",
     // The shell named, not flock's -c: that takes $SHELL, which the service account's nologin is.

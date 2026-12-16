@@ -1,4 +1,4 @@
-import { existsSync, mkdirSync, readFileSync, renameSync, writeFileSync } from "node:fs";
+import { chownSync, existsSync, mkdirSync, readFileSync, renameSync, statSync, writeFileSync } from "node:fs";
 import path from "node:path";
 
 import type { PhisModulePackageEntry } from "@phis/contracts/catalog";
@@ -9,6 +9,7 @@ import {
   siteModulePackageDeclaresFonts,
 } from "./module-package.mts";
 
+import { writePhiStageConfigFileSync } from "../lib/config-core.ts";
 import {
   siteModuleDesiredStatePath,
   type PhiSiteModuleEntry,
@@ -39,15 +40,38 @@ export function siteModuleClientProjectionFile(area: PhiCmsAreaKey) {
   return `src/generated/site-modules-client-${area}.ts`;
 }
 
-function writeAtomic(filePath: string, content: string) {
-  mkdirSync(path.dirname(filePath), { recursive: true });
+/**
+ * A file in a Site's tree. As root it goes to the owner of the file it replaces, else of the Site's root, and
+ * so do the directories made for it: a Site that runs as its own account builds in what `phis module`
+ * wrote there as root.
+ */
+function writeAtomic(filePath: string, content: string, siteRoot?: string) {
+  const owner = siteRoot !== undefined && process.getuid?.() === 0
+    ? statOrNull(filePath) ?? statOrNull(siteRoot)
+    : null;
+  const first = mkdirSync(path.dirname(filePath), { recursive: true });
+  if (owner && first) {
+    for (let current = path.dirname(filePath); ; current = path.dirname(current)) {
+      chownSync(current, owner.uid, owner.gid);
+      if (current === first || path.dirname(current) === current) break;
+    }
+  }
   const temporaryPath = `${filePath}.tmp`;
   writeFileSync(temporaryPath, content, "utf8");
+  if (owner) chownSync(temporaryPath, owner.uid, owner.gid);
   renameSync(temporaryPath, filePath);
 }
 
+function statOrNull(target: string) {
+  try {
+    return statSync(target);
+  } catch {
+    return null;
+  }
+}
+
 export function writeSiteModuleDesiredState(root: string, state: PhiSiteModuleDesiredState) {
-  writeAtomic(siteModuleDesiredStatePath(root), `${JSON.stringify(state, null, 2)}\n`);
+  writePhiStageConfigFileSync(siteModuleDesiredStatePath(root), `${JSON.stringify(state, null, 2)}\n`);
 }
 
 /**
@@ -267,13 +291,13 @@ export function writeSiteModuleProjection(siteRoot: string, modules: readonly Ph
     buildSiteModuleProjection(modules, fontPackages, declarations);
   const clientFiles = PHI_CMS_AREA_KEYS.map((area) =>
     [siteModuleClientProjectionFile(area), clients[area]] as const);
-  writeAtomic(path.join(siteRoot, PROJECTION_SERVER), server);
+  writeAtomic(path.join(siteRoot, PROJECTION_SERVER), server, siteRoot);
   for (const [file, content] of clientFiles) {
-    writeAtomic(path.join(siteRoot, file), content);
+    writeAtomic(path.join(siteRoot, file), content, siteRoot);
   }
-  writeAtomic(path.join(siteRoot, PROJECTION_AUTHORING_CLIENT), authoringClient);
-  writeAtomic(path.join(siteRoot, PROJECTION_FONTS), fonts);
-  writeAtomic(path.join(siteRoot, PROJECTION_PACKAGES), packages);
+  writeAtomic(path.join(siteRoot, PROJECTION_AUTHORING_CLIENT), authoringClient, siteRoot);
+  writeAtomic(path.join(siteRoot, PROJECTION_FONTS), fonts, siteRoot);
+  writeAtomic(path.join(siteRoot, PROJECTION_PACKAGES), packages, siteRoot);
   return {
     files: [
       PROJECTION_SERVER,
@@ -309,7 +333,7 @@ export function addSiteModuleDependency(siteRoot: string, packageName: string, s
   manifest.dependencies = Object.fromEntries(
     Object.entries(dependencies).sort(([left], [right]) => left.localeCompare(right)),
   );
-  writeAtomic(file, `${JSON.stringify(manifest, null, 2)}\n`);
+  writeAtomic(file, `${JSON.stringify(manifest, null, 2)}\n`, siteRoot);
 }
 
 export function removeSiteModuleDependency(siteRoot: string, packageName: string) {
@@ -324,6 +348,6 @@ export function removeSiteModuleDependency(siteRoot: string, packageName: string
     return false;
   }
   delete manifest.dependencies[packageName];
-  writeAtomic(file, `${JSON.stringify(manifest, null, 2)}\n`);
+  writeAtomic(file, `${JSON.stringify(manifest, null, 2)}\n`, siteRoot);
   return true;
 }

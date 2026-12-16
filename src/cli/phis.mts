@@ -8,12 +8,16 @@ import { Pool } from "pg";
 import packageJson from "../../package.json" with { type: "json" };
 
 import {
+  describePhiSiteUserOverrideIssues,
   getDefaultPhiRoot,
   listPhiAddonEventsStallSiteKeys,
   loadConfigFileSync,
+  mergePhiConfigLayers,
   readMergedPhiConfigSync,
   readPhiNoticeResolvedRetentionDays,
   readPhiRuntimeConfigSync,
+  readPhiSiteHostConfigSync,
+  readPhiStaticConfigSync,
   resolvePhiSiteSourceLocale,
   resolvePhiConfigPaths,
   type PlatformSuperUser,
@@ -31,7 +35,10 @@ import {
   renderSiteConfig,
   resolveSiteInstances,
   resolveSiteLocalInstances,
+  resolveSiteServiceAccount,
   resolveSiteSource,
+  resolveSiteSourcePath,
+  resolveSiteUnitInaccessiblePaths,
   type SiteConfigTarget,
   type SiteDeploymentRecord,
   type SiteDeploymentSettings,
@@ -205,7 +212,7 @@ import {
 } from "./module-products.mts";
 import { listSiteModuleProductProposals, listSiteModuleProducts } from "../db/site-module-products.mts";
 import { PHIS_SITE_PACKAGE_PRODUCT_SUPPLIER } from "@phis/contracts/products";
-import { PhisCdnCheckObjectFlags, PhisAddonInstallationFlag, PhisAddonSecretFlag, PhisMediaStorageProbeFlag, PhisMediaStorageProvisionFlag } from "@phis/contracts/addon";
+import { PHI_LOCAL_MEDIA_STORAGE_PROVIDER_ID, PhisCdnCheckObjectFlags, PhisAddonInstallationFlag, PhisAddonSecretFlag, PhisMediaStorageProbeFlag, PhisMediaStorageProvisionFlag } from "@phis/contracts/addon";
 import { checkPhiDependencyLicenses } from "./licenses.mts";
 import { checkPhiMediaOwnership, findPhiMediaOrphanedLocalStaging } from "./media-check.mts";
 import { formatMediaImportReport, importMediaFiles, readMediaImportFiles, readMediaImportText } from "./media-import.mts";
@@ -345,6 +352,36 @@ function readCliMergedConfig() {
 
 function readCliRuntimeConfig() {
   return readPhiRuntimeConfigSync(configRoot);
+}
+
+/**
+ * The configuration of a command on a Site's host, which a Site's own account runs: without the runtime
+ * file where that account may not read it, and said so once -- on stderr with `--json`, so the JSON on
+ * stdout stays one document (`readPhiSiteHostConfigSync`).
+ */
+function readCliSiteHostConfig(json: boolean) {
+  const { config, runtimeRead } = readPhiSiteHostConfigSync(configRoot);
+  if (!runtimeRead) {
+    const message = `Note: ${resolvePhiConfigPaths(configRoot).runtime} is not this account's to read; `
+      + "the Site's settings come from phis-config.json alone.";
+    if (json) console.error(message);
+    else console.log(message);
+  }
+  return config;
+}
+
+/**
+ * A change to `sites.overrides.<key>` in `phis-runtime.json`, refused when the Site, running as its own
+ * account, would then depend on that file for its paths (`describePhiSiteUserOverrideIssues`). Only the
+ * Site changed is judged, so another Site's state never blocks the change that would fix this one.
+ */
+function writeCliSiteOverrides(runtimeConfig: ReturnType<typeof readCliRuntimeConfig>, siteKey: string) {
+  const issues = describePhiSiteUserOverrideIssues(
+    mergePhiConfigLayers(readPhiStaticConfigSync(configRoot), runtimeConfig),
+    runtimeConfig,
+  ).filter((issue) => issue.startsWith(`sites.overrides.${siteKey} `));
+  if (issues.length > 0) throw new Error(issues.join(" "));
+  writeCliRuntimeConfig(runtimeConfig);
 }
 
 function writeCliRuntimeConfig(config: Parameters<typeof writePhiRuntimeConfigSync>[0]) {
@@ -601,6 +638,8 @@ Usage:
   phis site credential add --site <site key> --sha256 <hex> [--label <text>]
                          Registers a key made elsewhere by its SHA-256; Core never sees the key.
   phis site config set source --key|-k <site key> [--source-host <host> --source-port <port> --source-path <path>]
+  phis site config set user --key|-k <site key> [--user <account>] [--group <group>]
+                         The Linux account (and group) the Site's unit runs as; none removes both: phis again.
   phis site config add --key|-k <site key> --instance-host <host> [--instance-port <port>] --instance-path <path>
   phis site config del --key|-k <site key> --instance-host <host>
   phis site config nginx --key|-k <site key> [--source] [--tls] [--instances <n>]
@@ -631,6 +670,7 @@ Usage:
                          (phis module products sync).
                          --path defaults to <sites.sourcePathRoot>/<site key>. Without --package-manager the
                          Site's own is used (packageManager field, else its lockfile; npm for a new Site).
+                         reconcile and update need no database: the Site's own account runs them.
 
   phis module list [--site <site key>]
   phis module add   --site <site key> --package <@scope/name> [--spec <version or workspace:*>] [--path <site source path>]
@@ -973,8 +1013,13 @@ async function validateConfig(json: boolean) {
   const configPaths = getConfigPaths();
   const staticResult = loadConfigFileSync(configPaths.static);
   const runtimeResult = loadConfigFileSync(configPaths.runtime);
-  const config = readCliMergedConfig();
-  const issues = [...validatePhiConfig(config), ...await describeUnknownStallSiteKeys(config)];
+  // What could be read, so a file that cannot be is reported beside the other issues rather than in their place.
+  const config = mergePhiConfigLayers(staticResult.config, runtimeResult.config);
+  const issues = [
+    ...validatePhiConfig(config),
+    ...describePhiSiteUserOverrideIssues(config, runtimeResult.config),
+    ...await describeUnknownStallSiteKeys(config),
+  ];
   const ok = !staticResult.error && !runtimeResult.error && issues.length === 0;
 
   if (json) {
@@ -1083,6 +1128,60 @@ function ensureOperatorSecretCommand(json: boolean) {
   );
 }
 
+/** An override that sets nothing any more, which goes rather than stay as `{}`. */
+function isEmptySiteOverride(override: NonNullable<NonNullable<ReturnType<typeof readCliRuntimeConfig>["sites"]>["overrides"]>[string]) {
+  return !override.sourceLocale && !override.source && !(override.instances && override.instances.length > 0)
+    && override.user === undefined && override.group === undefined;
+}
+
+/**
+ * `phis site config set user --key <site key> [--user <name>] [--group <name>]`: whom the Site's unit runs
+ * as, `sites.overrides.<key>.user` and `.group` in `phis-runtime.json`. What is given is set, what is not
+ * removed; neither flag removes both, and the unit runs as `phis` again. Read strictly
+ * (`resolveSiteServiceAccount`), and refused while the Site's `source` or `instances` lie in that file.
+ */
+async function setSiteServiceAccountOverride(flags: FlagMap, json: boolean) {
+  const siteKey = getRequiredFlag(flags, "key").toLowerCase();
+  await getSiteByKey(siteKey);
+  const user = getOptionalFlag(flags, "user");
+  const group = getOptionalFlag(flags, "group");
+
+  const runtimeConfig = readCliRuntimeConfig();
+  const nextSites = { ...(runtimeConfig.sites ?? {}) };
+  const nextOverrides = { ...(nextSites.overrides ?? {}) };
+  const nextOverride = { ...(nextOverrides[siteKey] ?? {}) };
+  if (user === undefined) delete nextOverride.user;
+  else nextOverride.user = user;
+  if (group === undefined) delete nextOverride.group;
+  else nextOverride.group = group;
+  // The same reading the unit makes: an invalid name never reaches the file.
+  const account = resolveSiteServiceAccount({ key: siteKey }, { overrides: { [siteKey]: nextOverride } });
+
+  if (isEmptySiteOverride(nextOverride)) delete nextOverrides[siteKey];
+  else nextOverrides[siteKey] = nextOverride;
+  nextSites.overrides = nextOverrides;
+  runtimeConfig.sites = nextSites;
+  writeCliSiteOverrides(runtimeConfig, siteKey);
+
+  if (json) {
+    printJson({
+      ok: true,
+      action: "site.config.set.user",
+      key: siteKey,
+      user: nextOverride.user ?? null,
+      group: nextOverride.group ?? null,
+      account,
+    });
+    return;
+  }
+  console.log(
+    user === undefined && group === undefined
+      ? `Removed the account override of ${siteKey}; its unit runs as ${account.user}.`
+      : `${siteKey}'s unit runs as ${account.user}${account.group ? `, group ${account.group}` : ""}. `
+        + `Render it again: phis site config systemd --key ${siteKey}.`,
+  );
+}
+
 async function setSiteSourceOverride(flags: FlagMap, json: boolean) {
   const siteKey = getRequiredFlag(flags, "key").toLowerCase();
   await getSiteByKey(siteKey);
@@ -1108,7 +1207,7 @@ async function setSiteSourceOverride(flags: FlagMap, json: boolean) {
   if (sourceFlagCount === 0) {
     delete nextOverride.source;
 
-    if (!nextOverride.sourceLocale && (!nextOverride.instances || nextOverride.instances.length === 0)) {
+    if (isEmptySiteOverride(nextOverride)) {
       delete nextOverrides[siteKey];
     } else {
       nextOverrides[siteKey] = nextOverride;
@@ -1116,7 +1215,7 @@ async function setSiteSourceOverride(flags: FlagMap, json: boolean) {
 
     nextSites.overrides = nextOverrides;
     runtimeConfig.sites = nextSites;
-    writeCliRuntimeConfig(runtimeConfig);
+    writeCliSiteOverrides(runtimeConfig, siteKey);
 
     if (json) {
       printJson({
@@ -1147,7 +1246,7 @@ async function setSiteSourceOverride(flags: FlagMap, json: boolean) {
   nextOverrides[siteKey] = nextOverride;
   nextSites.overrides = nextOverrides;
   runtimeConfig.sites = nextSites;
-  writeCliRuntimeConfig(runtimeConfig);
+  writeCliSiteOverrides(runtimeConfig, siteKey);
 
   if (json) {
     printJson({
@@ -1198,7 +1297,7 @@ async function addSiteInstance(flags: FlagMap, json: boolean) {
   nextOverrides[siteKey] = nextOverride;
   nextSites.overrides = nextOverrides;
   runtimeConfig.sites = nextSites;
-  writeCliRuntimeConfig(runtimeConfig);
+  writeCliSiteOverrides(runtimeConfig, siteKey);
 
   if (json) {
     printJson({
@@ -1240,7 +1339,7 @@ async function deleteSiteInstancesByHost(flags: FlagMap, json: boolean) {
     delete nextOverride.instances;
   }
 
-  if (!nextOverride.sourceLocale && !nextOverride.source && !nextOverride.instances) {
+  if (isEmptySiteOverride(nextOverride)) {
     delete nextOverrides[siteKey];
   } else {
     nextOverrides[siteKey] = nextOverride;
@@ -1248,7 +1347,7 @@ async function deleteSiteInstancesByHost(flags: FlagMap, json: boolean) {
 
   nextSites.overrides = nextOverrides;
   runtimeConfig.sites = nextSites;
-  writeCliRuntimeConfig(runtimeConfig);
+  writeCliSiteOverrides(runtimeConfig, siteKey);
 
   if (json) {
     printJson({
@@ -2861,6 +2960,34 @@ function printStageLeftovers(
   }
 }
 
+/** A site key as the commands on a Site's host take it, with no Site row to look it up in. */
+function readSiteHostKey(value: string) {
+  const siteKey = value.trim().toLowerCase();
+  if (!/^[a-z0-9][a-z0-9-]*$/u.test(siteKey)) throw new Error(`Not a site key: ${value}.`);
+  return siteKey;
+}
+
+/**
+ * `--as` takes a Module's product proposals as a member, which is the operator's: with `api.internalToken`
+ * from `phis-runtime.json`. A Site's own account cannot read that file, and is told so rather than
+ * handed on without the token.
+ */
+function readOperatorTokenForAs(command: string) {
+  let token: string | undefined;
+  try {
+    token = readCliRuntimeConfig().api?.internalToken?.trim() || undefined;
+  } catch (error) {
+    throw new Error(
+      `phis ${command} --as acts as a member, which is the operator's: it reads api.internalToken from `
+        + `${resolvePhiConfigPaths(configRoot).runtime}. ${(error as Error).message} `
+        + `Run it without --as as the Site's account, then phis module products sync --site <key> --as <member> as the operator.`,
+      { cause: error },
+    );
+  }
+  if (!token) throw new Error(`phis ${command} --as acts as a member, which is the operator's: it needs api.internalToken.`);
+  return token;
+}
+
 async function runSiteScaffoldCommand(
   mode: "init" | "reconcile" | "update",
   siteKeyInput: string | undefined,
@@ -2868,9 +2995,19 @@ async function runSiteScaffoldCommand(
   json: boolean,
 ) {
   if (!siteKeyInput?.trim()) throw new Error(`Missing site key for phis ${mode}.`);
-  const site = await getSiteByKey(siteKeyInput);
-  const mergedConfig = readCliMergedConfig();
-  const root = getOptionalFlag(flags, "path") ?? resolveSiteSource(site, mergedConfig.sites).path;
+  /*
+   * `init` registers the Site's key with the Core and writes its address, so it reads the Site's row and is
+   * the operator's. `reconcile` and `update` need of the Site its key alone, from which the configuration
+   * gives every path, the way `phis site static` takes it: no database, so a Site's own account runs them.
+   */
+  const siteRecord = mode === "init" ? await getSiteByKey(siteKeyInput) : null;
+  const site = siteRecord ?? { key: readSiteHostKey(siteKeyInput) };
+  const mergedConfig = mode === "init" ? readCliMergedConfig() : readCliSiteHostConfig(json);
+  const root = getOptionalFlag(flags, "path") ?? resolveSiteSourcePath(site, mergedConfig.sites);
+  // Before anything is built: `--as` needs the operator's token, which a Site's own account cannot read.
+  const operatorToken = mode === "update" && getOptionalFlag(flags, "as") !== undefined
+    ? readOperatorTokenForAs("update")
+    : undefined;
   // Before anything is written or built, what would otherwise stop the update after the build: root, no
   // flock(1), an instance link of the Site on this host that leads to no release.
   if (mode === "update") await checkPhisSiteStaticPoolBeforeBuild(site, mergedConfig.sites);
@@ -2879,9 +3016,9 @@ async function runSiteScaffoldCommand(
   const directoryProblems = mode === "init"
     ? describePhiConfiguredDirectoryProblems(ensurePhiStageDirectories(configRoot))
     : [];
-  if (mode === "init") {
+  if (siteRecord) {
     const apiBaseUrl = readApiBaseUrlFlag(flags, "init");
-    runtime = { publicBaseUrl: site.publicBaseUrl ?? `https://${site.hostname}`, apiBaseUrl };
+    runtime = { publicBaseUrl: siteRecord.publicBaseUrl ?? `https://${siteRecord.hostname}`, apiBaseUrl };
   }
   // The pins come from `@phis/ui`, never from this CLI: the newest of the Server's line and the versions it
   // states it was tested with, both from the registry at runtime (src/lib/site-versions.mts).
@@ -2905,11 +3042,11 @@ async function runSiteScaffoldCommand(
    * (0600, the Site's account, ignored by git), which the Site's unit loads as its credential
    * (`phis site config systemd`).
    */
-  const credential = mode === "init"
+  const credential = siteRecord
     ? await (async () => {
       const configDirectory = statSync(path.join(result.root, "config"));
       const issued = await issueSiteCredentialIntoFile(
-        site,
+        siteRecord,
         "phis init",
         path.join(result.root, PHIS_SITE_CREDENTIAL_FILE),
         { uid: configDirectory.uid, gid: configDirectory.gid },
@@ -2931,7 +3068,7 @@ async function runSiteScaffoldCommand(
     packageNames: (readSiteModuleDesiredState(configRoot).sites[site.key]?.modules ?? []).map((entry) => entry.packageName),
     manager,
     as: getOptionalFlag(flags, "as"),
-    operatorToken: readCliMergedConfig().api?.internalToken?.trim() || undefined,
+    operatorToken,
     serverActionsKey: serverActionsKey!.key,
     json,
   }) : null;
@@ -3010,6 +3147,24 @@ async function printSites(flags: FlagMap, json: boolean) {
   }
 }
 
+/**
+ * The Core's directories a Site's unit hides from the Site: this stage's root, the configured media root and
+ * every Local Storage Profile's (`resolveSiteUnitInaccessiblePaths`).
+ */
+async function readSiteUnitInaccessiblePaths(site: SiteDeploymentRecord, siteSettings: SiteDeploymentSettings | undefined) {
+  const { rows } = await getPool().query<{ root: string }>(
+    `SELECT DISTINCT btrim(config->>'rootDir') AS root FROM phis.media_storage_profiles
+      WHERE provider_id = $1 AND coalesce(btrim(config->>'rootDir'), '') <> ''`,
+    [PHI_LOCAL_MEDIA_STORAGE_PROVIDER_ID],
+  );
+  return resolveSiteUnitInaccessiblePaths({
+    site,
+    settings: siteSettings,
+    stageRoot: configRoot,
+    mediaRoots: [readCliMergedConfig().media?.local?.rootDir, ...rows.map((row) => row.root)],
+  });
+}
+
 async function printSiteConfig(targetInput: string, flags: FlagMap, json: boolean) {
   const target = targetInput.trim().toLowerCase() as SiteConfigTarget;
   const allowedTargets = new Set<SiteConfigTarget>([
@@ -3055,6 +3210,7 @@ async function printSiteConfig(targetInput: string, flags: FlagMap, json: boolea
     instanceIndex,
     instances,
     tls,
+    ...(target === "systemd" ? { inaccessiblePaths: await readSiteUnitInaccessiblePaths(site, siteSettings) } : {}),
   });
   if ((target === "nginx" || target === "apache" || target === "caddy") && !useSource) {
     await warnSiteStaticPoolGaps(site, siteSettings);
@@ -3431,7 +3587,16 @@ async function runSiteCredentialCommand(action: string | undefined, flags: FlagM
     return;
   }
   const revokePrevious = action === "rotate" && flags.get("revoke-previous") === true;
-  const { credential, file } = await issueSiteCredentialIntoFile(site, getOptionalFlag(flags, "label"), getRequiredFlag(flags, "out"));
+  const out = getRequiredFlag(flags, "out");
+  // As root, the key goes to the owner of the directory it lands in -- the Site's `config/`, its account's --
+  // so `phis update` as that account reads it, as after `phis init`.
+  const outDirectory = process.getuid?.() === 0 ? statSync(path.dirname(path.resolve(out))) : null;
+  const { credential, file } = await issueSiteCredentialIntoFile(
+    site,
+    getOptionalFlag(flags, "label"),
+    out,
+    outDirectory ? { uid: outDirectory.uid, gid: outDirectory.gid } : undefined,
+  );
   const revoked = revokePrevious
     ? await revokePhisSiteCredentialsWithDb(getPool(), { siteId: site.id, allBut: credential.id })
     : [];
@@ -4201,7 +4366,7 @@ async function main() {
     await runPhisSiteStaticCommand({
       action: remaining[0]?.trim().toLowerCase(),
       siteKey: getRequiredFlag(flags, "key"),
-      settings: readCliMergedConfig().sites,
+      settings: readCliSiteHostConfig(json).sites,
       releases: parsed.lists.get("release") ?? [],
       sourcePath: getOptionalFlag(flags, "path"),
       json,
@@ -4214,7 +4379,7 @@ async function main() {
     if (remaining[0]?.trim().toLowerCase() !== "rotate") throw new Error("Unsupported site actions-key command; use rotate.");
     rotatePhisSiteServerActionsKey({
       siteKey: getRequiredFlag(flags, "key"),
-      settings: readCliMergedConfig().sites,
+      settings: readCliSiteHostConfig(json).sites,
       sourcePath: getOptionalFlag(flags, "path"),
       json,
       printJson,
@@ -4255,6 +4420,10 @@ async function main() {
 
     if (target === "set") {
       const subject = remaining[1]?.trim().toLowerCase();
+      if (subject === "user") {
+        await setSiteServiceAccountOverride(flags, json);
+        return;
+      }
       if (subject !== "source") {
         throw new Error("Unsupported site config set target.");
       }

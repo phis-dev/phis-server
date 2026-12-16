@@ -14,6 +14,7 @@ import { OperatorSitesPanel } from "@/components/operator/operator-sites-panel";
 import { OperatorTranslationsPanel } from "@/components/operator/operator-translations-panel";
 import { getPhisConfigSync, isBootstrapEnabled } from "@/lib/config";
 import { listSites } from "@/db/sites";
+import { listLocalMediaStorageRoots } from "@/db/media-storage-settings";
 import { trGlobalLabelSet } from "@/lib/landing-tr";
 import { getOperatorSession } from "@/lib/operator-auth";
 import {
@@ -143,9 +144,10 @@ export default async function OperatorPage({
 
   if (section === "sites") {
     const config = getPhisConfigSync();
-    const [sitesLabels, sites] = await Promise.all([
+    const [sitesLabels, sites, localMediaRoots] = await Promise.all([
       trGlobalLabelSet(OPERATOR_SITES_LABELS, WEB_UI_LABEL_CONTEXT),
       listSites(),
+      listLocalMediaStorageRoots(),
     ]);
 
     return (
@@ -156,6 +158,10 @@ export default async function OperatorPage({
         webServer={resolveStageWebServer()}
         allowedLocales={getConfiguredTranslationSupportedLocalesSync()}
         siteSettings={config.sites ?? {}}
+        coreDirectories={{
+          stageRoot: getDefaultServerPhiRoot(),
+          mediaRoots: [config.media?.local?.rootDir, ...localMediaRoots],
+        }}
         error={siteError}
         initialAction={siteAction === "create" || siteAction === "settings" ? siteAction : null}
         initialSiteId={Number.isInteger(initialSiteId) ? initialSiteId : 0}

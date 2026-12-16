@@ -11,7 +11,7 @@ import {
 import type { SiteListRecord } from "@/db/sites";
 import type { OperationalMode } from "@/lib/operator-runtime";
 import type { PhiStageWebServer } from "@/lib/server-proxy-record";
-import type { SiteDeploymentSettings } from "@/lib/site-deployment-config";
+import type { SiteDeploymentSettings, SiteUnitCoreDirectories } from "@/lib/site-deployment-config";
 import { buildDeploymentBlocks } from "@/components/operator/deployment-blocks";
 import { Button } from "@/components/ui/button";
 import { ConfirmDialog } from "@/components/ui/confirm-dialog";
@@ -314,6 +314,7 @@ function DeploymentModal({
   mode,
   webServer,
   siteSettings,
+  coreDirectories,
   onClose,
 }: {
   site: SiteListRecord;
@@ -321,9 +322,10 @@ function DeploymentModal({
   mode: OperationalMode;
   webServer: PhiStageWebServer;
   siteSettings: SiteDeploymentSettings;
+  coreDirectories: SiteUnitCoreDirectories;
   onClose: () => void;
 }) {
-  const blocks = buildDeploymentBlocks(site, mode, labels, siteSettings, webServer);
+  const blocks = buildDeploymentBlocks(site, mode, labels, siteSettings, webServer, coreDirectories);
 
   return (
     <div className="ui_overlay" role="presentation" onClick={onClose}>
@@ -482,6 +484,7 @@ export function OperatorSitesPanel({
   webServer,
   allowedLocales,
   siteSettings,
+  coreDirectories,
   error,
   initialAction,
   initialSiteId,
@@ -496,6 +499,8 @@ export function OperatorSitesPanel({
   webServer: PhiStageWebServer;
   allowedLocales: string[];
   siteSettings: SiteDeploymentSettings;
+  /** The Core's directories a Site's unit hides from the Site (the stage root, the Local media roots). */
+  coreDirectories: SiteUnitCoreDirectories;
   error: string | null;
   initialAction: "create" | "settings" | null;
   initialSiteId: number;
@@ -664,6 +669,7 @@ export function OperatorSitesPanel({
           mode={mode}
           webServer={webServer}
           siteSettings={siteSettings}
+          coreDirectories={coreDirectories}
           onClose={() => setDeploymentSiteId(null)}
         />
       ) : null}

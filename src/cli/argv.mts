@@ -116,6 +116,7 @@ export const PHIS_COMMAND_FLAGS: Record<string, FlagSpec> = {
   "site credential generate": { out: S },
   "site credential add": { site: S, sha256: S, label: S },
   "site config set source": { key: S, "source-host": S, "source-port": S, "source-path": S },
+  "site config set user": { key: S, user: S, group: S },
   "site config add": { key: S, "instance-host": S, "instance-port": S, "instance-path": S },
   "site config del": { key: S, "instance-host": S },
   "site config nginx": { key: S, source: B, tls: B, instances: S },
@@ -132,7 +133,7 @@ export const PHIS_COMMAND_FLAGS: Record<string, FlagSpec> = {
 
   "init": { path: S, "package-manager": S, "api-base-url": S, install: B },
   "reconcile": { path: S, "package-manager": S, install: B },
-  "update": { path: S, "package-manager": S },
+  "update": { path: S, "package-manager": S, as: S },
 
   "module list": { site: S },
   "module add": { site: S, package: S, spec: S, path: S },

@@ -1,13 +1,20 @@
-import { chmodSync, chownSync, mkdtempSync, rmSync, statSync, writeFileSync } from "node:fs";
+import { chmodSync, chownSync, mkdtempSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
 
 import {
   DEFAULT_CONFIG,
+  describePhiSiteUserOverrideIssues,
+  mergePhiConfigLayers,
+  PHI_STAGE_CONFIG_FILE_MODES,
+  readConfigFileSync,
+  readMergedPhiConfigSync,
   readPhiNoticeResolvedRetentionDays,
+  readPhiSiteHostConfigSync,
   validatePhiConfig,
   writePhiRuntimeConfigSync,
+  writePhiStageConfigFileSync,
   type PhisConfig,
 } from "./config-core";
 import { resolveSiteStaticPoolReleases } from "./site-deployment-config";
@@ -101,5 +108,113 @@ describe("sites.staticPoolReleases", () => {
       expect(validatePhiConfig(config).some((issue) => issue.startsWith("sites.staticPoolReleases"))).toBe(true);
     }
     expect(validatePhiConfig({ sites: { staticPoolPathRoot: " " } })).toEqual(["sites.staticPoolPathRoot must be a non-empty string."]);
+  });
+});
+
+describe("reading a configuration file (0.15, H3)", () => {
+  let root: string;
+  let paths: { root: string; static: string; runtime: string };
+  // Root reads every file, and Windows has no Unix modes: an unreadable file cannot be made there.
+  const unreadable = process.platform !== "win32" && process.getuid?.() !== 0;
+
+  beforeEach(() => {
+    root = mkdtempSync(path.join(tmpdir(), "phis-config-read-"));
+    paths = { root, static: path.join(root, "phis-config.json"), runtime: path.join(root, "phis-runtime.json") };
+  });
+
+  afterEach(() => {
+    rmSync(root, { recursive: true, force: true });
+  });
+
+  it("takes a missing file as an empty configuration, and nothing else", () => {
+    expect(readConfigFileSync(paths.runtime)).toEqual({});
+    writeFileSync(paths.runtime, "{ not json");
+    expect(() => readConfigFileSync(paths.runtime)).toThrow(/phis-runtime\.json is not valid JSON/u);
+    expect(() => readConfigFileSync(root)).toThrow(/Cannot read .* as /u);
+  });
+
+  it.runIf(unreadable)("names the file and the account when it may not read it, instead of the defaults", () => {
+    writeFileSync(paths.static, JSON.stringify({ sites: { sourcePathRoot: "/srv/elsewhere" } }));
+    writeFileSync(paths.runtime, JSON.stringify({ sites: { overrides: { shop: { source: { path: "/opt/shop" } } } } }));
+    chmodSync(paths.runtime, 0o000);
+    expect(() => readConfigFileSync(paths.runtime)).toThrow(/Cannot read .*phis-runtime\.json as .* \(EACCES\)/u);
+    expect(() => readMergedPhiConfigSync(paths)).toThrow(/EACCES/u);
+  });
+
+  it.runIf(unreadable)("lets a Site's host command go on without a runtime file this account may not read, and says so", () => {
+    writeFileSync(paths.static, JSON.stringify({ sites: { sourcePathRoot: "/srv/elsewhere", overrides: { shop: { source: { path: "/opt/shop" } } } } }));
+    writeFileSync(paths.runtime, JSON.stringify({ api: { internalToken: "operator" } }));
+    chmodSync(paths.runtime, 0o000);
+    const read = readPhiSiteHostConfigSync(paths);
+    expect(read.runtimeRead).toBe(false);
+    expect(read.config.sites?.sourcePathRoot).toBe("/srv/elsewhere");
+    expect(read.config.sites?.overrides?.shop?.source?.path).toBe("/opt/shop");
+    expect(read.config.api?.internalToken).toBeUndefined();
+    // Any other failure of the runtime file still stops it.
+    chmodSync(paths.runtime, 0o600);
+    writeFileSync(paths.runtime, "{");
+    expect(() => readPhiSiteHostConfigSync(paths)).toThrow(/not valid JSON/u);
+  });
+
+  it("refuses a Site with its own account whose paths lie in the runtime file", () => {
+    writeFileSync(paths.static, JSON.stringify({ sites: { overrides: { blog: { user: "phis-blog" } } } }));
+    writeFileSync(paths.runtime, JSON.stringify({
+      sites: {
+        overrides: {
+          shop: { user: "phis-shop", instances: [{ host: "localhost", path: "/srv/x" }] },
+          blog: { source: { host: "localhost", port: 3000, path: "/opt/blog" } },
+          other: { source: { path: "/opt/o" } },
+        },
+      },
+    }));
+    expect(() => readPhiSiteHostConfigSync(paths)).toThrow(
+      /sites\.overrides\.shop sets user, and its instances lie in phis-runtime\.json[\s\S]*sites\.overrides\.blog sets user, and its source/u,
+    );
+    const runtime = JSON.parse(String(readFileSync(paths.runtime))) as PhisConfig;
+    const merged = mergePhiConfigLayers(JSON.parse(String(readFileSync(paths.static))) as PhisConfig, runtime);
+    expect(describePhiSiteUserOverrideIssues(merged, runtime)).toHaveLength(2);
+    // The same overrides in phis-config.json, which every account reads, are what such a Site uses.
+    expect(describePhiSiteUserOverrideIssues(merged, {})).toEqual([]);
+  });
+
+  it("validates sites.overrides.<key>.user and .group", () => {
+    expect(validatePhiConfig({ sites: { overrides: { shop: { user: "phis-shop", group: "www-data" } } } })).toEqual([]);
+    expect(validatePhiConfig({ sites: { overrides: { shop: { user: "Phis Shop" } } } }))
+      .toContainEqual(expect.stringMatching(/^sites\.overrides\.shop\.user must be a Linux account name/u));
+    expect(validatePhiConfig({ sites: { overrides: { shop: { group: "root" } } } }))
+      .toContainEqual(expect.stringMatching(/^sites\.overrides\.shop\.group must not be root/u));
+  });
+});
+
+describe("the files of a stage's config/ (0.15, S4)", () => {
+  let root: string;
+
+  beforeEach(() => {
+    root = mkdtempSync(path.join(tmpdir(), "phis-stage-config-"));
+  });
+
+  afterEach(() => {
+    rmSync(root, { recursive: true, force: true });
+  });
+
+  it.runIf(process.platform !== "win32")("writes each with its fixed mode, whatever the umask and the mode it had", () => {
+    const previous = process.umask(0o000);
+    try {
+      for (const [name, mode] of Object.entries(PHI_STAGE_CONFIG_FILE_MODES)) {
+        const file = path.join(root, "config", name);
+        writePhiStageConfigFileSync(file, "{}\n");
+        expect(statSync(file).mode & 0o7777).toBe(mode);
+        chmodSync(file, 0o666);
+        writePhiStageConfigFileSync(file, "{ }\n");
+        expect(statSync(file).mode & 0o7777).toBe(mode);
+        expect(String(readFileSync(file))).toBe("{ }\n");
+      }
+    } finally {
+      process.umask(previous);
+    }
+    expect(PHI_STAGE_CONFIG_FILE_MODES["phis-runtime.json"]).toBe(0o600);
+    expect(PHI_STAGE_CONFIG_FILE_MODES["phis-modules.json"]).toBe(0o644);
+    expect(PHI_STAGE_CONFIG_FILE_MODES["phis-addons.json"]).toBe(0o640);
+    expect(() => writePhiStageConfigFileSync(path.join(root, "config", "other.json"), "{}")).toThrow(/no stage configuration file/u);
   });
 });

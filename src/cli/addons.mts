@@ -38,6 +38,7 @@ import {
   phisAddonUnindexedSearches,
 } from "../lib/addons/query-descriptor.ts";
 import { ensurePhisAddonSiteGroups } from "../db/server-addon-groups.mts";
+import { writePhiStageConfigFileSync } from "../lib/config-core.ts";
 import { listPhisServerInstances } from "../db/server-instances.mts";
 import { computePhisAddonBuildDigest } from "../lib/addons/build-digest.ts";
 import {
@@ -101,12 +102,6 @@ function getAddonPaths(root: string) {
 
 function digestArtifact(bytes: Buffer) {
   return createHash("sha256").update(bytes).digest("hex");
-}
-
-function writeAtomic(filePath: string, content: string) {
-  const temporaryPath = `${filePath}.tmp`;
-  writeFileSync(temporaryPath, content, "utf8");
-  renameSync(temporaryPath, filePath);
 }
 
 /**
@@ -225,10 +220,7 @@ function writeAddonDesiredState(root: string, state: PhisAddonDesiredState) {
       left.addonId.localeCompare(right.addonId),
     ),
   };
-  writeAtomic(
-    getAddonPaths(root).desiredState,
-    `${JSON.stringify(sorted, null, 2)}\n`,
-  );
+  writePhiStageConfigFileSync(getAddonPaths(root).desiredState, `${JSON.stringify(sorted, null, 2)}\n`);
 }
 
 /**
@@ -763,7 +755,7 @@ export function forgetAddon(root: string, flags: FlagMap) {
   if (remaining.length === addons.length) {
     throw new Error(`Add-on ${addonId} is not in the desired state.`);
   }
-  writeAtomic(desiredState, `${JSON.stringify({ formatVersion: 1, addons: remaining }, null, 2)}\n`);
+  writePhiStageConfigFileSync(desiredState, `${JSON.stringify({ formatVersion: 1, addons: remaining }, null, 2)}\n`);
   return {
     ok: true,
     action: "addon.forget",

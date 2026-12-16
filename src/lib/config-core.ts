@@ -1,4 +1,5 @@
-import { chownSync, readFileSync, renameSync, rmSync, statSync, writeFileSync } from "node:fs";
+import { chmodSync, chownSync, mkdirSync, readFileSync, renameSync, rmSync, statSync, writeFileSync } from "node:fs";
+import { userInfo } from "node:os";
 import path from "node:path";
 
 import { PHIS_ADDON_EVENTS_STALL_MINUTES_MAX, PHIS_ADDON_EVENTS_STALL_MINUTES_MIN } from "@phis/contracts/addon";
@@ -10,7 +11,7 @@ import {
   PHIS_DEFAULT_SITE_SOURCE_ROOT,
   PHIS_DEFAULT_STAGES_ROOT,
 } from "./host-layout.ts";
-import { resolveSiteStaticPoolReleases } from "./site-deployment-config.ts";
+import { resolveSiteServiceAccount, resolveSiteStaticPoolReleases } from "./site-deployment-config.ts";
 
 export const PHIS_ROOT_ENV = "PHIS_ROOT";
 /**
@@ -47,6 +48,12 @@ export type PhiSiteOverrideConfig = {
   sourceLocale?: string;
   source?: PhiSiteLocationConfig;
   instances?: PhiSiteLocationConfig[];
+  /**
+   * The Linux account the Site's unit runs as (`phis site config systemd`), `phis` when unset; `group` its
+   * group, the account's own when unset. `phis site config set user` writes both.
+   */
+  user?: string;
+  group?: string;
 };
 
 export type PhiSitesConfig = {
@@ -365,8 +372,41 @@ export function loadConfigFileSync(configPath: string): ConfigFileLoadResult {
   }
 }
 
+/** Who this process runs as, for a message: the account name, else the uid. */
+function describeCurrentAccount() {
+  try {
+    return userInfo().username;
+  } catch {
+    return `uid ${process.getuid?.() ?? "unknown"}`;
+  }
+}
+
+/**
+ * A configuration file, read strictly: a missing file is an empty configuration, every other failure an
+ * error that names the file and the account. An unreadable file read as empty would hand the caller the
+ * defaults in its place -- a Site's own account reading the stage's runtime file got the default Site
+ * paths, and a prune of its static pool could then miss the release an instance runs -- and a writer that
+ * reads, changes and writes the runtime file would write it back without what it could not read.
+ */
 export function readConfigFileSync(configPath: string): PhisConfig {
-  return loadConfigFileSync(configPath).config;
+  let raw: string;
+  try {
+    raw = readFileSync(configPath, "utf-8");
+  } catch (error) {
+    const code = (error as NodeJS.ErrnoException).code;
+    if (code === "ENOENT") return {};
+    throw new Error(
+      code === "EACCES" || code === "EPERM"
+        ? `Cannot read ${configPath} as ${describeCurrentAccount()} (${code}). Run this as an account that may read it.`
+        : `Cannot read ${configPath} as ${describeCurrentAccount()}: ${(error as Error).message}`,
+      { cause: error },
+    );
+  }
+  try {
+    return JSON.parse(raw) as PhisConfig;
+  } catch (error) {
+    throw new Error(`${configPath} is not valid JSON: ${(error as Error).message}`, { cause: error });
+  }
 }
 
 export function mergeConfig(base: PhisConfig, override: PhisConfig): PhisConfig {
@@ -493,11 +533,67 @@ export function readPhiRuntimeConfigSync(configPaths: PhiConfigPaths) {
   return readConfigFileSync(configPaths.runtime);
 }
 
+/** The defaults, then the static file, then the runtime file over both. */
+export function mergePhiConfigLayers(staticConfig: PhisConfig, runtimeConfig: PhisConfig) {
+  return mergeConfig(mergeConfig(DEFAULT_CONFIG, staticConfig), runtimeConfig);
+}
+
 export function readMergedPhiConfigSync(configPaths: PhiConfigPaths) {
-  return mergeConfig(
-    mergeConfig(DEFAULT_CONFIG, readPhiStaticConfigSync(configPaths)),
-    readPhiRuntimeConfigSync(configPaths),
-  );
+  return mergePhiConfigLayers(readPhiStaticConfigSync(configPaths), readPhiRuntimeConfigSync(configPaths));
+}
+
+export type PhiSiteHostConfig = {
+  config: PhisConfig;
+  /** False where this account may not read `phis-runtime.json`: a Site's own account, as it should be. */
+  runtimeRead: boolean;
+};
+
+/**
+ * The configuration the commands on a Site's host read (`phis update`, `phis reconcile`, `phis site static`,
+ * `phis site actions-key`, `phis site drain`): both files where this account may read them, as the operator
+ * and the stage's account may; `phis-config.json` alone where `phis-runtime.json` refuses it, which is a
+ * Site that runs as its own account (`sites.overrides.<key>.user`) -- the runtime file holds the database
+ * passwords and the operator's token and is never theirs to read.
+ *
+ * Not a fallback for a broken file: only EACCES and EPERM on the runtime file are taken as "not this
+ * account's", every other failure stops the command, and the caller says that the runtime file was not
+ * read. What a Site's own account would miss is kept out of that file: a Site with a `user` has no
+ * `source` or `instances` in `phis-runtime.json` (`describePhiSiteUserOverrideIssues`), so the paths it
+ * builds and prunes with are the ones its unit and web server are made from.
+ */
+export function readPhiSiteHostConfigSync(configPaths: PhiConfigPaths): PhiSiteHostConfig {
+  const staticConfig = readPhiStaticConfigSync(configPaths);
+  let runtimeConfig: PhisConfig;
+  try {
+    runtimeConfig = readPhiRuntimeConfigSync(configPaths);
+  } catch (error) {
+    const code = ((error as Error).cause as NodeJS.ErrnoException | undefined)?.code;
+    if (code !== "EACCES" && code !== "EPERM") throw error;
+    return { config: mergePhiConfigLayers(staticConfig, {}), runtimeRead: false };
+  }
+  const config = mergePhiConfigLayers(staticConfig, runtimeConfig);
+  const issues = describePhiSiteUserOverrideIssues(config, runtimeConfig);
+  if (issues.length > 0) throw new Error(issues.join(" "));
+  return { config, runtimeRead: true };
+}
+
+/**
+ * A Site that runs as its own account (`sites.overrides.<key>.user`) cannot read `phis-runtime.json`, so
+ * its paths must not depend on it: a `source` or `instances` override for it there is refused. The same
+ * override in `phis-config.json`, which every account reads, is what such a Site uses.
+ */
+export function describePhiSiteUserOverrideIssues(merged: PhisConfig, runtimeLayer: PhisConfig) {
+  const issues: string[] = [];
+  for (const [siteKey, override] of Object.entries(runtimeLayer.sites?.overrides ?? {})) {
+    if (!merged.sites?.overrides?.[siteKey]?.user) continue;
+    const paths = (["source", "instances"] as const).filter((field) => override?.[field] !== undefined);
+    if (paths.length === 0) continue;
+    issues.push(
+      `sites.overrides.${siteKey} sets user, and its ${paths.join(" and ")} lie in phis-runtime.json, which the Site's `
+        + `own account cannot read: move ${paths.join(" and ")} to sites.overrides.${siteKey} in phis-config.json.`,
+    );
+  }
+  return issues;
 }
 
 /**
@@ -523,6 +619,43 @@ export function writePhiRuntimeConfigSync(configPaths: PhiConfigPaths, config: P
     if (owner) chownSync(tempPath, owner.uid, owner.gid);
   }
   renameSync(tempPath, configPaths.runtime);
+}
+
+/**
+ * The modes of the files the Core keeps in a stage's `config/`, set on every write (S4, 0.15): secret 0600;
+ * not secret but read by a Site's own account on the Site's host 0644 (`phis update` reads the Modules,
+ * every command the version stamp, and `phis-config.json` is the package's or the operator's own, 0644);
+ * every other one 0640, the stage's account and its group.
+ */
+export const PHI_STAGE_CONFIG_FILE_MODES = {
+  "phis-runtime.json": 0o600,
+  "phis-modules.json": 0o644,
+  "phis-instance.json": 0o644,
+  "phis-addons.json": 0o640,
+  "phis-proxy.json": 0o640,
+  "phis-email-test.json": 0o640,
+} as const;
+
+/**
+ * A file of a stage's `config/`, written with its mode from `PHI_STAGE_CONFIG_FILE_MODES`: a temporary file
+ * beside it, chmod-ed past the umask, handed as root to the owner of the file it replaces or of `config/`,
+ * then renamed over the old one -- so the mode is the same whoever wrote it, and the stage's account can
+ * still rewrite what root wrote.
+ */
+export function writePhiStageConfigFileSync(file: string, content: string) {
+  const name = path.basename(file) as keyof typeof PHI_STAGE_CONFIG_FILE_MODES;
+  const mode = PHI_STAGE_CONFIG_FILE_MODES[name];
+  if (mode === undefined) throw new Error(`${file} is no stage configuration file with a known mode.`);
+  mkdirSync(path.dirname(file), { recursive: true });
+  const tempPath = `${file}.tmp`;
+  rmSync(tempPath, { force: true });
+  writeFileSync(tempPath, content, { encoding: "utf-8", mode });
+  chmodSync(tempPath, mode);
+  if (process.getuid?.() === 0) {
+    const owner = statOrNull(file) ?? statOrNull(path.dirname(file));
+    if (owner) chownSync(tempPath, owner.uid, owner.gid);
+  }
+  renameSync(tempPath, file);
 }
 
 function statOrNull(target: string) {
@@ -749,6 +882,11 @@ export function validatePhiConfig(config: PhisConfig) {
   }
 
   for (const [siteKey, override] of Object.entries(config.sites?.overrides ?? {})) {
+    try {
+      resolveSiteServiceAccount({ key: siteKey }, config.sites);
+    } catch (error) {
+      issues.push((error as Error).message);
+    }
     if (override.sourceLocale !== undefined &&
       (typeof override.sourceLocale !== "string" || !override.sourceLocale.trim())) {
       issues.push(`sites.overrides.${siteKey}.sourceLocale must be a non-empty string.`);

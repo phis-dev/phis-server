@@ -337,3 +337,16 @@ export async function readMediaStorageProfileKeys(siteId: number, profileIds: re
   );
   return new Map(rows.map((row) => [row.id, row.key]));
 }
+
+/**
+ * The directories every Local Storage Profile of every Site writes into (`config.rootDir`), once each: what a
+ * Site's unit hides from the Site's process beside the configured media root (`phis site config systemd`).
+ */
+export async function listLocalMediaStorageRoots(): Promise<string[]> {
+  const { rows } = await getPool().query<{ root: string }>(
+    `SELECT DISTINCT btrim(config->>'rootDir') AS root FROM phis.media_storage_profiles
+      WHERE provider_id = $1 AND coalesce(btrim(config->>'rootDir'), '') <> '' ORDER BY 1`,
+    [PHI_LOCAL_MEDIA_STORAGE_PROVIDER_ID],
+  );
+  return rows.map((row) => row.root);
+}

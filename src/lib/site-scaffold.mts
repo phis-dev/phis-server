@@ -603,14 +603,28 @@ const PHI_SITE_SECRET_FILES: readonly string[] = ["config/site-runtime.json"];
 type PhiFileOwner = { uid: number; gid: number };
 
 /**
+ * Makes `directory` and the parents it lacks; as root, hands every directory it made to `owner`, so a Site
+ * whose tree `phis init` or `phis reconcile` wrote as root is still its own account's to build in.
+ */
+async function mkdirOwned(directory: string, owner: PhiFileOwner | null | undefined) {
+  const first = await mkdir(directory, { recursive: true });
+  if (!first || !owner || process.getuid?.() !== 0) return;
+  for (let current = directory; ; current = path.dirname(current)) {
+    await chown(current, owner.uid, owner.gid);
+    if (current === first || path.dirname(current) === current) return;
+  }
+}
+
+/**
  * Writes by renaming a fresh file over the old one, so the old one's mode would be lost: a secret file
  * is created 0600 here rather than corrected afterwards, and a temp file an interrupted write left
  * behind is removed first, because `mode` applies only to a file the write creates. The rename hands the
- * file to whoever wrote it; a write as root gives it `owner` instead, so a Site running as its own account
- * can still read a file only its owner may.
+ * file to whoever wrote it; a write as root gives it `owner` instead -- every file the scaffold writes in a
+ * Site's tree, and the directories it makes for them -- so a Site running as its own account can read a
+ * file only its owner may, and change and build what `init` or `reconcile` wrote as root.
  */
 async function writeAtomic(target: string, content: string, options: { mode?: number; owner?: PhiFileOwner | null } = {}) {
-  await mkdir(path.dirname(target), { recursive: true });
+  await mkdirOwned(path.dirname(target), options.owner);
   const temporary = `${target}.phis-tmp-${process.pid}`;
   await rm(temporary, { force: true });
   await writeFile(temporary, content, { encoding: "utf8", ...(options.mode === undefined ? {} : { mode: options.mode }) });
@@ -802,7 +816,7 @@ export async function reconcilePhiSiteScaffold(root: string, context: PhiSiteSca
   }
   // Before the root is made: a root `init` creates as root says nothing about whom the Site runs as.
   const siteOwner = await nearestExistingOwner(resolvedRoot);
-  await mkdir(resolvedRoot, { recursive: true });
+  await mkdirOwned(resolvedRoot, siteOwner);
   const manager = await resolvePhiSitePackageManager(resolvedRoot, context.packageManager, mode);
   // Only a manager the operator named replaces another one's lockfile; a Site's own choice is never undone.
   if (context.packageManager) {
@@ -832,10 +846,12 @@ export async function reconcilePhiSiteScaffold(root: string, context: PhiSiteSca
       changes.push({ path: relativePath, action: "unchanged" });
       continue;
     }
+    // As root, every file goes to the Site's owner: the one it replaces had, else the Site's root's.
+    const owner = await readFileOwner(target) ?? siteOwner;
     if (PHI_SITE_SECRET_FILES.includes(relativePath)) {
-      await writeAtomic(target, desired, { mode: 0o600, owner: await readFileOwner(target) ?? siteOwner });
+      await writeAtomic(target, desired, { mode: 0o600, owner });
     } else {
-      await writeAtomic(target, desired);
+      await writeAtomic(target, desired, { owner });
     }
     changes.push({ path: relativePath, action: alreadyExists ? "repaired" : "created" });
   }
@@ -845,7 +861,8 @@ export async function reconcilePhiSiteScaffold(root: string, context: PhiSiteSca
     siteKey: context.siteKey,
     files: Object.fromEntries(Object.entries(files).map(([key, value]) => [key, hashContent(value)])),
   };
-  await writeAtomic(path.join(resolvedRoot, ".phis/scaffold-manifest.json"), `${JSON.stringify(manifest, null, 2)}\n`);
+  const manifestFile = path.join(resolvedRoot, ".phis/scaffold-manifest.json");
+  await writeAtomic(manifestFile, `${JSON.stringify(manifest, null, 2)}\n`, { owner: await readFileOwner(manifestFile) ?? siteOwner });
   return { version: PHI_SITE_SCAFFOLD_VERSION, root: resolvedRoot, packageManager: manager, changes } satisfies PhiSiteScaffoldResult;
 }
 

@@ -61,6 +61,7 @@ export const PHIS_COMMAND_HOSTS: Record<string, { host: PhisCommandHost; role: P
   "site credential generate": { host: "site", role: "operator" },
   "site credential add": { host: "core", role: "operator" },
   "site config set source": { host: "core", role: "operator" },
+  "site config set user": { host: "core", role: "operator" },
   "site config add": { host: "core", role: "operator" },
   "site config del": { host: "core", role: "operator" },
   "site config nginx": { host: "edge", role: "operator" },
