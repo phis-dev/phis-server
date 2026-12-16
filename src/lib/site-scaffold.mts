@@ -939,6 +939,29 @@ const SERVER_ACTIONS_KEY = "next-server-actions-key";
 const RELEASE_EXCLUDED_CONFIG = new Set([SITE_RUNTIME_CONFIG, PHIS_SITE_CREDENTIAL_NAME, SERVER_ACTIONS_KEY]);
 
 /**
+ * The version of `@phis/ui` the Site resolves: `node_modules/@phis/ui/package.json` in the Site's root or the
+ * nearest directory above it (a workspace hoists it). Missing or without a version is an error, never a guess.
+ */
+async function readResolvedPhiUiVersion(root: string): Promise<string> {
+  for (let directory = root; ; directory = path.dirname(directory)) {
+    const file = path.join(directory, "node_modules/@phis/ui/package.json");
+    let text: string;
+    try {
+      text = await readFile(file, "utf8");
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).code !== "ENOENT" && (error as NodeJS.ErrnoException).code !== "ENOTDIR") throw error;
+      if (path.dirname(directory) === directory) {
+        throw new Error(`@phis/ui is not installed for ${root}: no node_modules/@phis/ui/package.json in it or above. Run the package manager's install first.`);
+      }
+      continue;
+    }
+    const version = (JSON.parse(text) as { version?: unknown }).version;
+    if (typeof version !== "string" || !version) throw new Error(`${file} names no version.`);
+    return version;
+  }
+}
+
+/**
  * Copies the build into `.phis/releases/<release id>/`.
  *
  * The release holds no `config/site-runtime.json`, and never the Site's key. The runtime file is per
@@ -958,6 +981,7 @@ export async function buildPhiSiteReleaseArtifact(root: string): Promise<PhiSite
   const appDirectory = await findStandaloneAppDirectory(resolvedRoot, standaloneRoot);
   const buildId = (await readFile(path.join(resolvedRoot, ".next/BUILD_ID"), "utf8")).trim();
   if (!buildId) throw new Error("Production build did not emit a BUILD_ID.");
+  const uiVersion = await readResolvedPhiUiVersion(resolvedRoot);
   const packageText = await readFile(path.join(resolvedRoot, "package.json"), "utf8");
   const scaffoldText = await readFile(path.join(resolvedRoot, ".phis/scaffold-manifest.json"), "utf8");
   const releaseId = `${new Date().toISOString().replace(/[:.]/g, "-")}-${hashContent(`${buildId}\n${packageText}\n${scaffoldText}`).slice(0, 12)}`;
@@ -1004,6 +1028,7 @@ export async function buildPhiSiteReleaseArtifact(root: string): Promise<PhiSite
     releaseId,
     scaffoldVersion: PHI_SITE_SCAFFOLD_VERSION,
     buildId,
+    uiVersion,
     appDirectory,
     createdAt: new Date().toISOString(),
   }, null, 2)}\n`);

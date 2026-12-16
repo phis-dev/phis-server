@@ -536,6 +536,8 @@ describe("site scaffold", () => {
     const release = await buildPhiSiteReleaseArtifact(root);
 
     expect(release.appDirectory).toBe("");
+    // The resolved @phis/ui is in release.json: a release carries no @phis/ui/package.json to read it from.
+    expect(JSON.parse(await readFile(path.join(release.path, "release.json"), "utf8")).uiVersion).toBe("0.15.0");
     expect(await listFiles(release.path)).not.toContain("server-secret");
     expect(await listFiles(release.path)).not.toContain("actions-secret");
     const link = path.join(release.path, "config/site-runtime.json");
@@ -548,6 +550,15 @@ describe("site scaffold", () => {
     await access(path.join(release.path, ".next/static/chunks/main.js.gz"));
     // A link in the build stays relative, so the next build cannot pull a release out from under itself.
     expect(await readlink(path.join(release.path, "node_modules/next"))).toBe(".pnpm/next/node_modules/next");
+  });
+
+  it("refuses to build a release when @phis/ui is not installed", async () => {
+    const root = await scaffoldRoot();
+    await reconcilePhiSiteScaffold(root, context, "init");
+    await fakeStandaloneBuild(root, "");
+    await rm(path.join(root, "node_modules"), { recursive: true, force: true });
+
+    await expect(buildPhiSiteReleaseArtifact(root)).rejects.toThrow(/@phis\/ui is not installed/);
   });
 
   it.runIf(CAN_LINK_FILES)("finds server.js where Next nests it inside a workspace, and starts it from the release root", async () => {
@@ -630,6 +641,8 @@ async function fakeStandaloneBuild(root: string, appDirectory: string) {
   await mkdir(path.join(root, ".next/static/chunks"), { recursive: true });
   await writeFile(path.join(root, ".next/static/chunks/main.js"), "export const value = 1;\n".repeat(200), "utf8");
   await writeFile(path.join(root, ".next/BUILD_ID"), "build-1\n", "utf8");
+  await mkdir(path.join(root, "node_modules/@phis/ui"), { recursive: true });
+  await writeFile(path.join(root, "node_modules/@phis/ui/package.json"), '{"name":"@phis/ui","version":"0.15.0"}\n', "utf8");
 }
 
 /** Every regular file's content under a directory, without following links. */

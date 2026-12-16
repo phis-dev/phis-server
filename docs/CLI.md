@@ -1302,7 +1302,7 @@ The release:
   `config/site-runtime.json`. The standalone server changes into its own directory before it reads
   the file, so a release run where `update` built it reads the Site's current file. A release copied
   to another host needs that host's file at `<release>/config/site-runtime.json` (replace the link).
-- holds `release.json` (`releaseId`, `scaffoldVersion`, `buildId`, `appDirectory`, `createdAt`); a nested
+- holds `release.json` (`releaseId`, `scaffoldVersion`, `buildId`, `uiVersion`, `appDirectory`, `createdAt`; `uiVersion` is the `@phis/ui` version the Site resolved at build, read from `node_modules/@phis/ui/package.json` in the Site root or above, an error when there is none -- a release carries no `@phis/ui/package.json` of its own); a nested
   build also has it beside the nested `server.js`, as a relative link, where the Site reads its release
   for `/api/site/ready`.
 - leaves out the file `config/next-server-actions-key`, as it leaves out the transport key -- but not the
