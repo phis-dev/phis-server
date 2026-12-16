@@ -382,6 +382,18 @@ describe("GET /api/site/admin/users", () => {
     expect(listAdminUsersForSite).toHaveBeenCalledWith(7, expect.objectContaining({ search: "exa-0000041", customerNumberPrefix: "EXA" }));
   });
 
+  it("gives every listed row its customer number, null where the Site has no prefix", async () => {
+    vi.mocked(listAdminUsersForSite).mockResolvedValue(
+      { rows: [{ ...listRow(41) }, { ...listRow(42) }], total: 2, siteTotal: 2, page: 1, pageSize: 20 } as never,
+    );
+    expect((await (await GET(request("GET"))).json()).rows.map((row: { customerNumber: string | null }) => row.customerNumber))
+      .toEqual(["EXA-0000041", "EXA-0000042"]);
+
+    mocks.siteConfig.mockResolvedValue({ customerNumberPrefix: null });
+    expect((await (await GET(request("GET"))).json()).rows.map((row: { customerNumber: string | null }) => row.customerNumber))
+      .toEqual([null, null]);
+  });
+
   it("answers a user's record with the customer number, null where the Site has no prefix", async () => {
     mocks.getById.mockResolvedValue(account([7]));
     const response = await GET(request("GET", undefined, "?userId=41"));

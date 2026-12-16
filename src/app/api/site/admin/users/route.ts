@@ -178,7 +178,7 @@ async function readUserStanding(siteId: number, userId: number, personalCoreRole
  * listed) and the ladder's label as `GET /api/site/grants` names it (`?locale=` translates Core's). Filterable by
  * account type (on the effective roles), enabled state and `ladder` (with `minLevel` and/or `duties`: who
  * stands on that ladder at that effective level, their own grant or a Team's, and every enabled Admin); a `search` that is a
- * customer number of this Site (its prefix in any case, the hyphen optional, the digits) finds that one account by its id.
+ * customer number of this Site (its prefix in any case, the hyphen optional, the digits) finds that one account by its id. Every row carries `customerNumber` (derived from the Site's prefix and the id, null without a prefix, read once per request).
  * `?userId=` answers the one user, with `customerNumber` (the Site's prefix and the account id, null without a prefix,
  * read-only) and `standing` (`PhiUserStanding`: Core roles and ladders with their origins). `?historyUserId=` answers that user's login history on the Site (every session, revoked and expired ones too). The list and the history are open to a Site Maintainer as well, to read; `?userId=` is the Site Admin's.
  */
@@ -286,12 +286,13 @@ export async function GET(request: NextRequest) {
   const asked = readPhiGrantLocale(request);
   if (asked.error) return asked.error;
   const ladders = listPhiCountingLadders(await readAvailablePhisProviderIds(site.id));
+  const siteConfigPrefix = (await getSiteConfigBySiteId(site.id))?.customerNumberPrefix ?? null;
   const result = await listAdminUsersForSite(site.id, {
     ladders,
     ladder,
     // A search that is one of this Site's customer numbers finds that account by its id.
     search: normalize(searchParams.get("search")) || normalize(searchParams.get("q")),
-    customerNumberPrefix: (await getSiteConfigBySiteId(site.id))?.customerNumberPrefix ?? null,
+    customerNumberPrefix: siteConfigPrefix,
     accountType: parseAccountType(searchParams.get("accountType")),
     enabled: parseEnabledFilter(searchParams.get("enabled")),
     sortKey: normalize(searchParams.get("sortKey")),
@@ -302,10 +303,12 @@ export async function GET(request: NextRequest) {
   // Only the ladders the page shows a level on are named, so a page without any asks no translation.
   const shown = new Set(result.rows.flatMap((row) => row.levels.map((entry) => entry.ladder)));
   const labels = await translatePhiLadderLabels([...ladders.values()].filter((entry) => shown.has(entry.ladder)), asked.locale);
+  // The Site's prefix is read once for the whole request; each row's number is derived from it and its id.
   const rows = result.rows.map((row) => {
     return {
       id: row.id,
       name: row.displayName,
+      customerNumber: formatCustomerNumber(siteConfigPrefix, row.id),
       email: row.emailNormalized,
       accountType: row.accountType,
       enabled: row.enabled,
