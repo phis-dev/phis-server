@@ -21,7 +21,7 @@ import { readPhiGrantLocale, translatePhiLadderLabels } from "@/lib/grants-api";
 import { requireSiteAdminOnlyApiContext, requireSiteMaintainerApiContext } from "@/lib/guards/site-admin-api";
 import { PHI_BASE_ROLE_OPTIONS } from "@/lib/constants/phi-base-role-metadata";
 import { sendPhiPasswordSetupMail } from "@/lib/notifications/password-setup";
-import { addPhisSiteMember, PhisSiteMemberError, setPhisSiteMemberCoreRoles } from "@/lib/site-members";
+import { addPhisSiteMember, normalizePhisCoreRoleFlags, PhisSiteMemberError, setPhisSiteMemberCoreRoles } from "@/lib/site-members";
 import { logRuntimeEvent, normalizeLogThrowable } from "@/lib/log";
 import { hashPassword } from "@/lib/password";
 import { hasPhiFlag } from "@/lib/helpers/flags";
@@ -429,7 +429,9 @@ export async function PUT(request: NextRequest) {
     );
   const changePassword = normalizeBoolean(body.changePassword);
   const requestedEnabled = typeof body.enabled === "boolean" ? body.enabled : null;
-  const effectiveRoleFlags = isSelf ? (currentMembership?.coreRoleFlags ?? 0) : requestedRoleFlags;
+  // Staff is given by every other Core role: the bit is stored only where it stands alone.
+  const storedRoleFlags = normalizePhisCoreRoleFlags(requestedRoleFlags);
+  const effectiveRoleFlags = isSelf ? (currentMembership?.coreRoleFlags ?? 0) : storedRoleFlags;
 
   if (!requestedEmail || !requestedFirstName || !requestedLastName) {
     return NextResponse.json({ error: "Missing required fields." }, { status: 400 });
@@ -487,7 +489,7 @@ export async function PUT(request: NextRequest) {
             companyName: requestedCompanyName,
           }
         : null,
-      coreRoleFlags: isSelf ? null : requestedRoleFlags,
+      coreRoleFlags: isSelf ? null : storedRoleFlags,
       enabled: requestedEnabled !== null && requestedEnabled !== currentMembership?.enabled ? requestedEnabled : null,
       passwordReset: changePassword
         ? { newPasswordHash: target.passwordHash ? null : await hashPassword(randomBytes(32).toString("hex")) }

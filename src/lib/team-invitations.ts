@@ -234,10 +234,10 @@ export async function decidePhiTeamJoinRequest(input: {
         await upsertUserSiteMembership({
           userId: request.userId,
           siteId: input.siteId,
-          // An Admin holds every role already, Staff included: the bit would be a second role next to Admin.
-          coreRoleFlags: ((membership?.coreRoleFlags ?? 0) & PhiBaseRole.Admin) !== 0
+          // Every Core role gives Staff already (an Admin holds every role): the bit is added only to somebody with none.
+          coreRoleFlags: (membership?.coreRoleFlags ?? 0) !== 0
             ? membership!.coreRoleFlags
-            : (membership?.coreRoleFlags ?? 0) | PhiBaseRole.Staff,
+            : PhiBaseRole.Staff,
         }, client);
         await setLocalSiteGroupMembership({
           siteId: input.siteId, groupId: request.groupId, userId: request.userId, membershipFlags: request.level,

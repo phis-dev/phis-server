@@ -245,15 +245,19 @@ describe("PUT /api/site/admin/users and the 0.12 role model", () => {
     mocks.getByEmail.mockResolvedValue(null);
   });
 
-  it("keeps the Staff bit when roles leave it out, and sets or clears it only when told (K12)", async () => {
+  it("stores Staff only where it stands alone: any other Core role gives it, so the bit goes when one is saved", async () => {
     mocks.getMembership.mockResolvedValue({ coreRoleFlags: PhiBaseRole.Staff | PhiBaseRole.Author, enabled: true });
     await PUT(request("PUT", { ...RECORD, roles: ["supporter"] }));
-    expect(mocks.save).toHaveBeenLastCalledWith(expect.objectContaining({ coreRoleFlags: PhiBaseRole.Supporter | PhiBaseRole.Staff }));
+    expect(mocks.save).toHaveBeenLastCalledWith(expect.objectContaining({ coreRoleFlags: PhiBaseRole.Supporter }));
     await PUT(request("PUT", { ...RECORD, roles: ["supporter"], staff: false }));
     expect(mocks.save).toHaveBeenLastCalledWith(expect.objectContaining({ coreRoleFlags: PhiBaseRole.Supporter }));
     mocks.getMembership.mockResolvedValue({ coreRoleFlags: 0, enabled: true });
     await PUT(request("PUT", { ...RECORD, roles: ["staff", "accountant"] }));
-    expect(mocks.save).toHaveBeenLastCalledWith(expect.objectContaining({ coreRoleFlags: PhiBaseRole.Staff | PhiBaseRole.Accountant }));
+    expect(mocks.save).toHaveBeenLastCalledWith(expect.objectContaining({ coreRoleFlags: PhiBaseRole.Accountant }));
+    await PUT(request("PUT", { ...RECORD, roles: ["staff"] }));
+    expect(mocks.save).toHaveBeenLastCalledWith(expect.objectContaining({ coreRoleFlags: PhiBaseRole.Staff }));
+    await PUT(request("PUT", { ...RECORD, roles: [], staff: true }));
+    expect(mocks.save).toHaveBeenLastCalledWith(expect.objectContaining({ coreRoleFlags: PhiBaseRole.Staff }));
   });
 
   it("refuses Admin together with any other Core role, and lets Admin alone and other combinations through", async () => {

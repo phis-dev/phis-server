@@ -71,8 +71,10 @@ describe("adding members and setting Core roles against PostgreSQL", () => {
   it("sets Core roles exactly, refusing Admin with another role and a member's own roles", async () => {
     const added = await addPhisSiteMember(siteOf(site), { email: `${site.key}-roles@example.invalid`, firstName: null, lastName: null, roleFlags: 0 }, operator);
     const staff = await setPhisSiteMemberCoreRoles(siteOf(site), { userId: added.userId, roleFlags: readPhisRoleFlags(["maintainer", "staff"]) }, operator);
-    expect(staff.roleTags).toEqual(["maintainer", "staff"]);
+    // Every other Core role gives Staff: the bit is not stored next to one.
+    expect(staff.roleTags).toEqual(["maintainer"]);
     expect(staff.previousRoleTags).toEqual([]);
+    expect((await setPhisSiteMemberCoreRoles(siteOf(site), { userId: added.userId, roleFlags: PhiBaseRole.Staff }, operator)).roleTags).toEqual(["staff"]);
     await expect(setPhisSiteMemberCoreRoles(siteOf(site), { userId: added.userId, roleFlags: PhiBaseRole.Admin | PhiBaseRole.Staff }, operator))
       .rejects.toMatchObject({ code: "admin_exclusive" });
     await expect(setPhisSiteMemberCoreRoles(siteOf(site), { userId: added.userId, roleFlags: 0 }, { kind: "member", userId: added.userId }))

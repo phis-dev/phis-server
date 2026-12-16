@@ -2,7 +2,7 @@ import "server-only";
 
 import { randomBytes } from "node:crypto";
 
-import { PHI_BASE_ROLE_OPTIONS, PhiUserEmailSource, isPhiAdminExclusiveViolation } from "@phis/contracts/access";
+import { PHI_BASE_ROLE_OPTIONS, PhiBaseRole, PhiUserEmailSource, isPhiAdminExclusiveViolation } from "@phis/contracts/access";
 
 import { ensureUserAccount, getUserAccountByEmail, getUserAccountById } from "@/db/user-accounts";
 import { getUserProfileByUserId, upsertUserProfile } from "@/db/user-profiles";
@@ -18,6 +18,15 @@ import { hashPassword } from "@/lib/password";
  * (`/api/site/admin/users`) and the operator's `phis site member add` / `phis site role set` share. The
  * caller says who acts; the rules the act is held to are here, not in the caller.
  */
+
+/**
+ * The Core roles as they are stored: Staff is given by every other Core role (`isPhiSiteStaff`: any role at
+ * all), so its bit is kept only where it stands alone. Applied where roles are written; roles already stored
+ * are not touched.
+ */
+export function normalizePhisCoreRoleFlags(flags: number): number {
+  return (flags & ~PhiBaseRole.Staff) !== 0 ? flags & ~PhiBaseRole.Staff : flags;
+}
 
 /** Who acts on a Site: the operator through the CLI, or a member through the Site. */
 export type PhisSiteActor = { kind: "operator" } | { kind: "member"; userId: number };
@@ -91,6 +100,7 @@ export async function addPhisSiteMember(
   if (isPhiAdminExclusiveViolation(input.roleFlags)) {
     throw new PhisSiteMemberError("admin_exclusive", "An Admin holds every role already; Admin cannot be combined with another Core role.");
   }
+  input = { ...input, roleFlags: normalizePhisCoreRoleFlags(input.roleFlags) };
   const profile = input.firstName && input.lastName
     ? {
         firstName: input.firstName,
@@ -209,6 +219,7 @@ export async function setPhisSiteMemberCoreRoles(
   if (isPhiAdminExclusiveViolation(input.roleFlags)) {
     throw new PhisSiteMemberError("admin_exclusive", "An Admin holds every role already; Admin cannot be combined with another Core role.");
   }
+  input = { ...input, roleFlags: normalizePhisCoreRoleFlags(input.roleFlags) };
   const [account, membership] = await Promise.all([
     getUserAccountById(input.userId),
     getUserSiteMembership(input.userId, site.id),
