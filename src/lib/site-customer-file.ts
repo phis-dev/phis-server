@@ -21,12 +21,13 @@ const NAME = PHIS_USER_FIELD_BITS.name;
 const EMAIL = PHIS_USER_FIELD_BITS.email;
 const PHONE = PHIS_USER_FIELD_BITS.phone;
 const ADDRESS = PHIS_USER_FIELD_BITS.address;
+const CUSTOMER_NUMBER = PHIS_USER_FIELD_BITS.customerNumber;
 
 export type PhisCustomerFile = {
   person: {
     userId: number;
     displayName: string;
-    /** The person's customer number on the Site (`formatCustomerNumber`), for every reader of the file; null without a prefix. */
+    /** The person's customer number on the Site (`formatCustomerNumber`), a field both roads read; null without a prefix. */
     customerNumber: string | null;
     name?: PhisUserDescription["name"];
     email?: string | null;
@@ -56,7 +57,7 @@ export async function readPhisCustomerFile(input: {
   if (!member) return null;
   const bits = input.holds(PHIS_SITE_ACCESS.accounting) || input.holds(PHIS_SITE_ACCESS.siteAdmin)
     ? PHIS_USER_FIELD_ALL_BITS
-    : input.holds(PHIS_SITE_ACCESS.support) ? NAME | EMAIL | PHONE : 0;
+    : input.holds(PHIS_SITE_ACCESS.support) ? NAME | EMAIL | PHONE | CUSTOMER_NUMBER : 0;
   if (bits === 0) return null;
 
   const subject = await ensureEntitlementSubject(getPool(), input.siteId, input.userId);

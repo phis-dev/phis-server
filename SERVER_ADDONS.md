@@ -2566,7 +2566,7 @@ subject, address, flags, replaces? })`, `shareAddress({ addressId })`, `endAddre
 book and the log are `src/db/site-users.ts`.
 
 **The manifest.** `users: { fields, background?, shared? }` is required with the capability and refused without it:
-`fields` a non-empty list of `PHIS_USER_FIELDS` (`name`, `email`, `phone`, `address`) without duplicates,
+`fields` a non-empty list of `PHIS_USER_FIELDS` (`name`, `email`, `phone`, `address`, `customerNumber`) without duplicates,
 `background` a part of them. A field `fields` does not list is refused on every road: `describe` naming one
 throws, and so do `addresses` and `createAddress` without `address`. `shared: { level }` names a
 `PhisGroupLevel` the Add-on's own ladder offers (`levels`) and needs `address` among `fields`; the manifest
@@ -2576,7 +2576,7 @@ reader refuses it otherwise. See **Shared addresses** below.
 
 | Road | Who | What |
 | ---- | --- | ---- |
-| staff | an actor holding the Site access `support` | name, e-mail, telephone |
+| staff | an actor holding the Site access `support` | name, e-mail, telephone, customer number |
 | staff | an actor holding `accounting` (an Admin, an Accountant) or `site-admin` | and the addresses |
 | self | the actor, about themself | all of their own |
 | background | nobody acting, under system authority: a job, an event handler, a verified hook | the fields the Site granted and the manifest still asks in `users.background` |
@@ -2589,15 +2589,15 @@ call. The accesses are asked from the request's one read of the actor's authoriz
 
 Fields that may not be read are absent from the answer, not an error. `describe` takes at most
 `PHIS_USERS_DESCRIBE_MAX` (100) subjects, answers in the order asked with duplicates where they stand, and
-answers a subject that is unknown, of another Site or of somebody who is no member here as `{ subject,
-customerNumber: null }`. `customerNumber` is answered for every member on every road and whatever `fields`
-names, none included: the Site's prefix and the account id as `formatCustomerNumber` (`src/lib/customer-number.ts`)
-writes it -- the number the registration mail tells and the billing documents print -- `null` where the Site
-has no prefix. It is no field of `PHIS_USER_FIELDS`, needs no grant and is not written to the access log,
-which records the fields read. `name` is the profile's names and company (absent where the person has no profile yet), `email` the
+answers a subject that is unknown, of another Site or of somebody who is no member here as `{ subject }`.
+`customerNumber` (bit 16, owner 2026-12-16) is the Site's prefix and the account id as `formatCustomerNumber`
+(`src/lib/customer-number.ts`) writes it -- the number the registration mail tells and the billing documents
+print -- `null` where the Site has no prefix. It reveals the account id, which holds for every Site of the
+Core, so an Add-on reading it on several Sites could recognise a person across them: it is a field like the
+others, listed in the manifest, granted for `background`, logged, and read by the roads that read `name`.
+`name` is the profile's names and company (absent where the person has no profile yet), `email` the
 primary address, `phone` `{ phone, mobile }` from the profile, `addresses` the person's current addresses
-on this Site. No personal data is read that nobody on the call may be told; who the subjects are (the
-account and the membership, for the customer number) is read always.
+on this Site. Nothing is read that nobody on the call may be told.
 
 `addresses({ ids })` answers the Site's addresses by id whatever their flags, in the order asked without
 duplicates, at most 1000 ids: anybody's for staff with `address`, the actor's own on the self road, anybody's

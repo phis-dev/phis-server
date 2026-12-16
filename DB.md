@@ -2194,7 +2194,7 @@ Contract:
 
 - `site_id SMALLINT NOT NULL REFERENCES phis.sites(id) ON DELETE CASCADE`
 - `addon_id VARCHAR(255) NOT NULL REFERENCES phis.server_addons(addon_id) ON DELETE CASCADE`
-- `fields SMALLINT NOT NULL` (`CHECK BETWEEN 1 AND 15`)
+- `fields SMALLINT NOT NULL` (`CHECK BETWEEN 1 AND 31`: the bits of `PHIS_USER_FIELDS`, `customerNumber` 16 since 2026-12-16; an existing database widens the check by hand)
 - `granted_by_user_id INT NULL REFERENCES phis.user_accounts(id) ON DELETE SET NULL`
 - `granted_at TIMESTAMPTZ NOT NULL DEFAULT NOW()`
 - `PRIMARY KEY (site_id, addon_id)`
@@ -2246,7 +2246,7 @@ COMMIT;
 - `road SMALLINT NOT NULL` (`CHECK BETWEEN 1 AND 5`)
 - `operation SMALLINT NOT NULL` (`CHECK BETWEEN 1 AND 5`)
 - `subjects VARCHAR(40)[] NOT NULL DEFAULT '{}'`, `address_ids INT[] NOT NULL DEFAULT '{}'`
-- `fields SMALLINT NOT NULL` (`CHECK BETWEEN 1 AND 15`)
+- `fields SMALLINT NOT NULL` (`CHECK BETWEEN 1 AND 31`: the bits of `PHIS_USER_FIELDS`, `customerNumber` 16 since 2026-12-16; an existing database widens the check by hand)
 - `created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()`
 - index `users_access_log_site_idx` on `(site_id, created_at)`
 

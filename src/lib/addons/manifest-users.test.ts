@@ -32,6 +32,8 @@ describe("users in a manifest", () => {
   it("admits the fields, a background part of them, and none in the background", () => {
     expect(issuesOf({ fields: ["name", "email", "phone", "address"], background: ["name", "address"] })).toEqual([]);
     expect(issuesOf({ fields: ["name"] })).toEqual([]);
+    // The customer number is a field like the others, in the background too.
+    expect(issuesOf({ fields: ["name", "customerNumber"], background: ["customerNumber"] })).toEqual([]);
     expect(issuesOf({ fields: ["name"], background: [] })).toEqual([]);
     expect(issuesOf(undefined, [])).toEqual([]);
   });

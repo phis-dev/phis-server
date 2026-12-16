@@ -668,7 +668,7 @@ Usage:
   phis addon command --addon <@scope/name> --command <command id> --site <site key> --as <email|user id>
                      [--input <json|@file|->] --api-base-url <url>
   phis addon users   --site <site key> [--addon <@scope/name>]
-  phis addon users   --site <site key> --addon <@scope/name> --grant [--fields <name,email,phone,address>] | --revoke
+  phis addon users   --site <site key> --addon <@scope/name> --grant [--fields <name,email,phone,address,customerNumber>] | --revoke
 
   phis storage list  --site <site key>
   phis storage add   --site <site key> --key <profile key> --provider <provider id>

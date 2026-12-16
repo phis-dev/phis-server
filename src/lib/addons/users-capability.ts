@@ -47,6 +47,7 @@ const NAME = PHIS_USER_FIELD_BITS.name;
 const EMAIL = PHIS_USER_FIELD_BITS.email;
 const PHONE = PHIS_USER_FIELD_BITS.phone;
 const ADDRESS = PHIS_USER_FIELD_BITS.address;
+const CUSTOMER_NUMBER = PHIS_USER_FIELD_BITS.customerNumber;
 
 /**
  * `@phis/server/users:v1`: a person of the Site, field by field by the acting person (SERVER_ADDONS.md,
@@ -98,13 +99,16 @@ export function buildPhisAddonUsersCapability(input: {
     }
   };
 
-  /** What the actor reads of somebody else: support's three fields, accounting's (and the Site Admin's) four. */
+  /**
+   * What the actor reads of somebody else: support's name, e-mail, telephone and customer number (read by the
+   * roads that read the name), accounting's (and the Site Admin's) every field.
+   */
   let staff: Promise<number> | undefined;
   const staffBits = () => {
     if (actorUserId == null) return Promise.resolve(0);
     staff ??= input.readSiteAccess().then((holds) => {
       if (holds(PHIS_SITE_ACCESS.accounting) || holds(PHIS_SITE_ACCESS.siteAdmin)) return PHIS_USER_FIELD_ALL_BITS & listed;
-      if (holds(PHIS_SITE_ACCESS.support)) return (NAME | EMAIL | PHONE) & listed;
+      if (holds(PHIS_SITE_ACCESS.support)) return (NAME | EMAIL | PHONE | CUSTOMER_NUMBER) & listed;
       return 0;
     });
     return staff;
@@ -142,13 +146,16 @@ export function buildPhisAddonUsersCapability(input: {
       const asked = phisUserFieldBitsOf(fields as PhisUserField[]);
       requireListed("describe", asked);
 
-      if (subjects.length === 0) return [];
+      const bare = () => subjects.map((subject) => ({ subject }));
       const staffMay = asked & await staffBits();
       const selfMay = actorUserId != null ? asked & listed : 0;
       const backgroundMay = asked & await backgroundBits();
       const possible = staffMay | selfMay | backgroundMay;
+      if (subjects.length === 0 || possible === 0) {
+        // Nothing is read that nobody may be told.
+        return bare();
+      }
 
-      // Who the subjects are is read always, for the customer number; personal data only where somebody may be told it.
       const rows = await readPhisUserDescriptions({
         siteId,
         subjects,
@@ -172,9 +179,7 @@ export function buildPhisAddonUsersCapability(input: {
       );
 
       const described: PhisUserDescription[] = answers.map(({ row, bits }) => {
-        // The customer number is no field: answered for every member whatever was asked, never logged as read.
-        const customerNumber = row.member && row.userId != null ? formatCustomerNumber(row.customerNumberPrefix, row.userId) : null;
-        const description: PhisUserDescription = { subject: row.subject, customerNumber };
+        const description: PhisUserDescription = { subject: row.subject };
         if (bits === 0) return description;
         const profile = row.profile;
         return {
@@ -185,6 +190,7 @@ export function buildPhisAddonUsersCapability(input: {
           ...((bits & EMAIL) !== 0 ? { email: row.email } : {}),
           ...((bits & PHONE) !== 0 ? { phone: { phone: profile?.phone ?? null, mobile: profile?.mobile ?? null } } : {}),
           ...((bits & ADDRESS) !== 0 ? { addresses: addresses.get(row.userId!) ?? [] } : {}),
+          ...((bits & CUSTOMER_NUMBER) !== 0 ? { customerNumber: formatCustomerNumber(row.customerNumberPrefix, row.userId!) } : {}),
         };
       });
 

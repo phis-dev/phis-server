@@ -3973,7 +3973,7 @@ CREATE TABLE IF NOT EXISTS phis.addon_users_grants (
   granted_by_user_id INT NULL REFERENCES phis.user_accounts(id) ON DELETE SET NULL,
   granted_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
   PRIMARY KEY (site_id, addon_id),
-  CONSTRAINT addon_users_grants_fields_check CHECK (fields BETWEEN 1 AND 15)
+  CONSTRAINT addon_users_grants_fields_check CHECK (fields BETWEEN 1 AND 31)
 );
 
 -- An address a person shared with an Add-on (users:v1 `shareAddress`): the Add-on's staff of the manifest's
@@ -4015,7 +4015,7 @@ CREATE TABLE IF NOT EXISTS phis.users_access_log (
   created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
   CONSTRAINT users_access_log_road_check CHECK (road BETWEEN 1 AND 5),
   CONSTRAINT users_access_log_operation_check CHECK (operation BETWEEN 1 AND 5),
-  CONSTRAINT users_access_log_fields_check CHECK (fields BETWEEN 1 AND 15)
+  CONSTRAINT users_access_log_fields_check CHECK (fields BETWEEN 1 AND 31)
 );
 
 -- The Site's log in order, and the retention job's walk.

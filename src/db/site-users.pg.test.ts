@@ -52,7 +52,7 @@ import { PHIS_SITE_ADDRESS_FLAG_HANDED_OUT, PhisUsersAccessRoad } from "@/lib/co
 
 const READER = "@pgtest/users-reader";
 const DEAF = "@pgtest/users-deaf";
-const ALL: PhisUserField[] = ["name", "email", "phone", "address"];
+const ALL: PhisUserField[] = ["name", "email", "phone", "address", "customerNumber"];
 const HOME = { companyName: null, name: "Ada Lovelace", line1: "12 St James's Square", line2: null, postalCode: "SW1Y 4JH", city: "London", region: null, country: "GB", email: null, phone: null };
 
 describe.skipIf(process.env.PHIS_PG_TEST !== "1")("users:v1", () => {
@@ -157,12 +157,10 @@ describe.skipIf(process.env.PHIS_PG_TEST !== "1")("users:v1", () => {
         phone: { phone: "+44 20 7946 0000", mobile: null },
       });
       const [byAccounting] = await capability(accountant).describe({ subjects: [subject], fields: ["address"] });
-      expect(byAccounting).toEqual({ subject, customerNumber, addresses: [] });
-      // An Author may read no field: the subject and the customer number, which is no field and is not logged.
-      expect(await capability(author).describe({ subjects: [subject], fields: ALL })).toEqual([{ subject, customerNumber }]);
-      expect(await capability(author).describe({ subjects: [subject], fields: [] })).toEqual([{ subject, customerNumber }]);
+      expect(byAccounting).toEqual({ subject, addresses: [] });
+      expect(await capability(author).describe({ subjects: [subject], fields: ALL })).toEqual([{ subject }]);
       expect(await logOf(site)).toEqual([
-        { actor_user_id: supporter, road: PhisUsersAccessRoad.Staff, operation: 1, subjects: [subject], address_ids: [], fields: 7 },
+        { actor_user_id: supporter, road: PhisUsersAccessRoad.Staff, operation: 1, subjects: [subject], address_ids: [], fields: 1 | 2 | 4 | 16 },
         { actor_user_id: accountant, road: PhisUsersAccessRoad.Staff, operation: 1, subjects: [subject], address_ids: [], fields: 8 },
       ]);
     });
@@ -175,37 +173,54 @@ describe.skipIf(process.env.PHIS_PG_TEST !== "1")("users:v1", () => {
       await pool.query(`DELETE FROM phis.user_site_memberships WHERE user_id = $1 AND site_id = $2`, [left, site.id]);
 
       const answers = await capability(ada).describe({ subjects: [foreign, subject, "sub_000000000000000000000000", leftSubject, subject], fields: ["email"] });
-      expect(answers.map((answer) => Object.keys(answer))).toEqual([["subject", "customerNumber"], ["subject", "customerNumber", "email"], ["subject", "customerNumber"],
-        ["subject", "customerNumber"], ["subject", "customerNumber", "email"]]);
-      expect(answers.map((answer) => answer.customerNumber)).toEqual([null, customerNumber, null, null, customerNumber]);
-      expect(answers[0]).toEqual({ subject: foreign, customerNumber: null });
+      expect(answers.map((answer) => Object.keys(answer))).toEqual([["subject"], ["subject", "email"], ["subject"], ["subject"], ["subject", "email"]]);
+      expect(answers[0]).toEqual({ subject: foreign });
       expect((await logOf(site)).map((row) => [row.road, row.subjects])).toEqual([[PhisUsersAccessRoad.Self, [subject]]]);
     });
 
     it("answers a job only what this Site granted and the manifest still asks, until the grant is withdrawn", async () => {
       const pool = await requirePhiTestDatabase();
       const job = (backgroundFields?: PhisUserField[]) => capability(null, { background: true, backgroundFields });
-      expect(await job().describe({ subjects: [subject], fields: ALL })).toEqual([{ subject, customerNumber }]);
+      expect(await job().describe({ subjects: [subject], fields: ALL })).toEqual([{ subject }]);
 
       await grantPhisAddonUsersBackground(pool, { siteId: site.id, addonId: READER, fields: 1 | 2, grantedByUserId: null });
       // Granted name and email; the manifest asks name and address: name alone counts.
       const [granted] = await job().describe({ subjects: [subject], fields: ALL });
-      expect(Object.keys(granted!)).toEqual(["subject", "customerNumber", "name"]);
+      expect(Object.keys(granted!)).toEqual(["subject", "name"]);
       // A request nobody signed in to is no background road, whatever the Site granted.
-      expect(await capability(null).describe({ subjects: [subject], fields: ALL })).toEqual([{ subject, customerNumber }]);
+      expect(await capability(null).describe({ subjects: [subject], fields: ALL })).toEqual([{ subject }]);
       // The grant is this Site's.
-      expect(await capability(null, { background: true, on: other }).describe({ subjects: [subject], fields: ALL })).toEqual([{ subject, customerNumber: null }]);
+      expect(await capability(null, { background: true, on: other }).describe({ subjects: [subject], fields: ALL })).toEqual([{ subject }]);
       expect((await logOf(site)).map((row) => [row.actor_user_id, row.road, row.fields])).toEqual([[null, PhisUsersAccessRoad.Background, 1]]);
 
       expect(await revokePhisAddonUsersBackground(pool, { siteId: site.id, addonId: READER })).toBe(true);
-      expect(await job().describe({ subjects: [subject], fields: ALL })).toEqual([{ subject, customerNumber }]);
+      expect(await job().describe({ subjects: [subject], fields: ALL })).toEqual([{ subject }]);
     });
 
-    it("answers a member of a Site without a customer number prefix with none", async () => {
+    it("answers the customer number as a field: asked, read by the roads that read the name, granted to a job, logged", async () => {
       const pool = await requirePhiTestDatabase();
+      expect(await capability(supporter).describe({ subjects: [subject], fields: ["customerNumber"] })).toEqual([{ subject, customerNumber }]);
+      expect(await capability(supporter).describe({ subjects: [subject], fields: ["name"] })).toEqual([{ subject, name: expect.any(Object) }]);
+      expect(await capability(author).describe({ subjects: [subject], fields: ["customerNumber"] })).toEqual([{ subject }]);
+      // A job only with the grant, and only as far as the manifest asks it in the background.
+      const job = capability(null, { background: true, backgroundFields: ["customerNumber"] });
+      expect(await job.describe({ subjects: [subject], fields: ["customerNumber"] })).toEqual([{ subject }]);
+      await grantPhisAddonUsersBackground(pool, { siteId: site.id, addonId: READER, fields: 16, grantedByUserId: null });
+      try {
+        expect(await capability(null, { background: true, backgroundFields: ["customerNumber"] }).describe({ subjects: [subject], fields: ["customerNumber"] }))
+          .toEqual([{ subject, customerNumber }]);
+      } finally {
+        await revokePhisAddonUsersBackground(pool, { siteId: site.id, addonId: READER });
+      }
+      // A member of a Site without a prefix: the field, null.
       const there = await ensureEntitlementSubject(pool, other.id, await createPhiTestUser(other));
-      expect(await capability(null, { on: other }).describe({ subjects: [there], fields: [] })).toEqual([{ subject: there, customerNumber: null }]);
-      expect(await logOf(other)).toEqual([]);
+      const otherStaff = await createPhiTestUser(other);
+      await pool.query(`INSERT INTO phis.user_site_role_claims (site_id, user_id, provider_id, role_flags) VALUES ($1, $2, '@phis/server/core', $3)`,
+        [other.id, otherStaff, PhiBaseRole.Supporter]);
+      expect(await capability(otherStaff, { on: other }).describe({ subjects: [there], fields: ["customerNumber"] })).toEqual([{ subject: there, customerNumber: null }]);
+      expect((await logOf(site)).map((row) => [row.actor_user_id, row.road, row.fields])).toEqual([
+        [supporter, PhisUsersAccessRoad.Staff, 16], [supporter, PhisUsersAccessRoad.Staff, 1], [null, PhisUsersAccessRoad.Background, 16],
+      ]);
     });
   });
 
@@ -496,7 +511,7 @@ describe.skipIf(process.env.PHIS_PG_TEST !== "1")("users:v1", () => {
       siteId: site.id, actorUserId: accountant, holds: await readPhisSiteAccessHolder(site.id, accountant), userId: 2_000_000_000, page: 1, pageSize: 25,
     })).toBeNull();
     expect((await logOf(site)).map((row) => [row.actor_user_id, row.road, row.operation, row.subjects, row.fields]))
-      .toEqual([[supporter, PhisUsersAccessRoad.Staff, 5, [own], 7], [accountant, PhisUsersAccessRoad.Staff, 5, [own], 15]]);
+      .toEqual([[supporter, PhisUsersAccessRoad.Staff, 5, [own], 1 | 2 | 4 | 16], [accountant, PhisUsersAccessRoad.Staff, 5, [own], 31]]);
   });
 
   describe("the user events", () => {
