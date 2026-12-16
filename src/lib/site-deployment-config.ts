@@ -1,3 +1,5 @@
+import { PHIS_SITE_READY_PATH } from "@phis/contracts/http";
+
 import { PHIS_DEFAULT_SITE_INSTANCE_ROOT, PHIS_DEFAULT_SITE_SOURCE_ROOT } from "./host-layout.ts";
 import { PHIS_SITE_CREDENTIAL_FILE, PHIS_SITE_CREDENTIAL_NAME } from "./site-credential-names.ts";
 import {
@@ -27,8 +29,6 @@ export const PHIS_SITE_INSTANCES_MAX = 16;
 export const PHIS_SITE_INSTANCE_PORT_STEP = 100;
 /** How long a stopping instance may finish the requests it has (Next closes its listener on SIGTERM first). */
 const SITE_STOP_TIMEOUT_SECONDS = 30;
-/** The Site's readiness, answered by the Site itself (`@phis/ui`, `/api/site/ready`): 200, or 503 once drained. */
-export const PHIS_SITE_READY_PATH = "/api/site/ready";
 const DEFAULT_NGINX_CLIENT_MAX_BODY_SIZE = "2g";
 /** The same limit in Caddy's units. */
 const DEFAULT_CADDY_MAX_BODY_SIZE = "2GB";
