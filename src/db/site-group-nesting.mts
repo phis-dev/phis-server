@@ -170,7 +170,9 @@ export async function recomputePhiNestedMemberships(
     [siteId, ids],
   );
   const { rows } = await db.query<{ user_id: number }>(
-    `WITH RECURSIVE origin AS (
+    `WITH RECURSIVE origin AS MATERIALIZED (
+       -- Materialized: the walk starts at these few rows. Inlined, the planner (on a Site whose edges were just bulk-loaded
+       -- and not yet analyzed, one row estimated) starts at the Site's edges and loops over all of them: tens of seconds.
        SELECT member.user_id, member.group_id, member.source_provider_id, member.valid_until
        FROM phis.site_group_members member
        JOIN phis.site_groups grp ON grp.id = member.group_id AND grp.site_id = member.site_id
