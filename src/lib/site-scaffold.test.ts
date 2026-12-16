@@ -158,7 +158,7 @@ describe("site scaffold", () => {
     }
     expect(files["src/runtime-modules/root-error-page.ts"]?.startsWith('"use server";')).toBe(true);
     expect(files["src/runtime-modules/root-error-page.ts"]).toContain(
-      "renderPhiCmsRootErrorPage(PHI_CMS_ROOT_ERROR_AREA, code)",
+      "renderPhiCmsRootErrorPage(PHI_CMS_ROOT_ERROR_AREA, request)",
     );
 
     /*

@@ -222,10 +222,11 @@ function runtimeModuleFiles() {
       + ` * The Site's error page, rendered once a refusal is on screen.\n`
       + ` *\n`
       + ` * A Server Action, because the Site alone holds its root error Area. The root refusal routes hand it to\n`
-      + ` * their placeholder; what it renders is decided in \`@phis/ui\`.\n`
+      + ` * their placeholder, with the page's build beside the code (a request of another build is answered with a\n`
+      + ` * skew, not rendered); what it renders is decided in \`@phis/ui\`.\n`
       + ` */\n`
-      + `export async function loadPhiSiteRootErrorPage(code: unknown) {\n`
-      + `  return renderPhiCmsRootErrorPage(PHI_CMS_ROOT_ERROR_AREA, code);\n`
+      + `export async function loadPhiSiteRootErrorPage(request: unknown) {\n`
+      + `  return renderPhiCmsRootErrorPage(PHI_CMS_ROOT_ERROR_AREA, request);\n`
       + `}\n`,
     "src/runtime-modules/overlay-zones-client.tsx":
       `"use client";\n\n`
