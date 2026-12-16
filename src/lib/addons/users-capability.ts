@@ -26,6 +26,7 @@ import {
   sharePhisSiteAddress,
 } from "@/db/site-users";
 import { PhisSiteAddressInputError, readPhisSiteAddressFlags, readPhisSiteAddressInput } from "@/lib/site-address-input";
+import { formatCustomerNumber } from "@/lib/customer-number";
 import {
   isPhisUserField,
   PHIS_SITE_ADDRESS_DEFAULT_FLAGS,
@@ -141,16 +142,13 @@ export function buildPhisAddonUsersCapability(input: {
       const asked = phisUserFieldBitsOf(fields as PhisUserField[]);
       requireListed("describe", asked);
 
-      const bare = () => subjects.map((subject) => ({ subject }));
+      if (subjects.length === 0) return [];
       const staffMay = asked & await staffBits();
       const selfMay = actorUserId != null ? asked & listed : 0;
       const backgroundMay = asked & await backgroundBits();
       const possible = staffMay | selfMay | backgroundMay;
-      if (subjects.length === 0 || possible === 0) {
-        // Nothing is read that nobody may be told.
-        return bare();
-      }
 
+      // Who the subjects are is read always, for the customer number; personal data only where somebody may be told it.
       const rows = await readPhisUserDescriptions({
         siteId,
         subjects,
@@ -174,7 +172,9 @@ export function buildPhisAddonUsersCapability(input: {
       );
 
       const described: PhisUserDescription[] = answers.map(({ row, bits }) => {
-        const description: PhisUserDescription = { subject: row.subject };
+        // The customer number is no field: answered for every member whatever was asked, never logged as read.
+        const customerNumber = row.member && row.userId != null ? formatCustomerNumber(row.customerNumberPrefix, row.userId) : null;
+        const description: PhisUserDescription = { subject: row.subject, customerNumber };
         if (bits === 0) return description;
         const profile = row.profile;
         return {

@@ -49,8 +49,8 @@ function capability(overrides: Partial<Parameters<typeof buildPhisAddonUsersCapa
   });
 }
 
-const member = (subject: string, userId: number) => ({
-  subject, userId, member: true,
+const member = (subject: string, userId: number, customerNumberPrefix: string | null = "PHI") => ({
+  subject, userId, member: true, customerNumberPrefix,
   profile: { firstName: "Ada", lastName: "L", displayName: null, companyName: null, phone: "+41 79", mobile: null },
   email: `${subject}@example.invalid`,
 });
@@ -80,14 +80,19 @@ describe("users capability", () => {
     expect(state.describe).not.toHaveBeenCalled();
   });
 
-  it("answers nobody acting without system authority, and a member without an access, the bare subjects and reads nothing", async () => {
+  it("answers nobody acting without system authority, and a member without an access, the subjects with their customer numbers and no personal data", async () => {
     state.describe.mockClear();
+    state.log.mockClear();
+    state.describe.mockResolvedValueOnce([member("sub_a", 12), member("sub_b", 1234567)]);
     expect(await capability({ actorUserId: null }).describe({ subjects: ["sub_a", "sub_b"], fields: ALL }))
-      .toEqual([{ subject: "sub_a" }, { subject: "sub_b" }]);
+      .toEqual([{ subject: "sub_a", customerNumber: "PHI-0000012" }, { subject: "sub_b", customerNumber: "PHI-1234567" }]);
+    expect(state.describe).toHaveBeenLastCalledWith({ siteId: 7, subjects: ["sub_a", "sub_b"], profile: false, email: false });
     // A job without a grant: the same.
+    state.describe.mockResolvedValueOnce([member("sub_a", 12)]);
     expect(await capability({ actorUserId: null, background: true }).describe({ subjects: ["sub_a"], fields: ALL }))
-      .toEqual([{ subject: "sub_a" }]);
-    expect(state.describe).not.toHaveBeenCalled();
+      .toEqual([{ subject: "sub_a", customerNumber: "PHI-0000012" }]);
+    // The customer number is no field: nothing is logged as read.
+    expect(state.log).not.toHaveBeenCalled();
     expect(await capability({ actorUserId: null }).addresses({ ids: [1, 2] })).toEqual([]);
     expect(state.byIds).not.toHaveBeenCalled();
   });
@@ -99,6 +104,7 @@ describe("users capability", () => {
     const [supported] = await capability().describe({ subjects: ["sub_a"], fields: ALL });
     expect(supported).toEqual({
       subject: "sub_a",
+      customerNumber: "PHI-0000012",
       name: { firstName: "Ada", lastName: "L", displayName: null, companyName: null },
       email: "sub_a@example.invalid",
       phone: { phone: "+41 79", mobile: null },
@@ -107,25 +113,35 @@ describe("users capability", () => {
     expect(state.log).toHaveBeenCalledWith(null, expect.objectContaining({ road: PhisUsersAccessRoad.Staff, subjects: ["sub_a"], fields: 7, actorUserId: 9 }));
 
     state.siteAccess = new Set(["accounting"]);
-    state.describe.mockResolvedValueOnce([member("sub_a", 12), { subject: "sub_gone", userId: null, member: false, profile: null, email: null }]);
+    state.describe.mockResolvedValueOnce([member("sub_a", 12), { subject: "sub_gone", userId: 31, member: false, customerNumberPrefix: "PHI", profile: null, email: null }]);
     state.current.mockResolvedValueOnce(new Map([[12, [{ id: 3 }]]]));
     const [accounted, gone] = await capability().describe({ subjects: ["sub_a", "sub_gone"], fields: ["address"] });
-    expect(accounted).toEqual({ subject: "sub_a", addresses: [{ id: 3 }] });
-    expect(gone).toEqual({ subject: "sub_gone" });
+    expect(accounted).toEqual({ subject: "sub_a", customerNumber: "PHI-0000012", addresses: [{ id: 3 }] });
+    // No member any more: the subject alone, without a customer number.
+    expect(gone).toEqual({ subject: "sub_gone", customerNumber: null });
     expect(state.log).toHaveBeenLastCalledWith(null, expect.objectContaining({ subjects: ["sub_a"], addressIds: [3], fields: 8 }));
   });
 
   it("answers the person all of their own, and a job only what was granted and is still asked", async () => {
     state.describe.mockResolvedValueOnce([member("sub_me", 9), member("sub_other", 12)]);
     const [own, other] = await capability().describe({ subjects: ["sub_me", "sub_other"], fields: ["email"] });
-    expect(own).toEqual({ subject: "sub_me", email: "sub_me@example.invalid" });
-    expect(other).toEqual({ subject: "sub_other" });
+    expect(own).toEqual({ subject: "sub_me", customerNumber: "PHI-0000009", email: "sub_me@example.invalid" });
+    expect(other).toEqual({ subject: "sub_other", customerNumber: "PHI-0000012" });
 
     state.grant = 1 | 2 | 8; // name, email, address -- email is no longer asked in the background
     state.describe.mockResolvedValueOnce([member("sub_a", 12)]);
     const [background] = await capability({ actorUserId: null, background: true }).describe({ subjects: ["sub_a"], fields: ["name", "email"] });
-    expect(background).toEqual({ subject: "sub_a", name: { firstName: "Ada", lastName: "L", displayName: null, companyName: null } });
+    expect(background).toEqual({ subject: "sub_a", customerNumber: "PHI-0000012", name: { firstName: "Ada", lastName: "L", displayName: null, companyName: null } });
     expect(state.log).toHaveBeenLastCalledWith(null, expect.objectContaining({ road: PhisUsersAccessRoad.Background, actorUserId: null, fields: 1 }));
+  });
+
+  it("answers the customer number whatever is asked, null where the Site has no prefix, and the subject list empty for none", async () => {
+    state.describe.mockClear();
+    state.describe.mockResolvedValueOnce([member("sub_a", 12, null), member("sub_b", 13, " ab ")]);
+    expect(await capability().describe({ subjects: ["sub_a", "sub_b"], fields: [] }))
+      .toEqual([{ subject: "sub_a", customerNumber: null }, { subject: "sub_b", customerNumber: "AB-0000013" }]);
+    expect(await capability().describe({ subjects: [], fields: ALL })).toEqual([]);
+    expect(state.describe).toHaveBeenCalledTimes(1);
   });
 
   it("reads addresses by id on the widest road: anybody's for accounting, the person's own otherwise", async () => {

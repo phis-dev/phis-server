@@ -38,6 +38,8 @@ export type PhisUserDescriptionRow = {
   /** The person behind the subject on this Site, or null for an unknown subject or one of another Site. */
   userId: number | null;
   member: boolean;
+  /** The Site's customer number prefix as stored (`sites.customer_number_prefix`), the same on every row. */
+  customerNumberPrefix: string | null;
   profile: {
     firstName: string;
     lastName: string;
@@ -66,6 +68,7 @@ export async function readPhisUserDescriptions(input: {
     subject: string;
     user_id: number | null;
     member: boolean;
+    customer_number_prefix: string | null;
     has_profile: boolean;
     first_name: string | null;
     last_name: string | null;
@@ -75,10 +78,11 @@ export async function readPhisUserDescriptions(input: {
     mobile: string | null;
     email: string | null;
   }>(
-    `SELECT ask.subject, s.user_id, (m.user_id IS NOT NULL) AS member,
+    `SELECT ask.subject, s.user_id, (m.user_id IS NOT NULL) AS member, site.customer_number_prefix,
             (p.user_id IS NOT NULL) AS has_profile, p.first_name, p.last_name, p.display_name, p.company_name,
             p.phone, p.mobile, e.email_normalized AS email
      FROM unnest($2::text[]) WITH ORDINALITY AS ask(subject, ord)
+     JOIN phis.sites site ON site.id = $1
      LEFT JOIN phis.entitlement_subjects s ON s.site_id = $1 AND s.reference = ask.subject
      LEFT JOIN phis.user_site_memberships m ON m.site_id = $1 AND m.user_id = s.user_id
      LEFT JOIN phis.user_profiles p ON $3::boolean AND p.user_id = m.user_id
@@ -96,6 +100,7 @@ export async function readPhisUserDescriptions(input: {
     subject: row.subject,
     userId: row.user_id,
     member: row.member,
+    customerNumberPrefix: row.customer_number_prefix,
     profile: row.has_profile
       ? {
           firstName: row.first_name ?? "",

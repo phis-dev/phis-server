@@ -2589,10 +2589,15 @@ call. The accesses are asked from the request's one read of the actor's authoriz
 
 Fields that may not be read are absent from the answer, not an error. `describe` takes at most
 `PHIS_USERS_DESCRIBE_MAX` (100) subjects, answers in the order asked with duplicates where they stand, and
-answers a subject that is unknown, of another Site or of somebody who is no member here as `{ subject }`.
-`name` is the profile's names and company (absent where the person has no profile yet), `email` the
+answers a subject that is unknown, of another Site or of somebody who is no member here as `{ subject,
+customerNumber: null }`. `customerNumber` is answered for every member on every road and whatever `fields`
+names, none included: the Site's prefix and the account id as `formatCustomerNumber` (`src/lib/customer-number.ts`)
+writes it -- the number the registration mail tells and the billing documents print -- `null` where the Site
+has no prefix. It is no field of `PHIS_USER_FIELDS`, needs no grant and is not written to the access log,
+which records the fields read. `name` is the profile's names and company (absent where the person has no profile yet), `email` the
 primary address, `phone` `{ phone, mobile }` from the profile, `addresses` the person's current addresses
-on this Site. Nothing is read that nobody on the call may be told.
+on this Site. No personal data is read that nobody on the call may be told; who the subjects are (the
+account and the membership, for the customer number) is read always.
 
 `addresses({ ids })` answers the Site's addresses by id whatever their flags, in the order asked without
 duplicates, at most 1000 ids: anybody's for staff with `address`, the actor's own on the self road, anybody's

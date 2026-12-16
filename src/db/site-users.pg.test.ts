@@ -63,6 +63,7 @@ describe.skipIf(process.env.PHIS_PG_TEST !== "1")("users:v1", () => {
   let author: number;
   let ada: number;
   let subject: string;
+  let customerNumber: string;
 
   const capability = (actorUserId: number | null, options: { background?: boolean; backgroundFields?: PhisUserField[]; on?: PhiTestSite; shared?: boolean; holdsLevel?: boolean } = {}) =>
     buildPhisAddonUsersCapability({
@@ -133,6 +134,9 @@ describe.skipIf(process.env.PHIS_PG_TEST !== "1")("users:v1", () => {
       [ada],
     );
     subject = await ensureEntitlementSubject(pool, site.id, ada);
+    // The Site's customer number prefix as an operator may type it; the other Site has none.
+    await pool.query(`UPDATE phis.sites SET customer_number_prefix = CASE WHEN id = $1 THEN ' pgu ' ELSE NULL END WHERE id = ANY($2::smallint[])`, [site.id, [site.id, other.id]]);
+    customerNumber = `PGU-${String(ada).padStart(7, "0")}`;
   });
 
   beforeEach(clear);
@@ -147,13 +151,16 @@ describe.skipIf(process.env.PHIS_PG_TEST !== "1")("users:v1", () => {
       const [bySupport] = await capability(supporter).describe({ subjects: [subject], fields: ALL });
       expect(bySupport).toEqual({
         subject,
+        customerNumber,
         name: { firstName: "Ada", lastName: "Lovelace", displayName: null, companyName: "Analytical" },
         email: expect.stringContaining("@example.invalid"),
         phone: { phone: "+44 20 7946 0000", mobile: null },
       });
       const [byAccounting] = await capability(accountant).describe({ subjects: [subject], fields: ["address"] });
-      expect(byAccounting).toEqual({ subject, addresses: [] });
-      expect(await capability(author).describe({ subjects: [subject], fields: ALL })).toEqual([{ subject }]);
+      expect(byAccounting).toEqual({ subject, customerNumber, addresses: [] });
+      // An Author may read no field: the subject and the customer number, which is no field and is not logged.
+      expect(await capability(author).describe({ subjects: [subject], fields: ALL })).toEqual([{ subject, customerNumber }]);
+      expect(await capability(author).describe({ subjects: [subject], fields: [] })).toEqual([{ subject, customerNumber }]);
       expect(await logOf(site)).toEqual([
         { actor_user_id: supporter, road: PhisUsersAccessRoad.Staff, operation: 1, subjects: [subject], address_ids: [], fields: 7 },
         { actor_user_id: accountant, road: PhisUsersAccessRoad.Staff, operation: 1, subjects: [subject], address_ids: [], fields: 8 },
@@ -168,28 +175,37 @@ describe.skipIf(process.env.PHIS_PG_TEST !== "1")("users:v1", () => {
       await pool.query(`DELETE FROM phis.user_site_memberships WHERE user_id = $1 AND site_id = $2`, [left, site.id]);
 
       const answers = await capability(ada).describe({ subjects: [foreign, subject, "sub_000000000000000000000000", leftSubject, subject], fields: ["email"] });
-      expect(answers.map((answer) => Object.keys(answer))).toEqual([["subject"], ["subject", "email"], ["subject"], ["subject"], ["subject", "email"]]);
-      expect(answers[0]).toEqual({ subject: foreign });
+      expect(answers.map((answer) => Object.keys(answer))).toEqual([["subject", "customerNumber"], ["subject", "customerNumber", "email"], ["subject", "customerNumber"],
+        ["subject", "customerNumber"], ["subject", "customerNumber", "email"]]);
+      expect(answers.map((answer) => answer.customerNumber)).toEqual([null, customerNumber, null, null, customerNumber]);
+      expect(answers[0]).toEqual({ subject: foreign, customerNumber: null });
       expect((await logOf(site)).map((row) => [row.road, row.subjects])).toEqual([[PhisUsersAccessRoad.Self, [subject]]]);
     });
 
     it("answers a job only what this Site granted and the manifest still asks, until the grant is withdrawn", async () => {
       const pool = await requirePhiTestDatabase();
       const job = (backgroundFields?: PhisUserField[]) => capability(null, { background: true, backgroundFields });
-      expect(await job().describe({ subjects: [subject], fields: ALL })).toEqual([{ subject }]);
+      expect(await job().describe({ subjects: [subject], fields: ALL })).toEqual([{ subject, customerNumber }]);
 
       await grantPhisAddonUsersBackground(pool, { siteId: site.id, addonId: READER, fields: 1 | 2, grantedByUserId: null });
       // Granted name and email; the manifest asks name and address: name alone counts.
       const [granted] = await job().describe({ subjects: [subject], fields: ALL });
-      expect(Object.keys(granted!)).toEqual(["subject", "name"]);
+      expect(Object.keys(granted!)).toEqual(["subject", "customerNumber", "name"]);
       // A request nobody signed in to is no background road, whatever the Site granted.
-      expect(await capability(null).describe({ subjects: [subject], fields: ALL })).toEqual([{ subject }]);
+      expect(await capability(null).describe({ subjects: [subject], fields: ALL })).toEqual([{ subject, customerNumber }]);
       // The grant is this Site's.
-      expect(await capability(null, { background: true, on: other }).describe({ subjects: [subject], fields: ALL })).toEqual([{ subject }]);
+      expect(await capability(null, { background: true, on: other }).describe({ subjects: [subject], fields: ALL })).toEqual([{ subject, customerNumber: null }]);
       expect((await logOf(site)).map((row) => [row.actor_user_id, row.road, row.fields])).toEqual([[null, PhisUsersAccessRoad.Background, 1]]);
 
       expect(await revokePhisAddonUsersBackground(pool, { siteId: site.id, addonId: READER })).toBe(true);
-      expect(await job().describe({ subjects: [subject], fields: ALL })).toEqual([{ subject }]);
+      expect(await job().describe({ subjects: [subject], fields: ALL })).toEqual([{ subject, customerNumber }]);
+    });
+
+    it("answers a member of a Site without a customer number prefix with none", async () => {
+      const pool = await requirePhiTestDatabase();
+      const there = await ensureEntitlementSubject(pool, other.id, await createPhiTestUser(other));
+      expect(await capability(null, { on: other }).describe({ subjects: [there], fields: [] })).toEqual([{ subject: there, customerNumber: null }]);
+      expect(await logOf(other)).toEqual([]);
     });
   });
 
