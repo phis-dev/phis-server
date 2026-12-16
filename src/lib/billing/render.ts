@@ -144,7 +144,7 @@ async function renderOne(task: PhisBillingRenderTask, input: Parameters<typeof r
 /** A document as a renderer is handed it (`PhisBillingRenderDocument`): what it says, and the invoice it refers to. */
 function phisBillingRenderDocument(record: PhisBillingDocument, corrected: PhisBillingDocument | null): PhisBillingRenderDocument {
   return {
-    id: record.id, kind: record.kind, number: record.number, label: record.label, issuer: record.issuer, issuedAt: record.issuedAt, dueAt: record.dueAt,
+    id: record.id, kind: record.kind, number: record.number, customerNumber: record.customerNumber, label: record.label, issuer: record.issuer, issuedAt: record.issuedAt, dueAt: record.dueAt,
     total: record.total, reference: record.reference, content: record.content!,
     corrects: corrected ? { kind: corrected.kind, number: corrected.number, issuedAt: corrected.issuedAt } : null,
     paymentState: record.paymentState ? { state: record.paymentState.state, at: record.paymentState.at, openMinor: phisBillingOpenMinor(record) } : null,

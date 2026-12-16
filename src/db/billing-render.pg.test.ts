@@ -95,6 +95,7 @@ const text = async (body: ReadableStream<Uint8Array>) => Buffer.from(await new R
 describe("billing:v1 documents Core renders through the Site's billing renderer", () => {
   let site: PhiTestSite;
   let subject: string;
+  let buyer: number;
   const actor = (): PhisBillingActor => ({ siteId: site.id, addonId: ISSUER, actorUserId: null, billingStaff: async () => false, listeners });
   const issueInput = (overrides: Partial<PhisBillingDocumentIssueInput> = {}): PhisBillingDocumentIssueInput => ({
     kind: "invoice", series: "invoice", idempotencyKey: randomUUID(), label: "PhiVoice AI Pro, yearly", subject, reference: "R100",
@@ -136,7 +137,8 @@ describe("billing:v1 documents Core renders through the Site's billing renderer"
       await pool.query(`INSERT INTO phis.site_server_addons (site_id, addon_id, configuration_status) VALUES ($1, $2, 'ready')`, [site.id, addon]);
     }
     await allowPhisBillingSource(pool, site.id, ISSUER, ALL_KINDS);
-    subject = await ensureEntitlementSubject(pool, site.id, await createPhiTestUser(site));
+    buyer = await createPhiTestUser(site);
+    subject = await ensureEntitlementSubject(pool, site.id, buyer);
     await createPhisBillingSeries(site.id, { key: "invoice", label: "Invoices", template: "RND-{YYYY}-{xxxx}", reset: "yearly",
       kinds: ["invoice", "credit-note", "reminder"], sources: [ISSUER] }, [ISSUER]);
   });
@@ -219,16 +221,20 @@ describe("billing:v1 documents Core renders through the Site's billing renderer"
     expect(await refusal(issue({ settlement: { ...settlement("100"), method: "payment" } }))).toBe("invalid_input");
   });
 
-  it("hands a credit note the invoice it corrects, as printed", async () => {
+  it("hands a credit note the invoice it corrects, as printed, and both the buyer's customer number", async () => {
     const renderer = fakeRenderer();
-    const invoice = await issue();
+    const pool = await requirePhiTestDatabase();
+    await pool.query("UPDATE phis.sites SET customer_number_prefix = 'PGR' WHERE id = $1", [site.id]);
+    const invoice = await issue().finally(() => pool.query("UPDATE phis.sites SET customer_number_prefix = NULL WHERE id = $1", [site.id]));
     await run(renderer, invoice.id);
+    const customerNumber = `PGR-${String(buyer).padStart(7, "0")}`;
+    expect(renderer.calls[0]!.document.customerNumber).toBe(customerNumber);
     const credit = await issue({ kind: "credit-note", correctsId: invoice.id, content: billingContent({
       lines: [{ description: "Refund", quantity: "1", unit: null, unitMinor: "3600", lineMinor: "3600", taxRate: null, taxCategory: "general", servicePeriod: null }],
       totals: { net: { currency: "CHF", minor: "3600" }, taxes: [], total: { currency: "CHF", minor: "3600" } },
     }) as PhisBillingDocumentIssueInput["content"] });
     await run(renderer, credit.id);
-    expect(renderer.calls[1]!.document).toMatchObject({ kind: "credit-note", corrects: { kind: "invoice", number: invoice.number, issuedAt: invoice.issuedAt } });
+    expect(renderer.calls[1]!.document).toMatchObject({ kind: "credit-note", customerNumber, corrects: { kind: "invoice", number: invoice.number, issuedAt: invoice.issuedAt } });
   });
 
   it("keeps a failed rendering pending with its reason, never voids it for waiting, and renders when asked again", async () => {

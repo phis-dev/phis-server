@@ -4502,6 +4502,10 @@ CREATE TABLE IF NOT EXISTS phis.billing_documents (
   site_id SMALLINT NOT NULL REFERENCES phis.sites(id) ON DELETE CASCADE,
   kind VARCHAR(16) NOT NULL CHECK (kind IN ('invoice','credit-note','reminder','receipt','confirmation')),
   number VARCHAR(40) NULL,
+  -- The buyer's customer number as printed (`PhisBillingDocument.customerNumber`): set by Core at issue from the
+  -- Site's prefix and the subject's account, a credit note's and a reminder's from their invoice; never changed.
+  -- NULL for a guest's, a Site without a prefix, a receipt, a confirmation and a Provider's document.
+  customer_number VARCHAR(48) NULL,
   label VARCHAR(200) NOT NULL,
   issuer_kind VARCHAR(8) NOT NULL CHECK (issuer_kind IN ('merchant','provider')),
   issuer_name VARCHAR(200) NOT NULL,

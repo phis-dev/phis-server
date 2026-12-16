@@ -54,6 +54,16 @@ describe("Core's page of an issued document's content", () => {
     expect(page(reverse)).toContain("Steuerschuldnerschaft des Leistungsempfängers (DE)");
   });
 
+  it("prints the buyer's customer number below the buyer's address only where Core set one", () => {
+    const content = readPhisBillingContent(billingContent({ locale: "de-CH" }), "invoice");
+    expect(page(content, { customerNumber: "PHI-0001234" })).toMatch(/<br><small>Kundennummer PHI-0001234<\/small><\/address><\/header>/u);
+    const english = readPhisBillingContent(billingContent({ locale: "en-CH" }), "invoice");
+    expect(page(english, { customerNumber: "PHI-0001234" })).toContain("Customer number PHI-0001234");
+    const none = page(content, { customerNumber: null });
+    expect(none).not.toContain("Kundennummer");
+    expect(none).not.toMatch(/null|undefined/u);
+  });
+
   it("lays out a reminder: its level, the invoice, what is open, its own lines and the new due date", () => {
     const content = readPhisBillingContent(billingContent({ locale: "de-CH",
       lines: [{ reference: "fee", kind: "fee", description: "Mahngebühr", quantity: "1", unit: null, unitMinor: "2000", lineMinor: "2000", taxRate: null, taxCategory: "general",

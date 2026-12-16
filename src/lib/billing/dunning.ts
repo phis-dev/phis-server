@@ -413,7 +413,7 @@ async function issueReminder(db: Db, input: {
     request: { dunning: { invoiceId: record.id, level } }, voidReason: null, issuedBySubjectId: null, writtenOffBySubjectId: null, writtenOffKey: null,
     buyerAddressId: address?.id ?? invoice.buyerAddressId,
     record: {
-      id: randomUUID(), kind: "reminder", number, label: await translate(WORDS.label[level - 1] ?? WORDS.label[2], "billing reminder title"),
+      id: randomUUID(), kind: "reminder", number, customerNumber: record.customerNumber, label: await translate(WORDS.label[level - 1] ?? WORDS.label[2], "billing reminder title"),
       issuer: record.issuer, source: record.source, issuedAt, total: { currency: content.currency, minor: total.toString() }, presentment: null,
       status: "pending", file: null, content: checked,
       rendering: { state: "pending", renderer: null, attempts: 0, error: null, nextAttemptAt: issuedAt },

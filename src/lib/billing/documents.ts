@@ -21,7 +21,7 @@ import {
   type PhisStoredBillingSeries, type PhisStoredBillingSettlement,
   enqueuePhisBillingRenderTask, finishPhisBillingRenderTask, readPhisBillingRenderer, skipPhisBillingRenderTask, type PhisBillingRenderTask,
   enqueuePhisBillingDocumentMail, readCurrentPhisBillingAddress, readPhisBillingAddress, readPhisBillingSettingsRow, readPhisBillingSubjectUserId,
-  type PhisBillingAddressEntry,
+  readPhisBillingCustomerNumberParts, type PhisBillingAddressEntry,
 } from "@/db/billing.mts";
 import { listPhisPaymentRefunds } from "@/db/payments.mts";
 import { retryPhisPaymentRecordTasks } from "@/db/payment-records.mts";
@@ -35,6 +35,7 @@ import { withPoolTransaction } from "@/lib/db-transaction";
 import { getPhisConfigSync } from "@/lib/config";
 import type { PhisPaymentRecordCollector } from "@/lib/payments/records";
 import { PhisPaymentError } from "@/lib/payments/validation";
+import { formatCustomerNumber } from "../customer-number.ts";
 import {
   parsePhisBillingTemplate, phisBillingCalendarOf, phisBillingCounterYear, renderPhisBillingNumber,
 } from "./number-template.ts";
@@ -330,6 +331,10 @@ async function prepareIssue(actor: PhisBillingActor, input: PhisBillingDocumentI
   const issuer = requireIssuer(actor);
   const preview = mode === "preview";
   if (!input || typeof input !== "object") throw new PhisBillingError("invalid_input", `${mode} takes a document.`);
+  // The buyer's customer number is Core's to set at issue, from the subject and the Site's prefix: never an issuer's.
+  if (Object.hasOwn(input, "customerNumber")) {
+    throw new PhisBillingError("invalid_input", "customerNumber is set by Core from the document's subject; an issuer names none.");
+  }
   if (!PHIS_BILLING_KINDS.includes(input.kind)) throw new PhisBillingError("invalid_input", `kind is one of ${PHIS_BILLING_KINDS.join(", ")}.`);
   const numbered = PHIS_BILLING_NUMBERED_KINDS.includes(input.kind);
   if (!rules.declaredKinds.includes(input.kind)) throw new PhisBillingError("forbidden", `The manifest of ${issuer} does not declare that it issues ${input.kind} (billing.issues).`);
@@ -399,14 +404,15 @@ async function prepareIssue(actor: PhisBillingActor, input: PhisBillingDocumentI
 /** What the Site's records say of an issue, checked: whose it is, who issues it, its links, its invoice, its series, its delivery. */
 type CheckedIssue = {
   subjectId: number | null; issuedBySubjectId: number | null; corrected: PhisStoredBillingDocument | null; series: PhisStoredBillingSeries | null;
-  buyerAddressId: number | null; delivery: PhisBillingDocument["delivery"];
+  buyerAddressId: number | null; delivery: PhisBillingDocument["delivery"]; customerNumber: string | null;
 };
 
 /**
  * The checks of `issue` and `preview` against the Site's records, in the caller's transaction: the subject,
  * `issuedBy`, the payment and subscription links, the invoice a credit note or reminder refers to, the printed
- * tax, the series (locked for `issue`, which numbers from it next), and the delivery -- the buyer's address
- * entry (theirs, or a guest's for a document without a subject) and the channel it leads to.
+ * tax, the series (locked for `issue`, which numbers from it next), the delivery -- the buyer's address
+ * entry (theirs, or a guest's for a document without a subject) and the channel it leads to -- and the buyer's
+ * customer number.
  */
 async function checkIssue(db: Db, actor: PhisBillingActor, input: PhisBillingDocumentIssueInput, prepared: PreparedIssue, lock: boolean): Promise<CheckedIssue> {
   const { issuer, consumerAddonId, content, payment, subscription, taxTransactionId } = prepared;
@@ -454,7 +460,23 @@ async function checkIssue(db: Db, actor: PhisBillingActor, input: PhisBillingDoc
     levelChannel: null, invoiceChannel: corrected?.record.delivery?.channel ?? null,
     siteChannel: (await readPhisBillingSettingsRow(db, actor.siteId))?.deliveryChannel ?? "email", hasSubject: subjectId !== null,
   });
-  return { subjectId, issuedBySubjectId, corrected, series, buyerAddressId: address?.id ?? null, delivery: channel === null ? null : { channel, at: null } };
+  return { subjectId, issuedBySubjectId, corrected, series, buyerAddressId: address?.id ?? null, delivery: channel === null ? null : { channel, at: null },
+    customerNumber: await customerNumberOf(db, actor.siteId, { kind: input.kind, subjectId, corrected }) };
+}
+
+/**
+ * The buyer's customer number a document is issued with (`PhisBillingDocument.customerNumber`): an invoice's
+ * from its subject and the Site's prefix (`formatCustomerNumber`); a credit note's and a reminder's the one of
+ * the invoice they refer to, as it was printed there. `null` for a receipt or a confirmation, an invoice
+ * without a subject, and where the Site has no prefix.
+ */
+async function customerNumberOf(db: Db, siteId: number, input: { kind: PhisBillingDocumentKind; subjectId: number | null;
+  corrected: PhisStoredBillingDocument | null }): Promise<string | null> {
+  if (input.kind === "credit-note" || input.kind === "reminder") return input.corrected!.record.customerNumber;
+  if (input.kind !== "invoice" || input.subjectId === null) return null;
+  const parts = await readPhisBillingCustomerNumberParts(db, siteId, input.subjectId);
+  if (!parts) throw new Error(`Subject ${input.subjectId} is nobody on Site ${siteId}.`);
+  return formatCustomerNumber(parts.prefix, parts.userId);
 }
 
 /**
@@ -534,7 +556,7 @@ export async function issuePhisBillingDocument(actor: PhisBillingActor, input: P
       siteId: actor.siteId, subjectId, providerReference: null, seriesId: series?.id ?? null, seriesYear, storageKey: null, idempotencyKey, request, voidReason: null,
       issuedBySubjectId, writtenOffBySubjectId: null, writtenOffKey: null, buyerAddressId: checked.buyerAddressId,
       record: {
-        id: randomUUID(), kind: input.kind, number, label, issuer: merchant, source: { kind: "addon", addonId: issuer }, issuedAt,
+        id: randomUUID(), kind: input.kind, number, customerNumber: checked.customerNumber, label, issuer: merchant, source: { kind: "addon", addonId: issuer }, issuedAt,
         total: { ...content.totals.total }, presentment: null, status: input.file === "none" ? "available" : "pending", file: null, content,
         rendering: input.file === "render" ? { state: "pending", renderer: null, attempts: 0, error: null, nextAttemptAt: new Date().toISOString() } : null,
         paymentState: null, settlements: [], writtenOff: null, dueAt: content.payment?.dueAt ?? null, creditedMinor: "0",
@@ -590,7 +612,8 @@ export async function preparePhisBillingPreview(actor: PhisBillingActor, input: 
       if (prepared.settled?.given.recordedBy != null) await actingPersonSubjectId(db, actor, prepared.settled.given.recordedBy, "settlement.recordedBy");
       const { content } = prepared;
       const record: PhisBillingDocument = {
-        id: randomUUID(), kind: input.kind, number: null, label: prepared.label, issuer: prepared.merchant, source: { kind: "addon", addonId: prepared.issuer },
+        id: randomUUID(), kind: input.kind, number: null, customerNumber: checked.customerNumber, label: prepared.label, issuer: prepared.merchant,
+        source: { kind: "addon", addonId: prepared.issuer },
         issuedAt: prepared.issuedAt, total: { ...content.totals.total }, presentment: null, status: "pending", file: null, content, rendering: null,
         paymentState: null, writtenOff: null, dueAt: content.payment?.dueAt ?? null, creditedMinor: "0",
         settlements: prepared.settled ? [{ at: prepared.settled.at, minor: prepared.settled.minor, method: prepared.settled.given.method as PhisBillingSettlementMethod,
@@ -935,7 +958,9 @@ export function phisProviderDocumentCollector(listeners: () => readonly string[]
           providerReference: listedDocument.reference, seriesId: null, seriesYear: null, storageKey: null, idempotencyKey: null, request: null, voidReason: null,
           issuedBySubjectId: null, writtenOffBySubjectId: null, writtenOffKey: null, buyerAddressId: null,
           record: {
-            id: randomUUID(), kind: listedDocument.kind, number: listedDocument.number, label: payment.documentLabel ?? (subscription?.record.recurring.description ?? "Payment"),
+            id: randomUUID(), kind: listedDocument.kind, number: listedDocument.number,
+            // The Provider's file is all there is: Core prints nothing on it.
+            customerNumber: null, label: payment.documentLabel ?? (subscription?.record.recurring.description ?? "Payment"),
             issuer: { kind: listedDocument.issuer.kind, name: listedDocument.issuer.name, taxId: listedDocument.issuer.taxId },
             source: { kind: "provider", addonId: profile.providerAddonId }, issuedAt: listedDocument.issuedAt, total: listedDocument.total,
             presentment: listedDocument.presentment, status: "pending", file: null, content: null, rendering: null, paymentState: null, subject: payment.documentSubject,

@@ -248,6 +248,43 @@ describe("billing:v1 documents and number series", () => {
       expect(await refusal(issue({ kind: "reminder", correctsId: invoice.id, content: reminderContent("3600", "0", 3) }))).toBe("invalid_state");
     });
 
+    it("sets the buyer's customer number itself: an invoice's from its subject and the Site's prefix, a credit note's and a reminder's the invoice's", async () => {
+      const pool = await requirePhiTestDatabase();
+      const prefix = (value: string | null) => pool.query("UPDATE phis.sites SET customer_number_prefix = $2 WHERE id = $1", [site.id, value]);
+      const content = (minor: string) => chf(minor, { payment: billingPayment() }) as PhisBillingDocumentIssueInput["content"];
+      try {
+        // No prefix on the Site: none, and its credit notes carry none either.
+        const unnumbered = await issue({ content: content("3600") });
+        expect(unnumbered.customerNumber).toBeNull();
+        await prefix(" pgb ");
+        const number = `PGB-${String(owner).padStart(7, "0")}`;
+        expect((await issue({ kind: "credit-note", correctsId: unnumbered.id, content: chf("100") as PhisBillingDocumentIssueInput["content"] })).customerNumber).toBeNull();
+
+        const invoice = await issue({ content: content("3600") });
+        expect(invoice.customerNumber).toBe(number);
+        expect((await readPhisBillingDocument(pool, site.id, invoice.id))!.record.customerNumber).toBe(number);
+        // A guest's purchase, a receipt and a confirmation carry none.
+        expect((await issue({ subject: null, content: content("100") })).customerNumber).toBeNull();
+        expect((await issue({ kind: "receipt", series: undefined, number: `R-${randomUUID()}`, file: "none" })).customerNumber).toBeNull();
+        expect((await issue({ kind: "confirmation", series: undefined, file: "none" })).customerNumber).toBeNull();
+        // The preview carries what issue would set.
+        const { idempotencyKey: _key, file: _file, ...preview } = issueInput({ content: content("3600") });
+        expect((await preparePhisBillingPreview(issuerActor(), preview, rules)).record.customerNumber).toBe(number);
+
+        // A credit note and a reminder print the invoice's, even after the Site's prefix changed.
+        await prefix("NEW");
+        expect((await issue({ kind: "credit-note", correctsId: invoice.id, content: chf("100") as PhisBillingDocumentIssueInput["content"] })).customerNumber).toBe(number);
+        expect((await issue({ kind: "reminder", correctsId: invoice.id, content: reminderContent("3500") })).customerNumber).toBe(number);
+        expect((await issue({ content: content("100") })).customerNumber).toBe(`NEW-${String(owner).padStart(7, "0")}`);
+
+        // An issuer names none, neither to issue nor to preview.
+        expect(await refusal(issue({ customerNumber: "PGB-0000001" } as Partial<PhisBillingDocumentIssueInput>))).toBe("invalid_input");
+        expect(await refusal(preparePhisBillingPreview(issuerActor(), { ...preview, customerNumber: null } as typeof preview, rules))).toBe("invalid_input");
+      } finally {
+        await prefix(null);
+      }
+    });
+
     it("refuses an invoice without a buyer, and a payRoute that is not one of the issuer's", async () => {
       expect(await refusal(issue({ content: chf("100", { buyer: null }) as PhisBillingDocumentIssueInput["content"] }))).toBe("invalid_input");
       expect(await refusal(issue({ content: chf("100", { payment: billingPayment({ payRoute: "other-route" }) }) as PhisBillingDocumentIssueInput["content"] }))).toBe("invalid_input");

@@ -3923,6 +3923,11 @@ routes and `phis billing`. Kinds are stored as bits wherever a set of them is: 1
   for `source_kind = 'provider'`); `series_id` and `series_year` (an issued number's series and counter
   period; unique `(site_id, series_id, number)`); an issuer's own number for a receipt or confirmation is
   unique per Site, source and kind.
+- `customer_number VARCHAR(48) NULL`: the buyer's customer number as printed (`PhisBillingDocument.customerNumber`),
+  set by Core at issue -- an invoice's from the subject's account and `sites.customer_number_prefix`, a credit
+  note's and a reminder's from their invoice -- and never changed; NULL for a guest's, a Site without a prefix,
+  a receipt, a confirmation and a Provider's document. Added 2026-12-16 before v1; an existing database adds
+  the column by hand, documents issued before keep NULL (`phi_server_dev` received it so).
 - `issued_at`; `currency`, `total_minor BIGINT`; `presentment_currency`/`presentment_minor` (both or neither).
 - `status` `pending`, `available`, `voided` (only with the `Voided` bit), `failed`; `content JSONB NULL` (an
   issued document's `PhisBillingDocumentContent`); `payment_state JSONB NULL` (`paymentState`, derived from
@@ -3951,7 +3956,7 @@ routes and `phis billing`. Kinds are stored as bits wherever a set of them is: 1
   Added 2026-12-14 before v1; an existing database receives it, with the widened
   `addon_event_outbox_subject_check` (`user.removed`), by hand (prepared as
   `/var/tmp/core-privacy-deletion/schema-hand-step.sql`; `phi_server_dev` received it so).
-- Immutable once issued: only the file (once), `status`, `payment_state`, `credited_minor`, the write-off,
+- Immutable once issued (the customer number included): only the file (once), `status`, `payment_state`, `credited_minor`, the write-off,
   `flags`, `subject_id` (on detach), the delivery (until `delivered_at`) and `version` are written after the insert.
 - Indexes: the person's list (`site_id, subject_id, issued_at DESC, id DESC` where a subject), the Site's
   list, the sale's references, the payment, the corrections, `pending` documents by age (the 24-hour void),

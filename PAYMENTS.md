@@ -1165,7 +1165,16 @@ merchant's own, issued by Add-ons -- and shows a person all of theirs and Admin 
   rolls back with the document -- gap-free, never a sequence; a voided document's number is a used number.
   With `file: "follows"` the document is `pending` until `attachFile` streams its PDF (size and sha256
   checked while it is stored, once); a receipt or confirmation may be issued with `file: "none"` and is
-  `available` at once, served as Core's page of its content. From `issue` on nothing of it changes but the
+  `available` at once, served as Core's page of its content. Core sets the buyer's customer number
+  (`customerNumber`, owner 2026-12-16) itself in the same transaction, never the issuer -- an input naming
+  one is refused (`invalid_input`), for `preview` too: an invoice's is its subject's on the Site,
+  `formatCustomerNumber(sites.customer_number_prefix, user id)` (`src/lib/customer-number.ts`, the format of
+  the registration mail), a credit note's and a reminder's -- Core's own reminders included -- the one of the
+  invoice they refer to, as printed there; `null` for a guest's invoice, where the Site has no prefix, and for
+  a receipt, a confirmation and a Provider's document. A preview carries the one `issue` would set. The renderer
+  is handed it (`PhisBillingRenderDocument.customerNumber`) and prints it with the buyer's address under its
+  own translated word; Core's page of a document's content prints it below the buyer ("Customer number",
+  "Kundennummer"). Core's delivery mail names no buyer data and stays as it is. From `issue` on nothing of it changes but the
   file, the status, the settlements, a write-off, `creditedMinor`, `Credited` and `Detached`, and
   `paymentState`, which follows from them. A credit note names its invoice and is refused where the credited
   total would pass the invoice's; the invoice's `creditedMinor` is what its credit notes that are not voided
@@ -1196,7 +1205,7 @@ merchant's own, issued by Add-ons -- and shows a person all of theirs and Admin 
   document's language -- the Site's store for the document's locale where the Site offers it, else for the
   Site's locale of the same language, else for the document's own; a translator's text, else the translation
   provider's (asked for what is missing and kept), else the word as declared -- and hands the renderer the
-  document as Core stores it (number, dates,
+  document as Core stores it (number, the buyer's customer number, dates,
   issuer, content with seller, buyer, lines, taxes per taxability, payment instructions with the payment
   code, notes, a reminder's level, and for a credit note or reminder the invoice it refers to, as printed),
   the locale (which dates and amounts are formatted in), the words, the Site's time zone and its branding --

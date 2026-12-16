@@ -8,7 +8,7 @@ import type { PhisTaxability } from "@phis/contracts/taxes";
  * and loads nothing.
  *
  * What it prints is what the content states, no more: a seller without a tax number prints nothing in its
- * place; a line or tax entry that is not taxable says why by its taxability (the legal wording stays the
+ * place; the buyer's customer number stands below the buyer's address where Core set one; a line or tax entry that is not taxable says why by its taxability (the legal wording stays the
  * issuer's template, in `notes`); a reminder states its level, the invoice it refers to and what is open of it
  * before its own lines (a fee, interest); a document with payment terms ends with them.
  */
@@ -18,7 +18,7 @@ const escape = (value: string) => value.replace(/[&<>"']/g, (char) => ({ "&": "&
 type Words = {
   taxability: Record<Exclude<PhisTaxability, "taxable">, string>;
   reminder: (level: number) => string;
-  refersTo: string; open: string; due: string; reference: string; total: string; tax: string; net: string;
+  refersTo: string; open: string; due: string; reference: string; total: string; tax: string; net: string; customerNumber: string;
 };
 
 const WORDS: Record<"en" | "de", Words> = {
@@ -26,11 +26,13 @@ const WORDS: Record<"en" | "de", Words> = {
     taxability: { "reverse-charge": "Reverse charge", exempt: "Exempt from VAT", "zero-rated": "Zero-rated", "outside-scope": "Outside the scope of VAT",
       "not-registered": "No VAT charged" },
     reminder: (level) => `Reminder ${level}`, refersTo: "Invoice", open: "Open amount", due: "Due", reference: "Reference", total: "Total", tax: "VAT", net: "Net",
+    customerNumber: "Customer number",
   },
   de: {
     taxability: { "reverse-charge": "Steuerschuldnerschaft des Leistungsempfängers", exempt: "Von der Steuer befreit", "zero-rated": "Steuersatz 0 %",
       "outside-scope": "Nicht steuerbar", "not-registered": "Ohne Mehrwertsteuer" },
     reminder: (level) => `${level}. Mahnung`, refersTo: "Rechnung", open: "Offener Betrag", due: "Fällig am", reference: "Referenz", total: "Total", tax: "MWST", net: "Netto",
+    customerNumber: "Kundennummer",
   },
 };
 
@@ -40,11 +42,12 @@ function money(minor: string, currency: string, locale: string) {
   try { return formatPhisMoney({ currency, minor }, locale); } catch { return `${currency} ${minor}`; }
 }
 
-function party(value: PhisBillingParty | null) {
+function party(value: PhisBillingParty | null, customerNumber: string | null = null) {
   if (!value) return "";
   // A seller (or buyer) without a tax number states null, and nothing is printed in its place.
   const lines = [value.name, ...value.addressLines, [value.postalCode, value.city].filter(Boolean).join(" "), value.country, value.taxId ?? ""].filter(Boolean);
-  return `<address>${lines.map(escape).join("<br>")}</address>`;
+  // The buyer's customer number below the address, where Core set one (`PhisBillingDocument.customerNumber`).
+  return `<address>${lines.map(escape).join("<br>")}${customerNumber ?? ""}</address>`;
 }
 
 /** A discount is subtracted: printed with a minus, the amount itself a magnitude. */
@@ -86,7 +89,8 @@ export function renderPhisBillingContentPage(document: PhisBillingDocument, opti
 body{font:14px/1.5 system-ui,sans-serif;max-width:46rem;margin:2rem auto;padding:0 1rem;color:#222}
 table{width:100%;border-collapse:collapse;margin:1rem 0}td{padding:.3rem .4rem;border-bottom:1px solid #ddd}.n{text-align:right;white-space:nowrap}
 header{display:flex;justify-content:space-between;gap:1rem}address{font-style:normal}h1{font-size:1.3rem}small{color:#555}
-</style></head><body><header>${party(content.seller)}${party(content.buyer)}</header>
+</style></head><body><header>${party(content.seller)}${party(content.buyer, document.customerNumber
+  ? `<br><small>${escape(words.customerNumber)} ${escape(document.customerNumber)}</small>` : null)}</header>
 <h1>${escape(document.label)}${document.number ? ` ${escape(document.number)}` : ""}</h1><p>${escape(date(document.issuedAt))}</p>
 ${reminder}<table>${rows}${net}${taxes}<tr><td colspan="3"><strong>${escape(words.total)}</strong></td><td class="n"><strong>${escape(money(content.totals.total.minor, content.currency, locale))}</strong></td></tr></table>
 ${terms}${content.notes ? `<p>${escape(content.notes)}</p>` : ""}</body></html>`;

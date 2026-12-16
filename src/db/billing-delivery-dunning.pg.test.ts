@@ -266,7 +266,10 @@ describe("billing documents Core delivers, reminds of, and previews", () => {
 
     it("reminds level by level, waits for each to go out and its period to pass, then ends; once per day", async () => {
       await settings({ interest: "5" });
-      const invoice = await openInvoice();
+      const pool = await requirePhiTestDatabase();
+      await pool.query("UPDATE phis.sites SET customer_number_prefix = 'PGD' WHERE id = $1", [site.id]);
+      const invoice = await openInvoice().finally(() => pool.query("UPDATE phis.sites SET customer_number_prefix = NULL WHERE id = $1", [site.id]));
+      expect(invoice.customerNumber).toBe(`PGD-${String(userId).padStart(7, "0")}`);
       expect(await dunPhisBillingInvoice(site.id, invoice.id, day("2026-06-30"))).toEqual({ outcome: "waiting" });
 
       const first = await dunPhisBillingInvoice(site.id, invoice.id, day("2026-07-02"));
@@ -275,7 +278,8 @@ describe("billing documents Core delivers, reminds of, and previews", () => {
       expect(await dunPhisBillingInvoice(site.id, invoice.id, day("2026-07-02"))).toEqual({ outcome: "waiting" });
       const level1 = (await read(first.documentId!)).record;
       expect(level1).toMatchObject({
-        kind: "reminder", number: "MAH-2026-0001", label: "Payment reminder", flags: PhisBillingDocumentFlag.IssuedByCore, issuedBy: null, correctsId: invoice.id,
+        // Core's reminder prints its invoice's customer number, though the Site has no prefix by now.
+        kind: "reminder", number: "MAH-2026-0001", customerNumber: invoice.customerNumber, label: "Payment reminder", flags: PhisBillingDocumentFlag.IssuedByCore, issuedBy: null, correctsId: invoice.id,
         source: { kind: "addon", addonId: ISSUER }, consumerAddonId: ISSUER, subject, reference: "R100", status: "pending",
         delivery: { channel: "email", at: null }, total: { currency: "CHF", minor: "0" }, paymentState: null,
         content: { reminder: { level: 1, openMinor: "3600" }, lines: [], payment: { dueAt: new Date(day("2026-07-02").getTime() + 10 * DAY).toISOString() } },

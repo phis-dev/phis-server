@@ -170,7 +170,7 @@ type SettlementJson = { at: string; minor: string; method: PhisBillingSettlement
   recordedBy: string | null; recordedAt: string };
 
 type DocumentRow = {
-  id: string; site_id: number; kind: PhisBillingDocumentKind; number: string | null; label: string; issuer_kind: "merchant" | "provider"; issuer_name: string;
+  id: string; site_id: number; kind: PhisBillingDocumentKind; number: string | null; customer_number: string | null; label: string; issuer_kind: "merchant" | "provider"; issuer_name: string;
   issuer_tax_id: string | null; source_kind: "provider" | "addon"; source_addon_id: string; consumer_addon_id: string; reference: string;
   subject_id: number | null; subject: string | null; payment_id: string | null; refund_id: string | null; subscription_id: string | null; period_index: number | null;
   corrects_id: string | null; tax_transaction_id: string | null; provider_reference: string | null; series_id: string | null; series_year: number | null; issued_at: Date; currency: string;
@@ -185,7 +185,7 @@ type DocumentRow = {
   delivery_channel: "email" | "paper" | null; delivered_at: Date | null; buyer_address_id: number | null;
 };
 
-const DOCUMENT_COLUMNS = `d.id::text, d.site_id, d.kind, d.number, d.label, d.issuer_kind, d.issuer_name, d.issuer_tax_id, d.source_kind, d.source_addon_id,
+const DOCUMENT_COLUMNS = `d.id::text, d.site_id, d.kind, d.number, d.customer_number, d.label, d.issuer_kind, d.issuer_name, d.issuer_tax_id, d.source_kind, d.source_addon_id,
   d.consumer_addon_id, d.reference, d.subject_id, es.reference AS subject, d.payment_id::text, d.refund_id::text, d.subscription_id::text, d.period_index,
   d.corrects_id::text, d.tax_transaction_id::text, d.provider_reference, d.series_id::text, d.series_year, d.issued_at, d.currency, d.total_minor::text, d.presentment_currency,
   d.presentment_minor::text, d.status, d.content, d.payment_state, d.content_type, d.byte_size::text, d.sha256, d.storage_key, d.idempotency_key, d.request,
@@ -209,7 +209,7 @@ function documentFromRow(row: DocumentRow): PhisStoredBillingDocument {
     issuedBySubjectId: row.issued_by_subject_id, writtenOffBySubjectId: row.written_off_by_subject_id, writtenOffKey: row.written_off_key,
     buyerAddressId: row.buyer_address_id,
     record: {
-      id: row.id, kind: row.kind, number: row.number, label: row.label,
+      id: row.id, kind: row.kind, number: row.number, customerNumber: row.customer_number, label: row.label,
       issuer: { kind: row.issuer_kind, name: row.issuer_name, taxId: row.issuer_tax_id },
       source: { kind: row.source_kind, addonId: row.source_addon_id },
       issuedAt: row.issued_at.toISOString(),
@@ -242,16 +242,16 @@ export async function insertPhisBillingDocument(db: Db, document: PhisStoredBill
   await db.query(`INSERT INTO phis.billing_documents (id, site_id, kind, number, label, issuer_kind, issuer_name, issuer_tax_id, source_kind, source_addon_id,
       consumer_addon_id, reference, subject_id, payment_id, refund_id, subscription_id, period_index, corrects_id, provider_reference, series_id, series_year,
       issued_at, currency, total_minor, presentment_currency, presentment_minor, status, content, payment_state, idempotency_key, request, retain_until, flags,
-      tax_transaction_id, due_at, issued_by_subject_id, delivery_channel, delivered_at, buyer_address_id)
+      tax_transaction_id, due_at, issued_by_subject_id, delivery_channel, delivered_at, buyer_address_id, customer_number)
     VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17, $18, $19, $20, $21, $22, $23, $24::bigint, $25, $26::bigint, $27,
-      $28::jsonb, $29::jsonb, $30, $31::jsonb, $32, $33, $34::uuid, $35, $36, $37, $38, $39)`,
+      $28::jsonb, $29::jsonb, $30, $31::jsonb, $32, $33, $34::uuid, $35, $36, $37, $38, $39, $40)`,
   [r.id, document.siteId, r.kind, r.number, r.label, r.issuer.kind, r.issuer.name, r.issuer.taxId, r.source.kind, r.source.addonId,
     r.consumerAddonId, r.reference, document.subjectId, r.payment?.paymentId ?? null, r.payment?.refundId ?? null, r.subscription?.subscriptionId ?? null,
     r.subscription?.periodIndex ?? null, r.correctsId, document.providerReference, document.seriesId, document.seriesYear, r.issuedAt, r.total.currency, r.total.minor,
     r.presentment?.currency ?? null, r.presentment?.minor ?? null, r.status, r.content === null ? null : JSON.stringify(r.content),
     r.paymentState === null ? null : JSON.stringify(r.paymentState), document.idempotencyKey, document.request === null ? null : JSON.stringify(document.request),
     r.retainUntil, r.flags, r.taxTransactionId, r.dueAt, document.issuedBySubjectId, r.delivery?.channel ?? null, r.delivery?.at ?? null,
-    document.buyerAddressId]);
+    document.buyerAddressId, r.customerNumber]);
 }
 
 /**
@@ -701,6 +701,16 @@ export async function readCurrentPhisBillingAddress(db: Db, siteId: number, id: 
     FROM chain JOIN phis.site_addresses a ON a.id = chain.id
     ORDER BY (a.flags & 16) = 0 DESC, chain.depth DESC LIMIT 1`, [siteId, id]);
   return rows[0] ? addressEntryFromRow(rows[0]) : null;
+}
+
+/**
+ * What a buyer's customer number is made of (`PhisBillingDocument.customerNumber`): the Site's customer number
+ * prefix as stored and the account behind the subject; `null` where the subject is nobody on the Site.
+ */
+export async function readPhisBillingCustomerNumberParts(db: Db, siteId: number, subjectId: number): Promise<{ prefix: string | null; userId: number } | null> {
+  const { rows } = await db.query<{ prefix: string | null; user_id: number }>(`SELECT s.customer_number_prefix AS prefix, es.user_id
+    FROM phis.entitlement_subjects es JOIN phis.sites s ON s.id = es.site_id WHERE es.site_id = $1 AND es.id = $2`, [siteId, subjectId]);
+  return rows[0] ? { prefix: rows[0].prefix, userId: rows[0].user_id } : null;
 }
 
 /** The person behind a subject row of a Site; `null` for none. */

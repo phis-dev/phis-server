@@ -19,6 +19,7 @@ import { getSiteMailConfig } from "@/lib/form-config";
 import { logRuntimeEvent } from "@/lib/log";
 import { hashPassword } from "@/lib/password";
 import { decryptRegistrationPassword } from "@/lib/registration-secret";
+import { formatCustomerNumber } from "@/lib/customer-number";
 import { requireSiteFromRequest } from "@/lib/site-context";
 
 import { PhiUserEmailSource } from "@phis/contracts/access";
@@ -28,10 +29,6 @@ import { normalizeString } from "@/lib/helpers/request";
 type ConfirmPayload = {
   token?: unknown;
 };
-
-function formatCustomerNumber(prefix: string, id: number) {
-  return `${prefix}-${String(id).padStart(7, "0")}`;
-}
 
 function buildRecipientName(firstName: string, lastName: string) {
   return [firstName.trim(), lastName.trim()].filter(Boolean).join(" ").trim();
@@ -132,7 +129,6 @@ export async function POST(request: Request) {
 
   try {
     const siteConfig = await getSiteMailConfig(site.id);
-    const customerNumberPrefix = siteConfig.customerNumberPrefix?.trim().toUpperCase() ?? "";
     const normalizedEmail = intent.email?.trim() ?? "";
     if (!normalizedEmail) {
       return NextResponse.json(
@@ -246,9 +242,7 @@ export async function POST(request: Request) {
         persistSource: "user_profiles",
       },
     });
-    const customerNumber = customerNumberPrefix
-      ? formatCustomerNumber(customerNumberPrefix, user.id)
-      : null;
+    const customerNumber = formatCustomerNumber(siteConfig.customerNumberPrefix, user.id);
     const profile = await getUserProfileByUserId(user.id);
     const profileRecipientName = profile
       ? buildRecipientName(profile.firstName, profile.lastName)
