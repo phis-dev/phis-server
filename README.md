@@ -25,7 +25,9 @@ API; the only pages it renders are the operator pages described under [Operator 
   class: `site` takes only a transport key of exactly the Site `x-phis-site-key` names
   (`phis.site_credentials`, `phis site credential`, loaded by the Site's unit as a systemd credential),
   `operator` only `api.internalToken`, which the `phis` CLI uses and no Site holds. `api.publicToken`, when
-  set, is accepted where a route names no class. Public callers are rate limited per address unless
+  set, is accepted where a route names no class, and so is a Site's key without `x-phis-site-key`: the
+  request is then not Site-scoped (a Site's global translations, `/api/v1/tr`, where the header would select
+  the Site's own catalogue). Public callers are rate limited per address unless
   `api.disableRateLimit` is `true`; a Site's key is counted per visitor where it relays a form submission. See
   `src/lib/api-v1-guard.ts`.
 - Site-scoped endpoints require `x-phis-site-key`. A request without it is not Site-scoped.

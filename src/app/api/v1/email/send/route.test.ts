@@ -20,10 +20,10 @@ vi.mock("@/lib/config", async (importOriginal) => ({
   getPhisConfigSync: mocks.getPhisConfigSync,
 }));
 vi.mock("@/lib/db", () => ({ getPool: () => ({}) }));
-// "alpha-key" is Site alpha's key and nothing else is a key.
+// "alpha-key" is Site alpha's key and nothing else is a key; `siteKey: null` finds it as alpha's.
 vi.mock("@/db/site-credentials.mts", () => ({
-  findPhisSiteCredentialWithDb: async (_db: unknown, input: { siteKey: string; secretHash: Buffer }) =>
-    input.siteKey === "alpha" && input.secretHash.equals(createHash("sha256").update("alpha-key").digest())
+  findPhisSiteCredentialWithDb: async (_db: unknown, input: { siteKey: string | null; secretHash: Buffer }) =>
+    (input.siteKey === null || input.siteKey === "alpha") && input.secretHash.equals(createHash("sha256").update("alpha-key").digest())
       ? { id: "key-1", siteId: 1 }
       : null,
   notePhisSiteCredentialUseWithDb: async () => undefined,
@@ -36,9 +36,12 @@ vi.mock("@/lib/site-context", () => ({
 
 import { POST } from "./route";
 
-const send = (token: string, body: unknown, siteKey = "alpha") => POST(new Request("https://core.test/api/v1/email/send", {
+const send = (token: string, body: unknown, siteKey: string | null = "alpha") => POST(new Request("https://core.test/api/v1/email/send", {
   method: "POST",
-  headers: { "user-agent": "phis-ui/test", "x-phis-token": token, "x-phis-site-key": siteKey, "content-type": "application/json" },
+  headers: {
+    "user-agent": "phis-ui/test", "x-phis-token": token, "content-type": "application/json",
+    ...(siteKey ? { "x-phis-site-key": siteKey } : {}),
+  },
   body: JSON.stringify(body),
 }));
 
@@ -69,6 +72,12 @@ describe("POST /api/v1/email/send", () => {
   it("refuses a Site's key sending for another Site, by header or by body", async () => {
     expect((await send("alpha-key", message, "beta")).status).toBe(403);
     expect((await send("alpha-key", { ...message, siteKey: "beta" })).status).toBe(403);
+    expect(mocks.notify).not.toHaveBeenCalled();
+  });
+
+  it("refuses a Site's key that names no Site, also with the Site in the body", async () => {
+    expect((await send("alpha-key", message, null)).status).toBe(403);
+    expect((await send("alpha-key", { ...message, siteKey: "alpha" }, null)).status).toBe(403);
     expect(mocks.notify).not.toHaveBeenCalled();
   });
 

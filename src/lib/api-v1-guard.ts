@@ -105,7 +105,8 @@ function isCrossOriginBrowserWrite(request: Request) {
  *
  * `site`: a Site runtime's own calls -- `auth/*`, `site/*`, `forms/*`, `/api/site/*`, Module media and
  * products, Add-on routes with `auth: "internal"`. Only a transport key of exactly the Site
- * `x-phis-site-key` names opens it (`phis.site_credentials`); the operator's token does not.
+ * `x-phis-site-key` names opens it (`phis.site_credentials`); the operator's token does not, and neither
+ * does a Site's key on a request that names no Site.
  *
  * `operator`: what the operator's `phis` CLI carries out through the serving instance -- Add-on commands
  * and jobs, the mail outbox, Media imports and repairs, `/api/v1/operator/sites/*`. Only
@@ -114,12 +115,23 @@ function isCrossOriginBrowserWrite(request: Request) {
 export type ApiV1TokenClass = "site" | "operator";
 
 type GuardOptions = {
-  /** The route's class. Absent, any token -- the public one included -- passes, and with `allowMissingToken` none. */
+  /**
+   * The route's class. Absent, any token -- the public one included -- passes, and with `allowMissingToken`
+   * none; a Site's key then passes without `x-phis-site-key` too, and the request is not Site-scoped.
+   */
   token?: ApiV1TokenClass;
   allowMissingToken?: boolean;
 };
 
-/** Who presented which token: the operator, a Site by its own key, the public read token, or nobody. */
+/**
+ * Who presented which token: the operator, a Site by its own key, the public read token, or nobody.
+ *
+ * `site` is a key of the Site `x-phis-site-key` names, or -- where the request names none -- an active key
+ * of whichever Site it was issued to. The second is what a Site's global translations are (`/api/v1/tr`
+ * without the header: the header there selects the Site's own catalogue). It opens nothing Site-scoped: a
+ * route of class `site` still wants the Site named, and every Site-scoped read takes its Site from the
+ * header alone (`resolveSiteFromHeaders`).
+ */
 export type ApiV1TokenMode = "operator" | "site" | "public" | null;
 
 function getPublicToken() {
@@ -189,6 +201,7 @@ function noteSiteKeyMiss(missKey: string, address: string | null, now: number) {
   siteKeyMissesByAddress.set(address, { count: 1, until: now + SITE_KEY_MISS_MS });
 }
 
+/** `siteKey` empty: the request names no Site, and the key is confirmed as whichever Site's it is. */
 async function confirmSiteKey(siteKey: string, secretHash: Buffer, address: string | null) {
   const cacheKey = `${secretHash.toString("hex")}\n${siteKey}`;
   const now = Date.now();
@@ -198,7 +211,7 @@ async function confirmSiteKey(siteKey: string, secretHash: Buffer, address: stri
   if ((siteKeyMisses.get(missKey) ?? 0) > now) return null;
   const window = address ? siteKeyMissesByAddress.get(address) : undefined;
   if (window && window.until > now && window.count >= SITE_KEY_MISSES_PER_ADDRESS) return null;
-  const found = await findPhisSiteCredentialWithDb(getPool(), { siteKey, secretHash });
+  const found = await findPhisSiteCredentialWithDb(getPool(), { siteKey: siteKey || null, secretHash });
   if (!found) {
     siteKeyCache.delete(cacheKey);
     noteSiteKeyMiss(missKey, address, now);
@@ -227,10 +240,15 @@ async function resolveTokenMode(request: Request): Promise<ApiV1TokenMode> {
     return "public";
   }
   const siteKey = normalizePhiSiteKey(request.headers.get(PHIS_SITE_KEY_HEADER));
-  if (siteKey && await confirmSiteKey(siteKey, provided, readPhiClientIp(request))) {
+  if (await confirmSiteKey(siteKey, provided, readPhiClientIp(request))) {
     return "site";
   }
   return null;
+}
+
+/** Whether the request names a Site (`x-phis-site-key`), which a route of class `site` requires. */
+function namesSite(request: Request) {
+  return normalizePhiSiteKey(request.headers.get(PHIS_SITE_KEY_HEADER)) !== "";
 }
 
 const tokenModes = new WeakMap<Request, Promise<ApiV1TokenMode>>();
@@ -253,7 +271,7 @@ export async function guardApiV1(request: Request, options: GuardOptions = {}) {
 
   if (
     options.token
-      ? tokenMode !== options.token
+      ? tokenMode !== options.token || (options.token === "site" && !namesSite(request))
       : !options.allowMissingToken && tokenMode === null
   ) {
     return NextResponse.json({ error: "Forbidden." }, { status: 403 });

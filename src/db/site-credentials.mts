@@ -178,16 +178,21 @@ export async function revokePhisSiteCredentialsWithDb(
   return revoked.rows.map(toView);
 }
 
-/** The active key of exactly the Site named, or null: another Site's key, a revoked one or none is refused alike. */
+/**
+ * The active key of exactly the Site named, or null: another Site's key, a revoked one or none is refused alike.
+ *
+ * `siteKey: null` names no Site: the key is found as whichever Site's it is (`secret_hash` is unique), for a
+ * request that is not Site-scoped -- a Site's global translations (`/api/v1/tr` without `x-phis-site-key`).
+ */
 export async function findPhisSiteCredentialWithDb(
   db: Db,
-  input: { siteKey: string; secretHash: Buffer },
+  input: { siteKey: string | null; secretHash: Buffer },
 ): Promise<{ id: string; siteId: number } | null> {
   const { rows } = await db.query<{ id: string; site_id: number }>(
     `SELECT c.id::text AS id, c.site_id
        FROM phis.site_credentials c
        JOIN phis.sites s ON s.id = c.site_id
-      WHERE c.secret_hash = $1 AND s.key = $2 AND (c.flags & $3) = 0`,
+      WHERE c.secret_hash = $1 AND ($2::text IS NULL OR s.key = $2::text) AND (c.flags & $3) = 0`,
     [input.secretHash, input.siteKey, PhisSiteCredentialFlag.Revoked],
   );
   const row = rows[0];

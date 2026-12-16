@@ -18,10 +18,11 @@ vi.mock("@/lib/config", async (importOriginal) => ({
 }));
 vi.mock("@/lib/db", () => ({ getPool: () => ({}) }));
 vi.mock("@/db/site-credentials.mts", () => ({
-  findPhisSiteCredentialWithDb: async (_db: unknown, input: { siteKey: string; secretHash: Buffer }) => {
+  // `siteKey: null` finds the key as whichever Site's it is, as the query does by its unique digest.
+  findPhisSiteCredentialWithDb: async (_db: unknown, input: { siteKey: string | null; secretHash: Buffer }) => {
     mocks.lookups += 1;
     const key = mocks.keys.get(input.secretHash.toString("hex"));
-    return key && key.siteKey === input.siteKey ? { id: key.id, siteId: key.siteId } : null;
+    return key && (input.siteKey === null || key.siteKey === input.siteKey) ? { id: key.id, siteId: key.siteId } : null;
   },
   notePhisSiteCredentialUseWithDb: async (_db: unknown, id: string) => { mocks.notes.push(id); },
 }));
@@ -121,6 +122,32 @@ describe("the token classes", () => {
     for (let index = 0; index < 5; index += 1) expect(await call("alpha-key", { token: "site" })).toBeNull();
     expect(mocks.lookups).toBe(1);
     expect(mocks.notes).toEqual(["key-1"]);
+  });
+
+  /*
+   * A Site's global translations: `/api/v1/tr` without `x-phis-site-key`, which there would select the
+   * Site's own catalogue. 0.15.0 refused them (403), and every page outside the source locale with them.
+   */
+  it("takes a Site's key that names no Site where the route names no class, and nowhere else", async () => {
+    activeKey("alpha-key", "alpha");
+    const request = new Request("https://core.test/api/v1/tr", {
+      method: "POST",
+      headers: { "user-agent": "phis-ui/1.0", "x-phis-token": "alpha-key" },
+    });
+    expect(await guardApiV1(request)).toBeNull();
+    expect(await readApiV1TokenMode(request)).toBe("site");
+
+    // A route of class `site` still wants its Site named, and an operator route never takes a Site's key.
+    expect((await call("alpha-key", { token: "site" }, null))?.status).toBe(403);
+    expect((await call("alpha-key", { token: "operator" }, null))?.status).toBe(403);
+    // Naming a Site still has to name the key's own.
+    expect((await call("alpha-key", {}, "beta"))?.status).toBe(403);
+  });
+
+  it("refuses an unknown or revoked key that names no Site", async () => {
+    activeKey("alpha-key", "alpha").revoke();
+    expect((await call("alpha-key", {}, null))?.status).toBe(403);
+    expect((await call("made-up", {}, null))?.status).toBe(403);
   });
 
   it("names the mode once per request, for the handler after the guard", async () => {

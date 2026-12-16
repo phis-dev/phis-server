@@ -43,7 +43,7 @@ describe("Site transport keys", () => {
     await closePhiTestPool();
   });
 
-  const find = async (siteKey: string, secret: string) =>
+  const find = async (siteKey: string | null, secret: string) =>
     findPhisSiteCredentialWithDb(await requirePhiTestDatabase(), { siteKey, secretHash: hashPhisSiteCredentialSecret(secret) });
 
   it("keeps only the digest, and finds the key for its own Site alone", async () => {
@@ -58,6 +58,9 @@ describe("Site transport keys", () => {
     await expect(find(alpha.key, secret)).resolves.toEqual({ id: credential.id, siteId: alpha.id });
     await expect(find(beta.key, secret)).resolves.toBeNull();
     await expect(find(alpha.key, `${secret}x`)).resolves.toBeNull();
+    // Naming no Site, the key is found as its own Site's (a Site's global translations), and nothing else is.
+    await expect(find(null, secret)).resolves.toEqual({ id: credential.id, siteId: alpha.id });
+    await expect(find(null, `${secret}x`)).resolves.toBeNull();
   });
 
   it("refuses a revoked key and never revokes it twice", async () => {
@@ -68,6 +71,7 @@ describe("Site transport keys", () => {
     const revoked = await revokePhisSiteCredentialsWithDb(pool, { siteId: alpha.id, id: credential.id });
     expect(revoked).toEqual([expect.objectContaining({ id: credential.id, flags: PhisSiteCredentialFlag.Revoked, state: "revoked" })]);
     await expect(find(alpha.key, secret)).resolves.toBeNull();
+    await expect(find(null, secret)).resolves.toBeNull();
     await expect(revokePhisSiteCredentialsWithDb(pool, { siteId: alpha.id, id: credential.id })).resolves.toEqual([]);
   });
 
