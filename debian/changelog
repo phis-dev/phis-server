@@ -1,3 +1,34 @@
+phis (0.15.0-1) unstable; urgency=medium
+
+  * Sites under their own Linux account (one-account model): unit user and
+    group per Site (phis site config set user), hardened units, update and
+    reconcile without the database, Site trees owned by the Site, fixed
+    modes for the static pool, Local media and the stage's config files.
+  * A transport key of its own for every Site, made on the Site's host and
+    passed by LoadCredential; several instances of a Site on one host;
+    Site changes reach every instance; readiness route.
+  * Customer numbers from the Site's customer number series (reserved key
+    "customer", site_customer_numbers), given on membership and on invoice
+    issue; phis site customer-numbers assign; users:v1 customerNumber as a
+    granted field; billing documents carry the buyer's customer number.
+    sites.customer_number_prefix is gone.
+  * notices:v1 for Core and Add-ons, resolved notices deleted after
+    notices.resolvedRetentionDays; Add-on event stall threshold.
+  * Group nesting and group rules in entitlements:v1; the nesting
+    recompute starts at the person's own rows (no Site-wide loop on
+    unanalyzed edges).
+  * Private CDN files (publish --private, signed short-lived addresses).
+  * CLI: Site export and import, Area/Theme commands, members and Core
+    roles, phis secret export, addon config reads, help per command.
+  * Hooks: deliveryRetry "onFailure"; billing retention on one time base;
+    release.json carries uiVersion; contracts 0.15.0.
+  * Database: CREATE-only additions in 001_create_phis.pgsql; existing
+    installations run the operator's SQL for billing_documents
+    .customer_number, site_customer_numbers and the widened checks before
+    phis schema apply.
+
+ -- Marius Schumacher <marius.schumacher@phisys.com>  Wed, 16 Dec 2026 13:30:00 +0000
+
 phis (0.14.4-1) unstable; urgency=medium
 
   * Account deletion and removal from a Site follow one procedure: refused
