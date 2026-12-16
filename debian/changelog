@@ -1,3 +1,13 @@
+phis (0.15.1-1) unstable; urgency=medium
+
+  * A Site's own key is accepted without x-phis-site-key for requests that
+    are not Site-scoped: the Site's global translations (/api/v1/tr)
+    answered 403 under 0.15, so pages outside the source locale, the Admin
+    and the search indexer failed. Routes of class site still require the
+    Site to be named.
+
+ -- Marius Schumacher <marius.schumacher@phisys.com>  Wed, 16 Dec 2026 15:10:00 +0000
+
 phis (0.15.0-1) unstable; urgency=medium
 
   * Sites under their own Linux account (one-account model): unit user and
