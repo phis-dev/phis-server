@@ -146,11 +146,11 @@ is the package's (a link to `/usr/share/phis/phis-config.json`) or the operator'
 commands on a Site's host read it. A file the CLI or the server cannot read is an error naming the file and
 the account; only a missing file counts as empty.
 
-The CLI writes `phis-runtime.json` through a temporary file and a rename. A running server caches the
-merged configuration for up to four hours; restart it after a CLI command that changes
-`phis-runtime.json` (`db bootstrap`, `install --email-from`, `operator add|passwd|enable|disable|del`, `site add|del` and `site
-config set|add|del` for `sites.overrides`, `secret init-key`, `auth import-secrets`), or the running
-server keeps the old values for up to four hours.
+The CLI writes `phis-runtime.json` through a temporary file and a rename. A running server checks the
+modification time of `phis-config.json` and `phis-runtime.json` on every access and reads them again when one
+changed, so a CLI command that changes `phis-runtime.json` (`db bootstrap`, `install --email-from`,
+`operator add|passwd|enable|disable|del`, `site add|del` and `site config set|add|del` for `sites.overrides`,
+`secret init-key`, `auth import-secrets`) or an edit by hand takes effect without a restart.
 
 ## What a command needs
 
@@ -175,7 +175,7 @@ marked *(site)* is one a Site's own administrator may run through a later Site C
 the operator's. `phis <command> --help` prints the command's usage, its host and its flags.
 
 <!-- commands-by-host:start -->
-**core** (187): `config`, `config paths`, `config validate`, `config init-keys`, `setup enable`, `setup disable`, `setup status`, `install`, `schema check`, `schema apply`, `schema drop`, `db drop`, `stage remove`, `db bootstrap`, `site list`, `site add`, `site set`, `site enable`, `site disable`, `site del`, `site locale add` (site), `site locale del` (site), `site member add` (site), `site role set` (site), `site export` (site), `site import` (site), `area show` (site), `area modules` (site), `area set` (site), `area revert` (site), `theme use` (site), `site admin` (site), `site user`, `user delete` (site), `site customer-numbers assign`, `site credential issue`, `site credential rotate`, `site credential revoke`, `site credential list`, `site credential add`, `site config set source`, `site config set user`, `site config add`, `site config del`, `site config systemd`, `site config docker-compose`, `site config runtime`, `addon list`, `addon check`, `addon install`, `addon upgrade`, `addon migrate`, `addon enable`, `addon disable`, `addon reconcile`, `addon remove`, `addon purge`, `addon forget`, `addon site`, `addon config` (site), `grant show` (site), `grant set` (site), `grant remove` (site), `grant team` (site), `addon owner`, `addon storage`, `addon job`, `addon jobs`, `addon commands`, `addon command`, `addon users`, `mail drain`, `email test`, `storage list`, `storage add`, `storage set`, `storage use`, `storage disable`, `storage enable`, `storage del`, `storage cors`, `storage probe`, `cdn attach`, `cdn detach`, `cdn publish`, `cdn list`, `cdn withdraw`, `cdn check`, `cdn access`, `cdn grants`, `payment profile list`, `payment profile add`, `payment profile set`, `payment profile probe`, `payment profile enable`, `payment profile retire`, `product list` (site), `product show` (site), `product release`, `product lock`, `product unlock`, `product withdraw`, `product deliverer release`, `billing source list`, `billing source allow`, `billing source deny`, `billing series list`, `billing series preview`, `billing series add`, `billing series edit`, `billing series close`, `billing documents list`, `billing documents retry`, `tax profile list`, `tax profile add`, `tax profile set`, `tax profile probe`, `tax profile enable`, `tax profile disable`, `tax profile retire`, `tax profile grant`, `tax profile revoke`, `tax registrations list`, `tax registrations add`, `tax registrations end`, `tax rates list`, `tax rates propose`, `tax rates changes`, `tax rates confirm`, `tax rates reject`, `tax rates import`, `tax sources list`, `tax sources add`, `tax sources remove`, `tax sources order`, `tax sources probe`, `tax sources sync`, `tax sources schedule`, `tax journal`, `tax report`, `entitlement source list`, `entitlement source allow`, `entitlement source deny`, `entitlement list` (site), `entitlement grant` (site), `entitlement revoke` (site), `entitlement delivery` (site), `entitlement group-rule list` (site), `entitlement group-rule set` (site), `entitlement group-rule remove` (site), `secret init-key`, `secret set`, `secret check`, `secret list`, `secret del`, `secret export`, `secret rotate-key`, `secret reencrypt`, `secret drop-previous-keys`, `secret instance list`, `secret instance create`, `secret instance replace`, `secret instance withdraw`, `secret instance delete`, `secret instance grant`, `secret instance revoke`, `auth restore-preset` (site), `auth import-secrets`, `operator list`, `operator add`, `operator passwd`, `operator enable`, `operator disable`, `operator del`, `media check`, `media import` (site), `page list` (site), `page reset` (site), `translations usage`, `translations status` (site), `translations export` (site), `translations import` (site), `maintain`, `licenses check` (site), `instance list`, `instance drain`, `instance prune`
+**core** (190): `config`, `config paths`, `config validate`, `config init-keys`, `setup enable`, `setup disable`, `setup status`, `install`, `schema check`, `schema apply`, `schema drop`, `db drop`, `stage remove`, `db bootstrap`, `site list`, `site add`, `site set`, `site enable`, `site disable`, `site del`, `site locale add` (site), `site locale del` (site), `site member add` (site), `site role set` (site), `site export` (site), `site import` (site), `area show` (site), `area modules` (site), `area set` (site), `area revert` (site), `theme use` (site), `site admin` (site), `site user`, `user delete` (site), `site customer-numbers assign`, `site credential issue`, `site credential rotate`, `site credential revoke`, `site credential list`, `site credential add`, `site config set source`, `site config set user`, `site config add`, `site config del`, `site config systemd`, `site config docker-compose`, `site config runtime`, `addon list`, `addon check`, `addon install`, `addon upgrade`, `addon migrate`, `addon enable`, `addon disable`, `addon reconcile`, `addon remove`, `addon purge`, `addon forget`, `addon site`, `addon config` (site), `grant show` (site), `grant set` (site), `grant remove` (site), `grant team` (site), `addon owner`, `addon storage`, `addon job`, `addon jobs`, `addon commands`, `addon command`, `addon users`, `mail drain`, `email test`, `storage list`, `storage add`, `storage set`, `storage use`, `storage disable`, `storage enable`, `storage del`, `storage cors`, `storage probe`, `cdn attach`, `cdn detach`, `cdn publish`, `cdn list`, `cdn withdraw`, `cdn check`, `cdn access`, `cdn grants`, `cdn import-hosts list`, `cdn import-hosts add`, `cdn import-hosts remove`, `payment profile list`, `payment profile add`, `payment profile set`, `payment profile probe`, `payment profile enable`, `payment profile retire`, `product list` (site), `product show` (site), `product release`, `product lock`, `product unlock`, `product withdraw`, `product deliverer release`, `billing source list`, `billing source allow`, `billing source deny`, `billing series list`, `billing series preview`, `billing series add`, `billing series edit`, `billing series close`, `billing documents list`, `billing documents retry`, `tax profile list`, `tax profile add`, `tax profile set`, `tax profile probe`, `tax profile enable`, `tax profile disable`, `tax profile retire`, `tax profile grant`, `tax profile revoke`, `tax registrations list`, `tax registrations add`, `tax registrations end`, `tax rates list`, `tax rates propose`, `tax rates changes`, `tax rates confirm`, `tax rates reject`, `tax rates import`, `tax sources list`, `tax sources add`, `tax sources remove`, `tax sources order`, `tax sources probe`, `tax sources sync`, `tax sources schedule`, `tax journal`, `tax report`, `entitlement source list`, `entitlement source allow`, `entitlement source deny`, `entitlement list` (site), `entitlement grant` (site), `entitlement revoke` (site), `entitlement delivery` (site), `entitlement group-rule list` (site), `entitlement group-rule set` (site), `entitlement group-rule remove` (site), `secret init-key`, `secret set`, `secret check`, `secret list`, `secret del`, `secret export`, `secret rotate-key`, `secret reencrypt`, `secret drop-previous-keys`, `secret instance list`, `secret instance create`, `secret instance replace`, `secret instance withdraw`, `secret instance delete`, `secret instance grant`, `secret instance revoke`, `auth restore-preset` (site), `auth import-secrets`, `operator list`, `operator add`, `operator passwd`, `operator enable`, `operator disable`, `operator del`, `media check`, `media import` (site), `page list` (site), `page reset` (site), `translations usage`, `translations status` (site), `translations export` (site), `translations import` (site), `maintain`, `licenses check` (site), `instance list`, `instance drain`, `instance prune`
 
 **site** (18): `site check` (site), `site credential generate`, `site static sync`, `site static list`, `site actions-key rotate`, `site drain`, `site undrain`, `init` (site), `reconcile` (site), `update` (site), `module list` (site), `module add` (site), `module del` (site), `module sync` (site), `module check` (site), `module media sync` (site), `module media list` (site), `module media bind` (site)
 
@@ -209,8 +209,7 @@ question has a flag; without a terminal, a missing required answer stops the com
      source locale); then `--site-admin-email` with `--site-admin-password` (generated and printed once when
      missing) as in `phis site admin`.
   8. Closes the setup window.
-  9. Enables and restarts `phis@<stage>.service`, so the server reads what was written (it caches the
-     configuration for hours). Only for a stage under `/srv/phis/stages/`.
+  9. Enables and restarts `phis@<stage>.service`. Only for a stage under `/srv/phis/stages/`.
   10. Web server, with `--domain`: when Apache, nginx or Caddy is installed -- on Windows Caddy alone --
      (`--proxy` picks one where several are),
      as `phis proxy config --write`; otherwise the file is printed. HTTPS is not a step: `phis proxy tls`.
@@ -279,7 +278,7 @@ Parses both files and validates the merged configuration: types of `sites.*`, `p
 (email and `passwordHash` present, no duplicates), 64-character hex keys
 (`auth.transactionEncryptionKey`, `secrets.encryptionKey`), `media`, `translation` (the source
 locales must be in `translation.supportedLocales`), `forms.timeouts`, and the presence of the
-retired `auth.secrets` field, and `notices` (`resolvedRetentionDays`, `addonEventsStallAfterMinutes`: bounds,
+retired `auth.secrets` field, `runtimeMetrics.retentionDays` (bounds), and `notices` (`resolvedRetentionDays`, `addonEventsStallAfterMinutes`: bounds,
 Add-on ids, and that every Site key it names is a Site's, asked of the database only where it names any; a
 database that cannot be asked is an issue then). Exits `1` on any issue. JSON: `{ok, staticError,
 runtimeError, issues}`.
@@ -293,7 +292,7 @@ first command that needs it. `bootstrap.enabled` is reported: the setup is a win
 Makes the keys an installation generates for itself, only those that are missing: `api.internalToken`,
 `auth.transactionEncryptionKey`, `registration.intentEncryptionKey`, `operator.sessionSecret` (64 hex each)
 and `secrets.encryptionKey` (with key version 1). A key that is there is kept, because replacing one orphans
-what it protects. A fresh Debian install runs it; restart the server afterwards. JSON: `{ok, action,
+what it protects. A fresh Debian install runs it. JSON: `{ok, action,
 created, path}`.
 
 ## db
@@ -2119,6 +2118,18 @@ CDN host's private log records. Grants older than 13 months are forgotten by `qu
 (`phis maintain --task queue-retention`). `--json`: `{ ok, action: "cdn.grants", site, grants: [{ key,
 subject, addonId, nonce, flags, mintedAt, expiresAt }] }`.
 
+### `phis cdn import-hosts list|add|remove --site <site key> [<host>]`
+
+The hosts an Add-on's `cdn-publish:v1` may import from or link to for this Site (for example the copy mode of
+`@phis/releases` sources); empty by default, which imports and links nothing. Written only here, on the Core
+host: neither the Site's administration nor the configuration files set it. A host is a lowercase name without
+scheme, port, path or wildcard, matched exactly (`github.com`); every redirect of an import is checked against
+the list again. The Site needs a CDN (`phis cdn attach`). `add` and `remove` are idempotent and answer with the
+list afterwards. The server reads the list at each import, so a change applies at once. `--json`: `{ ok, action:
+"cdn.import-hosts.list|add|remove", site, [host, changed,] hosts }`. Example for a Site that publishes GitHub
+releases: `phis cdn import-hosts add --site acme github.com`, then `release-assets.githubusercontent.com` and
+`objects.githubusercontent.com`.
+
 ### `phis cdn nginx --site <site key> --upstream <origin> [--format nginx|apache|caddy] [--tls] [--secret-file <path>] [--private-host <bucket>] [--write]`
 
 The server block for the CDN's host, which is taken from the public base URL and must have no path. It allows
@@ -2346,9 +2357,7 @@ was imported. Requires `secrets.encryptionKey`.
 
 Platform operators are the accounts of the operator UI (`/operator`). They live in
 `platformSuperUsers` of `phis-runtime.json` (argon2 password hashes), not in the database. The server
-caches that file for up to four hours: restart it after every `operator` command that changes
-something, or a new operator cannot sign in, and a removed or disabled one still can, until the cache
-expires.
+rereads that file when it changes, so every `operator` command takes effect without a restart.
 
 | Command | Effect |
 | --- | --- |
@@ -2437,7 +2446,7 @@ the same). An entry with `translation: null` is skipped. Refused, each with its 
 message the store no longer holds, a source that changed since the export (the hash and the text are
 compared), an empty translation, one whose placeholders (`%n`, `%1`, `{name}`) differ from the source's,
 and for an `html` unit one whose tags differ. A translation the store already holds is kept unless
-`--overwrite`. One transaction; `--dry-run` rolls it back and reports what it would write. It is an
+`--overwrite`. Into a Site's store only a locale the Site offers is written: any other file is refused with the Site's locales named, exit `1`, nothing written. One transaction; `--dry-run` rolls it back and reports what it would write. It is an
 editor's write, so the change markers move and every Site reads the new texts. Needs `database.uri`.
 TRANSLATIONS.md, "Translating through a file".
 
@@ -2605,7 +2614,7 @@ With `--site` the sender is that
 Site's own (`mail_from_name <mail_from>` of its row, as the notification outbox sends it); the transport
 is the same, since the server holds no per-Site SMTP settings or credentials. The configuration is read
 from the stage's files, not from a running server, so a change to `phis-runtime.json` is tested before the
-server is restarted.
+server reads it.
 
 It prints, per target tried, either `accepted` with the server's answer and the queue id read from it
 (`queued as …`, `id=…`), or where it failed: `connect`, `tls`, `auth`, `sender` (MAIL FROM refused),
@@ -2615,7 +2624,7 @@ shows. Exits `1` when no target accepted the message. JSON:
 `{ok, action, siteKey, from, to, accepted, attempts, recordPath}`.
 
 The operator console has the same as "Send test email" under Infrastructure, to the signed-in
-operator's address by default; it uses the configuration the server has cached.
+operator's address by default; it uses the configuration as the files hold it.
 
 ## licenses
 
@@ -2694,7 +2703,7 @@ Deletes rows of instances silent for longer than `--forget-after` seconds (defau
 | Install an Add-on | `phis addon install`, `reconcile`, `migrate`, `enable`, `reconcile`, `phis addon site --enable` ([INSTALL.md](./INSTALL.md#10-add-add-ons)) |
 | Remove an Add-on | `phis addon site --disable` per Site, `addon disable`, `addon reconcile`, `addon remove`, then `addon purge` to discard data |
 | Reset a forgotten Site admin password | `phis site user --site <site> --email <email> --password <pw> --overwrite` |
-| Reset an operator password | `phis operator passwd --email <email> --password <pw>`, restart the server |
+| Reset an operator password | `phis operator passwd --email <email> --password <pw>` |
 | Take a server instance out of rotation | `phis instance drain --id <id>` |
 | Roll out a release on one host with several instances | [Rolling out on one host](#rolling-out-on-one-host) |
 | Remove a stage | `phis stage remove --local-db --backup <file>` to see the plan, then again with `--force`; `apt purge phis` once no stage is left ([README.Debian](../debian/README.Debian)) |

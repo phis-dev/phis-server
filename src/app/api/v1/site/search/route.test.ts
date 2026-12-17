@@ -7,6 +7,7 @@ const mocks = vi.hoisted(() => ({
   search: vi.fn(),
 }));
 
+vi.mock("@/db/sites", () => ({ readSiteAvailableLocales: async () => ["en", "de"] }));
 vi.mock("@/lib/api-v1-guard", () => ({ guardApiV1: mocks.guard, readApiV1TokenMode: async () => "site" }));
 vi.mock("@/lib/site-context", () => ({ requireSiteFromRequest: mocks.site }));
 vi.mock("@/db/site-search", () => ({ searchSiteDocuments: mocks.search }));
@@ -27,8 +28,15 @@ describe("the Site search read", () => {
   beforeEach(() => {
     vi.clearAllMocks();
     mocks.guard.mockReturnValue(null);
-    mocks.site.mockResolvedValue({ id: 31, key: "skeleton" });
+    mocks.site.mockResolvedValue({ id: 31, key: "skeleton", defaultLocale: "en" });
     mocks.search.mockResolvedValue({ hits: [{ path: "/docs", title: "Docs" }], total: 1 });
+  });
+
+  it("searches in the Site's own locale where the request names one the Site does not offer", async () => {
+    await read("q=install", { "x-locale": "de-CH" });
+    expect(mocks.search).toHaveBeenCalledWith(expect.objectContaining({ locale: "de" }));
+    await read("q=install", { "x-locale": "it" });
+    expect(mocks.search).toHaveBeenLastCalledWith(expect.objectContaining({ locale: "en" }));
   });
 
   it("searches the Public Area in the request's locale by default", async () => {

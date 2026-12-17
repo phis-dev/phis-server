@@ -12,7 +12,8 @@ import { searchSiteDocuments } from "@/db/site-search";
 import { createJsonResponse } from "@/lib/api-response";
 import { guardApiV1 } from "@/lib/api-v1-guard";
 import { isPhisCmsAreaKey, resolvePhisCmsAreaMask } from "@/lib/constants/cms-areas";
-import { resolveRequestLocale } from "@/lib/locale";
+import { resolveSiteLocale } from "@/lib/locale";
+import { readSiteAvailableLocales } from "@/db/sites";
 import { requireSiteFromRequest } from "@/lib/site-context";
 
 /**
@@ -49,7 +50,12 @@ export async function GET(request: NextRequest) {
     return NextResponse.json({ error: "Invalid search limit." }, { status: 400 });
   }
 
-  const locale = resolveRequestLocale(request.headers);
+  const locale = resolveSiteLocale({
+    requestedLocale: request.headers.get("x-locale"),
+    browserLocale: request.headers.get("accept-language"),
+    defaultLocale: site.defaultLocale,
+    availableLocales: await readSiteAvailableLocales(site.id),
+  }).locale;
   const query = readPhiSearchQuery(searchParams.get(PHI_SEARCH_QUERY_PARAM));
   const result = query
     ? await searchSiteDocuments({ siteId: site.id, areaMask, locale, query, limit })

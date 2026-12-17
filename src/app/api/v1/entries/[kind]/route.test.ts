@@ -10,6 +10,7 @@ const mocks = vi.hoisted(() => ({
   standIn: { value: false },
 }));
 
+vi.mock("@/db/sites", () => ({ readSiteAvailableLocales: async () => ["en", "de", "fr"] }));
 vi.mock("@/lib/api-v1-guard", () => ({ guardApiV1: () => null }));
 vi.mock("@/lib/site-context", () => ({ requireSiteFromRequest: mocks.site }));
 vi.mock("@/db/site-content-entries", () => ({
@@ -42,7 +43,7 @@ vi.mock("@/lib/log", () => ({
 
 import { GET } from "./route";
 
-const SITE = { id: 3, key: "example", sourceLocale: "en" };
+const SITE = { id: 3, key: "example", sourceLocale: "en", defaultLocale: "en" };
 
 function field(text: string, translated = false) {
   return { text, source: text, translated };

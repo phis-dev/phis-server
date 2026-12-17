@@ -18,6 +18,7 @@ import {
   replaceSiteCdnFileRequirements,
   setSiteCdnPrivate,
   sumSiteCdnStoredBytes,
+  changeSiteCdnImportHost,
   type SiteCdnProfileRecord,
   type SiteCdnRecord,
 } from "../db/site-cdn.mts";
@@ -34,6 +35,7 @@ import {
   presentPhisCdnAdminFile,
   readPhisCdnArchNames,
   readPhisCdnOsNames,
+  readPhisCdnImportHost,
   readPhisCdnPublicBaseUrl,
 } from "../lib/cdn-core.ts";
 import {
@@ -637,7 +639,41 @@ export async function listCdnGrants(deps: PhisCdnCommandDeps, flags: FlagMap) {
   return { ok: true, action: "cdn.grants" as const, site: site.key, grants };
 }
 
-export async function runPhisCdnCommand(deps: PhisCdnCommandDeps, command: string | undefined, flags: FlagMap) {
+/**
+ * `phis cdn import-hosts list|add|remove --site <key> [<host>]`: the hosts an Add-on's `cdn-publish:v1` may
+ * import from or link to for this Site. Written only here, on the Core host; each host is a lowercase name,
+ * without scheme, port, path or wildcard, matched exactly.
+ */
+export async function runCdnImportHosts(deps: PhisCdnCommandDeps, args: readonly string[], flags: FlagMap) {
+  const [verb, ...rest] = args;
+  if (verb !== "list" && verb !== "add" && verb !== "remove") {
+    throw new Error("Unknown import-hosts command. Use: phis cdn import-hosts list|add|remove --site <site key> [<host>]");
+  }
+  const site = await requireSite(deps.pool, flags);
+  const cdn = await readSiteCdn(deps.pool, site.id);
+  if (!cdn) throw new Error(`Site ${site.key} has no CDN. Attach one first: phis cdn attach --site ${site.key} --profile <key> --public-base-url <url>.`);
+  if (verb === "list") {
+    if (rest.length > 0) throw new Error("phis cdn import-hosts list takes no host.");
+    return { ok: true, action: "cdn.import-hosts.list" as const, site: site.key, hosts: [...cdn.importHosts].sort() };
+  }
+  if (rest.length !== 1) throw new Error(`phis cdn import-hosts ${verb} takes one host name.`);
+  const host = readPhisCdnImportHost(rest[0]!);
+  if (!host) throw new Error(`"${rest[0]}" is not a host name: use lowercase labels (github.com), without scheme, port, path or wildcard.`);
+  const after = await changeSiteCdnImportHost(deps.pool, site.id, host, verb);
+  const changed = after !== null;
+  // Unchanged: the list read above already says it (host there for add, absent for remove).
+  const hosts = after ?? cdn.importHosts;
+  return {
+    ok: true,
+    action: verb === "add" ? "cdn.import-hosts.add" as const : "cdn.import-hosts.remove" as const,
+    site: site.key,
+    host,
+    changed,
+    hosts: [...hosts].sort(),
+  };
+}
+
+export async function runPhisCdnCommand(deps: PhisCdnCommandDeps, command: string | undefined, flags: FlagMap, args: readonly string[] = []) {
   switch (command) {
     case "attach": return attachCdn(deps, flags);
     case "detach": return detachCdn(deps, flags);
@@ -650,7 +686,8 @@ export async function runPhisCdnCommand(deps: PhisCdnCommandDeps, command: strin
     case "rotate-secret": return rotateCdnSecret(deps, flags);
     case "access": return setCdnFileAccess(deps, flags);
     case "grants": return listCdnGrants(deps, flags);
+    case "import-hosts": return runCdnImportHosts(deps, args, flags);
     default:
-      throw new Error("Unknown cdn command. Use: attach, detach, publish, list, withdraw, check, access, grants, nginx, tls, rotate-secret");
+      throw new Error("Unknown cdn command. Use: attach, detach, publish, list, withdraw, check, access, grants, import-hosts, nginx, tls, rotate-secret");
   }
 }

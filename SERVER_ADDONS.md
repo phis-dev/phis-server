@@ -892,6 +892,7 @@ Site, bounded per run, and recorded in the ledger like any other job:
 | `addon-assets.collect` | collects the files of an Add-on that nothing links to any more | daily 02:40 |
 | `support-tickets.close` | writes down as closed the resolved tickets whose requester stayed silent for the window | daily 02:55 |
 | `taxes.operations.recover` | asks tax services to settle the tax recordings and reversals whose answer was lost, at most 100 a run, never recording twice | hourly |
+| `runtime-metrics.prune` | forgets runtime measurements (`phis.runtime_metric_samples`) older than `runtimeMetrics.retentionDays` (30 days unless set) | daily 03:20 |
 | `taxes.prune` | forgets tax calculations that expired unrecorded and tax id checks nothing refers to after 30 days | daily 03:40 |
 | `taxes.rates.sync` | asks each Site's tax rate sources when its schedule (weekly unless set) falls due, and writes what differs as proposals a person confirms | daily 04:10 |
 | `addresses.prune` | deletes the `Removed` addresses and the guests' addresses older than 30 days that no billing document within its retention and no Add-on share names; at most 1000 a run | daily 03:35 |
@@ -2820,7 +2821,7 @@ Bound to the Site and to the calling Add-on, which becomes the file's origin (`s
 origin `addon`, with the address; none for a put). What bounds it is Core's, not the Add-on's:
 
 - **The operator's host list.** Every hop of an import -- and a link's address -- must be `https` on 443,
-  without credentials, its host on the stage's `cdn.importHosts` in `phis-runtime.json`
+  without credentials, its host on the Site's import hosts, which only the operator sets with `phis cdn import-hosts`
   ([docs/INSTALL.md](./docs/INSTALL.md)); empty, the default, imports and links nothing (`host-not-allowed`).
   Core resolves each host once, refuses it where any address is private, loopback, link-local, ULA or
   multicast, and connects to the address it checked. At most five redirects.

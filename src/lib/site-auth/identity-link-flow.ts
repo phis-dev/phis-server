@@ -72,9 +72,12 @@ export async function createExternalIdentityLinkChallenge(input: {
 }) {
   const token = randomToken(32);
   const expiresAt = new Date(Date.now() + LINK_CHALLENGE_TTL_MS);
+  // The provider profile (names, picture, Graph token) is taken over only when an account is created
+  // through the sign-in, so a link keeps none of it.
+  const { profile: _profile, ...identityWithoutProfile } = input.identity;
   const encrypted = encryptAuthTransactionPayload({
     version: LINK_PAYLOAD_VERSION,
-    identity: input.identity,
+    identity: identityWithoutProfile,
   });
   await createAuthTransaction({
     id: randomUUID(),

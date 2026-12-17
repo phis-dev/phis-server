@@ -11,6 +11,7 @@ const mocks = vi.hoisted(() => ({
   upsertTranslation: vi.fn(),
   requestPhisTranslationUnit: vi.fn(),
   logRuntimeEvent: vi.fn(),
+  offered: vi.fn(() => ["en", "de", "fr", "es", "it", "ja"]),
 }));
 
 vi.mock("@/db/translations", async (importOriginal) => ({
@@ -32,6 +33,7 @@ vi.mock("@/db/translations", async (importOriginal) => ({
   upsertSiteTranslations: mocks.upsertSiteTranslations,
   upsertTranslation: mocks.upsertTranslation,
 }));
+vi.mock("@/db/sites", () => ({ readSiteAvailableLocales: async () => mocks.offered() }));
 vi.mock("@/lib/translation-unit", async (importOriginal) => {
   const original = await importOriginal<typeof import("@/lib/translation-unit")>();
   return {
@@ -446,5 +448,34 @@ describe("translateSiteTextsWithCache", () => {
       siteId: 1, locale: "de", sourceLocale: "fr", canonicalLocale: "en", msgs: ["Merci"], ctx: "hint", format: "text", create: false,
     })).resolves.toEqual(["Danke"]);
     expect(mocks.resolveSiteMessageIds).not.toHaveBeenCalled();
+  });
+
+  it("reads and keeps only under a locale the Site offers: de-CH is de, an unoffered one is the Site's default", async () => {
+    mocks.offered.mockReturnValue(["en", "de", "fr"]);
+    mocks.ensureSiteMessageId.mockResolvedValue(2);
+    mocks.getSiteTranslations.mockResolvedValue(new Map([[2, "zwei"]]));
+
+    await translateSiteTextsWithCache({ siteId: 1, locale: "de-CH", sourceLocale: "en", canonicalLocale: "en", msgs: ["two"], ctx: "hint", format: "text" });
+    expect(mocks.getSiteTranslations).toHaveBeenLastCalledWith([2], "de");
+    // "it" is not offered: the Site's default is en, the source, so the text stands as written.
+    await expect(translateSiteTextsWithCache({ siteId: 1, locale: "it", sourceLocale: "en", canonicalLocale: "en", msgs: ["two"], ctx: "hint", format: "text" }))
+      .resolves.toEqual(["two"]);
+  });
+
+  it("translates text declared in a language the Site does not offer into an offered target, never into the source", async () => {
+    mocks.offered.mockReturnValue(["en", "de", "fr"]);
+    mocks.translationMode.mockReturnValue("deepl");
+    mocks.getSiteTranslations.mockResolvedValue(new Map([[9, "Danke"]]));
+    mocks.findSiteExternalTranslationUnitsByContext.mockImplementation(async (input: { entries: unknown[] }) =>
+      input.entries.map(() => ({ msgId: 9, canonicalMsg: "Thanks" })));
+
+    await expect(translateSiteTextsWithCache({
+      siteId: 1, locale: "it", sourceLocale: "it", canonicalLocale: "en", msgs: ["Grazie"], ctx: "hint", format: "text",
+    })).resolves.toEqual(["Thanks"]);
+    await expect(translateSiteTextsWithCache({
+      siteId: 1, locale: "de", sourceLocale: "it", canonicalLocale: "en", msgs: ["Grazie"], ctx: "hint", format: "text",
+    })).resolves.toEqual(["Danke"]);
+    expect(mocks.getSiteTranslations).toHaveBeenLastCalledWith([9], "de");
+    for (const [, locale] of mocks.getSiteTranslations.mock.calls) expect(locale).not.toBe("it");
   });
 });

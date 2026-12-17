@@ -216,6 +216,17 @@ export type PhisConfig = {
     addonEventsStallAfterMinutes?: Record<string, Record<string, number>>;
   };
   /**
+   * Runtime measurements (`phis.runtime_metric_samples`): what the Admin Dashboard's runtime card draws.
+   * Installation-wide, operator-owned, read by the Core job `runtime-metrics.prune`.
+   */
+  runtimeMetrics?: {
+    /**
+     * After how many days a sample is deleted: an integer from `PHIS_RUNTIME_METRICS_RETENTION_DAYS_MIN` to
+     * `_MAX`. Absent: `PHIS_RUNTIME_METRICS_RETENTION_DAYS_DEFAULT` (30).
+     */
+    retentionDays?: number;
+  };
+  /**
    * Local Storage defaults only. The global `local | s3` switch, the persisted public URL base, and
    * inline S3 credentials are retired: a Storage Provider and its configuration are bound per Site
    * through `media_storage_profiles`. See `GROUPS_AND_STORAGE.md` section 8.
@@ -235,18 +246,6 @@ export type PhisConfig = {
       userQuotaBytes?: number | null;
       groupQuotaBytes?: number | null;
     };
-  };
-  /**
-   * A Site's CDN, as far as the stage decides it. Operator-owned and read from `phis-runtime.json`; no
-   * Site administration writes it.
-   */
-  cdn?: {
-    /**
-     * The hosts an Add-on's `cdn-publish:v1` may import from or link to, lowercase and exact
-     * (`github.com`, `release-assets.githubusercontent.com`). Every hop of an import is checked against it.
-     * Absent or empty: no Add-on imports or links anything.
-     */
-    importHosts?: string[];
   };
   translation?: {
     sourceLocale?: string;
@@ -506,11 +505,6 @@ export function mergeConfig(base: PhisConfig, override: PhisConfig): PhisConfig 
         ...override.media?.defaults,
       },
     },
-    cdn: {
-      ...base.cdn,
-      ...override.cdn,
-      importHosts: override.cdn?.importHosts ?? base.cdn?.importHosts,
-    },
     translation: {
       ...base.translation,
       ...override.translation,
@@ -692,15 +686,6 @@ function validateSiteLocationConfig(
   }
 }
 
-/** A host name as `cdn.importHosts` takes it: lowercase labels, no scheme, port, path or wildcard. */
-const PHIS_IMPORT_HOST_PATTERN = /^(?=.{1,253}$)[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?(?:\.[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?)+$/u;
-
-/** The stage's import hosts (`cdn.importHosts`), lowercase; empty where none are set. */
-export function readPhiCdnImportHosts(config: PhisConfig): string[] {
-  // `validatePhiConfig` reports an entry of another shape; one that is no host name matches no address.
-  return Array.isArray(config.cdn?.importHosts) ? config.cdn.importHosts.map((host) => String(host)) : [];
-}
-
 /** How long a resolved notice is kept (`notices.resolvedRetentionDays`), in days: default and bounds. */
 export const PHIS_NOTICE_RESOLVED_RETENTION_DAYS_DEFAULT = 180;
 /** A week: the link in a resolve mail still opens the thread for that long. */
@@ -715,6 +700,22 @@ function describePhiNoticeRetentionProblem(config: PhisConfig) {
     || days < PHIS_NOTICE_RESOLVED_RETENTION_DAYS_MIN || days > PHIS_NOTICE_RESOLVED_RETENTION_DAYS_MAX) {
     return `notices.resolvedRetentionDays must be an integer from ${PHIS_NOTICE_RESOLVED_RETENTION_DAYS_MIN} to `
       + `${PHIS_NOTICE_RESOLVED_RETENTION_DAYS_MAX} (days).`;
+  }
+  return null;
+}
+
+/** How long a runtime measurement is kept (`runtimeMetrics.retentionDays`), in days: default and bounds. */
+export const PHIS_RUNTIME_METRICS_RETENTION_DAYS_DEFAULT = 30;
+export const PHIS_RUNTIME_METRICS_RETENTION_DAYS_MIN = 1;
+export const PHIS_RUNTIME_METRICS_RETENTION_DAYS_MAX = 365;
+
+function describePhiRuntimeMetricsRetentionProblem(config: PhisConfig) {
+  const days: unknown = config.runtimeMetrics?.retentionDays;
+  if (days === undefined) return null;
+  if (typeof days !== "number" || !Number.isInteger(days)
+    || days < PHIS_RUNTIME_METRICS_RETENTION_DAYS_MIN || days > PHIS_RUNTIME_METRICS_RETENTION_DAYS_MAX) {
+    return `runtimeMetrics.retentionDays must be an integer from ${PHIS_RUNTIME_METRICS_RETENTION_DAYS_MIN} to `
+      + `${PHIS_RUNTIME_METRICS_RETENTION_DAYS_MAX} (days).`;
   }
   return null;
 }
@@ -797,6 +798,13 @@ export function readPhiNoticeResolvedRetentionDays(config: PhisConfig): number {
   const problem = describePhiNoticeRetentionProblem(config);
   if (problem) throw new Error(problem);
   return config.notices?.resolvedRetentionDays ?? PHIS_NOTICE_RESOLVED_RETENTION_DAYS_DEFAULT;
+}
+
+/** After how many days a runtime sample is deleted (`runtimeMetrics.retentionDays`): the stated value, or the default; a bad value throws. */
+export function readPhiRuntimeMetricsRetentionDays(config: PhisConfig): number {
+  const problem = describePhiRuntimeMetricsRetentionProblem(config);
+  if (problem) throw new Error(problem);
+  return config.runtimeMetrics?.retentionDays ?? PHIS_RUNTIME_METRICS_RETENTION_DAYS_DEFAULT;
 }
 
 /**
@@ -942,16 +950,11 @@ export function validatePhiConfig(config: PhisConfig) {
     issues.push("bootstrap.enabledUntil must be an ISO 8601 moment.");
   }
 
-  if (config.cdn?.importHosts !== undefined) {
-    const hosts = config.cdn.importHosts as unknown;
-    if (!Array.isArray(hosts) || hosts.some((host) => typeof host !== "string" || !PHIS_IMPORT_HOST_PATTERN.test(host))) {
-      issues.push("cdn.importHosts must be a list of lowercase host names (github.com), without scheme, port or path.");
-    }
-  }
-
   issues.push(...describePhiAddonEventsStallProblems(config));
   const noticeRetention = describePhiNoticeRetentionProblem(config);
   if (noticeRetention) issues.push(noticeRetention);
+  const runtimeMetricsRetention = describePhiRuntimeMetricsRetentionProblem(config);
+  if (runtimeMetricsRetention) issues.push(runtimeMetricsRetention);
 
   if (
     config.auth?.transactionEncryptionKey !== undefined &&

@@ -9,6 +9,7 @@ const mocks = vi.hoisted(() => ({
   translateSite: vi.fn(),
 }));
 
+vi.mock("@/db/sites", () => ({ readSiteAvailableLocales: async () => ["en", "de"] }));
 vi.mock("@/lib/api-v1-guard", () => ({ guardApiV1: () => null }));
 vi.mock("@/lib/site-context", () => ({ requireSiteFromRequest: mocks.site }));
 vi.mock("@/db/site-content-entries", () => ({
@@ -33,7 +34,7 @@ vi.mock("@/lib/log", () => ({ logRuntimeEvent: vi.fn(), normalizeLogThrowable: (
 
 import { GET } from "./route";
 
-const SITE = { id: 3, key: "example", sourceLocale: "en" };
+const SITE = { id: 3, key: "example", sourceLocale: "en", defaultLocale: "en" };
 
 function post(slug: string, contentId: number) {
   const field = (text: string) => ({ text, source: text, translated: false });

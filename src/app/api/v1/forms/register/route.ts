@@ -21,6 +21,7 @@ import { isUserAccountEnabled } from "@/lib/user-flags";
 import { PhiUserEmailSource } from "@phis/contracts/access";
 import { normalizeString } from "@/lib/helpers/request";
 import { isPhiEmailAddress } from "@/lib/helpers/normalize";
+import { normalizeAuthNextPath } from "@/lib/site-auth/contracts";
 
 type RegistrationPayload = {
   firstName?: unknown;
@@ -34,6 +35,7 @@ type RegistrationPayload = {
   website?: unknown;
   issuedAt?: unknown;
   formToken?: unknown;
+  next?: unknown;
 };
 
 function countLetters(value: string) {
@@ -249,6 +251,8 @@ export async function POST(request: Request) {
     companyName: company || null,
     password,
     locale,
+    // Like the login: a `next` that is not a Site-relative path is dropped, not refused.
+    nextPath: normalizeAuthNextPath(payload.next, "") || null,
     });
   } catch (error) {
     // Registered between the lookup above and this write: the same answer as everywhere else.

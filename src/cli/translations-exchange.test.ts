@@ -1,6 +1,6 @@
 import { describe, expect, it } from "vitest";
 
-import { readPhiTranslationDefect, readPhiTranslationExchangeFile } from "./translations-exchange.mts";
+import { importPhiTranslations, readPhiTranslationDefect, readPhiTranslationExchangeFile } from "./translations-exchange.mts";
 
 describe("a translation standing in for its source", () => {
   it("keeps every placeholder, as often as the source has it", () => {
@@ -36,5 +36,24 @@ describe("an exchange file", () => {
 describe("a context in a file", () => {
   it("whose flag envelope is broken carries no flag, so the check does not throw", () => {
     expect(readPhiTranslationDefect("Read <b>x</b>", "[bogus]ctx", "Lisez x")).toBeNull();
+  });
+});
+
+describe("an import into a Site's store", () => {
+  it("is refused, before anything is written, for a locale the Site does not offer", async () => {
+    const statements: string[] = [];
+    const client = {
+      query: async (sql: string) => {
+        statements.push(sql);
+        if (sql.includes("FROM phis.sites WHERE key")) return { rows: [{ id: 3 }] };
+        if (sql.includes("default_locale")) return { rows: [{ default_locale: "de", available_locales: ["de", "en", "fr", "es"] }] };
+        return { rows: [] };
+      },
+      release: () => undefined,
+    };
+    const file = { version: 1 as const, store: "demo", locale: "de-CH", exportedAt: "x", entries: [] };
+    await expect(importPhiTranslations({ connect: async () => client } as never, file, { siteKey: "demo" }))
+      .rejects.toThrow(/de-CH is not one of the Site "demo"'s locales \(de, en, fr, es\)/);
+    expect(statements.some((sql) => /INSERT|UPDATE|DELETE/.test(sql))).toBe(false);
   });
 });

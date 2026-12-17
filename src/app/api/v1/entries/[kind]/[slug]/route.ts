@@ -6,7 +6,8 @@ import {
   listRelatedSiteContentEntries,
   readPublishedSiteContentEntry,
 } from "@/db/site-content-entries";
-import { resolveRequestLocale } from "@/lib/locale";
+import { resolveSiteLocale } from "@/lib/locale";
+import { readSiteAvailableLocales } from "@/db/sites";
 import { requireSiteFromRequest } from "@/lib/site-context";
 import {
   serializePublishedSiteContentEntry,
@@ -57,7 +58,12 @@ export async function GET(request: Request, { params }: { params: Promise<{ kind
     );
   }
 
-  const locale = resolveRequestLocale(request.headers);
+  const locale = resolveSiteLocale({
+    requestedLocale: request.headers.get("x-locale"),
+    browserLocale: request.headers.get("accept-language"),
+    defaultLocale: site.defaultLocale,
+    availableLocales: await readSiteAvailableLocales(site.id),
+  }).locale;
   const slug = decodeURIComponent(rawSlug).trim();
   const entry = slug ? await readPublishedSiteContentEntry(kind, site.id, locale, slug) : null;
   if (!entry) {

@@ -39,14 +39,16 @@ export async function resolvePhisBillingRenderTexts(input: {
   texts: PhisBillingRendererProbe["texts"];
   contexts?: PhisBillingRendererProbe["contexts"];
 }): Promise<{ texts: Record<string, string>; provisional: boolean }> {
+  const siteLocales = await readSiteAvailableLocales(input.siteId);
   const translations = buildPhisAddonTranslationsCapability({
+    availableLocales: siteLocales,
     addonId: input.addonId,
     siteId: input.siteId,
     siteSourceLocale: resolvePhiSiteSourceLocale(getPhisConfigSync(), input.siteKey),
     addonSourceLocale: input.sourceLocale,
   });
   const groups = groupPhisBillingRendererTexts({ texts: input.texts, contexts: input.contexts });
-  const locale = phisBillingRenderTextsLocale(input.locale, await readSiteAvailableLocales(input.siteId));
+  const locale = phisBillingRenderTextsLocale(input.locale, siteLocales);
   const texts: Record<string, string> = {};
   let provisional = false;
   for (const group of groups) {

@@ -115,12 +115,13 @@ vi.mock("@/lib/api-v1-guard", () => ({ guardApiV1: async () => null }));
 vi.mock("@/lib/rate-limit", () => ({ checkRateLimit: async () => null, getClientIp: () => "127.0.0.1" }));
 vi.mock("@/lib/site-context", () => ({
   requireSiteFromRequest: async () => ({
-    id: state.requestSite, key: "demo", publicBaseUrl: "https://demo.example", timeZone: "UTC",
+    id: state.requestSite, key: "demo", publicBaseUrl: "https://demo.example", timeZone: "UTC", defaultLocale: "en",
   }),
 }));
 vi.mock("@/lib/config", () => ({ getPhisConfigSync: () => ({}) }));
 vi.mock("@/lib/config-core", () => ({ resolvePhiSiteSourceLocale: () => "en" }));
-vi.mock("@/lib/locale", () => ({ resolveRequestLocale: () => "en" }));
+vi.mock("@/lib/locale", () => ({ resolveRequestLocale: () => "en", resolveSiteLocale: () => ({ locale: "en" }) }));
+vi.mock("@/db/sites", () => ({ readSiteAvailableLocales: async () => ["en", "de"] }));
 vi.mock("@/lib/addons/client-context", () => ({
   readPhisAddonClient: () => null,
   withoutPhisClientHeaders: (headers: Headers) => headers,

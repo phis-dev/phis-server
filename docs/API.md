@@ -11,13 +11,13 @@ Site session with the access policy the guard passes (see [AUTHORIZATION.md](../
 `session` route takes the Site key too). A route with no access entry performs its own checks
 or none; read its source. Request and response shapes are not listed; the source is linked per route.
 
-278 routes.
+280 routes.
 
 ## Contents
 
 - [`/api/operator`](#apioperator) (5)
 - [`/api/setup`](#apisetup) (2)
-- [`/api/site`](#apisite) (170)
+- [`/api/site`](#apisite) (171)
 - [`/api/v1/addons`](#apiv1addons) (3)
 - [`/api/v1/admin`](#apiv1admin) (1)
 - [`/api/v1/auth`](#apiv1auth) (42)
@@ -33,7 +33,7 @@ or none; read its source. Request and response shapes are not listed; the source
 - [`/api/v1/notifications`](#apiv1notifications) (2)
 - [`/api/v1/operator`](#apiv1operator) (6)
 - [`/api/v1/ready`](#apiv1ready) (1)
-- [`/api/v1/site`](#apiv1site) (20)
+- [`/api/v1/site`](#apiv1site) (21)
 - [`/api/v1/tr`](#apiv1tr) (1)
 
 ## `/api/operator`
@@ -134,6 +134,7 @@ Site administration, CMS, media and support API. A Site's `/api/site` proxy forw
 | PATCH | [`/api/site/admin/media/spaces/{id}`](../src/app/api/site/admin/media/spaces/[id]/route.ts) | session, `site-maintenance` (requireSiteMaintainerApiContext) |  |
 | GET | [`/api/site/admin/media/storage`](../src/app/api/site/admin/media/storage/route.ts) | session, `site-maintenance` (requireSiteMaintainerApiContext) |  |
 | PATCH | [`/api/site/admin/media/storage`](../src/app/api/site/admin/media/storage/route.ts) | session, `site-maintenance` (requireSiteMaintainerApiContext) |  |
+| GET | [`/api/site/admin/runtime`](../src/app/api/site/admin/runtime/route.ts) | session, `site-maintenance` (requireSiteMaintainerApiContext) | `GET /api/site/admin/runtime?siteInstance=` -- the runtime card's figures: this Core's version and instance, and the resident memory of the named Site process and of this Core instance over the last six hours, oldest first (`phis.runtime_metric_samples`). |
 | GET | [`/api/site/admin/secrets/instances`](../src/app/api/site/admin/secrets/instances/route.ts) | session, `authenticated` (requireSiteAuthenticatedApiContext) | The secret instances the caller may see on this Site (`PhisSecretInstanceListV1`): all of them for the Site Admin, those of the kinds a Manager may manage for a Manager. `?addon` and `?kind` narrow. Metadata and public fields only, never a secret value. `Cache-Control: no-store`. |
 | POST | [`/api/site/admin/secrets/instances`](../src/app/api/site/admin/secrets/instances/route.ts) | session, `authenticated` (requireSiteAuthenticatedApiContext) | Creates a secret instance (`PhisSecretInstanceCreateRequest`: `addonId`, `kind`, `label`, `fields` with every field of the kind) and answers `201` with its `PhisSecretInstanceInfo`. The Site Admin, or a Manager of the Add-on for a `ManagerMayManage` kind; refusals are `PhisSecretInstanceError` codes with fixed text (`400 invalid`, `403 forbidden`). The body is never logged. `Cache-Control: no-store`. |
 | PUT | [`/api/site/admin/secrets/instances/{id}`](../src/app/api/site/admin/secrets/instances/[id]/route.ts) | session, `authenticated` (requireSiteAuthenticatedApiContext) | Replaces the whole set of a secret instance (`PhisSecretInstanceReplaceRequest`: `fields` with every field of the kind, an optional one left empty is cleared, and an optional `label`), raises `version` and answers its `PhisSecretInstanceInfo`. Who may create it may replace it; a withdrawn instance answers `409 conflict`, an id the caller cannot see `404 not_found`. The body is never logged. `Cache-Control: no-store`. |
@@ -529,6 +530,7 @@ Versioned API a Site calls server-to-server with its token (`x-phis-token`), and
 | GET | [`/api/v1/site/nav/scopes`](../src/app/api/v1/site/nav/scopes/route.ts) | Site key |  |
 | GET | [`/api/v1/site/page`](../src/app/api/v1/site/page/route.ts) | Site key; session (requireSiteCmsPreviewApiContext) |  |
 | POST | [`/api/v1/site/references`](../src/app/api/v1/site/references/route.ts) | Site key | Bulk resolver for the internal reference forms defined by `REFERENCES.md`. |
+| POST | [`/api/v1/site/runtime-metrics`](../src/app/api/v1/site/runtime-metrics/route.ts) | Site key | `POST /api/v1/site/runtime-metrics` `{ instanceId, rssBytes }` -- a Site process reporting its resident memory, which Core keeps against the five-minute boundary the report arrives in (`phis.runtime_metric_samples`). |
 | GET | [`/api/v1/site/search`](../src/app/api/v1/site/search/route.ts) | Site key | `GET /api/v1/site/search?q=&areas=public,app&limit=` -- the Site's Pages matching a visitor's query (SEARCH.md), in the language of the request. |
 | GET | [`/api/v1/site/search/index`](../src/app/api/v1/site/search/index/route.ts) | Site key | `GET /api/v1/site/search/index` -- the sets phis holds of this Site, with the fingerprint each was built from (SEARCH.md). A Site process compares them with what it would build now and writes only the sets that differ. |
 | PUT | [`/api/v1/site/search/index`](../src/app/api/v1/site/search/index/route.ts) | Site key | `PUT /api/v1/site/search/index` -- one set of documents, replacing what phis held of that Area and language (SEARCH.md). |

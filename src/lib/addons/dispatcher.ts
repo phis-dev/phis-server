@@ -38,7 +38,8 @@ import { isPhiCmsStaffAreaKey } from "@phis/contracts/cms";
 import { createLogger } from "@/lib/log";
 import { getPhisConfigSync } from "@/lib/config";
 import { resolvePhiSiteSourceLocale } from "@/lib/config-core";
-import { resolveRequestLocale } from "@/lib/locale";
+import { resolveRequestLocale, resolveSiteLocale } from "@/lib/locale";
+import { readSiteAvailableLocales } from "@/db/sites";
 import { getOperatorSessionFromRequest } from "@/lib/operator-auth";
 import { checkRateLimit, getClientIp } from "@/lib/rate-limit";
 import { readPhisAddonClient, withoutPhisClientHeaders } from "@/lib/addons/client-context";
@@ -752,6 +753,16 @@ async function dispatchAddonRequest(
       }
     } : handler;
 
+    // The language is the Site's own: a locale the Site does not offer resolves to one it does, as `/api/v1/site/locale` does.
+    const siteLocales = identity.site ? await readSiteAvailableLocales(identity.site.id) : undefined;
+    const requestLocale = identity.site
+      ? resolveSiteLocale({
+        requestedLocale: request.headers.get("x-locale"),
+        browserLocale: request.headers.get("accept-language"),
+        defaultLocale: identity.site.defaultLocale,
+        availableLocales: siteLocales ?? [],
+      }).locale
+      : resolveRequestLocale(request.headers);
     const response = await invokeHandler(
       dispatchHandler,
       {
@@ -774,7 +785,7 @@ async function dispatchAddonRequest(
           : null,
         actor: identity.actor,
         // The reader's language, as Core's own reads resolve it, for what the handler answers in it.
-        locale: resolveRequestLocale(request.headers),
+        locale: requestLocale,
         /*
          * The client, limited to what the manifest asked for (`requestContext`): the address as Core reads it
          * for rate limits and sessions (`readPhiClientIp`, counted from the right through the trusted proxy
@@ -799,6 +810,7 @@ async function dispatchAddonRequest(
           },
           paymentHook: kind === "hook" ? { method: request.method, headers: Object.fromEntries(withoutPhisClientHeaders(request.headers).entries()), body: bodyResult.body } : undefined,
           unauthenticated: identity.actor === null,
+          availableLocales: siteLocales,
         }),
         signal: request.signal,
       },

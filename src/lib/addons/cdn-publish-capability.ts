@@ -9,8 +9,7 @@ import type {
   PhisCdnPutRequestV1,
   PhisCdnPutResultV1,
 } from "./contract.ts";
-import { getPhisConfigSync } from "@/lib/config";
-import { readPhiCdnImportHosts } from "@/lib/config-core";
+import type { SiteCdnRecord } from "@/db/site-cdn.mts";
 import { importPhisCdnFile, linkPhisCdnFile, putPhisCdnFile, type PhisCdnAddonCaller } from "@/lib/cdn-publish.mts";
 import { openPhisCdnTarget, readPhisCdnSiteLimits } from "@/lib/cdn-server";
 import { getPool } from "@/lib/db";
@@ -29,7 +28,7 @@ export class PhisAddonCdnPublishError extends Error {
  *
  * Bound to the Site and to the calling Add-on, which becomes the file's origin -- and which can therefore
  * only publish under a name that is new or holds nothing but its own. Every hop of an import is on the
- * stage's `cdn.importHosts`, read at each call so an operator's change applies without a restart. A job, a
+ * Site's import hosts (`phis cdn import-hosts`), read at each call so an operator's change applies without a restart. A job, a
  * route or a command gets it; an unverified hook gets a capability whose every call throws, as
  * `mediaRelease` does, because nobody stands behind such a request.
  */
@@ -49,11 +48,11 @@ export function buildPhisAddonCdnPublishCapability(input: {
     }
   };
 
-  async function caller(): Promise<PhisCdnAddonCaller> {
+  async function caller(cdn: SiteCdnRecord | undefined): Promise<PhisCdnAddonCaller> {
     const { maxObjectBytes } = await readPhisCdnSiteLimits(siteId);
     return {
       addonId,
-      importHosts: readPhiCdnImportHosts(getPhisConfigSync()),
+      importHosts: cdn?.importHosts ?? [],
       maxObjectBytes,
       onRefusal: ({ code, message, key }) => {
         logRuntimeEvent("warn", "cdn.import.refused", {
@@ -78,7 +77,7 @@ export function buildPhisAddonCdnPublishCapability(input: {
     async import(request: PhisCdnImportRequestV1, options?: { signal?: AbortSignal }): Promise<PhisCdnImportResultV1> {
       refuseUnverified("import");
       const target = await openPhisCdnTarget(siteId, siteKey);
-      const result = await importPhisCdnFile(getPool(), target, request, await caller(), options?.signal ? { signal: options.signal } : {});
+      const result = await importPhisCdnFile(getPool(), target, request, await caller(target?.cdn), options?.signal ? { signal: options.signal } : {});
       if (result.ok && result.flags === 0) {
         logRuntimeEvent("info", "cdn.published", {
           message: `${addonId} imported ${result.file.key}.`,
@@ -93,7 +92,7 @@ export function buildPhisAddonCdnPublishCapability(input: {
     async link(request: PhisCdnLinkRequestV1): Promise<PhisCdnLinkResultV1> {
       refuseUnverified("link");
       const target = await openPhisCdnTarget(siteId, siteKey);
-      const result = await linkPhisCdnFile(getPool(), target, request, await caller());
+      const result = await linkPhisCdnFile(getPool(), target, request, await caller(target?.cdn));
       if (result.ok && result.flags === 0) {
         logRuntimeEvent("info", "cdn.published", {
           message: `${addonId} linked ${result.file.key}.`,
@@ -108,7 +107,7 @@ export function buildPhisAddonCdnPublishCapability(input: {
     async put(request: PhisCdnPutRequestV1): Promise<PhisCdnPutResultV1> {
       refuseUnverified("put");
       const target = await openPhisCdnTarget(siteId, siteKey);
-      const result = await putPhisCdnFile(getPool(), target, request, await caller());
+      const result = await putPhisCdnFile(getPool(), target, request, await caller(target?.cdn));
       if (result.ok && result.flags === 0) {
         logRuntimeEvent("info", "cdn.published", {
           message: `${addonId} put ${result.file.key}.`,

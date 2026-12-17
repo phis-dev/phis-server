@@ -8,7 +8,8 @@ import {
   type PhisTranslationsCapabilityV1,
 } from "@phis/contracts/addon";
 
-import { resolvePhiLocaleBase, resolvePhiLocaleCapability } from "@/lib/locale";
+import { readSiteAvailableLocales } from "@/db/sites";
+import { resolvePhiLocaleBase, resolvePhiLocaleCapability, resolveSiteLocale } from "@/lib/locale";
 import { buildAddonTranslationContext } from "@/lib/translation-context";
 import { trackTranslationStandIns, translateSiteTextsWithCache } from "@/lib/translations";
 import { ensureSiteMessageIds } from "@/db/translations";
@@ -42,8 +43,12 @@ export function buildPhisAddonTranslationsCapability(input: {
   addonSourceLocale: string | null;
   /** True when nobody authenticated and no signature stood in for them -- an unverified hook. */
   unauthenticated?: boolean;
+  /** The Site's locales where the caller has read them already; read once on first need otherwise. */
+  availableLocales?: readonly string[];
 }): PhisTranslationsCapabilityV1 {
   const { addonId, siteId } = input;
+  let offeredLocales: Promise<readonly string[]> | undefined;
+  const readOffered = () => offeredLocales ??= input.availableLocales ? Promise.resolve(input.availableLocales) : readSiteAvailableLocales(siteId);
 
   /** The stored context: the Add-on's name in front of its own word, checked as a key is. */
   const readContext = (context: unknown) => {
@@ -88,13 +93,18 @@ export function buildPhisAddonTranslationsCapability(input: {
     return capability.locale;
   };
 
-  /** The reader's language, or null where the texts as written are the answer: null, unknown, or theirs. */
-  const readLocale = (locale: unknown, sourceLocale: string) => {
+  /**
+   * The reader's language, or null where the texts as written are the answer: null, unknown, or theirs.
+   * Always one the Site offers: any other resolves as `resolveSiteLocale` does (`de-CH` to `de`, else the Site's default).
+   */
+  const readLocale = async (locale: unknown, sourceLocale: string) => {
     if (locale === null) return null;
     if (typeof locale !== "string") throw new PhisAddonTranslationsError("locale is a locale key such as de, or null for the texts as written.");
     const capability = resolvePhiLocaleCapability(locale);
     if (!capability) return null;
-    return resolvePhiLocaleBase(capability.locale) === resolvePhiLocaleBase(sourceLocale) ? null : capability.locale;
+    const offered = await readOffered();
+    const resolved = resolveSiteLocale({ requestedLocale: capability.locale, defaultLocale: offered[0] ?? capability.locale, availableLocales: offered }).locale;
+    return resolvePhiLocaleBase(resolved) === resolvePhiLocaleBase(sourceLocale) ? null : resolved;
   };
 
   return {
@@ -124,12 +134,13 @@ export function buildPhisAddonTranslationsCapability(input: {
       const ctx = readContext(context);
       const asWritten = readTexts(texts);
       const language = readSourceLocale(sourceLocale);
-      const target = readLocale(locale, language);
+      const target = await readLocale(locale, language);
       if (!target) return { texts: [...asWritten], flags: 0 };
       // The TR route's own choice, reading only what `record` wrote: in the Site's language the Site path on the
       // recorded message; in another a translation held on it wins and the rest takes the external path.
+      const availableLocales = await readOffered();
       const { value, standIn } = await trackTranslationStandIns(() => translateSiteTextsWithCache({
-        siteId, locale: target, sourceLocale: language, canonicalLocale: input.siteSourceLocale, msgs: asWritten, ctx,
+        siteId, locale: target, sourceLocale: language, canonicalLocale: input.siteSourceLocale, msgs: asWritten, ctx, availableLocales,
         storedContexts: asWritten.map(() => ctx), format: "text", create: false, recordedMessages: true,
       }));
       return { texts: value, flags: standIn ? PhisTranslationResultFlag.Provisional : 0 };

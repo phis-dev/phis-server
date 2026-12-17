@@ -11,6 +11,7 @@ import {
 import { getUserSiteMembership, upsertUserSiteMembership } from "@/db/user-site-memberships";
 import { PHI_CORE_ROLE_PROVIDER_ID } from "@/lib/authorization";
 import { PhiBaseRole } from "@/lib/constants/phi-base-roles";
+import type { ExternalProfile } from "@/lib/site-auth/external-profile";
 import { decideExternalAccountResolution } from "@/lib/site-auth/account-linking";
 import { isUserAccountEnabled } from "@/lib/user-flags";
 
@@ -20,6 +21,8 @@ export type ValidatedExternalIdentity = {
   providerKey: string;
   email: string | null;
   emailVerified: boolean;
+  /** Names and picture the provider supplied; filled into empty fields after the login, see external-profile.ts. */
+  profile?: ExternalProfile | null;
 };
 
 export type ExternalLoginResolution =

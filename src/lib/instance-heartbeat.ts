@@ -15,6 +15,8 @@ import {
   type PhisServerInstanceReport,
 } from "@/db/server-instances.mts";
 import { getPool } from "@/lib/db";
+import { floorPhiRuntimeMetricSlot } from "@/lib/constants/runtime-metrics";
+import { recordPhisCoreMemorySample } from "@/lib/runtime-metrics";
 
 /**
  * How often an instance says it is still here.
@@ -72,6 +74,8 @@ type PhisInstanceState = {
   drained: boolean;
   drainCheckedAt: number;
   drainCheck: Promise<void> | null;
+  /** The five-minute boundary this instance last wrote its memory sample for (0: none yet). */
+  sampledSlot: number;
 };
 
 /**
@@ -88,6 +92,7 @@ const state: PhisInstanceState = processState[PHIS_INSTANCE_STATE] ??= {
   drained: false,
   drainCheckedAt: 0,
   drainCheck: null,
+  sampledSlot: 0,
 };
 
 /**
@@ -96,12 +101,33 @@ const state: PhisInstanceState = processState[PHIS_INSTANCE_STATE] ??= {
  */
 export const PHIS_INSTANCE_DRAIN_CHECK_MS = 2_000;
 
+/**
+ * Writes this instance's memory once per five-minute boundary (`phis.runtime_metric_samples`). It rides
+ * the heartbeat because every serving instance runs one; the job scheduler runs on one instance per stage.
+ * A failed write leaves the boundary open, so the next beat tries again.
+ */
+async function sampleRuntime() {
+  const slot = floorPhiRuntimeMetricSlot(Date.now());
+  if (slot <= state.sampledSlot) {
+    return;
+  }
+  try {
+    await recordPhisCoreMemorySample(slot);
+    state.sampledSlot = slot;
+  } catch (error) {
+    logRuntimeEvent("error", "instance.runtime_sample.failed", {
+      error: normalizeLogThrowable(error),
+    });
+  }
+}
+
 async function beat() {
   try {
     const recorded = await recordPhisServerInstance(getPool(), buildPhisInstanceReport(), { fresh: state.fresh });
     state.fresh = false;
     state.lastBeatAt = Date.now();
     state.drained = recorded.drained;
+    await sampleRuntime();
   } catch (error) {
     // A heartbeat that cannot reach the database is not a reason to stop serving what does not need it.
     // The next tick retries, and until one succeeds the row simply goes stale, which is the honest

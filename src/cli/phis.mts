@@ -502,6 +502,14 @@ function printCdnResult(result: Awaited<ReturnType<typeof runPhisCdnCommand>>) {
     case "cdn.access":
       console.log(`${result.key} on ${result.site} now requires one of: ${result.requires.join(", ")} (was ${result.before.join(", ")}).`);
       return;
+    case "cdn.import-hosts.list":
+      for (const host of result.hosts) console.log(host);
+      if (result.hosts.length === 0) console.log("(no import hosts)");
+      return;
+    case "cdn.import-hosts.add":
+    case "cdn.import-hosts.remove":
+      console.log(`${result.host} ${result.action === "cdn.import-hosts.add" ? (result.changed ? "added to" : "already on") : (result.changed ? "removed from" : "was not on")} the import hosts of ${result.site}.`);
+      return;
     case "cdn.grants":
       for (const grant of result.grants) {
         console.log(`${grant.mintedAt}  ${grant.key}  ${grant.subject}  ${grant.addonId ?? "-"}  n=${grant.nonce}` +
@@ -740,6 +748,9 @@ Usage:
   phis cdn check    --site <site key> [--adopt]
   phis cdn access   --site <site key> --key <name/version/file> --requires <product id>[,<product id>]
   phis cdn grants   --site <site key> [--key <name/version/file>] [--since <iso>] [--limit <n>]
+  phis cdn import-hosts list   --site <site key>
+  phis cdn import-hosts add    --site <site key> <host>
+  phis cdn import-hosts remove --site <site key> <host>
   phis cdn nginx    --site <site key> --upstream <origin> [--format nginx|apache|caddy] [--tls]
                     [--secret-file <path>] [--private-host <bucket>] [--write]
   phis cdn tls      --site <site key> --upstream <origin> [--email <email>] [--secret-file <path>] [--private-host <bucket>]
@@ -5221,7 +5232,7 @@ async function main() {
         await writePhisSecretWithDb(getPool(), { reference, value, key: requireSecretKeyring().current, siteId });
       },
       deleteSecret: (reference) => deletePhisSecretWithDb(getPool(), reference),
-    }, command, flags);
+    }, command, flags, remaining);
     if (json) {
       printJson(result);
       return;

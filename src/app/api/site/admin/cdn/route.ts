@@ -76,6 +76,7 @@ export async function GET(request: NextRequest) {
       flags: (profile && phisCdnVerifiesSha256(profile) ? PhisCdnAdminFlags.VerifiesSha256 : 0)
         | (privateProfile && cdn.signingSecretReference ? PhisCdnAdminFlags.SignsAddresses : 0),
       privateProfileKey: privateProfile?.key ?? null,
+      importHosts: [...cdn.importHosts].sort(),
     },
     files: listed.rows.map((row) => presentPhisCdnAdminFile(row, cdn.publicBaseUrl)),
     total: listed.total,

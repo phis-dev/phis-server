@@ -188,7 +188,7 @@ provider is narrowed by, declared as `restrictionKey` in the provider catalog: G
 hosted domain against the `hd` claim, GitHub by active membership of an organization. Apple and
 Microsoft declare none, and a setting a provider has no use for is refused rather than stored. Empty
 clears a setting, and the provider flow then asks for its own default scope -- `read:user user:email`
-at GitHub, `openid email` at Apple, `openid email profile` at the other OIDC providers. A GitHub
+at GitHub, `openid email name` at Apple, `openid email profile User.Read` at Microsoft (a delegated Graph permission that needs no admin consent, there for the profile import), `openid email profile` at Google. A GitHub
 organization restriction also needs `read:org` among the scopes, because the membership is read with the
 login's own token.
 
@@ -204,9 +204,25 @@ Apple returns a login that asks for the email scope only as a form post (`respon
 its own page. The flow cookie is SameSite=Lax and is not sent on that cross-site POST, so
 `POST providers/apple/callback` redeems nothing: it answers `303` to the same callback path with `code`,
 `state` and `error` in the query, and the browser's top-level GET carries the cookie and is checked like
-every other callback. The ID token and the name Apple posts on a first login are not carried on.
+every other callback. The ID token is not carried on. The name Apple posts on a first login travels
+only in a sealed, ten-minute `HttpOnly` cookie that the GET reads and clears (see the profile paragraph
+below), never in the redirect's address.
 `scripts/validate-auth-installation-config-keys.mjs` holds both halves of that: every setting the
 provider flow reads is written there, and nothing is written that nothing reads.
+
+When an account is created through a provider sign-in, Core reads what the provider supplies once and
+stores it (`src/lib/site-auth/external-profile.ts`, `external-profile-apply.ts`). It does so only at that
+creation: never at a later sign-in and never when an existing account is linked, so a field the person
+clears does not come back. Only empty fields are written. Google and Microsoft give `given_name` and
+`family_name` as first and last name; GitHub gives one `name`, which becomes the display name and is never
+split; Apple gives a name only on the first callback. A Microsoft ID token carries the two names only as
+optional claims, so when they are absent and the installation's own scopes include `User.Read` (the default scopes include it), the name is read from Graph `/me` during that sign-in. The picture (Google `picture`,
+GitHub `avatar_url`, Microsoft Graph `/me/photo/$value` with `User.Read`) is taken only where the Site's
+User Space is available and the person has no avatar on the Site: Core downloads it server-side from a
+fixed host per provider within a size and time limit, checks the bytes like any upload, stores it as an
+Asset of the person's own User Space (quota applies), and binds it as the avatar; it is never linked to.
+All of this runs after the session exists; a failure is logged and never affects the login. The Graph
+token lives only in memory for that step and is not kept in a link confirmation.
 
 The provider flow is:
 

@@ -1,7 +1,7 @@
 import type { Pool, PoolClient } from "pg";
 
 import { computePhiMessageHash, ensurePhiGlobalMessageId, ensurePhiSiteMessageId } from "../db/translation-message.mts";
-import { PHI_CANONICAL_SOURCE_LOCALE, requirePhiTranslationLocale } from "../lib/locale.ts";
+import { PHI_CANONICAL_SOURCE_LOCALE, requirePhiTranslationLocale, resolvePhiLocaleCapability } from "../lib/locale.ts";
 import {
   buildTranslationContext,
   hasTranslationContextFlag as readContextFlag,
@@ -326,6 +326,16 @@ export async function importPhiTranslations(pool: Pool, file: PhiTranslationExch
     const store = await resolveStore(client, options.siteKey);
     if (store.name !== file.store) {
       throw new Error(`The file was exported from the store "${file.store}", not "${store.name}"; name that store.`);
+    }
+    if (store.siteId != null) {
+      // As the editor's translation route does: only a locale the Site offers is written into its store.
+      const { rows: [site] } = await client.query<{ default_locale: string; available_locales: string[] | null }>(
+        "SELECT default_locale, available_locales FROM phis.sites WHERE id = $1", [store.siteId],
+      );
+      const offered = [...new Set([site?.default_locale, ...(site?.available_locales ?? [])].flatMap((code) => resolvePhiLocaleCapability(code)?.locale ?? []))];
+      if (!offered.includes(locale)) {
+        throw new Error(`The file's locale ${locale} is not one of the Site "${store.name}"'s locales (${offered.join(", ")}); nothing was written.`);
+      }
     }
     const t = tables(store);
     const result: PhiTranslationImportResult = {

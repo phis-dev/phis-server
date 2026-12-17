@@ -11,6 +11,7 @@ import {
   readConfigFileSync,
   readMergedPhiConfigSync,
   readPhiNoticeResolvedRetentionDays,
+  readPhiRuntimeMetricsRetentionDays,
   readPhiSiteHostConfigSync,
   validatePhiConfig,
   writePhiRuntimeConfigSync,
@@ -89,6 +90,23 @@ describe("notices.resolvedRetentionDays", () => {
       const config = { notices: { resolvedRetentionDays: days } } as unknown as PhisConfig;
       expect(() => readPhiNoticeResolvedRetentionDays(config)).toThrow(/integer from 7 to 3650/u);
       expect(validatePhiConfig(config).some((issue) => issue.startsWith("notices.resolvedRetentionDays"))).toBe(true);
+    }
+  });
+});
+
+describe("runtimeMetrics.retentionDays", () => {
+  it("is 30 days unless stated, and takes a whole number of days within its bounds", () => {
+    expect(readPhiRuntimeMetricsRetentionDays({})).toBe(30);
+    expect(readPhiRuntimeMetricsRetentionDays({ runtimeMetrics: { retentionDays: 1 } })).toBe(1);
+    expect(readPhiRuntimeMetricsRetentionDays({ runtimeMetrics: { retentionDays: 365 } })).toBe(365);
+    expect(validatePhiConfig({ runtimeMetrics: { retentionDays: 14 } })).toEqual([]);
+  });
+
+  it("refuses another type or a value out of bounds instead of reading the default", () => {
+    for (const days of [0, 366, 1.5, "30", null]) {
+      const config = { runtimeMetrics: { retentionDays: days } } as unknown as PhisConfig;
+      expect(() => readPhiRuntimeMetricsRetentionDays(config)).toThrow(/integer from 1 to 365/u);
+      expect(validatePhiConfig(config).some((issue) => issue.startsWith("runtimeMetrics.retentionDays"))).toBe(true);
     }
   });
 });

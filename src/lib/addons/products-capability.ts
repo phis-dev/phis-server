@@ -19,7 +19,8 @@ import { PhisProductError } from "./product-error.ts";
 import { PHIS_PRODUCT_ATTRIBUTES_MAX_BYTES } from "@/lib/constants/products";
 import { getPool } from "@/lib/db";
 import { PhiImageAssetVariantKey } from "@/lib/constants/media";
-import { resolvePhiLocaleBase, resolvePhiLocaleCapability } from "@/lib/locale";
+import { readSiteAvailableLocales } from "@/db/sites";
+import { resolvePhiLocaleBase, resolvePhiLocaleCapability, resolveSiteLocale } from "@/lib/locale";
 import { resolvePhiMediaDeliveryUrl, resolvePhiMediaVariantUrl } from "@/lib/media-response";
 import { translateSiteTextsWithCache } from "@/lib/translations";
 import { notePhiTranslationUse } from "@/db/translation-usage";
@@ -155,7 +156,7 @@ function withTexts(product: PhisStoredProduct, texts: Partial<Record<PhisProduct
  */
 async function translateProducts(
   products: readonly PhisStoredProduct[],
-  input: { siteId: number; locale: string; siteSourceLocale: string },
+  input: { siteId: number; locale: string; siteSourceLocale: string; availableLocales: readonly string[] },
 ): Promise<PhisReadProduct[]> {
   const same = (left: string, right: string) => resolvePhiLocaleBase(left) === resolvePhiLocaleBase(right);
   const languageOf = (product: PhisStoredProduct) => product.sourceLocale ?? input.siteSourceLocale;
@@ -187,7 +188,7 @@ async function translateProducts(
     for (const [sourceLocale, group] of byLanguage) {
       // In the Site's language the field's own message, recorded by register; one that is not there yet is read as written.
       const texts = await translateSiteTextsWithCache({
-        siteId: input.siteId, locale: input.locale, sourceLocale, canonicalLocale: input.siteSourceLocale,
+        siteId: input.siteId, locale: input.locale, sourceLocale, canonicalLocale: input.siteSourceLocale, availableLocales: input.availableLocales,
         msgs: group.map((product) => textOf(product, field)), ctx: PROVIDER_CONTEXTS[field],
         storedContexts: group.map((product) => phisProductTextContext(product.rowId, field)), format: "text", create: false,
       });
@@ -217,8 +218,12 @@ export function buildPhisAddonProductsCapability(input: {
   siteSourceLocale: string;
   /** True when nobody authenticated and no signature stood in for them -- an unverified hook. */
   unauthenticated?: boolean;
+  /** The Site's locales where the caller has read them already; read once on first need otherwise. */
+  availableLocales?: readonly string[];
 }): PhisProductsCapabilityV1 {
   const { addonId, siteId } = input;
+  let offeredLocales: Promise<readonly string[]> | undefined;
+  const readOffered = () => offeredLocales ??= input.availableLocales ? Promise.resolve(input.availableLocales) : readSiteAvailableLocales(siteId);
 
   const requireBelievableCaller = (call: string) => {
     if (input.unauthenticated) {
@@ -247,14 +252,18 @@ export function buildPhisAddonProductsCapability(input: {
    * language no translation is kept in. Anything but a string or null is refused. Which product needs
    * translating in it is each product's own language's to say (`translateProducts`).
    */
-  const readLocale = (locale: unknown) => {
+  const readLocale = async (locale: unknown) => {
     if (locale === undefined || locale === null) return null;
     if (typeof locale !== "string") throw new PhisProductError("invalid_input", "locale is a locale key such as de, or null for the texts as written.");
-    return resolvePhiLocaleCapability(locale)?.locale ?? null;
+    const capability = resolvePhiLocaleCapability(locale);
+    if (!capability) return null;
+    // Always one the Site offers: any other resolves as `resolveSiteLocale` does (`de-CH` to `de`, else the Site's default).
+    const offered = await readOffered();
+    return resolveSiteLocale({ requestedLocale: capability.locale, defaultLocale: offered[0] ?? capability.locale, availableLocales: offered }).locale;
   };
 
   const inLocale = async (products: PhisStoredProduct[], locale: string | null): Promise<PhisReadProduct[]> =>
-    locale ? translateProducts(products, { siteId, locale, siteSourceLocale }) : products;
+    locale ? translateProducts(products, { siteId, locale, siteSourceLocale, availableLocales: await readOffered() }) : products;
 
   const readKey = (key: string) => {
     if (!isPhisProductKey(key)) throw new PhisProductError("invalid_input", "A product key matches ^[a-z][a-z0-9.-]*$ and has at most 96 characters.");
@@ -282,7 +291,7 @@ export function buildPhisAddonProductsCapability(input: {
         if (request[name] !== undefined && typeof request[name] !== "string") throw new PhisProductError("invalid_input", `${name} is a string.`);
       }
       if (request.released !== undefined && typeof request.released !== "boolean") throw new PhisProductError("invalid_input", "released is a boolean.");
-      const read = readLocale(request.locale);
+      const read = await readLocale(request.locale);
       const page = await listProducts(getPool(), {
         siteId, states, limit, cursor: request.cursor ?? null, ids, locale: read,
         supplier: request.supplier, publisher: request.publisher, type: request.type, released: publicView ? undefined : request.released,
@@ -293,7 +302,7 @@ export function buildPhisAddonProductsCapability(input: {
 
     async get({ id, locale }) {
       const publicView = input.unauthenticated === true;
-      const read = readLocale(locale);
+      const read = await readLocale(locale);
       const product = await readProduct(getPool(), siteId, readId(id), read);
       // What a public read would not be answered is not translated for it either.
       if (!product || (publicView && product.state !== "active")) return null;

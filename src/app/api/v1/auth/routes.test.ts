@@ -19,7 +19,15 @@ const mocks = vi.hoisted(() => ({
   beginSession: vi.fn(),
   recordLogin: vi.fn(),
   getUser: vi.fn(),
+  adoptProfile: vi.fn(),
 }));
+
+// `after` runs its callback once the response is sent; outside a request it has no scope, so it runs at once here.
+vi.mock("next/server", async (importOriginal) => ({
+  ...await importOriginal<typeof import("next/server")>(),
+  after: (task: () => unknown) => { void task(); },
+}));
+vi.mock("@/lib/site-auth/external-profile-apply", () => ({ adoptExternalProfile: mocks.adoptProfile }));
 
 vi.mock("@/lib/api-v1-guard", () => ({ guardApiV1: mocks.guard }));
 vi.mock("@/lib/site-context", () => ({
@@ -54,6 +62,9 @@ vi.mock("@/lib/auth", () => ({
   AUTH_FLOW_COOKIE_NAME: "phis_auth_flow",
   setAuthFlowCookie: mocks.setAuthFlowCookie,
   clearAuthFlowCookie: vi.fn(),
+  AUTH_APPLE_NAME_COOKIE_NAME: "phis_auth_apple_name",
+  setAuthAppleNameCookie: vi.fn(),
+  clearAuthAppleNameCookie: vi.fn(),
   verifyCsrfRequest: mocks.csrf,
   createCsrfToken: () => "csrf-test",
   readRequestIp: () => "127.0.0.1",
@@ -257,6 +268,30 @@ describe("canonical Auth endpoints", () => {
     }));
     // The browser keeps the device id the session recorded, whatever the sign-in method.
     expect(mocks.setDeviceCookie).toHaveBeenCalledWith(expect.anything(), "device-id");
+    // A new account takes over the provider's profile, once.
+    expect(mocks.adoptProfile).toHaveBeenCalledOnce();
+    expect(mocks.adoptProfile).toHaveBeenCalledWith(expect.objectContaining({ userId: 42, providerKey: "google" }));
+  });
+
+  it("does not import the provider's profile at a later sign-in of an existing account", async () => {
+    mocks.complete.mockResolvedValue({
+      identity: {
+        issuer: "https://accounts.google.com", subject: "provider-subject", providerKey: "google",
+        email: "user@example.test", emailVerified: true, profile: { firstName: "Ada" },
+      },
+      nextPath: "/account",
+      trustedForAutoLink: false,
+    });
+    mocks.resolveExternal.mockResolvedValue({ ok: true, userId: 42, created: false, linked: true });
+    mocks.authorization.mockResolvedValue({ enabled: true, roleClaims: [] });
+    mocks.recordLogin.mockResolvedValue(undefined);
+    mocks.getUser.mockResolvedValue({ preferredLocale: "en" });
+    const response = await providerCallback(new NextRequest(
+      "https://server.test/api/v1/auth/providers/google/callback?site=example&code=code&state=state",
+      { headers: { cookie: "phis_auth_flow=state" } },
+    ), { params: Promise.resolve({ provider: "google" }) });
+    expect(response.status).toBe(307);
+    expect(mocks.adoptProfile).not.toHaveBeenCalled();
   });
 
   it("redirects a provider login to the Public factor workflow before granting an Area", async () => {
@@ -367,6 +402,8 @@ describe("canonical Auth endpoints", () => {
     const response = await confirmProviderLink(request);
 
     expect(response.status).toBe(200);
+    // A link never imports the provider's profile.
+    expect(mocks.adoptProfile).not.toHaveBeenCalled();
     expect(await response.json()).toEqual({
       complete: true,
       next: "/admin",

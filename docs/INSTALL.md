@@ -296,22 +296,25 @@ every Site has a transport key of its own, which `phis init` (step 6) issues (`p
 still missing, too.
 
 An Add-on that imports files into a Site's CDN, or links to them (`cdn-publish:v1`, for example
-`@phis/releases` copying release assets), may only reach the hosts the operator names for the stage. The
-list is empty by default, which imports and links nothing; nobody but the operator writes it:
+`@phis/releases` copying release assets), may only reach the hosts the operator names for that Site. The
+list is empty by default, which imports and links nothing; nobody but the operator writes it, on the Core
+host:
 
-```json
-{
-  "cdn": {
-    "importHosts": ["github.com", "release-assets.githubusercontent.com", "objects.githubusercontent.com", "apt.phisys.com"]
-  }
-}
+```sh
+phis cdn import-hosts add --site acme github.com
+phis cdn import-hosts add --site acme release-assets.githubusercontent.com
+phis cdn import-hosts add --site acme objects.githubusercontent.com
+phis cdn import-hosts list --site acme
 ```
 
 Each entry is a lowercase host name without scheme, port or path, matched exactly; every redirect of an
 import is checked against it again. Only `https` on port 443 is fetched, and a host that resolves to a
 private, loopback or link-local address is refused whatever the list says
 ([GROUPS_AND_STORAGE.md](../GROUPS_AND_STORAGE.md#a-sites-cdn)). The server reads the list at each import,
-so a change applies without a restart.
+so a change applies without a restart. The list used to be `cdn.importHosts` in `phis-runtime.json`; that
+key is no longer read, so an installation upgrading from it runs the commands above once per Site, after adding the column
+(`ALTER TABLE phis.site_cdns ADD COLUMN IF NOT EXISTS import_hosts TEXT[] NOT NULL DEFAULT '{}'`).
+
 
 A resolved notice (design/THREADS.md, "Notices") is deleted with its thread 180 days after it was resolved.
 Another window, a whole number of days from 7 to 3650, is set for the stage; a value of another type or out
@@ -340,6 +343,18 @@ Site key no Site has fails `phis config validate` too:
     "addonEventsStallAfterMinutes": {
       "demo": { "@acme/erp-sync": 240 }
     }
+  }
+}
+```
+
+Runtime measurements (memory of the Core instances and of each Site's processes, drawn by the Admin Dashboard's
+runtime card) are kept for 30 days. Another window, a whole number of days from 1 to 365, is set for the stage;
+a value of another type or out of bounds fails `phis config validate` and the job, rather than reading as 30:
+
+```json
+{
+  "runtimeMetrics": {
+    "retentionDays": 14
   }
 }
 ```
@@ -386,10 +401,10 @@ Create the first platform operator, the account of the operator UI at `/operator
 phis operator add --email ops@example.com --password '<password>' --name 'Operations'
 ```
 
-The server caches the configuration for up to four hours: restart it after this command, or the new
-operator cannot sign in yet. The same holds for every later CLI command that changes
-`phis-runtime.json` (other `operator` commands, `site add`, `site config set|add|del`, `secret
-init-key`), and for editing the file by hand.
+The server checks the modification time of `phis-config.json` and `phis-runtime.json` on every access and
+reads them again when one changed, so the new operator can sign in at once. The same holds for every later
+CLI command that changes `phis-runtime.json` (other `operator` commands, `site add`, `site config
+set|add|del`, `secret init-key`), and for editing the file by hand.
 
 ### Alternative: the setup pages
 
@@ -423,7 +438,7 @@ phis site add --key acme --name 'ACME' --hostname www.acme.example \
 ```
 
 This inserts the Site row and writes the immutable `sites.overrides.acme.sourceLocale` to
-`phis-runtime.json`; restart the server so it reads the override. All locales must be in
+`phis-runtime.json`. All locales must be in
 `translation.supportedLocales`. The key must match `[a-z0-9][a-z0-9._-]{0,63}`
 ([CLI.md](./CLI.md#site)).
 

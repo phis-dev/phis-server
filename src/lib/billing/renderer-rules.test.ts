@@ -105,14 +105,15 @@ describe("the words of a document", () => {
     ]);
   });
 
-  it("are read in the document's locale where the Site offers it, else in the Site's of the same language, else in the document's own", () => {
+  it("are read in the document's locale where the Site offers it, else in the Site's of the same language, else in the Site's default", () => {
     expect(phisBillingRenderTextsLocale("de-CH", ["en", "de-CH", "de"])).toBe("de-CH");
     expect(phisBillingRenderTextsLocale("de-CH", ["en", "de"])).toBe("de");
     expect(phisBillingRenderTextsLocale("de", ["en", "de-CH"])).toBe("de-CH");
-    expect(phisBillingRenderTextsLocale("fr-CH", ["en", "de"])).toBe("fr-CH");
+    expect(phisBillingRenderTextsLocale("fr-CH", ["en", "de"])).toBe("en");
     expect(phisBillingRenderTextsLocale("pt-BR", ["en", "pt-PT"])).toBe("pt-PT");
-    // A script is a language of its own: Traditional Chinese never reads Simplified.
-    expect(phisBillingRenderTextsLocale("zh-Hant", ["en", "zh-Hans"])).toBe("zh-Hant");
+    // As `resolveSiteLocale` matches: by language, so the script does not keep zh-Hant from zh-Hans.
+    expect(phisBillingRenderTextsLocale("zh-Hant", ["en", "zh-Hans"])).toBe("zh-Hans");
+    expect(phisBillingRenderTextsLocale("it", ["de", "en"])).toBe("de");
     expect(phisBillingRenderTextsLocale("tlh", ["en"])).toBeNull();
   });
 });

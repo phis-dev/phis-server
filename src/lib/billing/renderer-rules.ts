@@ -6,7 +6,7 @@ import {
 } from "@phis/contracts/billing-renderer";
 
 import { buildAddonTranslationContext } from "../translation-context.ts";
-import { isPhiSameWrittenLanguage, resolvePhiLocaleCapability } from "../locale.ts";
+import { resolvePhiLocaleCapability, resolveSiteLocale } from "../locale.ts";
 
 /**
  * The rules of the billing renderer (`@phis/server/service/billing-renderer`; PAYMENTS.md, billing documents):
@@ -116,16 +116,13 @@ export function phisBillingRendererTextsContext(addonId: string, context: string
 /**
  * The locale of the Site's translation store a document's words are read in: the document's locale where the
  * Site offers it, else the Site's locale of the same written language (`de-CH` reads `de` on a Site that
- * offers `de`, and `de` reads `de-CH` on one that offers only that), else the document's locale itself;
+ * offers `de`, and `de` reads `de-CH` on one that offers only that), else the Site's default locale (`readSiteAvailableLocales` leads with it);
  * `null` for a locale Core does not know, whose words are printed as declared.
  */
 export function phisBillingRenderTextsLocale(documentLocale: string, siteLocales: readonly string[]): string | null {
   const wanted = resolvePhiLocaleCapability(documentLocale);
   if (!wanted) return null;
-  const offered = siteLocales.flatMap(locale => resolvePhiLocaleCapability(locale)?.locale ?? []);
-  return offered.find(locale => locale === wanted.locale)
-    ?? offered.find(locale => isPhiSameWrittenLanguage(locale, wanted.locale))
-    ?? wanted.locale;
+  return resolveSiteLocale({ requestedLocale: wanted.locale, defaultLocale: siteLocales[0] ?? wanted.locale, availableLocales: siteLocales }).locale;
 }
 
 /**

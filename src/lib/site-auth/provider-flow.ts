@@ -30,6 +30,11 @@ import {
   encryptAuthTransactionPayload,
 } from "@/lib/site-auth/transaction-crypto";
 import type { ValidatedExternalIdentity } from "@/lib/site-auth/external-login";
+import {
+  profileFromGithubUser,
+  profileFromOidcClaims,
+  scopesIncludeGraphUserRead,
+} from "@/lib/site-auth/external-profile";
 
 type ProviderTransactionPayload = {
   state: string;
@@ -123,11 +128,21 @@ export function isMicrosoftEmailVerified(claims: Record<string, unknown>) {
 
 /*
  * What a login asks for when the installation names no scopes. Apple knows `name` and `email` beside
- * `openid` and no `profile`; its name arrives only once, in the first callback's form body, so it is
- * not asked for.
+ * `openid` and no `profile`; `name` makes it post the person's name in the first callback's form body,
+ * which the account-creating sign-in takes over. Microsoft adds `User.Read` for the same purpose.
  */
 function defaultOidcScope(methodKey: string) {
-  return methodKey === "apple" ? "openid email" : "openid email profile";
+  if (methodKey === "apple") return "openid email name";
+  // `User.Read` is a delegated Graph permission that needs no admin consent; it lets the creating sign-in
+  // read the names and the photo that the ID token does not carry.
+  if (methodKey === "microsoft") return "openid email profile User.Read";
+  return "openid email profile";
+}
+
+/** The scopes a login asks for: the installation's own, otherwise the provider's default. */
+export function effectiveOidcScopes(installation: AuthProviderInstallation, methodKey: string) {
+  const own = readStoredPhiAuthConfigList(installation.config, "scopes");
+  return own.length > 0 ? own : defaultOidcScope(methodKey).split(" ");
 }
 
 async function buildOidcConfiguration(installation: AuthProviderInstallation, storedSecret: string) {
@@ -257,7 +272,7 @@ async function completeGithubAuthentication(input: {
   if (!userResponse.ok || !emailsResponse.ok) {
     throw new Error("AUTH_PROVIDER_PROFILE_FAILED");
   }
-  const user = await userResponse.json() as { id?: unknown };
+  const user = await userResponse.json() as { id?: unknown; name?: unknown; avatar_url?: unknown };
   const emails = await emailsResponse.json() as Array<{
     email?: unknown;
     primary?: unknown;
@@ -298,6 +313,8 @@ async function completeGithubAuthentication(input: {
       ? verifiedEmail.email.trim().toLowerCase()
       : null,
     emailVerified: Boolean(verifiedEmail),
+    // `name` is one full name: the display name, never split into first and last.
+    profile: profileFromGithubUser(user),
   } satisfies ValidatedExternalIdentity;
 }
 
@@ -306,6 +323,8 @@ export async function completeProviderAuthentication(input: {
   sitePublicUrl: string;
   methodKey: string;
   requestUrl: string;
+  /** Apple: the name from the form body of this very callback, which Apple sends only the first time. */
+  appleName?: { firstName: string | null; lastName: string | null } | null;
 }) {
   const callback = new URL(input.requestUrl);
   const state = callback.searchParams.get("state")?.trim() ?? "";
@@ -391,6 +410,16 @@ export async function completeProviderAuthentication(input: {
       emailVerified: input.methodKey === "microsoft"
         ? isMicrosoftEmailVerified(claims as Record<string, unknown>)
         : isTrue(claims.email_verified),
+      profile: profileFromOidcClaims({
+        providerKey: input.methodKey,
+        claims: claims as Record<string, unknown>,
+        appleName: input.appleName ?? null,
+        // Graph only where the scopes the login asked for (the installation's own, else the default) include it.
+        graphAccessToken: input.methodKey === "microsoft" &&
+            scopesIncludeGraphUserRead(effectiveOidcScopes(installation, input.methodKey))
+          ? tokens.access_token
+          : null,
+      }),
     };
   }
 

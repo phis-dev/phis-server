@@ -1129,7 +1129,7 @@ origin row and the Site Space's bytes in one transaction:
 - **An Add-on's import** (origin `addon`, `cdn-publish:v1.import`, [SERVER_ADDONS.md](./SERVER_ADDONS.md#cdn-publishv1)).
   The Add-on hands Core an address, a size and a SHA-256, and Core fetches the bytes itself through
   `src/lib/outbound-fetch.ts`: https on port 443 only, no credentials in the address, at most five
-  redirects followed by hand, every hop's host on the stage's `cdn.importHosts`, every address the host
+  redirects followed by hand, every hop's host on the Site's import hosts (`phis cdn import-hosts`), every address the host
   resolves to public (no private, loopback, link-local, ULA, multicast or reserved network), and the
   connection pinned to the address that was checked, so a second DNS answer -- rebinding -- never decides
   where the bytes come from. An HTML answer is refused. The body is read once in 16 MiB parts, two in

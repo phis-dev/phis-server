@@ -1,28 +1,45 @@
+import { statSync } from "node:fs";
+
 import { describePhiBootstrapWindow, type PhiBootstrapWindow } from "./bootstrap-window";
 import { logRuntimeEvent } from "./log";
 import {
   readPhiRuntimeConfigSync,
+  resolvePhiConfigPaths,
   readMergedPhiConfigSync,
   type PhisConfig,
 } from "./config-files";
 
-const CACHE_TTL_MS = 1000 * 60 * 60 * 4;
-
 let cachedConfig: PhisConfig | null = null;
-let cachedAt = 0;
+let cachedSignature = "";
 
 export function resetPhisConfigCache() {
   cachedConfig = null;
-  cachedAt = 0;
+  cachedSignature = "";
 }
 
+/** What identifies the state of one config file: path, inode (the CLI writes by rename), size and mtime. */
+function fileSignature(file: string) {
+  try {
+    const stat = statSync(/* turbopackIgnore: true */ file);
+    return `${file}:${stat.ino}:${stat.size}:${stat.mtimeMs}`;
+  } catch {
+    return `${file}:missing`;
+  }
+}
+
+/**
+ * The merged configuration. Every call stats `phis-config.json` and `phis-runtime.json` (two cheap calls)
+ * and reads them again only when one changed, so a change to either file takes effect without a restart.
+ */
 export function getPhisConfigSync() {
-  if (cachedConfig && Date.now() - cachedAt < CACHE_TTL_MS) {
+  const paths = resolvePhiConfigPaths();
+  const signature = `${fileSignature(paths.static)}|${fileSignature(paths.runtime)}`;
+  if (cachedConfig && signature === cachedSignature) {
     return cachedConfig;
   }
 
   cachedConfig = readMergedPhiConfigSync();
-  cachedAt = Date.now();
+  cachedSignature = signature;
   return cachedConfig;
 }
 
@@ -40,9 +57,9 @@ let lastLoggedState: string | null = null;
 /**
  * Whether the setup is open right now, read from the runtime file on every call.
  *
- * Uncached on purpose. The rest of the configuration is cached for hours, and the setup must neither open
- * late after `phis setup enable` nor stay open after its end or after `phis setup disable`. The file is a
- * few kilobytes; reading it per setup request costs nothing worth saving.
+ * Uncached on purpose: the setup must neither open late after `phis setup enable` nor stay open after its
+ * end or after `phis setup disable`. The file is a few kilobytes; reading it per setup request costs
+ * nothing worth saving.
  *
  * The first answer of a process and every change after it are logged, so the journal says when the setup
  * opened and closed and why.

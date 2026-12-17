@@ -1,12 +1,15 @@
-import { NextRequest, NextResponse } from "next/server";
+import { after, NextRequest, NextResponse } from "next/server";
 
 import { getUserAccountById } from "@/db/user-accounts";
 import { getSiteRuntimeConfig } from "@/db/sites";
 import { getEffectiveUserSiteAuthorization, recordUserSiteLogin } from "@/db/user-site-memberships";
 import {
+  AUTH_APPLE_NAME_COOKIE_NAME,
   AUTH_FLOW_COOKIE_NAME,
+  clearAuthAppleNameCookie,
   clearAuthFlowCookie,
   createCsrfToken,
+  setAuthAppleNameCookie,
   setAuthLinkCookie,
   clearAreaCookie,
   readRequestIp,
@@ -26,6 +29,9 @@ import { normalizeProviderKey } from "@/lib/site-auth/contracts";
 import { findAuthProviderCatalogEntry } from "@/lib/site-auth/installation-catalog";
 import { PHI_AUTH_SESSION_STATES } from "@/lib/site-auth/contracts";
 import { beginSiteAuthenticationSession } from "@/lib/site-auth/assurance";
+import { openAppleName, sealAppleName } from "@/lib/site-auth/apple-name-cookie";
+import { adoptExternalProfile } from "@/lib/site-auth/external-profile-apply";
+import { parseAppleUserParameter } from "@/lib/site-auth/external-profile";
 import { resolveExternalLogin } from "@/lib/site-auth/external-login";
 import { createExternalIdentityLinkChallenge } from "@/lib/site-auth/identity-link-flow";
 import { completeProviderAuthentication } from "@/lib/site-auth/provider-flow";
@@ -41,6 +47,7 @@ function failureRedirect(publicUrl: string, code: string) {
   url.searchParams.set("auth", code.toLowerCase());
   const response = NextResponse.redirect(url);
   clearAuthFlowCookie(response);
+  clearAuthAppleNameCookie(response);
   return response;
 }
 
@@ -79,13 +86,23 @@ export async function POST(request: NextRequest, context: Context) {
       query.set(key, value);
     }
   }
-  return new NextResponse(null, {
+  const response = new NextResponse(null, {
     status: 303,
     headers: {
       location: `/api/auth/providers/${encodeURIComponent(methodKey)}/callback?${query.toString()}`,
       "cache-control": "no-store",
     },
   });
+  /*
+   * Apple names the person only here, in this one form body. The name does not travel in the redirect's
+   * address; it is sealed into a short-lived HttpOnly cookie the GET reads and clears, and only used
+   * where a stored name is empty.
+   */
+  const appleName = parseAppleUserParameter(form.get("user"));
+  if (appleName) {
+    setAuthAppleNameCookie(response, sealAppleName(appleName), new Date(Date.now() + 10 * 60 * 1000));
+  }
+  return response;
 }
 
 export async function GET(request: NextRequest, context: Context) {
@@ -130,6 +147,9 @@ export async function GET(request: NextRequest, context: Context) {
       sitePublicUrl: runtime.publicUrl,
       methodKey,
       requestUrl: request.url,
+      appleName: methodKey === "apple"
+        ? openAppleName(request.cookies.get(AUTH_APPLE_NAME_COOKIE_NAME)?.value)
+        : null,
     });
     const resolution = await resolveExternalLogin({
       siteId: siteContext.site.id,
@@ -186,6 +206,7 @@ export async function GET(request: NextRequest, context: Context) {
     const response = NextResponse.redirect(destination);
     // Redeemed: the flow this browser started is over, whichever way it ended.
     clearAuthFlowCookie(response);
+    clearAuthAppleNameCookie(response);
     const csrfToken = createCsrfToken();
     const user = await getUserAccountById(resolution.userId);
     const locale = resolveSignedInLocale(request, {
@@ -203,6 +224,18 @@ export async function GET(request: NextRequest, context: Context) {
     }
     setLocaleCookie(response, locale, session.expiresAt);
     setThemeModeCookie(response, resolveUserThemeModeName(user?.flags), session.expiresAt);
+    // Names and the picture are read once, when the account is created through this sign-in -- never at a
+    // later one, so a field the person cleared does not come back. After the response is on its way: a
+    // failure there is logged and never reaches the person signing in.
+    if (resolution.created) {
+      const adopted = {
+        site: { id: siteContext.site.id, key: siteContext.site.key },
+        userId: resolution.userId,
+        providerKey: methodKey,
+        profile: completed.identity.profile,
+      };
+      after(() => adoptExternalProfile(adopted));
+    }
     logRuntimeEvent("info", complete ? "auth.provider.success" : "auth.provider.factor_required", {
       message: complete ? "Provider login succeeded." : "Provider login requires another factor.",
       siteKey: siteContext.site.key,

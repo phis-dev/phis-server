@@ -10,6 +10,7 @@ const state = vi.hoisted(() => ({
   texts: vi.fn(async (input: { locale: string; msgs: string[] }) => input.msgs.map((msg) =>
     (msg === "20 % off" ? "20 % Rabatt" : msg === "" || msg === "never recorded" ? msg : `${input.locale.toUpperCase()} ${msg}`))),
 }));
+vi.mock("@/db/sites", () => ({ readSiteAvailableLocales: async () => ["en", "de", "fr"] }));
 vi.mock("@/db/translations", () => ({
   ensureSiteMessageIds: (...args: [number, readonly string[], string]) => state.ensure(...args),
 }));
@@ -62,9 +63,16 @@ describe("translations capability", () => {
     // The TR route's choice, under the stored context, recording nothing and reading the recorded messages.
     expect(state.texts).toHaveBeenCalledWith({
       siteId: 7, locale: "de", sourceLocale: "en", canonicalLocale: "en", ctx: "@acme/shop: listing hint", format: "text",
-      create: false, recordedMessages: true,
+      create: false, recordedMessages: true, availableLocales: ["en", "de", "fr"],
       msgs: ["20 % off", "", "Free shipping", "never recorded"], storedContexts: Array(4).fill("@acme/shop: listing hint"),
     });
+  });
+
+  it("reads and writes only under a locale the Site offers: de-CH is de, an unoffered one is the Site's default", async () => {
+    await capability().translate({ context: "hint", locale: "de-CH", texts: ["20 % off"] });
+    expect(state.texts).toHaveBeenLastCalledWith(expect.objectContaining({ locale: "de" }));
+    // The Site's default (en) is the source language here, so the texts stand as written.
+    expect(await capability().translate({ context: "hint", locale: "it", texts: ["20 % off"] })).toEqual({ texts: ["20 % off"], flags: 0 });
   });
 
   it("answers the texts as written in the source language, without a locale, and in a language none is kept in", async () => {

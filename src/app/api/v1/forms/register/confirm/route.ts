@@ -296,6 +296,7 @@ export async function POST(request: Request) {
       status: "confirmed",
       email: normalizedEmail,
       customerNumber,
+      ...(intent.nextPath ? { next: intent.nextPath } : {}),
     });
   } finally {
     // A no-op once the intent is consumed; otherwise the link works again, as it did before the claim.

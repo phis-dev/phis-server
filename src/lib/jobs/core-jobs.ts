@@ -31,7 +31,8 @@ import {
   PHI_JOB_RUN_RETENTION_SUB_HOURLY_MS,
 } from "@/lib/constants/jobs";
 import { getPhisConfigSync } from "@/lib/config";
-import { readPhiNoticeResolvedRetentionDays } from "@/lib/config-core";
+import { readPhiNoticeResolvedRetentionDays, readPhiRuntimeMetricsRetentionDays } from "@/lib/config-core";
+import { prunePhisRuntimeMetricSamples } from "@/db/runtime-metrics.mts";
 import { getPool } from "@/lib/db";
 import { prunePhisCdnUploads } from "@/lib/cdn-publish.mts";
 import { openPhisCdnTarget } from "@/lib/cdn-server";
@@ -278,6 +279,17 @@ export const PHI_CORE_JOBS: readonly PhiCoreJob[] = Object.freeze([
     summary: "Forgets the users:v1 access log entries past each Site's retention.",
     async run(signal: AbortSignal) {
       await forgetExpiredPhisUsersAccessLog(getPool(), { signal });
+    },
+  },
+  {
+    id: "runtime-metrics.prune",
+    schedule: { every: "daily", at: "03:20" },
+    summary: "Forgets runtime measurements older than the stage's retention (runtimeMetrics.retentionDays, 30 days unless set).",
+    async run(signal: AbortSignal) {
+      await prunePhisRuntimeMetricSamples(getPool(), {
+        days: readPhiRuntimeMetricsRetentionDays(getPhisConfigSync()),
+        signal,
+      });
     },
   },
   {

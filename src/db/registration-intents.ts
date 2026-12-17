@@ -28,6 +28,8 @@ export type CreateRegistrationIntentInput = {
   companyName?: string | null;
   password?: string | null;
   locale: string;
+  /** Where the person was headed when they registered; already normalized by the caller. */
+  nextPath?: string | null;
 };
 
 export type RegistrationIntentRecord = {
@@ -59,6 +61,7 @@ export type RegistrationIntentVerificationRecord = {
   passwordCiphertext: Buffer | null;
   passwordIv: Buffer | null;
   passwordAuthTag: Buffer | null;
+  nextPath: string | null;
 };
 
 export type RegistrationIntentProfileRecord = {
@@ -102,6 +105,7 @@ function mapVerificationRow(
     password_ciphertext: Buffer | null;
     password_iv: Buffer | null;
     password_auth_tag: Buffer | null;
+    meta: { nextPath?: unknown } | null;
   },
 ): RegistrationIntentVerificationRecord {
   return {
@@ -121,6 +125,7 @@ function mapVerificationRow(
     passwordCiphertext: row.password_ciphertext,
     passwordIv: row.password_iv,
     passwordAuthTag: row.password_auth_tag,
+    nextPath: typeof row.meta?.nextPath === "string" ? row.meta.nextPath : null,
   };
 }
 
@@ -195,7 +200,8 @@ export async function createRegistrationIntent(
          password_auth_tag,
          locale,
          verification_token_hash,
-         verification_token_expires_at
+         verification_token_expires_at,
+         meta
        )
        VALUES (
          $1,
@@ -209,7 +215,8 @@ export async function createRegistrationIntent(
          $9,
          $10,
          $11,
-         NOW() + INTERVAL '24 hours'
+         NOW() + INTERVAL '24 hours',
+         $12::jsonb
        )
        RETURNING id, site_id, email, first_name, last_name, locale, verification_token_expires_at`,
       [
@@ -224,6 +231,7 @@ export async function createRegistrationIntent(
         encryptedPassword?.authTag ?? null,
         input.locale,
         verificationTokenHash,
+        input.nextPath ? JSON.stringify({ nextPath: input.nextPath }) : null,
       ],
     );
     return rows;
@@ -262,10 +270,11 @@ export async function getRegistrationIntentByVerificationToken(siteId: number, t
     password_ciphertext: Buffer | null;
     password_iv: Buffer | null;
     password_auth_tag: Buffer | null;
+    meta: { nextPath?: unknown } | null;
   }>(
     `SELECT id, site_id, user_id, email, first_name, last_name, company_name, locale, status,
             verification_token_expires_at, verified_at, consumed_at,
-            password_ciphertext, password_iv, password_auth_tag
+            password_ciphertext, password_iv, password_auth_tag, meta
      FROM phis.registration_intents
      WHERE site_id = $1
        AND verification_token_hash = $2

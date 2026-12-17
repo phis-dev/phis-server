@@ -1142,7 +1142,7 @@ Contract:
 - `verification_token_expires_at TIMESTAMPTZ NOT NULL`
 - `verified_at TIMESTAMPTZ NULL`
 - `consumed_at TIMESTAMPTZ NULL`
-- `meta JSONB NULL`
+- `meta JSONB NULL` -- `{ "nextPath": "/…" }` when the registration started with a `next` target (a Site-relative path, `normalizeAuthNextPath`); confirmation hands it back so the login after it returns there
 - `created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()`
 - `updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()`
 - Retention: the hourly Core job `auth.prune` deletes registrations that were never consumed a week after their
@@ -3751,6 +3751,29 @@ Contract:
   the first report of a new process under the id clears it.
 - A report under an existing id refreshes the row; the first report of a new process moves `started_at`,
   later ones keep it. `phis instance list` reads the table.
+
+### `phis.runtime_metric_samples`
+
+Measurements taken on a clock, general on purpose: memory today, disk and database size when they come.
+
+- `metric_key VARCHAR(64) NOT NULL` (CHECK `<> ''`): what is measured, `memory.rss` (resident set size, bytes).
+- `subject SMALLINT NOT NULL` (CHECK 1 to 3): what it is of, a kind and not a set of flags: 1 Core (one serving
+  instance), 2 a Site's process, 3 the host.
+- `site_id SMALLINT NULL REFERENCES phis.sites(id) ON DELETE CASCADE`: set exactly for subject 2 (CHECK).
+- `instance_id VARCHAR(255) NOT NULL`: Core's `PHIS_INSTANCE_ID`, or the Site's `PHIS_SITE_INSTANCE` (`single` for a
+  Site run as one unit).
+- `sampled_at TIMESTAMPTZ NOT NULL`: on a five-minute boundary (UTC).
+- `value BIGINT NOT NULL`
+- unique on `(metric_key, subject, COALESCE(site_id, 0), instance_id, sampled_at)`; index on `(sampled_at)`.
+
+Contract:
+- Every serving Core instance writes its own `memory.rss` from its heartbeat loop at the first beat after a boundary;
+  a Site process reports its own every five minutes (`POST /api/v1/site/runtime-metrics`, Site key) and Core stamps
+  it with the boundary it arrives in. A second write for one key is ignored.
+- `GET /api/site/admin/runtime` (maintainer) reads the last six hours of one Site instance and of the answering Core
+  instance for the Admin Dashboard's runtime card.
+- Retention: the Core job `runtime-metrics.prune` (daily 03:20) deletes rows older than `runtimeMetrics.retentionDays`
+  (default 30, 1 to 365), in batches.
 
 ### `phis.notification_outbox`
 

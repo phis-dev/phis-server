@@ -244,6 +244,15 @@ export function readPhisCdnKey(key: string): PhisCdnKeyParts | null {
   return { key, name, version, fileName };
 }
 
+/** A host name as a Site's CDN import list takes it: lowercase labels, no scheme, port, path or wildcard. */
+const PHIS_CDN_IMPORT_HOST_PATTERN = /^(?=.{1,253}$)[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?(?:\.[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?)+$/u;
+
+/** The host as `phis cdn import-hosts` stores it, or null where it is no lowercase host name. */
+export function readPhisCdnImportHost(input: string): string | null {
+  const host = input.trim();
+  return PHIS_CDN_IMPORT_HOST_PATTERN.test(host) ? host : null;
+}
+
 /** Why three segments are not a key a publish may write, or null when they are one. */
 export function explainPhisCdnKeyRefusal(name: string, version: string, fileName: string): string | null {
   const segments = [

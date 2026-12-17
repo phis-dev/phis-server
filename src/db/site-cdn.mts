@@ -25,6 +25,8 @@ export type SiteCdnRecord = {
   privateStorageProfileId: number | null;
   /** The `server_secrets` reference of the signing secret; set exactly when the private Profile is. */
   signingSecretReference: string | null;
+  /** The hosts `cdn-publish:v1` may import from or link to; empty where none is allowed. */
+  importHosts: string[];
 };
 
 /** The Storage Profile behind a CDN, with what its probe settled (`checksum_algorithm`). */
@@ -70,9 +72,9 @@ function accessSql(access: SiteCdnAccess, column = "f.flags") {
 export async function readSiteCdn(db: Queryable, siteId: number): Promise<SiteCdnRecord | null> {
   const { rows } = await db.query<{
     site_id: number; storage_profile_id: number; public_base_url: string;
-    private_storage_profile_id: number | null; signing_secret_reference: string | null;
+    private_storage_profile_id: number | null; signing_secret_reference: string | null; import_hosts: string[];
   }>(
-    `SELECT site_id, storage_profile_id, public_base_url, private_storage_profile_id, signing_secret_reference
+    `SELECT site_id, storage_profile_id, public_base_url, private_storage_profile_id, signing_secret_reference, import_hosts
        FROM phis.site_cdns WHERE site_id = $1`,
     [siteId],
   );
@@ -84,8 +86,31 @@ export async function readSiteCdn(db: Queryable, siteId: number): Promise<SiteCd
       publicBaseUrl: row.public_base_url,
       privateStorageProfileId: row.private_storage_profile_id,
       signingSecretReference: row.signing_secret_reference,
+      importHosts: row.import_hosts,
     }
     : null;
+}
+
+/**
+ * Adds or removes one import host in a single statement, so two concurrent calls cannot overwrite each other.
+ * Returns the list afterwards, or null where nothing changed (host already there, or not there, or no CDN).
+ * Written only by `phis cdn import-hosts`.
+ */
+export async function changeSiteCdnImportHost(
+  db: Queryable,
+  siteId: number,
+  host: string,
+  change: "add" | "remove",
+): Promise<string[] | null> {
+  const { rows } = await db.query<{ import_hosts: string[] }>(
+    change === "add"
+      ? `UPDATE phis.site_cdns SET import_hosts = array_append(import_hosts, $2::text), updated_at = NOW()
+          WHERE site_id = $1 AND NOT ($2::text = ANY(import_hosts)) RETURNING import_hosts`
+      : `UPDATE phis.site_cdns SET import_hosts = array_remove(import_hosts, $2::text), updated_at = NOW()
+          WHERE site_id = $1 AND $2::text = ANY(import_hosts) RETURNING import_hosts`,
+    [siteId, host],
+  );
+  return rows[0]?.import_hosts ?? null;
 }
 
 /**

@@ -20,6 +20,7 @@ vi.mock("./event-trigger.ts", () => ({
   schedulePhisAddonEventDelivery: (...args: unknown[]) => state.deliver(...args),
   schedulePhisGroupRuleAnnouncement: () => {},
 }));
+vi.mock("@/db/sites", () => ({ readSiteAvailableLocales: async () => ["en", "de", "fr"] }));
 vi.mock("@/lib/db", () => ({ getPool: () => ({}) }));
 vi.mock("@/lib/config", () => ({ getPhisConfigSync: () => ({ sites: { overrides: { acme: { sourceLocale: "en" } } } }) }));
 vi.mock("@/lib/translations", () => ({
@@ -238,7 +239,7 @@ describe("products capability", () => {
       expect(state.fill).toHaveBeenCalledTimes(1);
       expect(state.fill).toHaveBeenCalledWith({
         siteId: 7, locale: "de", sourceLocale: "en", canonicalLocale: "en", msgs: ["Fast"], ctx: "product summary",
-        storedContexts: ["product 12 summary"], format: "text", create: false,
+        storedContexts: ["product 12 summary"], format: "text", create: false, availableLocales: ["en", "de", "fr"],
       });
       expect(state.used).toHaveBeenCalledWith("site", [1, 2, 3]);
       // The messages are Core's own bookkeeping and never reach an Add-on.
@@ -302,7 +303,7 @@ describe("products capability", () => {
       expect(state.fill).not.toHaveBeenCalled();
       // The French product read in the Site's English took the external path, rendered into English.
       expect(state.external).toHaveBeenCalledWith(expect.objectContaining({
-        locale: "en-US", sourceLocale: "fr", canonicalLocale: "en", ctx: "product title",
+        locale: "en", sourceLocale: "fr", canonicalLocale: "en", ctx: "product title",
         msgs: ["Édition Pro"], storedContexts: ["product 12 title"],
       }));
       expect(state.external).toHaveBeenCalledTimes(2);

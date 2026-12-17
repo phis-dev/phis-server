@@ -29,6 +29,8 @@ export const AUTH_LINK_COOKIE_NAME = "phis_auth_link";
  * state travels in this cookie as well, and the callback is answered only where the two agree.
  */
 export const AUTH_FLOW_COOKIE_NAME = "phis_auth_flow";
+/** Apple's name from its form-post callback, encrypted, until the GET that finishes the login reads it. */
+export const AUTH_APPLE_NAME_COOKIE_NAME = "phis_auth_apple_name";
 /**
  * The browser a session was signed in from: a random id, written at sign-in where the browser carries
  * none, and recorded on the session (`user_sessions.device_id`). A completed sign-in revokes the other
@@ -219,6 +221,18 @@ export function setAuthFlowCookie(response: NextResponse, state: string, expires
     state,
     buildPhiCookieOptions({ httpOnly: true, expires: expiresAt }),
   );
+}
+
+export function setAuthAppleNameCookie(response: NextResponse, value: string, expiresAt: Date) {
+  response.cookies.set(
+    AUTH_APPLE_NAME_COOKIE_NAME,
+    value,
+    buildPhiCookieOptions({ httpOnly: true, expires: expiresAt }),
+  );
+}
+
+export function clearAuthAppleNameCookie(response: NextResponse) {
+  response.cookies.set(AUTH_APPLE_NAME_COOKIE_NAME, "", buildPhiClearedCookieOptions({ httpOnly: true }));
 }
 
 export function clearAuthFlowCookie(response: NextResponse) {

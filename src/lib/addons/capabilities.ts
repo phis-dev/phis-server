@@ -281,6 +281,8 @@ export function buildPhisAddonCapabilities(input: {
    * while being anything but anonymous.
    */
   unauthenticated?: boolean;
+  /** The Site's locales where the caller has read them already; the text capabilities read them on first need otherwise. */
+  availableLocales?: readonly string[];
 }): PhisAddonCapabilities {
   const capabilities: PhisAddonCapabilities = {};
   if (input.siteId == null) {
@@ -453,6 +455,7 @@ export function buildPhisAddonCapabilities(input: {
       siteId,
       siteSourceLocale,
       unauthenticated: input.unauthenticated === true && input.systemAuthority !== true,
+      availableLocales: input.availableLocales,
     });
   }
   if (required.includes(PHIS_CORE_CAPABILITIES.translations) && siteSourceLocale) {
@@ -464,6 +467,7 @@ export function buildPhisAddonCapabilities(input: {
       // What it records without naming a language is its own, shipped text (validated at manifest read).
       addonSourceLocale: input.manifest.sourceLocale ?? null,
       unauthenticated: input.unauthenticated === true && input.systemAuthority !== true,
+      availableLocales: input.availableLocales,
     });
   }
   if (required.includes(PHIS_CORE_CAPABILITIES.cdn)) {

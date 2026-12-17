@@ -31,7 +31,9 @@ import {
   requirePhiTranslationLocale,
   resolvePhiLocaleBase,
   resolvePhiLocaleCapability,
+  resolveSiteLocale,
 } from "@/lib/locale";
+import { readSiteAvailableLocales } from "@/db/sites";
 import { logRuntimeEvent, normalizeLogThrowable } from "@/lib/log";
 import { readHtmlTranslationAnswerDefect } from "@/lib/translation-markup";
 import {
@@ -905,8 +907,20 @@ export async function translateSiteTextsWithCache(input: SiteBatchTranslationInp
   storedContexts?: readonly string[];
   create?: boolean;
   recordedMessages?: boolean;
+  /** The Site's locales where the caller has read them already (`readSiteAvailableLocales`); read here otherwise. */
+  availableLocales?: readonly string[];
 }) {
-  const { canonicalLocale, create, recordedMessages, ...batch } = input;
+  const { canonicalLocale, create, recordedMessages, availableLocales, ...rest } = input;
+  /*
+   * Every Site reader, the TR route and the Add-on and content paths alike, comes through here: a translation
+   * is read and kept only under a locale the Site offers (`de-CH` is `de`, any other the Site's default). The
+   * source language is free: text declared in one the Site does not offer takes the external path, via the canonical.
+   */
+  const offered = availableLocales ?? await readSiteAvailableLocales(input.siteId);
+  const batch = {
+    ...rest,
+    locale: resolveSiteLocale({ requestedLocale: input.locale, defaultLocale: offered[0] ?? input.locale, availableLocales: offered }).locale,
+  };
   return sameLocale(input.sourceLocale, canonicalLocale)
     ? translateSiteBatchWithCache({ ...batch, sourceLocale: canonicalLocale, create })
     : translateExternalSiteBatchWithCache({ ...batch, canonicalLocale, recordedMessages });

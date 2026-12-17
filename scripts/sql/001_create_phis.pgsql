@@ -512,6 +512,9 @@ CREATE TABLE IF NOT EXISTS phis.site_cdns (
   -- --private-profile` sets the two together.
   private_storage_profile_id INT NULL,
   signing_secret_reference VARCHAR(512) NULL,
+  -- The hosts an Add-on's `cdn-publish:v1` may import from or link to (lowercase, exact); every hop of an
+  -- import is checked against it. Written only by `phis cdn import-hosts` on the Core host.
+  import_hosts TEXT[] NOT NULL DEFAULT '{}',
   -- NO ACTION, not RESTRICT: removing the Site removes both in one statement, and only removing the
   -- Profile on its own is refused.
   CONSTRAINT site_cdns_profile_fk FOREIGN KEY (storage_profile_id, site_id)
@@ -4215,6 +4218,30 @@ CREATE TABLE IF NOT EXISTS phis.server_instances (
 
 CREATE INDEX IF NOT EXISTS server_instances_release_ready_idx
   ON phis.server_instances (release_build_id, ((flags & 1) <> 0), last_seen_at DESC);
+
+-- Runtime measurements over time (DB.md, `phis.runtime_metric_samples`): memory today, anything sampled on a
+-- clock later (disk, database size). Retention: the Core job `runtime-metrics.prune`.
+-- subject: 1 = Core (one serving instance), 2 = a Site's process, 3 = the host. `site_id` is set for a Site
+-- subject and NULL for the others. `sampled_at` lies on a five-minute boundary, so every instance that
+-- samples in the same window writes the same key.
+CREATE TABLE IF NOT EXISTS phis.runtime_metric_samples (
+  metric_key VARCHAR(64) NOT NULL,
+  subject SMALLINT NOT NULL,
+  site_id SMALLINT NULL REFERENCES phis.sites(id) ON DELETE CASCADE,
+  instance_id VARCHAR(255) NOT NULL,
+  sampled_at TIMESTAMPTZ NOT NULL,
+  value BIGINT NOT NULL,
+  CONSTRAINT runtime_metric_samples_key_check CHECK (metric_key <> ''),
+  CONSTRAINT runtime_metric_samples_subject_check CHECK (subject BETWEEN 1 AND 3),
+  CONSTRAINT runtime_metric_samples_site_check CHECK ((subject = 2) = (site_id IS NOT NULL))
+);
+
+CREATE UNIQUE INDEX IF NOT EXISTS runtime_metric_samples_unique
+  ON phis.runtime_metric_samples (metric_key, subject, COALESCE(site_id, 0), instance_id, sampled_at);
+
+-- The retention read by age.
+CREATE INDEX IF NOT EXISTS runtime_metric_samples_sampled_at_idx
+  ON phis.runtime_metric_samples (sampled_at);
 
 -- The scheduler's ledger (SERVER_ADDONS.md, Jobs): one row per moment a schedule named, claimed by the
 -- instance that inserted it. The unique key is the moment itself, so when every instance computes the
