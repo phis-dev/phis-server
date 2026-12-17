@@ -27,6 +27,17 @@ vi.mock("next/server", async (importOriginal) => ({
   ...await importOriginal<typeof import("next/server")>(),
   after: (task: () => unknown) => { void task(); },
 }));
+// The Apple name is sealed with the auth transaction key; CI has no runtime config, so a fixed test key stands in.
+vi.mock("@/lib/site-auth/transaction-crypto", async () => {
+  const real = await vi.importActual<typeof import("@/lib/site-auth/transaction-crypto")>("@/lib/site-auth/transaction-crypto");
+  const key = "11".repeat(32);
+  return {
+    ...real,
+    encryptAuthTransactionPayload: (payload: Record<string, unknown>) => real.encryptAuthTransactionPayloadWithKey(payload, key),
+    decryptAuthTransactionPayload: (input: { ciphertext: Buffer; iv: Buffer; authTag: Buffer }) =>
+      real.decryptAuthTransactionPayloadWithKey(input, key),
+  };
+});
 vi.mock("@/lib/site-auth/external-profile-apply", () => ({ adoptExternalProfile: mocks.adoptProfile }));
 
 vi.mock("@/lib/api-v1-guard", () => ({ guardApiV1: mocks.guard }));
