@@ -7,7 +7,6 @@ import {
   type SiteContentEntryCategoryFilter,
 } from "@/db/site-content-entries";
 import { resolveSiteLocale } from "@/lib/locale";
-import { readSiteAvailableLocales } from "@/db/sites";
 import { requireSiteFromRequest } from "@/lib/site-context";
 import {
   serializePublishedSiteContentEntry,
@@ -54,7 +53,7 @@ export async function GET(request: Request, { params }: { params: Promise<{ kind
     requestedLocale: request.headers.get("x-locale"),
     browserLocale: request.headers.get("accept-language"),
     defaultLocale: site.defaultLocale,
-    availableLocales: await readSiteAvailableLocales(site.id),
+    availableLocales: site.availableLocales,
   }).locale;
   /*
    * How many the caller will show. Optional for a caller that wants the list, refused when it is not a

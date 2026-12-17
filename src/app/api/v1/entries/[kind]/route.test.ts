@@ -10,7 +10,9 @@ const mocks = vi.hoisted(() => ({
   standIn: { value: false },
 }));
 
-vi.mock("@/db/sites", () => ({ readSiteAvailableLocales: async () => ["en", "de", "fr"] }));
+/* The Site row carries its locales; a query of their own on the request path is what this guards against. */
+const readSiteAvailableLocales = vi.fn();
+vi.mock("@/db/sites", () => ({ readSiteAvailableLocales }));
 vi.mock("@/lib/api-v1-guard", () => ({ guardApiV1: () => null }));
 vi.mock("@/lib/site-context", () => ({ requireSiteFromRequest: mocks.site }));
 vi.mock("@/db/site-content-entries", () => ({
@@ -43,7 +45,7 @@ vi.mock("@/lib/log", () => ({
 
 import { GET } from "./route";
 
-const SITE = { id: 3, key: "example", sourceLocale: "en", defaultLocale: "en" };
+const SITE = { id: 3, key: "example", sourceLocale: "en", defaultLocale: "en", availableLocales: ["en", "de", "fr"] };
 
 function field(text: string, translated = false) {
   return { text, source: text, translated };
@@ -145,6 +147,9 @@ describe("GET /api/v1/entries/news", () => {
     expect(mocks.translateSite.mock.calls[0]![0]).toMatchObject({
       siteId: 3, locale: "de", sourceLocale: "en", format: "text",
     });
+    // The Site's locales travel from the Site row to every field group; none asks for them again.
+    expect(mocks.translateSite.mock.calls.every(([input]) => input.availableLocales === SITE.availableLocales)).toBe(true);
+    expect(readSiteAvailableLocales).not.toHaveBeenCalled();
     expect(body.entries[0]).toMatchObject({ title: "de:An entry", subtitle: "de:Its subtitle" });
   });
 

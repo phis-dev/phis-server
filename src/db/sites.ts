@@ -40,6 +40,13 @@ export type SiteRecord = {
    * query on every Add-on request.
    */
   timeZone: string;
+  /**
+   * The locale codes the Site publishes in, default locale first, as `readSiteAvailableLocales` lists
+   * them. Read with the row for the reason `timeZone` is: the entry routes, search, the Add-on dispatcher
+   * and the translation readers all need it on the request's path, and each asking for it again was one
+   * more query per request (per field group, in the entry reader).
+   */
+  availableLocales: string[];
 };
 
 export type SiteLocaleOption = {
@@ -105,7 +112,7 @@ function normalizeHostname(input: string) {
 function mapSiteRow(
   row: {
     id: number; key: string; name: string; default_locale: string; flags: number;
-    public_base_url: string; time_zone: string;
+    public_base_url: string; time_zone: string; available_locales: string[] | null;
   },
 ): SiteRecord {
   return {
@@ -117,7 +124,16 @@ function mapSiteRow(
     flags: row.flags,
     publicBaseUrl: row.public_base_url,
     timeZone: row.time_zone,
+    availableLocales: joinSiteLocaleCodes(row.default_locale, row.available_locales),
   };
+}
+
+/** The default locale first, then the configured ones, deduplicated; the list `readSiteAvailableLocales` answers. */
+function joinSiteLocaleCodes(defaultLocale: string, available: string[] | null) {
+  return Array.from(new Set([
+    defaultLocale,
+    ...(Array.isArray(available) ? available : []),
+  ].filter(Boolean)));
 }
 
 function mapSiteListRow(
@@ -240,10 +256,10 @@ export async function getSiteByKey(input: string) {
   const { rows } = await pool.query<
     {
       id: number; key: string; name: string; default_locale: string; flags: number;
-      public_base_url: string; time_zone: string;
+      public_base_url: string; time_zone: string; available_locales: string[] | null;
     }
   >(
-    `SELECT id, key, name, default_locale, flags, public_base_url, time_zone
+    `SELECT id, key, name, default_locale, flags, public_base_url, time_zone, available_locales
      FROM phis.sites
      WHERE key = $1
        AND (flags & $2) <> 0
@@ -636,8 +652,8 @@ function mapSiteRuntimeConfigRow(
 /**
  * The locale codes a Site publishes in, and nothing else about it.
  *
- * `SiteRecord` deliberately does not carry them: it is the row every request resolves from a header, and
- * a list nobody needs on most requests does not belong in it. `getSiteRuntimeConfig` has them, along with
+ * For callers that hold no `SiteRecord` (the CLI, jobs); a request path reads `SiteRecord.availableLocales`
+ * instead, which came with the row. `getSiteRuntimeConfig` has them, along with
  * the theme, the logo and a revision join -- far too much to ask for a list of language codes.
  *
  * The default locale leads, and is included even where the column somehow is not: a Site always publishes
@@ -661,10 +677,7 @@ export async function readSiteAvailableLocales(siteId: number) {
   if (!row) {
     return [];
   }
-  return Array.from(new Set([
-    row.default_locale,
-    ...(Array.isArray(row.available_locales) ? row.available_locales : []),
-  ].filter(Boolean)));
+  return joinSiteLocaleCodes(row.default_locale, row.available_locales);
 }
 
 /**

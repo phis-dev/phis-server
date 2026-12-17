@@ -1,7 +1,7 @@
 import { NextRequest, NextResponse } from "next/server";
 
 import { guardApiV1 } from "@/lib/api-v1-guard";
-import { PHIS_RUNTIME_INSTANCE_ID_MAX, recordPhisSiteMemorySample } from "@/lib/runtime-metrics";
+import { PHIS_SITE_INSTANCE_ID_PATTERN, recordPhisSiteMemorySample } from "@/lib/runtime-metrics";
 import { requireSiteFromRequest } from "@/lib/site-context";
 
 /**
@@ -9,7 +9,7 @@ import { requireSiteFromRequest } from "@/lib/site-context";
  * memory, which Core keeps against the five-minute boundary the report arrives in (`phis.runtime_metric_samples`).
  *
  * Asked by the Site every five minutes with its own key. `instanceId` names the process among the Site's
- * instances (`PHIS_SITE_INSTANCE`), and a second report for the same boundary is ignored.
+ * instances (`single`, or the number in `PHIS_SITE_INSTANCE`), and a second report for the same boundary is ignored.
  */
 export async function POST(request: NextRequest) {
   const guardError = await guardApiV1(request, { token: "site" });
@@ -22,8 +22,8 @@ export async function POST(request: NextRequest) {
   const record = typeof body === "object" && body !== null && !Array.isArray(body) ? (body as Record<string, unknown>) : null;
   const instanceId = typeof record?.instanceId === "string" ? record.instanceId.trim() : "";
   const rssBytes = record?.rssBytes;
-  if (!instanceId || instanceId.length > PHIS_RUNTIME_INSTANCE_ID_MAX) {
-    return NextResponse.json({ error: "instanceId must be a name of 1 to 255 characters." }, { status: 400 });
+  if (!PHIS_SITE_INSTANCE_ID_PATTERN.test(instanceId)) {
+    return NextResponse.json({ error: "instanceId must be `single` or an instance number." }, { status: 400 });
   }
   if (typeof rssBytes !== "number" || !Number.isSafeInteger(rssBytes) || rssBytes <= 0) {
     return NextResponse.json({ error: "rssBytes must be a positive whole number of bytes." }, { status: 400 });

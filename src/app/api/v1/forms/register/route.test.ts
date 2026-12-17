@@ -47,13 +47,13 @@ vi.mock("@/lib/log", () => ({ logRuntimeEvent: vi.fn() }));
 import { POST } from "./route";
 import { USER_ACCOUNT_FLAG_DISABLED } from "@/lib/user-flags";
 
-function request() {
+function request(next?: string) {
   return new Request("https://server.test/api/v1/forms/register", {
     method: "POST",
     headers: { "content-type": "application/json" },
     body: JSON.stringify({
       firstName: "Paula", lastName: "Person", email: "paula@example.test",
-      password: "long-enough-1", confirmPassword: "long-enough-1", termsAccepted: true,
+      password: "long-enough-1", confirmPassword: "long-enough-1", termsAccepted: true, ...(next === undefined ? {} : { next }),
     }),
   });
 }
@@ -91,6 +91,15 @@ describe("registration and existing addresses", () => {
     const response = await POST(request());
     expect(await response.json()).toEqual(ACCEPTED);
     expect(noticeSent()).toBe(false);
+  });
+
+  it("keeps a usable next path, and drops an overlong one without refusing the registration", async () => {
+    mocks.getByEmail.mockResolvedValue(null);
+    expect((await POST(request("/account?tab=security"))).status).toBe(200);
+    expect(mocks.createIntent).toHaveBeenLastCalledWith(expect.objectContaining({ nextPath: "/account?tab=security" }));
+    const response = await POST(request(`/${"a".repeat(5000)}`));
+    expect(response.status).toBe(200);
+    expect(mocks.createIntent).toHaveBeenLastCalledWith(expect.objectContaining({ nextPath: null }));
   });
 
   it("answers a disabled account the same way, and links nothing", async () => {

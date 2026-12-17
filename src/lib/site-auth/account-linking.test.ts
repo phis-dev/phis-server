@@ -93,4 +93,10 @@ describe("post-authentication redirect normalization", () => {
     expect(normalizeAuthNextPath("//attacker.invalid/path")).toBe("/");
     expect(normalizeAuthNextPath("javascript:alert(1)")).toBe("/");
   });
+
+  it("drops a path longer than the cap, as it drops any other unusable one", () => {
+    expect(normalizeAuthNextPath(`/${"a".repeat(2047)}`)).toHaveLength(2048);
+    expect(normalizeAuthNextPath(`/${"a".repeat(2048)}`)).toBe("/");
+    expect(normalizeAuthNextPath(`/${"a".repeat(5000)}`, "")).toBe("");
+  });
 });

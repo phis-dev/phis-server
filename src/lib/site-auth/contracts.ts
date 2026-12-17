@@ -227,8 +227,11 @@ export function isPhiCoreAuthMethodStage(methodKey: string, stage: PhiAuthStage)
   return Boolean(method?.stages.includes(stage as never));
 }
 
+/** The longest `next` kept; it rides in a cookie and a redirect, and no page address is longer in practice. */
+export const AUTH_NEXT_PATH_MAX_LENGTH = 2048;
+
 export function normalizeAuthNextPath(value: unknown, fallback = "/") {
-  if (typeof value !== "string") {
+  if (typeof value !== "string" || value.length > AUTH_NEXT_PATH_MAX_LENGTH) {
     return fallback;
   }
   const normalized = value.trim();

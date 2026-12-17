@@ -1,7 +1,7 @@
 import { statSync } from "node:fs";
 
 import { describePhiBootstrapWindow, type PhiBootstrapWindow } from "./bootstrap-window";
-import { logRuntimeEvent } from "./log";
+import { logRuntimeEvent, normalizeLogThrowable } from "./log";
 import {
   readPhiRuntimeConfigSync,
   resolvePhiConfigPaths,
@@ -11,10 +11,13 @@ import {
 
 let cachedConfig: PhisConfig | null = null;
 let cachedSignature = "";
+/** The file state a reload failed on, so a broken file is read and reported once, not on every access. */
+let failedSignature = "";
 
 export function resetPhisConfigCache() {
   cachedConfig = null;
   cachedSignature = "";
+  failedSignature = "";
 }
 
 /** What identifies the state of one config file: path, inode (the CLI writes by rename), size and mtime. */
@@ -30,6 +33,11 @@ function fileSignature(file: string) {
 /**
  * The merged configuration. Every call stats `phis-config.json` and `phis-runtime.json` (two cheap calls)
  * and reads them again only when one changed, so a change to either file takes effect without a restart.
+ *
+ * A reload that fails (a half-written file, bad JSON, a value the schema refuses) keeps the last good
+ * configuration and logs the failure once per file state: this is read on nearly every request, and
+ * throwing from it turned one bad edit into an outage of the whole Core. The first load has nothing to
+ * fall back on and still fails hard.
  */
 export function getPhisConfigSync() {
   const paths = resolvePhiConfigPaths();
@@ -38,8 +46,24 @@ export function getPhisConfigSync() {
     return cachedConfig;
   }
 
-  cachedConfig = readMergedPhiConfigSync();
+  if (cachedConfig && signature === failedSignature) {
+    return cachedConfig;
+  }
+
+  try {
+    cachedConfig = readMergedPhiConfigSync();
+  } catch (error) {
+    if (!cachedConfig) throw error;
+    failedSignature = signature;
+    logRuntimeEvent("error", "config.reload.failed", {
+      message: "The configuration files could not be read; keeping the last good configuration.",
+      area: "config",
+      error: normalizeLogThrowable(error),
+    });
+    return cachedConfig;
+  }
   cachedSignature = signature;
+  failedSignature = "";
   return cachedConfig;
 }
 

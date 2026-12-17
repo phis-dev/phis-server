@@ -7,7 +7,6 @@ import {
   readPublishedSiteContentEntry,
 } from "@/db/site-content-entries";
 import { resolveSiteLocale } from "@/lib/locale";
-import { readSiteAvailableLocales } from "@/db/sites";
 import { requireSiteFromRequest } from "@/lib/site-context";
 import {
   serializePublishedSiteContentEntry,
@@ -62,7 +61,7 @@ export async function GET(request: Request, { params }: { params: Promise<{ kind
     requestedLocale: request.headers.get("x-locale"),
     browserLocale: request.headers.get("accept-language"),
     defaultLocale: site.defaultLocale,
-    availableLocales: await readSiteAvailableLocales(site.id),
+    availableLocales: site.availableLocales,
   }).locale;
   const slug = decodeURIComponent(rawSlug).trim();
   const entry = slug ? await readPublishedSiteContentEntry(kind, site.id, locale, slug) : null;

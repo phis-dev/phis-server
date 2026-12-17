@@ -13,7 +13,6 @@ import { createJsonResponse } from "@/lib/api-response";
 import { guardApiV1 } from "@/lib/api-v1-guard";
 import { isPhisCmsAreaKey, resolvePhisCmsAreaMask } from "@/lib/constants/cms-areas";
 import { resolveSiteLocale } from "@/lib/locale";
-import { readSiteAvailableLocales } from "@/db/sites";
 import { requireSiteFromRequest } from "@/lib/site-context";
 
 /**
@@ -54,7 +53,7 @@ export async function GET(request: NextRequest) {
     requestedLocale: request.headers.get("x-locale"),
     browserLocale: request.headers.get("accept-language"),
     defaultLocale: site.defaultLocale,
-    availableLocales: await readSiteAvailableLocales(site.id),
+    availableLocales: site.availableLocales,
   }).locale;
   const query = readPhiSearchQuery(searchParams.get(PHI_SEARCH_QUERY_PARAM));
   const result = query

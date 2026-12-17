@@ -32,6 +32,15 @@ export type PhisRuntimeSnapshot = {
 
 export const PHIS_RUNTIME_INSTANCE_ID_MAX = 255;
 
+/**
+ * The name a Site process reports itself under: `single`, or its unit's instance number
+ * (`readPhiSiteInstanceId` in phis-ui's gateway, which prints exactly these). Free text up to the column's
+ * width was accepted before, and one sample series is kept per distinct value, so a Site key could grow
+ * the table by naming itself differently every five minutes. The number is capped at four digits: more
+ * instances than that on one Site is not a deployment.
+ */
+export const PHIS_SITE_INSTANCE_ID_PATTERN = /^(?:single|[1-9]\d{0,3})$/;
+
 /** This Core instance's own sample for the boundary at or before `now`. */
 export async function recordPhisCoreMemorySample(now = Date.now()) {
   await recordPhisRuntimeMetricSample(

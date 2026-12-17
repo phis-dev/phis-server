@@ -39,7 +39,6 @@ import { createLogger } from "@/lib/log";
 import { getPhisConfigSync } from "@/lib/config";
 import { resolvePhiSiteSourceLocale } from "@/lib/config-core";
 import { resolveRequestLocale, resolveSiteLocale } from "@/lib/locale";
-import { readSiteAvailableLocales } from "@/db/sites";
 import { getOperatorSessionFromRequest } from "@/lib/operator-auth";
 import { checkRateLimit, getClientIp } from "@/lib/rate-limit";
 import { readPhisAddonClient, withoutPhisClientHeaders } from "@/lib/addons/client-context";
@@ -754,7 +753,7 @@ async function dispatchAddonRequest(
     } : handler;
 
     // The language is the Site's own: a locale the Site does not offer resolves to one it does, as `/api/v1/site/locale` does.
-    const siteLocales = identity.site ? await readSiteAvailableLocales(identity.site.id) : undefined;
+    const siteLocales = identity.site?.availableLocales;
     const requestLocale = identity.site
       ? resolveSiteLocale({
         requestedLocale: request.headers.get("x-locale"),

@@ -122,6 +122,8 @@ async function translatePendingFields(input: {
   siteId: number;
   locale: string;
   canonicalLocale: string;
+  /** The Site's locales, read with the Site row: one query per request, not one per field group. */
+  availableLocales: readonly string[];
   entries: SiteContentPublishedEntry[];
 }) {
   const groups = collectPendingFields(input.kind, input.entries, input.locale, input.canonicalLocale);
@@ -138,6 +140,7 @@ async function translatePendingFields(input: {
       locale: input.locale,
       sourceLocale: group.sourceLocale,
       canonicalLocale: input.canonicalLocale,
+      availableLocales: input.availableLocales,
       msgs: texts,
       ctx: group.ctx,
       format: "text",
@@ -173,7 +176,7 @@ async function translatePendingFields(input: {
  */
 export async function translatePublishedSiteContentEntries(input: {
   kind: SiteContentEntryKind;
-  site: { id: number; key: string; sourceLocale: string };
+  site: { id: number; key: string; sourceLocale: string; availableLocales: readonly string[] };
   locale: string;
   entries: SiteContentPublishedEntry[];
 }): Promise<{ provisional: boolean }> {
@@ -184,6 +187,7 @@ export async function translatePublishedSiteContentEntries(input: {
         siteId: input.site.id,
         locale: input.locale,
         canonicalLocale: input.site.sourceLocale,
+        availableLocales: input.site.availableLocales,
         entries: input.entries,
       });
     } catch (error) {

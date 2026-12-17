@@ -96,11 +96,13 @@ export async function POST(request: NextRequest, context: Context) {
   /*
    * Apple names the person only here, in this one form body. The name does not travel in the redirect's
    * address; it is sealed into a short-lived HttpOnly cookie the GET reads and clears, and only used
-   * where a stored name is empty.
+   * where a stored name is empty. It is sealed together with the flow's state, and the GET uses it only
+   * for the same state: the POST is unauthenticated, so the cookie alone proves nothing about the flow.
    */
   const appleName = parseAppleUserParameter(form.get("user"));
-  if (appleName) {
-    setAuthAppleNameCookie(response, sealAppleName(appleName), new Date(Date.now() + 10 * 60 * 1000));
+  const flowState = query.get("state");
+  if (appleName && flowState) {
+    setAuthAppleNameCookie(response, sealAppleName(appleName, flowState), new Date(Date.now() + 10 * 60 * 1000));
   }
   return response;
 }
@@ -148,7 +150,7 @@ export async function GET(request: NextRequest, context: Context) {
       methodKey,
       requestUrl: request.url,
       appleName: methodKey === "apple"
-        ? openAppleName(request.cookies.get(AUTH_APPLE_NAME_COOKIE_NAME)?.value)
+        ? openAppleName(request.cookies.get(AUTH_APPLE_NAME_COOKIE_NAME)?.value, callbackState)
         : null,
     });
     const resolution = await resolveExternalLogin({
