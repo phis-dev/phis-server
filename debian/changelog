@@ -1,3 +1,28 @@
+phis (0.16.0-1) unstable; urgency=medium
+
+  * Access records: a Site posts its page requests in batches
+    (POST /api/v1/access/records); Core shortens addresses to /24 or /48,
+    keys visitors by a daily salt, classifies bots (isbot) and marks bursts,
+    keeps them 1-30 days and hands them to Add-ons granted
+    @phis/server/access-log:v1. Settings and grants in the Site Admin,
+    phis addon access-log, job access-records.prune.
+  * Runtime metrics: Sites report memory and instances; samples in
+    phis.runtime_metric_samples, shown on the Admin runtime card.
+  * CDN import hosts per Site (phis cdn import-hosts) instead of the
+    cdn.importHosts config key.
+  * Core uses only a Site's available locales for translations, Add-on
+    requests and billing documents.
+  * Profile data is imported from a login provider only when the account is
+    created; the configuration is reloaded when its file changes.
+  * Registration keeps the page it started from (next) for the sign-in after
+    confirmation.
+  * New tables (CREATE only): access_sources, access_records,
+    access_batches, addon_access_log_grants, access_visitor_salts,
+    runtime_metric_samples; column site_cdns.import_hosts. Existing
+    installations need the hand steps before the upgrade.
+
+ -- Marius Schumacher <marius.schumacher@phisys.com>  Thu, 17 Dec 2026 19:00:00 +0000
+
 phis (0.15.1-1) unstable; urgency=medium
 
   * A Site's own key is accepted without x-phis-site-key for requests that
