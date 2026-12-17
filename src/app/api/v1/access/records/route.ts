@@ -10,20 +10,21 @@ import {
 } from "@phis/contracts/access-log";
 
 import {
+  hasPhisAccessBatch,
   ingestPhisAccessBatch,
   isPhisAccessRecording,
-  readPhisAccessSiteState,
   readPhisAccessVisitorSalts,
   ensurePhisAccessSiteSource,
 } from "@/db/access-records";
 import { guardApiV1 } from "@/lib/api-v1-guard";
 import { getPhisAccessBurstTracker } from "@/lib/access-records/burst";
-import { normalizePhiAccessRecord, readAccessIpPrefix, type PhisAccessNormalized } from "@/lib/access-records/normalize";
+import { normalizePhiAccessRecord, readAccessBurstAddressKey, readAccessIpPrefix, type PhisAccessNormalized } from "@/lib/access-records/normalize";
 import { getPool } from "@/lib/db";
 import { requireJsonObjectBody } from "@/lib/helpers/request";
 import { logRuntimeEvent } from "@/lib/log";
 import { checkRateLimit } from "@/lib/rate-limit";
 import { requireSiteFromRequest } from "@/lib/site-context";
+import { loadPhisAccessSiteState } from "@/lib/site-access-log";
 
 export const dynamic = "force-dynamic";
 
@@ -54,7 +55,7 @@ export async function POST(request: Request) {
   const site = await requireSiteFromRequest(request);
   if (!site) return NextResponse.json({ error: "Site not found." }, { status: 404 });
 
-  const state = await readPhisAccessSiteState(getPool(), site.id);
+  const state = await loadPhisAccessSiteState(site.id);
   if (!state) return NextResponse.json({ error: "Site not found." }, { status: 404 });
   if (!isPhisAccessRecording(state)) return result("disabled", 0, 0, 0);
 
@@ -84,6 +85,14 @@ export async function POST(request: Request) {
       { status: 400 },
     );
   }
+
+  /*
+   * A batch the Site sends again is answered before anything is read or counted: the burst count is
+   * memory in this process, and counting a repeat would put the same requests in it twice. Two sends of one
+   * batch racing each other can still both pass here; the ingest below stores only one of them.
+   */
+  const sourceId = state.sourceId ?? await ensurePhisAccessSiteSource(getPool(), site.id);
+  if (await hasPhisAccessBatch(getPool(), sourceId, batchId)) return result("duplicate", 0, 0, 0);
 
   const now = Date.now();
   // The salts of the days the records cover; only read where a grant asks for the visitor key.
@@ -115,21 +124,25 @@ export async function POST(request: Request) {
     }
     const { record } = normalized;
     if (record.address) {
-      // The prefix is computed for the count even where it is not stored.
+      // The prefix is computed for the count even where it is not stored. Each record counts in the minute it
+      // was made (`record.ts`), not the one its batch arrived in.
       const prefix = readAccessIpPrefix(record.address);
       const byAddress = tracker.note({
-        siteId: site.id, kind: "address", key: record.address, perMinute: state.settings.burstAddressPerMinute, now,
+        siteId: site.id, kind: "address", key: readAccessBurstAddressKey(record.address),
+        perMinute: state.settings.burstAddressPerMinute, at: record.ts, now,
       });
       const byPrefix = prefix
-        ? tracker.note({ siteId: site.id, kind: "prefix", key: prefix, perMinute: state.settings.burstPrefixPerMinute, now })
+        ? tracker.note({ siteId: site.id, kind: "prefix", key: prefix, perMinute: state.settings.burstPrefixPerMinute, at: record.ts, now })
         : null;
       if (byAddress.burst || byPrefix?.burst) record.flags |= PhisAccessRecordFlag.Burst;
+      // The prefix goes into the log only where it would be stored for this record: a grant asked for it and
+      // the client did not send Global Privacy Control. Otherwise the log says how much, never whose.
+      const logPrefix = record.ipPrefix !== null;
       for (const [kind, verdict] of [["address", byAddress], ["prefix", byPrefix]] as const) {
         if (verdict?.log) {
-          // The prefix, never the address.
           logRuntimeEvent("warn", "access.burst", {
             siteKey: site.key,
-            meta: { kind, prefix, window: verdict.log.window, count: verdict.log.count },
+            meta: { kind, ...(logPrefix ? { prefix } : {}), window: verdict.log.window, count: verdict.log.count },
           });
         }
       }
@@ -137,7 +150,6 @@ export async function POST(request: Request) {
     kept.push(record);
   }
 
-  const sourceId = state.sourceId ?? await ensurePhisAccessSiteSource(getPool(), site.id);
   const outcome = await ingestPhisAccessBatch({
     siteId: site.id, sourceId, batchId, origin, dropped, rejected, foreign, records: kept,
   });

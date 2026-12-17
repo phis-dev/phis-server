@@ -2,7 +2,8 @@ import "server-only";
 
 import type { PhisAccessLogCapabilityV1 } from "./contract.ts";
 import { readPhisAddonAccessLogGrant } from "@/db/access-log-grants.mts";
-import { listPhisAccessSources, readPhisAccessRecords, readPhisAccessSiteState } from "@/db/access-records";
+import { listPhisAccessSources, readPhisAccessRecords } from "@/db/access-records";
+import { loadPhisAccessSiteState } from "@/lib/site-access-log";
 import { getPool } from "@/lib/db";
 import { phisAccessFieldBitsOf } from "@/lib/constants/access-log";
 import { readPhisAccessLogAsked } from "./access-log-access.ts";
@@ -56,7 +57,7 @@ export function buildPhisAddonAccessLogCapability(input: {
     },
     async sources() {
       await requireGrant("sources");
-      const state = await readPhisAccessSiteState(getPool(), siteId);
+      const state = await loadPhisAccessSiteState(siteId);
       if (!state) return [];
       return (await listPhisAccessSources(siteId, state)).map((source) => ({
         id: source.id,

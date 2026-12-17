@@ -62,7 +62,7 @@ describe("access records", () => {
   it("keeps the Site's settings and forgets records past its retention", async () => {
     const pool = await requirePhiTestDatabase();
     await writePhisAccessSettings(pool, site.id, { sendIntervalSeconds: 30, retentionDays: 1 });
-    expect((await readPhisAccessSiteState(pool, site.id))?.settings).toMatchObject({ sendIntervalSeconds: 30, retentionDays: 1 });
+    expect((await readPhisAccessSiteState(pool, site.id, { addonIds: [], asked: [] }))?.settings).toMatchObject({ sendIntervalSeconds: 30, retentionDays: 1 });
     await pool.query(`UPDATE phis.access_records SET received_at = NOW() - INTERVAL '2 days' WHERE site_id = $1 AND path = '/a'`, [site.id]);
     const outcome = await pruneExpiredPhisAccessRecords(pool);
     expect(outcome.cleared).toBeGreaterThanOrEqual(1);

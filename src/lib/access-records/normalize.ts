@@ -113,6 +113,20 @@ export function readAccessIpPrefix(address: string): string | null {
   return `${head.join(":")}::/48`;
 }
 
+/**
+ * What the burst count calls one address: an IPv4 address as it is, an IPv6 one by its /64 -- a subscriber
+ * is given a whole /64 and rotates inside it freely, so counting full addresses would never see one
+ * client. Only called with an address that passed `isIP`.
+ */
+export function readAccessBurstAddressKey(address: string): string {
+  const text = address.trim();
+  const mapped = /^::ffff:(\d{1,3}(?:\.\d{1,3}){3})$/iu.exec(text);
+  const candidate = mapped ? mapped[1]! : text;
+  if (isIP(candidate) !== 6) return candidate;
+  const groups = expandIpv6(candidate);
+  return groups ? `${groups.slice(0, 4).map((group) => group.toString(16)).join(":")}::/64` : candidate;
+}
+
 function expandIpv6(address: string): number[] | null {
   let text = address.split("%")[0]!;
   // An embedded IPv4 tail takes two groups.

@@ -3016,7 +3016,9 @@ monitors and command-line tools Core names itself.
 
 **Recording is the Site admin's.** The Site records only while the access Module (`PHIS_ACCESS_MODULE_ID`,
 `@phis/ui/modules/access`) is in the published Module selection of some Area *and* some Add-on holds a grant on
-the Site: no consumer, no collection. Core states it as one boolean in the Site's resolved config
+the Site: no consumer, no collection. Only a grant of an Add-on that is installed, running on the Site and still states
+`accessLog` counts, both for whether the Site records and for which fields are stored; the grant of one that is gone or
+switched off stays in the table and counts for nothing until it runs again. Core states it as one boolean in the Site's resolved config
 (`GET /api/v1/site`): `accessRecording`, with `accessSendIntervalSeconds` (5 to 300, default 10), how long the
 Site buffers before it posts. The interval, the retention and the burst thresholds are the Module page's
 settings (`GET|PUT /api/site/admin/access-records`), kept on the Site's source row (`phis.access_sources`).
@@ -3046,10 +3048,12 @@ days unless the Site's admin set another and 30 at most (`access-records.prune`,
 retentions and that GPC is honoured.
 
 **Bursts.** Core marks unusual frequency while it still holds the whole address: it counts requests per address and
-per network prefix, over a sliding minute and ten minutes, per Site, in memory per instance. A record that leaves a
+per network prefix (an IPv6 address by its /64), over a minute and a sliding ten minutes, per Site, in memory per instance.
+A record counts in the minute it was made (`ts`), not the one its batch arrived in, and a batch Core already stored
+(a repeat of the same `batchId`) is not counted again. A record that leaves a
 count above the Site's threshold (`burstAddressPerMinute`, `burstPrefixPerMinute`; ten minutes count five times as
-much) carries `PhisAccessRecordFlag.Burst`, and Core logs `access.burst` (Site, kind, prefix, window, count; never
-the address), at most once per key and ten minutes. Blocking is not this pipeline's job: batches arrive seconds late,
+much) carries `PhisAccessRecordFlag.Burst`, and Core logs `access.burst` (Site, kind, window, count, and the prefix only where it is stored
+for that record; never the address), at most once per key and ten minutes. Blocking is not this pipeline's job: batches arrive seconds late,
 and real-time defence stays at the web server (rate limits, fail2ban).
 
 **Reading.** `read({ after, limit })` (`limit` 1 to 1000) answers `{ records, next, flags }`; pass `next` as `after`

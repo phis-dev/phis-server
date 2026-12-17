@@ -3814,7 +3814,7 @@ Contract:
 - `flags SMALLINT` (`PhisAccessRecordFlag`: 1 GPC, 2 GpcUnknown, 4 ClientNavigation, 8 Asset, 16 Api, 32 Mobile, 64 Burst)
 - `ip_prefix CIDR NULL` (IPv4 /24, IPv6 /48), `visitor_key BYTEA NULL` (16 bytes), `user_agent VARCHAR(512) NULL`: filled only while
   some grant on the Site names the field and the request did not carry Global Privacy Control. **The address is never stored.**
-- indexes `(site_id, tx, id)` (a consumer's read: `(tx, id) > cursor AND tx < pg_snapshot_xmin(pg_current_snapshot())`) and `(received_at)`
+- indexes `(site_id, tx, id)` (a consumer's read: `(tx, id) > cursor AND tx < pg_snapshot_xmin(pg_current_snapshot())`), `(received_at)` and `(source_id)` (the cascade from `access_sources` would otherwise scan the table)
 - Partitioning by day waits for the volume.
 - Retention: the Core job `access-records.prune` (hourly; by hand `phis maintain --task access-records`) deletes rows whose
   `received_at` is older than their source's `retention_days`, in batches of 1000, 50 per run, `SKIP LOCKED`.
@@ -3826,8 +3826,8 @@ Contract:
 `addon_id REFERENCES server_addons ON DELETE CASCADE`.
 - The Site's admin letting an Add-on read the access records: the row is the grant, deleting it withdraws it. `fields` (`CHECK BETWEEN 0 AND 7`)
   are bits in the order of `PHIS_ACCESS_FIELDS`: `1 = ipPrefix`, `2 = visitorKey`, `4 = userAgent` (`PhisAccessFieldBit`); 0 grants the classes only.
-- What counts is `fields` intersected with the manifest's `accessLog.fields`; the union over all grants of the Site decides which columns are
-  filled at ingest.
+- What counts is `fields` intersected with the manifest's `accessLog.fields`, and only for an Add-on that is installed, running on the Site and still
+  states `accessLog` (the caller says which; the table does not know); the union over those grants decides which columns are filled at ingest.
 - Granted, withdrawn and listed by the Site Admin (`/api/site/admin/access-log-grants`, `granted_by_user_id` the Admin) and by the operator with
   `phis addon access-log` (`granted_by_user_id` NULL). Purging the Add-on deletes its grants.
 

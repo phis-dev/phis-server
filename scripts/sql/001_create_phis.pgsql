@@ -4860,6 +4860,10 @@ CREATE INDEX IF NOT EXISTS access_records_site_tx_idx
   ON phis.access_records (site_id, tx, id);
 CREATE INDEX IF NOT EXISTS access_records_received_at_idx
   ON phis.access_records (received_at);
+-- The cascade from `access_sources` (a Site's removal) finds its records by this; without it each deleted source
+-- scans the whole table.
+CREATE INDEX IF NOT EXISTS access_records_source_id_idx
+  ON phis.access_records (source_id);
 
 -- The batches a source already stored, so a batch the Site retried is answered `duplicate` and not stored twice.
 -- Forgotten with the records' retention.

@@ -9,11 +9,11 @@ import {
 import {
   isPhisAccessRecording,
   listPhisAccessSources,
-  readPhisAccessSiteState,
   writePhisAccessSettings,
   type PhisAccessSettingsPatch,
 } from "@/db/access-records";
 import { getPool } from "@/lib/db";
+import { loadPhisAccessSiteState } from "@/lib/site-access-log";
 import { requireSiteAdminOnlyApiContext } from "@/lib/guards/site-admin-api";
 import { readJsonObjectBody } from "@/lib/helpers/request";
 
@@ -23,7 +23,7 @@ const MAX_BURST_PER_MINUTE = 1_000_000;
 
 async function readOverview(siteId: number) {
   const pool = getPool();
-  const state = await readPhisAccessSiteState(pool, siteId);
+  const state = await loadPhisAccessSiteState(siteId);
   if (!state) return null;
   return {
     moduleActive: state.moduleActive,

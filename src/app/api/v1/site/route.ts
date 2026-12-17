@@ -1,10 +1,10 @@
 import { NextResponse } from "next/server";
 
-import { isPhisAccessRecording, readPhisAccessSiteState } from "@/db/access-records";
+import { isPhisAccessRecording } from "@/db/access-records";
+import { loadPhisAccessSiteState } from "@/lib/site-access-log";
 import { readSiteReadMarker } from "@/db/site-read-marker";
 import { getSiteRuntimeConfig } from "@/db/sites";
 import { createJsonResponse } from "@/lib/api-response";
-import { getPool } from "@/lib/db";
 import { guardApiV1 } from "@/lib/api-v1-guard";
 import { resolveSiteLocaleCapabilities } from "@/lib/locale";
 import { requireSiteFromRequest } from "@/lib/site-context";
@@ -25,7 +25,7 @@ export async function GET(request: Request) {
     getSiteRuntimeConfig(site.id),
     getTranslationChangeMarkers(site.id),
     readSiteReadMarker(site.id),
-    readPhisAccessSiteState(getPool(), site.id),
+    loadPhisAccessSiteState(site.id),
   ]);
   if (!config) {
     return NextResponse.json({ error: "Site not found." }, { status: 404 });

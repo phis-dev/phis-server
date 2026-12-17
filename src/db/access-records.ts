@@ -45,12 +45,19 @@ export type PhisAccessSiteState = {
   sourceId: number | null;
   /** The access Module is in the published Module selection of some Area. */
   moduleActive: boolean;
-  /** Some Add-on holds a grant on the Site. */
+  /** Some installed, running Add-on that states `accessLog` holds a grant on the Site. */
   hasGrant: boolean;
-  /** The union of the optional fields the grants name (`PhisAccessFieldBit`). */
+  /** The union of the optional fields those grants name and their manifests still ask for (`PhisAccessFieldBit`). */
   grantFields: number;
   settings: PhisAccessSettings;
 };
+
+/**
+ * The Add-ons whose grants count on a Site: installed, running there, still stating `accessLog` in their
+ * manifest. `addonIds[i]` asks for the optional fields `asked[i]` (`PhisAccessFieldBit`). Decided by the
+ * caller (`src/lib/site-access-log.ts`), because the manifest and the Add-on's state are not in this schema.
+ */
+export type PhisAccessLogReaders = { addonIds: readonly string[]; asked: readonly number[] };
 
 export const PHIS_ACCESS_DEFAULT_BURST_ADDRESS_PER_MINUTE = 120;
 export const PHIS_ACCESS_DEFAULT_BURST_PREFIX_PER_MINUTE = 600;
@@ -60,7 +67,11 @@ export const PHIS_ACCESS_DEFAULT_BURST_PREFIX_PER_MINUTE = 600;
  * Add-on holds a grant: no consumer, no collection. One statement, as the Site asks it with every config
  * refresh.
  */
-export async function readPhisAccessSiteState(db: DbQueryable, siteId: number): Promise<PhisAccessSiteState | null> {
+export async function readPhisAccessSiteState(
+  db: DbQueryable,
+  siteId: number,
+  readers: PhisAccessLogReaders,
+): Promise<PhisAccessSiteState | null> {
   const { rows } = await db.query<{
     hostname: string;
     source_id: number | null;
@@ -86,13 +97,19 @@ export async function readPhisAccessSiteState(db: DbQueryable, siteId: number): 
                 AND jsonb_typeof(revision.tree_json #> '{preset,config,modules,runtimeModules}') = 'array'
                 AND (revision.tree_json #> '{preset,config,modules,runtimeModules}') ? $2
             ) AS module_active,
-            EXISTS (SELECT 1 FROM phis.addon_access_log_grants grant_row WHERE grant_row.site_id = sites.id) AS has_grant,
-            COALESCE((SELECT bit_or(grant_row.fields)::int FROM phis.addon_access_log_grants grant_row
+            EXISTS (
+              SELECT 1 FROM phis.addon_access_log_grants grant_row
+              JOIN unnest($3::text[]) AS reader(addon_id) ON reader.addon_id = grant_row.addon_id
+              WHERE grant_row.site_id = sites.id
+            ) AS has_grant,
+            -- A grant counts as far as its Add-on still asks: the intersection with the manifest's fields.
+            COALESCE((SELECT bit_or(grant_row.fields & reader.asked)::int FROM phis.addon_access_log_grants grant_row
+                       JOIN unnest($3::text[], $4::int[]) AS reader(addon_id, asked) ON reader.addon_id = grant_row.addon_id
                        WHERE grant_row.site_id = sites.id), 0) AS grant_fields
      FROM phis.sites sites
      LEFT JOIN phis.access_sources src ON src.site_id = sites.id AND src.kind = ${PhisAccessSourceKind.Site}
      WHERE sites.id = $1`,
-    [siteId, PHIS_ACCESS_MODULE_ID],
+    [siteId, PHIS_ACCESS_MODULE_ID, [...readers.addonIds], [...readers.asked]],
   );
   const row = rows[0];
   if (!row) return null;
@@ -115,6 +132,15 @@ export async function readPhisAccessSiteState(db: DbQueryable, siteId: number): 
 /** Whether the Site should emit: the Module is active and some Add-on holds a grant. */
 export function isPhisAccessRecording(state: Pick<PhisAccessSiteState, "moduleActive" | "hasGrant">) {
   return state.moduleActive && state.hasGrant;
+}
+
+/** Whether the source stored this batch before. Asked ahead of the burst count, so a repeat counts nothing. */
+export async function hasPhisAccessBatch(db: DbQueryable, sourceId: number, batchId: string): Promise<boolean> {
+  const { rowCount } = await db.query(
+    `SELECT 1 FROM phis.access_batches WHERE source_id = $1 AND batch_id = $2::uuid`,
+    [sourceId, batchId],
+  );
+  return (rowCount ?? 0) > 0;
 }
 
 /** The Site's own source row, written on first need. */

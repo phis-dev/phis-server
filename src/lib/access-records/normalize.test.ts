@@ -2,7 +2,7 @@ import { describe, expect, it } from "vitest";
 
 import { PhisAccessAgentKind, PhisAccessDevice, PhisAccessFieldBit, PhisAccessRecordFlag } from "@phis/contracts/access-log";
 
-import { computeAccessVisitorKey, normalizePhiAccessRecord, readAccessHost, readAccessIpPrefix } from "./normalize.ts";
+import { computeAccessVisitorKey, normalizePhiAccessRecord, readAccessBurstAddressKey, readAccessHost, readAccessIpPrefix } from "./normalize.ts";
 
 const NOW = Date.UTC(2026, 11, 17, 12, 0, 0);
 const WINDOW = { pastMs: 15 * 60_000, futureMs: 60_000 };
@@ -123,5 +123,16 @@ describe("readAccessHost", () => {
   it("lowercases and drops port and trailing dot", () => {
     expect(readAccessHost("Example.COM.:8080")).toBe("example.com");
     expect(readAccessHost("[::1]:3000")).toBe("[::1]");
+  });
+});
+
+describe("readAccessBurstAddressKey", () => {
+  it("counts an IPv4 address as itself and an IPv6 one by its /64", () => {
+    expect(readAccessBurstAddressKey("198.51.100.200")).toBe("198.51.100.200");
+    expect(readAccessBurstAddressKey("::ffff:198.51.100.200")).toBe("198.51.100.200");
+    expect(readAccessBurstAddressKey("2001:db8:1:2:aaaa:bbbb:cccc:dddd")).toBe("2001:db8:1:2::/64");
+    // A client rotating inside its /64 is one key.
+    expect(readAccessBurstAddressKey("2001:db8:1:2::1")).toBe(readAccessBurstAddressKey("2001:db8:1:2:ffff::9"));
+    expect(readAccessBurstAddressKey("2001:db8:1:3::1")).not.toBe(readAccessBurstAddressKey("2001:db8:1:2::1"));
   });
 });

@@ -72,3 +72,22 @@ export function readPhisAccessLogGrantFields(
   }
   return { fields: named as PhisAccessField[] };
 }
+
+/**
+ * The Add-ons whose grants count for recording on a Site: they require `access-log:v1`, still state `accessLog`
+ * in their manifest and are among `available` (installed and running on the Site). One entry per Add-on, in
+ * the order given, with the optional fields its manifest asks for as bits. A grant of an Add-on that is gone,
+ * disabled, or no longer a reader stays in the table and counts for nothing.
+ */
+export function selectPhisAccessLogReaders(
+  installed: readonly { addonId: string; manifest: Pick<PhisAddonManifestV1, "requiredCoreCapabilities" | "accessLog"> }[],
+  available: ReadonlySet<string>,
+): { addonIds: string[]; asked: number[] } {
+  const readers = installed.filter(
+    (entry) => isPhisAccessLogReader(entry.manifest) && entry.manifest.accessLog !== undefined && available.has(entry.addonId),
+  );
+  return {
+    addonIds: readers.map((entry) => entry.addonId),
+    asked: readers.map((entry) => phisAccessFieldBitsOf(readPhisAccessLogAsked(entry.manifest))),
+  };
+}
