@@ -11,13 +11,14 @@ Site session with the access policy the guard passes (see [AUTHORIZATION.md](../
 `session` route takes the Site key too). A route with no access entry performs its own checks
 or none; read its source. Request and response shapes are not listed; the source is linked per route.
 
-280 routes.
+284 routes.
 
 ## Contents
 
 - [`/api/operator`](#apioperator) (5)
 - [`/api/setup`](#apisetup) (2)
-- [`/api/site`](#apisite) (171)
+- [`/api/site`](#apisite) (174)
+- [`/api/v1/access`](#apiv1access) (1)
 - [`/api/v1/addons`](#apiv1addons) (3)
 - [`/api/v1/admin`](#apiv1admin) (1)
 - [`/api/v1/auth`](#apiv1auth) (42)
@@ -111,6 +112,11 @@ Site administration, CMS, media and support API. A Site's `/api/site` proxy forw
 | GET | [`/api/site/addons`](../src/app/api/site/addons/route.ts) | session, `staff` (requireSiteStaffApiContext) | The Site's installed Add-ons by display name: `{ addons: [{ id, name }] }`, `name` the manifest `name` (required of every manifest). For Staff (any Core role); customers are refused. The UI looks every Add-on id up here instead of each route answering a name. |
 | GET | [`/api/site/addons/{scope}/{name}/settings`](../src/app/api/site/addons/[scope]/[name]/settings/route.ts) | session, `authenticated` (requireSiteAuthenticatedApiContext) | What one installed Add-on lets its operator configure (the manifest's `settings`), for the Add-on's own settings pages: `{ settings: [{ name, type, description, default, value, required }] }` -- `value` the stored value, else the default, else null; `required` the descriptor's `required` (false where absent): such a setting without a value keeps the Add-on from being ready. The path is the Add-on id split at its slash (`@phis/shop`). For the Admin and the Manager of the Add-on's own ladder (its manifest `levels`); an Add-on without a ladder is the Admin's alone. Nobody else is let in (`403`); `404` for an Add-on that is not installed. |
 | PUT | [`/api/site/addons/{scope}/{name}/settings`](../src/app/api/site/addons/[scope]/[name]/settings/route.ts) | session, `authenticated` (requireSiteAuthenticatedApiContext) | Saves settings: `{ <name>: string \| number \| boolean \| null }`, one key per setting (what a Form relayed by the Site sends), partial -- a name left out stays, `null` clears it so the declared default applies. Each value must be of the declared type (`text` a string, `integer` a whole number, `boolean` a boolean); a name the Add-on does not declare or a wrong type is `400` and nothing is written. The Add-on's readiness is derived again from what is stored. Answers the settings as GET does. Same access as GET; `409` where the Add-on is not enabled on the Site (there is no row to configure). |
+| GET | [`/api/site/admin/access-log-grants`](../src/app/api/site/admin/access-log-grants/route.ts) | session, `site-admin` (requireSiteAdminOnlyApiContext) | What this Site lets Add-ons read of its access records (`access-log:v1`): `{ addons: [{ addonId, fields, holdsGrant, granted, effective, awaiting, grantedAt, grantedByUserId }] }`, one row per installed Add-on requiring `access-log:v1`. `fields` is what the manifest asks beyond the classes (`ipPrefix`, `visitorKey`, `userAgent`), `holdsGrant` whether the Add-on reads records at all, `granted` the Site's grant, `effective` what of it counts (granted and still asked), `awaiting` what is asked and not granted. Site Admin only. |
+| PUT | [`/api/site/admin/access-log-grants/{addonId}`](../src/app/api/site/admin/access-log-grants/[addonId]/route.ts) | session, `site-admin` (requireSiteAdminOnlyApiContext) | Grants an Add-on the access records of this Site (`access-log:v1`): `{ fields }`, a list (possibly empty: the classes only) of what its manifest asks beyond the classes in `accessLog.fields`, which becomes the whole grant. Answers the Add-on's row as `GET /api/site/admin/access-log-grants` lists it. `404` for an Add-on that is not installed or does not require `access-log:v1`, `400` for fields it does not ask, `409` for one not yet reconciled into the registry. The id is one percent-encoded path segment. Site Admin only; the grant names who gave it. The first grant, with the access Module active, starts recording. |
+| DELETE | [`/api/site/admin/access-log-grants/{addonId}`](../src/app/api/site/admin/access-log-grants/[addonId]/route.ts) | session, `site-admin` (requireSiteAdminOnlyApiContext) | Withdraws an Add-on's access records on this Site, installed or not: `{ revoked }`, false where there was no grant. Site Admin only. With no grant left, the Site stops recording. |
+| GET | [`/api/site/admin/access-records`](../src/app/api/site/admin/access-records/route.ts) | session, `site-admin` (requireSiteAdminOnlyApiContext) | The access recording of this Site, for the access Module's Admin page: `{ moduleActive, hasGrant, recording, settings, limits, sources }`. `recording` is `moduleActive && hasGrant`: whether the Site emits (resolved Site config `accessRecording`). `settings`: `sendIntervalSeconds` (how long the Site buffers before it posts), `retentionDays` (how long Core keeps records), `burstAddressPerMinute` and `burstPrefixPerMinute` (the frequency above which a record is marked `Burst`; ten minutes count five times as much). `sources`: per source `{ id, kind, origin, label, lastAt, oldestTs, lagging, dropped, accepted, rejected, foreign }` with times as epoch milliseconds; `lagging` means nothing arrived for ten minutes or three send intervals while recording, which a quiet Site shows as well. The grants are `GET /api/site/admin/access-log-grants`. Site Admin only. |
+| PUT | [`/api/site/admin/access-records`](../src/app/api/site/admin/access-records/route.ts) | session, `site-admin` (requireSiteAdminOnlyApiContext) | Sets what the access Module's page edits: any of `{ sendIntervalSeconds (5 to 300), retentionDays (1 to 30), burstAddressPerMinute, burstPrefixPerMinute (1 to 1000000) }`; keys not sent stay. Answers what `GET` answers. `400` for an unknown key or a value out of range. Site Admin only. Whether the Site records is not set here: it follows the Module and the grants. |
 | GET | [`/api/site/admin/addons/client-context`](../src/app/api/site/admin/addons/client-context/route.ts) | session, `site-admin` (requireSiteAdminOnlyApiContext) | What the active Add-ons of this Site learn about the client of a request (manifest `requestContext`): `{ addons: [{ addonId, name, fields }] }`, one row per Add-on that is enabled for the Site and asks for at least one of `ip`, `userAgent`, `platform`, `languages`. Core stores none of it; the list is what the Site's privacy notice names. Site Admin only. |
 | GET | [`/api/site/admin/cdn`](../src/app/api/site/admin/cdn/route.ts) | session, `site-maintenance` (requireSiteMaintainerApiContext) | The Site's CDN catalogue, a page at a time (`PhisCdnAdminListV1`): copies and links, with state and origin. A Site without a CDN answers `cdn: null` and no files, so the page can say how one is attached. |
 | POST | [`/api/site/admin/cdn/check`](../src/app/api/site/admin/cdn/check/route.ts) | session, `site-maintenance` (requireSiteMaintainerApiContext) | The bucket against the catalogue's copies (`PhisCdnCheckReportV1`): what lies there unrecorded and whether it can be adopted, what is offered and gone, and sizes that disagree. Links are not checked. |
@@ -305,6 +311,14 @@ Site administration, CMS, media and support API. A Site's `/api/site` proxy forw
 | GET | [`/api/site/user-state`](../src/app/api/site/user-state/route.ts) | session, `authenticated` (requireSiteAuthenticatedApiContext) | Everything this Site's active Modules kept about the person asking. |
 | PATCH | [`/api/site/user-state`](../src/app/api/site/user-state/route.ts) | session, `authenticated` (requireSiteAuthenticatedApiContext) | One key written, every other namespace on the row untouched. |
 | DELETE | [`/api/site/user-state`](../src/app/api/site/user-state/route.ts) | session, `authenticated` (requireSiteAuthenticatedApiContext) | One key removed, which is not the same as writing a falsy value. |
+
+## `/api/v1/access`
+
+Versioned API a Site calls server-to-server with its token (`x-phis-token`), and the public endpoints under it.
+
+| Method | Address | Access | Description |
+|---|---|---|---|
+| POST | [`/api/v1/access/records`](../src/app/api/v1/access/records/route.ts) | Site key | The Site's page requests, posted from its buffer (`PhiAccessBatch`, `@phis/contracts/access-log`): `{ batchId, origin, dropped, records[] }` with at most `PHI_ACCESS_BATCH_MAX_RECORDS` records. |
 
 ## `/api/v1/addons`
 

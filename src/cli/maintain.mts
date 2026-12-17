@@ -10,6 +10,7 @@ import {
   closePhisSupportTicketsPastRequesterWindow,
   collectOrphanedPhisAddonAssets,
   forgetExpiredPhisUsersAccessLog,
+  pruneExpiredPhisAccessRecords,
   forgetSettledPhisHookDeliveries,
   forgetSettledPhisQueueRows,
   prunePhisSiteAddresses,
@@ -193,6 +194,11 @@ export const PHI_MAINTENANCE_TASKS: readonly PhiMaintenanceTask[] = Object.freez
     id: "users-access-log",
     summary: "Forget the users:v1 access log entries past each Site's retention.",
     run: (pool, { dryRun }) => forgetExpiredPhisUsersAccessLog(pool, { dryRun }),
+  },
+  {
+    id: "access-records",
+    summary: "Forget access records and their batch ids past each Site's retention, and visitor salts older than yesterday.",
+    run: (pool, { dryRun }) => pruneExpiredPhisAccessRecords(pool, { dryRun }),
   },
   {
     id: "addresses",

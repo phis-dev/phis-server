@@ -172,6 +172,9 @@ export const PHIS_COMMAND_FLAGS: Record<string, FlagSpec> = {
   // Background access to users:v1 per Site: list without a switch, `--grant` the fields the manifest asks
   // for (or those named in `--fields`), `--revoke` withdraws.
   "addon users": { site: S, addon: S, grant: B, revoke: B, fields: S },
+  // The grants of access-log:v1 (the Site's access records): list without a switch, `--grant` what the manifest
+  // asks for (or `--fields`, which may be empty), `--revoke` withdraws.
+  "addon access-log": { site: S, addon: S, grant: B, revoke: B, fields: S },
 
   "mail drain": { limit: S, "api-base-url": S },
   "email test": { to: S, site: S },

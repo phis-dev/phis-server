@@ -15,6 +15,7 @@ import {
   collectOrphanedPhisAddonAssets,
   forgetSettledPhisHookDeliveries,
   forgetExpiredPhisUsersAccessLog,
+  pruneExpiredPhisAccessRecords,
   forgetSettledPhisQueueRows,
   prunePhisSiteAddresses,
   releaseExpiredPhisUploadSessions,
@@ -271,6 +272,14 @@ export const PHI_CORE_JOBS: readonly PhiCoreJob[] = Object.freeze([
     async run() {
       // At most 1000 addresses a run; the rest is the next day's.
       await prunePhisSiteAddresses(getPool());
+    },
+  },
+  {
+    id: "access-records.prune",
+    schedule: { every: "hourly" },
+    summary: "Forgets access records and their batch ids past each Site's retention (7 days unless the Site's admin set another, 30 at most), and visitor salts older than yesterday.",
+    async run(signal: AbortSignal) {
+      await pruneExpiredPhisAccessRecords(getPool(), { signal });
     },
   },
   {

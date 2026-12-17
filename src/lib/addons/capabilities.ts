@@ -37,6 +37,7 @@ import { buildPhisAddonResourceLinksCapability } from "./resource-links-capabili
 import { buildPhisAddonSupportCapability } from "./support-capability.ts";
 import { buildPhisAddonThreadsCapability } from "./threads-capability.ts";
 import { buildPhisAddonUsersCapability } from "./users-capability.ts";
+import { buildPhisAddonAccessLogCapability } from "./access-log-capability.ts";
 import { buildPhisAddonSecretsCapability } from "./secrets-capability.ts";
 import { getPhisAddonInstalledManifest } from "./installed.ts";
 import { findPhisSecretKind } from "@/lib/secrets/instances";
@@ -555,6 +556,18 @@ export function buildPhisAddonCapabilities(input: {
       holdsLevel: async (level) => actorUserId != null
         && hasPhiLevel(await readSubject(), input.manifest.addonId as PhiLadderKey, phisLevelValue(level)),
       background: input.systemAuthority === true && input.actorUserId == null,
+      unauthenticated: input.unauthenticated === true && input.systemAuthority !== true,
+    });
+  }
+  if (required.includes(PHIS_CORE_CAPABILITIES.accessLog)) {
+    /*
+     * Bound to the Site and to the Add-on, whose grant (and manifest `accessLog`) decides what a record shows;
+     * nothing in it depends on who is acting, and an unverified hook gets calls that throw.
+     */
+    capabilities.accessLog = buildPhisAddonAccessLogCapability({
+      addonId: input.manifest.addonId,
+      siteId,
+      manifest: input.manifest,
       unauthenticated: input.unauthenticated === true && input.systemAuthority !== true,
     });
   }

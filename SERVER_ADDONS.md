@@ -766,6 +766,15 @@ source. Every call carries Core's deadline as an `AbortSignal` (probe 5 s, list 
 answer that does not hold the contract is logged and shown as "the source did not answer". The routes,
 the checks and the import rules are in [design/MEDIA_SOURCES.md](./design/MEDIA_SOURCES.md).
 
+An access-log source (`@phis/server/service/access-log`, `PhisAccessLogSourceAdapterV1` in
+`@phis/contracts/access-log`) parses the lines of a web server's log -- nginx or Apache "combined", Caddy JSON,
+IIS W3C -- into access records for Core. **A contract without a Core delivery yet**, as `identityProvider`
+is: the kind, its interface (`probe`, `parse`; at most 1000 lines of 16 KiB per call, 5 s per call) and its
+digest ship so an Add-on can be built against them, but Core does not yet read a journal or a file, resolve
+an implementation or call one, so an installed one parses nothing. When it is delivered, Core reads the
+lines (journal cursor or file offset, bounded per run) and hands them over; an implementation is a pure
+function and reads no file and no journal itself. The Site's own records (below) need none of it.
+
 The two tax kinds are registered with phis-contracts 0.10, digests included. Core calls them since it
 delivers `taxes:v1` ([TAXES.md](./TAXES.md)): a tax service (`@phis/server/service/taxes`) is the engine of a
 tax profile bound to its provider key (`phis tax profile add`), and its factory receives
@@ -1333,6 +1342,7 @@ dispatch, by the job runner, and when its service factory is resolved.
 | `@phis/server/billing:v1` | yes -- [`billing:v1`](#billingv1) and [PAYMENTS.md](./PAYMENTS.md) §16 | the Site's billing documents: reading them by the access rules, issuing the merchant's own as an allowed source |
 | `@phis/server/taxes:v1` | yes -- [`taxes:v1`](#taxesv1) and [TAXES.md](./TAXES.md) | calculating, recording and reversing the tax of a sale on a granted tax profile |
 | `@phis/server/site-identity:v1` | yes -- [`site-identity:v1`](#site-identityv1) | the Site's stable UUID and Ed25519 public key; signing a statement under the Add-on's id and a purpose |
+| `@phis/server/access-log:v1` | yes -- [`access-log:v1`](#access-logv1) | the Site's access records (one normalized record per page request) by a gap-free cursor, as far as the Site's admin granted; Core owns collection, classification and retention |
 
 Core descriptors are generated from the running release and reconciled into the registry. They are not
 editable Site settings and cannot be disabled per Site.
@@ -2982,6 +2992,87 @@ A rotation makes a new key with a new `kid`, destroys the old private key and ke
 Bound to the Site and to the calling Add-on. A job, a route, a command, an event handler and a verified hook
 get it; an unverified hook gets a capability whose every call throws (`PhisAddonSiteIdentityError`), because
 nobody stands behind such a request and the first call makes a key.
+
+### `access-log:v1`
+
+The Site's access records (`PhisAccessLogCapabilityV1`, `@phis/contracts/access-log`), as
+`context.capabilities.accessLog`: one normalized record per page request, read by cursor. It is for an Add-on that
+turns requests into statistics (daily views, distinct visitors, browser and device splits, bots, top paths). The
+name is not `access:v1`: "access" already names the Site's access policies. Core owns collection,
+classification, retention and the grant; the Add-on keeps its own aggregates.
+
+**Where records come from.** The first source is built in: the Site process notes every page request in a
+buffer and posts it to `POST /api/v1/access/records` (the Site key, [docs/API.md](./docs/API.md)), with no file
+access and no log format. Web-server logs (journal, file) are further sources behind the same record; their
+parsers are the service kind `@phis/server/service/access-log` ([Internal service providers](#internal-service-providers)),
+a contract without a Core delivery yet. Core normalizes and classifies every record the same way for every
+source: the method (`OTHER` for what is not a standard one), the path without query or fragment (at most 1024
+characters), the status where the source knew it (the Site sets it on the buffered record for a redirect or a
+not-found page, so Core only accepts it), the locale of the path prefix, the primary language, the referring
+host (external only), and the agent: kind (`Browser`, `Bot`, `Tool`, `Monitor`, `Unknown`), browser and major
+version, platform (`readPlatform` of `client-context.ts`, as `context.client.platform`), device (desktop, mobile,
+tablet) and, for a bot, its name. Bots are recognised with `isbot` (Unlicense, no dependencies), after the
+monitors and command-line tools Core names itself.
+
+**Recording is the Site admin's.** The Site records only while the access Module (`PHIS_ACCESS_MODULE_ID`,
+`@phis/ui/modules/access`) is in the published Module selection of some Area *and* some Add-on holds a grant on
+the Site: no consumer, no collection. Core states it as one boolean in the Site's resolved config
+(`GET /api/v1/site`): `accessRecording`, with `accessSendIntervalSeconds` (5 to 300, default 10), how long the
+Site buffers before it posts. The interval, the retention and the burst thresholds are the Module page's
+settings (`GET|PUT /api/site/admin/access-records`), kept on the Site's source row (`phis.access_sources`).
+Posting while it is off is answered `disabled`, which the Site drops.
+
+**The grant.** A grant (`phis.addon_access_log_grants`) is per Site and Add-on and held by the Site admin. Without
+one, `read` and `sources` throw (`PhisAddonAccessLogError`) and the Add-on sees no record at all. The grant names
+which optional fields are given beyond the classes: `ipPrefix`, `visitorKey`, `userAgent`
+(`PHIS_ACCESS_FIELDS`); an empty list grants the classes only. What counts is the intersection of the grant
+with the manifest's `accessLog.fields`, so a manifest asking for more keeps the old grant until it is granted
+again; a field not counted is `null` in every record. The manifest states `accessLog` (`{}` for none) with the
+capability and only with it; it is part of the digest. The admin grants with
+`GET|PUT|DELETE /api/site/admin/access-log-grants[/{addonId}]`, the operator with
+[`phis addon access-log`](./docs/CLI.md).
+
+**Privacy.** The address is never stored whole and never handed out whole. It crosses from the Site to Core inside
+the batch, over the internal hop the Site key guards, and is dropped after normalization. Of it, `ipPrefix` is the
+IPv4 /24 or IPv6 /48 as CIDR text, and `visitorKey` is 32 hex characters of HMAC-SHA256 over the UTC day's random
+salt, the Site, the whole address and the User-Agent, so it cannot be linked across days or Sites. The salt
+(`phis.access_visitor_salts`) is 32 random bytes per day shared by all instances, never derived from a persistent
+secret, and deleted after the next day. The raw `userAgent` (at most 512 characters) may be granted. A record of a
+client that sent Global Privacy Control (`PhisAccessRecordFlag.GlobalPrivacyControl`) carries no `ipPrefix`,
+`visitorKey` or `userAgent`, whatever was granted, and is still counted with its classes. The columns are filled
+only while some grant on the Site asks for the field. Core's buffer keeps a source's records for its retention, 7
+days unless the Site's admin set another and 30 at most (`access-records.prune`, hourly, and `phis maintain
+--task access-records`). The Site's privacy notice should name the recording, the data, the daily key, the
+retentions and that GPC is honoured.
+
+**Bursts.** Core marks unusual frequency while it still holds the whole address: it counts requests per address and
+per network prefix, over a sliding minute and ten minutes, per Site, in memory per instance. A record that leaves a
+count above the Site's threshold (`burstAddressPerMinute`, `burstPrefixPerMinute`; ten minutes count five times as
+much) carries `PhisAccessRecordFlag.Burst`, and Core logs `access.burst` (Site, kind, prefix, window, count; never
+the address), at most once per key and ten minutes. Blocking is not this pipeline's job: batches arrive seconds late,
+and real-time defence stays at the web server (rate limits, fail2ban).
+
+**Reading.** `read({ after, limit })` (`limit` 1 to 1000) answers `{ records, next, flags }`; pass `next` as `after`
+next time (`null` starts at the oldest record). The consumer's own scheduled job pulls and keeps `next`; Core holds
+no consumer state, and there is no per-line event. The cursor is opaque and gap-free: rows carry the transaction
+that wrote them (`tx xid8`), and `read` answers only rows whose transaction every other has seen finish
+(`tx < pg_snapshot_xmin(pg_current_snapshot())`), ordered by `(tx, id)`, so a batch committed late by another
+instance is never skipped. `PhisAccessReadFlag.Gap` is set when the cursor cannot be read or its row is gone
+while later records remain -- retention reached past it, and what lay between may be lost -- and the answer then
+continues from what is left. `sources()` answers `[{ id, kind, origin, lastAt, oldestTs, lagging, dropped }]`;
+`lagging` means nothing arrived for ten minutes or three send intervals while recording, which a quiet Site shows
+as well. A job, a route, a command, an event handler and a verified hook get the capability; an unverified hook gets
+calls that throw.
+
+**What the Site's endpoint accepts.** The Site's key vouches for the Site's own statements. Core refuses a batch of
+more than 500 records whole (400) and answers 429 with `Retry-After` above 120 batches a minute per Site; otherwise
+it answers 200 `{ status: "accepted" | "duplicate" | "disabled", accepted, rejected, foreign }`. A repeated
+`batchId` is `duplicate` and changes nothing (`phis.access_batches`, forgotten with the records). A record whose
+`ts` lies outside now minus 15 minutes to now plus one minute, or that is malformed, is `rejected`; one whose host is
+not the Site's own is `foreign`. The Site retries a batch with the same `batchId`.
+
+Not built yet (TODO): the country of a record (derived from the address before it is dropped), the reverse-DNS
+verification of search-engine bots, and the journal and file sources with `phis access source add`.
 
 ### `settings:v1`
 

@@ -1,8 +1,10 @@
 import { NextResponse } from "next/server";
 
+import { isPhisAccessRecording, readPhisAccessSiteState } from "@/db/access-records";
 import { readSiteReadMarker } from "@/db/site-read-marker";
 import { getSiteRuntimeConfig } from "@/db/sites";
 import { createJsonResponse } from "@/lib/api-response";
+import { getPool } from "@/lib/db";
 import { guardApiV1 } from "@/lib/api-v1-guard";
 import { resolveSiteLocaleCapabilities } from "@/lib/locale";
 import { requireSiteFromRequest } from "@/lib/site-context";
@@ -19,10 +21,11 @@ export async function GET(request: Request) {
     return NextResponse.json({ error: "Site not found." }, { status: 404 });
   }
 
-  const [config, translationMarkers, readMarker] = await Promise.all([
+  const [config, translationMarkers, readMarker, accessState] = await Promise.all([
     getSiteRuntimeConfig(site.id),
     getTranslationChangeMarkers(site.id),
     readSiteReadMarker(site.id),
+    readPhisAccessSiteState(getPool(), site.id),
   ]);
   if (!config) {
     return NextResponse.json({ error: "Site not found." }, { status: 404 });
@@ -42,6 +45,13 @@ export async function GET(request: Request) {
       localeCapabilities: resolveSiteLocaleCapabilities(config.availableLocales.map((option) => option.code)),
       translationMarkers,
       readMarker: readMarker ?? "0",
+      /*
+       * Whether the Site emits access records (`POST /api/v1/access/records`): its access Module is published
+       * in some Area and some Add-on holds an access-log grant. The Site buffers for the given seconds before it
+       * posts (5 to 300).
+       */
+      accessRecording: accessState ? isPhisAccessRecording(accessState) : false,
+      accessSendIntervalSeconds: accessState?.settings.sendIntervalSeconds ?? 10,
     },
   });
 }

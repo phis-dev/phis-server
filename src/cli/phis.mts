@@ -185,6 +185,7 @@ import { PHIS_BILLING_USAGE, runPhisBillingCommand } from "./billing.mts";
 import { PHIS_TAX_USAGE, runPhisTaxCommand } from "./taxes.mts";
 import { PHIS_GRANT_USAGE, runPhisGrantCommand } from "./grants.mts";
 import { setPhisBillingRetentionYears, setPhisBillingStorageQuota } from "../db/billing.mts";
+import { runPhisAddonAccessLogCommand } from "./access-log.mts";
 import { runPhisAddonUsersCommand } from "./users.mts";
 import { listBillingListenersOf, listEntitlementListenersOf, listUserListenersOf, listUserRemovedListenersOf } from "../lib/addons/commerce-listeners.ts";
 import { announcePhisGroupRuleEntitlements } from "../db/entitlement-group-rules.mts";
@@ -721,6 +722,8 @@ Usage:
                      [--input <json|@file|->] --api-base-url <url>
   phis addon users   --site <site key> [--addon <@scope/name>]
   phis addon users   --site <site key> --addon <@scope/name> --grant [--fields <name,email,phone,address,customerNumber>] | --revoke
+  phis addon access-log --site <site key> [--addon <@scope/name>]
+  phis addon access-log --site <site key> --addon <@scope/name> --grant [--fields <ipPrefix,visitorKey,userAgent>] | --revoke
 
   phis storage list  --site <site key>
   phis storage add   --site <site key> --key <profile key> --provider <provider id>
@@ -5536,6 +5539,21 @@ async function main() {
   if (group === "addon" && command === "users") {
     const site = await getSiteByKey(getRequiredFlag(flags, "site"));
     const result = await runPhisAddonUsersCommand(getPool(), {
+      site,
+      addons: readAddonDesiredState(configRoot).addons,
+      flags,
+    });
+    if (json) {
+      printJson(result.data);
+    } else {
+      for (const line of result.lines) console.log(line);
+    }
+    return;
+  }
+
+  if (group === "addon" && command === "access-log") {
+    const site = await getSiteByKey(getRequiredFlag(flags, "site"));
+    const result = await runPhisAddonAccessLogCommand(getPool(), {
       site,
       addons: readAddonDesiredState(configRoot).addons,
       flags,

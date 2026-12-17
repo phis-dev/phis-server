@@ -86,6 +86,79 @@ export async function forgetExpiredPhisUsersAccessLog(
 }
 
 /**
+ * The access records (`phis.access_records`) past their source's retention (`access_sources.retention_days`, 7
+ * days unless the Site's admin set another), the batch ids of the same age, and the visitor salts of days before
+ * yesterday. Oldest first, in batches. The salt is what makes a visitor key unlinkable across days, so it goes as
+ * soon as no record that can still be ingested needs it.
+ */
+export async function pruneExpiredPhisAccessRecords(
+  pool: Pool,
+  { dryRun = false, signal }: PhiMaintenanceStepOptions = {},
+): Promise<PhiMaintenanceOutcome> {
+  const saltsOld = `day < ((NOW() AT TIME ZONE 'UTC')::date - 1)`;
+  if (dryRun) {
+    const { rows } = await pool.query<{ records: string; batches: string; salts: string }>(
+      `SELECT (SELECT COUNT(*) FROM phis.access_records r JOIN phis.access_sources s ON s.id = r.source_id
+                WHERE r.received_at < NOW() - make_interval(days => s.retention_days))::text AS records,
+              (SELECT COUNT(*) FROM phis.access_batches b JOIN phis.access_sources s ON s.id = b.source_id
+                WHERE b.received_at < NOW() - make_interval(days => s.retention_days))::text AS batches,
+              (SELECT COUNT(*) FROM phis.access_visitor_salts WHERE ${saltsOld})::text AS salts`,
+    );
+    const row = rows[0];
+    return {
+      cleared: 0,
+      detail: `Would forget ${row?.records ?? "0"} access record(s), ${row?.batches ?? "0"} batch id(s) and ${row?.salts ?? "0"} visitor salt(s).`,
+    };
+  }
+  let records = 0;
+  let batches = 0;
+  let more = false;
+  for (let batch = 0; batch < PHI_MAINTENANCE_MAX_BATCHES; batch += 1) {
+    if (signal?.aborted) break;
+    const { rowCount } = await pool.query(
+      `DELETE FROM phis.access_records
+        WHERE id IN (
+          SELECT r.id FROM phis.access_records r
+            JOIN phis.access_sources s ON s.id = r.source_id
+           WHERE r.received_at < NOW() - make_interval(days => s.retention_days)
+           ORDER BY r.id
+           LIMIT $1::int
+             FOR UPDATE OF r SKIP LOCKED)`,
+      [PHI_MAINTENANCE_BATCH_ROWS],
+    );
+    const removed = rowCount ?? 0;
+    records += removed;
+    if (removed < PHI_MAINTENANCE_BATCH_ROWS) break;
+    if (batch === PHI_MAINTENANCE_MAX_BATCHES - 1) more = true;
+  }
+  for (let batch = 0; batch < PHI_MAINTENANCE_MAX_BATCHES; batch += 1) {
+    if (signal?.aborted) break;
+    const { rowCount } = await pool.query(
+      `DELETE FROM phis.access_batches
+        WHERE (source_id, batch_id) IN (
+          SELECT b.source_id, b.batch_id FROM phis.access_batches b
+            JOIN phis.access_sources s ON s.id = b.source_id
+           WHERE b.received_at < NOW() - make_interval(days => s.retention_days)
+           LIMIT $1::int
+             FOR UPDATE OF b SKIP LOCKED)`,
+      [PHI_MAINTENANCE_BATCH_ROWS],
+    );
+    const removed = rowCount ?? 0;
+    batches += removed;
+    if (removed < PHI_MAINTENANCE_BATCH_ROWS) break;
+    if (batch === PHI_MAINTENANCE_MAX_BATCHES - 1) more = true;
+  }
+  const { rowCount: salts } = await pool.query(`DELETE FROM phis.access_visitor_salts WHERE ${saltsOld}`);
+  const cleared = records + batches + (salts ?? 0);
+  return {
+    cleared,
+    detail: cleared === 0
+      ? "Nothing past its retention."
+      : `${records} access record(s), ${batches} batch id(s), ${salts ?? 0} visitor salt(s)${more ? "; more may be due, run again" : ""}.`,
+  };
+}
+
+/**
  * Reservations of uploads that were never completed, across every Space.
  *
  * The request path already releases these for the Space it is reserving against, and the reader already

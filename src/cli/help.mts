@@ -110,6 +110,7 @@ export const PHIS_COMMAND_HOSTS: Record<string, { host: PhisCommandHost; role: P
   "addon commands": { host: "core", role: "operator" },
   "addon command": { host: "core", role: "operator" },
   "addon users": { host: "core", role: "operator" },
+  "addon access-log": { host: "core", role: "operator" },
   "mail drain": { host: "core", role: "operator" },
   "email test": { host: "core", role: "operator" },
   "storage list": { host: "core", role: "operator" },

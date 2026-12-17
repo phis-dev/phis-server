@@ -54,6 +54,7 @@
     "@simplewebauthn/server": "^14.1.0",
     "argon2": "^0.45.2",
     "harfbuzzjs": "^1.6.4",
+    "isbot": "5.2.6",
     "next": "^16.5.0",
     "nodemailer": "^10.6.4",
     "openid-client": "^6.9.1",

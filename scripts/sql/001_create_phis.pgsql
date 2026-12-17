@@ -4759,3 +4759,138 @@ CREATE TABLE IF NOT EXISTS phis.billing_render_tasks (
 );
 CREATE INDEX IF NOT EXISTS billing_render_tasks_due_idx
   ON phis.billing_render_tasks (next_attempt_at) WHERE state = 'pending';
+
+-- Access records (`access-log:v1`, SERVER_ADDONS.md): one normalized row per page request, from the Site's own
+-- process (`kind` 1) and later from web-server logs (2 = journal, 3 = file). Hand step for a database created
+-- before these tables existed; /var/tmp/core-next-handsteps/access-records.sql carries the same CREATE.
+--
+-- A source is where records come from. Only `kind` 1 is built: the Site posts its buffer to Core, and its
+-- row also holds the Site's recording settings (`send_interval_seconds`, the burst thresholds) and its
+-- retention. Whether recording is on is not stored here: it is on while the Site's access Module is
+-- published in some Area and some Add-on holds a grant (`phis.addon_access_log_grants`). `flags`: 1 =
+-- GpcUnknown (the format cannot say whether the client sent GPC), 2 = IncludeAssets. The provider, journal
+-- and file columns belong to the later sources and are NULL for kind 1. The counters are what the Site and
+-- Core reported: accepted, rejected (malformed or outside the time window), foreign (another host), dropped
+-- (the Site's buffer overflowed).
+CREATE TABLE IF NOT EXISTS phis.access_sources (
+  id SMALLSERIAL PRIMARY KEY,
+  site_id SMALLINT NOT NULL REFERENCES phis.sites(id) ON DELETE CASCADE,
+  kind SMALLINT NOT NULL,
+  label VARCHAR(64) NOT NULL,
+  instance_id VARCHAR(255) NULL,
+  provider_addon_id VARCHAR(255) NULL REFERENCES phis.server_addons(addon_id) ON DELETE RESTRICT,
+  provider_key VARCHAR(255) NULL,
+  format_key VARCHAR(64) NULL,
+  probe JSONB NULL,
+  journal_match VARCHAR(300) NULL,
+  path VARCHAR(1024) NULL,
+  flags SMALLINT NOT NULL DEFAULT 0,
+  retention_days SMALLINT NOT NULL DEFAULT 7,
+  -- Seconds the Site buffers before it posts (resolved Site config `accessSendIntervalSeconds`).
+  send_interval_seconds SMALLINT NOT NULL DEFAULT 10,
+  -- Records from one address, or from one network prefix, within one minute above which Core marks a record
+  -- `Burst`; over ten minutes the threshold is five times as high. Per Site.
+  burst_address_per_minute INT NOT NULL DEFAULT 120,
+  burst_prefix_per_minute INT NOT NULL DEFAULT 600,
+  cursor_text VARCHAR(512) NULL,
+  file_dev BIGINT NULL,
+  file_ino BIGINT NULL,
+  file_offset BIGINT NULL,
+  head_sha256 BYTEA NULL,
+  accepted BIGINT NOT NULL DEFAULT 0,
+  rejected BIGINT NOT NULL DEFAULT 0,
+  foreign_hosts BIGINT NOT NULL DEFAULT 0,
+  dropped BIGINT NOT NULL DEFAULT 0,
+  last_at TIMESTAMPTZ NULL,
+  last_error VARCHAR(500) NULL,
+  created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+  updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+  CONSTRAINT access_sources_kind_check CHECK (kind BETWEEN 1 AND 3),
+  CONSTRAINT access_sources_site_kind_check CHECK (
+    kind <> 1 OR (provider_addon_id IS NULL AND provider_key IS NULL AND path IS NULL AND journal_match IS NULL)
+  ),
+  CONSTRAINT access_sources_retention_check CHECK (retention_days BETWEEN 1 AND 30),
+  CONSTRAINT access_sources_interval_check CHECK (send_interval_seconds BETWEEN 5 AND 300),
+  CONSTRAINT access_sources_burst_check CHECK (burst_address_per_minute >= 1 AND burst_prefix_per_minute >= 1)
+);
+
+-- The Site's own source: one per Site.
+CREATE UNIQUE INDEX IF NOT EXISTS access_sources_site_unique
+  ON phis.access_sources (site_id) WHERE kind = 1;
+CREATE INDEX IF NOT EXISTS access_sources_site_idx
+  ON phis.access_sources (site_id);
+
+-- One page request. `tx` is the writing transaction: a consumer reads `(tx, id) > cursor` below
+-- `pg_snapshot_xmin(pg_current_snapshot())`, so rows that commit out of id order from several instances are
+-- never skipped. `ts` is the request's time, `received_at` Core's. `ip_prefix` (IPv4 /24, IPv6 /48),
+-- `visitor_key` (16 bytes) and `user_agent` are filled only while some grant on the Site asks for the field and
+-- the request did not carry Global Privacy Control. The address itself is never stored. `flags` are
+-- `PhisAccessRecordFlag`; `agent_kind` and `device` are `PhisAccessAgentKind` and `PhisAccessDevice`.
+CREATE TABLE IF NOT EXISTS phis.access_records (
+  id BIGINT GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
+  tx XID8 NOT NULL DEFAULT pg_current_xact_id(),
+  site_id SMALLINT NOT NULL REFERENCES phis.sites(id) ON DELETE CASCADE,
+  source_id SMALLINT NOT NULL REFERENCES phis.access_sources(id) ON DELETE CASCADE,
+  origin VARCHAR(64) NOT NULL,
+  ts TIMESTAMPTZ NOT NULL,
+  received_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+  method VARCHAR(8) NOT NULL,
+  path VARCHAR(1024) NOT NULL,
+  status SMALLINT NULL,
+  bytes BIGINT NULL,
+  duration_ms INT NULL,
+  locale VARCHAR(16) NULL,
+  language VARCHAR(16) NULL,
+  referrer_host VARCHAR(255) NULL,
+  agent_kind SMALLINT NOT NULL DEFAULT 0,
+  browser VARCHAR(32) NOT NULL DEFAULT '',
+  browser_major SMALLINT NULL,
+  platform VARCHAR(16) NULL,
+  device SMALLINT NOT NULL DEFAULT 0,
+  bot_name VARCHAR(64) NULL,
+  flags SMALLINT NOT NULL DEFAULT 0,
+  ip_prefix CIDR NULL,
+  visitor_key BYTEA NULL,
+  user_agent VARCHAR(512) NULL,
+  CONSTRAINT access_records_visitor_key_check CHECK (visitor_key IS NULL OR octet_length(visitor_key) = 16)
+);
+
+-- A consumer's read, and the retention job's walk.
+CREATE INDEX IF NOT EXISTS access_records_site_tx_idx
+  ON phis.access_records (site_id, tx, id);
+CREATE INDEX IF NOT EXISTS access_records_received_at_idx
+  ON phis.access_records (received_at);
+
+-- The batches a source already stored, so a batch the Site retried is answered `duplicate` and not stored twice.
+-- Forgotten with the records' retention.
+CREATE TABLE IF NOT EXISTS phis.access_batches (
+  source_id SMALLINT NOT NULL REFERENCES phis.access_sources(id) ON DELETE CASCADE,
+  batch_id UUID NOT NULL,
+  received_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+  PRIMARY KEY (source_id, batch_id)
+);
+CREATE INDEX IF NOT EXISTS access_batches_received_at_idx
+  ON phis.access_batches (received_at);
+
+-- The Site's admin letting an Add-on read the access records (`access-log:v1`), per Site and until withdrawn:
+-- the row is the grant, deleting it withdraws it. `fields` are the optional fields granted as bits in the order
+-- of `PHIS_ACCESS_FIELDS` (1 = ipPrefix, 2 = visitorKey, 4 = userAgent); 0 grants the classes only. What counts
+-- is their intersection with the manifest's `accessLog.fields`. `granted_by_user_id` is NULL where the
+-- operator granted it from the command line.
+CREATE TABLE IF NOT EXISTS phis.addon_access_log_grants (
+  site_id SMALLINT NOT NULL REFERENCES phis.sites(id) ON DELETE CASCADE,
+  addon_id VARCHAR(255) NOT NULL REFERENCES phis.server_addons(addon_id) ON DELETE CASCADE,
+  fields SMALLINT NOT NULL DEFAULT 0,
+  granted_by_user_id INT NULL REFERENCES phis.user_accounts(id) ON DELETE SET NULL,
+  granted_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+  PRIMARY KEY (site_id, addon_id),
+  CONSTRAINT addon_access_log_grants_fields_check CHECK (fields BETWEEN 0 AND 7)
+);
+
+-- The salt of one UTC day for `visitor_key`: 32 random bytes shared by every instance, never derived from a
+-- persistent secret, deleted after the next day, so a key cannot be linked across days.
+CREATE TABLE IF NOT EXISTS phis.access_visitor_salts (
+  day DATE PRIMARY KEY,
+  salt BYTEA NOT NULL,
+  CONSTRAINT access_visitor_salts_salt_check CHECK (octet_length(salt) = 32)
+);

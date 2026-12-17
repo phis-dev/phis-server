@@ -64,7 +64,7 @@ const PLATFORM_BY_OPERATING_SYSTEM: Record<string, PhisClientPlatform> = {
   Linux: "linux",
 };
 
-function readPlatform(hint: string | null, userAgent: string): PhisClientPlatform {
+export function readPlatform(hint: string | null, userAgent: string): PhisClientPlatform {
   if (hint !== null) {
     // A structured-header string: `"macOS"`. `"Unknown"` and anything unfamiliar is `other`.
     return PLATFORM_HINTS[hint.trim().replace(/^"|"$/gu, "").toLowerCase()] ?? "other";

@@ -25,6 +25,7 @@ import {
 import { isPhiRecord } from "../helpers/record.ts";
 import { PhiMediaKind } from "@phis/contracts/media";
 import { PHIS_CLIENT_FIELDS } from "@phis/contracts/addon";
+import { PHIS_ACCESS_FIELDS } from "@phis/contracts/access-log";
 import { PHIS_USER_FIELDS } from "@phis/contracts/users";
 import { normalizePhisProductDraft } from "./product-draft.ts";
 import { resolvePhiLocaleCapability } from "../locale.ts";
@@ -1011,6 +1012,39 @@ export function validatePhisAddonManifest(
         if ((offered & phisLadderLevelFlag(phisLevelValue(shared.level as PhisGroupLevel))) === 0) {
           issues.push(`users.shared.level ${shared.level} is not a level this Add-on's ladder offers (levels).`);
         }
+      }
+    }
+  }
+
+  /*
+   * What the Add-on reads of the Site's access records through `access-log:v1`: stated with the capability and
+   * only with it, `fields` (optional, possibly empty) naming optional fields of the record, each once. The
+   * Site's admin grants them; the list is part of the manifest and so of its digest.
+   */
+  const requiresAccessLog = requiredIds.includes(PHIS_CORE_CAPABILITIES.accessLog);
+  if (value.accessLog === undefined) {
+    if (requiresAccessLog) {
+      issues.push(`accessLog must be stated with ${PHIS_CORE_CAPABILITIES.accessLog}: the optional fields this Add-on reads of a record ({} for none).`);
+    }
+  } else if (!requiresAccessLog) {
+    issues.push(`accessLog is stated without requiring ${PHIS_CORE_CAPABILITIES.accessLog}.`);
+  } else if (!isPhiRecord(value.accessLog)) {
+    issues.push("accessLog must be an object when it is stated at all.");
+  } else {
+    for (const key of Object.keys(value.accessLog)) {
+      if (key !== "fields") issues.push(`accessLog.${key} is not part of accessLog; accessLog states fields.`);
+    }
+    const fields = value.accessLog.fields;
+    if (fields !== undefined) {
+      if (!Array.isArray(fields)) {
+        issues.push(`accessLog.fields must be an array of ${PHIS_ACCESS_FIELDS.join(", ")} when it is stated at all.`);
+      } else {
+        for (const [index, entry] of fields.entries()) {
+          if (typeof entry !== "string" || !(PHIS_ACCESS_FIELDS as readonly string[]).includes(entry)) {
+            issues.push(`accessLog.fields[${index}] must be one of ${PHIS_ACCESS_FIELDS.join(", ")}.`);
+          }
+        }
+        assertUnique(fields.filter((entry): entry is string => typeof entry === "string"), "accessLog.fields", issues);
       }
     }
   }

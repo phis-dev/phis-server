@@ -3775,6 +3775,66 @@ Contract:
 - Retention: the Core job `runtime-metrics.prune` (daily 03:20) deletes rows older than `runtimeMetrics.retentionDays`
   (default 30, 1 to 365), in batches.
 
+### `phis.access_sources`, `phis.access_records`, `phis.access_batches`, `phis.addon_access_log_grants`, `phis.access_visitor_salts`
+
+Access records (`access-log:v1`, [SERVER_ADDONS.md](./SERVER_ADDONS.md#access-logv1)): one normalized row per page request.
+Hand step for a database created before they existed (2026-12-17, release 0.16): `phis schema apply` as the serving
+role, or `/var/tmp/core-next-handsteps/access-records.sql` -- only `CREATE ... IF NOT EXISTS`, no ALTER; the same
+CREATE is in `001_create_phis.pgsql`.
+
+`phis.access_sources`: where records come from.
+- `id SMALLSERIAL PRIMARY KEY`, `site_id SMALLINT NOT NULL REFERENCES phis.sites(id) ON DELETE CASCADE`
+- `kind SMALLINT NOT NULL` (`CHECK BETWEEN 1 AND 3`): 1 the Site's own process (built), 2 journal, 3 file (both later)
+- `label VARCHAR(64) NOT NULL` (`site` for kind 1), `instance_id`, `provider_addon_id` (`REFERENCES server_addons ON DELETE RESTRICT`),
+  `provider_key`, `format_key`, `probe JSONB`, `journal_match`, `path`, `cursor_text`, `file_dev`, `file_ino`, `file_offset`,
+  `head_sha256`: for the later sources, all NULL for kind 1 (CHECK: kind 1 has no provider, path or journal match)
+- `flags SMALLINT NOT NULL DEFAULT 0`: 1 `GpcUnknown`, 2 `IncludeAssets` (later sources)
+- `retention_days SMALLINT NOT NULL DEFAULT 7` (`CHECK BETWEEN 1 AND 30`)
+- `send_interval_seconds SMALLINT NOT NULL DEFAULT 10` (`CHECK BETWEEN 5 AND 300`): how long the Site buffers before it posts
+- `burst_address_per_minute INT NOT NULL DEFAULT 120`, `burst_prefix_per_minute INT NOT NULL DEFAULT 600` (`CHECK >= 1`)
+- `accepted`, `rejected`, `foreign_hosts`, `dropped BIGINT NOT NULL DEFAULT 0`, `last_at`, `last_error`, `created_at`, `updated_at`
+- unique `(site_id) WHERE kind = 1`; index `(site_id)`
+
+Contract:
+- Whether the Site records is not stored: it is on while the access Module (`@phis/ui/modules/access`) is in the
+  published Module selection of some Area and some Add-on holds a grant. The Site's source row is written on the first
+  settings change or accepted batch; the settings (interval, retention, burst thresholds) are edited on the Module's page
+  (`GET|PUT /api/site/admin/access-records`). `GET /api/v1/site` answers `accessRecording` and `accessSendIntervalSeconds`.
+- `accepted` counts stored records; `rejected` malformed records and those outside the time window; `foreign_hosts` records
+  of a host other than the Site's; `dropped` what the Site reported it dropped from a full buffer.
+
+`phis.access_records`: one page request.
+- `id BIGINT GENERATED ALWAYS AS IDENTITY PRIMARY KEY`
+- `tx XID8 NOT NULL DEFAULT pg_current_xact_id()`: the writing transaction, for the gap-free cursor
+- `site_id SMALLINT NOT NULL REFERENCES phis.sites(id) ON DELETE CASCADE`, `source_id SMALLINT NOT NULL REFERENCES phis.access_sources(id) ON DELETE CASCADE`
+- `origin VARCHAR(64)` (the Site instance), `ts TIMESTAMPTZ` (the request), `received_at TIMESTAMPTZ DEFAULT NOW()`
+- `method VARCHAR(8)`, `path VARCHAR(1024)` (no query), `status SMALLINT NULL`, `bytes BIGINT NULL`, `duration_ms INT NULL`
+- `locale`, `language`, `referrer_host` (all NULL-able), `agent_kind SMALLINT` (`PhisAccessAgentKind`), `browser VARCHAR(32)`,
+  `browser_major SMALLINT NULL`, `platform VARCHAR(16) NULL`, `device SMALLINT` (`PhisAccessDevice`), `bot_name VARCHAR(64) NULL`
+- `flags SMALLINT` (`PhisAccessRecordFlag`: 1 GPC, 2 GpcUnknown, 4 ClientNavigation, 8 Asset, 16 Api, 32 Mobile, 64 Burst)
+- `ip_prefix CIDR NULL` (IPv4 /24, IPv6 /48), `visitor_key BYTEA NULL` (16 bytes), `user_agent VARCHAR(512) NULL`: filled only while
+  some grant on the Site names the field and the request did not carry Global Privacy Control. **The address is never stored.**
+- indexes `(site_id, tx, id)` (a consumer's read: `(tx, id) > cursor AND tx < pg_snapshot_xmin(pg_current_snapshot())`) and `(received_at)`
+- Partitioning by day waits for the volume.
+- Retention: the Core job `access-records.prune` (hourly; by hand `phis maintain --task access-records`) deletes rows whose
+  `received_at` is older than their source's `retention_days`, in batches of 1000, 50 per run, `SKIP LOCKED`.
+
+`phis.access_batches`: `(source_id, batch_id UUID, received_at)`, primary key `(source_id, batch_id)`. A batch id seen again is answered
+`duplicate` and stores nothing. Forgotten with the records (the same retention); index `(received_at)`.
+
+`phis.addon_access_log_grants`: `(site_id, addon_id, fields SMALLINT, granted_by_user_id, granted_at)`, primary key `(site_id, addon_id)`,
+`addon_id REFERENCES server_addons ON DELETE CASCADE`.
+- The Site's admin letting an Add-on read the access records: the row is the grant, deleting it withdraws it. `fields` (`CHECK BETWEEN 0 AND 7`)
+  are bits in the order of `PHIS_ACCESS_FIELDS`: `1 = ipPrefix`, `2 = visitorKey`, `4 = userAgent` (`PhisAccessFieldBit`); 0 grants the classes only.
+- What counts is `fields` intersected with the manifest's `accessLog.fields`; the union over all grants of the Site decides which columns are
+  filled at ingest.
+- Granted, withdrawn and listed by the Site Admin (`/api/site/admin/access-log-grants`, `granted_by_user_id` the Admin) and by the operator with
+  `phis addon access-log` (`granted_by_user_id` NULL). Purging the Add-on deletes its grants.
+
+`phis.access_visitor_salts`: `(day DATE PRIMARY KEY, salt BYTEA NOT NULL)` (`CHECK octet_length(salt) = 32`). The random salt of one UTC day for
+`visitor_key`, shared by every instance, never derived from a persistent secret, deleted by `access-records.prune` after the next day, so a key
+cannot be linked across days.
+
 ### `phis.notification_outbox`
 
 - `id BIGSERIAL PRIMARY KEY`
