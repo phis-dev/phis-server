@@ -1,3 +1,19 @@
+phis (0.17.0-1) unstable; urgency=medium
+
+  * Payments: every customer payment flow can use the Provider's own module
+    (embedded page); checkout appearance (background, button, border
+    style), the stored-method checkout kind and the customer's shipping
+    details are validated and passed to the Provider.
+  * Subscriptions: customerEmail and appearance for the first payment's
+    embedded checkout.
+  * Add-on secrets flagged Generated: phis addon reconcile and phis addon
+    site --enable create the missing ones (32 random bytes, sealed with the
+    current key, never overwritten or shown).
+  * CSRF: GET reuses the cookie it finds instead of rotating it.
+  * No schema change.
+
+ -- Marius Schumacher <marius.schumacher@phisys.com>  Fri, 18 Dec 2026 21:45:00 +0000
+
 phis (0.16.1-1) unstable; urgency=medium
 
   * Release of 0.16.0, whose build stopped at a test that needed the local
