@@ -1705,7 +1705,8 @@ naming the missing settings. Exits `1` when an
 entry does not validate and prints the way out (`upgrade` or `remove`). Once every entry validates, it
 also reports the required secrets (`secrets`, `PhisAddonSecretFlag.Required`) that are not set -- an
 `addon` secret once, a `site` secret per Site the Add-on is enabled for (JSON `missingSecrets`); that part
-reads the database (`database.uri`), whether a secret exists, never its value. Reported, not refused.
+reads the database (`database.uri`), whether a secret exists, never its value. Reported, not refused. A
+secret declared `PhisAddonSecretFlag.Generated` is never reported: Core creates it (below).
 
 ### `phis addon install --artifact <path>`
 
@@ -1728,6 +1729,12 @@ configuration status. A setting the release declares `required: true` with neith
 carries them as `configuration`. The status itself is written by `phis addon reconcile`, in the same step
 that registers the new manifest. Core switches the Add-on's module off on a Site whose status is not
 `ready`, so set the values (`phis addon config`) before the release goes live.
+
+`phis addon reconcile` then creates the secrets the Add-ons declare `PhisAddonSecretFlag.Generated` where none
+is stored: a `site` secret for each Site the Add-on is requested for, an `addon` secret once. The value is 32
+random bytes as 64 hex characters, sealed like `phis secret set` and never printed; the output says only
+`generated <name> for site <key>` (JSON `generatedSecrets`). It is idempotent and never overwrites a stored
+value, so an operator's own (`phis secret set`) stays. `phis addon site --enable` does the same for its Site.
 
 ### `phis addon migrate [--addon <@scope/name>]`
 
@@ -1791,7 +1798,8 @@ phis addon site --addon <@scope/name> --site <site key> --disable
   rebuild first, or pass `--without-module` to enable only the server half. It also registers the
   products the manifest declares at the Site (new ones `active`), and puts back the products Core
   withdrew when the Add-on was switched off. Names the required secrets that are not set for the Site
-  (JSON `missingSecrets`), with the `phis secret set` to run; it enables all the same.
+  (JSON `missingSecrets`), with the `phis secret set` to run; it enables all the same. Creates the Add-on's
+  `Generated` secrets for the Site where none is stored (JSON `generatedSecrets`, names only).
 - `--disable`: withdraws the request, retires the Add-on's groups on that Site and withdraws its active
   products there (products and entitlement entries stay). Refuses when the Add-on was never activated there.
 

@@ -116,6 +116,43 @@ export async function writePhisSecretWithDb(
 }
 
 /**
+ * Stores one secret only where none exists: the insert loses to a value that is already there or that
+ * appears meanwhile, and answers false then. For a value Core makes itself (`PhisAddonSecretFlag.Generated`),
+ * which must never replace what an operator or a concurrent run stored.
+ */
+export async function createPhisSecretIfAbsentWithDb(
+  db: DbQueryable,
+  input: { reference: string; value: string; key: PhiSecretEncryptionKey; siteId?: number | null },
+): Promise<boolean> {
+  const identity = parsePhiSecretReference(input.reference);
+  if (!identity) {
+    throw new Error(`"${input.reference}" is not a valid secret reference.`);
+  }
+  if ((identity.siteKey != null) !== (input.siteId != null)) {
+    throw new Error(`Secret ${input.reference} and its Site id disagree.`);
+  }
+  if (!input.value) {
+    throw new Error("Refusing to store an empty secret.");
+  }
+  const cipher = encryptPhiSecret(input.value, input.key, input.reference);
+  const { rowCount } = await db.query(
+    `INSERT INTO phis.server_secrets (reference, site_id, addon_id, key_version, ciphertext, iv, auth_tag)
+     VALUES ($1, $2, $3, $4, $5, $6, $7)
+     ON CONFLICT (reference) DO NOTHING`,
+    [
+      input.reference,
+      input.siteId ?? null,
+      identity.owner.kind === "addon" ? identity.owner.addonId : null,
+      cipher.keyVersion,
+      cipher.ciphertext,
+      cipher.iv,
+      cipher.authTag,
+    ],
+  );
+  return (rowCount ?? 0) > 0;
+}
+
+/**
  * Reads one secret, or null when there is none.
  *
  * A row that cannot be decrypted throws rather than answering null: a missing secret and an unreadable

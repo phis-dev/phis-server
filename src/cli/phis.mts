@@ -155,12 +155,13 @@ import {
   readPhisAddonSettings,
   writePhisAddonSetting,
 } from "../db/server-addon-settings.mts";
-import type { PhisAddonSettingView } from "@phis/contracts/addon";
+import type { PhisAddonManifestV1, PhisAddonSettingView } from "@phis/contracts/addon";
 import {
   ensurePhisAddonSiteGroups,
   retirePhisAddonSiteGroups,
 } from "../db/server-addon-groups.mts";
 import {
+  readPhisAddonEnabledSiteIds,
   readPhisAddonSiteStates,
   resolvePhisAddonConfigurationStatus,
   setPhisAddonSiteEnabled,
@@ -333,7 +334,7 @@ import {
 } from "../lib/site-scaffold.mts";
 import { flattenPhiSiteVersions, resolvePhiSiteScaffoldVersions } from "../lib/site-versions.mts";
 import { parsePhisArgv, type FlagMap } from "./argv.mts";
-import { findPhisAddonMissingSecrets } from "../lib/addons/secrets-declared.ts";
+import { ensurePhisAddonGeneratedSecrets, findPhisAddonMissingSecrets } from "../lib/addons/secrets-declared.ts";
 import { normalizePhiEmail, normalizePhiSiteKey } from "../lib/helpers/normalize.ts";
 import { normalizePhiTimeZone } from "../lib/helpers/time-zone.ts";
 
@@ -1606,6 +1607,38 @@ function reportAddonAuthority(result: {
   }
   for (const warning of result.warnings) {
     console.warn(`  Warning: ${warning.addonId}: ${warning.message}`);
+  }
+}
+
+/**
+ * Creates the secrets Add-ons declare as Generated (`PhisAddonSecretFlag.Generated`) where none is stored:
+ * per Site each Add-on is requested for, an `addon` one once. The keyring is asked for only when something
+ * is to be generated. Names only, never a value.
+ */
+async function ensureGeneratedAddonSecrets(
+  entries: readonly { addonId: string; manifest: PhisAddonManifestV1 }[],
+  onlySite?: { id: number; key: string },
+) {
+  const created: ({ addonId: string } & Awaited<ReturnType<typeof ensurePhisAddonGeneratedSecrets>>[number])[] = [];
+  const allSites = onlySite ? null : await listPhiCliSites(getPool());
+  for (const { addonId, manifest } of entries) {
+    if (!(manifest.secrets ?? []).some((secret) => (secret.flags & PhisAddonSecretFlag.Generated) !== 0)) continue;
+    const sites = onlySite
+      ? [onlySite]
+      : (await readPhisAddonEnabledSiteIds(getPool(), addonId))
+        .map((id) => allSites!.find((entry) => entry.id === id))
+        .filter((entry): entry is NonNullable<typeof entry> => !!entry)
+        .map((entry) => ({ id: entry.id, key: entry.key }));
+    for (const secret of await ensurePhisAddonGeneratedSecrets(getPool(), manifest, sites, () => requireSecretKeyring().current)) {
+      created.push({ addonId, ...secret });
+    }
+  }
+  return created;
+}
+
+function reportGeneratedSecrets(created: readonly { addonId: string; name: string; scope: string; siteKey: string | null }[]) {
+  for (const entry of created) {
+    console.log(`  ${entry.addonId}: generated ${entry.name}${entry.siteKey ? ` for site ${entry.siteKey}` : ` (${entry.scope})`}`);
   }
 }
 
@@ -6165,12 +6198,16 @@ async function main() {
     const productSupply = await reconcileProductSupplyAfterChange(getPool(), productEntries, providers, site.id);
     // Retired or restored groups, and products back to `active`, took back or gave what group rules give: the events now.
     await announcePhisGroupRuleEntitlements(getPool(), { listeners: listEntitlementListenersOf(productEntries), siteId: site.id });
+    // Generated ones are made here, so they are never reported missing below.
+    const generatedSecrets = wantsEnable && productEntries[addonId]
+      ? (await ensureGeneratedAddonSecrets([{ addonId, manifest: productEntries[addonId].manifest }], { id: site.id, key: site.key }))
+      : [];
     // Reported, not refused: the operator sets what is missing next (`phis secret set`), and the Add-on reads null until then.
     const missingSecrets = wantsEnable && productEntries[addonId]
       ? await findPhisAddonMissingSecrets(getPool(), productEntries[addonId].manifest, [site.key])
       : [];
     if (json) {
-      printJson({ ok: true, addon: addonId, site: site.key, state, groups, products, productSupply, missingSecrets });
+      printJson({ ok: true, addon: addonId, site: site.key, state, groups, products, productSupply, missingSecrets, generatedSecrets });
     } else {
       console.log(
         `${addonId} is now ${wantsEnable ? "requested" : "withdrawn"} for ${site.key}.`,
@@ -6196,6 +6233,7 @@ async function main() {
       if (wantsEnable && state.configurationStatus !== "ready") {
         console.log(`  configuration is ${state.configurationStatus}; run phis addon config --site ${site.key}.`);
       }
+      reportGeneratedSecrets(generatedSecrets);
       for (const secret of missingSecrets) {
         console.log(`  required ${secret.scope} secret ${secret.name} is not set (${secret.description}); run phis secret set` +
           `${secret.siteKey ? ` --site ${secret.siteKey}` : ""} --addon ${addonId} --name ${secret.name}.`);
@@ -6287,14 +6325,16 @@ async function main() {
     const providers = await readPhisPaymentProviderRegistrations(configRoot, getPool());
     const result = await reconcileAddons(configRoot, flags, getPool());
     const paymentFeatures = await reprobeUpgradedPhisPaymentProviders(configRoot, getPool(), providers, readPaymentSecret);
+    const generatedSecrets = await ensureGeneratedAddonSecrets(readAddonDesiredState(configRoot).addons);
     if (json) {
-      printJson({ ...result, paymentFeatures });
+      printJson({ ...result, paymentFeatures, generatedSecrets });
     } else {
       console.log(
         `Reconciled release ${result.releaseBuildId} with ${result.addons.length} server Add-on(s).`,
       );
       await reportAddonConfiguration(result.configuration, true);
       reportPaymentReprobe(paymentFeatures);
+      reportGeneratedSecrets(generatedSecrets);
     }
     return;
   }

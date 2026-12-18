@@ -735,7 +735,7 @@ export function validatePhisAddonManifest(
       || /[\u0000-\u001f\u007f]/u.test(secret.description)) {
       issues.push(`${field}.description must be one line of 1 to 300 characters.`);
     }
-    if (!Number.isInteger(secret.flags) || (secret.flags as number) < 0 || ((secret.flags as number) & ~PhisAddonSecretFlag.Required) !== 0) {
+    if (!Number.isInteger(secret.flags) || (secret.flags as number) < 0 || ((secret.flags as number) & ~(PhisAddonSecretFlag.Required | PhisAddonSecretFlag.Generated)) !== 0) {
       issues.push(`${field}.flags carries a bit that is not a PhisAddonSecretFlag.`);
     }
     secretKeys.push(`${String(secret.scope)}:${name}`);

@@ -23,11 +23,12 @@ describe("secrets in a manifest", () => {
   it("admits none, and named secrets per scope with a line each", () => {
     expect(issuesOf({})).toEqual([]);
     expect(issuesOf({ secrets: [] })).toEqual([]);
-    expect(issuesOf({ secrets: [secret(), secret({ name: "app-private-key", scope: "addon", flags: 0 }), secret({ scope: "addon" })] })).toEqual([]);
+    expect(issuesOf({ secrets: [secret(), secret({ name: "app-private-key", scope: "addon", flags: 0 }), secret({ scope: "addon" }), secret({ name: "link-key", flags: PhisAddonSecretFlag.Generated })] })).toEqual([]);
+    expect(issuesOf({ secrets: [secret({ flags: PhisAddonSecretFlag.Required | PhisAddonSecretFlag.Generated })] })).toEqual([]);
   });
 
   it("refuses a name an operator could not set, an unknown scope, bit or key, no description, and a name twice in one scope", () => {
-    for (const bad of [{ name: "Webhook Secret" }, { scope: "global" }, { flags: 2 }, { flags: true }, { description: "" }, { description: "a\nb" }, { required: true }]) {
+    for (const bad of [{ name: "Webhook Secret" }, { scope: "global" }, { flags: 4 }, { flags: true }, { description: "" }, { description: "a\nb" }, { required: true }]) {
       expect(issuesOf({ secrets: [secret(bad)] }).length, JSON.stringify(bad)).toBeGreaterThan(0);
     }
     expect(issuesOf({ secrets: [secret(), secret({ flags: 0 })] }).join()).toMatch(/secrets/u);

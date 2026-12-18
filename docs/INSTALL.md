@@ -803,7 +803,8 @@ phis addon config --addon @acme/status --site acme --name <setting> --value <val
 ```
 
 Secrets the Add-on declares are stored with `phis secret set --addon @acme/status --site acme --name
-<name>` (value on stdin). Levels and duties of the Add-on's ladder are granted with `phis grant`
+<name>` (value on stdin); a secret declared Generated is created by Core on `addon reconcile` and
+`addon site --enable`. Levels and duties of the Add-on's ladder are granted with `phis grant`
 ([CLI.md](./CLI.md#phis-grant)).
 
 Core keeps its own clock. An Add-on's job runs at the moments its `schedule` names, the notification
