@@ -1,6 +1,7 @@
 import type { Pool } from "pg";
 
 import { listPhisPaymentRecoveryCandidates, readPhisPayment, readPhisPaymentProfile } from "../../db/payments.mts";
+import { listPhiSiteActiveModuleIdsWithDb } from "../../db/site-active-module-ids.mts";
 import { PHIS_PAYMENT_CALL_TIMEOUT_MS, PHIS_PAYMENT_RECOVERY_LIMIT } from "../constants/payments.ts";
 import { PhisPaymentEngine } from "./engine.ts";
 import { PhisPaymentError } from "./validation.ts";
@@ -45,6 +46,7 @@ export async function reconcilePhisPayments(input: {
       if (!profile) throw new PhisPaymentError("profile_unavailable");
       const engine = new PhisPaymentEngine({
         ...input.engine,
+        activeModuleIds: () => listPhiSiteActiveModuleIdsWithDb(pool, candidate.site_id),
         pool,
         scope: { siteId: candidate.site_id, siteKey: candidate.key, consumerAddonId: candidate.consumer_addon_id },
         signal: signal

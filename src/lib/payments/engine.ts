@@ -2,7 +2,7 @@ import { randomUUID } from "node:crypto";
 import { isDeepStrictEqual } from "node:util";
 import type { Pool, PoolClient } from "pg";
 import type {
-  PhisPaymentCheckoutPlan, PhisPaymentCollection, PhisPaymentCollectionMode, PhisPaymentCommandResult, PhisPaymentCreateInput, PhisPaymentErrorCode,
+  PhisPaymentCheckoutKind, PhisPaymentCheckoutPlan, PhisPaymentCollection, PhisPaymentCollectionMode, PhisPaymentCommandResult, PhisPaymentCreateInput, PhisPaymentErrorCode,
   PhisPaymentGrantedOperation, PhisPaymentInterval, PhisPaymentIntervalFeatures, PhisPaymentMerchantActionPolicy, PhisPaymentMoney,
   PhisPaymentPricing, PhisPaymentProfileFeatures, PhisPaymentProfileSummary, PhisPaymentProviderExecution, PhisPaymentProviderObservation,
   PhisPaymentProviderStoredMethod, PhisPaymentProviderV1, PhisPaymentSettlement, PhisPaymentStoredMethod, PhisPaymentSubscription,
@@ -41,8 +41,8 @@ import {
   PHIS_PAYMENT_REVERSE_CHARGE_DISCOUNT, PHIS_PAYMENT_REVERSE_CHARGE_LABEL,
 } from "../constants/payments.ts";
 import { choosePhisPaymentCollection, phisPaymentMethodCollects, probePhisPaymentProfileCurrency, readPhisPaymentProfileFeatures } from "./profile-features.ts";
-import { PhisPaymentError, copyPhisPaymentAdditions, normalizePhisPaymentTotals, phisPaymentMethodSupports, phisPaymentPricingSelector, phisPaymentReachTakes,
-  phisPaymentReturnUrl, phisPaymentTotalsWithStated, requirePhisPaymentCurrency, requirePhisPaymentMinor, requirePhisPaymentReference, validatePhisPaymentCustomerEmail,
+import { PhisPaymentError, validPhisPaymentProviderUiPlan, copyPhisPaymentAdditions, normalizePhisPaymentTotals, phisPaymentMethodSupports, phisPaymentPricingSelector, phisPaymentReachTakes,
+  phisPaymentReturnUrl, phisPaymentTotalsWithStated, requirePhisPaymentCurrency, requirePhisPaymentMinor, requirePhisPaymentReference, validatePhisPaymentCustomerEmail, validatePhisPaymentAppearance,
   validatePhisPaymentExpiresAt, validatePhisPaymentMoney, validatePhisPaymentObservation, validatePhisPaymentPricing, validatePhisPaymentPricingSelector,
   validatePhisPaymentProviderProbe, validatePhisPaymentProviderStoredMethod } from "./validation.ts";
 import {
@@ -118,6 +118,11 @@ type Options = {
    */
   providerFailed?: (failure: PhisPaymentProviderFailure) => void;
   /** Told when a reconciliation observes again because a notification arrived while it held the payment. */
+  /**
+   * The Module ids the Site runs (published Areas), asked only when a Provider answers a `provider-ui` plan. Absent,
+   * no such plan is admitted.
+   */
+  activeModuleIds?: () => Promise<readonly string[]>;
   reconcileRepeated?: (repeat: { siteId: number; consumerAddonId: string; paymentId: string; repeat: number; limit: number }) => void;
   /**
    * Whether the acting user holds the Site role Admin or Accountant (`listSettlements`); absent or false
@@ -239,7 +244,7 @@ export class PhisPaymentEngine implements PhisPaymentsCapabilityV1 {
     let calculation;
     try {
       calculation = await this.taxEngine().calculate({ profileKey: pricing.taxes.profileKey, reference: input.reference, currency: amount.currency, basis: pricing.basis,
-        taxDate, customer: pricing.customer, businessTaxIds: pricing.taxes.businessTaxIds, lineItems: pricing.lineItems, shipping: pricing.shipping, discounts: pricing.discounts });
+        taxDate, customer: (({ shipping: _shipping, ...main }) => main)(pricing.customer), businessTaxIds: pricing.taxes.businessTaxIds, lineItems: pricing.lineItems, shipping: pricing.shipping, discounts: pricing.discounts });
     } catch (error) {
       if (error instanceof PhisTaxError && PERIOD_TAX_REFUSALS.includes(error.code)) return { refused: error.code };
       if (error instanceof PhisTaxError || error instanceof PhisPaymentError) throw new PhisPaymentError("tax_unavailable", error.message);
@@ -424,7 +429,7 @@ export class PhisPaymentEngine implements PhisPaymentsCapabilityV1 {
     try {
       // db-boundary-exempt: the Provider executes a PSP HTTP command and receives no database handle.
       opened = await provider.setupStoredMethod({ storedMethodId: id, providerIdempotencyKey: id, payerReference: input.payerReference, methodKey: offered.methodKey,
-        returnUrl: returnUrl.href, notificationUrl, signal: this.signal() });
+        checkoutKind: input.checkoutKind, returnUrl: returnUrl.href, notificationUrl, signal: this.signal() });
     } catch (error) {
       this.providerFailed("execute", error, { profileKey: profile.key });
       opened = { outcome: "unknown" };
@@ -433,8 +438,16 @@ export class PhisPaymentEngine implements PhisPaymentsCapabilityV1 {
     if (opened?.outcome === "applied") {
       try {
         requirePhisPaymentReference(opened.binding?.reference);
-        if (opened.checkout?.kind !== "redirect" || new URL(opened.checkout.url).protocol !== "https:") throw new Error();
-        checkout = { kind: "redirect", url: new URL(opened.checkout.url).href, expiresAt: opened.checkout.expiresAt ?? null };
+        // The page is the kind that was asked for; a `provider-ui` plan passes the same package and Module rule as a payment's.
+        if (opened.checkout?.kind !== input.checkoutKind) throw new Error();
+        if (opened.checkout.kind === "redirect") {
+          if (new URL(opened.checkout.url).protocol !== "https:") throw new Error();
+          checkout = { kind: "redirect", url: new URL(opened.checkout.url).href, expiresAt: opened.checkout.expiresAt ?? null };
+        } else {
+          if (!validPhisPaymentProviderUiPlan(opened.checkout, profile.providerAddonId, await this.options.activeModuleIds?.() ?? [])) throw new Error();
+          checkout = { kind: "provider-ui", moduleId: opened.checkout.moduleId, adapterKey: opened.checkout.adapterKey,
+            parameters: { ...opened.checkout.parameters }, expiresAt: opened.checkout.expiresAt ?? null };
+        }
       } catch { checkout = null; }
     }
     const binding = checkout && opened?.outcome === "applied" ? { reference: opened.binding.reference, data: { ...opened.binding.data } } : null;
@@ -656,8 +669,9 @@ export class PhisPaymentEngine implements PhisPaymentsCapabilityV1 {
     return recordings;
   }
 
+  /** Both kinds are admitted for every flow a customer is present in; a charge without the customer has no checkout and never reaches here. */
   private validateFlow(captureMode: string, checkoutKind: string) {
-    if (!["automatic", "manual"].includes(captureMode) || checkoutKind !== "redirect") throw new PhisPaymentError("unsupported_operation");
+    if (!["automatic", "manual"].includes(captureMode) || (checkoutKind !== "redirect" && checkoutKind !== "provider-ui")) throw new PhisPaymentError("unsupported_operation");
   }
   private async methods(profile: PhisPaymentProfile, input: Omit<Parameters<PhisPaymentProviderV1["probe"]>[0], "signal">) {
     let probe;
@@ -694,6 +708,7 @@ export class PhisPaymentEngine implements PhisPaymentsCapabilityV1 {
     if (store) requirePhisPaymentReference(store.payerReference);
     const expiresAt = validatePhisPaymentExpiresAt(input.expiresAt);
     const customerEmail = validatePhisPaymentCustomerEmail(input.customerEmail);
+    const appearance = validatePhisPaymentAppearance(input.appearance);
     const documents = this.validateDocumentOwner(input.documentSubject, input.documentLabel);
     const profile = await this.profile(input.profileKey, "create");
     // Storing a method is a right of its own: a grant to take a payment does not include keeping the means.
@@ -701,7 +716,7 @@ export class PhisPaymentEngine implements PhisPaymentsCapabilityV1 {
     const request = { profileKey: input.profileKey, reference: input.reference, amount: { currency: input.amount.currency, minor: input.amount.minor }, pricing,
       description: input.description, captureMode: input.captureMode, methodKey: input.methodKey, checkoutKind: input.checkoutKind, returnPath: input.returnPath,
       ...(store ? { store } : {}), ...(expiresAt ? { expiresAt } : {}), ...(customerEmail ? { customerEmail } : {}),
-      ...(documents.subject !== null ? { documentSubject: documents.subject } : {}), ...(documents.label !== null ? { documentLabel: documents.label } : {}) };
+      ...(appearance ? { appearance } : {}), ...(documents.subject !== null ? { documentSubject: documents.subject } : {}), ...(documents.label !== null ? { documentLabel: documents.label } : {}) };
     // Idempotent retries are checked before a live availability probe; completed requests do not depend on the PSP answering.
     const previous = await withPoolTransaction(this.pool, db => findPhisPaymentIdempotency(db, this.scope, "create", input.idempotencyKey));
     if (previous) {
@@ -753,7 +768,8 @@ export class PhisPaymentEngine implements PhisPaymentsCapabilityV1 {
         // Exactly under `stated`: the calculation's tax, which the Provider charges and shows as it is.
         statedTaxes,
         // Only where stated, and kept with the operation like the rest of the command: a retry sends what the first attempt did.
-        ...(store ? { store } : {}), ...(expiresAt ? { expiresAt } : {}), ...(customerEmail ? { customerEmail } : {}) },
+        ...(store ? { store } : {}), ...(expiresAt ? { expiresAt } : {}), ...(customerEmail ? { customerEmail } : {}),
+        ...(appearance ? { appearance } : {}) },
     };
     const reservation = await withPoolTransaction(this.pool, async db => {
       const found = await findPhisPaymentIdempotency(db, this.scope, "create", input.idempotencyKey);
@@ -1932,12 +1948,12 @@ export class PhisPaymentEngine implements PhisPaymentsCapabilityV1 {
     const change = this.validateChangeRequest(input, found.subscription.record);
     // Under `invoice` a change's due is invoiced, never paid on a checkout: `checkout` is not read.
     const invoiced = found.subscription.record.collection.mode === "invoice";
-    let checkout: { methodKey: string | null; checkoutKind: "redirect"; returnPath: string; expiresAt: string | null } | null = null;
+    let checkout: { methodKey: string | null; checkoutKind: PhisPaymentCheckoutKind; returnPath: string; expiresAt: string | null } | null = null;
     if (change.timing === "now" && !invoiced) {
       if (!input.checkout) throw new PhisPaymentError("invalid_input");
       this.validateFlow("automatic", input.checkout.checkoutKind);
       if (input.checkout.methodKey !== null && (typeof input.checkout.methodKey !== "string" || input.checkout.methodKey.length > 255)) throw new PhisPaymentError("invalid_input");
-      checkout = { methodKey: input.checkout.methodKey, checkoutKind: "redirect", returnPath: input.checkout.returnPath, expiresAt: validatePhisPaymentExpiresAt(input.checkout.expiresAt) };
+      checkout = { methodKey: input.checkout.methodKey, checkoutKind: input.checkout.checkoutKind, returnPath: input.checkout.returnPath, expiresAt: validatePhisPaymentExpiresAt(input.checkout.expiresAt) };
     }
     const request = { subscriptionId: input.subscriptionId, reference: input.reference, ...change, expectedDue: { currency: input.expectedDue.currency, minor: input.expectedDue.minor }, checkout };
     const previous = await withPoolTransaction(this.pool, db => findPhisPaymentSubscriptionChangeIdempotency(db, this.scope, input.idempotencyKey));
@@ -2259,7 +2275,9 @@ export class PhisPaymentEngine implements PhisPaymentsCapabilityV1 {
       let changedRefundId: string | null = null;
       const statedTaxes = payment.record.pricing.tax === "stated" ? phisPaymentStatedTaxesOf(operations) : null;
       if (result.outcome === "applied" || result.outcome === "pending") {
-        validatePhisPaymentObservation(payment, profile, result.observation, statedTaxes);
+        const requestedKind = operations.some(o => o.command.action === "create" && o.command.checkoutKind === "provider-ui") ? "provider-ui" as const : "redirect" as const;
+        const activeModuleIds = result.observation?.checkout?.kind === "provider-ui" ? await this.options.activeModuleIds?.() ?? [] : [];
+        validatePhisPaymentObservation(payment, profile, result.observation, statedTaxes, { requestedKind, activeModuleIds });
         // A charge has nobody to wait for: a Provider that needs the customer says so by rejecting it.
         if (payment.record.initiator !== "customer" && result.observation.status === "awaiting_customer") throw new PhisPaymentError("provider_unavailable");
         changedRefundId = this.applyObservation(payment, result.observation, operations, refunds, statedTaxes);
@@ -2359,7 +2377,9 @@ export class PhisPaymentEngine implements PhisPaymentsCapabilityV1 {
       payment.record.totals?.frozenAt ?? (["authorized", "captured"].includes(observation.status) ? new Date().toISOString() : null)), statedTaxes);
     Object.assign(payment.record, { status: observation.status, authorizedMinor: observation.authorizedMinor, capturedMinor: observation.capturedMinor,
       refundedMinor, totals, authorizationExpiresAt: observation.authorizationExpiresAt,
-      checkout: observation.checkout?.kind === "redirect" ? { kind: "redirect", url: new URL(observation.checkout.url).href, expiresAt: observation.checkout.expiresAt } : null,
+      checkout: observation.checkout?.kind === "redirect" ? { kind: "redirect", url: new URL(observation.checkout.url).href, expiresAt: observation.checkout.expiresAt }
+        : observation.checkout?.kind === "provider-ui" ? { kind: "provider-ui", moduleId: observation.checkout.moduleId, adapterKey: observation.checkout.adapterKey,
+          parameters: { ...observation.checkout.parameters }, expiresAt: observation.checkout.expiresAt } : null,
       lastObservedAt: new Date().toISOString(),
       // The first observation of the capture dates it; a later one (a refund) leaves it.
       capturedAt: payment.record.capturedAt ?? (observation.status === "captured" ? new Date().toISOString() : null) });

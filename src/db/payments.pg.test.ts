@@ -31,10 +31,12 @@ class FakeProvider implements PhisPaymentProviderV1 {
   entered: (() => void) | null = null;
   checkoutExpiry: { minSeconds: number; maxSeconds: number } | null = null;
   lastCreate: Extract<PhisPaymentProviderCommand, { action: "create" }> | null = null;
+  /** Offers `provider-ui` and answers it with this plan for a payment created for it. */
+  uiPlan: Extract<NonNullable<PhisPaymentProviderObservation["checkout"]>, { kind: "provider-ui" }> | null = null;
   /** What the card takes in the probed currency; open unless a test bounds it. */
   reach: PhisPaymentMethodReach = { ...TEST_OPEN_REACH };
   async probe() { return { merchantIdentity: "acct_test", mode: "test" as const, methods: [{ methodKey: "card", title: "Test card",
-    features: { captureModes: ["automatic", "manual"] as const, checkoutKinds: ["redirect"] as const, flags: TEST_ALL_METHOD_FLAGS,
+    features: { captureModes: ["automatic", "manual"] as const, checkoutKinds: this.uiPlan ? ["redirect", "provider-ui"] as const : ["redirect"] as const, flags: TEST_ALL_METHOD_FLAGS,
       // Tax on top of the lines is the Provider's only where it sells as Merchant of Record; the merchant's own is stated (`taxes:v1`).
       pricing: testPricingFeatures({ bases: ["final", "net"], tax: ["none", "merchant-of-record"], maxDiscounts: 1, promotionCodes: "alone", collectsCustomerDetails: true,
         merchantOfRecord: { countries: ["CH", "DE"], taxCategories: ["general"], businessTaxIds: ["charge"] } }),
@@ -49,7 +51,8 @@ class FakeProvider implements PhisPaymentProviderV1 {
         status: "awaiting_customer", amount: command.amount, authorizedMinor: "0", capturedMinor: "0", authorizationExpiresAt: null,
         // A fixed-total policy knows its total at once; a line-item policy learns it from the customer's location.
         totals: "lineItems" in command.pricing ? null : { total: command.amount, additions: [], customer: null, presentment: null, instrumentCountry: null },
-        checkout: { kind: "redirect", url: "https://provider.example/checkout#provider-fragment", expiresAt: null }, refunds: [] };
+        checkout: command.checkoutKind === "provider-ui" && this.uiPlan ? structuredClone(this.uiPlan)
+          : { kind: "redirect", url: "https://provider.example/checkout#provider-fragment", expiresAt: null }, refunds: [] };
       this.states.set(command.paymentId, state);
     }
     if (!state) throw new Error("Missing test remote payment");
@@ -127,6 +130,26 @@ describe("durable Payment execution", () => {
     return new PhisPaymentEngine({ pool: await requirePhiTestDatabase(), scope: { siteId: selected.id, siteKey: selected.key, consumerAddonId },
       signal: new AbortController().signal, publicBaseUrl: async () => `https://${selected.key}.invalid`, resolveProvider: async () => remote, merchantAuthorized: async () => merchant });
   }
+  async function uiService(modules: readonly string[]) {
+    return new PhisPaymentEngine({ pool: await requirePhiTestDatabase(), scope: { siteId: site.id, siteKey: site.key, consumerAddonId: CONSUMER },
+      signal: new AbortController().signal, publicBaseUrl: async () => `https://${site.key}.invalid`, resolveProvider: async () => remote, merchantAuthorized: async () => true,
+      activeModuleIds: async () => modules });
+  }
+  it("stores and returns a provider-ui plan for a payment, refused where the Module is not running", async () => {
+    const moduleId = `${providerBinding.addonId}/modules/ui`;
+    remote.uiPlan = { kind: "provider-ui", moduleId, adapterKey: "embedded", parameters: { publishableKey: "pk_test_1", clientSecret: "cs_test_1" }, expiresAt: null };
+    try {
+      const ui = input({ checkoutKind: "provider-ui" as const });
+      const created = await (await uiService([moduleId])).create(ui);
+      expect(created.payment.checkout).toEqual(remote.uiPlan);
+      expect((await (await uiService([moduleId])).get(created.payment.id))?.checkout).toEqual(remote.uiPlan);
+      expect(remote.lastCreate?.checkoutKind).toBe("provider-ui");
+      // The Module is not running on the Site: the plan is refused, nothing is stored as a plan.
+      const refused = await (await uiService([])).create(input({ checkoutKind: "provider-ui" as const }));
+      expect(refused.payment.checkout).toBeNull();
+      expect(refused.payment.status).toBe("created");
+    } finally { remote.uiPlan = null; }
+  });
   function input(overrides = {}) { return { profileKey: "sandbox", reference: randomUUID(), idempotencyKey: randomUUID(), amount: { currency: "CHF", minor: "1990" },
     pricing: { basis: "final", tax: "none" } as PhisPaymentPricing, description: "Test purchase", captureMode: "automatic" as const, methodKey: "card", checkoutKind: "redirect" as const, returnPath: "/return", ...overrides }; }
   const netPricing: PhisPaymentPricing = { basis: "net", tax: "merchant-of-record", promotionCodes: "provider", customer: null,
@@ -547,6 +570,23 @@ describe("durable Payment execution", () => {
         await api.create(input({ customerEmail }));
         expect(remote.lastCreate).not.toHaveProperty("customerEmail");
       }
+    } finally { remote.lastCreate = null; }
+  });
+  it("hands the checkout appearance to the Provider unchanged only where stated, and keeps it in the idempotent request", async () => {
+    const api = await service(); remote.lastCreate = null;
+    try {
+      for (const appearance of [{ backgroundColor: "#fff" }, { buttonColor: "transparent" }, { borderStyle: "square" }, { extra: "#112233" }, 7]) {
+        await expect(api.create(input({ appearance } as never))).rejects.toMatchObject({ code: "invalid_input" });
+      }
+      expect(remote.lastCreate).toBeNull();
+      const appearance = { backgroundColor: "#F3F4F6", buttonColor: "#112233" };
+      const args = input({ appearance });
+      const result = await api.create(args);
+      expect(remote.lastCreate).toMatchObject({ paymentId: result.payment.id, appearance });
+      expect((await api.create(args)).operation.id).toBe(result.operation.id);
+      await expect(api.create({ ...args, appearance: { ...appearance, buttonColor: "#000000" } })).rejects.toMatchObject({ code: "idempotency_conflict" });
+      await api.create(input());
+      expect(remote.lastCreate).not.toHaveProperty("appearance");
     } finally { remote.lastCreate = null; }
   });
   it("records each currency per declared policy beside the others, reads the features from the recording and asks again at most once a minute", async () => {

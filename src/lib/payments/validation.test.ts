@@ -2,7 +2,7 @@ import { describe, expect, it, vi } from "vitest";
 import type { PhisAddonManifestV1 } from "@phis/contracts/addon";
 import { buildPhisPaymentProviderContext } from "./provider.ts";
 import { normalizePhisPaymentTotals, phisPaymentMethodSupports, phisPaymentPricingSelector, phisPaymentReachTakes, phisPaymentReturnUrl, validatePhisPaymentCustomerDetails,
-  validatePhisPaymentCustomerEmail, validatePhisPaymentMoney, validatePhisPaymentPricing, validatePhisPaymentExpiresAt, validatePhisPaymentProfileDraft, validatePhisPaymentProviderProbe } from "./validation.ts";
+  validatePhisPaymentCustomerEmail, validatePhisPaymentAppearance, validatePhisPaymentMoney, validatePhisPaymentPricing, validatePhisPaymentExpiresAt, validatePhisPaymentProfileDraft, validatePhisPaymentProviderProbe, validatePhisPaymentObservation } from "./validation.ts";
 import type { PhisPaymentProfile } from "./types.ts";
 import { TEST_ALL_METHOD_FLAGS, TEST_CURRENCY_FEATURES, TEST_OPEN_REACH } from "../../../test/payment-features.ts";
 
@@ -138,6 +138,17 @@ describe("Payment authority inputs", () => {
     const customer = { country: "CH", postalCode: "8000", region: null, addressSource: "billing", taxIds: [], name: "Ada Muster", line1: "Bahnhofstrasse 1", line2: null, city: "Zürich" };
     expect(validatePhisPaymentPricing({ ...policy, customer }, { currency: "CHF", minor: "3250" })).toEqual({ ...policy, customer });
     expect(() => validatePhisPaymentPricing({ ...policy, customer: { ...customer, country: "ch" } }, { currency: "CHF", minor: "3250" })).toThrow();
+    // A differing shipping address: the main address's keys and limits, kept as given, absent where not stated.
+    const shipping = { country: "DE", postalCode: "10115", region: null, name: "Bob", line1: "Street 2", line2: null, city: "Berlin" };
+    expect(validatePhisPaymentPricing({ ...policy, customer: { ...customer, shipping } }, { currency: "CHF", minor: "3250" })).toEqual({ ...policy, customer: { ...customer, shipping } });
+    expect(validatePhisPaymentPricing({ ...policy, customer: { ...customer, shipping: undefined } }, { currency: "CHF", minor: "3250" })).toEqual({ ...policy, customer });
+    for (const wrong of [{ country: "de" }, { line1: "" }, { city: "x".repeat(101) }, { postalCode: undefined }, { phone: "+41" }, { taxIds: [] }, { addressSource: "billing" }, { line1: 5 }]) {
+      expect(() => validatePhisPaymentPricing({ ...policy, customer: { ...customer, shipping: { ...shipping, ...wrong } } }, { currency: "CHF", minor: "3250" })).toThrow();
+    }
+    expect(() => validatePhisPaymentPricing({ ...policy, customer: { ...customer, shipping: null } }, { currency: "CHF", minor: "3250" })).toThrow();
+    // Neither the tax calculation's customer nor a Provider's report takes one.
+    expect(() => validatePhisPaymentCustomerDetails({ ...customer, shipping })).toThrow();
+    expect(validatePhisPaymentCustomerDetails({ ...customer, shipping }, false)).toEqual(customer);
     // `stated`: the customer is required, no promotion code, and the stated tax names its profile and calculation.
     const taxes = { profileKey: "ch-rates", calculationId: "calc-1", businessTaxIds: "reverse-charge" };
     const stated = { ...policy, tax: "stated", customer, taxes };
@@ -202,6 +213,17 @@ describe("Payment authority inputs", () => {
     expect(validatePhisPaymentCustomerEmail(`${"a".repeat(308)}@example.com`)).toHaveLength(320);
     for (const wrong of ["", "ada", "ada@example", "ada muster@example.ch", " ada@example.ch", "ada@exa\u0000mple.ch", `${"a".repeat(309)}@example.com`, 7, {}]) {
       expect(() => validatePhisPaymentCustomerEmail(wrong)).toThrow();
+    }
+  });
+  it("takes the checkout appearance hint as stated, with only #RRGGBB colours and a known border style", () => {
+    expect(validatePhisPaymentAppearance(undefined)).toBeNull();
+    expect(validatePhisPaymentAppearance(null)).toBeNull();
+    expect(validatePhisPaymentAppearance({ buttonColor: "#0aF3b1" })).toEqual({ buttonColor: "#0aF3b1" });
+    expect(validatePhisPaymentAppearance({ backgroundColor: "#F3F4F6", buttonColor: "#112233", borderStyle: "pill" }))
+      .toEqual({ backgroundColor: "#F3F4F6", buttonColor: "#112233", borderStyle: "pill" });
+    for (const wrong of [{ backgroundColor: "#fff" }, { backgroundColor: "#11223344" }, { buttonColor: "rgba(1,2,3,0.5)" }, { buttonColor: "112233" }, { buttonColor: 7 },
+      { borderStyle: "square" }, { fontFamily: "Inter" }, { buttonColor: "#112233", extra: 1 }, "#112233", [], 7]) {
+      expect(() => validatePhisPaymentAppearance(wrong)).toThrow();
     }
   });
   it("matches a policy against a method's pricing features", () => {
@@ -274,5 +296,46 @@ describe("Payment authority inputs", () => {
     ] as const) {
       expect(() => validatePhisPaymentProfileDraft({ ...draft, observers }, "demo", provider, { [payout.addonId]: manifest as PhisAddonManifestV1 })).toThrow();
     }
+  });
+});
+
+describe("Provider UI checkout plans", () => {
+  const profile = { providerAddonId: "@phis/stripe", merchantIdentity: "acct", mode: "test" } as unknown as PhisPaymentProfile;
+  const payment = { binding: null, merchantIdentity: "acct", record: { mode: "test", amount: { currency: "CHF", minor: "1990" }, capturedMinor: "0", status: "awaiting_customer",
+    pricing: { basis: "final", tax: "none", discounts: 0, promotionCodes: "none" }, totals: null } } as never;
+  const plan = (over: Record<string, unknown> = {}) => ({ kind: "provider-ui", moduleId: "@phis/stripe/modules/stripe", adapterKey: "embedded-checkout",
+    parameters: { publishableKey: "pk_test_1", clientSecret: "cs_test_1" }, expiresAt: null, ...over });
+  const observation = (checkout: unknown, status = "awaiting_customer") => ({ merchantIdentity: "acct", mode: "test", binding: { reference: "cs_1", data: {} },
+    amount: { currency: "CHF", minor: "1990" }, status, authorizedMinor: "0", capturedMinor: "0", authorizationExpiresAt: null, totals: null, checkout, refunds: [] }) as never;
+  const active = ["@phis/stripe/modules/stripe"];
+  const check = (checkout: unknown, kind: "redirect" | "provider-ui" = "provider-ui", modules: readonly string[] = active, status = "awaiting_customer") =>
+    () => validatePhisPaymentObservation(payment, profile, observation(checkout, status), null, { requestedKind: kind, activeModuleIds: modules });
+
+  it("admits a provider-ui plan of the Provider's own installed Module for a payment created for it", () => {
+    expect(check(plan())).not.toThrow();
+  });
+  it("refuses a plan the payment was not created for, in either direction", () => {
+    expect(check(plan(), "redirect")).toThrow();
+    expect(check({ kind: "redirect", url: "https://provider.example/pay", expiresAt: null }, "provider-ui")).toThrow();
+    expect(check({ kind: "redirect", url: "https://provider.example/pay", expiresAt: null }, "redirect")).not.toThrow();
+  });
+  it("refuses a foreign, sibling-prefix, bare or not running Module", () => {
+    for (const moduleId of ["@other/addon/modules/x", "@phis/stripe-x/modules/stripe", "@phis/stripe", "@phis/stripe/"]) {
+      expect(check(plan({ moduleId }), "provider-ui", [moduleId])).toThrow();
+    }
+    expect(check(plan(), "provider-ui", [])).toThrow();
+  });
+  it("refuses a plan on a payment that is not awaiting the customer", () => {
+    expect(check(plan(), "provider-ui", active, "processing")).toThrow();
+  });
+  it("limits the parameters", () => {
+    const many = Object.fromEntries(Array.from({ length: 9 }, (_, i) => [`k${i}`, "v"]));
+    expect(check(plan({ parameters: many }))).toThrow();
+    expect(check(plan({ parameters: { a: "x".repeat(2049) } }))).toThrow();
+    expect(check(plan({ parameters: { a: "x".repeat(2048) } }))).not.toThrow();
+    expect(check(plan({ parameters: { a: "bad\nvalue" } }))).toThrow();
+    expect(check(plan({ parameters: { "bad key": "v" } }))).toThrow();
+    expect(check(plan({ parameters: { a: 1 } }))).toThrow();
+    expect(check(plan({ parameters: null }))).toThrow();
   });
 });

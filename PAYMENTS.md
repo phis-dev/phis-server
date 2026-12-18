@@ -220,10 +220,35 @@ it was stated. A Provider whose page asks for an e-mail address starts from it. 
 observation carries it, the payment does not answer it, and the consumer's own address stays what counts.
 A different `customerEmail` under the same idempotency key is an `idempotency_conflict`.
 
+**Checkout appearance.** `create` takes an optional `appearance` (`backgroundColor`, `buttonColor` as `#RRGGBB`,
+`borderStyle` one of `rounded`, `rectangular`, `pill`), a hint for provider-hosted or embedded checkout UIs.
+Core accepts no other key and no other colour notation (`invalid_input`), keeps it in the operation's request
+and command, and sends it as the create command's `appearance` only where it was stated. A Provider may ignore
+it. A different `appearance` under the same idempotency key is an `idempotency_conflict`.
+
 Provider UI plans select a statically installed Module/adapter contribution. Parameters are explicitly
 client-safe, short-lived checkout values; no merchant or webhook secret is permitted. There is no
-remote script, arbitrary HTML or dynamic package import in a plan. The first Provider can implement
-only redirect checkout; provider-ui is available only when its registered client contribution exists.
+remote script, arbitrary HTML or dynamic package import in a plan.
+
+Core admits a `provider-ui` plan in every flow a customer is present in: `create`, `listMethods`,
+`createSubscription` (its first payment), `changeSubscription` (the due's payment), a period's payment on its
+checkout, a payment that stores a method, and `setupMethod`. A charge of a stored method has no customer step
+and no checkout. The Provider answers the plan while the payment is `awaiting_customer`, and only for a payment
+(or set-up) created with `checkoutKind: "provider-ui"` (a redirect asked for answers a redirect, and the
+reverse). Core refuses the observation (`provider_unavailable`), or fails the set-up, unless:
+
+- `moduleId` is the Provider Add-on's package name followed by a path (`@phis/stripe` owns
+  `@phis/stripe/modules/stripe`; not the bare name, not a sibling package sharing the prefix), and the Site
+  runs that Module in a published Area;
+- `adapterKey` is a reference (1-255 characters, no whitespace or control characters);
+- `parameters` has at most 8 entries, each key a reference and each value a non-empty string of at most
+  2048 characters without control characters (a publishable key and a session client secret fit).
+
+The plan is stored in the payment record like a redirect plan (the client secret is kept as the hosted URL
+is) and returned as `payment.checkout` to the owning consumer and to an observer through `get`, `refresh`
+and the `create` answer (a set-up's plan is kept on the stored method's setup record and answered by
+`setupMethod`, again on its replay while pending); it is `null` as soon as the payment is no longer awaiting the customer. The
+`returnUrl` Core hands the Provider is the same one a redirect uses (`phisPaymentReturnUrl`).
 
 ## 5. Payment, capture and refund semantics
 

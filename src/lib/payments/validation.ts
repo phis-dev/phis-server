@@ -5,7 +5,7 @@ import type {
   PhisPaymentMerchantOfRecordFeatures, PhisPaymentPricing, PhisPaymentPricingFeatures, PhisPaymentPricingSelector, PhisPaymentProfileDraft, PhisPaymentProviderObservation,
   PhisPaymentProviderProbe, PhisPaymentProviderStoredMethod, PhisPaymentStoredFeatures, PhisPaymentTotals, PhisPaymentCheckoutExpiryFeatures,
   PhisPaymentCollectionFeatures, PhisPaymentCurrencyFeatures, PhisPaymentDocumentFeatures, PhisPaymentIntervalFeatures, PhisPaymentScheduleFeatures,
-  PhisPaymentDiscount, PhisPaymentLineItem, PhisPaymentMethodReach, PhisPaymentStatedTaxes,
+  PhisPaymentCheckoutAppearance, PhisPaymentDiscount, PhisPaymentLineItem, PhisPaymentMethodReach, PhisPaymentStatedTaxes,
 } from "@phis/contracts/payments";
 import {
   PHIS_PAYMENT_CURRENCY_EXPONENTS, PhisPaymentAdditionFlag, PhisPaymentCurrencyFeatureFlag, PhisPaymentDocumentFeatureFlag, PhisPaymentFeatureFlag,
@@ -169,9 +169,14 @@ export function validatePhisPaymentProfileDraft(
  * `statedTaxes`: under `stated`, the tax Core handed the Provider with `create` or `charge`
  * (`phisPaymentStatedTaxesOf`); the observation's total is checked against it, never against a tax of the
  * Provider's own.
+ *
+ * `checkout`: what the payment was asked for and what the Site runs. A `provider-ui` plan is admitted only for
+ * a payment created with `checkoutKind: "provider-ui"`, and only when `moduleId` is a Module of the Provider
+ * Add-on's own package (`phisPaymentProviderUiModuleOwned`) that the Site runs. Absent, a redirect is the only plan.
  */
 export function validatePhisPaymentObservation(payment: PhisStoredPayment, profile: PhisPaymentProfile, observation: PhisPaymentProviderObservation,
-  statedTaxes: readonly PhisPaymentAddition[] | null = null): void {
+  statedTaxes: readonly PhisPaymentAddition[] | null = null,
+  checkout: { requestedKind: "redirect" | "provider-ui"; activeModuleIds: readonly string[] } = { requestedKind: "redirect", activeModuleIds: [] }): void {
   const fail = (): never => { throw new PhisPaymentError("provider_unavailable", "Provider returned inconsistent Payment facts."); };
   const previous = payment.record;
   if (!observation || observation.merchantIdentity !== payment.merchantIdentity || observation.merchantIdentity !== profile.merchantIdentity
@@ -198,10 +203,12 @@ export function validatePhisPaymentObservation(payment: PhisStoredPayment, profi
       for (const [key, value] of Object.entries(binding.data)) { requirePhisPaymentReference(key); requirePhisPaymentReference(value); }
     }
     if (observation.checkout) {
-      // Provider UI requires a separately registered client adapter; this delivery admits redirects.
-      if (observation.checkout.kind !== "redirect" || observation.status !== "awaiting_customer") return fail();
-      const url = new URL(observation.checkout.url);
-      if (url.protocol !== "https:" || url.username || url.password || url.href.length > 8192) return fail();
+      // The plan must be the kind the payment was created for; a redirect asked for answers a redirect.
+      if (observation.checkout.kind !== checkout.requestedKind || observation.status !== "awaiting_customer") return fail();
+      if (observation.checkout.kind === "redirect") {
+        const url = new URL(observation.checkout.url);
+        if (url.protocol !== "https:" || url.username || url.password || url.href.length > 8192) return fail();
+      } else if (!validPhisPaymentProviderUiPlan(observation.checkout, profile.providerAddonId, checkout.activeModuleIds)) return fail();
     }
     for (const date of [observation.authorizationExpiresAt, observation.checkout?.expiresAt ?? null]) {
       if (date !== null && (typeof date !== "string" || !Number.isFinite(Date.parse(date)))) return fail();
@@ -224,6 +231,36 @@ export function validatePhisPaymentObservation(payment: PhisStoredPayment, profi
     }
     if (reserved > BigInt(observation.capturedMinor)) return fail();
   } catch { return fail(); }
+}
+
+/** The most parameters a provider-ui plan carries, and the longest value: they go to the browser, so they stay small. */
+export const PHIS_PAYMENT_PROVIDER_UI_MAX_PARAMETERS = 8;
+export const PHIS_PAYMENT_PROVIDER_UI_MAX_VALUE_LENGTH = 2048;
+
+/**
+ * The package rule: a Module belongs to the Provider Add-on when its id is the Add-on's package name followed by a
+ * path (`@phis/stripe` owns `@phis/stripe/modules/stripe`), never the bare name, never a sibling package that merely
+ * shares the prefix (`@phis/stripe-x/...`).
+ */
+export function phisPaymentProviderUiModuleOwned(moduleId: string, providerAddonId: string): boolean {
+  return moduleId.length > providerAddonId.length + 1 && moduleId.startsWith(`${providerAddonId}/`);
+}
+
+export function validPhisPaymentProviderUiPlan(plan: Extract<NonNullable<PhisPaymentProviderObservation["checkout"]>, { kind: "provider-ui" }>,
+  providerAddonId: string, activeModuleIds: readonly string[]): boolean {
+  try {
+    requirePhisPaymentReference(plan.moduleId); requirePhisPaymentReference(plan.adapterKey);
+    if (!phisPaymentProviderUiModuleOwned(plan.moduleId, providerAddonId) || !activeModuleIds.includes(plan.moduleId)) return false;
+    const parameters = plan.parameters;
+    if (!parameters || typeof parameters !== "object" || Array.isArray(parameters)) return false;
+    const entries = Object.entries(parameters);
+    if (entries.length > PHIS_PAYMENT_PROVIDER_UI_MAX_PARAMETERS) return false;
+    for (const [key, value] of entries) {
+      requirePhisPaymentReference(key);
+      if (typeof value !== "string" || value.length < 1 || value.length > PHIS_PAYMENT_PROVIDER_UI_MAX_VALUE_LENGTH || /[\x00-\x1f\x7f]/.test(value)) return false;
+    }
+    return true;
+  } catch { return false; }
 }
 
 const PRICING_BASES = ["final", "net"] as const;
@@ -254,10 +291,17 @@ function requireList(value: unknown, max: number): asserts value is readonly unk
 /**
  * Who a payment is taxed and documented for, the same shape both ways (`PhisPaymentCustomerDetails`): every
  * key is required, `name`, the address lines and `city` as `null` where the stating side does not know them.
+ * No `shipping`: the tax calculation and the Provider's report know the main address only (`exact` refuses the
+ * key, a report's extra keys are dropped like any other).
  */
 export function validatePhisPaymentCustomerDetails(value: unknown, exact = true): PhisPaymentCustomerDetails | null {
-  if (value === null) return null;
-  requireKeys(value, ["country", "postalCode", "region", "addressSource", "taxIds", "name", "line1", "line2", "city"], exact);
+  return parseCustomerDetails(value, exact, false);
+}
+
+/** The keys of one address: the main one and a differing shipping one. */
+const ADDRESS_KEYS = ["country", "postalCode", "region", "name", "line1", "line2", "city"] as const;
+
+function parseAddress(value: Record<string, unknown>): Omit<PhisPaymentCustomerDetails, "taxIds" | "addressSource" | "shipping"> {
   if (typeof value.country !== "string" || !/^[A-Z]{2}$/.test(value.country)) invalid();
   if (value.postalCode !== null) requireText(value.postalCode, 32);
   if (value.region !== null) requireText(value.region, 64);
@@ -265,14 +309,37 @@ export function validatePhisPaymentCustomerDetails(value: unknown, exact = true)
   if (value.line1 !== null) requireText(value.line1, 200);
   if (value.line2 !== null) requireText(value.line2, 200);
   if (value.city !== null) requireText(value.city, 100);
+  return { country: value.country, postalCode: value.postalCode as string | null, region: value.region as string | null,
+    name: value.name as string | null, line1: value.line1 as string | null, line2: value.line2 as string | null, city: value.city as string | null };
+}
+
+/**
+ * `PhisPaymentPricing.customer`: the details above, and an optional `shipping` address that differs from the
+ * main one, validated like it (every address key required, the same limits) and kept only where present.
+ */
+function validatePricingCustomerDetails(value: unknown): PhisPaymentCustomerDetails | null {
+  return parseCustomerDetails(value, true, true);
+}
+
+function parseCustomerDetails(value: unknown, exact: boolean, withShipping: boolean): PhisPaymentCustomerDetails | null {
+  if (value === null) return null;
+  requireKeys(value, [...ADDRESS_KEYS, "addressSource", "taxIds"], false);
+  const present = Object.keys(value);
+  const shippingGiven = withShipping && present.includes("shipping") && value.shipping !== undefined;
+  if (exact && present.some(k => ![...ADDRESS_KEYS, "addressSource", "taxIds", ...(withShipping ? ["shipping"] : [])].includes(k))) invalid();
+  const address = parseAddress(value);
   requireOneOf(value.addressSource, ["billing", "shipping"]);
   requireList(value.taxIds, PHIS_PAYMENT_MAX_TAX_IDS);
   const taxIds = value.taxIds.map(id => {
     requireKeys(id, ["type", "value"], exact); requireText(id.type, 32); requireText(id.value, 64);
     return { type: id.type, value: id.value };
   });
-  return { country: value.country, postalCode: value.postalCode as string | null, region: value.region as string | null, addressSource: value.addressSource, taxIds,
-    name: value.name as string | null, line1: value.line1 as string | null, line2: value.line2 as string | null, city: value.city as string | null };
+  const details: PhisPaymentCustomerDetails = { ...address, addressSource: value.addressSource, taxIds };
+  if (shippingGiven) {
+    requireKeys(value.shipping, [...ADDRESS_KEYS], true);
+    details.shipping = parseAddress(value.shipping);
+  }
+  return details;
 }
 
 /**
@@ -285,6 +352,29 @@ export function validatePhisPaymentCustomerEmail(value: unknown): string | null 
   requireText(value, 320);
   if (!isPhiEmailAddress(value)) invalid();
   return value;
+}
+
+/**
+ * The checkout appearance hint (`PhisPaymentCreateInput.appearance`), normalized: only the given keys, colours
+ * as `#RRGGBB`, `borderStyle` one of three. `null` where none is stated; any other key or shape is `invalid_input`.
+ * Handed to the Provider unchanged, which may ignore it.
+ */
+export function validatePhisPaymentAppearance(value: unknown): PhisPaymentCheckoutAppearance | null {
+  if (value === undefined || value === null) return null;
+  requireKeys(value, [], false);
+  const given = value as Record<string, unknown>;
+  const result: PhisPaymentCheckoutAppearance = {};
+  for (const key of Object.keys(given)) {
+    if (key === "backgroundColor" || key === "buttonColor") {
+      const colour = given[key];
+      if (typeof colour !== "string" || !/^#[0-9A-Fa-f]{6}$/.test(colour)) invalid();
+      result[key] = colour;
+    } else if (key === "borderStyle") {
+      requireOneOf(given[key], ["rounded", "rectangular", "pill"] as const);
+      result.borderStyle = given[key] as PhisPaymentCheckoutAppearance["borderStyle"];
+    } else invalid();
+  }
+  return Object.keys(result).length ? result : null;
 }
 
 /**
@@ -360,7 +450,7 @@ export function validatePhisPaymentPricing(value: unknown, amount: PhisPaymentMo
   requireOneOf(value.basis, PRICING_BASES); requireOneOf(value.tax, PRICING_TAX); requireOneOf(value.promotionCodes, PRICING_PROMOTION_CODES);
   const { lineItems, shipping, discounts, gross, reductions } = validatePhisPaymentLines(value);
   if ((gross - reductions).toString() !== amount.minor) invalid();
-  const customer = validatePhisPaymentCustomerDetails(value.customer);
+  const customer = validatePricingCustomerDetails(value.customer);
   // The reserved reverse-charge discount states a calculation's reduction under `stated` and `final` (Core checks it
   // against the calculation when the payment is made); a policy with no calculation to check it against has none.
   const reverseCharged = discounts.some(discount => discount.reference === PHIS_PAYMENT_REVERSE_CHARGE_DISCOUNT);

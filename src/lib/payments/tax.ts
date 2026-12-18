@@ -1,7 +1,7 @@
 import { isDeepStrictEqual } from "node:util";
 import type { Pool, PoolClient } from "pg";
 import type {
-  PhisPaymentAddition, PhisPaymentMoney, PhisPaymentPricing, PhisPaymentPricingBasis, PhisPaymentStatedTaxes,
+  PhisPaymentAddition, PhisPaymentCustomerDetails, PhisPaymentMoney, PhisPaymentPricing, PhisPaymentPricingBasis, PhisPaymentStatedTaxes,
 } from "@phis/contracts/payments";
 import { PhisTaxCalculationFlag, type PhisTaxCalculation, type PhisTaxProviderV1, type PhisTaxTransaction } from "@phis/contracts/taxes";
 import { PHIS_PAYMENT_REVERSE_CHARGE_DISCOUNT } from "../constants/payments.ts";
@@ -68,7 +68,7 @@ export async function checkPhisStatedCalculation(db: Db, scope: PhisPaymentScope
   const discounts = pricing.discounts.filter(discount => discount !== reverseCharge);
   if (asked.currency !== amount.currency || asked.basis !== pricing.basis || asked.businessTaxIds !== pricing.taxes.businessTaxIds
     || !isDeepStrictEqual(asked.lineItems, pricing.lineItems) || !isDeepStrictEqual(asked.shipping, pricing.shipping)
-    || !isDeepStrictEqual(asked.discounts, discounts) || !isDeepStrictEqual(asked.customer, pricing.customer)) {
+    || !isDeepStrictEqual(asked.discounts, discounts) || !isDeepStrictEqual(asked.customer, withoutShipping(pricing.customer))) {
     throw mismatch("The stated calculation was made for other lines, shipping, discounts, basis, currency, customer or tax id handling.");
   }
   if (stored.record.base.minor !== amount.minor) throw mismatch("amount is not the stated calculation's base.");
@@ -185,4 +185,10 @@ export function phisPaymentTaxRecorder(options: {
       throw new PhisPaymentTaxRefusal(error.code, error.message);
     }
   };
+}
+
+/** The calculation was asked for the main address; a differing shipping address is not part of it. */
+function withoutShipping(customer: PhisPaymentCustomerDetails): PhisPaymentCustomerDetails {
+  const { shipping: _shipping, ...main } = customer;
+  return main;
 }

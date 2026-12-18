@@ -56,14 +56,16 @@ const code = async (work: Promise<unknown>) => {
  */
 class StatedProvider implements PhisPaymentProviderV1 {
   echo = false;
+  /** Offers `provider-ui` and answers a payment or set-up created for it with this plan. */
+  uiPlan: { kind: "provider-ui"; moduleId: string; adapterKey: string; parameters: Record<string, string>; expiresAt: string | null } | null = null;
   states = new Map<string, PhisPaymentProviderObservation>();
   stores = new Map<string, string>();
   commands: Omit<PhisPaymentProviderCommand, "signal">[] = [];
   async probe() {
     const pricing = testPricingFeatures({ bases: ["final", "net"], tax: ["none", "stated"], maxDiscounts: 2, promotionCodes: "none", collectsCustomerDetails: true });
     return { merchantIdentity: "acct_stated", mode: "test" as const, methods: [{ methodKey: "card", title: "Card", features: {
-      captureModes: ["automatic", "manual"] as const, checkoutKinds: ["redirect"] as const, flags: TEST_ALL_METHOD_FLAGS, pricing, currency: TEST_CURRENCY_FEATURES,
-      reach: TEST_OPEN_REACH, stored: { setup: ["with-payment"] as const, chargeResult: "immediate" as const, flags: 0, perPayer: "many" as const, pricing },
+      captureModes: ["automatic", "manual"] as const, checkoutKinds: this.uiPlan ? ["redirect", "provider-ui"] as const : ["redirect"] as const, flags: TEST_ALL_METHOD_FLAGS, pricing, currency: TEST_CURRENCY_FEATURES,
+      reach: TEST_OPEN_REACH, stored: { setup: this.uiPlan ? ["with-payment", "alone"] as const : ["with-payment"] as const, chargeResult: "immediate" as const, flags: 0, perPayer: "many" as const, pricing },
       collection: { automatic: TEST_EVERY_INTERVAL, paymentRequest: TEST_EVERY_INTERVAL, providerManaged: null } } }] };
   }
   private totals(command: { amount: { currency: string; minor: string }; pricing: PhisPaymentPricing; statedTaxes: readonly PhisPaymentAddition[] | null }) {
@@ -85,7 +87,9 @@ class StatedProvider implements PhisPaymentProviderV1 {
       const totals = this.totals(command);
       const state: PhisPaymentProviderObservation = { binding: { reference: `remote-${command.paymentId}`, data: { id: command.paymentId } }, merchantIdentity: "acct_stated",
         mode: "test", status: charged ? "captured" : "awaiting_customer", amount: command.amount, authorizedMinor: "0", capturedMinor: charged ? totals.total.minor : "0",
-        authorizationExpiresAt: null, totals, checkout: charged ? null : { kind: "redirect", url: "https://provider.example/checkout", expiresAt: null }, refunds: [] };
+        authorizationExpiresAt: null, totals, refunds: [],
+        checkout: charged ? null : command.action === "create" && command.checkoutKind === "provider-ui" && this.uiPlan ? structuredClone(this.uiPlan)
+          : { kind: "redirect", url: "https://provider.example/checkout", expiresAt: null } };
       this.states.set(command.paymentId, state);
       if (command.action === "create" && command.store) this.stores.set(command.paymentId, command.store.payerReference);
       return { outcome: "applied", observation: structuredClone(state) };
@@ -94,6 +98,12 @@ class StatedProvider implements PhisPaymentProviderV1 {
     if (command.action === "refund") state.refunds = [...state.refunds, { operationId: command.operationId, minor: command.minor, status: "succeeded",
       binding: { reference: randomUUID(), data: {} }, additions: [{ kind: "tax", minor: "9", label: "Provider's idea", flags: 0, rate: null, jurisdiction: null, collectedBy: "merchant", code: null }] }];
     return { outcome: "applied", observation: structuredClone(state) };
+  }
+  setupKinds: Array<string | undefined> = [];
+  async setupStoredMethod(input: { storedMethodId: string; returnUrl: string; checkoutKind?: string }) {
+    this.setupKinds.push(input.checkoutKind);
+    return { outcome: "applied" as const, binding: { reference: `setup-${input.storedMethodId}`, data: {} },
+      checkout: this.uiPlan ?? { kind: "redirect" as const, url: "https://provider.example/setup", expiresAt: null } };
   }
   customerPays(paymentId: string) {
     const state = this.states.get(paymentId)!;
@@ -140,9 +150,10 @@ describe("payments under stated tax", () => {
   const service = new FakeTaxService();
   const signal = new AbortController().signal;
 
+  let activeModules: readonly string[] = [];
   const payments = (consumerAddonId = SHOP) => new PhisPaymentEngine({ pool, scope: { siteId: site.id, siteKey: site.key, consumerAddonId }, signal,
     publicBaseUrl: async () => `https://${site.key}.invalid`, resolveProvider: async () => remote, merchantAuthorized: async () => true,
-    resolveTaxProvider: async () => service });
+    resolveTaxProvider: async () => service, activeModuleIds: async () => activeModules });
   const taxes = (consumerAddonId = SHOP) => new PhisTaxEngine({ pool, scope: { siteId: site.id, siteKey: site.key, consumerAddonId }, signal,
     resolveProvider: async () => service, merchantAuthorized: async () => true });
   const collect = () => collectPhisPaymentRecords({ pool, signal, resolveProvider: async () => remote,
@@ -464,6 +475,46 @@ describe("payments under stated tax", () => {
       await api.refresh(created.payment!.payment.id);
       return { api, id: created.subscription.id, subscription: (await api.getSubscription(created.subscription.id))! };
     }
+    it("opens a subscription, a plan change and a set-up on the Provider's UI, and refuses a plan of a Module the Site does not run", async () => {
+      const moduleId = `${providerBinding.addonId}/modules/ui`;
+      const plan = { kind: "provider-ui" as const, moduleId, adapterKey: "embedded", parameters: { publishableKey: "pk_test_1", clientSecret: "cs_1" }, expiresAt: null };
+      remote.uiPlan = plan; activeModules = [moduleId];
+      try {
+        const first = await calculate({ basis: "final", lineItems: [PLAN], shipping: null, discounts: [] });
+        const api = payments();
+        const agreement = { profileKey: "sandbox", reference: `sub-${randomUUID()}`, idempotencyKey: randomUUID(), payerReference: `payer-${randomUUID()}`,
+          interval: { unit: "month" as const, count: 1 }, recurring: recurring(), first: { amount: first.base, description: "Plan, first month",
+            pricing: { ...stated(first), lineItems: [PLAN], shipping: null, discounts: [] } as PhisPaymentPricing },
+          collection: { mode: "automatic" as const, dunning: { retryAfterDays: [3] } }, graceDays: 10, methodKey: "card", checkoutKind: "provider-ui" as const, returnPath: "/return" };
+        const created = await api.createSubscription(agreement);
+        expect(created.payment!.payment.checkout).toEqual(plan);
+        // The plan change's payment is a payment with the same rule.
+        remote.customerPays(created.payment!.payment.id); await api.refresh(created.payment!.payment.id);
+        const upgrade = { ...recurring(), amount: { currency: "CHF", minor: "5400" }, pricing: { ...recurring().pricing, lineItems: [{ ...PLAN, unitMinor: "5400" }] } as PhisPaymentPricing };
+        const quoted = await api.previewSubscriptionChange({ subscriptionId: created.subscription.id, recurring: upgrade, timing: "now" });
+        const made = await api.changeSubscription({ subscriptionId: created.subscription.id, reference: "up", idempotencyKey: randomUUID(), recurring: upgrade, timing: "now",
+          expectedDue: quoted.due, checkout: { methodKey: "card", checkoutKind: "provider-ui", returnPath: "/return" } });
+        expect(made.payment!.payment.checkout).toEqual(plan);
+        // A set-up alone: stored on the method's setup record, answered, and replayed while pending.
+        const setup = { profileKey: "sandbox", idempotencyKey: randomUUID(), payerReference: `payer-${randomUUID()}`, amount: { currency: "CHF", minor: "100" }, methodKey: "card",
+          checkoutKind: "provider-ui" as const, returnPath: "/return" };
+        const opened = await api.setupMethod(setup);
+        expect(opened.checkout).toEqual(plan);
+        expect((await api.setupMethod(setup)).checkout).toEqual(plan);
+        // The kind the consumer asked for reaches the Provider (the replay never does).
+        expect(remote.setupKinds).toEqual(["provider-ui"]);
+        // The Module is not running: no plan is stored, the set-up fails and a payment stays without a page.
+        activeModules = [];
+        await expect(api.setupMethod({ ...setup, idempotencyKey: randomUUID(), payerReference: `payer-${randomUUID()}` })).rejects.toMatchObject({ code: "provider_unavailable" });
+        const again = await calculate({ basis: "final", lineItems: [PLAN], shipping: null, discounts: [] });
+        const refused = await api.createSubscription({ ...agreement, reference: `sub-${randomUUID()}`, idempotencyKey: randomUUID(), payerReference: `payer-${randomUUID()}`,
+          first: { amount: again.base, description: "Plan, first month", pricing: { ...stated(again), lineItems: [PLAN], shipping: null, discounts: [] } as PhisPaymentPricing } });
+        expect(refused.payment!.payment.checkout).toBeNull();
+        // A redirect asked for must answer a redirect, a plan asked for must answer a plan.
+        activeModules = [moduleId];
+        await expect(api.setupMethod({ ...setup, idempotencyKey: randomUUID(), payerReference: `payer-${randomUUID()}`, checkoutKind: "redirect" })).rejects.toMatchObject({ code: "provider_unavailable" });
+      } finally { remote.uiPlan = null; activeModules = []; }
+    });
     const read = async (api: PhisPaymentEngine, id: string) => (await api.getSubscription(id)) as PhisPaymentSubscription;
 
     it("calculates each period at its start before the stored method is charged, and records it at capture", async () => {
