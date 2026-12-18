@@ -431,6 +431,8 @@ describe("billing:v1 documents Core renders through the Site's billing renderer"
 
     it("waits two attempts for a provider that failed, then prints the declared words rather than wait any longer", async () => {
       provider.answer = failing;
+      // The Site's translation provider is asked only for a locale the Site offers; Italian is offered here.
+      await offer(["en", "de-CH", "fr", "it"]);
       const renderer = fakeRenderer();
       const invoice = await issue({ content: { ...issueInput().content, locale: "it" } });
       const pool = await requirePhiTestDatabase();
@@ -444,6 +446,7 @@ describe("billing:v1 documents Core renders through the Site's billing renderer"
       expect(renderer.calls[0]!.texts["title.invoice"]).toBe("Invoice");
       expect((await read(invoice.id)).record.rendering).toMatchObject({ state: "rendered", attempts: 3 });
       provider.answer = null;
+      await offer(["en", "de-CH", "fr"]);
     });
 
     it("translates a qualified word in its own context: the same English word, another translation per jurisdiction", async () => {

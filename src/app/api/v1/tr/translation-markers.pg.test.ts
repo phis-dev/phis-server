@@ -97,6 +97,7 @@ describe("translation change markers through /api/v1/tr and /api/v1/site", () =>
     // The endpoints resolve only an active Site; the harness creates them inactive.
     const pool = await requirePhiTestDatabase();
     await pool.query("UPDATE phis.sites SET flags = flags | $2 WHERE id = $1", [site.id, SITE_FLAG_ACTIVE]);
+    await pool.query("UPDATE phis.sites SET available_locales = ARRAY['en','de'] WHERE id = $1", [site.id]);
     /*
      * Speaks DeepL on the wire and plain arrays to the tests.
      *

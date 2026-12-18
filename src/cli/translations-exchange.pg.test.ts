@@ -24,6 +24,11 @@ afterAll(async () => {
   await closePhiTestPool();
 });
 
+/** The harness Site offers only English; these tests import fr, es and de, which the Site must offer. */
+async function offerLocales(siteId: number): Promise<void> {
+  await getPool().query("UPDATE phis.sites SET available_locales = ARRAY['en','de','fr','es'] WHERE id = $1", [siteId]);
+}
+
 /** A Site's store, so the global catalogue of the development database is never touched. */
 describe("translations through a file, against PostgreSQL", () => {
   let site: PhiTestSite;
@@ -33,6 +38,7 @@ describe("translations through a file, against PostgreSQL", () => {
     await requirePhiTestDatabase();
     await dropPhiTestSites();
     site = await createPhiTestSite("tr-exchange");
+    await offerLocales(site.id);
     await ensureSiteMessageId(site.id, "Save", ctx);
     await ensureSiteMessageId(site.id, "Delete %n files", ctx);
     await ensureSiteMessageId(site.id, "Cancel", ctx);
@@ -109,6 +115,7 @@ describe("translations import --add, against PostgreSQL", () => {
     await dropPhiTestSites();
     await cleanGlobal();
     site = await createPhiTestSite("tr-exchange-add");
+    await offerLocales(site.id);
   });
 
   afterAll(async () => {
@@ -251,6 +258,7 @@ describe("translations import --replace-source, against PostgreSQL", () => {
     await dropPhiTestSites();
     await cleanGlobal();
     site = await createPhiTestSite("tr-exchange-replace");
+    await offerLocales(site.id);
   });
 
   afterAll(async () => {
