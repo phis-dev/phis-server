@@ -1002,15 +1002,20 @@ export class PhisPaymentEngine implements PhisPaymentsCapabilityV1 {
     const first = this.validateTerms(input.first, "first");
     if (recurring.amount.currency !== first.amount.currency) throw new PhisPaymentError("invalid_input");
     const documents = this.validateDocumentOwner(input.documentSubject, input.documentLabel);
+    // Stated to the first payment's checkout only, as for `create`.
+    const customerEmail = validatePhisPaymentCustomerEmail(input.customerEmail);
+    const appearance = validatePhisPaymentAppearance(input.appearance);
     const automatic = collection.mode === "automatic";
     const profile = await this.profile(input.profileKey, "subscription-create");
     const request = { profileKey: input.profileKey, reference: input.reference, payerReference: input.payerReference, interval, recurring, first, collection, graceDays,
       methodKey: input.methodKey, checkoutKind: input.checkoutKind, returnPath: input.returnPath,
+      ...(customerEmail ? { customerEmail } : {}), ...(appearance ? { appearance } : {}),
       ...(documents.subject !== null ? { documentSubject: documents.subject } : {}), ...(documents.label !== null ? { documentLabel: documents.label } : {}) };
     const firstPayment = (id: string) => this.createPayment({ profileKey: input.profileKey, reference: `${input.reference}#0`, idempotencyKey: `subscription:${id}:first`,
       amount: first.amount, pricing: first.pricing, description: first.description, captureMode: "automatic", methodKey: input.methodKey,
       checkoutKind: input.checkoutKind, returnPath: input.returnPath, store: automatic ? { payerReference: input.payerReference } : null,
-      documentSubject: documents.subject, documentLabel: documents.label }, { subscriptionId: id, periodIndex: 0 });
+      documentSubject: documents.subject, documentLabel: documents.label,
+      ...(customerEmail ? { customerEmail } : {}), ...(appearance ? { appearance } : {}) }, { subscriptionId: id, periodIndex: 0 });
 
     const previous = await withPoolTransaction(this.pool, db => findPhisPaymentSubscriptionIdempotency(db, this.scope, input.idempotencyKey));
     if (previous) {

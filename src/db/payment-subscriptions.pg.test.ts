@@ -139,6 +139,19 @@ describe("subscriptions on Core's own schedule", () => {
     expect(await api.listSubscriptionPeriods(ended.id)).toEqual([]);
   });
 
+  it("passes the buyer's e-mail address and the page's colours to its first payment, held to the same request on a retry", async () => {
+    const api = await service();
+    const input = { ...agreement(), customerEmail: "buyer@example.test", appearance: { backgroundColor: "#ffffff", borderStyle: "rounded" as const } };
+
+    const created = await api.createSubscription(input);
+    expect(created.payment!.payment.status).toBe("awaiting_customer");
+    // The same key with the same hints is the same subscription; other hints are another request under it.
+    expect((await api.createSubscription(input)).subscription.id).toBe(created.subscription.id);
+    await expect(api.createSubscription({ ...input, customerEmail: "other@example.test" })).rejects.toMatchObject({ code: "idempotency_conflict" });
+    await expect(api.createSubscription(agreement({ customerEmail: "not an address" }))).rejects.toMatchObject({ code: "invalid_input" });
+    await expect(api.createSubscription(agreement({ appearance: { backgroundColor: "white" } }))).rejects.toMatchObject({ code: "invalid_input" });
+  });
+
   it("is the same subscription for the same key, and refuses a second one under a live reference", async () => {
     const api = await service();
     const input = agreement();
