@@ -167,6 +167,9 @@ export async function createRegistrationIntent(
     await client.query(
       `UPDATE phis.registration_intents
        SET status = $3,
+           password_ciphertext = NULL,
+           password_iv = NULL,
+           password_auth_tag = NULL,
            updated_at = NOW()
        WHERE site_id = $1
          AND email = $2
@@ -290,6 +293,9 @@ export async function markRegistrationIntentExpired(id: number) {
   await pool.query(
     `UPDATE phis.registration_intents
      SET status = $2,
+         password_ciphertext = NULL,
+         password_iv = NULL,
+         password_auth_tag = NULL,
          updated_at = NOW()
      WHERE id = $1
        AND status = $3`,
@@ -337,6 +343,9 @@ export async function consumeRegistrationIntent(id: number, userId: number) {
          last_name = NULL,
          company_name = NULL,
          email = NULL,
+         password_ciphertext = NULL,
+         password_iv = NULL,
+         password_auth_tag = NULL,
          updated_at = NOW()
      WHERE id = $1`,
     [id, userId, REGISTRATION_INTENT_STATUS_CONSUMED],

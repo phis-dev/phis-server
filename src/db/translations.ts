@@ -527,7 +527,7 @@ export type ResolvedSiteMessageField = {
   value: string;
 };
 
-export async function getResolvedSiteMessageFields(msgIds: number[], locale: string) {
+export async function getResolvedSiteMessageFields(siteId: number, msgIds: number[], locale: string) {
   const uniqueMsgIds = Array.from(new Set(msgIds.filter((msgId) => Number.isInteger(msgId) && msgId > 0)));
   if (uniqueMsgIds.length === 0) {
     return new Map<number, ResolvedSiteMessageField>();
@@ -544,8 +544,9 @@ export async function getResolvedSiteMessageFields(msgIds: number[], locale: str
      LEFT JOIN phis.tr_site_lang lang
        ON lang.msg_id = msg.id
       AND lang.locale = $2
-     WHERE msg.id = ANY($1::int[])`,
-    [uniqueMsgIds, locale],
+     WHERE msg.id = ANY($1::int[])
+       AND msg.site_id = $3`,
+    [uniqueMsgIds, locale, siteId],
   );
   // Read in the source language too: a field shows its message whether or not it has a translation.
   notePhiTranslationUse("site", rows.map((row) => row.id));

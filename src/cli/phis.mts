@@ -175,7 +175,11 @@ import {
   recountPhisAddonStorage,
   removePhisAddonStorage,
 } from "./storage-purge.mts";
-import { sweepPhisAddonAssets } from "../db/server-addon-asset-sweep.mts";
+import {
+  forgetPhisSweptObjects,
+  readPhisSweptStorageProfile,
+  sweepPhisAddonAssets,
+} from "../db/server-addon-asset-sweep.mts";
 import { PHI_MAINTENANCE_TASKS, runPhiMaintenance } from "./maintain.mts";
 import {
   readPhisPaymentProviderRegistrations, recoverPhisPayments, reprobeUpgradedPhisPaymentProviders, runPhisPaymentProfileCommand,
@@ -1072,7 +1076,7 @@ async function validateConfig(json: boolean) {
     return;
   }
 
-  console.log("phis config is valid.");
+  console.log("PhiS config is valid.");
 }
 
 function getRuntimeSuperUsers() {
@@ -2929,9 +2933,9 @@ async function runStageRemoveCommand(flags: FlagMap, json: boolean) {
     if (proxyPlan) {
       if (proxyPlan.enabled) console.log(`  disable ${proxyPlan.record.enabledPath}`);
       console.log(proxyPlan.fileState === "changed"
-        ? `  keep ${proxyPlan.record.path}, changed since phis wrote it`
+        ? `  keep ${proxyPlan.record.path}, changed since PhiS wrote it`
         : proxyPlan.fileState === "unchanged" ? `  remove ${proxyPlan.record.path}` : `  ${proxyPlan.record.path} is gone already`);
-      if (proxyPlan.modules.length) console.log(`  switch off ${proxyPlan.modules.join(" ")}, which phis switched on`);
+      if (proxyPlan.modules.length) console.log(`  switch off ${proxyPlan.modules.join(" ")}, which PhiS switched on`);
       if (proxyPlan.acmeWebroot) console.log(`  remove ${proxyPlan.acmeWebroot}`);
       if (proxyPlan.certificate) {
         console.log(flags.get("keep-certificate") === true
@@ -2994,7 +2998,7 @@ function printStageLeftovers(
     }
   }
   if (leftovers.files.length || leftovers.certificates.length) {
-    console.log("Found, not made by phis, and left in place -- remove them if they were this stage's:");
+    console.log("Found, not made by PhiS, and left in place -- remove them if they were this stage's:");
     for (const file of leftovers.files) console.log(`  ${file}`);
     for (const certificate of leftovers.certificates) console.log(`  certificate ${certificate} (certbot delete --cert-name ${certificate})`);
   }
@@ -3002,8 +3006,8 @@ function printStageLeftovers(
     console.log(`Other stages on this host: ${otherStages.join(", ")}.`);
   } else {
     console.log(process.platform === "win32"
-      ? "No stage is left on this host. To remove phis entirely, uninstall it in the Windows settings."
-      : "No stage is left on this host. To remove phis entirely: apt purge phis, then deluser phis and delgroup phis.");
+      ? "No stage is left on this host. To remove PhiS entirely, uninstall it in the Windows settings."
+      : "No stage is left on this host. To remove PhiS entirely: apt purge phis, then deluser phis and delgroup phis.");
   }
 }
 
@@ -4076,14 +4080,14 @@ function enforceInstanceVersion(root: string) {
 
   if (check.status === "behind") {
     throw new Error(
-      `This phis is ${packageJson.version}, but ${root} was last operated by ${check.rootVersion}. ` +
-        `Use the phis that belongs to this root, or set ${SKIP_VERSION_CHECK_ENV}=1 to override.`,
+      `This PhiS is ${packageJson.version}, but ${root} was last operated by ${check.rootVersion}. ` +
+        `Use the PhiS that belongs to this root, or set ${SKIP_VERSION_CHECK_ENV}=1 to override.`,
     );
   }
 
   if (check.status === "ahead") {
     console.error(
-      `Note: ${root} was last operated by phis ${check.rootVersion}, this is ${packageJson.version}.`,
+      `Note: ${root} was last operated by PhiS ${check.rootVersion}, this is ${packageJson.version}.`,
     );
   }
 
@@ -4257,7 +4261,7 @@ async function main() {
       return;
     }
     if (process.platform === "win32" && kind !== "caddy") {
-      throw new Error(`On Windows phis writes Caddy alone (phis proxy config caddy). Without --write the file is printed instead.`);
+      throw new Error(`On Windows PhiS writes Caddy alone (phis proxy config caddy). Without --write the file is printed instead.`);
     }
     if (!isPhiProxyInstalled(kind)) {
       throw new Error(`${kind} is not installed on this host; without --write the file is printed instead.`);
@@ -4283,8 +4287,8 @@ async function main() {
     const kind = detectPhiProxyKind(getOptionalFlag(flags, "proxy") ?? null);
     if (!kind || !isPhiProxyInstalled(kind)) {
       throw new Error(process.platform === "win32"
-        ? "Caddy is not installed here (winget install CaddyServer.Caddy); phis proxy tls needs it in front of phis."
-        : "None of Apache, nginx and Caddy is installed here; phis proxy tls needs the one in front of phis.");
+        ? "Caddy is not installed here (winget install CaddyServer.Caddy); phis proxy tls needs it in front of PhiS."
+        : "None of Apache, nginx and Caddy is installed here; phis proxy tls needs the one in front of PhiS.");
     }
     const domain = assertPhiProxyDomain(getRequiredFlag(flags, "domain"));
     const ports = readPhiStagePorts(configRoot);
@@ -6048,6 +6052,7 @@ async function main() {
     };
 
     let swept: Awaited<ReturnType<typeof sweepPhisAddonAssets>> | null = null;
+    let pendingObjects = 0;
     if (flags.get("sweep") === true) {
       /*
        * Two kinds of leftover, both because the cascade only runs one way: Media Assets in the Add-on's
@@ -6058,14 +6063,26 @@ async function main() {
       swept = await sweepPhisAddonAssets(getPool(), {
         addonId, siteId: site.id, siteKey: site.key,
       });
-      if (swept.storageKeys.length > 0) {
-        // The rows are already gone, so a store that refuses now leaves objects nobody names -- which
-        // is exactly what the next sweep looks for. Reported rather than fatal for that reason.
-        const store = await requireStore(addonId, site);
-        for (const key of swept.storageKeys) {
-          await store.adapter.deleteObject(key).catch(() => {});
+      // Each object lies under its Asset's own Profile. What this process cannot reach (the built-in
+      // store, a refusing Provider) keeps its note, and the server removes it.
+      const removed: string[] = [];
+      for (const object of swept.objects) {
+        try {
+          const profile = await readPhisSweptStorageProfile(getPool(), site.id, object.storageProfileId);
+          if (!profile) continue;
+          const adapter = await resolvePhiStorageObjectAdapter(
+            configRoot, profile.providerId, profile.config, profile.secretReference,
+            (reference) => readPhisSecretWithDb(getPool(), reference, requireSecretKeyring()),
+          );
+          if (!adapter) continue;
+          await adapter.deleteObject(object.storageKey);
+          removed.push(object.id);
+        } catch {
+          // The note stands.
         }
       }
+      await forgetPhisSweptObjects(getPool(), removed);
+      pendingObjects = swept.objects.length - removed.length;
     }
 
     let recounted: { bytes: number; objects: number } | null = null;
@@ -6099,6 +6116,9 @@ async function main() {
           `Swept ${swept.orphaned} file(s) nobody named and ${swept.expired} expired ` +
           `reservation(s), giving back ${swept.bytesReleased} bytes.`,
         );
+        if (pendingObjects > 0) {
+          console.log(`${pendingObjects} object(s) stay noted for the server to remove.`);
+        }
       }
       console.log(
         `${addonId} on ${site.key}: ` +

@@ -6,7 +6,7 @@ import { guardApiV1 } from "@/lib/api-v1-guard";
 import { toPhiRecord } from "@/lib/helpers/record";
 import { logRuntimeEvent } from "@/lib/log";
 import { resolveWorkflowMethodKeys } from "@/lib/site-auth/assurance";
-import { checkAuthAttemptLimit, tooManyAttemptsResponse } from "@/lib/site-auth/attempt-limit";
+import { checkSecondFactorAttemptLimit, tooManyAttemptsResponse } from "@/lib/site-auth/attempt-limit";
 import { PHI_AUTH_SESSION_STATES } from "@/lib/site-auth/contracts";
 import {
   PASSKEY_METHOD_DISABLED_RESPONSE,
@@ -40,8 +40,8 @@ export async function POST(request: NextRequest) {
   if (!session || session.authState !== PHI_AUTH_SESSION_STATES.factorChallengeRequired) {
     return NextResponse.json({ error: "Factor challenge required." }, { status: 409 });
   }
-  // The same budget as a code: one per session, whichever method is tried.
-  const retryAfter = await checkAuthAttemptLimit(request, [`verify:${session.id}`]);
+  // The same budget as a code, whichever method is tried.
+  const retryAfter = await checkSecondFactorAttemptLimit(request, session);
   if (retryAfter !== null) {
     return tooManyAttemptsResponse(retryAfter);
   }

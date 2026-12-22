@@ -95,6 +95,17 @@ const PERIOD_TAX_REFUSALS: readonly PhisTaxErrorCode[] = ["no_rate", "location_i
  * which is lower than asked only by a reverse charge under `final` (`PHIS_PAYMENT_REVERSE_CHARGE_DISCOUNT`).
  */
 type PeriodTax = { pricing: PhisPaymentPricing; amount: PhisPaymentMoney; calculation: PhisTaxCalculation } | { refused: string };
+
+/**
+ * What an open period is charged by: the pricing it was opened with, so that its lines add up to its amount.
+ * Terms that leave the amount as it is reach it (a corrected tax category or address), and under `stated` the
+ * customer and tax profile always do: that is how a refused tax is lifted.
+ */
+function openPeriodPricing(period: PhisStoredPaymentSubscriptionPeriod, recurring: PhisPaymentSubscriptionTerms): PhisPaymentPricing {
+  const current = recurring.pricing, opened = period.pricing;
+  if (!opened || isDeepStrictEqual(recurring.amount, period.record.amount)) return current;
+  return opened.tax === "stated" && current.tax === "stated" ? { ...opened, customer: current.customer, taxes: current.taxes } : opened;
+}
 type Options = {
   pool: Pool;
   scope: PhisPaymentScope;
@@ -478,7 +489,7 @@ export class PhisPaymentEngine implements PhisPaymentsCapabilityV1 {
 
   /**
    * What every period from the next one on costs. The agreement changes and nothing else does: a period
-   * already created keeps the amount it was created with, and nothing is prorated or refunded. Under
+   * already created keeps the amount and pricing it was created with (`openPeriodPricing`), and nothing is prorated or refunded. Under
    * `stated` it is also how the customer's address or tax id changes, and it lifts `TaxRefused` -- even with
    * the same terms, after the operator added the missing rate -- so the open period is calculated again.
    */
@@ -1252,7 +1263,7 @@ export class PhisPaymentEngine implements PhisPaymentsCapabilityV1 {
     if ((record.status !== "past_due" && !requested) || !period || period.record.status !== "open") throw new PhisPaymentError("invalid_state");
     if (Date.now() >= Date.parse(period.record.graceEndsAt)) throw new PhisPaymentError("invalid_state");
     const automatic = record.collection.mode === "automatic";
-    let pricing = record.recurring.pricing;
+    let pricing = openPeriodPricing(period, record.recurring);
     let amount = period.record.amount;
     if (pricing.tax === "stated") {
       // Core calculates the period when the customer comes to pay it, with its start as tax date.
@@ -1477,7 +1488,7 @@ export class PhisPaymentEngine implements PhisPaymentsCapabilityV1 {
           const applied = await this.applyScheduledChange(db, subscription, boundary, index);
           const period = await ensurePhisPaymentSubscriptionPeriod(db, { subscriptionId: record.id, index, startsAt: boundary,
             endsAt: this.periodEnd(subscription, index), amount: record.recurring.amount, status: "open", paidAt: null, paymentIds: [], documentId: null, requestedAt: null,
-            graceEndsAt: addPhisPaymentDays(new Date(boundary), record.graceDays).toISOString(), changeId: applied?.id ?? null, endedEarlyAt: null });
+            graceEndsAt: addPhisPaymentDays(new Date(boundary), record.graceDays).toISOString(), changeId: applied?.id ?? null, endedEarlyAt: null }, record.recurring.pricing);
           if (voided || applied) await say(null, { changeId: applied?.id ?? voided });
           return { subscription, period, index };
         }
@@ -1490,7 +1501,7 @@ export class PhisPaymentEngine implements PhisPaymentsCapabilityV1 {
           const applied = await this.applyScheduledChange(db, subscription, boundary, index);
           const period = await ensurePhisPaymentSubscriptionPeriod(db, { subscriptionId: record.id, index, startsAt: boundary,
             endsAt: this.periodEnd(subscription, index), amount: record.recurring.amount, status: "open", paidAt: null, paymentIds: [], documentId: null, requestedAt: now.toISOString(),
-            graceEndsAt: addPhisPaymentDays(new Date(boundary), record.graceDays).toISOString(), changeId: applied?.id ?? null, endedEarlyAt: null });
+            graceEndsAt: addPhisPaymentDays(new Date(boundary), record.graceDays).toISOString(), changeId: applied?.id ?? null, endedEarlyAt: null }, record.recurring.pricing);
           period.moments |= PHIS_PAYMENT_PERIOD_MOMENT_FLAG.requested;
           record.flags |= PhisPaymentSubscriptionFlag.CustomerActionRequired;
           record.nextChargeAt = this.nextMoment(record, period);
@@ -1556,7 +1567,7 @@ export class PhisPaymentEngine implements PhisPaymentsCapabilityV1 {
     });
     try {
       if (!record.storedMethodId) throw new PhisPaymentError("stored_method_unavailable");
-      let pricing = record.recurring.pricing;
+      let pricing = openPeriodPricing(period, record.recurring);
       let amount = period.record.amount;
       if (pricing.tax === "stated") {
         // Before a stored method is charged under `stated`, Core calculates the period, with its start as tax date.
@@ -2252,7 +2263,8 @@ export class PhisPaymentEngine implements PhisPaymentsCapabilityV1 {
         if (result.outcome === "unknown" && claimed.binding) result = { outcome: "pending", observation: await provider.observe({ binding: claimed.binding, signal: this.signal() }) };
       } else if (claimed.binding) result = { outcome: "applied", observation: await provider.observe({ binding: claimed.binding, signal: this.signal() }) };
       else throw new PhisPaymentError("reconciliation_required");
-      if (result.outcome === "unknown" || result.outcome === "rejected") throw new PhisPaymentError("provider_unavailable");
+      // A recovery's `rejected` is a confirmed refusal of the command; `apply` ends the operation with it.
+      if (result.outcome === "unknown") throw new PhisPaymentError("provider_unavailable");
     } catch (error) {
       if (!(error instanceof PhisPaymentError)) this.providerFailed("reconcile", error, { profileKey: profile.key, paymentId: claimed.record.id, operationId });
       await this.apply(claimed, profile, { outcome: "unknown" }, operationId);

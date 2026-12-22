@@ -1,4 +1,4 @@
-# Installing phis
+# Installing PhiS
 
 This walkthrough takes a fresh Linux host to a running `@phis/server` with one Site, in order. Every
 command is described in [CLI.md](./CLI.md); the configuration keys are listed in
@@ -8,7 +8,7 @@ The examples use:
 
 | Placeholder | Example |
 | --- | --- |
-| phis root (stage) | `/srv/phis/stages/prod` |
+| PhiS root (stage) | `/srv/phis/stages/prod` |
 | server address | `http://127.0.0.1:5301` (the Debian package's port; use yours) |
 | Site key | `acme` |
 | Site source path | `/srv/phis/sites/acme` |
@@ -46,7 +46,7 @@ reach `/setup` ([the setup pages](#alternative-the-setup-pages)).
 The sections below are the same installation step by step, and what a host without the package follows.
 
 1. [Prerequisites](#1-prerequisites)
-2. [Install the server and configure the phis root](#2-install-the-server-and-configure-the-phis-root)
+2. [Install the server and configure the PhiS root](#2-install-the-server-and-configure-the-phis-root)
 3. [Create the database schema](#3-create-the-database-schema)
 4. [Start the server and create the first operator](#4-start-the-server-and-create-the-first-operator)
 5. [Create a Site](#5-create-a-site)
@@ -79,7 +79,7 @@ The sections below are the same installation step by step, and what a host witho
 - **PostgreSQL** with the `pg_trgm` extension available (Debian: part of the `postgresql`
   package). `pg_trgm` is a trusted extension, so a role with `CREATE` on the database can install it.
 - A **reverse proxy** (nginx or Apache) for TLS and public host names.
-- A system account the services run as, e.g. `phis`, owning the phis root, the Local media root and
+- A system account the services run as, e.g. `phis`, owning the PhiS root, the Local media root and
   the two Site roots. `phis install` creates the three for the owner of the stage's `config/`.
 - Outbound SMTP relay reachable from the server (`email.smtp.targets`), if the Sites send mail.
 
@@ -110,7 +110,7 @@ CREATE DATABASE phis_prod OWNER phis_prod_user;
 GRANT CREATE ON DATABASE phis_prod TO phis_prod_migrator;
 ```
 
-## 2. Install the server and configure the phis root
+## 2. Install the server and configure the PhiS root
 
 ### From source
 
@@ -193,9 +193,9 @@ PHIS_ROOT=/srv/phis/stages/prod PORT=5301 HOSTNAME=127.0.0.1 \
 ship prebuilt binaries, and hashing and image processing work from the installed tarball as it is. Continue
 with the configuration below.
 
-### The phis root
+### The PhiS root
 
-The phis root is the directory the server and the CLI read `config/` from. The server takes it from
+The PhiS root is the directory the server and the CLI read `config/` from. The server takes it from
 `PHIS_ROOT`, and in production falls back to `/srv/phis/stages/prod`. Create it, owned by the
 service account:
 
@@ -377,7 +377,7 @@ upgrade ([CLI.md](./CLI.md#schema)).
 
 ## 4. Start the server and create the first operator
 
-Start the server with the phis root and a loopback bind:
+Start the server with the PhiS root and a loopback bind:
 
 ```sh
 # from source, in the phis-server checkout
@@ -499,7 +499,7 @@ What `init` writes (scaffold version 3):
 `init`: `reconcile` leaves them as they are.
 
 The versions in `package.json` are none of the scaffold's own. `@phis/ui` is the newest one published in
-the Server's Major.Minor line (phis 0.8.x takes the newest `@phis/ui` 0.8.x; contracts, Server and
+the Server's Major.Minor line (PhiS 0.8.x takes the newest `@phis/ui` 0.8.x; contracts, Server and
 `@phis/ui` share Major.Minor). Everything beside it is what that `@phis/ui` states in
 `package.json#phis.testedWith`, the exact versions it is built and tested with. Both are asked of the npm
 registry with `npm view`, in the Site's directory, so the npm configuration applies (`registry`, scope
@@ -511,7 +511,7 @@ matching UI release with exact tested package versions, then retry. The Server b
 or record UI versions. A Site created by hand from a clone takes its versions from its own `package.json`.
 
 `src/generated/` is ignored by git as well. The projection is what the operator installed, and its
-source is the desired state in the phis root (`config/phis-modules.json`), not the Site's history: a
+source is the desired state in the PhiS root (`config/phis-modules.json`), not the Site's history: a
 fresh clone gets the empty files from `reconcile` and the installed Modules from `phis module sync`. Every other file is canonical and is overwritten by
 `reconcile`. Put Site-specific code in new files, not in canonical ones.
 
@@ -783,7 +783,7 @@ deploy it (step 7) and restart the Site service. Then activate the Module for an
 
 ## 10. Add Add-ons
 
-A server Add-on is one `addon.mjs` artifact, installed once per phis root and activated per Site.
+A server Add-on is one `addon.mjs` artifact, installed once per PhiS root and activated per Site.
 
 ```sh
 phis addon install   --artifact ./dist/addon.mjs

@@ -157,7 +157,7 @@ export function buildPhisAddonRowAuthority(input: {
       return false;
     }
     const scope = await readRowScope(db, manifest, siteId, row.table, row.id);
-    return scope ? mayActOnScopedRow({ siteId, actorUserId, scope, intent: row.intent }) : false;
+    return scope ? mayActOnScopedRow({ siteId, actorUserId, scope, intent: row.intent, db }) : false;
   };
 }
 
@@ -173,6 +173,7 @@ async function mayActOnScopedRow(input: {
   actorUserId: number;
   scope: RowScope;
   intent: PhisRowIntent;
+  db: Pick<PoolClient, "query">;
 }) {
   const { scope } = input;
   if (!scope.ownerScoped && !scope.groupScoped) {
@@ -194,6 +195,8 @@ async function mayActOnScopedRow(input: {
     input.siteId,
     scope.groupId,
     input.actorUserId,
+    undefined,
+    input.db,
   );
   const holds = (level: number) => (flags & level) === level;
   if (!holds(PhiGroupMembershipFlags.Member)) {
@@ -217,11 +220,16 @@ async function mayActOnScopedRow(input: {
  * promises is that Core refuses one the actor is not in. How deep they may then go in what is already
  * there stays the ladder's question.
  */
-async function actorStandsInGroup(siteId: number, groupId: unknown, actorUserId: number | null) {
+async function actorStandsInGroup(
+  siteId: number,
+  groupId: unknown,
+  actorUserId: number | null,
+  db?: Pick<PoolClient, "query">,
+) {
   if (actorUserId == null || !Number.isSafeInteger(groupId) || (groupId as number) <= 0) {
     return false;
   }
-  const flags = await readEffectiveGroupMembershipFlags(siteId, groupId as number, actorUserId);
+  const flags = await readEffectiveGroupMembershipFlags(siteId, groupId as number, actorUserId, undefined, db);
   return (flags & PhiGroupMembershipFlags.Member) === PhiGroupMembershipFlags.Member;
 }
 
@@ -324,18 +332,18 @@ export function buildPhisAddonCapabilities(input: {
    * leaving a capability out of its manifest.
    */
   let subject: Promise<PhisActingSubject> | undefined;
-  const readSubject = () => {
+  const readSubject = (db?: Pick<PoolClient, "query">) => {
     subject ??= actorUserId == null
       ? Promise.resolve<PhisActingSubject>({ authenticated: false, enabled: false, coreRoleFlags: 0, roleClaims: [], levelClaims: [] })
-      : readPhisActingSubject(siteId, actorUserId, phisOwnLadderOf(input.manifest));
+      : readPhisActingSubject(siteId, actorUserId, phisOwnLadderOf(input.manifest), db);
     return subject;
   };
   /** Whether the actor meets a requirement; a job and a verified hook act as the Add-on and meet every one. */
   const meets = input.systemAuthority
     ? () => Promise.resolve(true)
-    : async (requirement: Parameters<typeof meetsPhisLevelRequirement>[1]) =>
-      actorUserId != null && meetsPhisLevelRequirement(await readSubject(), requirement);
-  const levels = buildPhisAddonLevelsCapability({ addonId: input.manifest.addonId, actorUserId, readSubject });
+    : async (requirement: Parameters<typeof meetsPhisLevelRequirement>[1], db?: Pick<PoolClient, "query">) =>
+      actorUserId != null && meetsPhisLevelRequirement(await readSubject(db), requirement);
+  const levels = buildPhisAddonLevelsCapability({ addonId: input.manifest.addonId, actorUserId, readSubject: () => readSubject() });
   /*
    * What a delete does with the row's files, built from the schema rather than from the capability list.
    *
@@ -373,10 +381,10 @@ export function buildPhisAddonCapabilities(input: {
         : ({ table, id, intent, db }) => rowAuthority(db, { table, id: id as number | string, intent }),
       mayUseGroup: input.systemAuthority
         ? () => Promise.resolve(true)
-        : (groupId) => actorStandsInGroup(siteId, groupId, input.actorUserId),
+        : (groupId, db) => actorStandsInGroup(siteId, groupId, input.actorUserId, db),
       meets,
       caller: input.systemAuthority !== true && input.unauthenticated !== true && input.actorUserId != null,
-      resolveOwner: (subject) => findEnabledMemberOfEntitlementSubject(getPool(), siteId, subject),
+      resolveOwner: (subject, db) => findEnabledMemberOfEntitlementSubject(db ?? getPool(), siteId, subject),
       unauthenticated: input.unauthenticated === true && input.systemAuthority !== true,
       rowAssets,
     });

@@ -5,7 +5,7 @@ import { verifyCsrfRequest } from "@/lib/auth";
 import { guardApiV1 } from "@/lib/api-v1-guard";
 import { toPhiRecord } from "@/lib/helpers/record";
 import { logRuntimeEvent } from "@/lib/log";
-import { resolveWorkflowMethodKeys } from "@/lib/site-auth/assurance";
+import { pendingSessionMayEnrollFactor, resolveWorkflowMethodKeys } from "@/lib/site-auth/assurance";
 import { PHI_AUTH_SESSION_STATES, PHI_CORE_AUTH_METHODS } from "@/lib/site-auth/contracts";
 import {
   PASSKEY_METHOD_DISABLED_RESPONSE,
@@ -45,6 +45,9 @@ export async function POST(request: NextRequest) {
     return NextResponse.json({ error: "Authentication required." }, { status: 401 });
   }
   const enrolling = session.authState === PHI_AUTH_SESSION_STATES.factorEnrollmentRequired;
+  if (enrolling && !(await pendingSessionMayEnrollFactor(session))) {
+    return NextResponse.json({ error: "Authentication required." }, { status: 401 });
+  }
   if (enrolling && !(await resolveWorkflowMethodKeys(session)).includes("passkey")) {
     return NextResponse.json(PASSKEY_METHOD_DISABLED_RESPONSE, { status: 403 });
   }

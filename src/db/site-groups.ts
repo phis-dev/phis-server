@@ -434,7 +434,7 @@ export async function readEffectiveGroupFlagsWithDb(
   availableProviderIds?: ReadonlySet<string>,
 ) {
   const { rows } = await db.query<PhiEffectiveGroupMemberRow>(phiEffectiveGroupMemberRowsSql("$1", "$2"), [siteId, userId]);
-  return projectPhiEffectiveGroupClaims(rows, availableProviderIds ?? await readAvailablePhisProviderIds(siteId));
+  return projectPhiEffectiveGroupClaims(rows, availableProviderIds ?? await readAvailablePhisProviderIds(siteId, db));
 }
 
 /** The group claims those rows grant, from providers that are available on the Site. */
@@ -464,12 +464,13 @@ export async function resolveEffectivePhiViewerGroupClaims(
   siteId: number,
   userId: number,
   availableProviderIds?: ReadonlySet<string>,
+  db?: Pick<PoolClient, "query">,
 ) {
-  return readEffectiveGroupFlagsWithDb(getPool(), siteId, userId, availableProviderIds);
+  return readEffectiveGroupFlagsWithDb(db ?? getPool(), siteId, userId, availableProviderIds);
 }
 
-export async function getSiteGroupById(siteId: number, groupId: number) {
-  const { rows } = await getPool().query<SiteGroupRow>(
+export async function getSiteGroupById(siteId: number, groupId: number, db?: Pick<PoolClient, "query">) {
+  const { rows } = await (db ?? getPool()).query<SiteGroupRow>(
     `SELECT id, site_id, provider_id, key, name, kind, flags, retired_at FROM phis.site_groups
      WHERE site_id = $1 AND id = $2`,
     [siteId, groupId],
@@ -493,10 +494,12 @@ export async function readEffectiveGroupMembershipFlags(
    * part of the authorization -- so the same projection is not read a second time in the request.
    */
   knownClaims?: readonly PhiViewerGroupClaim[],
+  /** The client of a transaction the caller holds; asking the pool for a second one could starve it. */
+  db?: Pick<PoolClient, "query">,
 ) {
-  const group = await getSiteGroupById(siteId, groupId);
+  const group = await getSiteGroupById(siteId, groupId, db);
   if (!group) return 0;
-  const claims = knownClaims ?? await resolveEffectivePhiViewerGroupClaims(siteId, userId);
+  const claims = knownClaims ?? await resolveEffectivePhiViewerGroupClaims(siteId, userId, undefined, db);
   return claims.find((claim) => claim.providerId === group.providerId && claim.key === group.key)?.flags ?? 0;
 }
 

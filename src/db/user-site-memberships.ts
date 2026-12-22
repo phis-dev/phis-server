@@ -78,8 +78,8 @@ function mapMembership(row: UserSiteMembershipRecord, roleClaims: PhiViewerRoleC
   };
 }
 
-export async function getUserSiteMembership(userId: number, siteId: number) {
-  const pool = getPool();
+export async function getUserSiteMembership(userId: number, siteId: number, db?: Pick<PoolClient, "query">) {
+  const pool = db ?? getPool();
   const { rows } = await pool.query<UserSiteMembershipRecord>(
     `SELECT id, user_id, site_id, user_site_flags, authorization_revision,
             last_login_at, created_at, updated_at
@@ -95,17 +95,21 @@ export async function getUserSiteMembership(userId: number, siteId: number) {
   return mapMembership(row, await readRoleClaims(pool, userId, siteId));
 }
 
-export async function getEffectiveUserSiteAuthorization(userId: number, siteId: number) {
+export async function getEffectiveUserSiteAuthorization(userId: number, siteId: number, db?: Pick<PoolClient, "query">) {
   // The available providers are read once and handed to both projections, which would otherwise each
   // build the same capability snapshot.
-  const pool = getPool();
-  const [membership, availableProviderIds, teamCoreRoleFlags, ladderRows] = await Promise.all([
-    getUserSiteMembership(userId, siteId),
-    readAvailablePhisProviderIds(siteId),
-    readPhiTeamCoreRoleFlags(pool, siteId, userId),
-    readPhiLadderStandingRows(pool, siteId, userId),
-  ]);
-  const groupClaims = await resolveEffectivePhiViewerGroupClaims(siteId, userId, availableProviderIds);
+  const pool = db ?? getPool();
+  const reads = [
+    () => getUserSiteMembership(userId, siteId, db),
+    () => readAvailablePhisProviderIds(siteId, db),
+    () => readPhiTeamCoreRoleFlags(pool, siteId, userId),
+    () => readPhiLadderStandingRows(pool, siteId, userId),
+  ] as const;
+  // The pool takes these side by side; a transaction's client runs one statement at a time.
+  const [membership, availableProviderIds, teamCoreRoleFlags, ladderRows] = db
+    ? [await reads[0](), await reads[1](), await reads[2](), await reads[3]()]
+    : await Promise.all([reads[0](), reads[1](), reads[2](), reads[3]()]);
+  const groupClaims = await resolveEffectivePhiViewerGroupClaims(siteId, userId, availableProviderIds, db);
   return composeEffectiveUserSiteAuthorization({
     userId,
     siteId,

@@ -3,11 +3,14 @@ import { Pool, type PoolClient } from "pg";
 import { getPhisConfigSync } from "@/lib/config";
 import { withPoolTransaction } from "@/lib/db-transaction";
 
+/** How long a query waits for a free or new connection before it fails instead of hanging the request. */
+const PHI_POOL_CONNECTION_TIMEOUT_MS = 10_000;
+
 function buildPostgresPool(): Pool {
   const connectionString = getPhisConfigSync().database?.uri?.trim() ?? null;
 
   if (connectionString) {
-    return new Pool({ connectionString });
+    return new Pool({ connectionString, connectionTimeoutMillis: PHI_POOL_CONNECTION_TIMEOUT_MS });
   }
 
   throw new Error("Missing database.uri in config/phis-runtime.json");

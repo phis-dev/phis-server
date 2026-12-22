@@ -1,5 +1,6 @@
 import "server-only";
 import { PhisAddonInstallationFlag } from "@phis/contracts/addon";
+import type { PoolClient } from "pg";
 
 import { readPhisAddonCapabilityStates, type PhisAddonCapabilityState } from "@/db/server-addons";
 import {
@@ -87,12 +88,12 @@ export function listPhisSnapshotAddonIds(manifest = getPhisAddonInstalledManifes
     .sort();
 }
 
-export async function buildPhisCapabilitySnapshot(siteId: number) {
+export async function buildPhisCapabilitySnapshot(siteId: number, db?: Pick<PoolClient, "query">) {
   const manifest = getPhisAddonInstalledManifest();
   // One statement for every Add-on the snapshot asks about, rather than two per Add-on.
   return composePhisCapabilitySnapshot(
     manifest,
-    await readPhisAddonCapabilityStates(listPhisSnapshotAddonIds(manifest), siteId),
+    await readPhisAddonCapabilityStates(listPhisSnapshotAddonIds(manifest), siteId, db),
   );
 }
 
@@ -195,8 +196,11 @@ export function composePhisCapabilitySnapshot(
  * Built once by whoever reads a viewer's authorization and handed to the role and the group projection,
  * so a single read does not build the same snapshot twice.
  */
-export async function readAvailablePhisProviderIds(siteId: number): Promise<ReadonlySet<string>> {
-  return availablePhisProviderIdsOf(await buildPhisCapabilitySnapshot(siteId));
+export async function readAvailablePhisProviderIds(
+  siteId: number,
+  db?: Pick<PoolClient, "query">,
+): Promise<ReadonlySet<string>> {
+  return availablePhisProviderIdsOf(await buildPhisCapabilitySnapshot(siteId, db));
 }
 
 export function availablePhisProviderIdsOf(snapshot: { providers: readonly PhisCapabilitySnapshotProvider[] }) {

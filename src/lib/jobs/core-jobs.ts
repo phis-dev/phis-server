@@ -20,6 +20,7 @@ import {
   prunePhisSiteAddresses,
   releaseExpiredPhisUploadSessions,
 } from "@/db/maintenance.mts";
+import { drainPhiDiscardedMediaObjects } from "@/lib/media-asset-delete";
 import { prunePhiJobRuns } from "@/db/job-runs.mts";
 import { purgeUnusedPhisSecretInstancesWithDb } from "@/db/server-secret-instances.mts";
 import { listPhisSecretInstanceListenersOf } from "@/lib/secrets/instances";
@@ -253,7 +254,7 @@ export const PHI_CORE_JOBS: readonly PhiCoreJob[] = Object.freeze([
     schedule: { every: "daily", at: "02:40" },
     summary: "Collects the files of an Add-on that nothing links to any more.",
     async run(signal: AbortSignal) {
-      await collectOrphanedPhisAddonAssets(getPool(), { signal });
+      await collectOrphanedPhisAddonAssets(getPool(), { signal, drain: drainPhiDiscardedMediaObjects });
     },
   },
   {

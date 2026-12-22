@@ -9,17 +9,22 @@ import {
 import { userDisplayNameSql } from "@/db/user-profiles";
 import { getPool, withTransaction } from "@/lib/db";
 import { hasPhiFlag } from "@/lib/helpers/flags";
-import { resolvePhisCmsAreaKey } from "@/lib/constants/cms-areas";
+import { resolvePhisCmsAreaKey, resolvePhisCmsAreaMask } from "@/lib/constants/cms-areas";
 import { PhiCmsAreaRevisionFlags, PhiCmsRevisionFlags } from "@phis/contracts/cms";
 import { normalizeSiteCmsPath } from "@/lib/helpers/cms-path";
 import { requireSiteNavigationScopeKey } from "@/db/site-navigation";
 import { normalizeSiteThemeScopeKey } from "@/db/site-theme";
+import {
+  collectSiteCmsReferences,
+  keepExistingSiteCmsReferenceTargetsWithDb,
+} from "@/db/site-cms-references";
 import {
   deleteSiteRevisionsWithDb,
   getSiteKeyedScopeWithDb,
   getSiteRevisionByIdWithDb,
   insertSiteRevisionWithDb,
   pruneSiteRevisionScopeReferencesWithDb,
+  replaceSiteRevisionReferencesWithDb,
   setSiteRevisionScopePointersWithDb,
   SITE_REVISION_TABLES,
   type SiteRevisionKind,
@@ -726,6 +731,23 @@ export async function restoreSiteRevision(
       await setSiteRevisionScopePointersWithDb(client, table, scope.scopeId, {
         publishedRevisionId: scope.publishedRevisionId,
         workingDraftRevisionId: newRevisionId,
+      });
+      // Indexed here as a save would: the Page, Navigation and Theme publishes do not index.
+      const targetAreaId = input.kind === "theme"
+        ? undefined
+        : input.kind === "navigation"
+          ? resolvePhisCmsAreaMask(requireSiteNavigationScopeKey(input.key).split(":")[0]!)
+          : input.areaMask;
+      await replaceSiteRevisionReferencesWithDb(client, table, {
+        siteId,
+        scopeId: scope.scopeId,
+        revisionId: newRevisionId,
+        // A target deleted since is left out rather than refusing the restore.
+        references: await keepExistingSiteCmsReferenceTargetsWithDb(
+          client,
+          siteId,
+          collectSiteCmsReferences(revision.treeJson, { targetAreaId }),
+        ),
       });
     }
     return {

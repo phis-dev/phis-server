@@ -6,6 +6,7 @@ import { PhisSiteAddressFlags } from "@phis/contracts/users";
 import { PhisMediaSpaceKind } from "../lib/constants/media-space-kinds.ts";
 import { PHI_NOTIFICATION_FLAG_DROPPED, PHI_NOTIFICATION_MAX_ATTEMPTS } from "../lib/constants/notifications.ts";
 import { SUPPORT_TICKET_EVENT_CLOSED } from "../lib/constants/support.ts";
+import type { PhiDiscardedMediaObject } from "./media-discard-assets.mts";
 import { sweepPhisAddonAssets } from "./server-addon-asset-sweep.mts";
 import { supportTicketWindowEndSql, supportTicketWindowPassedSql } from "./support-requester-window.mts";
 
@@ -242,18 +243,18 @@ export async function releaseExpiredPhisUploadSessions(
  * linking its files, and a Media Asset is not the Add-on's to cascade. Nothing is waiting for these
  * either -- they cost space and no request needs them gone.
  *
- * The rows go and the objects are counted, not removed. Reaching a store means building a Provider from
- * an installed Add-on, which is a bucket lifecycle rule for S3 and a deliberate operator command for
- * Local -- `phis addon storage --sweep` is that command, and it names one Add-on on one Site. Rows first
- * is also the order that cannot lose anything: what a failed removal leaves is a file nobody names,
- * which is precisely what the next run looks for.
+ * The rows go and each object is written down in `media_discarded_objects`. Reaching a store means
+ * building a Provider, which this module cannot do: the server's job passes `drain`, and what is not
+ * drained (`phis maintain`, or a store that refused) stays on the list for the next deletion on the Site.
  *
  * Bounded by the number of Add-on Spaces, one pass each; the loop stops between two Spaces when the
  * signal says so.
  */
 export async function collectOrphanedPhisAddonAssets(
   pool: Pool,
-  { dryRun = false, signal }: PhiMaintenanceStepOptions = {},
+  { dryRun = false, signal, drain }: PhiMaintenanceStepOptions & {
+    drain?: (input: { siteId: number; siteKey: string; objects: PhiDiscardedMediaObject[] }) => Promise<unknown>;
+  } = {},
 ): Promise<PhiMaintenanceOutcome> {
   const { rows: spaces } = await pool.query<{
     site_id: number; site_key: string; addon_id: string;
@@ -274,21 +275,23 @@ export async function collectOrphanedPhisAddonAssets(
     };
   }
   let cleared = 0;
-  const keys: string[] = [];
+  let noted = 0;
   for (const space of spaces) {
     if (signal?.aborted) break;
     const result = await sweepPhisAddonAssets(pool, {
       addonId: space.addon_id, siteId: space.site_id, siteKey: space.site_key,
     });
     cleared += result.orphaned;
-    keys.push(...result.storageKeys);
+    noted += result.objects.length;
+    // Also without objects of this pass: the call takes some older notes of the Site along.
+    await drain?.({ siteId: space.site_id, siteKey: space.site_key, objects: result.objects });
   }
   return {
     cleared,
     detail: cleared === 0
       ? `Nothing unreferenced across ${spaces.length} Add-on Space(s).`
       : `${cleared} file(s) across ${spaces.length} Add-on Space(s). ` +
-        `${keys.length} object(s) are now unreferenced; phis addon storage --sweep removes those.`,
+        `${noted} object(s) are noted for the server to remove.`,
   };
 }
 

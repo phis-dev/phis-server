@@ -101,6 +101,26 @@ export async function resolveWorkflowMethodKeys(input: {
 }
 
 /**
+ * Whether a sign-in that waits for its second factor may enroll one now. Its state was fixed at sign-in
+ * and lives as long as the session, so it is asked again: a factor enrolled since then must be answered,
+ * not joined by another.
+ */
+export async function pendingSessionMayEnrollFactor(input: {
+  siteId: number;
+  userId: number;
+  authState: PhiAuthSessionState;
+}) {
+  if (input.authState !== PHI_AUTH_SESSION_STATES.factorEnrollmentRequired) {
+    return false;
+  }
+  const usable = await resolveWorkflowMethodKeys({
+    ...input,
+    authState: PHI_AUTH_SESSION_STATES.factorChallengeRequired,
+  });
+  return usable.length === 0;
+}
+
+/**
  * A grace deadline that has not passed yet: the requirement is announced and not in force. A sign-in
  * without the second factor is complete, and so is a running session -- complete for now and not for
  * good. Neither may record the policy revision it was checked against, or the revisions are equal the

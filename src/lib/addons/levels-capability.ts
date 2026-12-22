@@ -1,5 +1,7 @@
 import "server-only";
 
+import type { PoolClient } from "pg";
+
 import {
   getPhiViewerDuties,
   getPhiViewerLevel,
@@ -41,8 +43,10 @@ export async function readPhisActingSubject(
   siteId: number,
   userId: number,
   ownLadder?: PhiCountingLadder,
+  /** The client of a transaction the caller holds. */
+  db?: Pick<PoolClient, "query">,
 ): Promise<PhisActingSubject> {
-  const role = await getEffectiveUserSiteAuthorization(userId, siteId);
+  const role = await getEffectiveUserSiteAuthorization(userId, siteId, db);
   const subject = phisActingSubjectOf(role);
   if (!ownLadder || !subject.enabled || subject.levelClaims.some((claim) => claim.ladder === ownLadder.ladder)) {
     return subject;

@@ -245,7 +245,8 @@ export function normalizeAuthNextPath(value: unknown, fallback = "/") {
   }
   try {
     const parsed = new URL(normalized, "https://phi.invalid");
-    return parsed.origin === "https://phi.invalid"
+    // Dot segments collapse in the parser, so `/..//host` only now shows as the protocol-relative `//host`.
+    return parsed.origin === "https://phi.invalid" && !parsed.pathname.startsWith("//")
       ? `${parsed.pathname}${parsed.search}${parsed.hash}`
       : fallback;
   } catch {

@@ -1,7 +1,7 @@
 import { randomUUID } from "node:crypto";
 import type { PoolClient } from "pg";
 import { PhisBillingDocumentFlag } from "@phis/contracts/billing";
-import type { PhisPaymentChangedEventFacts, PhisPaymentSubscriptionChange, PhisPaymentSubscriptionPeriod } from "@phis/contracts/payments";
+import type { PhisPaymentChangedEventFacts, PhisPaymentPricing, PhisPaymentSubscriptionChange, PhisPaymentSubscriptionPeriod } from "@phis/contracts/payments";
 import { PhisPaymentSubscriptionFlag } from "@phis/contracts/payments";
 import { PHIS_PAYMENT_LEASE_SECONDS } from "../lib/constants/payments.ts";
 import { announceSubscriptionEntitlements } from "./entitlements.mts";
@@ -36,6 +36,11 @@ export type PhisStoredPaymentSubscriptionPeriod = {
   moments: number;
   /** Under `invoice`, the consumer's idempotency key of the `settlePeriodByDocument` that settled it; `null` otherwise. */
   settlementKey: string | null;
+  /**
+   * The pricing the period is charged by where Core charges it, as the terms stood when it was opened. Kept in
+   * the stored document beside the record, never part of what a consumer reads.
+   */
+  pricing?: PhisPaymentPricing;
 };
 
 /** Also serializes a first create, before there is a row to lock. */
@@ -119,15 +124,18 @@ export async function listPhisPaymentSubscriptionsOnMethod(db: Db, storedMethodI
 }
 
 /** Creates the period where it does not exist yet; the key is what makes it exist once. */
-export async function ensurePhisPaymentSubscriptionPeriod(db: Db, period: PhisPaymentSubscriptionPeriod): Promise<PhisStoredPaymentSubscriptionPeriod> {
+export async function ensurePhisPaymentSubscriptionPeriod(db: Db, period: PhisPaymentSubscriptionPeriod, pricing?: PhisPaymentPricing): Promise<PhisStoredPaymentSubscriptionPeriod> {
   await db.query(`INSERT INTO phis.payment_subscription_periods (subscription_id, period_index, record)
-    VALUES ($1, $2, $3::jsonb) ON CONFLICT (subscription_id, period_index) DO NOTHING`, [period.subscriptionId, period.index, JSON.stringify(period)]);
+    VALUES ($1, $2, $3::jsonb) ON CONFLICT (subscription_id, period_index) DO NOTHING`, [period.subscriptionId, period.index, JSON.stringify({ ...period, pricing })]);
   return (await readPhisPaymentSubscriptionPeriod(db, period.subscriptionId, period.index, true))!;
 }
 
-type PeriodRow = { record: PhisPaymentSubscriptionPeriod; attempts: number; moments: number; settlement_key: string | null };
-const periodFromRow = (row: PeriodRow): PhisStoredPaymentSubscriptionPeriod =>
-  ({ record: row.record, attempts: row.attempts, moments: row.moments, settlementKey: row.settlement_key });
+type PeriodDocument = PhisPaymentSubscriptionPeriod & { pricing?: PhisPaymentPricing };
+type PeriodRow = { record: PeriodDocument; attempts: number; moments: number; settlement_key: string | null };
+function periodFromRow(row: PeriodRow): PhisStoredPaymentSubscriptionPeriod {
+  const { pricing, ...record } = row.record;
+  return { record, attempts: row.attempts, moments: row.moments, settlementKey: row.settlement_key, ...(pricing ? { pricing } : {}) };
+}
 
 export async function readPhisPaymentSubscriptionPeriod(db: Db, subscriptionId: string, index: number, lock = false): Promise<PhisStoredPaymentSubscriptionPeriod | null> {
   const { rows } = await db.query<PeriodRow>(`SELECT record, attempts, moments, settlement_key FROM phis.payment_subscription_periods
@@ -143,14 +151,14 @@ export async function findPhisPaymentSubscriptionPeriodBySettlementKey(db: Db, s
 }
 
 export async function listPhisPaymentSubscriptionPeriods(db: Db, subscriptionId: string): Promise<PhisPaymentSubscriptionPeriod[]> {
-  return (await db.query<{ record: PhisPaymentSubscriptionPeriod }>(`SELECT record FROM phis.payment_subscription_periods
-    WHERE subscription_id::text = $1 ORDER BY period_index DESC LIMIT 500`, [subscriptionId])).rows.map(row => row.record);
+  return (await db.query<PeriodRow>(`SELECT record, attempts, moments, settlement_key FROM phis.payment_subscription_periods
+    WHERE subscription_id::text = $1 ORDER BY period_index DESC LIMIT 500`, [subscriptionId])).rows.map(row => periodFromRow(row).record);
 }
 
 export async function writePhisPaymentSubscriptionPeriod(db: Db, period: PhisStoredPaymentSubscriptionPeriod) {
   await db.query(`UPDATE phis.payment_subscription_periods SET record = $3::jsonb, attempts = $4, moments = $5, settlement_key = $6
     WHERE subscription_id = $1 AND period_index = $2`,
-    [period.record.subscriptionId, period.record.index, JSON.stringify(period.record), period.attempts, period.moments, period.settlementKey]);
+    [period.record.subscriptionId, period.record.index, JSON.stringify({ ...period.record, pricing: period.pricing }), period.attempts, period.moments, period.settlementKey]);
 }
 
 const DAY_MS = 86_400_000;

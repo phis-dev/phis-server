@@ -1,0 +1,136 @@
+import { beforeEach, describe, expect, it, vi } from "vitest";
+import { NextRequest, NextResponse } from "next/server";
+
+import { resetRateLimitsForTest } from "@/lib/rate-limit";
+import { PHI_AUTH_SESSION_STATES } from "@/lib/site-auth/contracts";
+
+const mocks = vi.hoisted(() => ({
+  session: vi.fn(),
+  enrolled: vi.fn(),
+  verifyTotp: vi.fn(),
+  createPending: vi.fn(),
+  confirmPending: vi.fn(),
+  verifyRegistration: vi.fn(),
+}));
+
+vi.mock("@/lib/config", () => ({ getPhisConfigSync: () => ({}) }));
+vi.mock("@/lib/api-v1-guard", () => ({ guardApiV1: () => null }));
+vi.mock("@/lib/site-context", () => ({
+  requireSiteFromExplicitKeyRequest: async () => ({
+    site: { id: 7, key: "example", name: "Example", publicBaseUrl: "https://example.test" },
+    error: null,
+  }),
+}));
+vi.mock("@/lib/auth", () => ({ verifyCsrfRequest: () => true }));
+vi.mock("@/lib/log", () => ({ logRuntimeEvent: vi.fn() }));
+vi.mock("@/db/site-auth", () => ({
+  readSiteAuthSettings: async () => ({
+    policy: null,
+    methods: [
+      { methodKey: "totp", stage: "second-factor", enabled: true },
+      { methodKey: "passkey", stage: "second-factor", enabled: true },
+    ],
+  }),
+  getSiteAuthPolicy: vi.fn(),
+  pickSiteAuthMethod: (
+    methods: Array<{ methodKey: string; stage: string }>,
+    methodKey: string,
+    stage: string,
+  ) => methods.find((method) => method.methodKey === methodKey && method.stage === stage) ?? null,
+}));
+vi.mock("@/db/user-sessions", () => ({ getSessionFromRequest: mocks.session }));
+vi.mock("@/db/user-accounts", () => ({ getUserAccountById: async () => ({ emailNormalized: "a@example.test" }) }));
+vi.mock("@/db/user-auth-factors", () => ({
+  listConfirmedSecondFactorMethodKeys: mocks.enrolled,
+  verifyConfirmedTotpFactor: mocks.verifyTotp,
+  consumeRecoveryCode: vi.fn(),
+  createPendingTotpFactor: mocks.createPending,
+  confirmPendingTotpFactor: mocks.confirmPending,
+}));
+vi.mock("@/lib/site-auth/passkeys", () => ({
+  normalizePasskeyLabel: (label: string) => label,
+  verifyPasskeyRegistration: mocks.verifyRegistration,
+}));
+vi.mock("@/lib/site-auth/passkey-responses", () => ({
+  PASSKEY_METHOD_DISABLED_RESPONSE: {},
+  PasskeyError: class extends Error {},
+  passkeyErrorResponse: vi.fn(),
+}));
+vi.mock("@/lib/site-auth/workflow", () => ({
+  createCompletedAuthWorkflowResponse: async () => NextResponse.json({ complete: true }),
+}));
+
+import { POST as registerPasskey } from "../account/passkeys/register/verify/route";
+import { POST as confirmTotp } from "./totp/confirm/route";
+import { POST as enrollTotp } from "./totp/enroll/route";
+import { POST as verify } from "./verify/route";
+
+const request = () =>
+  new NextRequest("https://server.test/api", { method: "POST", body: JSON.stringify({ code: "000000" }) });
+
+const session = (authState: number, id = "session") => ({ id, userId: 42, siteId: 7, authState });
+
+beforeEach(() => {
+  vi.clearAllMocks();
+  resetRateLimitsForTest();
+  mocks.enrolled.mockResolvedValue([]);
+  mocks.verifyTotp.mockResolvedValue(false);
+  mocks.createPending.mockResolvedValue({ id: "factor", manualKey: "KEY" });
+  mocks.confirmPending.mockResolvedValue({ factorId: "factor", recoveryCodes: [] });
+  mocks.verifyRegistration.mockResolvedValue({ passkey: { id: "passkey" }, recoveryCodes: null });
+});
+
+describe("second-factor attempts", () => {
+  it("counts for the account, so a new session brings no new guesses", async () => {
+    for (let attempt = 0; attempt < 10; attempt += 1) {
+      mocks.session.mockResolvedValue(session(PHI_AUTH_SESSION_STATES.factorChallengeRequired, `s${attempt}`));
+      expect((await verify(request())).status).toBe(400);
+    }
+    mocks.session.mockResolvedValue(session(PHI_AUTH_SESSION_STATES.factorChallengeRequired, "fresh"));
+    expect((await verify(request())).status).toBe(429);
+    expect(mocks.verifyTotp).toHaveBeenCalledTimes(10);
+  });
+
+  it("has an hour's budget beside the minute's", async () => {
+    vi.useFakeTimers();
+    try {
+      mocks.session.mockResolvedValue(session(PHI_AUTH_SESSION_STATES.factorChallengeRequired));
+      for (let attempt = 0; attempt < 30; attempt += 1) {
+        if (attempt % 10 === 0) vi.advanceTimersByTime(61_000);
+        expect((await verify(request())).status).toBe(400);
+      }
+      vi.advanceTimersByTime(61_000);
+      expect((await verify(request())).status).toBe(429);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+});
+
+describe("enrolling from a sign-in that waits", () => {
+  const routes = [
+    ["totp/enroll", enrollTotp, 409],
+    ["totp/confirm", confirmTotp, 409],
+    ["passkeys/register/verify", registerPasskey, 401],
+  ] as const;
+
+  it.each(routes)("%s works while the account has no factor", async (_name, route) => {
+    mocks.session.mockResolvedValue(session(PHI_AUTH_SESSION_STATES.factorEnrollmentRequired));
+    expect((await route(request())).status).toBe(200);
+  });
+
+  it.each(routes)("%s is refused once the account has a factor", async (_name, route, status) => {
+    mocks.session.mockResolvedValue(session(PHI_AUTH_SESSION_STATES.factorEnrollmentRequired));
+    mocks.enrolled.mockResolvedValue(["totp"]);
+    expect((await route(request())).status).toBe(status);
+    expect(mocks.createPending).not.toHaveBeenCalled();
+    expect(mocks.confirmPending).not.toHaveBeenCalled();
+    expect(mocks.verifyRegistration).not.toHaveBeenCalled();
+  });
+
+  it.each(routes)("%s is refused for a session in a factor challenge", async (_name, route, status) => {
+    mocks.session.mockResolvedValue(session(PHI_AUTH_SESSION_STATES.factorChallengeRequired));
+    expect((await route(request())).status).toBe(status);
+    expect(mocks.confirmPending).not.toHaveBeenCalled();
+  });
+});

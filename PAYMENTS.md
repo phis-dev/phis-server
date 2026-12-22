@@ -998,7 +998,9 @@ subscription with the paid period; `resumeSubscription` takes it back until then
 nothing paid ahead ends at once. `now` ends a paid subscription at once and is a merchant action under
 `merchantActions.subscriptionEnd`; it refunds nothing. `changeSubscriptionPrice` replaces what every later
 period costs, under `merchantActions.subscriptionPrice`, in the same currency and, under `automatic`,
-within what the stored method can carry; a period that already exists keeps its amount.
+within what the stored method can carry; a period that already exists keeps its amount and is charged with the
+pricing it was opened with. New terms reach it where they leave that amount as it is (a corrected tax category
+or address), and under `stated` their customer and tax profile do in either case.
 
 **The schedule** is the Core job `payments.subscriptions.advance`, every five minutes: it takes what is due
 under a lease, acts as nobody with the consumer's scope and grant, and never charges while an earlier

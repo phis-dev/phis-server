@@ -92,6 +92,17 @@ describe("post-authentication redirect normalization", () => {
     expect(normalizeAuthNextPath("https://attacker.invalid/path")).toBe("/");
     expect(normalizeAuthNextPath("//attacker.invalid/path")).toBe("/");
     expect(normalizeAuthNextPath("javascript:alert(1)")).toBe("/");
+    for (const next of [
+      "/..//evil.com",
+      "/.//evil.com",
+      "/a/..//evil.com",
+      "/%2e%2e//evil.com",
+      "/..\\/evil.com",
+      "/\\evil.com",
+      "/a/..\\\\evil.com",
+    ]) {
+      expect(normalizeAuthNextPath(next), next).toBe("/");
+    }
   });
 
   it("drops a path longer than the cap, as it drops any other unusable one", () => {

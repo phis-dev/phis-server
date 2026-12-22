@@ -161,7 +161,7 @@ describe("clearing an Add-on's store", () => {
     // "nothing links anything" and delete every Asset in the Space; it declines to judge instead.
     const swept = await sweepPhisAddonAssets(pool, { addonId: ADDON, siteId: site.id, siteKey: site.key });
     expect(swept.orphaned).toBe(0);
-    expect(swept.storageKeys).toEqual([]);
+    expect(swept.objects).toEqual([]);
     const kept = await pool.query(`SELECT id FROM phis.media_assets WHERE id = $1`, [rows[0]!.id]);
     expect(kept.rows).toHaveLength(1);
   });

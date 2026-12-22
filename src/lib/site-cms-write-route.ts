@@ -158,9 +158,9 @@ export async function applySitePageMetaPatch(input: {
     );
   const metaPatch = input.pageMeta ?? input.pageInput.pageMeta ?? null;
   const currentPage = basePageTree?.page ?? null;
-  let titleMsgId = input.pageInput.page?.titleMsgId ?? currentPage?.titleMsgId ?? null;
-  let descriptionMsgId =
-    input.pageInput.page?.descriptionMsgId ?? currentPage?.descriptionMsgId ?? null;
+  // Never from the request: message ids are one sequence across all Sites.
+  let titleMsgId = currentPage?.titleMsgId ?? null;
+  let descriptionMsgId = currentPage?.descriptionMsgId ?? null;
   let changed = false;
 
   if (metaPatch && hasOwnProperty(metaPatch, "title")) {

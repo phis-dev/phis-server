@@ -36,6 +36,22 @@ export async function checkAuthAttemptLimit(
   return retryAfter;
 }
 
+export const SECOND_FACTOR_ATTEMPTS_PER_HOUR = 30;
+
+/**
+ * The second-factor challenge. Counted per account, because whoever has the password gets a fresh
+ * session with every sign-in; a minute's window alone still adds up to thousands of codes a day, so an
+ * hour's window stands beside it.
+ */
+export async function checkSecondFactorAttemptLimit(
+  request: { headers: Headers },
+  session: { id: string; siteId: number; userId: number },
+) {
+  const account = `verify:${session.siteId}:${session.userId}`;
+  const retryAfter = await checkAuthAttemptLimit(request, [account, `verify:${session.id}`]);
+  return retryAfter ?? checkRateLimit(`auth-attempt:hour:${account}`, SECOND_FACTOR_ATTEMPTS_PER_HOUR, 3_600_000);
+}
+
 export function tooManyAttemptsResponse(retryAfter: number) {
   return NextResponse.json(
     { code: "too_many_attempts", error: "Too many attempts. Try again later." },

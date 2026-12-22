@@ -1,5 +1,7 @@
 import "server-only";
 
+import type { PoolClient } from "pg";
+
 import { getPool } from "@/lib/db";
 import { hasPhiFlag } from "@/lib/helpers/flags";
 import {
@@ -140,11 +142,15 @@ export function mapPhisAddonCapabilityStateRows(rows: readonly PhisAddonCapabili
  * however many are installed. An Add-on without a registry row is absent from the answer; one the Site
  * has no row for carries `siteState: null`.
  */
-export async function readPhisAddonCapabilityStates(addonIds: readonly string[], siteId: number) {
+export async function readPhisAddonCapabilityStates(
+  addonIds: readonly string[],
+  siteId: number,
+  db?: Pick<PoolClient, "query">,
+) {
   if (addonIds.length === 0) {
     return new Map<string, PhisAddonCapabilityState>();
   }
-  const { rows } = await getPool().query<PhisAddonCapabilityStateRow>(phiPrepared(
+  const { rows } = await (db ?? getPool()).query<PhisAddonCapabilityStateRow>(phiPrepared(
     phisAddonCapabilityStatesSql("$1::text[]", "$2"),
     [addonIds, siteId],
   ));

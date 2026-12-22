@@ -459,6 +459,30 @@ describe("subscriptions on Core's own schedule", () => {
     expect(await read(api, id)).toMatchObject({ status: "active", recurring: { amount: { minor: "3300" } } });
   });
 
+  it("charges an open period by the line items it was opened with", async () => {
+    // Line items: `net`, which a checkout carries and this Provider's stored methods do not, so the period is requested.
+    const lined = (unitMinor: string) => ({ amount: { currency: "CHF", minor: unitMinor }, description: "Plan, one quarter",
+      pricing: { basis: "net", tax: "none", promotionCodes: "none", customer: null, shipping: null, discounts: [],
+        lineItems: [{ reference: "plan", description: "Plan", quantity: 1, unitMinor, taxCategory: "general", providerTaxCodes: null, product: null, payee: null }] } as PhisPaymentPricing });
+    const api = await service();
+    const created = await api.createSubscription(agreement({ recurring: lined("2700"), collection: { mode: "payment-request", leadDays: 7 } as PhisPaymentCollection }));
+    remote.customerPays(created.payment!.payment.id);
+    await api.refresh(created.payment!.payment.id);
+    const id = created.subscription.id;
+    await api.advanceSubscription(id, after((await read(api, id)).period!.endsAt, -DAY));
+    expect((await api.listSubscriptionPeriods(id))[0]).toMatchObject({ index: 1, status: "open", amount: { minor: "2700" } });
+
+    await api.changeSubscriptionPrice({ subscriptionId: id, recurring: lined("3300") });
+    const settled = await api.settleSubscription({ subscriptionId: id, idempotencyKey: randomUUID(), methodKey: "card", checkoutKind: "redirect", returnPath: "/return" });
+
+    expect(settled.payment).toMatchObject({ amount: { minor: "2700" }, pricing: { lineItems: [{ unitMinor: "2700" }] } });
+    remote.customerPays(settled.payment.id);
+    await api.refresh(settled.payment.id);
+    expect(await read(api, id)).toMatchObject({ status: "active", period: { index: 1 }, recurring: { amount: { minor: "3300" } } });
+    // What a consumer reads of a period is unchanged.
+    expect((await api.listSubscriptionPeriods(id))[0]).not.toHaveProperty("pricing");
+  });
+
   it("is advanced by the scheduler's run, under a lease that is given back", async () => {
     const { api, id } = await running();
     const pool = await requirePhiTestDatabase();

@@ -1103,6 +1103,13 @@ export async function getSupportTicketDetail(siteId: number, ticketId: number) {
 
 export async function createSupportTicket(input: CreateSupportTicketInput) {
   const createdTicketId = await withTransaction(async (client) => {
+    // The queue is resolved below; type and people come from the caller and are checked as on update.
+    await assertSupportTicketReferencesOfSite(client, input.siteId, {
+      typeId: input.typeId,
+      assigneeUserId: input.assigneeUserId,
+      requesterUserId: input.requesterUserId,
+    });
+
     /*
      * Where this ticket lands, and the group that therefore sees it.
      *

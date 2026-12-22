@@ -763,7 +763,7 @@ describe("putting a file on a row", () => {
 
     // Unlinked now, and still not the sweep's: a message names it.
     const swept = await sweepPhisAddonAssets(pool, { addonId: ADDON, siteId: site.id, siteKey: site.key });
-    expect(swept.storageKeys).not.toContain(await storageKeyOf(file.mediaAssetId));
+    expect(swept.objects.map((object) => object.storageKey)).not.toContain(await storageKeyOf(file.mediaAssetId));
     expect(await policy()).toBe(PhiMediaDeliveryPolicy.Public);
   });
 

@@ -83,13 +83,16 @@ type Bound = {
     intent: "update" | "delete";
     db: Queryable;
   }) => Promise<boolean>;
-  /** Whether the actor stands in the group an insert names. Injected for the same reason as above. */
-  mayUseGroup: (groupId: unknown) => Promise<boolean>;
+  /**
+   * Whether the actor stands in the group an insert names. Injected for the same reason as above. `db`, here
+   * and below, is the transaction's client where one is held: a second connection could starve the pool.
+   */
+  mayUseGroup: (groupId: unknown, db?: Queryable) => Promise<boolean>;
   /**
    * Whether the actor meets a requirement (`PhisLevelRequirement`, any one condition) on the Add-on's ladder,
    * the Admin and Manager rules included. Injected, like the two above; a job and a verified hook meet all.
    */
-  meets: (requirement: PhisLevelRequirement) => Promise<boolean>;
+  meets: (requirement: PhisLevelRequirement, db?: Queryable) => Promise<boolean>;
   /**
    * A person acting, as opposed to a job, an event handler or a hook: the only caller who may name another
    * person as a row's owner (`ownerParameter`), because only a caller holds a level of their own.
@@ -99,7 +102,7 @@ type Bound = {
    * The member an insert names as the row's owner: the user behind an entitlement subject of this Site, while
    * they are an enabled member of it; `null` for anybody else. Injected, like the questions above.
    */
-  resolveOwner: (subject: unknown) => Promise<number | null>;
+  resolveOwner: (subject: unknown, db?: Queryable) => Promise<number | null>;
   /** True when nobody authenticated at all, which is the case for a hook and for nothing else. */
   unauthenticated: boolean;
   /**
@@ -323,6 +326,7 @@ async function run(
   const query = requireQuery(bound, name, kind);
   const parameters = descriptorParametersFor(bound.manifest, name);
   const ordered = chooseOrdering(query, name, request.ordering);
+  const held = db === getPool() ? undefined : db;
 
   for (const list of parameters.lists ?? []) {
     requireList(args, list, name);
@@ -358,7 +362,7 @@ async function run(
      * Refused loudly, unlike the row ladder. A missing level is not "no row for you" -- there is nothing
      * to withhold, and an Add-on that offered the action to the wrong person wants to hear so.
      */
-    if (!await bound.meets(parameters.requires)) {
+    if (!await bound.meets(parameters.requires, held)) {
       throw new PhisAddonQueryError(
         `Query "${name}" requires a level or duty this actor does not hold.`,
       );
@@ -395,7 +399,7 @@ async function run(
        * level gets the same silent zero as before, because the alternative would turn a moderation query
        * into a way of asking whether a row exists.
        */
-      if (!parameters.alsoAllowedBy || !await bound.meets(parameters.alsoAllowedBy)) {
+      if (!parameters.alsoAllowedBy || !await bound.meets(parameters.alsoAllowedBy, held)) {
         return { rows: [] as PhisAddonQueryRow[], rowCount: 0, cursor: null };
       }
     }
@@ -413,7 +417,7 @@ async function run(
      * the Add-on exactly like one that happened.
      */
     const groupId = readArgument(args, parameters.group, name);
-    if (!await bound.mayUseGroup(groupId)) {
+    if (!await bound.mayUseGroup(groupId, held)) {
       throw new PhisAddonQueryError(
         `Query "${name}" names a group the acting user does not stand in.`,
       );
@@ -434,12 +438,12 @@ async function run(
         `Query "${name}" names the row's owner, and this call has no person acting: a job, an event handler or a hook cannot hand a row to somebody.`,
       );
     }
-    if (!await bound.meets([parameters.ownerDuty])) {
+    if (!await bound.meets([parameters.ownerDuty], held)) {
       throw new PhisAddonQueryError(
         `Query "${name}" names the row's owner, which needs duty ${parameters.ownerDuty.duty} on ${parameters.ownerDuty.ladder} this actor does not hold.`,
       );
     }
-    const owner = await bound.resolveOwner(readArgument(args, parameters.ownerParameter, name));
+    const owner = await bound.resolveOwner(readArgument(args, parameters.ownerParameter, name), held);
     if (owner === null) {
       throw new PhisAddonQueryError(`Query "${name}" names an owner who is no enabled member of this Site.`);
     }

@@ -1541,7 +1541,8 @@ Declared **assets** are the other case and they are not in this key space at all
 in the Add-on's own Space, so a row names each one and `phis addon storage --sweep` finds the ones
 nothing points at with a join rather than a bucket listing. They arise because the cascade only runs one
 way -- removing an Add-on's parent row takes its link rows, and a file is not the Add-on's to cascade.
-The sweep clears expired upload reservations in the same pass.
+The sweep clears expired upload reservations in the same pass, and notes every object it gives up in
+`phis.media_discarded_objects` until it is removed from the store.
 
 **Signed downloads.** `signedDownloadUrl({ key, expiresInSeconds, disposition?, filename? })` answers a
 time-limited address the Site's storage serves the object from, `{ url, expiresAt }`, so a gated download

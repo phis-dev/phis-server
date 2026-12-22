@@ -185,6 +185,51 @@ export async function deleteSiteCmsReferencesForSourceWithDb(
   );
 }
 
+/** The named Assets that exist in this Site's library, the only ones a reference may name. */
+async function selectSiteLibraryAssetIdsWithDb(db: DbQueryable, siteId: number, assetIds: readonly number[]) {
+  const { rows } = await db.query<{ id: number }>(
+    `SELECT a.id
+     FROM phis.media_assets a
+     JOIN phis.media_spaces s ON s.id = a.space_id AND s.site_id = a.site_id
+     WHERE a.site_id = $1 AND s.kind = 1 AND a.id = ANY($2::bigint[])`,
+    [siteId, assetIds],
+  );
+  return new Set(rows.map((row) => row.id));
+}
+
+/**
+ * Leaves out the references whose target this Site no longer has. For a restore only: an old revision
+ * may name what was deleted since, and the next save is what refuses it.
+ */
+export async function keepExistingSiteCmsReferenceTargetsWithDb(
+  db: DbQueryable,
+  siteId: number,
+  references: readonly SiteCmsReferenceWrite[],
+): Promise<SiteCmsReferenceWrite[]> {
+  const assetIds: number[] = [];
+  const pageScopeIds: number[] = [];
+  for (const { reference } of references) {
+    if (reference.kind === "asset") assetIds.push(reference.assetId);
+    else if (reference.kind === "page" && reference.target.kind === "site") {
+      pageScopeIds.push(reference.target.pageScopeId);
+    }
+  }
+  const existingAssets = assetIds.length > 0
+    ? await selectSiteLibraryAssetIdsWithDb(db, siteId, assetIds)
+    : new Set<number>();
+  const existingPages = new Set(pageScopeIds.length > 0
+    ? (await db.query<{ id: number }>(
+        `SELECT id FROM phis.site_page_scopes WHERE site_id = $1 AND id = ANY($2::int[])`,
+        [siteId, pageScopeIds],
+      )).rows.map((row) => row.id)
+    : []);
+  return references.filter(({ reference }) => {
+    if (reference.kind === "asset") return existingAssets.has(reference.assetId);
+    return reference.kind !== "page" || reference.target.kind !== "site" ||
+      existingPages.has(reference.target.pageScopeId);
+  });
+}
+
 export async function replaceSiteCmsReferencesWithDb(
   db: DbQueryable,
   input: {
@@ -199,14 +244,7 @@ export async function replaceSiteCmsReferencesWithDb(
     entry.reference.kind === "asset" ? [entry.reference.assetId] : [],
   ))];
   if (assetIds.length > 0) {
-    const { rows } = await db.query<{ id: number }>(
-      `SELECT a.id
-       FROM phis.media_assets a
-       JOIN phis.media_spaces s ON s.id = a.space_id AND s.site_id = a.site_id
-       WHERE a.site_id = $1 AND s.kind = 1 AND a.id = ANY($2::bigint[])`,
-      [input.siteId, assetIds],
-    );
-    const validIds = new Set(rows.map((row) => row.id));
+    const validIds = await selectSiteLibraryAssetIdsWithDb(db, input.siteId, assetIds);
     const invalidId = assetIds.find((assetId) => !validIds.has(assetId));
     if (invalidId != null) {
       throw new Error(`CMS Asset reference #${invalidId} is not owned by this Site Media Space.`);

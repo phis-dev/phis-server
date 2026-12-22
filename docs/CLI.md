@@ -1,6 +1,6 @@
 # `phis` command reference
 
-`phis` is the operator CLI of `@phis/server`. It edits the configuration files of one phis root,
+`phis` is the operator CLI of `@phis/server`. It edits the configuration files of one PhiS root,
 writes to the PostgreSQL database that root names, scaffolds and builds Site repositories, and
 manages server Add-ons and Site Modules. This file lists every command the dispatcher in
 `src/cli/phis.mts` accepts.
@@ -16,7 +16,7 @@ until every ready instance serves the change (120 seconds by default, `--timeout
 - [Running the CLI](#running-the-cli)
 - [Global flags, output and exit codes](#global-flags-output-and-exit-codes)
 - [Environment variables](#environment-variables)
-- [The phis root and its files](#the-phis-root-and-its-files)
+- [The PhiS root and its files](#the-phis-root-and-its-files)
 - [What a command needs](#what-a-command-needs)
 - [config](#config)
 - [db](#db)
@@ -68,7 +68,7 @@ unset, the stage the package creates and the root the server uses in production.
 | Flag | Meaning |
 | --- | --- |
 | `--json`, `-j` | Print the result as one JSON document on stdout. |
-| `--root <path>`, `-r <path>` | The phis root. Default: `$PHIS_ROOT`, else the current working directory. |
+| `--root <path>`, `-r <path>` | The PhiS root. Default: `$PHIS_ROOT`, else the current working directory. |
 | `--help`, `-h`, `help` | Print the usage text. Only recognised as the first argument; elsewhere `-h` means `--hostname`. |
 | `--version`, `-v` | Print the package version (`{"version": ...}` with `--json`). Only on a line without a command; inside a command `-v` can be a flag's value. |
 
@@ -104,7 +104,7 @@ Output and exit codes:
 
 | Variable | Read by | Effect |
 | --- | --- | --- |
-| `PHIS_ROOT` | CLI, server | The phis root when `--root` is not given. The server falls back to `/srv/phis/stages/prod` when `NODE_ENV=production`, otherwise to the application root. |
+| `PHIS_ROOT` | CLI, server | The PhiS root when `--root` is not given. The server falls back to `/srv/phis/stages/prod` when `NODE_ENV=production`, otherwise to the application root. |
 | `PHIS_APP_ROOT` | CLI, server | The application root, where `scripts/sql/001_create_phis.pgsql` is read from (`schema check`, `schema apply`). Default: two directories above the CLI module. The wrapper sets it; set it yourself when running `dist/phis.mjs` directly, because the bundle lives one directory below the application root. |
 | `PHIS_INSTANCE_ID` | CLI, server | Identity of a server instance in `phis.server_instances`. Default: `<hostname>:<root>`. `instance drain` uses it when `--id` is not given. |
 | `PHIS_SKIP_VERSION_CHECK` | CLI | Any non-empty value skips the root version check (below). |
@@ -124,7 +124,7 @@ Every command except `help` and `--version` compares the CLI version with
 The stamp is only written when the root contains `config/phis-config.json` or
 `config/phis-runtime.json`, and a failed write is ignored.
 
-## The phis root and its files
+## The PhiS root and its files
 
 All paths are relative to the root.
 
@@ -227,7 +227,7 @@ The directories are the three the configuration names and the server writes into
 (default `/srv/phis/media`), `sites.sourcePathRoot` (`/srv/phis/sites`) and `sites.instancePathRoot`
 (`/srv/phis/instances`). A missing one is created and handed to the stage's service account -- the owner of
 its `config/` directory, `phis:phis` from the package -- with mode `0750` for the media root (uploads,
-served only through phis) and `0755` for the Site roots (checkouts and release links, read by the
+served only through PhiS) and `0755` for the Site roots (checkouts and release links, read by the
 operator's login and the Sites' processes). One that exists is left as it is; what is wrong with it is
 printed and does not stop the command. `phis site add`, `phis init` and adding a Site in the operator UI
 do the same.
@@ -359,7 +359,7 @@ files `phis proxy` recorded are removed (`--keep-proxy` leaves them); and the st
 What `phis proxy config --write`, `phis proxy tls` and `phis install` write is recorded in
 `config/phis-proxy.json`: the file and its checksum, the enabled link, the Apache modules that were off
 before (`slotmem_shm`, which `proxy_balancer` pulls in, included), the challenge directory and the
-certificate. Removal disables the site, removes the file only while it is what phis wrote (an edited one is
+certificate. Removal disables the site, removes the file only while it is what PhiS wrote (an edited one is
 kept and named), switches off those modules -- switched back on and named if the web server's check fails
 without them, because another site uses them -- checks and reloads, removes `/var/www/phis-acme`, and
 deletes the certificate with `certbot delete` unless `--keep-certificate`.
@@ -399,7 +399,7 @@ domain alone: Caddy then obtains and renews the certificate itself and redirects
 certbot and no challenge directory. It balances over the instances in turn, keeps idle connections below
 Node's keep-alive timeout (`keepalive 4s`), passes the original `Host` and sets `X-Forwarded-Proto`.
 `--write` checks with `caddy validate`, then on Linux reloads the `caddy` unit. On Windows, where Caddy
-has no service of its own, phis runs it as the service `phis.caddy` (WinSW, virtual account
+has no service of its own, PhiS runs it as the service `phis.caddy` (WinSW, virtual account
 `NT SERVICE\phis.caddy`, data and certificates under `%ProgramData%\phis\caddy\data`, closed to all but
 SYSTEM, the Administrators and that account), opens TCP 80 and 443 in the firewall for caddy.exe, and
 starts it, or has a running one read the files again with `caddy reload`. caddy.exe is the operator's
@@ -1307,7 +1307,7 @@ The Site row must exist (`phis site add`). The site key is positional.
 | --- | --- | --- |
 | `--path` | `<sites.sourcePathRoot>/<key>` (or the source override path) | The Site repository. |
 | `--package-manager` | the Site's own | See [Package manager](#package-manager). |
-| `--api-base-url` | none, required | `init` only. The address the Site's server-side code uses to reach `@phis/server`, written to `config/site-runtime.json`. The phis root does not record where the server listens (that is `PORT` and `HOSTNAME` in its environment), so there is no default: the Debian package serves on `http://127.0.0.1:5301`, the development server on `http://127.0.0.1:3101`. |
+| `--api-base-url` | none, required | `init` only. The address the Site's server-side code uses to reach `@phis/server`, written to `config/site-runtime.json`. The PhiS root does not record where the server listens (that is `PORT` and `HOSTNAME` in its environment), so there is no default: the Debian package serves on `http://127.0.0.1:5301`, the development server on `http://127.0.0.1:3101`. |
 | `--install` | off | Runs the package manager's install after `init` or `reconcile`. `update` always installs. |
 
 The scaffold (version 3) is generated by `src/lib/site-scaffold.mts`.
@@ -1476,7 +1476,7 @@ A running Site reads `config/site-runtime.json` once per process; restart it aft
 ## module (Site Modules)
 
 A Site Module is a package the Site build imports through the generated projection
-`src/generated/site-modules*.ts`. The desired state is `config/phis-modules.json` in the phis root.
+`src/generated/site-modules*.ts`. The desired state is `config/phis-modules.json` in the PhiS root.
 `module` commands never fetch packages and never build.
 
 The projection is written together: `site-modules.ts` (Server), one `site-modules-client-<area>.ts` per
@@ -1868,7 +1868,7 @@ Prints the Add-on's store usage on the Site (bytes and objects against their cei
 | `--quota-bytes <n>` | Sets the byte ceiling (whole number, `0` allowed and means nothing may be stored). |
 | `--max-objects <n>` | Sets the object-count ceiling. |
 | `--unlimited` | Removes both ceilings. |
-| `--sweep` | Deletes Media Assets in the Add-on's Space that nothing links to and expired reservations, then deletes their objects from the store. |
+| `--sweep` | Deletes Media Assets in the Add-on's Space that nothing links to and expired reservations, then deletes their objects from the store. Objects the command cannot remove (the built-in Local store, a Provider that refuses) stay noted and the server removes them. |
 | `--recount` | Lists the store prefix and rewrites the usage counters from what is really stored. Costs a full listing. |
 
 Setting a ceiling refuses when the Add-on is not activated for the Site. `--sweep` runs before
@@ -1948,7 +1948,7 @@ Lists the Site's Profiles and which Profile each Media Space writes new uploads 
 
 Validates the configuration with the Provider's own factory (for Local: `rootDir` absolute,
 `storageKeyPrefix` relative), inserts the Profile, probes it, and writes the CORS rules of every
-Profile. `--config @file` reads JSON from a file resolved against the phis root. `--secret-name`
+Profile. `--config @file` reads JSON from a file resolved against the PhiS root. `--secret-name`
 builds the reference `site:<site>:addon:<provider add-on>:<name>` (or `...:core:<name>`);
 `--secret-reference` takes a full reference. Store the secret with `phis secret set` first.
 
@@ -2593,7 +2593,7 @@ step left out of the clock. Tasks are bounded and idempotent:
 | `payments` | Reconciles up to 100 Payments that are marked as needing reconciliation or have an operation still `reserved`, `pending` or `indeterminate`: it asks the Payment Provider for the current state and records it, and never replays a financial command. Needs `secrets.encryptionKey` to reach the Provider's credential. With `--dry-run` it only counts the candidates and makes no Provider call. |
 | `cdn-uploads` | Aborts the CDN uploads (CDN page and Add-on imports) whose expiry passed -- the reservation back to the Site Space, the multipart assembly given up -- takes over the ones whose hashing stalled for 10 minutes (their instance died) and finishes them, and forgets ended uploads after 30 days. Opens each Site's CDN storage through the installed Provider, so it needs `secrets.encryptionKey`. With `--dry-run` it only counts. |
 | `upload-sessions` | Deletes expired upload sessions and gives their reserved bytes back to their Media Spaces. Up to 1000 sessions per statement and 50 statements per run (the next run continues). |
-| `addon-assets` | Deletes the rows of Media Assets in Add-on Spaces that nothing links to any more. The stored objects are not removed; `phis addon storage --sweep` removes them per Add-on and Site. With `--dry-run` it only reports how many Spaces it would examine. |
+| `addon-assets` | Deletes the rows of Media Assets in Add-on Spaces that nothing links to any more. The stored objects are noted in the database; the server removes them with later deletions on the Site and with the job `addon-assets.collect`. With `--dry-run` it only reports how many Spaces it would examine. |
 | `hook-deliveries` | Deletes the records of verified hook deliveries (`phis.addon_hook_deliveries`, used to recognise a retried webhook) older than 30 days, far past any sender's retry window. Up to 1000 rows per statement and 50 statements per run. |
 | `queue-retention` | Deletes settled rows of the queues and resolved notices: `phis.notification_outbox` rows with `sent_at` older than 90 days and mails given up after their eight attempts whose last attempt was more than 90 days ago (`next_attempt_at`), `phis.payment_notification_receipts` rows that are `processed` with `processed_at` older than 90 days, `phis.addon_event_outbox` rows with `delivered_at` older than 30 days, `phis.site_cdn_grants` rows minted more than 396 days ago, and the threads of notices that are `Resolved` with `resolved_at` older than `notices.resolvedRetentionDays` (stage configuration, 7 to 3650 days, 180 by default; with their `phis.thread_notices` row and messages; an open notice never). Rows still owed are never deleted, however old; neither are mails dropped without sending. Removes up to 1000 rows per statement and 50 statements per table per run (the next run continues), and reports one line with the counts per table. With `--dry-run` it only counts. |
 | `addon-storage` | Lists every Add-on store of every Site and rewrites its byte and object counters from what is really stored, the same as `phis addon storage --recount` for all of them. Costs a full listing per store; stores this process cannot reach are named and skipped. With `--dry-run` it only reports how many stores it would list. |
@@ -2653,7 +2653,7 @@ operator's address by default; it uses the configuration as the files hold it.
 
 Scans the installed production and development dependencies of a package (default: `@phis/server`
 itself) and reports non-permissive licenses. A production finding that is not acknowledged in
-`src/cli/licenses.mts` is blocking and makes the command exit `1`. Does not need a phis root
+`src/cli/licenses.mts` is blocking and makes the command exit `1`. Does not need a PhiS root
 configuration or the database.
 
 ## instance

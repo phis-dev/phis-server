@@ -836,7 +836,7 @@ async function resolveSitePageMetaWithDb(
     return null;
   }
 
-  const resolvedFields = await getResolvedSiteMessageFields(msgIds, locale);
+  const resolvedFields = await getResolvedSiteMessageFields(page.siteId, msgIds, locale);
   const title = page.titleMsgId ? (resolvedFields.get(page.titleMsgId) ?? null) : null;
   const description = page.descriptionMsgId
     ? (resolvedFields.get(page.descriptionMsgId) ?? null)
