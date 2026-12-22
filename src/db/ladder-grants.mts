@@ -80,6 +80,21 @@ export function phiEffectiveCoreRoleFlagsSql(siteRef: string, userRef: string) {
      ), 0) | ${phiTeamCoreRoleFlagsSql(siteRef, userRef)})`;
 }
 
+/**
+ * Everybody who can hold a Core role on a Site: whoever has a role claim of their own, and whoever stands in
+ * a group that carries Team roles. A superset -- `phiEffectiveCoreRoleFlagsSql` still decides -- that lets a
+ * search for Staff start from the few who can be, instead of asking every member of the Site.
+ */
+export function phiSiteStaffCandidateIdsSql(siteRef: string) {
+  return `SELECT staff_claim.user_id FROM phis.user_site_role_claims staff_claim
+       WHERE staff_claim.site_id = ${siteRef} AND staff_claim.role_flags <> 0
+     UNION
+     SELECT staff_member.user_id FROM phis.site_team_core_roles staff_team
+       JOIN phis.site_group_members staff_member
+         ON staff_member.group_id = staff_team.group_id AND staff_member.site_id = staff_team.site_id
+       WHERE staff_team.site_id = ${siteRef}`;
+}
+
 /** The Teams that give one person Core roles, each with the flags it gives: the origin projection's rows. */
 export function phiTeamCoreRoleRowsSql(siteRef: string, userRef: string) {
   return `SELECT team_member.group_id, team_member.group_name, team_member.team_level,

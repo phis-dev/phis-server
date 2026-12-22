@@ -600,6 +600,20 @@ describe("billing:v1 documents and number series", () => {
       expect(await readPhisBillingDocument(pool, site.id, old.id)).toBeNull();
       expect(await readPhisBillingDocument(pool, site.id, invoice.id)).not.toBeNull();
     });
+
+    it("removes an expired credit note first and its invoice in the next run", async () => {
+      const pool = await requirePhiTestDatabase();
+      const invoice = await issue({ subject: null });
+      const note = await issue({ kind: "credit-note", correctsId: invoice.id, subject: null, content: chf("100") as PhisBillingDocumentIssueInput["content"] });
+      // The invoice's retention ends first: listed by that date alone, its removal would be refused.
+      await pool.query("UPDATE phis.billing_documents SET retain_until = NOW() - INTERVAL '2 days' WHERE id = $1::uuid", [invoice.id]);
+      await pool.query("UPDATE phis.billing_documents SET retain_until = NOW() - INTERVAL '1 day' WHERE id = $1::uuid", [note.id]);
+      await removeExpiredPhisBillingDocuments(1000);
+      expect(await readPhisBillingDocument(pool, site.id, note.id)).toBeNull();
+      expect(await readPhisBillingDocument(pool, site.id, invoice.id)).not.toBeNull();
+      await removeExpiredPhisBillingDocuments(1000);
+      expect(await readPhisBillingDocument(pool, site.id, invoice.id)).toBeNull();
+    });
   });
 
   describe("a Site purge", () => {

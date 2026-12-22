@@ -17,6 +17,7 @@ import {
   listLiveUserSessionsForSite,
   listUserSessionsForSite,
   revokeOtherDeviceSessions,
+  revokeOtherPendingUserSessionsForSite,
   revokeUserSessions,
   updateUserSessionAuthState,
 } from "./user-sessions";
@@ -78,6 +79,24 @@ describe("revokeUserSessions against PostgreSQL", () => {
 
     expect(await isRevoked(first)).toBe(true);
     expect(await isRevoked(second)).toBe(true);
+  });
+
+  it("ends only the other waiting sessions when a factor is confirmed", async () => {
+    await revokeUserSessions(userId);
+    const current = await openSession();
+    const complete = await openSession();
+    const waiting = await openSession();
+    await updateUserSessionAuthState({
+      sessionId: waiting,
+      authState: PHI_AUTH_SESSION_STATES.factorEnrollmentRequired,
+      authPolicyRevision: 1,
+    });
+
+    expect(await revokeOtherPendingUserSessionsForSite({ userId, siteId: site.id, exceptSessionId: current })).toBe(1);
+
+    expect(await isRevoked(waiting)).toBe(true);
+    expect(await isRevoked(complete)).toBe(false);
+    expect(await isRevoked(current)).toBe(false);
   });
 
   it("spares the session that changed the password and ends the others", async () => {

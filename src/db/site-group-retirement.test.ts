@@ -58,7 +58,8 @@ describe("A retired group grants nothing", () => {
 
   it("disappears from Space selection without retiring the Space itself", async () => {
     const spaces = await read("src/db/media-spaces.ts");
-    const occurrences = spaces.match(/retired_at IS NULL/gu) ?? [];
+    // Effective membership carries the retirement test itself (`lib/effective-membership.ts`).
+    const occurrences = spaces.match(/retired_at IS NULL|phiEffectiveMembershipSql\(/gu) ?? [];
     // The authorized list, the membership check, materialization, and the not-yet-materialized list.
     expect(occurrences.length).toBeGreaterThanOrEqual(4);
     expect(spaces, "a Space is not deleted or flagged when its group is retired")

@@ -1,6 +1,6 @@
 import { NextRequest, NextResponse } from "next/server";
 
-import { getSessionFromRequest } from "@/db/user-sessions";
+import { getSessionFromRequest, revokeOtherPendingUserSessionsForSite } from "@/db/user-sessions";
 import { verifyCsrfRequest } from "@/lib/auth";
 import { guardApiV1 } from "@/lib/api-v1-guard";
 import { toPhiRecord } from "@/lib/helpers/record";
@@ -81,6 +81,12 @@ export async function POST(request: NextRequest) {
     method: request.method,
     path: request.nextUrl.pathname,
     meta: { recoveryCodesIssued: recoveryCodes !== null },
+  });
+  // A sign-in still waiting elsewhere was begun before this factor existed.
+  await revokeOtherPendingUserSessionsForSite({
+    userId: session.userId,
+    siteId: session.siteId,
+    exceptSessionId: session.id,
   });
   if (enrolling) {
     return createCompletedAuthWorkflowResponse({

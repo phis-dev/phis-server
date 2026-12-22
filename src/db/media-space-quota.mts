@@ -66,6 +66,14 @@ export async function reserveMediaSpaceQuotaWithDb(db: Queryable, input: { space
   return Boolean(rows[0]);
 }
 
+/** Reserves `bytes` without a quota check: what the operator publishes is stored whether or not it fits. */
+export async function holdMediaSpaceBytesWithDb(db: Queryable, input: { spaceId: number; bytes: number }) {
+  await db.query(
+    `UPDATE phis.media_spaces SET reserved_bytes = reserved_bytes + $2, updated_at = NOW() WHERE id = $1`,
+    [input.spaceId, input.bytes],
+  );
+}
+
 /** Gives a reservation back that will not be committed. */
 export async function releaseMediaSpaceReservationWithDb(db: Queryable, input: { spaceId: number; bytes: number }) {
   await db.query(

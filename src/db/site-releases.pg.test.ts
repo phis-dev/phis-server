@@ -9,7 +9,9 @@ import {
   type PhiTestSite,
 } from "../../test/pg/harness";
 import { createPhiDraftCmsInstanceId } from "@/lib/cms/instance-id";
+import { validateCmsPageWriteInput } from "@/lib/cms/write-validation";
 import { saveSiteContentEntryDraft, submitSiteContentEntry } from "./site-content-entries";
+import { changeSitePagePath, listSitePageScopes, publishSitePageRevision, saveSitePageDraftRevision } from "./site-pages";
 import { listSiteReleases } from "./site-releases";
 import { submitSiteWidgetContent, writeSiteWidgetContentWithClient } from "./site-widget-content";
 
@@ -45,6 +47,33 @@ describe("the Publisher's queue against PostgreSQL", () => {
       return result;
     });
   }
+
+  it("lists a Page that only waits with a new address, which publishing its published revision moves", async () => {
+    const validated = validateCmsPageWriteInput({
+      area: "public",
+      path: "/before",
+      sourcePreset: null,
+      page: { status: 1, flags: 0 },
+      overlays: [],
+      layoutNodes: [],
+      contentWidgets: [],
+      controllerSettings: [],
+    });
+    if (!validated.ok) throw new Error(validated.details?.join(" "));
+    const saved = await saveSitePageDraftRevision(site.id, validated.value);
+    await publishSitePageRevision(site.id, { areaMask: 1, address: { kind: "path", path: "/before" } });
+    const scope = (await listSitePageScopes(site.id, 1)).find((entry) => entry.path === "/before")!;
+    await changeSitePagePath(site.id, 1, scope.id, "/after");
+
+    const page = (await listSiteReleases(site.id)).find((item) => item.kind === "page");
+    expect(page).toMatchObject({ path: "/before", revisionId: saved.revisionId, savedBy: null });
+    await expect(publishSitePageRevision(site.id, {
+      areaMask: 1,
+      address: { kind: "path", path: "/before" },
+      revisionId: saved.revisionId,
+    })).resolves.toMatchObject({ moved: { movedFrom: "/before", movedTo: "/after" } });
+    expect((await listSiteReleases(site.id)).filter((item) => item.kind === "page")).toEqual([]);
+  });
 
   it("lists submitted content with where it is shown, and leaves saved-only content out", async () => {
     const submitted = createPhiDraftCmsInstanceId({ domain: "page", draftRevisionId: 9, sequence: 1 });

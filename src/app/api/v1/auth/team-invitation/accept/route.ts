@@ -26,7 +26,7 @@ export async function POST(request: NextRequest) {
   const token = readPhiTeamInvitationToken(body?.token);
   if (!token) return NextResponse.json({ ok: false, code: "invalid_token", error: "invalid_token" }, { status: 400 });
   // Guessing a token is hopeless; this bounds one link asked in a loop (an account is made on the first ask).
-  const retryAfter = await checkAuthAttemptLimit(request, [`team-invitation:${site.id}:${token.slice(0, 16)}`]);
+  const retryAfter = await checkAuthAttemptLimit([`team-invitation:${site.id}:${token.slice(0, 16)}`]);
   if (retryAfter !== null) return tooManyAttemptsResponse(retryAfter);
   const result = await acceptPhiTeamInvitation({ site, token });
   // `code` is what the site UI's form maps; `error` the same word, as the other refusals answer it.

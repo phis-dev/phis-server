@@ -230,6 +230,24 @@ export async function getSiteRevisionByIdWithDb<TTable extends SiteRevisionTable
   return rows[0] ? mapSiteRevisionRow(table, rows[0]) : null;
 }
 
+/** Several revisions of one kind by id, in one statement. */
+export async function getSiteRevisionsByIdsWithDb<TTable extends SiteRevisionTable>(
+  db: DbQueryable,
+  table: TTable,
+  revisionIds: readonly number[],
+): Promise<Map<number, SiteRevisionRecordOf<TTable>>> {
+  if (revisionIds.length === 0) {
+    return new Map();
+  }
+  const { rows } = await db.query<SiteRevisionRow>(
+    `SELECT ${selectSiteRevisionColumns(table)}
+     FROM phis.${table.revisionTable}
+     WHERE id = ANY($1::int[])`,
+    [revisionIds],
+  );
+  return new Map(rows.map((row) => [row.id, mapSiteRevisionRow(table, row)]));
+}
+
 export async function insertSiteRevisionWithDb<TTable extends SiteRevisionTable>(
   db: DbQueryable,
   table: TTable,
@@ -598,7 +616,8 @@ export async function discardSiteKeyedDraftRevisionWithDb(
   siteId: number,
   input: { key: string },
 ): Promise<{ deleted: boolean }> {
-  const scope = await getSiteKeyedScopeWithDb(db, table, siteId, input.key);
+  // Held, so a publish of this Draft cannot run between the read and the delete.
+  const scope = await getSiteKeyedScopeWithDb(db, table, siteId, input.key, { forUpdate: true });
   if (!scope?.workingDraftRevisionId) {
     return { deleted: false };
   }

@@ -42,7 +42,7 @@ import { readPhisSiteAccessHolder } from "@/lib/addons/site-access";
 import { resolvePhiLocaleCapability } from "@/lib/locale";
 import { PhiGroupMembershipFlags, PhiSiteGroupFlags } from "@/lib/constants/site-groups";
 import { readEffectiveGroupFlagsWithDb } from "@/db/site-groups";
-import { phiEffectiveCoreRoleFlagsSql } from "@/db/ladder-grants.mts";
+import { phiEffectiveCoreRoleFlagsSql, phiSiteStaffCandidateIdsSql } from "@/db/ladder-grants.mts";
 import {
   PHIS_THREAD_MESSAGE_MAX_ASSETS,
   PHIS_THREAD_MESSAGE_MAX_PAGE_SIZE,
@@ -75,6 +75,7 @@ import {
   type PhisNoticeMessageMeta,
 } from "@/db/thread-notices";
 import { readAvailablePhisProviderIds } from "@/lib/addons/capability-snapshot";
+import { phiEffectiveMembershipSql, readPhiMembershipProviderIds } from "@/lib/effective-membership";
 import { listPhiCountingLadders } from "@/lib/addons/ladders";
 import { escapePhisNoticeMarkdown, formatPhisNoticeForThread, translatePhisNoticeLines } from "@/lib/notices/render";
 import { findPhisNoticeTopic, type PhisNoticeTopic } from "@/lib/notices/topics";
@@ -269,10 +270,9 @@ const SITE_KIND_AVAILABLE_SQL = `
     FROM phis.site_thread_config config
     WHERE config.site_id = t.site_id
   ), 0) & CASE t.kind
-    WHEN ${PhisThreadKind.Direct} THEN 1
-    WHEN ${PhisThreadKind.Group} THEN 2
-    WHEN ${PhisThreadKind.CrossGroup} THEN 4
-    WHEN ${PhisThreadKind.Support} THEN 8
+    ${[PhisThreadKind.Direct, PhisThreadKind.Group, PhisThreadKind.CrossGroup, PhisThreadKind.Support]
+      .map((kind) => `WHEN ${kind} THEN ${siteThreadKindFlagOf(kind)}`)
+      .join("\n    ")}
     ELSE 0
   END) <> 0)`;
 
@@ -288,7 +288,7 @@ const SITE_KIND_AVAILABLE_SQL = `
  * creator can always see it" needs no second clause -- and a creator who was later removed is out,
  * which a clause on `created_by_user_id` would have quietly prevented.
  */
-const USER_MAY_SEE_SQL = (viewerParam: string) => `
+const USER_MAY_SEE_SQL = (viewerParam: string, providersParam: string) => `
   EXISTS (
     SELECT 1
     FROM phis.thread_participants participant
@@ -304,8 +304,7 @@ const USER_MAY_SEE_SQL = (viewerParam: string) => `
           WHERE member.group_id = participant.group_id
             AND member.user_id = ${viewerParam}
             AND member.site_id = t.site_id
-            AND grp.retired_at IS NULL
-            AND (member.valid_until IS NULL OR member.valid_until > NOW())
+            AND ${phiEffectiveMembershipSql("member", "grp", providersParam)}
         )
       )
   )`;
@@ -346,13 +345,13 @@ const PROVIDER_MAY_SEE_SQL = (providerParam: string) => `
  * the one row that is a file, so no other thread costs the read. The other half is here because it is a
  * fact of the row: the person is never shown their own file, whatever role they hold.
  */
-const USER_MAY_REACH_SQL = (viewerParam: string) => `
+const USER_MAY_REACH_SQL = (viewerParam: string, providersParam: string) => `
   (CASE WHEN t.kind = ${PhisThreadKind.File}
     THEN NOT EXISTS (
       SELECT 1 FROM phis.thread_files own WHERE own.thread_id = t.id AND own.user_id = ${viewerParam}
     )
     WHEN t.kind = ${PhisThreadKind.Notice} THEN ${phisNoticeReachSql("t", viewerParam)}
-    ELSE ${USER_MAY_SEE_SQL(viewerParam)}
+    ELSE ${USER_MAY_SEE_SQL(viewerParam, providersParam)}
   END)`;
 
 /**
@@ -360,18 +359,18 @@ const USER_MAY_REACH_SQL = (viewerParam: string) => `
  * audience, or the Admins where nobody holds it (`phisNoticeInboxSql`, over the CTEs of
  * `phisNoticeInboxCtesSql` and the `thread_notice` join). A file is in nobody's.
  */
-const USER_INBOX_SQL = (viewerParam: string, countingParam: string) => `
+const USER_INBOX_SQL = (viewerParam: string, countingParam: string, providersParam: string) => `
   (CASE WHEN t.kind = ${PhisThreadKind.Notice}
     THEN ${phisNoticeInboxSql("thread_notice", countingParam)}
-    ELSE ${USER_MAY_SEE_SQL(viewerParam)}
+    ELSE ${USER_MAY_SEE_SQL(viewerParam, providersParam)}
   END)`;
 
-function readerPredicate(reader: ThreadReader, param: string) {
+function readerPredicate(reader: ThreadReader, param: string, providersParam: string) {
   if (reader.kind === "system") {
     return "TRUE";
   }
   if (reader.kind === "user") {
-    return USER_MAY_REACH_SQL(param);
+    return USER_MAY_REACH_SQL(param, providersParam);
   }
   /*
    * A notice is out of every Add-on's reach, its sender's included (`threads:v1` never reaches one).
@@ -906,11 +905,13 @@ export async function listThreadsForUser(
   options: ThreadListOptions = {},
 ) {
   const pool = getPool();
-  const params: unknown[] = [siteId, userId, await readCountingLadderKeys(siteId)];
+  // One read of what is available serves both: the groups that count and the ladders notices stand on.
+  const providers = await readPhiMembershipProviderIds(siteId);
+  const params: unknown[] = [siteId, userId, [...listPhiCountingLadders(new Set(providers)).keys()], providers];
   const conditions = [
     "t.site_id = $1",
     SITE_KIND_AVAILABLE_SQL,
-    USER_INBOX_SQL("$2", "$3"),
+    USER_INBOX_SQL("$2", "$3", "$4"),
     // A file has no participants and is listed in nobody's inbox; Staff reach it by its id.
     `t.kind <> ${PhisThreadKind.File}`,
   ];
@@ -925,7 +926,7 @@ export async function listThreadsForUser(
   }
   if (options.participantUserId != null) {
     params.push(options.participantUserId);
-    conditions.push(USER_MAY_SEE_SQL(`$${params.length}`));
+    conditions.push(USER_MAY_SEE_SQL(`$${params.length}`, "$4"));
   }
 
   const pageSize = Math.max(1, Math.min(200, Math.trunc(options.pageSize ?? 25) || 25));
@@ -944,12 +945,28 @@ export async function listThreadsForUser(
    * reads only what it filters on, once per thread; the reader's standing and which notice audiences have a
    * holder are read once for the whole listing (`phisNoticeInboxCtesSql`); the columns are read for the page.
    */
-  const { rows } = await pool.query<ThreadRow & { unread_count: number | string }>(
+  // Only threads the reader could be in are examined: their own, their groups' and the Site's notices.
+  const { rows: found } = await pool.query<ThreadRow & { unread_count: number | string }>(
     `WITH ${phisNoticeInboxCtesSql("$1", "$2", "$3")},
+     candidates AS (
+       SELECT participant.thread_id AS id
+       FROM phis.thread_participants participant
+       WHERE participant.user_id = $2
+       UNION
+       SELECT participant.thread_id
+       FROM phis.site_group_members member
+       JOIN phis.thread_participants participant ON participant.group_id = member.group_id
+       WHERE member.site_id = $1 AND member.user_id = $2
+       UNION
+       SELECT notice.id
+       FROM phis.threads notice
+       WHERE notice.site_id = $1 AND notice.kind = ${PhisThreadKind.Notice}
+     ),
      matching AS MATERIALIZED (
        SELECT t.id, t.updated_at,
               (${pointer} IS NOT NULL AND ${pointer} > COALESCE(reads.last_read_message_id, 0)) AS unread
-       FROM phis.threads t
+       FROM candidates
+       JOIN phis.threads t ON t.id = candidates.id
        LEFT JOIN phis.thread_reads reads
          ON reads.thread_id = t.id
         AND reads.user_id = $2
@@ -964,10 +981,14 @@ export async function listThreadsForUser(
      )
      SELECT ${threadColumns(isStaff)},
             reads.last_read_message_id,
-            (SELECT COUNT(*) FROM matching) AS total_count,
-            (SELECT COUNT(*) FILTER (WHERE matching.unread) FROM matching) AS unread_count
-     FROM page
-     JOIN phis.threads t ON t.id = page.id
+            counts.total_count,
+            counts.unread_count
+     FROM (
+       SELECT COUNT(*) AS total_count, COUNT(*) FILTER (WHERE matching.unread) AS unread_count FROM matching
+     ) AS counts
+     -- The counts answer for a page past the end too, as one row without a thread.
+     LEFT JOIN page ON TRUE
+     LEFT JOIN phis.threads t ON t.id = page.id
      LEFT JOIN phis.thread_messages latest
        ON latest.id = ${pointer}
      LEFT JOIN phis.thread_reads reads
@@ -978,14 +999,20 @@ export async function listThreadsForUser(
     params,
   );
 
+  const rows = found.filter((row) => row.id != null);
   await renderNoticeTexts(pool, { siteId, userId, threads: rows });
   return {
     rows: rows.map(projectThread),
-    total: Number(rows[0]?.total_count ?? 0),
-    unread: Number(rows[0]?.unread_count ?? 0),
+    total: Number(found[0]?.total_count ?? 0),
+    unread: Number(found[0]?.unread_count ?? 0),
     page,
     pageSize,
   };
+}
+
+/** `db` where it is a transaction's client, whose reads must run on it rather than on a second connection. */
+function transactionClient(db: DbQueryable) {
+  return db === getPool() ? undefined : db;
 }
 
 /**
@@ -993,7 +1020,7 @@ export async function listThreadsForUser(
  * (Supporter, Maintainer, Admin) is what lets anybody in, the reach rule says which tickets then.
  */
 async function readSupportThreadReach(db: DbQueryable, siteId: number, userId: number) {
-  const holds = await readPhisSiteAccessHolder(siteId, userId);
+  const holds = await readPhisSiteAccessHolder(siteId, userId, transactionClient(db));
   if (!holds(PHIS_SITE_ACCESS.support)) return null;
   const flags = await readCoreRoleFlags(db, siteId, userId);
   return readSupportTicketReach({
@@ -1021,6 +1048,11 @@ async function readThreadRow(
   params.push(viewerUserId);
   const readsParam = `$${params.length}`;
   const isStaff = knownStaff ?? await readerIsStaff(db, siteId, reader);
+  let providersParam = "$0";
+  if (reader.kind === "user") {
+    params.push(await readPhiMembershipProviderIds(siteId, transactionClient(db)));
+    providersParam = `$${params.length}`;
+  }
 
   const select = (predicate: string) => db.query<ThreadRow>(
     `SELECT ${threadColumns(isStaff)},
@@ -1039,7 +1071,7 @@ async function readThreadRow(
     params,
   );
 
-  let { rows } = await select(readerPredicate(reader, readerParam));
+  let { rows } = await select(readerPredicate(reader, readerParam, providersParam));
   /*
    * A Support thread is also reached by whoever reaches its ticket (`lib/support-reach.ts`): an Admin sees
    * every queue's tickets and so their conversations, without sitting in the queue's group. Asked only
@@ -1049,12 +1081,13 @@ async function readThreadRow(
   if (rows.length === 0 && reader.kind === "user") {
     const reach = await readSupportThreadReach(db, siteId, reader.userId);
     if (reach) {
-      const reachSql = supportTicketReachSql("reach_ticket", readerParam, reach);
+      const reachSql = supportTicketReachSql("reach_ticket", readerParam, reach, providersParam);
       ({ rows } = await select(`(t.kind = ${PhisThreadKind.Support} AND EXISTS (
         SELECT 1 FROM phis.support_tickets reach_ticket
         WHERE reach_ticket.thread_id = t.id
           AND reach_ticket.site_id = t.site_id
           AND ${readerParam}::int IS NOT NULL
+          AND ${providersParam}::text[] IS NOT NULL
           ${reachSql ? `AND ${reachSql}` : ""}
       ))`));
     }
@@ -1156,6 +1189,27 @@ export async function canReaderSeeThread(
 }
 
 /**
+ * Whether a person takes part in a Support thread other than as a participant of their own: the ticket's
+ * assignee, or a member of a group that sits in the thread (the queue's).
+ */
+export function supportStandingSql(threadParam: string, userExpr: string, siteParam: string, providersParam: string) {
+  return `(EXISTS (
+      SELECT 1 FROM phis.support_tickets held
+      WHERE held.thread_id = ${threadParam} AND held.assignee_user_id = ${userExpr}
+    ) OR EXISTS (
+      SELECT 1
+      FROM phis.thread_participants seated
+      JOIN phis.site_group_members member ON member.group_id = seated.group_id
+      JOIN phis.site_groups grp ON grp.id = member.group_id
+      WHERE seated.thread_id = ${threadParam}
+        AND (seated.flags & ${PhisThreadParticipantFlag.Left}) = 0
+        AND member.site_id = ${siteParam}
+        AND member.user_id = ${userExpr}
+        AND ${phiEffectiveMembershipSql("member", "grp", providersParam)}
+    ))`;
+}
+
+/**
  * Which messages of a Support ticket's conversation may reach an Add-on, beyond `Internal` and
  * `Confidential` (THREADS.md section 12, "The ticket type decides what leaves").
  *
@@ -1168,6 +1222,7 @@ export async function canReaderSeeThread(
  */
 async function readSupportExportRule(
   db: DbQueryable,
+  siteId: number,
   threadId: number,
   providerId: string,
   participants: readonly ThreadParticipantRow[],
@@ -1183,9 +1238,23 @@ async function readSupportExportRule(
   const silentRequesters = new Set(participants
     .filter((participant) =>
       participant.user_id != null
-      && (participant.flags & PhisThreadParticipantFlag.Requester) !== 0
+      // A former requester (`Left`) keeps their answer for what they wrote.
+      && (participant.flags & (PhisThreadParticipantFlag.Requester | PhisThreadParticipantFlag.Left)) !== 0
       && (participant.flags & PhisThreadParticipantFlag.ExternalConsent) === 0)
     .map((participant) => participant.user_id));
+  // A former requester who still works the ticket is heard as whoever they are now.
+  const former = participants
+    .filter((participant) => (participant.flags & PhisThreadParticipantFlag.Left) !== 0
+      && silentRequesters.has(participant.user_id))
+    .map((participant) => participant.user_id);
+  if (external && former.length > 0) {
+    const { rows: standing } = await db.query<{ user_id: number }>(
+      `SELECT former.user_id FROM unnest($2::int[]) AS former(user_id)
+       WHERE ${supportStandingSql("$1", "former.user_id", "$3", "$4")}`,
+      [threadId, former, siteId, await readPhiMembershipProviderIds(siteId)],
+    );
+    for (const row of standing) silentRequesters.delete(row.user_id);
+  }
   return (row: ThreadMessageRow) => {
     if (row.author_provider_id === providerId) return true;
     if (!external) return false;
@@ -1231,11 +1300,13 @@ export async function getThreadDetail(
   }
   const assets = await readMessageAssets(pool, threadId, window.messages.map((row) => row.id));
   const mayLeave = reader.kind === "provider" && thread.kind === PhisThreadKind.Support
-    ? await readSupportExportRule(pool, threadId, reader.providerId, participants)
+    ? await readSupportExportRule(pool, siteId, threadId, reader.providerId, participants)
     : undefined;
   return {
     thread: projectThread(thread),
-    participants: participants.map(projectParticipant),
+    participants: participants
+      .filter((participant) => (participant.flags & PhisThreadParticipantFlag.Left) === 0)
+      .map(projectParticipant),
     messages: window.messages.map((row) => projectMessage(row, reader, assets.get(row.id) ?? [], mayLeave)),
     hasMoreMessages: window.hasMore,
   };
@@ -1667,10 +1738,10 @@ export async function createThread(input: CreateThreadInput): Promise<PhisThread
 async function assertSupportAnswerLevel(db: DbQueryable, siteId: number, threadId: number, userId: number) {
   const { rows } = await db.query<{ requester_user_id: number | null; level: number | null }>(
     `SELECT ticket.requester_user_id,
-            CASE WHEN ticket.queue_id IS NULL THEN NULL ELSE ${supportQueueLevelSql("ticket.queue_id", "$3")} END AS level
+            CASE WHEN ticket.queue_id IS NULL THEN NULL ELSE ${supportQueueLevelSql("ticket.queue_id", "$3", "$4")} END AS level
      FROM phis.support_tickets ticket
      WHERE ticket.site_id = $1 AND ticket.thread_id = $2`,
-    [siteId, threadId, userId],
+    [siteId, threadId, userId, await readPhiMembershipProviderIds(siteId, transactionClient(db))],
   );
   const ticket = rows[0];
   const level = ticket?.level ?? 0;
@@ -1826,16 +1897,16 @@ const FILE_STAYS_OPEN = "A person's file stays open; it is neither archived nor 
  */
 const NOTICE_BELONGS_TO_SENDER = "A notice is opened and closed by its sender; it is neither archived nor locked by hand.";
 
-/**
- * Moves a thread between open and archived.
- *
- * On a transaction, although the update is one statement, because it is not the only thing that has to
- * happen: the Add-ons linked to this thread are owed the change, and a notification written outside the
- * transaction that caused it is one that can survive a rollback and announce something that never was.
- *
- * A status that is already the one asked for answers yes and writes nothing -- the caller wanted the
- * thread archived and it is, which is not a failure and is not a change worth telling anybody about.
- */
+/** Whether this person is the thread's requester, who neither locks nor archives a Support thread. */
+async function isThreadRequester(db: DbQueryable, threadId: number, userId: number) {
+  const { rowCount } = await db.query(
+    `SELECT 1 FROM phis.thread_participants
+     WHERE thread_id = $1 AND user_id = $2 AND (flags & $3) <> 0`,
+    [threadId, userId, PhisThreadParticipantFlag.Requester],
+  );
+  return (rowCount ?? 0) > 0;
+}
+
 /**
  * Locks a thread against new messages, or opens it again.
  *
@@ -1861,12 +1932,7 @@ export async function setThreadLocked(input: {
       throw new PhisThreadError(NOTICE_BELONGS_TO_SENDER);
     }
     if (thread.kind === PhisThreadKind.Support && input.reader.kind === "user") {
-      const { rowCount: requester } = await client.query(
-        `SELECT 1 FROM phis.thread_participants
-         WHERE thread_id = $1 AND user_id = $2 AND (flags & $3) <> 0`,
-        [input.threadId, input.reader.userId, PhisThreadParticipantFlag.Requester],
-      );
-      if ((requester ?? 0) > 0) {
+      if (await isThreadRequester(client, input.threadId, input.reader.userId)) {
         throw new PhisThreadError("The requester of a Support thread cannot lock it.");
       }
     }
@@ -1916,6 +1982,16 @@ async function mayChangeThreadStatus(
   );
 }
 
+/**
+ * Moves a thread between open and archived.
+ *
+ * On a transaction, although the update is one statement, because it is not the only thing that has to
+ * happen: the Add-ons linked to this thread are owed the change, and a notification written outside the
+ * transaction that caused it is one that can survive a rollback and announce something that never was.
+ *
+ * A status that is already the one asked for answers yes and writes nothing -- the caller wanted the
+ * thread archived and it is, which is not a failure and is not a change worth telling anybody about.
+ */
 export async function setThreadStatus(input: {
   siteId: number;
   threadId: number;
@@ -1938,12 +2014,7 @@ export async function setThreadStatus(input: {
       if (thread.kind === PhisThreadKind.Support && input.reader.kind === "user") {
         // An archived thread takes no more messages, so the requester closing it would leave the queue
         // unable to answer the ticket it is still working. Its status follows the ticket's workflow.
-        const { rowCount: requester } = await client.query(
-          `SELECT 1 FROM phis.thread_participants
-           WHERE thread_id = $1 AND user_id = $2 AND (flags & $3) <> 0`,
-          [input.threadId, input.reader.userId, PhisThreadParticipantFlag.Requester],
-        );
-        if ((requester ?? 0) > 0) {
+        if (await isThreadRequester(client, input.threadId, input.reader.userId)) {
           throw new PhisThreadError("The requester of a Support thread cannot change its status.");
         }
       }
@@ -2178,6 +2249,7 @@ export async function listThreadCandidates(siteId: number, userId: number) {
        ON grp.id = member.group_id
       AND grp.retired_at IS NULL
      WHERE claim.site_id = $1
+       AND claim.user_id IN (${phiSiteStaffCandidateIdsSql("$1")})
        AND ${phiEffectiveCoreRoleFlagsSql("claim.site_id", "claim.user_id")} <> 0
        AND account.id <> $2
        AND (
@@ -2358,12 +2430,12 @@ export async function readThreadMessageAsset(input: {
   assetId: number;
 }) {
   const pool = getPool();
-  const thread = await readThreadRow(pool, input.siteId, input.reader, input.threadId);
+  // `Internal` is Staff's to read, and an attachment is not a way around that.
+  const includeInternal = await readerIsStaff(pool, input.siteId, input.reader);
+  const thread = await readThreadRow(pool, input.siteId, input.reader, input.threadId, includeInternal);
   if (!thread) {
     return null;
   }
-  // `Internal` is Staff's to read, and an attachment is not a way around that.
-  const includeInternal = await readerIsStaff(pool, input.siteId, input.reader);
   const { rows } = await pool.query<{ asset_id: number; flags: number }>(
     `SELECT link.asset_id, message.flags
      FROM phis.thread_message_assets link
@@ -2426,11 +2498,11 @@ export async function readThreadMessageForTranslation(input: {
   messageId: number;
 }): Promise<ThreadMessageTranslationSource | null> {
   const pool = getPool();
-  const thread = await readThreadRow(pool, input.siteId, input.reader, input.threadId);
+  const includeInternal = await readerIsStaff(pool, input.siteId, input.reader);
+  const thread = await readThreadRow(pool, input.siteId, input.reader, input.threadId, includeInternal);
   if (!thread) {
     return null;
   }
-  const includeInternal = await readerIsStaff(pool, input.siteId, input.reader);
 
   const { rows } = await pool.query<{
     body_text: string;

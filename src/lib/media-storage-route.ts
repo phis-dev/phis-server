@@ -45,3 +45,18 @@ export async function openPhisMediaStorageForRoute(
     };
   }
 }
+
+/** A refusal of `openPhisMediaStorageForRoute` on its way up from a helper to the route that answers it. */
+export class PhisMediaStorageRefusedError extends Error {
+  constructor(readonly refusal: NextResponse) {
+    super("Storage is not available on this server.");
+    this.name = "PhisMediaStorageRefusedError";
+  }
+}
+
+/** The same Storage Service for a helper a route calls: the refusal is thrown, and the route answers it. */
+export async function requirePhisMediaStorage(profile: PhisMediaStorageProfileInput, siteKey?: string | null) {
+  const opened = await openPhisMediaStorageForRoute(profile, siteKey);
+  if (opened.refusal) throw new PhisMediaStorageRefusedError(opened.refusal);
+  return opened.storage;
+}

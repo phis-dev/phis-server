@@ -1431,7 +1431,7 @@ Contract:
 - Because a Widget body is persisted both in the revision `tree_json` and in its `site_content` row, one authored reference legitimately produces one Page-source row and one Content-source row. The per-source breakdown keeps that visible; the sum is a location count, not a distinct-authored-reference count.
 - The Area source is the `tree_json` counterpart to the Page source, written by the Area draft save inside the same transaction. Area-owned trusted bodies reach the index through the Content source; the Area source covers references in Area widget or Region config, which carry no content binding.
 - The Theme source is the Site-wide carrier no CMS tree reaches. One Scope per Site, a key without an Area prefix, and it holds the Root background a Module's ground was taken over into plus the brand logo. A Theme row names no Area, and a Page reference in a Theme is invalid because a Site-wide Scope has no Area to resolve one in. Written by the Theme draft save and rewritten by the Theme publish, which may promote a revision other than the current draft.
-- `source_revision_id` is what makes a row's own liveness readable. Page, Navigation, Area, and Theme sources index the revision that was just written, and a draft save leaves the published revision's rows standing. A row naming a revision its Scope points at from none of its pointers is dead, and every pointer change, restore and history delete drops such rows in its own transaction: under `ON DELETE RESTRICT` a dead row would otherwise refuse the delete of an Asset the guard reports as unreferenced. The readers that would act on a row -- the Asset delete guard and the affected-reference count behind a path change -- still disregard one over the same Scope joins. An Area Scope is reconciled against its two structure pointers, `published_revision_id` and `working_draft_revision_id`: its Module pointers name Modules revisions, which index nothing. The Area structure publish rewrites the set for the tree it published, so a Draft that reached the Scope by a restore is indexed once it goes live. Publishing promotes the draft revision rather than creating one, so a published reference keeps matching. Content sources are exempt: their revision is a content version, and the orphan collector already removes their rows when a discarded Draft leaves the content unreferenced.
+- `source_revision_id` is what makes a row's own liveness readable. Page, Navigation, Area, and Theme sources index the revision that was just written, and a draft save leaves the published revision's rows standing. A row naming a revision its Scope points at from none of its pointers is dead, and every pointer change, restore and history delete drops such rows in its own transaction: under `ON DELETE RESTRICT` a dead row would otherwise refuse the delete of an Asset the guard reports as unreferenced. The readers that would act on a row -- the Asset delete guard and the affected-reference count behind a path change -- still disregard one over the same Scope joins. An Area Scope is reconciled against its two structure pointers, `published_revision_id` and `working_draft_revision_id`: its Module pointers name Modules revisions, which index nothing. The Area structure publish rewrites the set for the tree it published; the Page, Navigation and Theme publish routes do so when they publish a Draft, so a Draft that reached the Scope by a restore is refused there, as by a save, where it names a target that is gone. Publishing the published revision again and a Site transfer do not. Publishing promotes the draft revision rather than creating one, so a published reference keeps matching. Content sources are exempt: their revision is a content version, and the orphan collector already removes their rows when a discarded Draft leaves the content unreferenced.
 
 ### CMS node identity target contract
 
@@ -2381,7 +2381,7 @@ Contract:
 - `flags` are `PhisThreadParticipantFlag`:
   - `1 = Requester`: the person a Support thread is about.
   - `2 = ExternalConsent`: this requester has acknowledged that the conversation is mirrored outside, without which their own messages are not exported.
-  - `4 = Left`.
+  - `4 = Left`: no longer part of the conversation. A ticket's former requester is marked `Left` (without `Requester`) when the requester changes; the row keeps their `ExternalConsent` answer, which still decides whether what they wrote is exported, unless they still take part as the ticket's assignee or through a group in the thread.
   - `8 = Muted`: reserved. Core sends no notification for a thread message yet, so there is nothing for it to silence; it takes effect with thread notifications and has no setter until then.
 - At most one participant per thread carries `Requester`: internal messages are written past that person, so a second one would make "hidden from them" a question with two answers.
 - Recommended uniqueness: `(thread_id, user_id)` where `user_id IS NOT NULL`, `(thread_id, group_id)` where `group_id IS NOT NULL`.
@@ -3412,6 +3412,8 @@ Thread contract:
 - `error TEXT NULL`
 - unique index `job_runs_slot_unique` on `(owner, job_id, COALESCE(site_id, 0), slot_at)`
 - partial index `(locked_until) WHERE finished_at IS NULL`; partial index `(finished_at) WHERE finished_at IS NOT NULL`
+- unique index `job_runs_one_unfinished` on `(owner, job_id, COALESCE(site_id, 0)) WHERE finished_at IS NULL`:
+  two claims made at the same instant cannot both start the job
 
 Contract (SERVER_ADDONS.md, Jobs; `src/db/job-runs.mts`, `src/lib/jobs/scheduler.ts`):
 - One row per moment a schedule named. A moment is claimed by inserting its row; the unique index on
@@ -3419,7 +3421,8 @@ Contract (SERVER_ADDONS.md, Jobs; `src/db/job-runs.mts`, `src/lib/jobs/scheduler
   instance computes the same moment from its clock (`src/lib/jobs/slots.ts`) and asks the database.
 - `locked_until` is the runner's lease, renewed every 30 seconds while the job runs. A row unfinished
   past its lease belonged to an instance that died mid-run; the next tick of any instance takes it over
-  (`flags & 2`) under a fresh lease and runs the job again, which is why a job must be repeatable.
+  (`flags & 2`) under a fresh lease and runs the job again, which is why a job must be repeatable. An
+  instance never takes over a run it is executing itself.
 - A moment whose predecessor's run still holds a live lease is inserted finished with `flags & 4`
   (skipped) and an `error` saying so: a slow job never runs beside itself, and the ledger shows the
   moment it missed.

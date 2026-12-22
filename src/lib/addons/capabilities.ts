@@ -23,13 +23,14 @@ import { quotePhiIdentifier } from "./schema-ddl.ts";
 import { readEffectiveGroupMembershipFlags } from "@/db/site-groups";
 import { findEnabledMemberOfEntitlementSubject } from "@/db/entitlements.mts";
 import { PhiGroupMembershipFlags, phiGroupLevelOf } from "@/lib/constants/site-groups";
-import { holdsPhisBillingRole, readPhisSiteAccessHolder } from "./site-access.ts";
+import { holdsPhisBillingRole, phisSiteAccessHolderOf } from "./site-access.ts";
 import type { PhisSiteAccessHolder } from "./site-access.ts";
 import { getPhisConfigSync } from "@/lib/config";
 import { resolvePhiSiteSourceLocale } from "@/lib/config-core";
 import { getPool } from "@/lib/db";
 import { buildPhisAddonDataCapability } from "./data-capability.ts";
-import { buildPhisAddonLevelsCapability, phisOwnLadderOf, readPhisActingSubject, type PhisActingSubject } from "./levels-capability.ts";
+import { buildPhisAddonLevelsCapability, phisActingSubjectWithLadder, phisOwnLadderOf, type PhisActingSubject } from "./levels-capability.ts";
+import { getEffectiveUserSiteAuthorization } from "@/db/user-site-memberships";
 import { hasPhiLevel, type PhiLadderKey } from "@phis/contracts/access";
 import { meetsPhisLevelRequirement, phisLevelValue } from "@phis/contracts/levels";
 import { buildPhisAddonGroupsCapability } from "./groups-capability.ts";
@@ -73,6 +74,8 @@ import type { PhisAddonManifestV1 } from "./contract.ts";
  * capability this release does not offer, so what is missing here is missing because it was never
  * asked for.
  */
+
+type PhisGroupFlagsRead = Map<number, Promise<number>>;
 
 type RowScope = {
   ownerUserId: number | null;
@@ -152,12 +155,14 @@ export function buildPhisAddonRowAuthority(input: {
   return async (
     db: Pick<PoolClient, "query">,
     row: { table: string; id: number | string; intent: PhisRowIntent },
+    /** The group flags read so far in the caller's transaction. */
+    groupFlags?: PhisGroupFlagsRead,
   ) => {
     if (actorUserId == null) {
       return false;
     }
     const scope = await readRowScope(db, manifest, siteId, row.table, row.id);
-    return scope ? mayActOnScopedRow({ siteId, actorUserId, scope, intent: row.intent, db }) : false;
+    return scope ? mayActOnScopedRow({ siteId, actorUserId, scope, intent: row.intent, db, groupFlags }) : false;
   };
 }
 
@@ -174,6 +179,7 @@ async function mayActOnScopedRow(input: {
   scope: RowScope;
   intent: PhisRowIntent;
   db: Pick<PoolClient, "query">;
+  groupFlags?: PhisGroupFlagsRead;
 }) {
   const { scope } = input;
   if (!scope.ownerScoped && !scope.groupScoped) {
@@ -191,13 +197,7 @@ async function mayActOnScopedRow(input: {
   if (scope.groupId == null) {
     return false;
   }
-  const flags = await readEffectiveGroupMembershipFlags(
-    input.siteId,
-    scope.groupId,
-    input.actorUserId,
-    undefined,
-    input.db,
-  );
+  const flags = await readGroupFlags(input.siteId, scope.groupId, input.actorUserId, input.db, input.groupFlags);
   const holds = (level: number) => (flags & level) === level;
   if (!holds(PhiGroupMembershipFlags.Member)) {
     return false;
@@ -213,6 +213,22 @@ async function mayActOnScopedRow(input: {
     : holds(PhiGroupMembershipFlags.Manager);
 }
 
+/** The actor's flags in one group, read once per group where the caller holds a `held` for its transaction. */
+function readGroupFlags(
+  siteId: number,
+  groupId: number,
+  actorUserId: number,
+  db: Pick<PoolClient, "query"> | undefined,
+  held: PhisGroupFlagsRead | undefined,
+) {
+  let flags = held?.get(groupId);
+  if (!flags) {
+    flags = readEffectiveGroupMembershipFlags(siteId, groupId, actorUserId, undefined, db);
+    held?.set(groupId, flags);
+  }
+  return flags;
+}
+
 /**
  * Whether the actor stands in one group at all.
  *
@@ -225,11 +241,12 @@ async function actorStandsInGroup(
   groupId: unknown,
   actorUserId: number | null,
   db?: Pick<PoolClient, "query">,
+  groupFlags?: PhisGroupFlagsRead,
 ) {
   if (actorUserId == null || !Number.isSafeInteger(groupId) || (groupId as number) <= 0) {
     return false;
   }
-  const flags = await readEffectiveGroupMembershipFlags(siteId, groupId as number, actorUserId, undefined, db);
+  const flags = await readGroupFlags(siteId, groupId as number, actorUserId, db, groupFlags);
   return (flags & PhiGroupMembershipFlags.Member) === PhiGroupMembershipFlags.Member;
 }
 
@@ -292,6 +309,8 @@ export function buildPhisAddonCapabilities(input: {
   unauthenticated?: boolean;
   /** The Site's locales where the caller has read them already; the text capabilities read them on first need otherwise. */
   availableLocales?: readonly string[];
+  /** The actor's authorization on this Site where the caller has read it in this request (route admission). */
+  actorAuthorization?: Awaited<ReturnType<typeof getEffectiveUserSiteAuthorization>>;
 }): PhisAddonCapabilities {
   const capabilities: PhisAddonCapabilities = {};
   if (input.siteId == null) {
@@ -301,20 +320,20 @@ export function buildPhisAddonCapabilities(input: {
   const siteId = input.siteId;
   const required = input.manifest.requiredCoreCapabilities;
   /*
-   * The actor's authorization snapshot, read at most once for everything built here that asks a Site
-   * access: `authorization:v1`'s `hasSiteAccess`, `entitlements:v1`'s `subjectForUser` and `redeliver`,
-   * `threads:v1`'s `fileOf`, and `users:v1`, whose staff road it decides. Read on the first question, not
-   * before: most requests ask none.
+   * The actor's authorization snapshot, read at most once for everything built here: the Site accesses
+   * (`authorization:v1`'s `hasSiteAccess`, `entitlements:v1`, `threads:v1`'s `fileOf`, `users:v1`) and the
+   * standing below are both derived from it. Read on the first question, not before: most requests ask none.
    */
   const actorUserId = input.actorUserId;
-  let siteAccess: Promise<PhisSiteAccessHolder> | undefined;
-  const readSiteAccess = () => {
-    if (actorUserId == null) {
-      return Promise.resolve<PhisSiteAccessHolder>(() => false);
-    }
-    siteAccess ??= readPhisSiteAccessHolder(siteId, actorUserId);
-    return siteAccess;
+  // Nobody signed this request: what every capability that writes, or hands out a reach, refuses.
+  const unverified = input.unauthenticated === true && input.systemAuthority !== true;
+  let snapshot = input.actorAuthorization ? Promise.resolve(input.actorAuthorization) : undefined;
+  const readSnapshot = (userId: number, db?: Pick<PoolClient, "query">) => {
+    snapshot ??= getEffectiveUserSiteAuthorization(userId, siteId, db);
+    return snapshot;
   };
+  const readSiteAccess = async (): Promise<PhisSiteAccessHolder> =>
+    actorUserId == null ? () => false : phisSiteAccessHolderOf(await readSnapshot(actorUserId));
   const authorization = buildAuthorizationCapability({
     manifest: input.manifest,
     siteId,
@@ -325,19 +344,15 @@ export function buildPhisAddonCapabilities(input: {
     capabilities.authorization = authorization;
   }
   /*
-   * The actor's standing -- effective Core roles and level claims -- read at most once, on the first
-   * question: what a query's, a slot's or a group writer's `requires` is met by, and what `levels:v1`
-   * answers. Used whether or not the Add-on asked for `levels:v1`, for the reason the evaluator above is: a
-   * query that states `requires` is guarded by Core, and an Add-on must not be able to drop the guard by
-   * leaving a capability out of its manifest.
+   * The actor's standing -- effective Core roles and level claims: what a query's, a slot's or a group
+   * writer's `requires` is met by, and what `levels:v1` answers. Used whether or not the Add-on asked for
+   * `levels:v1`, for the reason the evaluator above is: a query that states `requires` is guarded by Core,
+   * and an Add-on must not be able to drop the guard by leaving a capability out of its manifest.
    */
-  let subject: Promise<PhisActingSubject> | undefined;
-  const readSubject = (db?: Pick<PoolClient, "query">) => {
-    subject ??= actorUserId == null
-      ? Promise.resolve<PhisActingSubject>({ authenticated: false, enabled: false, coreRoleFlags: 0, roleClaims: [], levelClaims: [] })
-      : readPhisActingSubject(siteId, actorUserId, phisOwnLadderOf(input.manifest), db);
-    return subject;
-  };
+  const readSubject = async (db?: Pick<PoolClient, "query">): Promise<PhisActingSubject> =>
+    actorUserId == null
+      ? { authenticated: false, enabled: false, coreRoleFlags: 0, roleClaims: [], levelClaims: [] }
+      : phisActingSubjectWithLadder(await readSnapshot(actorUserId, db), phisOwnLadderOf(input.manifest));
   /** Whether the actor meets a requirement; a job and a verified hook act as the Add-on and meet every one. */
   const meets = input.systemAuthority
     ? () => Promise.resolve(true)
@@ -378,14 +393,14 @@ export function buildPhisAddonCapabilities(input: {
       actorUserId: input.actorUserId,
       mayActOnRow: input.systemAuthority
         ? () => Promise.resolve(true)
-        : ({ table, id, intent, db }) => rowAuthority(db, { table, id: id as number | string, intent }),
+        : ({ table, id, intent, db, groupFlags }) => rowAuthority(db, { table, id: id as number | string, intent }, groupFlags),
       mayUseGroup: input.systemAuthority
         ? () => Promise.resolve(true)
-        : (groupId, db) => actorStandsInGroup(siteId, groupId, input.actorUserId, db),
+        : (groupId, db, groupFlags) => actorStandsInGroup(siteId, groupId, input.actorUserId, db, groupFlags),
       meets,
       caller: input.systemAuthority !== true && input.unauthenticated !== true && input.actorUserId != null,
       resolveOwner: (subject, db) => findEnabledMemberOfEntitlementSubject(db ?? getPool(), siteId, subject),
-      unauthenticated: input.unauthenticated === true && input.systemAuthority !== true,
+      unauthenticated: unverified,
       rowAssets,
     });
   }
@@ -403,7 +418,7 @@ export function buildPhisAddonCapabilities(input: {
       declared: input.manifest.occasions ?? [],
       // An unsigned hook may change nothing, and a message written down is a change. A verified one
       // carries system authority and writes as a job does.
-      unauthenticated: input.unauthenticated === true && input.systemAuthority !== true,
+      unauthenticated: unverified,
     });
   }
   if (required.includes(PHIS_CORE_CAPABILITIES.notices)) {
@@ -411,7 +426,7 @@ export function buildPhisAddonCapabilities(input: {
       manifest: input.manifest,
       siteId,
       // An unsigned hook may change nothing, and a notice is a change. A verified one writes as a job does.
-      unauthenticated: input.unauthenticated === true && input.systemAuthority !== true,
+      unauthenticated: unverified,
     });
   }
   if (required.includes(PHIS_CORE_CAPABILITIES.levels)) {
@@ -424,7 +439,7 @@ export function buildPhisAddonCapabilities(input: {
       siteKey: input.siteKey,
       declared: input.manifest.emits ?? [],
       // An unsigned hook may change nothing, and an outbox row is a change.
-      unauthenticated: input.unauthenticated === true && input.systemAuthority !== true,
+      unauthenticated: unverified,
       hop: input.eventHop ?? 0,
     });
   }
@@ -439,7 +454,7 @@ export function buildPhisAddonCapabilities(input: {
       actorUserId: input.actorUserId,
       readSiteAccess,
       holdsOwnLadderEditor: () => meets([{ ladder: input.manifest.addonId as `@${string}/${string}`, minLevel: "editor" }]),
-      unauthenticated: input.unauthenticated === true && input.systemAuthority !== true,
+      unauthenticated: unverified,
     });
   }
   if (required.includes(PHIS_CORE_CAPABILITIES.billing)) {
@@ -451,7 +466,7 @@ export function buildPhisAddonCapabilities(input: {
       actorUserId: actor,
       // The Site role Admin or Accountant, never the Site access `accounting` (owner, 2026-11-27).
       billingStaff: async () => actor != null && holdsPhisBillingRole(siteId, actor),
-      unauthenticated: input.unauthenticated === true && input.systemAuthority !== true,
+      unauthenticated: unverified,
     });
   }
   // The Site's source language, which a product's and an Add-on's texts are read against; Core's configuration's.
@@ -463,7 +478,7 @@ export function buildPhisAddonCapabilities(input: {
       addonId: input.manifest.addonId,
       siteId,
       siteSourceLocale,
-      unauthenticated: input.unauthenticated === true && input.systemAuthority !== true,
+      unauthenticated: unverified,
       availableLocales: input.availableLocales,
     });
   }
@@ -475,7 +490,7 @@ export function buildPhisAddonCapabilities(input: {
       siteSourceLocale,
       // What it records without naming a language is its own, shipped text (validated at manifest read).
       addonSourceLocale: input.manifest.sourceLocale ?? null,
-      unauthenticated: input.unauthenticated === true && input.systemAuthority !== true,
+      unauthenticated: unverified,
       availableLocales: input.availableLocales,
     });
   }
@@ -491,7 +506,7 @@ export function buildPhisAddonCapabilities(input: {
       siteKey: input.siteKey ?? null,
       actorUserId: input.actorUserId,
       onBehalf: input.manifest.cdn?.deliver?.onBehalf !== undefined,
-      unauthenticated: input.unauthenticated === true && input.systemAuthority !== true,
+      unauthenticated: unverified,
     });
   }
   if (required.includes(PHIS_CORE_CAPABILITIES.media)) {
@@ -499,7 +514,7 @@ export function buildPhisAddonCapabilities(input: {
     capabilities.media = buildPhisAddonMediaCapability({
       addonId: input.manifest.addonId,
       siteId,
-      unauthenticated: input.unauthenticated === true && input.systemAuthority !== true,
+      unauthenticated: unverified,
     });
   }
   if (required.includes(PHIS_CORE_CAPABILITIES.mediaRelease) && input.siteKey) {
@@ -513,7 +528,7 @@ export function buildPhisAddonCapabilities(input: {
       siteId,
       siteKey: input.siteKey,
       actorUserId: input.actorUserId,
-      unauthenticated: input.unauthenticated === true && input.systemAuthority !== true,
+      unauthenticated: unverified,
     });
   }
   if (required.includes(PHIS_CORE_CAPABILITIES.siteIdentity)) {
@@ -524,7 +539,7 @@ export function buildPhisAddonCapabilities(input: {
     capabilities.siteIdentity = buildPhisAddonSiteIdentityCapability({
       addonId: input.manifest.addonId,
       siteId,
-      unauthenticated: input.unauthenticated === true && input.systemAuthority !== true,
+      unauthenticated: unverified,
     });
   }
   if (required.includes(PHIS_CORE_CAPABILITIES.threads)) {
@@ -545,7 +560,7 @@ export function buildPhisAddonCapabilities(input: {
       usersBackground: input.manifest.users?.background ?? [],
       // A verified hook carries `systemAuthority`, which is what tells it apart from the unsigned
       // request that reached the same address.
-      unauthenticated: input.unauthenticated === true && input.systemAuthority !== true,
+      unauthenticated: unverified,
     });
   }
   if (required.includes(PHIS_CORE_CAPABILITIES.users)) {
@@ -564,7 +579,7 @@ export function buildPhisAddonCapabilities(input: {
       holdsLevel: async (level) => actorUserId != null
         && hasPhiLevel(await readSubject(), input.manifest.addonId as PhiLadderKey, phisLevelValue(level)),
       background: input.systemAuthority === true && input.actorUserId == null,
-      unauthenticated: input.unauthenticated === true && input.systemAuthority !== true,
+      unauthenticated: unverified,
     });
   }
   if (required.includes(PHIS_CORE_CAPABILITIES.accessLog)) {
@@ -576,7 +591,7 @@ export function buildPhisAddonCapabilities(input: {
       addonId: input.manifest.addonId,
       siteId,
       manifest: input.manifest,
-      unauthenticated: input.unauthenticated === true && input.systemAuthority !== true,
+      unauthenticated: unverified,
     });
   }
   if (required.includes(PHIS_CORE_CAPABILITIES.resourceLinks)) {
@@ -589,7 +604,7 @@ export function buildPhisAddonCapabilities(input: {
       addonId: input.manifest.addonId,
       siteId,
       actorUserId: input.actorUserId,
-      unauthenticated: input.unauthenticated === true && input.systemAuthority !== true,
+      unauthenticated: unverified,
     });
   }
   if (required.includes(PHIS_CORE_CAPABILITIES.support)) {
@@ -601,7 +616,7 @@ export function buildPhisAddonCapabilities(input: {
       addonId: input.manifest.addonId,
       siteId,
       actorUserId: input.actorUserId,
-      unauthenticated: input.unauthenticated === true && input.systemAuthority !== true,
+      unauthenticated: unverified,
     });
   }
   if (required.includes(PHIS_CORE_CAPABILITIES.groups)) {
@@ -642,7 +657,7 @@ export function buildPhisAddonCapabilities(input: {
         addonId: input.manifest.addonId,
         siteId,
         siteKey,
-        unauthenticated: input.unauthenticated === true && input.systemAuthority !== true,
+        unauthenticated: unverified,
       });
     }
     if (required.includes(PHIS_CORE_CAPABILITIES.storage)) {
@@ -651,7 +666,7 @@ export function buildPhisAddonCapabilities(input: {
         siteId,
         siteKey,
         readMaxObjectBytes: async () => (await ensureSiteMediaConfig(siteId)).maxObjectBytes,
-        unauthenticated: input.unauthenticated === true && input.systemAuthority !== true,
+        unauthenticated: unverified,
       });
     }
     if (required.includes(PHIS_CORE_CAPABILITIES.assets)) {
@@ -675,7 +690,7 @@ export function buildPhisAddonCapabilities(input: {
         // lifecycle and therefore one address it can be delivered to.
         proxyUploadUrl: ({ token }) => `/api/site/media/uploads/${token}`,
         announcesChanges: (input.manifest.eventHandlers ?? []).some((handler) => handler.event === PHIS_ADDON_EVENTS.assetChanged),
-        unauthenticated: input.unauthenticated === true && input.systemAuthority !== true,
+        unauthenticated: unverified,
       });
     }
     if (required.includes(PHIS_CORE_CAPABILITIES.secrets)) {
@@ -684,6 +699,7 @@ export function buildPhisAddonCapabilities(input: {
         siteId,
         siteKey,
         manifest: input.manifest,
+        unauthenticated: unverified,
         // A granted instance's fields are the owner's kind, as its installed manifest declares it today.
         ownerKind: (addonId, kind) => findPhisSecretKind(
           addonId === input.manifest.addonId ? input.manifest : getPhisAddonInstalledManifest()[addonId]?.manifest,

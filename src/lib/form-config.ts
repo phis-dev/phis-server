@@ -11,8 +11,7 @@ export async function getFormGuardSecret(siteId: number) {
   return siteConfig.formGuardSecret;
 }
 
-export function getFormTimingWindow(form: string) {
-  void form;
+export function getFormTimingWindow() {
   const config = getPhisConfigSync();
   const timing = config.forms?.timeouts;
   const minAgeMs = Number(timing?.minSubmitMs ?? 2000);

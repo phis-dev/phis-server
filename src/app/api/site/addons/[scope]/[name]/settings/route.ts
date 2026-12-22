@@ -31,6 +31,10 @@ type SettingValue = string | number | boolean | null;
 export async function GET(request: NextRequest, { params }: Params) {
   const found = await resolve(request, params);
   if (found.error) return found.error;
+  return answerSettings(found);
+}
+
+async function answerSettings(found: { addonId: string; siteId: number; declared: Parameters<typeof buildPhisAddonSettingViews>[0] }) {
   const stored = await readPhisAddonSettings(getPool(), found.addonId, found.siteId);
   const settings = buildPhisAddonSettingViews(found.declared, stored);
   return NextResponse.json({ settings } satisfies PhisAddonSettingsResponse);
@@ -80,9 +84,8 @@ export async function PUT(request: NextRequest, { params }: Params) {
   } finally {
     client.release();
   }
-  return GET(request, { params });
+  return answerSettings(found);
 }
-
 
 async function resolve(request: NextRequest, params: Params["params"]) {
   const guarded = await requireSiteAuthenticatedApiContext(request);

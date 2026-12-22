@@ -1,7 +1,7 @@
 import "server-only";
 
 import {
-  countSiteUserIdentitiesByIssuer,
+  countSiteUserIdentitiesByIssuers,
   listAuthProviderInstallations,
   listSiteAuthMethods,
   type AuthProviderInstallation,
@@ -344,10 +344,10 @@ export async function listSerializedAuthInstallations(siteId: number, sitePublic
       .filter((method) => method.providerInstallationKey)
       .map((method) => [method.providerInstallationKey!, method]),
   );
-  const identityCountByIssuer = new Map<string, number>();
-  for (const issuer of new Set(installations.map((installation) => installation.issuer))) {
-    identityCountByIssuer.set(issuer, await countSiteUserIdentitiesByIssuer(siteId, issuer));
-  }
+  const identityCountByIssuer = await countSiteUserIdentitiesByIssuers(
+    siteId,
+    [...new Set(installations.map((installation) => installation.issuer))],
+  );
   const configuredSecrets = await hasSiteAuthSecrets(
     installations.map((installation) => installation.secretReference),
   );

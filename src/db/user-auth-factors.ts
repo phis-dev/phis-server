@@ -10,7 +10,7 @@ import {
   decryptAuthTransactionPayload,
   encryptAuthTransactionPayload,
 } from "@/lib/site-auth/transaction-crypto";
-import { createTotpSecret, resolveTotpCodeStep, verifyTotpCode } from "@/lib/site-auth/totp";
+import { createTotpSecret, resolveTotpCodeStep } from "@/lib/site-auth/totp";
 import {
   PHI_AUTH_SECOND_FACTOR_METHOD_KEYS,
   type PhiAuthSecondFactorMethodKey,
@@ -147,13 +147,17 @@ export async function confirmPendingTotpFactor(input: {
       [input.factorId, input.userId, input.siteId, PHI_AUTH_FACTOR_TYPES.totp],
     );
     const factor = rows[0];
-    if (!factor || factor.confirmed_at || !verifyTotpCode(readSecret(factor), input.code)) {
+    const step = !factor || factor.confirmed_at ? null : resolveTotpCodeStep(readSecret(factor), input.code);
+    if (step === null) {
       return null;
     }
+    // The confirming code is spent like a sign-in code, so it cannot answer a challenge as well.
     await client.query(
-      `UPDATE phis.user_auth_factors SET confirmed_at = NOW(), updated_at = NOW(), last_used_at = NOW()
+      `UPDATE phis.user_auth_factors
+       SET confirmed_at = NOW(), updated_at = NOW(), last_used_at = NOW(),
+           factor_data = factor_data || jsonb_build_object('lastUsedStep', $2::bigint)
        WHERE id = $1`,
-      [factor.id],
+      [factor.id, step],
     );
     const recoveryCodes = await replaceRecoveryCodes(client, input.userId, input.siteId);
     return { factorId: factor.id, recoveryCodes };

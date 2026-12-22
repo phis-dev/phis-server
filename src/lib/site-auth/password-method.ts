@@ -1,6 +1,6 @@
 import "server-only";
 
-import { getSiteAuthMethod } from "@/db/site-auth";
+import { getSiteAuthMethod, pickSiteAuthMethod, type SiteAuthMethod } from "@/db/site-auth";
 
 /**
  * Whether this Site still offers the password as a way in.
@@ -13,6 +13,11 @@ import { getSiteAuthMethod } from "@/db/site-auth";
 export async function isSitePasswordMethodEnabled(siteId: number) {
   const method = await getSiteAuthMethod(siteId, "password", "primary", null);
   return method?.enabled === true;
+}
+
+/** `isSitePasswordMethodEnabled`, answered from methods the caller has already read. */
+export function isPasswordMethodEnabledIn(methods: readonly SiteAuthMethod[]) {
+  return pickSiteAuthMethod(methods, "password", "primary", null)?.enabled === true;
 }
 
 export const PASSWORD_METHOD_DISABLED_RESPONSE = {

@@ -176,6 +176,7 @@ export async function handleSiteCmsNavigationPublish(request: NextRequest) {
     const result = await publishSiteNavigationRevision(context!.site!.id, {
       key,
       revisionId,
+      checkReferences: true,
     });
 
     logSiteCmsKeyedAuditEvent(request, context!, ROUTE, "published", {

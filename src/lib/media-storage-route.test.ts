@@ -6,7 +6,7 @@ vi.mock("@/lib/media-storage", () => ({ createPhisMediaStorageServiceForProfile:
 vi.mock("@/lib/log", () => ({ logRuntimeEvent: () => undefined }));
 
 const { PhiServiceProviderUnavailableError } = await import("@/lib/addons/services");
-const { openPhisMediaStorageForRoute } = await import("./media-storage-route");
+const { openPhisMediaStorageForRoute, PhisMediaStorageRefusedError, requirePhisMediaStorage } = await import("./media-storage-route");
 
 const profile = { providerId: "@phis/storage-s3/s3", config: null, siteId: 1 } as const;
 
@@ -32,5 +32,14 @@ describe("opening a Storage Profile for a route", () => {
     const service = {};
     state.open = async () => service;
     await expect(openPhisMediaStorageForRoute(profile, "phis")).resolves.toEqual({ storage: service, refusal: null });
+  });
+
+  it("throws the same 503 for a helper to carry up to its route", async () => {
+    state.open = async () => {
+      throw new PhiServiceProviderUnavailableError("media-storage", profile.providerId, "no installed Add-on declares it");
+    };
+    const error = await requirePhisMediaStorage(profile, "phis").then(() => null, (thrown: unknown) => thrown);
+    expect(error).toBeInstanceOf(PhisMediaStorageRefusedError);
+    expect((error as InstanceType<typeof PhisMediaStorageRefusedError>).refusal.status).toBe(503);
   });
 });

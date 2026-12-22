@@ -1,6 +1,7 @@
 import "server-only";
 
 import { getPool } from "@/lib/db";
+import { userDisplayNameSql } from "@/db/user-profiles";
 import { resolvePhisCmsAreaKey } from "@/lib/constants/cms-areas";
 import { SITE_CONTENT_ENTRY_KINDS, type SiteContentEntryKind } from "@/db/site-content-entries";
 import { SITE_WIDGET_CONTENT_TYPES, type SiteWidgetContentPlace } from "@/db/site-widget-content";
@@ -87,7 +88,7 @@ const SITE_RELEASES_LIMIT = 200;
 function personSql(alias: string, idExpression: string) {
   return {
     columns: `${idExpression} AS ${alias}_user_id,
-              NULLIF(TRIM(CONCAT_WS(' ', ${alias}_profile.first_name, ${alias}_profile.last_name)), '') AS ${alias}_user_name,
+              ${userDisplayNameSql(`${alias}_profile`)} AS ${alias}_user_name,
               ${alias}_directory.email_normalized AS ${alias}_user_email`,
     joins: `LEFT JOIN phis.user_profiles ${alias}_profile ON ${alias}_profile.user_id = ${idExpression}
             LEFT JOIN phis.user_account_directory ${alias}_directory ON ${alias}_directory.id = ${idExpression}`,
@@ -175,17 +176,28 @@ export async function listSiteReleases(siteId: number): Promise<SiteReleaseItem[
       owner_module_id: string | null;
       preset_key: string | null;
       revision_id: number;
-      saved_at: string | null;
+      has_draft: boolean;
+      saved_at: string | Date | null;
       created_at: Date;
     }>(
+      // A rename writes no revision: such a Page waits with its published one, which publishing may name
+      // again while no Draft is open. When it was asked for is the Scope's own change, by nobody recorded.
       `SELECT s.area_id, s.path, s.draft_path, s.owner_module_id, s.preset_key,
-              r.id AS revision_id, r.meta_json #>> '{saved,at}' AS saved_at, r.created_at,
+              r.id AS revision_id, s.working_draft_revision_id IS NOT NULL AS has_draft,
+              CASE WHEN s.working_draft_revision_id IS NULL THEN s.updated_at
+                   ELSE (r.meta_json #>> '{saved,at}')::timestamptz END AS saved_at,
+              r.created_at,
               ${saver.columns}
        FROM phis.site_page_scopes s
-       JOIN phis.site_page_revisions r ON r.id = s.working_draft_revision_id
+       JOIN phis.site_page_revisions r ON r.id = COALESCE(
+              s.working_draft_revision_id,
+              CASE WHEN s.draft_path IS NOT NULL THEN s.published_revision_id END)
        ${saver.joins}
        WHERE s.site_id = $1
-       ORDER BY COALESCE((r.meta_json #>> '{saved,at}')::timestamptz, r.created_at) DESC
+       ORDER BY COALESCE(
+                  CASE WHEN s.working_draft_revision_id IS NULL THEN s.updated_at
+                       ELSE (r.meta_json #>> '{saved,at}')::timestamptz END,
+                  r.created_at) DESC
        LIMIT $2`,
       [siteId, SITE_RELEASES_LIMIT],
     ),
@@ -258,12 +270,13 @@ export async function listSiteReleases(siteId: number): Promise<SiteReleaseItem[
     items.push({
       kind: "page",
       area: resolvePhisCmsAreaKey(row.area_id),
-      path: row.draft_path ?? row.path,
+      // The address the Page is published by; a pending path moves it with that publish.
+      path: row.path,
       ownerModuleId: row.owner_module_id,
       presetKey: row.preset_key,
       revisionId: row.revision_id,
       savedAt: row.saved_at ? new Date(row.saved_at).toISOString() : toIso(row.created_at),
-      savedBy: readPerson(row),
+      savedBy: row.has_draft ? readPerson(row) : null,
     });
   }
   for (const row of areas.rows) {

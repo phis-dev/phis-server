@@ -264,7 +264,7 @@ export async function findGlobalMessageHashes(
     `SELECT encode(msg_hash, 'hex') AS msg_hash, msg
        FROM phis.tr_msg
       WHERE ctx = $1
-        AND encode(msg_hash, 'hex') = ANY($2::text[])`,
+        AND msg_hash = ANY(ARRAY(SELECT decode(hash, 'hex') FROM unnest($2::text[]) AS hash))`,
     [ctx, Array.from(new Set(normalized.map((entry) => entry.hash)))],
   );
 
@@ -288,6 +288,64 @@ export async function readTranslationChangeMarkers(siteId: number) {
   };
 }
 
+/**
+ * Stores what a provider answered for messages of one context and locale, creating missing messages: a
+ * statement each to create and read them and one transaction for the fill, however many there are.
+ *
+ * Returns the messages refused because another one holds their hash; the rest of the batch is stored.
+ */
+export async function upsertTranslations(
+  locale: string,
+  ctx: string,
+  entries: ReadonlyArray<{ msg: string; hash: string; translation: string }>,
+): Promise<Array<{ msg: string; error: Error }>> {
+  if (entries.length === 0) {
+    return [];
+  }
+  const database = getPool();
+  const normalized = entries.map((entry) => ({ ...entry, hash: normalizePhiMessageHash(entry.hash) }));
+  const hashes = normalized.map((entry) => entry.hash);
+  await database.query(
+    `INSERT INTO phis.tr_msg (msg, msg_hash, ctx)
+     SELECT input.msg, decode(input.hash, 'hex'), $3
+     FROM unnest($1::text[], $2::text[]) AS input(msg, hash)
+     ON CONFLICT (msg_hash, ctx) DO NOTHING`,
+    [normalized.map((entry) => entry.msg), hashes, ctx],
+  );
+  const { rows } = await database.query<{ id: number; msg: string; msg_hash: string }>(
+    `SELECT id, msg, encode(msg_hash, 'hex') AS msg_hash
+     FROM phis.tr_msg
+     WHERE ctx = $2
+       AND msg_hash = ANY(ARRAY(SELECT decode(hash, 'hex') FROM unnest($1::text[]) AS hash))`,
+    [hashes, ctx],
+  );
+  const stored = new Map(rows.map((row) => [row.msg_hash, row]));
+  const failed: Array<{ msg: string; error: Error }> = [];
+  const translationById = new Map<number, string>();
+  for (const entry of normalized) {
+    const row = stored.get(entry.hash);
+    if (!row || row.msg !== entry.msg) {
+      failed.push({ msg: entry.msg, error: createPhiGlobalCollisionError(entry.msg, ctx, entry.hash, row?.msg ?? "") });
+      continue;
+    }
+    translationById.set(row.id, entry.translation);
+  }
+  if (translationById.size === 0) {
+    return failed;
+  }
+  // A fill adds what was missing and nothing else. It runs past the change marker, so replacing a row
+  // here -- one an editor wrote while the provider was being asked -- would change a translation every
+  // Site keeps without telling any of them.
+  await inTranslationFill((client) => client.query(
+    `INSERT INTO phis.tr_lang (msg_id, locale, translation)
+     SELECT input.msg_id, $1, input.translation
+     FROM unnest($2::int[], $3::text[]) AS input(msg_id, translation)
+     ON CONFLICT (msg_id, locale) DO NOTHING`,
+    [locale, [...translationById.keys()], [...translationById.values()]],
+  ));
+  return failed;
+}
+
 export async function upsertTranslation(
   locale: string,
   msg: string,
@@ -295,16 +353,10 @@ export async function upsertTranslation(
   translation: string,
   msgHash: string,
 ) {
-  const msgId = await ensureMessageId(msg, ctx, normalizePhiMessageHash(msgHash));
-  // A fill adds what was missing and nothing else. It runs past the change marker, so replacing a row
-  // here -- one an editor wrote while the provider was being asked -- would change a translation every
-  // Site keeps without telling any of them.
-  await inTranslationFill((client) => client.query(
-    `INSERT INTO phis.tr_lang (msg_id, locale, translation)
-       VALUES ($1, $2, $3)
-     ON CONFLICT (msg_id, locale) DO NOTHING`,
-    [msgId, locale, translation],
-  ));
+  const [refused] = await upsertTranslations(locale, ctx, [{ msg, hash: msgHash, translation }]);
+  if (refused) {
+    throw refused.error;
+  }
 }
 
 export async function ensureGlobalExternalTranslationUnit(input: {

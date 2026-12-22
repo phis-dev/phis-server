@@ -31,6 +31,7 @@ import { getPhisAddonInstalledManifest } from "@/lib/addons/installed";
 import { readPhisTaxTransaction } from "@/db/tax-ledger.mts";
 import { getSiteByKey, getSiteIdentityById } from "@/db/sites";
 import { getPool } from "@/lib/db";
+import { logRuntimeEvent, normalizeLogThrowable } from "@/lib/log";
 import { withPoolTransaction } from "@/lib/db-transaction";
 import { getPhisConfigSync } from "@/lib/config";
 import type { PhisPaymentRecordCollector } from "@/lib/payments/records";
@@ -46,6 +47,7 @@ import { phisBillingRendererGap } from "./renderer-rules.ts";
 import {
   closePhisBillingSeriesOf, createPhisBillingSeriesOf, editPhisBillingSeriesOf, listPhisBillingSeriesOf, previewPhisBillingSeriesOf,
 } from "./series.ts";
+import { decodePhisBillingCursor, encodePhisBillingCursor } from "./cursor.ts";
 import {
   PHIS_BILLING_KINDS, PHIS_BILLING_NUMBERED_KINDS, PHIS_BILLING_PAYMENT_STATES, PHIS_BILLING_RETENTION_YEARS_DEFAULT, PHIS_BILLING_SETTLEMENT_METHODS,
   PhisBillingError, phisBillingRetainUntil, readPhisBillingContent, readPhisBillingInstant, readPhisBillingIssuer, readPhisBillingMinor, readPhisBillingMoney,
@@ -106,18 +108,6 @@ async function mayOpen(actor: PhisBillingActor, document: PhisStoredBillingDocum
   return own || actor.billingStaff();
 }
 
-function encodeCursor(cursor: { issuedAt: string; id: string } | null) {
-  return cursor ? Buffer.from(`${cursor.issuedAt}|${cursor.id}`).toString("base64url") : null;
-}
-
-function decodeCursor(value: unknown): { issuedAt: string; id: string } | null {
-  if (value === undefined || value === null) return null;
-  if (typeof value !== "string" || value.length > 200) throw new PhisBillingError("invalid_input", "cursor is the one a listing answered.");
-  const [issuedAt, id] = Buffer.from(value, "base64url").toString("utf8").split("|");
-  if (!issuedAt || !id || !Number.isFinite(Date.parse(issuedAt)) || !/^[0-9a-f-]{36}$/u.test(id)) throw new PhisBillingError("invalid_input", "cursor is the one a listing answered.");
-  return { issuedAt, id };
-}
-
 function readLimit(value: unknown) {
   if (value === undefined) return DEFAULT_LIMIT;
   if (!Number.isInteger(value) || (value as number) < 1 || (value as number) > MAX_LIMIT) throw new PhisBillingError("invalid_input", `limit is 1 to ${MAX_LIMIT}.`);
@@ -175,8 +165,8 @@ export async function listPhisBillingDocumentsFor(actor: PhisBillingActor, input
   if (input?.number !== undefined) filter.number = readPhisBillingText(input.number, "number", 40);
   if (input?.correctsId !== undefined) filter.correctsId = /^[0-9a-f-]{36}$/u.test(String(input.correctsId)) ? input.correctsId : "00000000-0000-0000-0000-000000000000";
   if (input?.issuerAddonId !== undefined) filter.sourceAddonId = readPhisBillingText(input.issuerAddonId, "issuerAddonId", 255);
-  const page = await listPhisBillingDocuments(getPool(), filter, { cursor: decodeCursor(input?.cursor), limit: readLimit(input?.limit) });
-  return { documents: page.documents.map(document => document.record), cursor: encodeCursor(page.next) };
+  const page = await listPhisBillingDocuments(getPool(), filter, { cursor: decodePhisBillingCursor(input?.cursor), limit: readLimit(input?.limit) });
+  return { documents: page.documents.map(document => document.record), cursor: encodePhisBillingCursor(page.next) };
 }
 
 export async function getPhisBillingDocumentFor(actor: PhisBillingActor, documentId: unknown): Promise<PhisBillingDocument | null> {
@@ -1056,16 +1046,25 @@ export async function voidIncompletePhisBillingDocuments(listeners: () => readon
 
 /**
  * Removes what has outlived its retention -- the file first, then the record -- bounded per run. A record a
- * correction still kept refers to waits for it.
+ * correction refers to waits until that correction is gone, so corrections go first. A record that cannot be
+ * removed does not keep the others.
  */
 export async function removeExpiredPhisBillingDocuments(limit = 200): Promise<number> {
   const expired = await listExpiredPhisBillingDocuments(getPool(), new Date(), limit);
   let removed = 0;
   for (const entry of expired) {
-    const site = await getSiteIdentityById(entry.siteId);
-    if (entry.storageKey && entry.byteSize !== null && site) await deletePhisBillingFile(entry.siteId, site.key, entry.storageKey, entry.byteSize);
-    await deletePhisBillingDocument(getPool(), entry.id);
-    removed += 1;
+    try {
+      const site = await getSiteIdentityById(entry.siteId);
+      if (entry.storageKey && entry.byteSize !== null && site) await deletePhisBillingFile(entry.siteId, site.key, entry.storageKey, entry.byteSize);
+      await deletePhisBillingDocument(getPool(), entry.id);
+      removed += 1;
+    } catch (error) {
+      logRuntimeEvent("warn", "billing.retention.remove_failed", {
+        message: "An expired billing document could not be removed; the next run tries again.",
+        error: normalizeLogThrowable(error),
+        meta: { documentId: entry.id },
+      });
+    }
   }
   return removed;
 }

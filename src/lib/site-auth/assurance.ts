@@ -64,6 +64,12 @@ export function enabledSecondFactorMethodKeys(methods: readonly SiteAuthMethod[]
   );
 }
 
+/** Whether the Site has this second-factor method switched on. */
+export async function isSecondFactorMethodEnabled(siteId: number, methodKey: PhiAuthSecondFactorMethodKey) {
+  const settings = await readSiteAuthSettings(siteId);
+  return enabledSecondFactorMethodKeys(settings.methods).includes(methodKey);
+}
+
 /**
  * The methods the workflow offers in a state that waits for a second factor: in a challenge, the
  * enabled ones the person has a factor for; in an enrollment, every enabled one.
@@ -219,8 +225,11 @@ export async function beginSiteAuthenticationSession(input: {
   nextPath: string;
   ipAddress?: string | null;
   userAgent?: string | null;
+  /** The Site's auth settings where the caller has just read them, so the row is not read again. */
+  settings?: Awaited<ReturnType<typeof readSiteAuthSettings>>;
 }) {
   const required = await resolveRequiredSessionState({
+    settings: input.settings,
     siteId: input.siteId,
     userId: input.userId,
     coreRoleFlags: input.coreRoleFlags,

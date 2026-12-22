@@ -41,7 +41,7 @@ export async function POST(request: NextRequest) {
     return NextResponse.json({ error: "Factor challenge required." }, { status: 409 });
   }
   // The same budget as a code, whichever method is tried.
-  const retryAfter = await checkSecondFactorAttemptLimit(request, session);
+  const retryAfter = await checkSecondFactorAttemptLimit(session);
   if (retryAfter !== null) {
     return tooManyAttemptsResponse(retryAfter);
   }

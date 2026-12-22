@@ -111,8 +111,10 @@ function mapFormDefinitionRow(row: FormDefinitionRow): FormDefinitionRecord {
   };
 }
 
-const publishedFormDefinitionCache = new Map<string, FormDefinitionRecord | null>();
-const publishedFormDefinitionsBySiteCache = new Map<number, FormDefinitionRecord[] | null>();
+// Only rows that exist are kept: the key comes from the request, and remembering misses would let it grow
+// without bound.
+const publishedFormDefinitionCache = new Map<string, FormDefinitionRecord>();
+const publishedFormDefinitionsBySiteCache = new Map<number, FormDefinitionRecord[]>();
 
 function buildFormDefinitionCacheKey(siteId: number, formId: string) {
   return `${siteId}:${normalizeKey(formId)}`;
@@ -145,8 +147,9 @@ export async function getPublishedFormDefinitionBySiteIdAndFormId(siteId: number
     return null;
   }
   const cacheKey = buildFormDefinitionCacheKey(siteId, normalizedFormId);
-  if (publishedFormDefinitionCache.has(cacheKey)) {
-    return publishedFormDefinitionCache.get(cacheKey) ?? null;
+  const cached = publishedFormDefinitionCache.get(cacheKey);
+  if (cached) {
+    return cached;
   }
 
   const { rows } = await getPool().query<FormDefinitionRow>(
@@ -159,13 +162,16 @@ export async function getPublishedFormDefinitionBySiteIdAndFormId(siteId: number
     [siteId, normalizedFormId, FORM_DEFINITION_STATUS_PUBLISHED],
   );
   const definition = rows[0] ? mapFormDefinitionRow(rows[0]) : null;
-  publishedFormDefinitionCache.set(cacheKey, definition);
+  if (definition) {
+    publishedFormDefinitionCache.set(cacheKey, definition);
+  }
   return definition;
 }
 
 export async function listPublishedFormDefinitionsBySiteId(siteId: number) {
-  if (publishedFormDefinitionsBySiteCache.has(siteId)) {
-    return publishedFormDefinitionsBySiteCache.get(siteId) ?? [];
+  const cached = publishedFormDefinitionsBySiteCache.get(siteId);
+  if (cached) {
+    return cached;
   }
   const { rows } = await getPool().query<FormDefinitionRow>(
     `SELECT ${FORM_DEFINITION_COLUMNS}

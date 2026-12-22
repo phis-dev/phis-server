@@ -7,6 +7,7 @@ import {
   ensureUserMediaSpace,
   getGroupMediaSpace,
   getMediaSpaceById,
+  getUserMediaSpace,
   isPhiMediaSpaceKindEnabled,
   PhisMediaSpaceKind,
   resolveMediaQuotaCeilingBytes,
@@ -20,6 +21,7 @@ import {
   setSiteMediaSpaceStorageProfile,
 } from "@/db/media-storage-settings";
 import { readEffectiveGroupMembershipFlags } from "@/db/site-groups";
+import { getUserSiteMembership } from "@/db/user-site-memberships";
 import { canPhiViewerAccess, PHI_ACCESS_SITE_MAINTENANCE } from "@/lib/authorization";
 import { PhiGroupMembershipFlags } from "@/lib/constants/site-groups";
 import { requireSiteAuthenticatedApiContext } from "@/lib/guards/site-admin-api";
@@ -126,8 +128,8 @@ export async function PATCH(
   const config = await ensureSiteMediaConfig(siteId);
   let space: MediaSpaceRecord | null = null;
   let kind: number;
-  // A group whose Space nothing has written to yet: made below, once the request has passed every check.
-  let unmaterializedGroupId: number | null = null;
+  // A Space nothing has written to yet: made below, once the request has passed every check.
+  let materialize: (() => Promise<MediaSpaceRecord | null>) | null = null;
 
   if (typeof requested === "number") {
     space = await getMediaSpaceById(siteId, requested);
@@ -158,7 +160,7 @@ export async function PATCH(
       }
     }
     space = await getGroupMediaSpace(siteId, requested.groupId);
-    if (!space) unmaterializedGroupId = requested.groupId;
+    if (!space) materialize = () => ensureGroupMediaSpace(siteId, requested.groupId);
     kind = PhisMediaSpaceKind.Group;
   } else {
     // Naming another user's Space is administration and has no group Manager equivalent.
@@ -166,8 +168,14 @@ export async function PATCH(
     if (!isPhiMediaSpaceKindEnabled(config, PhisMediaSpaceKind.User)) {
       return NextResponse.json({ error: "space_kind_unavailable" }, { status: 409 });
     }
-    space = await ensureUserMediaSpace(siteId, requested.userId);
-    kind = space.kind;
+    space = await getUserMediaSpace(siteId, requested.userId);
+    if (!space) {
+      if (!await getUserSiteMembership(requested.userId, siteId)) {
+        return NextResponse.json({ error: "space_not_found" }, { status: 404 });
+      }
+      materialize = () => ensureUserMediaSpace(siteId, requested.userId);
+    }
+    kind = PhisMediaSpaceKind.User;
   }
 
   if (setsQuota && !siteWide && exceedsCeiling(kind, config, quotaBytes!)) {
@@ -208,8 +216,8 @@ export async function PATCH(
     profileId = choice.profile.id;
   }
 
-  if (unmaterializedGroupId != null) {
-    space = await ensureGroupMediaSpace(siteId, unmaterializedGroupId);
+  if (materialize) {
+    space = await materialize();
     // No group of that id on this Site, or a retired one: neither is given a Space.
     if (!space) return NextResponse.json({ error: "space_not_found" }, { status: 404 });
   }

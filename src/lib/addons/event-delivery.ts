@@ -47,6 +47,8 @@ const SUBSCRIPTION_MOMENTS = ["requested", "reminder", "due", "grace-ending"] as
 
 const EVENT_TIMEOUT_MS = 15_000;
 const EVENT_BATCH_SIZE = 200;
+/** How many batches one holder of the delivery lock takes before it leaves the rest to the next trigger. */
+const EVENT_MAX_BATCHES = 10;
 
 async function readSite(siteId: number) {
   return getSiteIdentityById(siteId);
@@ -60,6 +62,8 @@ async function invokeEventHandler(input: {
   handler: (context: PhisAddonEventContext) => Promise<void> | void;
   manifest: PhisAddonManifestV1;
   manifestDigest: string;
+  /** Told of a handler Core stopped waiting for that is still running. */
+  overran: (running: Promise<unknown>) => void;
 }) {
   const controller = new AbortController();
   /*
@@ -68,13 +72,19 @@ async function invokeEventHandler(input: {
    * tick's whole slate of jobs with it -- for as long as it pleased.
    */
   let expire: NodeJS.Timeout | null = null;
+  let running: Promise<unknown> | null = null;
   const expired = new Promise<never>((_, reject) => {
     expire = setTimeout(() => {
+      if (running) input.overran(running);
       controller.abort();
       reject(new Error(`The event handler did not finish within ${EVENT_TIMEOUT_MS} ms.`));
     }, EVENT_TIMEOUT_MS);
   });
-  const timed = <T>(work: Promise<T> | T) => Promise.race([Promise.resolve(work), expired]);
+  const timed = <T>(work: Promise<T> | T) => {
+    const started = Promise.resolve(work);
+    running = started;
+    return Promise.race([started, expired]);
+  };
   try {
     const common = { addonId: input.addonId, deliveryId: input.row.id, site: input.site,
       capabilities: buildPhisAddonCapabilities({ manifest: input.manifest, manifestDigest: input.manifestDigest,
@@ -193,41 +203,47 @@ export async function deliverPhisAddonEvents(input: {
   /*
    * One drain at a time per Add-on and Site, across every instance (withPhisAddonEventDeliveryLock).
    * A drain that finds the lock taken leaves: whoever holds it is delivering these same rows, in
-   * order, and what it does not get through the next drain finds still owed.
+   * order, and reads on until nothing is owed.
    */
-  const outcome = await withPhisAddonEventDeliveryLock(input.addonId, input.siteId, () =>
-    deliverPhisAddonEventsLocked(input),
+  const drain = () => withPhisAddonEventDeliveryLock(input.addonId, input.siteId, (holdUntil) =>
+    deliverPhisAddonEventsLocked(input, holdUntil),
   );
-  return outcome ?? { delivered: 0, failed: 0 };
+  const first = await drain();
+  if (!first) return { delivered: 0, failed: 0 };
+  // A row committed between the holder's last read and its unlock: its own trigger found the lock taken.
+  const again = first.handled > 0 && first.failed === 0 && (await listPendingPhisAddonEvents({ ...input, limit: 1 })).length > 0
+    ? await drain()
+    : null;
+  return { delivered: first.delivered + (again?.delivered ?? 0), failed: first.failed + (again?.failed ?? 0) };
 }
 
-async function deliverPhisAddonEventsLocked(input: {
-  addonId: string;
-  siteId: number;
-}): Promise<{ delivered: number; failed: number }> {
+async function deliverPhisAddonEventsLocked(
+  input: { addonId: string; siteId: number },
+  holdUntil: (running: Promise<unknown>) => void,
+): Promise<{ delivered: number; failed: number; handled: number }> {
   const { addonId, siteId } = input;
-  const pending = await listPendingPhisAddonEvents({
+  let pending = await listPendingPhisAddonEvents({
     addonId,
     siteId,
     limit: EVENT_BATCH_SIZE,
   });
   if (pending.length === 0) {
-    return { delivered: 0, failed: 0 };
+    return { delivered: 0, failed: 0, handled: 0 };
   }
 
   const entry = getPhisAddonInstalledManifest()[addonId];
   if (!entry || (entry.flags & PhisAddonInstallationFlag.Enabled) === 0) {
     // Not installed here, or switched off. The rows stay owed: a release that is rolled forward again
     // should find its events, and a release rolled back should not silently lose them.
-    return { delivered: 0, failed: pending.length };
+    return { delivered: 0, failed: pending.length, handled: 0 };
   }
   if (readPhisAddonServability(entry) !== "ok") {
-    return { delivered: 0, failed: pending.length };
+    return { delivered: 0, failed: pending.length, handled: 0 };
   }
   // A build whose schema is not migrated yet, or that the registry does not describe, handles no event:
   // the rows stay owed, as they do for an Add-on switched off.
   if (await verifyPhisAddonRegistryState(entry, siteId) !== "ready") {
-    return { delivered: 0, failed: pending.length };
+    return { delivered: 0, failed: pending.length, handled: 0 };
   }
 
   const declared = new Map(
@@ -235,60 +251,72 @@ async function deliverPhisAddonEventsLocked(input: {
   );
   const site = await readSite(siteId);
   if (!site) {
-    return { delivered: 0, failed: pending.length };
+    return { delivered: 0, failed: pending.length, handled: 0 };
   }
 
   let runtime: Awaited<ReturnType<typeof entry.load>> | null = null;
 
 
   let delivered = 0;
-  for (const row of pending) {
-    const handlerName = declared.get(row.event);
-    if (!handlerName) {
-      /*
-       * Enqueued for an Add-on that does not want this event.
-       *
-       * The outbox writes one row per synced link because a link is a database fact and a declaration
-       * is a manifest one; filtering by the manifest inside the transaction that wrote the message
-       * would have put the loaded build in the way of somebody's reply. So the row is closed here, with
-       * no attempt, which is also what happens when an Add-on stops declaring an event it once wanted.
-       */
-      await markPhisAddonEventDelivered(row.id);
-      continue;
+  let handled = 0;
+  for (let batch = 1; ; batch += 1) {
+    let batchDelivered = 0;
+    for (const row of pending) {
+      handled += 1;
+      const handlerName = declared.get(row.event);
+      if (!handlerName) {
+        /*
+         * Enqueued for an Add-on that does not want this event.
+         *
+         * The outbox writes one row per synced link because a link is a database fact and a declaration
+         * is a manifest one; filtering by the manifest inside the transaction that wrote the message
+         * would have put the loaded build in the way of somebody's reply. So the row is closed here, with
+         * no attempt, which is also what happens when an Add-on stops declaring an event it once wanted.
+         */
+        await markPhisAddonEventDelivered(row.id);
+        continue;
+      }
+
+      try {
+        runtime ??= await entry.load();
+        const handler = runtime.phisAddon.eventHandlers?.[handlerName];
+        if (typeof handler !== "function") {
+          throw new Error(`${addonId} exports no event handler named ${handlerName}.`);
+        }
+        await invokeEventHandler({
+          addonId,
+          event: row.event,
+          row,
+          site,
+          handler,
+          manifest: entry.manifest,
+          manifestDigest: entry.manifestDigest,
+          overran: holdUntil,
+        });
+        await markPhisAddonEventDelivered(row.id);
+        batchDelivered += 1;
+        delivered += 1;
+      } catch (error) {
+        const message = error instanceof Error ? error.message : "The event handler failed.";
+        await markPhisAddonEventFailed(row.id, message);
+        logRuntimeEvent("error", "addon.event.failed", {
+          message,
+          siteKey: site.key,
+          pluginKey: addonId,
+          meta: { event: row.event, threadId: row.threadId, attempts: row.attempts + 1 },
+        });
+        // In order means in order: what follows this row waits for the next run.
+        return { delivered, failed: pending.length - batchDelivered, handled };
+      }
     }
 
-    try {
-      runtime ??= await entry.load();
-      const handler = runtime.phisAddon.eventHandlers?.[handlerName];
-      if (typeof handler !== "function") {
-        throw new Error(`${addonId} exports no event handler named ${handlerName}.`);
-      }
-      await invokeEventHandler({
-        addonId,
-        event: row.event,
-        row,
-        site,
-        handler,
-        manifest: entry.manifest,
-        manifestDigest: entry.manifestDigest,
-      });
-      await markPhisAddonEventDelivered(row.id);
-      delivered += 1;
-    } catch (error) {
-      const message = error instanceof Error ? error.message : "The event handler failed.";
-      await markPhisAddonEventFailed(row.id, message);
-      logRuntimeEvent("error", "addon.event.failed", {
-        message,
-        siteKey: site.key,
-        pluginKey: addonId,
-        meta: { event: row.event, threadId: row.threadId, attempts: row.attempts + 1 },
-      });
-      // In order means in order: what follows this row waits for the next run.
-      return { delivered, failed: pending.length - delivered };
-    }
+    // What was written while this batch ran -- an emit to itself, a second message -- is owed now too.
+    if (batch >= EVENT_MAX_BATCHES) break;
+    pending = await listPendingPhisAddonEvents({ addonId, siteId, limit: EVENT_BATCH_SIZE });
+    if (pending.length === 0) break;
   }
 
-  return { delivered, failed: 0 };
+  return { delivered, failed: 0, handled };
 }
 
 /**

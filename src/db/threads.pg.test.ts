@@ -1,5 +1,6 @@
 import { describe, expect, it, beforeAll, afterAll } from "vitest";
 
+import { isEffectiveMediaGroupMember } from "@/db/media-spaces";
 import {
   PhisSiteThreadKindFlag,
   PhisThreadFlag,
@@ -176,6 +177,19 @@ describe("threads", () => {
       .not.toBeNull();
     expect(await getThreadDetail(site.id, { kind: "user", userId: stranger }, opened.thread.id))
       .toBeNull();
+
+    // A page past the end still answers the listing's totals.
+    expect(await listThreadsForUser(site.id, late, { page: 5 })).toMatchObject({ rows: [], total: 1, unread: 1 });
+
+    // A membership whose source is not available on the Site counts nowhere.
+    expect(await isEffectiveMediaGroupMember(site.id, group, late)).toBe(true);
+    await (await requirePhiTestDatabase()).query(
+      `UPDATE phis.site_group_members SET source_provider_id = '@pgtest/gone' WHERE group_id = $1 AND user_id = $2`,
+      [group, late],
+    );
+    expect(await getThreadDetail(site.id, { kind: "user", userId: late }, opened.thread.id)).toBeNull();
+    expect((await listThreadsForUser(site.id, late)).total).toBe(0);
+    expect(await isEffectiveMediaGroupMember(site.id, group, late)).toBe(false);
   });
 
   it("keeps the language a writer declared, resolved and unflagged, and never trades it for a guess", async () => {

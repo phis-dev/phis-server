@@ -4,7 +4,9 @@ import { NextResponse } from "next/server";
 import { getMediaAssetBySiteAndId } from "@/db/media";
 import { ensureImageAssetVariant } from "@/lib/image-variants";
 import { canDeliverMediaAsset, mediaDeliveryCacheControl, mediaDeliverySafetyHeaders } from "@/lib/media-delivery";
+import { PhisMediaStorageRefusedError } from "@/lib/media-storage-route";
 import { requireSiteFromRequest } from "@/lib/site-context";
+import { parseStrictPositiveInt } from "@/lib/helpers/request";
 
 async function deliver(
   request: NextRequest,
@@ -12,7 +14,7 @@ async function deliver(
   rawVariantKey: string,
 ) {
   const site = await requireSiteFromRequest(request);
-  const id = Number.parseInt(rawId, 10);
+  const id = parseStrictPositiveInt(rawId) ?? 0;
   const variantKey = Number.parseInt(rawVariantKey, 10);
   if (!site || !Number.isSafeInteger(id) || id <= 0 || !Number.isSafeInteger(variantKey) || variantKey < 0) {
     return new NextResponse(null, { status: 404 });
@@ -22,7 +24,13 @@ async function deliver(
     return new NextResponse(null, { status: 404 });
   }
   // The variant as ensured: its head and its storage come with it, so nothing here reads them again.
-  const variant = await ensureImageAssetVariant(asset, variantKey);
+  let variant;
+  try {
+    variant = await ensureImageAssetVariant(asset, variantKey, site.key);
+  } catch (error) {
+    if (error instanceof PhisMediaStorageRefusedError) return error.refusal;
+    throw error;
+  }
   if (!variant) return new NextResponse(null, { status: 404 });
   const { head, storage } = variant;
   const contentType = head.contentType || variant.contentType;

@@ -33,6 +33,9 @@ import {
 /** Enough for any single metrics table; a guard against a length field that claims the world. */
 const MAX_TABLE_BYTES = 1024 * 1024;
 
+/** What a compressed font may unpack to: a few kilobytes can claim gigabytes. */
+export const PHI_FONT_MAX_UNPACKED_BYTES = 64 * 1024 * 1024;
+
 /*
  * The woff2 known-table list, in the order the specification numbers it. A table's tag is this index
  * unless the entry says otherwise, and the numbering is what lets a directory entry cost one byte.
@@ -102,7 +105,7 @@ function readWoffTables(buffer: Buffer): TableMap {
     }
     if (originalLength > MAX_TABLE_BYTES) continue;
     try {
-      tables.set(tag, inflateSync(stored));
+      tables.set(tag, inflateSync(stored, { maxOutputLength: MAX_TABLE_BYTES }));
     } catch {
       // A table that will not inflate is one table missing, not a file that cannot be read.
     }
@@ -164,7 +167,7 @@ function readWoff2Tables(buffer: Buffer): TableMap {
 
   let decompressed: Buffer;
   try {
-    decompressed = brotliDecompressSync(buffer.subarray(cursor.offset));
+    decompressed = brotliDecompressSync(buffer.subarray(cursor.offset), { maxOutputLength: PHI_FONT_MAX_UNPACKED_BYTES });
   } catch {
     return tables;
   }

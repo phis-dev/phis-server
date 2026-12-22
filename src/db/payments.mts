@@ -9,6 +9,7 @@ import type {
   PhisPaymentProfile, PhisPaymentReceipt, PhisPaymentScope, PhisStoredPayment, PhisStoredPaymentMethod,
   PhisStoredPaymentOperation, PhisStoredPaymentRefund,
 } from "../lib/payments/types.ts";
+import { phisUuidParam } from "./uuid-param.mts";
 
 type Db = Pick<PoolClient, "query">;
 type PaymentRow = {
@@ -133,21 +134,21 @@ export async function setPhisPaymentProfileEnabled(db: Db, profile: PhisPaymentP
 }
 
 export async function readPhisPayment(db: Db, siteId: number, id: string, consumerAddonId: string | null = null, lock = false): Promise<PhisStoredPayment | null> {
-  const { rows } = await db.query<PaymentRow>(`SELECT * FROM phis.payments WHERE site_id = $1 AND id::text = $2
-    AND ($3::text IS NULL OR consumer_addon_id = $3) ${lock ? "FOR UPDATE" : ""}`, [siteId, id, consumerAddonId]);
+  const { rows } = await db.query<PaymentRow>(`SELECT * FROM phis.payments WHERE site_id = $1 AND id = $2::uuid
+    AND ($3::text IS NULL OR consumer_addon_id = $3) ${lock ? "FOR UPDATE" : ""}`, [siteId, phisUuidParam(id), consumerAddonId]);
   return rows[0] ? paymentFromRow(rows[0]) : null;
 }
 
 export async function findPhisPaymentForNotification(db: Db, siteId: number, profileKey: string, reference: string): Promise<PhisStoredPayment | null> {
   const { rows } = await db.query<PaymentRow>(`SELECT * FROM phis.payments WHERE site_id = $1 AND profile_key = $2
-    AND (id::text = $3 OR binding->>'reference' = $3) LIMIT 2`, [siteId, profileKey, reference]);
+    AND (id = $4::uuid OR binding->>'reference' = $3) LIMIT 2`, [siteId, profileKey, reference, phisUuidParam(reference)]);
   return rows.length === 1 ? paymentFromRow(rows[0]!) : null;
 }
 
 export async function readPhisPaymentOperation(db: Db, id: string, scope?: PhisPaymentScope): Promise<PhisStoredPaymentOperation | null> {
   const { rows } = await db.query<PhisStoredPaymentOperation>(`SELECT record, command, request FROM phis.payment_operations
-    WHERE id::text = $1 AND ($2::smallint IS NULL OR site_id = $2) AND ($3::text IS NULL OR consumer_addon_id = $3)`,
-    [id, scope?.siteId ?? null, scope?.consumerAddonId ?? null]);
+    WHERE id = $1::uuid AND ($2::smallint IS NULL OR site_id = $2) AND ($3::text IS NULL OR consumer_addon_id = $3)`,
+    [phisUuidParam(id), scope?.siteId ?? null, scope?.consumerAddonId ?? null]);
   return rows[0] ?? null;
 }
 
@@ -155,7 +156,7 @@ export async function readPhisPaymentOperation(db: Db, id: string, scope?: PhisP
 export async function readPhisPaymentRefund(db: Db, id: string, scope: { siteId: number; consumerAddonId: string | null }): Promise<(PhisStoredPaymentRefund & { consumerAddonId: string }) | null> {
   const { rows } = await db.query<{ record: PhisStoredPaymentRefund["record"]; operation_id: string | null; binding: PhisStoredPaymentRefund["binding"]; consumer_addon_id: string }>(
     `SELECT r.record, r.operation_id, r.binding, p.consumer_addon_id FROM phis.payment_refunds r JOIN phis.payments p ON p.id = r.payment_id
-     WHERE r.id::text = $1 AND p.site_id = $2 AND ($3::text IS NULL OR p.consumer_addon_id = $3)`, [id, scope.siteId, scope.consumerAddonId]);
+     WHERE r.id = $1::uuid AND p.site_id = $2 AND ($3::text IS NULL OR p.consumer_addon_id = $3)`, [phisUuidParam(id), scope.siteId, scope.consumerAddonId]);
   return rows[0] ? { record: rows[0].record, operationId: rows[0].operation_id, binding: rows[0].binding, consumerAddonId: rows[0].consumer_addon_id } : null;
 }
 
@@ -356,8 +357,8 @@ export async function writePhisPaymentStoredMethodSetupCheckout(db: Db, id: stri
 }
 
 export async function readPhisPaymentStoredMethod(db: Db, siteId: number, id: string, consumerAddonId: string | null = null, lock = false): Promise<PhisStoredPaymentMethod | null> {
-  const { rows } = await db.query<StoredMethodRow>(`SELECT * FROM phis.payment_stored_methods WHERE site_id = $1 AND id::text = $2
-    AND ($3::text IS NULL OR consumer_addon_id = $3) ${lock ? "FOR UPDATE" : ""}`, [siteId, id, consumerAddonId]);
+  const { rows } = await db.query<StoredMethodRow>(`SELECT * FROM phis.payment_stored_methods WHERE site_id = $1 AND id = $2::uuid
+    AND ($3::text IS NULL OR consumer_addon_id = $3) ${lock ? "FOR UPDATE" : ""}`, [siteId, phisUuidParam(id), consumerAddonId]);
   return rows[0] ? storedMethodFromRow(rows[0]) : null;
 }
 
@@ -370,7 +371,7 @@ export async function listPhisPaymentStoredMethods(db: Db, scope: PhisPaymentSco
 /** Every record the reference names: one means stored twice is two records with one reference. */
 export async function findPhisPaymentStoredMethodsForNotification(db: Db, siteId: number, profileKey: string, reference: string): Promise<PhisStoredPaymentMethod[]> {
   const { rows } = await db.query<StoredMethodRow>(`SELECT * FROM phis.payment_stored_methods WHERE site_id = $1 AND profile_key = $2
-    AND (id::text = $3 OR binding->>'reference' = $3) ORDER BY created_at, id LIMIT 20`, [siteId, profileKey, reference]);
+    AND (id = $4::uuid OR binding->>'reference' = $3) ORDER BY created_at, id LIMIT 20`, [siteId, profileKey, reference, phisUuidParam(reference)]);
   return rows.map(storedMethodFromRow);
 }
 

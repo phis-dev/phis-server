@@ -3,7 +3,7 @@ import "server-only";
 import { getPool, withTransaction } from "@/lib/db";
 import { getPhisConfigSync } from "@/lib/config";
 import { resolvePhiSiteSourceLocale } from "@/lib/config-files";
-import { PHI_CANONICAL_SOURCE_LOCALE, resolvePhiLocaleCapability } from "@/lib/locale";
+import { PHI_CANONICAL_SOURCE_LOCALE, resolvePhiLocaleCapability, resolvePhiSupportedLocaleCode } from "@/lib/locale";
 import { SITE_FLAG_ACTIVE } from "@/lib/site-flags";
 import { clearSiteConfigCache } from "@/db/site-config";
 import {
@@ -17,6 +17,7 @@ import { getConfiguredTranslationSupportedLocalesSync } from "@/lib/translation-
 import { deletePhiSiteCdnFileRequirements, insertPhiSite, writePhiSiteLocalesWithDb } from "@/db/cli-sites.mts";
 import { normalizePhiEmail, normalizePhiSiteKey } from "@/lib/helpers/normalize";
 import { phiPrepared } from "@/lib/db-prepared";
+import { buildMailHost, normalizeHostname } from "@/lib/mail-host.mts";
 
 export type SiteRecord = {
   id: number;
@@ -104,10 +105,6 @@ registerPhisSiteCacheInvalidator((siteIds) => {
   }
   for (const siteId of siteIds) siteIdentityCache.delete(siteId);
 });
-
-function normalizeHostname(input: string) {
-  return input.trim().toLowerCase();
-}
 
 function mapSiteRow(
   row: {
@@ -219,13 +216,7 @@ function buildLocaleOptions(codes: string[]) {
 }
 
 function normalizeConfiguredSiteLocaleCode(input: string) {
-  const normalized = input.trim().toLowerCase().replace(/_/g, "-");
-  if (!normalized) {
-    return "";
-  }
-
-  const allowedLocales = new Set(getConfiguredTranslationSupportedLocalesSync());
-  return allowedLocales.has(normalized) ? normalized : "";
+  return resolvePhiSupportedLocaleCode(input, getConfiguredTranslationSupportedLocalesSync());
 }
 
 function normalizeSiteLocaleCodes(defaultLocale: string, availableLocales: string[]) {
@@ -338,19 +329,6 @@ export async function listSites() {
   );
 
   return rows.map(mapSiteListRow);
-}
-
-function buildMailHost(hostname: string, publicBaseUrl: string) {
-  const normalizedHostname = normalizeHostname(hostname);
-  if (normalizedHostname) {
-    return normalizedHostname;
-  }
-
-  try {
-    return new URL(publicBaseUrl).hostname.toLowerCase();
-  } catch {
-    return "";
-  }
 }
 
 export async function createSite(input: {

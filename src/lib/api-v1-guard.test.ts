@@ -385,3 +385,19 @@ describe("cross-origin writes to /api/site", () => {
     expect(await write({ "sec-fetch-site": "cross-site" }, "POST", "/api/v1/tr")).toBeNull();
   });
 });
+
+describe("the crawler filter", () => {
+  beforeEach(() => {
+    mocks.getPhisConfigSync.mockReturnValue({ api: {} } as PhisConfig);
+  });
+
+  const call = (userAgent: string) => guardApiV1(
+    new Request("https://core.test/api/v1/site/page", { headers: { "user-agent": userAgent } }),
+    { allowMissingToken: true },
+  );
+
+  it("lets a CUBOT handset through and still refuses a bot", async () => {
+    expect(await call("Mozilla/5.0 (Linux; Android 10; CUBOT X30) Mobile Safari/537.36")).toBeNull();
+    expect((await call("Mozilla/5.0 (compatible; Googlebot/2.1)"))?.status).toBe(403);
+  });
+});

@@ -4,17 +4,9 @@ import { getSiteRuntimeConfig } from "@/db/sites";
 import { getUserAccountById } from "@/db/user-accounts";
 import { getEffectiveUserSiteAuthorization, recordUserSiteLogin } from "@/db/user-site-memberships";
 import {
-  clearAreaCookie,
-  createCsrfToken,
   readRequestIp,
   readRequestUserAgent,
   resolveSignedInLocale,
-  setAreaCookie,
-  setCsrfCookie,
-  setDeviceCookie,
-  setLocaleCookie,
-  setSessionCookie,
-  setThemeModeCookie,
   verifyCsrfRequest,
 } from "@/lib/auth";
 import { guardApiV1 } from "@/lib/api-v1-guard";
@@ -30,9 +22,10 @@ import {
   readSitePasskeyAvailability,
 } from "@/lib/site-auth/passkey-responses";
 import { verifyPasskeyAuthentication } from "@/lib/site-auth/passkeys";
+import { setSignInCookies } from "@/lib/site-auth/sign-in-cookies";
 import { readAuthWorkflowStateName } from "@/lib/site-auth/workflow";
 import { requireSiteFromExplicitKeyRequest } from "@/lib/site-context";
-import { isUserAccountEnabled, resolveUserThemeModeName } from "@/lib/user-flags";
+import { isUserAccountEnabled } from "@/lib/user-flags";
 import { resolvePhiUserArea } from "@/lib/user-area";
 
 export const dynamic = "force-dynamic";
@@ -138,15 +131,6 @@ export async function POST(request: NextRequest) {
     }),
     user: { id: user.id, email: user.emailNormalized, name: user.emailNormalized },
   });
-  setSessionCookie(response, session.id, session.secret, session.expiresAt);
-  setDeviceCookie(response, session.deviceId);
-  setCsrfCookie(response, createCsrfToken());
-  if (complete) {
-    setAreaCookie(response, area, session.expiresAt);
-  } else {
-    clearAreaCookie(response);
-  }
-  setLocaleCookie(response, locale, session.expiresAt);
-  setThemeModeCookie(response, resolveUserThemeModeName(user.flags), session.expiresAt);
+  setSignInCookies(response, { session, complete, area, locale, accountFlags: user.flags });
   return response;
 }

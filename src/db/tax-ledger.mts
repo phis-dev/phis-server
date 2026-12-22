@@ -4,6 +4,7 @@ import type { PhisTaxCalculation, PhisTaxIdCheck, PhisTaxTransaction } from "@ph
 import { phisTaxLineRateMilli } from "../lib/taxes/calculation.ts";
 import { PhisTaxError } from "../lib/taxes/validation.ts";
 import type { PhisStoredTaxCalculation, PhisStoredTaxOperation, PhisStoredTaxTransaction, PhisTaxScope } from "../lib/taxes/types.ts";
+import { phisUuidParam } from "./uuid-param.mts";
 
 /**
  * The ledger of `taxes:v1` (TAXES.md section 10): tax id checks, calculations, the recorded transactions with
@@ -83,8 +84,8 @@ export async function insertPhisTaxCalculation(db: Db, scope: PhisTaxScope, calc
 
 /** A calculation of the Site, of one consumer where `consumerAddonId` is given. */
 export async function readPhisTaxCalculation(db: Db, siteId: number, id: string, consumerAddonId: string | null, lock = false): Promise<PhisStoredTaxCalculation | null> {
-  const { rows } = await db.query<CalculationRow>(`SELECT * FROM phis.tax_calculations WHERE site_id = $1 AND id::text = $2 AND ($3::text IS NULL OR consumer_addon_id = $3)
-    ${lock ? "FOR UPDATE" : ""}`, [siteId, id, consumerAddonId]);
+  const { rows } = await db.query<CalculationRow>(`SELECT * FROM phis.tax_calculations WHERE site_id = $1 AND id = $2::uuid AND ($3::text IS NULL OR consumer_addon_id = $3)
+    ${lock ? "FOR UPDATE" : ""}`, [siteId, phisUuidParam(id), consumerAddonId]);
   return rows[0] ? calculationFromRow(rows[0]) : null;
 }
 
@@ -120,7 +121,7 @@ export async function insertPhisTaxTransaction(db: Db, input: {
 
 export async function readPhisTaxTransaction(db: Db, siteId: number, id: string, consumerAddonId: string | null, lock = false): Promise<PhisStoredTaxTransaction | null> {
   const { rows } = await db.query<TransactionRow>(`SELECT site_id, consumer_addon_id, reversal_mode, binding, record FROM phis.tax_transactions
-    WHERE site_id = $1 AND id::text = $2 AND ($3::text IS NULL OR consumer_addon_id = $3) ${lock ? "FOR UPDATE" : ""}`, [siteId, id, consumerAddonId]);
+    WHERE site_id = $1 AND id = $2::uuid AND ($3::text IS NULL OR consumer_addon_id = $3) ${lock ? "FOR UPDATE" : ""}`, [siteId, phisUuidParam(id), consumerAddonId]);
   return rows[0] ? transactionFromRow(rows[0]) : null;
 }
 
@@ -128,8 +129,8 @@ export async function readPhisTaxTransaction(db: Db, siteId: number, id: string,
 export async function listPhisTaxTransactionsOf(db: Db, scope: Pick<PhisTaxScope, "siteId" | "consumerAddonId">, filter: { reference: string } | { reversesId: string }) {
   const byReference = "reference" in filter;
   const { rows } = await db.query<TransactionRow>(`SELECT site_id, consumer_addon_id, reversal_mode, binding, record FROM phis.tax_transactions
-    WHERE site_id = $1 AND consumer_addon_id = $2 AND ${byReference ? "reference = $3" : "reverses_id::text = $3"} ORDER BY created_at, id LIMIT 1000`,
-  [scope.siteId, scope.consumerAddonId, byReference ? filter.reference : filter.reversesId]);
+    WHERE site_id = $1 AND consumer_addon_id = $2 AND ${byReference ? "reference = $3" : "reverses_id = $3::uuid"} ORDER BY created_at, id LIMIT 1000`,
+  [scope.siteId, scope.consumerAddonId, byReference ? filter.reference : phisUuidParam(filter.reversesId)]);
   return rows.map(row => transactionFromRow(row).record);
 }
 
@@ -153,7 +154,7 @@ export async function findPhisTaxOperation(db: Db, scope: Pick<PhisTaxScope, "si
 }
 
 export async function readPhisTaxOperation(db: Db, id: string, lock = false) {
-  const { rows } = await db.query<OperationRow>(`SELECT * FROM phis.tax_operations WHERE id::text = $1 ${lock ? "FOR UPDATE" : ""}`, [id]);
+  const { rows } = await db.query<OperationRow>(`SELECT * FROM phis.tax_operations WHERE id = $1::uuid ${lock ? "FOR UPDATE" : ""}`, [phisUuidParam(id)]);
   return rows[0] ? operationFromRow(rows[0]) : null;
 }
 
@@ -206,8 +207,8 @@ export async function insertPhisTaxOperation(db: Db, operation: PhisStoredTaxOpe
 }
 
 export async function writePhisTaxOperation(db: Db, id: string, change: { state: PhisStoredTaxOperation["state"]; errorCode?: string | null; binding?: PhisPaymentProviderBinding | null }) {
-  await db.query("UPDATE phis.tax_operations SET state = $2, error_code = $3, binding = COALESCE($4::jsonb, binding), updated_at = NOW() WHERE id::text = $1",
-    [id, change.state, change.errorCode ?? null, change.binding ? JSON.stringify(change.binding) : null]);
+  await db.query("UPDATE phis.tax_operations SET state = $2, error_code = $3, binding = COALESCE($4::jsonb, binding), updated_at = NOW() WHERE id = $1::uuid",
+    [phisUuidParam(id), change.state, change.errorCode ?? null, change.binding ? JSON.stringify(change.binding) : null]);
 }
 
 /** Operations a tax service left open, oldest first, with their Site's key: what `taxes.operations.recover` asks again. */

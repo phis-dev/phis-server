@@ -6,8 +6,8 @@ import { notifyPhiPerson } from "@/lib/notifications/enqueue";
 import { getFormGuardSecret, getFormTimingWindow, getSiteMailConfig } from "@/lib/form-config";
 import { logFormAbuse } from "@/lib/form-abuse-log";
 import { verifyFormGuard } from "@/lib/form-guard";
-import { normalizeString, readPhiClientIp } from "@/lib/helpers/request";
-import { checkRateLimit } from "@/lib/rate-limit";
+import { normalizeString } from "@/lib/helpers/request";
+import { checkFormSubmissionLimit } from "@/lib/form-submission-limit";
 import { tooManyAttemptsResponse } from "@/lib/site-auth/attempt-limit";
 import { isPhiEmailAddress } from "@/lib/helpers/normalize";
 
@@ -20,31 +20,6 @@ type ContactPayload = {
   issuedAt?: unknown;
   formToken?: unknown;
 };
-
-/*
- * Every accepted submission is a mail to the Site's contact recipient, so it is counted twice: per sender
- * address and per client address where a trusted proxy names one. Either alone is easy to vary; a script
- * that passes the honeypot and the timing window still sends at most this many an hour from one place
- * or under one name.
- */
-const CONTACT_SUBMISSIONS_PER_HOUR = 5;
-const CONTACT_WINDOW_MS = 3_600_000;
-
-async function checkContactLimit(request: Request, siteId: number, email: string) {
-  const address = readPhiClientIp(request);
-  const keys = [
-    `contact:${siteId}:email:${email.toLowerCase()}`,
-    ...(address ? [`contact:${siteId}:address:${address}`] : []),
-  ];
-  let retryAfter: number | null = null;
-  for (const key of keys) {
-    const answer = await checkRateLimit(key, CONTACT_SUBMISSIONS_PER_HOUR, CONTACT_WINDOW_MS);
-    if (answer !== null && (retryAfter === null || answer > retryAfter)) {
-      retryAfter = answer;
-    }
-  }
-  return retryAfter;
-}
 
 function sanitizeHeaderValue(value: string) {
   return value.replace(/[\r\n]/g, " ").trim().slice(0, 300);
@@ -83,7 +58,7 @@ export async function POST(request: Request) {
     honeypotValue: website,
     issuedAt,
     formToken,
-    ...getFormTimingWindow("contact"),
+    ...getFormTimingWindow(),
   });
 
   if (!guardResult.ok) {
@@ -113,7 +88,7 @@ export async function POST(request: Request) {
     return NextResponse.json({ error: "Invalid email address." }, { status: 400 });
   }
 
-  const retryAfter = await checkContactLimit(request, site.id, email);
+  const retryAfter = await checkFormSubmissionLimit(request, "contact", site.id, email);
   if (retryAfter !== null) {
     return tooManyAttemptsResponse(retryAfter);
   }

@@ -6,6 +6,7 @@ import type {
   PhisBillingDocument, PhisBillingDocumentContent, PhisBillingDocumentKind, PhisBillingDocumentRendering, PhisBillingNumberedDocumentKind, PhisBillingNumberSeriesReset,
   PhisBillingPaymentState, PhisBillingSettlement, PhisBillingSettlementMethod,
 } from "@phis/contracts/billing";
+import { phisUuidParam } from "./uuid-param.mts";
 
 type Db = Pick<PoolClient, "query">;
 
@@ -83,7 +84,7 @@ export async function listPhisBillingSeries(db: Db, siteId: number, filter: { op
 
 export async function readPhisBillingSeries(db: Db, siteId: number, id: string, lock = false): Promise<PhisStoredBillingSeries | null> {
   const { rows } = await db.query<SeriesRow>(`SELECT ${SERIES_COLUMNS} FROM phis.billing_number_series s
-    WHERE s.site_id = $1 AND s.id::text = $2 ${lock ? "FOR UPDATE OF s" : ""}`, [siteId, id]);
+    WHERE s.site_id = $1 AND s.id = $2::uuid ${lock ? "FOR UPDATE OF s" : ""}`, [siteId, phisUuidParam(id)]);
   return rows[0] ? seriesFromRow(rows[0]) : null;
 }
 
@@ -131,6 +132,14 @@ export async function takePhisBillingSerial(db: Db, seriesId: string, periodYear
     WHERE series_id = $1 AND period_year = $2 RETURNING (next_value - 1)::text AS taken`, [seriesId, periodYear]);
   await db.query("UPDATE phis.billing_number_series SET flags = flags | 2 WHERE id = $1", [seriesId]);
   return BigInt(rows[0]!.taken);
+}
+
+/** The next serials of many series and counter periods at once, by `<series id>:<period year>`; a counter not begun is absent. */
+export async function peekPhisBillingSerials(db: Db, seriesIds: readonly string[]): Promise<Map<string, bigint>> {
+  if (seriesIds.length === 0) return new Map();
+  const { rows } = await db.query<{ series_id: string; period_year: number; next_value: string }>(
+    "SELECT series_id::text, period_year, next_value::text FROM phis.billing_number_counters WHERE series_id = ANY($1::uuid[])", [seriesIds]);
+  return new Map(rows.map(row => [`${row.series_id}:${row.period_year}`, BigInt(row.next_value)]));
 }
 
 /** The serial the next issue would take, read and not reserved. */
@@ -418,7 +427,7 @@ export async function isPhisBillingNumberShared(db: Db, siteId: number, number: 
 export async function listExpiredPhisBillingDocuments(db: Db, now: Date, limit: number): Promise<{ siteId: number; id: string; storageKey: string | null; byteSize: number | null }[]> {
   const { rows } = await db.query<{ site_id: number; id: string; storage_key: string | null; byte_size: string | null }>(`SELECT site_id, id::text, storage_key, byte_size::text
     FROM phis.billing_documents d WHERE retain_until <= $1
-      AND NOT EXISTS (SELECT 1 FROM phis.billing_documents c WHERE c.corrects_id = d.id AND c.retain_until > $1)
+      AND NOT EXISTS (SELECT 1 FROM phis.billing_documents c WHERE c.corrects_id = d.id)
     ORDER BY retain_until LIMIT $2`, [now, limit]);
   return rows.map(row => ({ siteId: row.site_id, id: row.id, storageKey: row.storage_key, byteSize: row.byte_size === null ? null : Number(row.byte_size) }));
 }
@@ -522,15 +531,15 @@ export async function readPhisBillingTicketRequester(db: Db, siteId: number, tic
 /** Whether a payment or subscription of the Site belongs to this Add-on's sales: what an issued document may link to. */
 export async function isPhisBillingSaleLinkOf(db: Db, siteId: number, consumerAddonId: string, link: { paymentId?: string; subscriptionId?: string }): Promise<boolean> {
   const { rowCount } = link.paymentId !== undefined
-    ? await db.query("SELECT 1 FROM phis.payments WHERE site_id = $1 AND id::text = $2 AND consumer_addon_id = $3", [siteId, link.paymentId, consumerAddonId])
-    : await db.query("SELECT 1 FROM phis.payment_subscriptions WHERE site_id = $1 AND id::text = $2 AND consumer_addon_id = $3", [siteId, link.subscriptionId, consumerAddonId]);
+    ? await db.query("SELECT 1 FROM phis.payments WHERE site_id = $1 AND id = $2::uuid AND consumer_addon_id = $3", [siteId, phisUuidParam(link.paymentId), consumerAddonId])
+    : await db.query("SELECT 1 FROM phis.payment_subscriptions WHERE site_id = $1 AND id = $2::uuid AND consumer_addon_id = $3", [siteId, phisUuidParam(link.subscriptionId), consumerAddonId]);
   return (rowCount ?? 0) > 0;
 }
 
 /** A payment's Provider documents still `pending` for its capture (`refundId` null) or one refund, locked. */
 export async function listPendingPhisProviderBillingDocumentIds(db: Db, siteId: number, paymentId: string, refundId: string | null): Promise<string[]> {
-  const { rows } = await db.query<{ id: string }>(`SELECT id::text FROM phis.billing_documents WHERE site_id = $1 AND payment_id::text = $2
-    AND refund_id IS NOT DISTINCT FROM $3::uuid AND source_kind = 'provider' AND status = 'pending' FOR UPDATE`, [siteId, paymentId, refundId]);
+  const { rows } = await db.query<{ id: string }>(`SELECT id::text FROM phis.billing_documents WHERE site_id = $1 AND payment_id = $2::uuid
+    AND refund_id IS NOT DISTINCT FROM $3::uuid AND source_kind = 'provider' AND status = 'pending' FOR UPDATE`, [siteId, phisUuidParam(paymentId), refundId]);
   return rows.map(row => row.id);
 }
 
@@ -661,7 +670,7 @@ export async function skipPhisBillingRenderTask(db: Db, documentId: string) {
 /** Asks a pending rendering again now (`phis billing renderer retry`); `false` where the document has none pending. */
 export async function retryPhisBillingRenderTask(db: Db, siteId: number, documentId: string): Promise<boolean> {
   const { rowCount } = await db.query(`UPDATE phis.billing_render_tasks SET next_attempt_at = NOW(), updated_at = NOW()
-    WHERE site_id = $1 AND document_id::text = $2 AND state = 'pending'`, [siteId, documentId]);
+    WHERE site_id = $1 AND document_id = $2::uuid AND state = 'pending'`, [siteId, phisUuidParam(documentId)]);
   return (rowCount ?? 0) > 0;
 }
 

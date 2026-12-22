@@ -1,6 +1,8 @@
 import { beforeEach, describe, expect, it, vi } from "vitest";
 import { NextRequest, NextResponse } from "next/server";
 
+import { PhiUserAccountFlag } from "@/lib/constants/user-account-flags";
+
 const mocks = vi.hoisted(() => ({
   guard: vi.fn(),
   siteContext: vi.fn(),
@@ -20,6 +22,8 @@ const mocks = vi.hoisted(() => ({
   recordLogin: vi.fn(),
   getUser: vi.fn(),
   adoptProfile: vi.fn(),
+  setArea: vi.fn(),
+  setTheme: vi.fn(),
 }));
 
 // `after` runs its callback once the response is sent; outside a request it has no scope, so it runs at once here.
@@ -80,12 +84,12 @@ vi.mock("@/lib/auth", () => ({
   createCsrfToken: () => "csrf-test",
   readRequestIp: () => "127.0.0.1",
   readRequestUserAgent: () => "vitest",
-  setAreaCookie: vi.fn(),
+  setAreaCookie: mocks.setArea,
   clearAreaCookie: vi.fn(),
   setCsrfCookie: vi.fn(),
   setSessionCookie: vi.fn(),
   setDeviceCookie: mocks.setDeviceCookie,
-  setThemeModeCookie: vi.fn(),
+  setThemeModeCookie: mocks.setTheme,
   setAuthLinkCookie: vi.fn(),
   clearAuthLinkCookie: vi.fn(),
   // The language a sign-in serves is decided in the real module and tested there; here it only has to
@@ -305,6 +309,18 @@ describe("canonical Auth endpoints", () => {
     expect(mocks.adoptProfile).not.toHaveBeenCalled();
   });
 
+  it("sends a staff account that has to change its password to the App", async () => {
+    mocks.complete.mockResolvedValue({ identity: { providerKey: "google" }, nextPath: "/", trustedForAutoLink: false });
+    mocks.resolveExternal.mockResolvedValue({ ok: true, userId: 42, created: false, linked: true });
+    mocks.authorization.mockResolvedValue({ enabled: true, roleClaims: [{ providerId: "@phis/server/core", flags: 1 }] });
+    mocks.getUser.mockResolvedValue({ flags: PhiUserAccountFlag.MustChangePassword });
+    await providerCallback(new NextRequest(
+      "https://server.test/api/v1/auth/providers/google/callback?site=example&code=code&state=state",
+      { headers: { cookie: "phis_auth_flow=state" } },
+    ), { params: Promise.resolve({ provider: "google" }) });
+    expect(mocks.setArea).toHaveBeenCalledWith(expect.anything(), "app", expect.any(Date));
+  });
+
   it("redirects a provider login to the Public factor workflow before granting an Area", async () => {
     mocks.complete.mockResolvedValue({
       identity: {
@@ -413,6 +429,7 @@ describe("canonical Auth endpoints", () => {
     const response = await confirmProviderLink(request);
 
     expect(response.status).toBe(200);
+    expect(mocks.setTheme).toHaveBeenCalledOnce();
     // A link never imports the provider's profile.
     expect(mocks.adoptProfile).not.toHaveBeenCalled();
     expect(await response.json()).toEqual({

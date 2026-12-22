@@ -15,7 +15,7 @@ import {
 } from "@/db/media-storage-settings";
 import { getPool } from "@/lib/db";
 import { requireSiteMaintainerApiContext } from "@/lib/guards/site-admin-api";
-import { requireJsonObjectBody } from "@/lib/helpers/request";
+import { parseStrictPositiveInt, requireJsonObjectBody } from "@/lib/helpers/request";
 import { logRuntimeEvent } from "@/lib/log";
 import { checkPhisStorageProviderReadiness } from "@/lib/media-storage-readiness";
 
@@ -38,8 +38,8 @@ export async function PATCH(request: NextRequest, context: { params: Promise<{ i
   const guarded = await requireSiteMaintainerApiContext(request);
   if (guarded.error) return guarded.error;
   const site = guarded.context!.site!;
-  const spaceId = Number.parseInt((await context.params).id, 10);
-  if (!Number.isSafeInteger(spaceId) || spaceId <= 0) return refuse("Unknown Media Space.", 404);
+  const spaceId = parseStrictPositiveInt((await context.params).id);
+  if (!spaceId) return refuse("Unknown Media Space.", 404);
   const space = await getMediaSpaceById(site.id, spaceId);
   if (!space || (space.kind !== PhisMediaSpaceKind.User && space.kind !== PhisMediaSpaceKind.Group)) {
     return refuse("Unknown Media Space.", 404);

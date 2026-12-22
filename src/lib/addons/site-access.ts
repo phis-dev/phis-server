@@ -103,8 +103,13 @@ export function phisSiteAccessHolderOfCoreRoles(membership: { enabled: boolean; 
  * What a caller asks that has several access questions to put, so the snapshot is read once rather than
  * once per question.
  */
-export async function readPhisSiteAccessHolder(siteId: number, userId: number): Promise<PhisSiteAccessHolder> {
-  return phisSiteAccessHolderOf(await getEffectiveUserSiteAuthorization(userId, siteId));
+export async function readPhisSiteAccessHolder(
+  siteId: number,
+  userId: number,
+  /** A transaction's client, where the caller holds one. */
+  db?: Parameters<typeof getEffectiveUserSiteAuthorization>[2],
+): Promise<PhisSiteAccessHolder> {
+  return phisSiteAccessHolderOf(await getEffectiveUserSiteAuthorization(userId, siteId, db));
 }
 
 /**

@@ -78,8 +78,8 @@ function mapRun(row: RunRow): PhiJobRunRecord {
 /**
  * Claims one moment for this instance, or learns that it is not this instance's to run.
  *
- * `claimed` carries the new row. `taken` means another instance holds the moment already, or the job
- * is paused. `skipped` means the previous moment's run is still unfinished: the moment is recorded as
+ * `claimed` carries the new row. `taken` means another instance holds the moment already, the job is
+ * paused, or a claim of the same job made at the same instant won (`job_runs_one_unfinished`). `skipped` means the previous moment's run is still unfinished: the moment is recorded as
  * skipped, finished on the spot, so that a slow job never runs beside itself and the ledger shows the
  * moment it missed. Unfinished counts whether or not the lease is live: a row past its lease is the
  * next takeover's, and a moment claimed beside that takeover would have run the job twice at once. One
@@ -133,6 +133,36 @@ export async function claimPhiJobSlot(
   }
   const run = mapRun(row);
   return { outcome: (run.flags & PhiJobRunFlag.Skipped) !== 0 ? "skipped" : "claimed", run };
+}
+
+/**
+ * Which of these moments a run row already holds, by their index in `moments`: one read for a whole tick,
+ * so only the moments nobody has are claimed.
+ */
+export async function readClaimedPhiJobSlots(
+  db: Queryable,
+  moments: readonly (PhiJobKey & { slotAt: Date })[],
+): Promise<Set<number>> {
+  if (moments.length === 0) {
+    return new Set();
+  }
+  const { rows } = await db.query<{ index: string }>(
+    `SELECT moment.position - 1 AS index
+     FROM UNNEST($1::text[], $2::text[], $3::smallint[], $4::timestamptz[])
+       WITH ORDINALITY AS moment(owner, job_id, site_id, slot_at, position)
+     WHERE EXISTS (
+       SELECT 1 FROM phis.job_runs run
+       WHERE run.owner = moment.owner AND run.job_id = moment.job_id
+         AND COALESCE(run.site_id, 0) = COALESCE(moment.site_id, 0) AND run.slot_at = moment.slot_at
+     )`,
+    [
+      moments.map((moment) => moment.owner),
+      moments.map((moment) => moment.jobId),
+      moments.map((moment) => moment.siteId),
+      moments.map((moment) => moment.slotAt),
+    ],
+  );
+  return new Set(rows.map((row) => Number(row.index)));
 }
 
 /** Renews the runner's lease; answers false when the row is no longer this instance's to renew. */
@@ -199,10 +229,13 @@ export async function finishPhiJobRun(
  * Takes over runs whose runner went silent: unfinished, lease run out. Each row is moved to this
  * instance under a fresh lease in the same statement that selects it, so two instances taking over at
  * once divide the rows rather than both getting them.
+ *
+ * `runningIds` are the runs the caller is executing itself: after a stall longer than the lease its own
+ * rows look dead, and taking one over would start the job a second time beside itself.
  */
 export async function takeOverPhiJobRuns(
   db: Queryable,
-  input: { instanceId: string; leaseMs: number; limit?: number },
+  input: { instanceId: string; leaseMs: number; limit?: number; runningIds?: readonly string[] },
 ): Promise<PhiJobRunRecord[]> {
   const { rows } = await db.query<RunRow>(
     `UPDATE phis.job_runs
@@ -211,13 +244,13 @@ export async function takeOverPhiJobRuns(
          flags = flags | $3::int
      WHERE id IN (
        SELECT id FROM phis.job_runs
-       WHERE finished_at IS NULL AND locked_until < NOW()
+       WHERE finished_at IS NULL AND locked_until < NOW() AND NOT (id = ANY($5::bigint[]))
        ORDER BY locked_until ASC
        LIMIT $4::int
        FOR UPDATE SKIP LOCKED
      )
      RETURNING ${RUN_COLUMNS}`,
-    [input.instanceId, input.leaseMs, PhiJobRunFlag.TakenOver, Math.max(1, Math.min(input.limit ?? 20, 200))],
+    [input.instanceId, input.leaseMs, PhiJobRunFlag.TakenOver, Math.max(1, Math.min(input.limit ?? 20, 200)), input.runningIds ?? []],
   );
   return rows.map(mapRun);
 }

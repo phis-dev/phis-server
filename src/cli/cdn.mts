@@ -45,6 +45,7 @@ import {
   resolvePhisCdnAccess,
   type PhisCdnTarget,
 } from "../lib/cdn-publish.mts";
+import { withPoolTransaction } from "../lib/db-transaction.ts";
 import { PhiMediaStorageProfileFlags } from "../lib/constants/media.ts";
 import { buildPhiSecretReference } from "../lib/secrets/reference.ts";
 import {
@@ -284,20 +285,12 @@ export async function detachCdn(deps: PhisCdnCommandDeps, flags: FlagMap) {
   }
   // The rows of withdrawn files go with it, and with them the record of which keys were taken. The bytes
   // their copies still hold leave the Site Space's count with them: the bucket is no longer the Site's.
-  const client = await deps.pool.connect();
-  try {
-    await client.query("BEGIN");
+  await withPoolTransaction(deps.pool, async (client) => {
     const stored = await sumSiteCdnStoredBytes(client, site.id);
     const spaceId = await readSiteMediaSpaceIdWithDb(client, site.id);
     if (spaceId !== null && stored > 0) await changeMediaSpaceUsedBytesWithDb(client, { spaceId, delta: -stored });
     await client.query(`DELETE FROM phis.site_cdns WHERE site_id = $1`, [site.id]);
-    await client.query("COMMIT");
-  } catch (error) {
-    await client.query("ROLLBACK").catch(() => {});
-    throw error;
-  } finally {
-    client.release();
-  }
+  });
   // The signing secret signs nothing once the CDN is gone.
   const secretRemoved = cdn.signingSecretReference !== null && deps.deleteSecret
     ? await deps.deleteSecret(cdn.signingSecretReference)

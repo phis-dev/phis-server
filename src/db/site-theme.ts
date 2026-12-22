@@ -7,6 +7,7 @@ import {
   getSiteKeyedScopeWithDb,
   getSiteRevisionByIdWithDb,
   publishSiteKeyedRevisionWithDb,
+  replaceSiteRevisionReferencesWithDb,
   saveSiteKeyedDraftRevisionWithDb,
   selectSiteKeyedRevisionForPublishWithDb,
   SITE_REVISION_TABLES,
@@ -230,6 +231,8 @@ export async function publishSiteThemeRevision(
      * Absent, as the Builder publishes: the Theme published is the one the Site shows.
      */
     makeLive?: boolean;
+    /** Set by the publish route: refuses a Draft that names a target that is gone, as a save does. */
+    checkReferences?: boolean;
   },
 ): Promise<{ revisionId: number; theme: SiteThemeRevisionTree }> {
   if (!Number.isInteger(siteId) || siteId <= 0) {
@@ -242,14 +245,23 @@ export async function publishSiteThemeRevision(
   const published = await withTransaction(async (client) => {
     /*
      * As with Pages, Areas and Navigations: publishing clears the Working Draft, so it publishes that
-     * Draft only, or the published revision again while no Draft is open. The Draft's references were
-     * indexed when it was saved and stay the scope's set once it is the published revision.
+     * Draft only, or the published revision again while no Draft is open. The publish route also indexes a
+     * Draft's references again, as a save does: a restored Draft that was not saved since may name an Asset
+     * that is gone, and publishing refuses it. Otherwise the save's rows stay the scope's set.
      */
     const { scope, revision } = await selectSiteKeyedRevisionForPublishWithDb(client, THEME, siteId, {
       key: normalizedKey,
       revisionId: input?.revisionId,
     });
     const tree = parseSiteThemeRevisionTree(revision.treeJson, normalizedKey);
+    if (input?.checkReferences && revision.id !== scope.publishedRevisionId) {
+      await replaceSiteRevisionReferencesWithDb(client, THEME, {
+        siteId,
+        scopeId: scope.id,
+        revisionId: revision.id,
+        references: collectSiteCmsReferences(tree),
+      });
+    }
     await publishSiteKeyedRevisionWithDb(client, THEME, scope, revision);
 
     if (makeLive) {

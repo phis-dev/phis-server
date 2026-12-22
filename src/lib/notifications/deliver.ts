@@ -406,14 +406,19 @@ export async function deliverPhiNotification(row: PhiNotificationRow): Promise<D
  * it does not reach stays due and is reached next time.
  */
 export async function drainPhiNotifications(limit = 100) {
-  const rows = await claimDuePhiNotifications(limit);
   const outcomes = { sent: 0, dropped: 0, failed: 0 };
+  let claimed = 0;
 
-  for (const row of rows) {
+  // One row at a time: a claim is a lease of a few minutes, and rows claimed together would be due again,
+  // and sent by a second drain, while a slow relay still works through the ones ahead of them.
+  while (claimed < limit) {
+    const [row] = await claimDuePhiNotifications(1);
+    if (!row) break;
+    claimed += 1;
     outcomes[await deliverPhiNotification(row)] += 1;
   }
 
-  return { claimed: rows.length, ...outcomes };
+  return { claimed, ...outcomes };
 }
 
 /**

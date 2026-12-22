@@ -17,6 +17,13 @@ const DEFAULT_SMTP_HOST = "127.0.0.1";
 const DEFAULT_SMTP_HOSTS = `${DEFAULT_SMTP_HOST}:25`;
 const DEFAULT_SMTP_PORT = 25;
 
+/*
+ * A target that drops packets must not hold a request for nodemailer's two and ten minutes, and a send has
+ * to end before the outbox gives its row out again (five minutes).
+ */
+const SMTP_CONNECTION_TIMEOUT_MS = 20_000;
+const SMTP_SOCKET_TIMEOUT_MS = 2 * 60_000;
+
 export type PhiEmailConfig = PhisConfig["email"];
 
 export type EmailMessage = {
@@ -101,6 +108,9 @@ function createMailTransport(target: PhiSmtpTarget, emailConfig: PhiEmailConfig)
     port: target.port,
     secure,
     ignoreTLS: ignoreTLS,
+    connectionTimeout: SMTP_CONNECTION_TIMEOUT_MS,
+    greetingTimeout: SMTP_CONNECTION_TIMEOUT_MS,
+    socketTimeout: SMTP_SOCKET_TIMEOUT_MS,
     // A login never travels before the connection is encrypted: without implicit TLS, STARTTLS is demanded.
     ...(user && pass ? { auth: { user, pass }, requireTLS: !secure } : {}),
     tls: {

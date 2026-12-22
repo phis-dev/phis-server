@@ -28,7 +28,8 @@ export async function DELETE(request: NextRequest, { params }: Params) {
   const open = own.upload.status === PhisCdnUploadStatusCode.Pending || own.upload.status === PhisCdnUploadStatusCode.Uploading;
   if (!open || !await abortPhisCdnUpload(getPool(), admin.value.target, own.upload, PhisCdnUploadStatusCode.Aborted, {
     code: "aborted", message: "Aborted on the CDN page.",
-  })) {
+    // The status above was read earlier: an upload that has started hashing since stays.
+  }, { from: [PhisCdnUploadStatusCode.Pending, PhisCdnUploadStatusCode.Uploading] })) {
     return nextCdnError("upload_state", "This upload is hashing or ended and can no longer be aborted.", 409);
   }
   return new NextResponse(null, { status: 204 });

@@ -4,7 +4,7 @@ import { NextRequest, NextResponse } from "next/server";
 
 import { getSiteRequestActorFromRequest } from "@/db/site-request-actor";
 import { touchSession } from "@/db/user-sessions";
-import { type ApiV1TokenMode, guardApiV1, readApiV1TokenMode } from "@/lib/api-v1-guard";
+import { guardApiV1 } from "@/lib/api-v1-guard";
 import { PhiBaseRole } from "@/lib/constants/phi-base-roles";
 import {
   canPhiManageAccounting,
@@ -28,7 +28,6 @@ import { requireSiteFromRequest } from "@/lib/site-context";
 
 export type SiteAdminApiContext = {
   site: Awaited<ReturnType<typeof requireSiteFromRequest>>;
-  tokenMode: ApiV1TokenMode;
   session:
     | NonNullable<Awaited<ReturnType<typeof getSiteRequestActorFromRequest>>>["session"]
     | null;
@@ -89,7 +88,6 @@ export async function resolveSiteRoleApiContext(
     return refuse(NextResponse.json({ error: "Site not found." }, { status: 404 }));
   }
 
-  const tokenMode = await readApiV1TokenMode(request);
   // Session and authorization from one statement (`getSiteRequestActorFromRequest`).
   const actor = await getSiteRequestActorFromRequest(request, site.id);
   if (!actor) {
@@ -102,7 +100,7 @@ export async function resolveSiteRoleApiContext(
   }
 
   await touchSession(session);
-  const context = { site, tokenMode, session, siteRole };
+  const context = { site, session, siteRole };
 
   if (!canPhiViewerAccess({
     authenticated: true,

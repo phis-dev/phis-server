@@ -6,8 +6,8 @@ import { requireSitePublisherApiContext } from "@/lib/guards/site-admin-api";
 import {
   normalizeNullableInteger,
   normalizeString,
-  parsePositiveIntWithFallback,
   readRequestBody,
+  parseStrictPositiveInt,
 } from "@/lib/helpers/request";
 import { logRuntimeEvent } from "@/lib/log";
 
@@ -136,7 +136,7 @@ export async function DELETE(request: NextRequest, { params }: EntryRouteContext
   const site = context.site;
 
   const { searchParams } = new URL(request.url);
-  const contentId = parsePositiveIntWithFallback(searchParams.get("contentId"), 0);
+  const contentId = parseStrictPositiveInt(searchParams.get("contentId")) ?? 0;
   if (contentId <= 0) {
     return NextResponse.json({ error: "A valid contentId is required." }, { status: 400 });
   }

@@ -2,15 +2,20 @@ import "server-only";
 
 import { phiUserEmailSourceForProvider } from "@phis/contracts/access";
 
-import { getUserAccountByEmail, getUserAccountById, ensureUserAccount } from "@/db/user-accounts";
+import { getUserAccountByEmail, getUserAccountById, ensureUserAccountWithDb } from "@/db/user-accounts";
 import {
-  getSiteAuthPolicy,
+  readSiteAuthSettings,
   getUserIdByExternalIdentity,
   linkExternalIdentity,
 } from "@/db/site-auth";
-import { getUserSiteMembership, upsertUserSiteMembership } from "@/db/user-site-memberships";
-import { PHI_CORE_ROLE_PROVIDER_ID } from "@/lib/authorization";
+import {
+  getUserSiteMembership,
+  upsertUserSiteMembership,
+  userHoldsCoreRoleOnAnySite,
+} from "@/db/user-site-memberships";
+import { schedulePhisUserEventDelivery } from "@/lib/addons/user-events";
 import { PhiBaseRole } from "@/lib/constants/phi-base-roles";
+import { withTransaction } from "@/lib/db";
 import type { ExternalProfile } from "@/lib/site-auth/external-profile";
 import { decideExternalAccountResolution } from "@/lib/site-auth/account-linking";
 import { isUserAccountEnabled } from "@/lib/user-flags";
@@ -26,7 +31,14 @@ export type ValidatedExternalIdentity = {
 };
 
 export type ExternalLoginResolution =
-  | { ok: true; userId: number; linked: boolean; created: boolean }
+  | {
+      ok: true;
+      userId: number;
+      linked: boolean;
+      created: boolean;
+      /** The Site's auth settings as read here, for the session that begins next. */
+      settings: Awaited<ReturnType<typeof readSiteAuthSettings>>;
+    }
   | { ok: false; code: "link_required"; userId: number }
   | {
       ok: false;
@@ -42,7 +54,8 @@ export async function resolveExternalLogin(input: {
   identity: ValidatedExternalIdentity;
   trustedForAutoLink: boolean;
 }): Promise<ExternalLoginResolution> {
-  const policy = await getSiteAuthPolicy(input.siteId);
+  const settings = await readSiteAuthSettings(input.siteId);
+  const policy = settings.policy;
   if (!policy) {
     return { ok: false, code: "registration_disabled" };
   }
@@ -61,12 +74,11 @@ export async function resolveExternalLogin(input: {
         getUserSiteMembership(candidateUserId, input.siteId),
       ])
     : [null, null];
-  const privileged = Boolean(
-    membership?.roleClaims.some(
-      (claim) => claim.providerId === PHI_CORE_ROLE_PROVIDER_ID &&
-        (claim.flags & PhiBaseRole.Admin) === PhiBaseRole.Admin,
-    ),
-  );
+  // The identity is linked to the account, not to this Site: an Admin anywhere is privileged here too.
+  // Only asked where a link is in question.
+  const privileged = !identityUserId && emailUser
+    ? await userHoldsCoreRoleOnAnySite(emailUser.id, PhiBaseRole.Admin)
+    : false;
 
   const decision = decideExternalAccountResolution({
     identityUserId,
@@ -104,35 +116,40 @@ export async function resolveExternalLogin(input: {
     if (!membership) {
       await upsertUserSiteMembership({ userId: identityUserId, siteId: input.siteId });
     }
-    return { ok: true, userId: identityUserId, linked: true, created: false };
+    return { ok: true, userId: identityUserId, linked: true, created: false, settings };
   }
 
-  let userId = emailUser?.id ?? null;
-  let created = false;
-  if (decision === "create-user") {
-    const createdUser = await ensureUserAccount({
-      email: input.identity.email!,
-      siteId: input.siteId,
-      emailSource: phiUserEmailSourceForProvider(input.identity.providerKey),
-      preferredLocale: null,
-      flags: 0,
-      reuseExisting: false,
-    });
-    userId = createdUser.id;
-    created = true;
-  } else if (decision === "link-existing-user" && userId && !membership) {
-    await upsertUserSiteMembership({ userId, siteId: input.siteId });
-  }
-
-  if (!userId) {
-    return { ok: false, code: "verified_email_required" };
-  }
-
-  await linkExternalIdentity({
-    userId,
+  const identity = {
     issuer: input.identity.issuer,
     subject: input.identity.subject,
     providerKey: input.identity.providerKey,
-  });
-  return { ok: true, userId, linked: !created, created };
+  };
+  if (decision === "create-user") {
+    // Account and identity in one transaction: an account without either a password or an identity
+    // could never be signed in to.
+    const createdUser = await withTransaction(async (client) => {
+      const account = await ensureUserAccountWithDb(client, {
+        email: input.identity.email!,
+        siteId: input.siteId,
+        emailSource: phiUserEmailSourceForProvider(input.identity.providerKey),
+        preferredLocale: null,
+        flags: 0,
+        reuseExisting: false,
+      });
+      await linkExternalIdentity({ userId: account.id, ...identity }, client);
+      return account;
+    });
+    schedulePhisUserEventDelivery(createdUser.registered);
+    return { ok: true, userId: createdUser.id, linked: false, created: true, settings };
+  }
+
+  const userId = emailUser?.id ?? null;
+  if (!userId) {
+    return { ok: false, code: "verified_email_required" };
+  }
+  if (decision === "link-existing-user" && !membership) {
+    await upsertUserSiteMembership({ userId, siteId: input.siteId });
+  }
+  await linkExternalIdentity({ userId, ...identity });
+  return { ok: true, userId, linked: true, created: false, settings };
 }

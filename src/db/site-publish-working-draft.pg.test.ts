@@ -1,4 +1,4 @@
-import { afterAll, beforeAll, describe, expect, it } from "vitest";
+import { afterAll, beforeAll, describe, expect, it, vi } from "vitest";
 
 import {
   closePhiTestPool,
@@ -89,5 +89,21 @@ describe("publishing a Site Page against PostgreSQL", () => {
       published_revision_id: draft.revisionId,
       working_draft_revision_id: null,
     });
+  });
+
+  it("reports a committed publish even where reading the answer fails", async () => {
+    const path = `/pgtest-publish-${Math.random().toString(36).slice(2)}`;
+    const address = { kind: "path" as const, path };
+    const draft = await saveSitePageDraftRevision(site.id, pageInput(path), { createOnly: true });
+    const onCommitted = vi.fn();
+    // `locale` is read only when the answer is resolved, so this fails there.
+    const options = { onCommitted, get locale(): string { throw new Error("pool timeout"); } };
+
+    await expect(
+      publishSitePageRevision(site.id, { areaMask: 1, address, revisionId: draft.revisionId }, options),
+    ).rejects.toThrow("pool timeout");
+
+    expect(onCommitted).toHaveBeenCalledWith({ revisionId: draft.revisionId, moved: null });
+    expect((await pointersOf(path)).published_revision_id).toBe(draft.revisionId);
   });
 });

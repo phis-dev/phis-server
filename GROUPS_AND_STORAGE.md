@@ -537,7 +537,8 @@ What follows from that shape:
 - an Editor may set themselves as owner, and that is a *signal* -- "I am working on this" -- not a
   permission they needed. They could already edit it. Nothing breaks if they never bother.
 
-Site Media authority passes all of this, as it does everywhere here.
+Site Media authority passes all of this, as it does everywhere here. It does not open another person's
+User Space or an Add-on Space: by id too, those answer only to their owner and to Maintainer or Admin.
 
 Folders remain Space-scoped: they organize a Space rather than belonging to anyone inside it.
 
@@ -1116,7 +1117,8 @@ origin row and the Site Space's bytes in one transaction:
   (16 MiB, `resolvePhiMediaUploadPartSizeBytes`), each part's SHA-256, and sends the body or its parts to the
   presigned addresses itself, each digest signed into its request where the Profile's probe found the
   storage verifies SHA-256. An interrupted multipart upload is carried on by the next run through
-  `resumeUploadPlan`; the storage's name for the assembly is kept in `<phis root>/cdn-uploads/`.
+  `resumeUploadPlan`; the storage's name for the assembly is kept in `<phis root>/cdn-uploads/`. While it sends
+  it holds the key's open upload row and the reservation, without a quota check.
 - **The CDN page** (origin `upload`, `/api/site/admin/cdn/uploads`, for the Site's Maintainers and Admins).
   The page hashes each part as the Media upload divides a file and opens an upload with the digests. The
   Server relays each part from the request to the presigned part address, streamed and never buffered,
@@ -1152,7 +1154,8 @@ way -- and are not bound by `max_object_bytes`. A delete gives a copy's bytes ba
 what the catalogue's copies still hold.
 
 **Open uploads** live in `site_cdn_uploads`, one open row per key (`status < 4` is the lock), for the CDN
-page and for imports alike. The Core job `cdn-uploads.prune` (hourly, and `phis maintain --task cdn-uploads`)
+page, imports, puts and `phis cdn publish` alike; row and reservation are opened and ended together. An object
+whose upload is open is not adopted. The Core job `cdn-uploads.prune` (hourly, and `phis maintain --task cdn-uploads`)
 aborts the open ones whose expiry passed, giving the reservation back and the assembly up, takes over a
 `hashing` one whose instance died and finishes it, and forgets ended rows after 30 days.
 

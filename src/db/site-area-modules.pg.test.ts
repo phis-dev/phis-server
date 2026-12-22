@@ -14,9 +14,11 @@ import {
   deleteSiteAreaOverride,
   getSiteAreaLiveRead,
   getSiteAreaRevisionReview,
+  getSiteCurrentAreaDraft,
   getSiteCurrentAreaModulesDraft,
   publishSiteAreaModulesRevision,
   publishSiteAreaRevision,
+  readSiteStoredAreas,
   saveSiteAreaDraftRevision,
   saveSiteAreaModulesDraftRevision,
 } from "./site-pages";
@@ -293,6 +295,23 @@ describe("an Area's Module selection against PostgreSQL", () => {
     expect(afterStructure!.working_draft_revision_id).toBe(restoredStructure.revisionId);
     expect(afterStructure!.working_module_draft_revision_id).toBe(restoredModules.revisionId);
     expect((await readRevision(restoredStructure.revisionId))!.flags).toBe(PhiCmsAreaRevisionFlags.Draft);
+  });
+
+  it("reads several Areas at once as the single reads answer them", async () => {
+    const sourcePreset = BASE;
+    const [app, admin] = await readSiteStoredAreas(site.id, [
+      { areaMask: APP_AREA, sourcePreset },
+      { areaMask: 4, sourcePreset },
+    ], null);
+    const live = await getSiteAreaLiveRead(site.id, APP_AREA, { sourcePreset, stage: "current" });
+    const modulesDraft = await getSiteCurrentAreaModulesDraft(site.id, { areaMask: APP_AREA });
+    const structureDraft = await getSiteCurrentAreaDraft(site.id, { areaMask: APP_AREA, sourcePreset });
+
+    expect(app!.structure.draft).toEqual(structureDraft);
+    if (!structureDraft) expect(app!.structure.published).toEqual(live.preset);
+    expect(app!.modules.draft).toEqual(modulesDraft);
+    if (!modulesDraft) expect(app!.modules.published).toEqual(live.modules);
+    expect(admin).toEqual({ structure: { draft: null, published: null }, modules: { draft: null, published: null } });
   });
 
   it("clears the structure and keeps the selection, revisions and pointers alike", async () => {

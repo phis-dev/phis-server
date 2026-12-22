@@ -1,7 +1,6 @@
 import "server-only";
 
 import { PhisBillingDocumentFlag, type PhisBillingDocument } from "@phis/contracts/billing";
-import { PHIS_PAYMENT_CURRENCY_EXPONENTS } from "@phis/contracts/payments";
 
 import {
   enqueuePhisBillingDocumentChanged, enqueuePhisBillingDocumentMail, readPhisBillingDocument, writePhisBillingDocument, type PhisStoredBillingDocument,
@@ -10,9 +9,9 @@ import { schedulePhisAddonEventDelivery } from "@/lib/addons/event-trigger";
 import { getPool } from "@/lib/db";
 import { withPoolTransaction } from "@/lib/db-transaction";
 import { escapeHtml } from "@/lib/email-templates";
-import { PHI_CANONICAL_SOURCE_LOCALE, normalizeLocale } from "@/lib/locale";
-import { translateWithCache } from "@/lib/translations";
+import { normalizeLocale } from "@/lib/locale";
 
+import { phisBillingMoney, phisBillingTranslator } from "./words.ts";
 import { listPhisBillingListeners } from "./capability.ts";
 import { phisBillingWithRecorderNames } from "./routes.ts";
 import { readPhisBillingFile } from "./store.ts";
@@ -61,13 +60,6 @@ function fill(text: string, values: readonly string[]) {
   return text.replace(/%(\d+)/gu, (token, digits: string) => values[Number(digits) - 1] ?? token);
 }
 
-function money(minor: string, currency: string, locale: string) {
-  const exponent = PHIS_PAYMENT_CURRENCY_EXPONENTS[currency as keyof typeof PHIS_PAYMENT_CURRENCY_EXPONENTS] ?? 2;
-  const value = Number(minor) / 10 ** exponent;
-  try { return new Intl.NumberFormat(locale, { style: "currency", currency, minimumFractionDigits: exponent, maximumFractionDigits: exponent }).format(value); }
-  catch { return `${currency} ${value.toFixed(exponent)}`; }
-}
-
 function day(instant: string, locale: string, timeZone: string) {
   try { return new Intl.DateTimeFormat(locale, { dateStyle: "long", timeZone }).format(new Date(instant)); }
   catch { return instant.slice(0, 10); }
@@ -104,13 +96,13 @@ export async function composePhisBillingDocumentMail(input: {
   const content = new Uint8Array(await new Response(body).arrayBuffer());
 
   const locale = normalizeLocale(input.locale);
-  const translate = (msg: string, ctx: string) => locale === PHI_CANONICAL_SOURCE_LOCALE ? Promise.resolve(msg) : translateWithCache({ locale, msg, ctx });
+  const translate = phisBillingTranslator(locale);
   const kind = document.kind as keyof typeof WORDS.subject;
   if (!Object.hasOwn(WORDS.subject, kind)) return { drop: "Core delivers no document of this kind." };
   const number = document.number ?? "";
   const seller = document.content?.seller.name ?? document.issuer.name;
   const corrected = document.correctsId ? await readPhisBillingDocument(getPool(), input.siteId, document.correctsId) : null;
-  const total = money(document.total.minor, document.total.currency, locale);
+  const total = phisBillingMoney(document.total.minor, document.total.currency, locale);
   const payment = document.content?.payment ?? null;
   // A reminder asks for what is open of its invoice and what it charges itself.
   const owed = document.kind === "reminder" && document.content?.reminder
@@ -125,7 +117,7 @@ export async function composePhisBillingDocumentMail(input: {
   const paragraphs = [
     fill(salutation, [input.recipientName]),
     fill(line, [number, document.kind === "reminder" ? corrected?.record.number ?? "" : total]),
-    ...(due && payment ? [fill(due, [money(owed, document.total.currency, locale), day(payment.dueAt, locale, input.timeZone)])] : []),
+    ...(due && payment ? [fill(due, [phisBillingMoney(owed, document.total.currency, locale), day(payment.dueAt, locale, input.timeZone)])] : []),
     `${closing}\n${seller}`,
   ];
   return {

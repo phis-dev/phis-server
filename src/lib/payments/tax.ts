@@ -188,7 +188,7 @@ export function phisPaymentTaxRecorder(options: {
 }
 
 /** The calculation was asked for the main address; a differing shipping address is not part of it. */
-function withoutShipping(customer: PhisPaymentCustomerDetails): PhisPaymentCustomerDetails {
+export function withoutShipping(customer: PhisPaymentCustomerDetails): PhisPaymentCustomerDetails {
   const { shipping: _shipping, ...main } = customer;
   return main;
 }

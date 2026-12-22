@@ -292,6 +292,7 @@ export function buildPhisAddonUsersCapability(input: {
     },
 
     async endAddressShare(endInput) {
+      requireBelievableCaller("endAddressShare");
       const addressId = endInput?.addressId;
       if (!Number.isSafeInteger(addressId) || (addressId as number) <= 0) {
         throw new PhisAddonUsersError(`${addonId} called users.endAddressShare with an addressId that is no address id.`);

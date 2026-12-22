@@ -8,7 +8,7 @@ const mocks = vi.hoisted(() => ({
   getSiteTranslations: vi.fn(),
   getTranslations: vi.fn(),
   upsertSiteTranslations: vi.fn(),
-  upsertTranslation: vi.fn(),
+  upsertTranslations: vi.fn(),
   requestPhisTranslationUnit: vi.fn(),
   logRuntimeEvent: vi.fn(),
   offered: vi.fn(() => ["en", "de", "fr", "es", "it", "ja"]),
@@ -31,7 +31,10 @@ vi.mock("@/db/translations", async (importOriginal) => ({
   getSiteTranslations: mocks.getSiteTranslations,
   getTranslations: mocks.getTranslations,
   upsertSiteTranslations: mocks.upsertSiteTranslations,
-  upsertTranslation: mocks.upsertTranslation,
+  upsertTranslations: async (...args: unknown[]) => {
+    mocks.upsertTranslations(...args);
+    return [];
+  },
 }));
 vi.mock("@/db/sites", () => ({ readSiteAvailableLocales: async () => mocks.offered() }));
 vi.mock("@/lib/translation-unit", async (importOriginal) => {
@@ -271,7 +274,8 @@ describe("a provider's answer for the global store", () => {
     write: "extend",
     format: "text",
   });
-  const stored = () => mocks.upsertTranslation.mock.calls.map((call) => [call[1], call[3]]);
+  const stored = () => mocks.upsertTranslations.mock.calls.flatMap((call) =>
+    (call[2] as Array<{ msg: string; translation: string }>).map((entry) => [entry.msg, entry.translation]));
 
   beforeEach(() => {
     vi.resetAllMocks();
@@ -295,7 +299,7 @@ describe("a provider's answer for the global store", () => {
 
     await expect(translate(["Dashboard", "Hello"])).resolves.toEqual(["Dashboard", "Hello"]);
 
-    expect(mocks.upsertTranslation).not.toHaveBeenCalled();
+    expect(stored()).toEqual([]);
   });
 });
 
@@ -341,7 +345,8 @@ describe("a provider's answer to an HTML unit", () => {
       locale: "de", sourceLocale: "en", msgs, ctx: "", write: "extend", format: "html",
     })).resolves.toEqual(['%1 liest eine <a href="%2">Seite</a>', "<b>Storage</b> and %1"]);
 
-    expect(mocks.upsertTranslation.mock.calls.map((call) => call[1])).toEqual(['%1 reads a <a href="%2">Page</a>']);
+    expect(mocks.upsertTranslations.mock.calls.flatMap((call) =>
+      (call[2] as Array<{ msg: string }>).map((entry) => entry.msg))).toEqual(['%1 reads a <a href="%2">Page</a>']);
   });
 
   it("is not checked for a text unit", async () => {

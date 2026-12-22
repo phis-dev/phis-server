@@ -35,7 +35,6 @@ export async function POST(request: NextRequest) {
     return NextResponse.json({ error: "Authentication required." }, { status: 401 });
   }
   const retryAfter = await checkAuthAttemptLimit(
-    request,
     [`recovery-codes:${session.id}`, `recovery-codes:${session.siteId}:${session.userId}`],
     RECOVERY_CODE_REGENERATIONS_PER_MINUTE,
   );

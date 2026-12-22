@@ -18,8 +18,10 @@ import {
 import { getFontAssetSubsetByAssetIdAndKey, upsertFontAssetSubset, type MediaAssetRecord } from "@/db/media";
 import { getMediaStorageProfile } from "@/db/media-spaces";
 import { PhiMediaKind, resolvePhiMediaKindFromContentType } from "@/lib/constants/media";
-import { readPhiFontCodepoints, resolvePhiFontCoverage } from "@/lib/font-metrics";
-import { createPhisMediaStorageServiceForProfile } from "@/lib/media-storage";
+import { PHI_FONT_MAX_UNPACKED_BYTES, readPhiFontCodepoints, resolvePhiFontCoverage } from "@/lib/font-metrics";
+import type { PhisMediaStorageService } from "@/lib/media-storage";
+import { requirePhisMediaStorage } from "@/lib/media-storage-route";
+import type { PhisMediaObjectHead } from "@phis/contracts/addon";
 
 /**
  * A typeface, cut along one unicode range and delivered as woff2.
@@ -99,6 +101,7 @@ function woffToSfnt(buffer: Buffer): Buffer | null {
   const flavor = buffer.readUInt32BE(4);
   const numTables = buffer.readUInt16BE(12);
   const tables: { tag: Buffer; checksum: number; data: Buffer }[] = [];
+  let unpacked = 0;
   for (let index = 0; index < numTables; index += 1) {
     const record = 44 + index * 20;
     if (record + 20 > buffer.length) return null;
@@ -107,7 +110,9 @@ function woffToSfnt(buffer: Buffer): Buffer | null {
     const originalLength = buffer.readUInt32BE(record + 12);
     if (offset + compressedLength > buffer.length) return null;
     const stored = buffer.subarray(offset, offset + compressedLength);
-    const data = compressedLength < originalLength ? inflateSync(stored) : stored;
+    unpacked += originalLength;
+    if (unpacked > PHI_FONT_MAX_UNPACKED_BYTES) return null;
+    const data = compressedLength < originalLength ? inflateSync(stored, { maxOutputLength: originalLength }) : stored;
     if (data.length !== originalLength) return null;
     tables.push({ tag: buffer.subarray(record, record + 4), checksum: buffer.readUInt32BE(record + 16), data });
   }
@@ -204,27 +209,38 @@ function buildSubsetStorageKey(assetStorageKey: string, key: PhiFontSubsetKeyVal
 }
 
 export type EnsureFontAssetSubsetResult = {
-  storageProfileId: number;
   storageKey: string;
+  /** The object as its storage answers for it, and that storage; the delivery route streams from here. */
+  head: PhisMediaObjectHead;
+  storage: PhisMediaStorageService;
 };
+
+/** False where the upload recorded the font's cuts and this is none of them; true where nothing says. */
+function mayHaveSubset(meta: MediaAssetRecord["meta"], subsetKey: number) {
+  const coverage = (meta?.font as { coverage?: { subsets?: unknown } } | null | undefined)?.coverage;
+  return !Array.isArray(coverage?.subsets) || coverage.subsets.includes(subsetKey);
+}
 
 export async function ensureFontAssetSubset(
   asset: MediaAssetRecord,
   subsetKey: number,
+  siteKey?: string | null,
 ): Promise<EnsureFontAssetSubsetResult | null> {
   if (resolvePhiMediaKindFromContentType(asset.contentType) !== PhiMediaKind.Font) return null;
   if (!isPhiFontSubsetKey(subsetKey)) return null;
+  if (!mayHaveSubset(asset.meta, subsetKey)) return null;
 
   const storageFor = async (storageProfileId: number) => {
     const profile = await getMediaStorageProfile(asset.siteId, storageProfileId);
     if (!profile) throw new Error(`Media Storage Profile ${storageProfileId} is unavailable.`);
-    return createPhisMediaStorageServiceForProfile(profile);
+    return requirePhisMediaStorage(profile, siteKey);
   };
 
   const existing = await getFontAssetSubsetByAssetIdAndKey(asset.id, subsetKey);
   if (existing && existing.subsetVersion === PHI_FONT_SUBSET_VERSION) {
-    const head = await (await storageFor(existing.storageProfileId)).headObject(existing.storageKey);
-    if (head) return { storageProfileId: existing.storageProfileId, storageKey: existing.storageKey };
+    const existingStorage = await storageFor(existing.storageProfileId);
+    const head = await existingStorage.headObject(existing.storageKey);
+    if (head) return { storageKey: existing.storageKey, head, storage: existingStorage };
   }
 
   const storage = await storageFor(asset.storageProfileId);
@@ -260,5 +276,5 @@ export async function ensureFontAssetSubset(
     checksumAlgorithm: "sha256",
     checksumValue: createHash("sha256").update(woff2).digest("hex"),
   });
-  return { storageProfileId: asset.storageProfileId, storageKey };
+  return { storageKey, head: stored, storage };
 }

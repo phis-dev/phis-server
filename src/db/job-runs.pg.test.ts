@@ -17,6 +17,7 @@ import {
   renewPhiJobLease,
   setPhiJobPaused,
   takeOverPhiJobRuns,
+  readClaimedPhiJobSlots,
 } from "./job-runs.mts";
 
 /**
@@ -110,6 +111,29 @@ describe("a lease", () => {
     const [state] = (await listPhiJobStates(pool, { owner: OWNER })).filter((row) => row.jobId === "lease");
     expect(state?.lastError).toBe("gave up");
     expect(state?.lastSuccessAt).toBeNull();
+  });
+});
+
+describe("one run of a job at a time", () => {
+  it("admits one of two claims of different moments made at once, and leaves a caller's own runs to it", async () => {
+    const pool = await requirePhiTestDatabase();
+    const key = { owner: OWNER, jobId: "race", siteId: null };
+    const moments = [new Date("2026-11-09T12:00:00.000Z"), new Date("2026-11-09T12:00:01.000Z")];
+    const claims = await Promise.all(moments.map((slotAt) =>
+      claimPhiJobSlot(pool, { ...key, slotAt, instanceId: "a", leaseMs: 1 })));
+    const claimed = claims.flatMap((claim) => (claim.outcome === "claimed" ? [claim.run] : []));
+    expect(claimed).toHaveLength(1);
+    await new Promise((resolve) => setTimeout(resolve, 20));
+    const kept = await takeOverPhiJobRuns(pool, { instanceId: "a", leaseMs: 60_000, runningIds: [claimed[0]!.id] });
+    expect(kept.map((run) => run.id)).not.toContain(claimed[0]!.id);
+    const taken = await takeOverPhiJobRuns(pool, { instanceId: "a", leaseMs: 60_000 });
+    expect(taken.map((run) => run.id)).toContain(claimed[0]!.id);
+    await finishPhiJobRun(pool, { run: { ...key, id: claimed[0]!.id, slotAt: claimed[0]!.slotAt }, instanceId: "a", error: null });
+    const known = await readClaimedPhiJobSlots(pool, [
+      { ...key, slotAt: new Date(claimed[0]!.slotAt) },
+      { ...key, slotAt: new Date("2026-11-09T13:00:00.000Z") },
+    ]);
+    expect([...known]).toEqual([0]);
   });
 });
 

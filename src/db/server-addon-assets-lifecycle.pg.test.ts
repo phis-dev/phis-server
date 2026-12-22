@@ -8,8 +8,10 @@ import { getMediaStorageProfile } from "@/db/media-spaces";
 import { createPhisMediaStorageServiceForProfile } from "@/lib/media-storage";
 import { ensureAddonMediaSpace } from "@/db/media-spaces";
 import {
+  claimMediaUploadSessionForFinalize,
   getMediaUploadSessionByToken,
   releaseExpiredMediaUploadSessions,
+  releaseMediaUploadSessionFinalizeClaim,
   updateMediaUploadSessionByToken,
 } from "@/db/media";
 import { PhiMediaUploadSessionStatus, isPhiMediaUploadBodyProxied } from "@/lib/media-upload-sessions";
@@ -426,9 +428,36 @@ describe("putting a file on a row", () => {
       [reservation.token, PhiMediaUploadSessionStatus.Finalizing],
     );
     await expect(assets().finalize({ table: "offering", token: reservation.token }))
-      .rejects.toThrow(/already being finished/);
+      .rejects.toThrow(/is already being finished\./);
     expect(await getMediaUploadSessionByToken(reservation.token)).not.toBeNull();
+    // Nor can it be given up from under that finalize.
+    expect(await assets().abandon({ table: "offering", token: reservation.token })).toBe(false);
+    await pool.query(
+      `UPDATE phis.media_upload_sessions SET status = $2 WHERE token = $1`,
+      [reservation.token, PhiMediaUploadSessionStatus.Uploaded],
+    );
     expect(await assets().abandon({ table: "offering", token: reservation.token })).toBe(true);
+  });
+
+  it("leaves a reservation another call is finishing alone, object and all", async () => {
+    // The second of two concurrent finalizes used to get as far as the duplicate check, find the first
+    // one's Asset and delete the object it names.
+    const reservation = await assets().begin({
+      table: "offering", ownerId: offeringId, slot: "package",
+      contentType: "application/gzip", sizeBytes: GZIP.byteLength,
+    });
+    await deliver(reservation.token, GZIP);
+    const session = await getMediaUploadSessionByToken(reservation.token);
+    expect(await claimMediaUploadSessionForFinalize(reservation.token)).toBe(true);
+
+    await expect(assets().finalize({ table: "offering", token: reservation.token }))
+      .rejects.toThrow(/is already being finished\./);
+    expect(await objectExists(session!.stagingStorageKey)).toBe(true);
+    expect(await getMediaUploadSessionByToken(reservation.token)).not.toBeNull();
+
+    await releaseMediaUploadSessionFinalizeClaim(reservation.token, session!.status);
+    const asset = await assets().finalize({ table: "offering", token: reservation.token });
+    expect(await objectExists((await storageKeyOf(asset.mediaAssetId))!)).toBe(true);
   });
 
   it("holds the object to the size that was agreed", async () => {

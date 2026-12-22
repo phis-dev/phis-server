@@ -2,6 +2,7 @@ import "server-only";
 
 import { NextResponse, type NextRequest } from "next/server";
 
+import { nextMediaSpaceError } from "@/lib/media-response";
 import { canPhiViewerAccess, PHI_ACCESS_SITE_MAINTENANCE, type PhiViewerGroupClaim } from "@/lib/authorization";
 import {
   PHI_SITE_MEDIA_API_POLICY,
@@ -13,6 +14,8 @@ import {
   getMediaSpaceById,
   PhisMediaSpaceKind,
   resolveAuthorizedMediaSpace,
+  type MediaSpaceRecord,
+  type MediaSpaceResolution,
 } from "@/db/media-spaces";
 import { getMediaAssetBySiteAndId } from "@/db/media";
 import { readEffectiveGroupMembershipFlags } from "@/db/site-groups";
@@ -21,9 +24,18 @@ import { PhiGroupMembershipFlags } from "@/lib/constants/site-groups";
 type ResolvedSite = NonNullable<SiteAdminApiContext["site"]>;
 type ResolvedSession = SiteAdminApiContext["session"];
 
+export type AuthorizedMediaSpaceResolution = Extract<MediaSpaceResolution, { ok: true }>;
+
 export type MediaManagementSiteContext =
-  | { site: ResolvedSite; session: ResolvedSession; siteWide: boolean; error: null }
-  | { site: null; session: null; siteWide: false; error: NextResponse };
+  | {
+    site: ResolvedSite;
+    session: ResolvedSession;
+    siteWide: boolean;
+    /** The Space a write guard already resolved and authorized, where it had to. */
+    resolution?: AuthorizedMediaSpaceResolution;
+    error: null;
+  }
+  | { site: null; session: null; siteWide: false; resolution?: undefined; error: NextResponse };
 
 /**
  * Site-shaped adapter over the canonical Media policy guard.
@@ -100,13 +112,16 @@ function readRefusedMediaActor(resolution: SiteRoleApiResolution) {
  * The Space is resolved by the caller rather than read here: an upload names it in the query, while a
  * staged session already knows it. Passing a resolver rather than returning a context to check later
  * is deliberate -- a check that has to be remembered is one that eventually is not.
+ *
+ * A resolver that has to resolve the Space anyway may answer with that resolution instead of its id;
+ * it is the same question asked about the same actor, so it is not asked a second time.
  */
 export async function requireMediaSpaceWriteContext(
   request: NextRequest,
   resolveTargetSpaceId: (context: {
     site: ResolvedSite;
     session: NonNullable<ResolvedSession>;
-  }) => Promise<number | null> | number | null,
+  }) => Promise<number | AuthorizedMediaSpaceResolution | null> | number | AuthorizedMediaSpaceResolution | null,
 ): Promise<MediaManagementSiteContext> {
   const resolution = await resolveSiteRoleApiContext(request, PHI_SITE_MEDIA_API_POLICY);
   const media = toMediaManagementSiteContext(resolution);
@@ -121,10 +136,16 @@ export async function requireMediaSpaceWriteContext(
     return media;
   }
 
-  const targetSpaceId = await resolveTargetSpaceId({ site: context.site, session: context.session });
-  if (targetSpaceId == null) {
+  const answered = await resolveTargetSpaceId({ site: context.site, session: context.session });
+  if (answered == null) {
     return media;
   }
+  if (typeof answered === "object") {
+    return answered.space.kind === PhisMediaSpaceKind.Site
+      ? media
+      : { site: context.site, session: context.session, siteWide: false, resolution: answered, error: null };
+  }
+  const targetSpaceId = answered;
 
   const target = await getMediaSpaceById(context.site.id, targetSpaceId);
   if (!target || target.kind === PhisMediaSpaceKind.Site) {
@@ -150,7 +171,63 @@ export async function requireMediaSpaceWriteContext(
   }
 
   // Never site-wide: this actor reached the write through one Space, not through authority.
-  return { site: context.site, session: context.session, siteWide: false, error: null };
+  return { site: context.site, session: context.session, siteWide: false, resolution: authorized, error: null };
+}
+
+export type MediaReadSiteContext =
+  | {
+    site: ResolvedSite;
+    session: ResolvedSession;
+    siteWide: boolean;
+    /** Whether the actor holds Site Media authority; without it only the named Space is theirs to read. */
+    mediaAuthority: boolean;
+    /** Set where the guard had to resolve the named Space itself. */
+    resolution?: MediaSpaceResolution;
+    error: null;
+  }
+  | { site: null; session: null; siteWide: false; mediaAuthority: false; resolution?: undefined; error: NextResponse };
+
+/**
+ * A Media listing or Folder read. Site Media authority passes; anyone else reads a Space they name
+ * that is theirs to read: their own User Space, or a group's where they are a Member -- materialized
+ * or not. The Site Space stays Media administration.
+ */
+export async function requireMediaSpaceReadContext(request: NextRequest): Promise<MediaReadSiteContext> {
+  const resolution = await resolveSiteRoleApiContext(request, PHI_SITE_MEDIA_API_POLICY);
+  const media = toMediaManagementSiteContext(resolution);
+  if (!media.error) {
+    return { ...media, mediaAuthority: true, resolution: undefined };
+  }
+  const refused: MediaReadSiteContext = { ...media, mediaAuthority: false };
+
+  const context = readRefusedMediaActor(resolution);
+  const requestedSpaceId = readRequestedMediaSpaceId(request);
+  if (!context || requestedSpaceId == null) {
+    return refused;
+  }
+  const space = await resolveAuthorizedMediaSpace({
+    siteId: context.site.id,
+    userId: context.session.userId,
+    requestedSpaceId,
+  });
+  const readable = space.ok
+    ? space.space.kind !== PhisMediaSpaceKind.Site
+    : space.reason === "space_not_materialized";
+  return readable
+    ? { site: context.site, session: context.session, siteWide: false, mediaAuthority: false, resolution: space, error: null }
+    : refused;
+}
+
+/**
+ * Whether Site Media authority alone reaches an existing Asset of this Space. A User Space is private
+ * to its owner and an Add-on Space is the Add-on's; only Maintainer and Admin pass into either.
+ */
+function isWithinMediaAuthority(
+  space: MediaSpaceRecord | null,
+  actorId: number | undefined,
+) {
+  if (space?.kind === PhisMediaSpaceKind.User) return space.userId === actorId;
+  return space?.kind !== PhisMediaSpaceKind.Addon;
 }
 
 /**
@@ -209,7 +286,17 @@ export async function requireMediaAssetContext(
   const resolution = await resolveSiteRoleApiContext(request, PHI_SITE_MEDIA_API_POLICY);
   const media = toMediaManagementSiteContext(resolution);
   if (!media.error) {
-    return media;
+    if (media.siteWide) {
+      return media;
+    }
+    const held = await getMediaAssetBySiteAndId(media.site.id, assetId);
+    if (!held) {
+      return media;
+    }
+    const heldSpace = await getMediaSpaceById(media.site.id, held.spaceId);
+    return isWithinMediaAuthority(heldSpace, media.session?.userId)
+      ? media
+      : { site: null, session: null, siteWide: false, error: nextMediaSpaceError("space_forbidden") };
   }
 
   const context = readRefusedMediaActor(resolution);

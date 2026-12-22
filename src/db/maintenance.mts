@@ -168,7 +168,8 @@ export async function pruneExpiredPhisAccessRecords(
  * has uploaded into since.
  *
  * An expired session is dead whoever was holding it: the expiry has passed, so there is no transfer in
- * flight it could belong to, and any instance may remove one.
+ * flight it could belong to, and any instance may remove one. Its row is the only record of where the staged
+ * object lies, so the key is noted in `media_discarded_objects`, which the Site's next deletion drains.
  */
 export async function releaseExpiredPhisUploadSessions(
   pool: Pool,
@@ -203,7 +204,16 @@ export async function releaseExpiredPhisUploadSessions(
              ORDER BY expires_at
              LIMIT $1::int
                FOR UPDATE SKIP LOCKED)
-          RETURNING space_id, size_bytes
+          RETURNING site_id, space_id, size_bytes, storage_profile_id, staging_storage_key
+       ), noted AS (
+         -- A key an Asset still names is that Asset's file, not a leftover.
+         INSERT INTO phis.media_discarded_objects (site_id, storage_profile_id, storage_key)
+         SELECT DISTINCT e.site_id, e.storage_profile_id, e.staging_storage_key FROM expired e
+          WHERE e.staging_storage_key IS NOT NULL AND NOT EXISTS (
+            SELECT 1 FROM phis.media_assets kept
+             WHERE kept.storage_profile_id = e.storage_profile_id AND kept.storage_key = e.staging_storage_key
+          )
+         ON CONFLICT (storage_profile_id, storage_key) DO UPDATE SET discarded_at = NOW()
        ), per_space AS (
          SELECT space_id, SUM(size_bytes)::bigint AS bytes, COUNT(*)::int AS sessions
            FROM expired GROUP BY space_id

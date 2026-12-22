@@ -638,9 +638,13 @@ export async function applyPhisSiteImport(
           areaMask: resolvePhisCmsAreaMask(page.area),
           address: saved.address,
           revisionId: saved.revisionId,
-        }, { createdByUserId: null });
-        collectPublishedContent(saved.tree, saved.content);
-        recordPublished("pages", scope, saved.revisionId);
+        }, {
+          createdByUserId: null,
+          onCommitted: () => {
+            collectPublishedContent(saved.tree, saved.content);
+            recordPublished("pages", scope, saved.revisionId);
+          },
+        });
       }
       for (const area of writtenAreas) {
         current = area.scope;
@@ -648,9 +652,13 @@ export async function applyPhisSiteImport(
           areaMask: area.areaMask,
           sourcePreset: area.saved.sourcePreset as Parameters<typeof publishSiteAreaRevision>[1]["sourcePreset"],
           revisionId: area.saved.revisionId,
-        }, { createdByUserId: null });
-        collectPublishedContent(area.tree, area.content);
-        recordPublished("structure", area.scope, area.saved.revisionId);
+        }, {
+          createdByUserId: null,
+          onCommitted: () => {
+            collectPublishedContent(area.tree, area.content);
+            recordPublished("structure", area.scope, area.saved.revisionId);
+          },
+        });
       }
       for (const navigation of writtenNavigations) {
         current = navigation.scope;

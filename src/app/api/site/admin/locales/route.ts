@@ -19,7 +19,6 @@ import { getConfiguredTranslationSupportedLocalesSync } from "@/lib/translation-
 import {
   normalizeString,
   parsePhiPagination,
-  parsePositiveIntWithFallback,
   parseStrictPositiveInt,
   readRequestBody,
 } from "@/lib/helpers/request";
@@ -271,7 +270,7 @@ export async function DELETE(request: NextRequest) {
     return NextResponse.json({ deletedCount });
   }
 
-  const msgId = parsePositiveIntWithFallback(searchParams.get("msgId"), 0);
+  const msgId = parseStrictPositiveInt(searchParams.get("msgId")) ?? 0;
   const requestedLocale = searchParams.get("locale") ?? "";
   const locale = resolvePhiLocaleCapability(requestedLocale)?.locale ?? "";
   const availableCodes = new Set(

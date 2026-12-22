@@ -1,7 +1,7 @@
 import { describe, expect, it, vi } from "vitest";
 
 vi.mock("@/db/site-auth", () => ({
-  countSiteUserIdentitiesByIssuer: vi.fn(),
+  countSiteUserIdentitiesByIssuers: vi.fn(),
   listAuthProviderInstallations: vi.fn(),
   listSiteAuthMethods: vi.fn(),
 }));

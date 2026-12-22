@@ -18,7 +18,6 @@ import {
   type SiteWidgetContentPlace,
   type SiteWidgetContentStage,
 } from "@/db/site-widget-content";
-import { getMediaAssetBySiteAndId } from "@/db/media";
 import { listSiteModuleBlockUsageWithDb } from "@/db/site-module-usage";
 import { materializeSiteMediaAvailabilityWithDb } from "@/db/media-spaces";
 import { materializeSiteThreadKindsWithDb } from "@/db/threads";
@@ -33,8 +32,10 @@ import {
   assertPublishesWorkingDraft,
   deleteSiteRevisionsWithDb,
   getSiteRevisionByIdWithDb,
+  getSiteRevisionsByIdsWithDb,
   insertSiteRevisionWithDb,
   pruneSiteRevisionScopeReferencesWithDb,
+  replaceSiteRevisionReferencesWithDb,
   setSiteRevisionScopePointersWithDb,
   SITE_REVISION_TABLES,
   SiteCmsDraftConflictError,
@@ -82,6 +83,9 @@ import { toPhiRecord } from "@/lib/helpers/record";
 import { phiPrepared } from "@/lib/db-prepared";
 import {
   getSitePageScopeWithDb,
+  mapSitePageScopeRow,
+  SITE_PAGE_SCOPE_COLUMNS,
+  type SitePageScopeRow,
   type SitePageScopeAddress,
   type SitePageScopeRecord,
 } from "@/db/site-page-scope.mts";
@@ -545,6 +549,16 @@ function fitSiteContentSlug(slug: string) {
   return `${head}-${hash}`;
 }
 
+/** The key each Page region's config is stored under in `layoutConfig.pageRegionConfigs`. */
+const PAGE_REGION_CONFIG_KEYS: Partial<Record<number, string>> = {
+  [PhiCmsRegionType.HeaderBottom]: "header_bottom",
+  [PhiCmsRegionType.Hero]: "hero",
+  [PhiCmsRegionType.Content]: "content",
+  [PhiCmsRegionType.SiderRight]: "sider_right",
+  [PhiCmsRegionType.FooterTop]: "footer_top",
+  [PhiCmsRegionType.Drawer]: "drawer_right",
+};
+
 function readPageRegionConfig(layoutConfig: Record<string, unknown>, regionKey: string) {
   const pageRegionConfigs = toPhiRecord(layoutConfig.pageRegionConfigs);
   return toPhiRecord(pageRegionConfigs[regionKey]);
@@ -588,17 +602,6 @@ function buildDraftPreviewPageTree(siteId: number, input: CmsPageWriteInput): Si
       return;
     }
 
-    const regionKey =
-      regionType === PhiCmsRegionType.HeaderBottom
-        ? "header_bottom"
-        : regionType === PhiCmsRegionType.Hero
-          ? "hero"
-          : regionType === PhiCmsRegionType.Content
-            ? "content"
-            : regionType === PhiCmsRegionType.SiderRight
-              ? "sider_right"
-              : "footer_top";
-
     regions.push({
       id: -(index + 1),
       pageId,
@@ -609,7 +612,7 @@ function buildDraftPreviewPageTree(siteId: number, input: CmsPageWriteInput): Si
       flags: 0,
       visibilityMask: input.areaMask,
       sortOrder: index,
-      config: readPageRegionConfig(page.layoutConfig, regionKey),
+      config: readPageRegionConfig(page.layoutConfig, PAGE_REGION_CONFIG_KEYS[regionType] ?? ""),
     });
   });
 
@@ -919,42 +922,14 @@ async function getSitePageScopeByIdWithDb(
   options?: { forUpdate?: boolean },
 ): Promise<SitePageScopeRecord | null> {
   if (!Number.isInteger(scopeId) || scopeId <= 0) return null;
-  const { rows } = await db.query<{
-    id: number;
-    site_id: number;
-    area_id: number;
-    path: string | null;
-    draft_path: string | null;
-    owner_module_id: string | null;
-    preset_key: string | null;
-    tombstoned_at: Date | string | null;
-    published_revision_id: number | null;
-    working_draft_revision_id: number | null;
-  }>(
-    `SELECT id, site_id, area_id, path, draft_path, owner_module_id, preset_key, tombstoned_at,
-            published_revision_id, working_draft_revision_id
+  const { rows } = await db.query<SitePageScopeRow>(
+    `SELECT ${SITE_PAGE_SCOPE_COLUMNS}
      FROM phis.site_page_scopes
      WHERE id = $1 AND site_id = $2 AND area_id = $3
      ${options?.forUpdate ? "FOR UPDATE" : ""}`,
     [scopeId, siteId, areaMask],
   );
-  const row = rows[0];
-  return row ? {
-    id: row.id,
-    siteId: row.site_id,
-    areaMask: row.area_id,
-    path: row.path,
-    draftPath: row.draft_path,
-    ownerModuleId: row.owner_module_id,
-    presetKey: row.preset_key,
-    tombstonedAt: row.tombstoned_at == null
-      ? null
-      : row.tombstoned_at instanceof Date
-        ? row.tombstoned_at.toISOString()
-        : String(row.tombstoned_at),
-    publishedRevisionId: row.published_revision_id,
-    workingDraftRevisionId: row.working_draft_revision_id,
-  } : null;
+  return rows[0] ? mapSitePageScopeRow(rows[0]) : null;
 }
 
 /** The Builder's half of the question; the CLI asks the same one against its own pool. */
@@ -999,32 +974,8 @@ export async function listSitePageScopes(siteId: number, areaMask: number): Prom
     return [];
   }
 
-  const { rows } = await getPool().query<{
-    id: number;
-    site_id: number;
-    area_id: number;
-    path: string | null;
-    draft_path: string | null;
-    owner_module_id: string | null;
-    preset_key: string | null;
-    tombstoned_at: Date | string | null;
-    published_revision_id: number | null;
-    working_draft_revision_id: number | null;
-    created_at: Date | string;
-    updated_at: Date | string;
-  }>(
-    `SELECT id,
-            site_id,
-            area_id,
-            path,
-            draft_path,
-            owner_module_id,
-            preset_key,
-            tombstoned_at,
-            published_revision_id,
-            working_draft_revision_id,
-            created_at,
-            updated_at
+  const { rows } = await getPool().query<SitePageScopeRow & { created_at: Date | string; updated_at: Date | string }>(
+    `SELECT ${SITE_PAGE_SCOPE_COLUMNS}, created_at, updated_at
      FROM phis.site_page_scopes
      WHERE site_id = $1
        AND area_id = $2
@@ -1033,20 +984,7 @@ export async function listSitePageScopes(siteId: number, areaMask: number): Prom
   );
 
   return rows.map((row) => ({
-    id: row.id,
-    siteId: row.site_id,
-    areaMask: row.area_id,
-    path: row.path,
-    draftPath: row.draft_path,
-    ownerModuleId: row.owner_module_id,
-    presetKey: row.preset_key,
-    tombstonedAt: row.tombstoned_at == null
-      ? null
-      : row.tombstoned_at instanceof Date
-        ? row.tombstoned_at.toISOString()
-        : String(row.tombstoned_at),
-    publishedRevisionId: row.published_revision_id,
-    workingDraftRevisionId: row.working_draft_revision_id,
+    ...mapSitePageScopeRow(row),
     createdAt: row.created_at instanceof Date ? row.created_at.toISOString() : String(row.created_at),
     updatedAt: row.updated_at instanceof Date ? row.updated_at.toISOString() : String(row.updated_at),
   }));
@@ -1151,18 +1089,7 @@ async function ensureSitePageScopeWithDb(
     await assertSitePageAddressFreeWithDb(db, siteId, areaMask, normalizedPath, null);
   }
 
-  const { rows } = await db.query<{
-    id: number;
-    site_id: number;
-    area_id: number;
-    path: string | null;
-    draft_path: string | null;
-    owner_module_id: string | null;
-    preset_key: string | null;
-    tombstoned_at: Date | string | null;
-    published_revision_id: number | null;
-    working_draft_revision_id: number | null;
-  }>(
+  const { rows } = await db.query<SitePageScopeRow>(
     `INSERT INTO phis.site_page_scopes (
        site_id,
        area_id,
@@ -1177,29 +1104,13 @@ async function ensureSitePageScopeWithDb(
        ? "site_id, area_id, path) WHERE path IS NOT NULL"
        : "site_id, area_id, owner_module_id, preset_key) WHERE owner_module_id IS NOT NULL"}
      DO UPDATE SET updated_at = NOW()
-     RETURNING id, site_id, area_id, path, draft_path, owner_module_id, preset_key, tombstoned_at,
-               published_revision_id, working_draft_revision_id`,
+     RETURNING ${SITE_PAGE_SCOPE_COLUMNS}`,
     address.kind === "path"
       ? [siteId, areaMask, normalizedPath, null, null]
       : [siteId, areaMask, null, address.ownerModuleId, address.presetKey],
   );
 
-  return {
-    id: rows[0]!.id,
-    siteId: rows[0]!.site_id,
-    areaMask: rows[0]!.area_id,
-    path: rows[0]!.path,
-    draftPath: rows[0]!.draft_path,
-    ownerModuleId: rows[0]!.owner_module_id,
-    presetKey: rows[0]!.preset_key,
-    tombstonedAt: rows[0]!.tombstoned_at == null
-      ? null
-      : rows[0]!.tombstoned_at instanceof Date
-        ? rows[0]!.tombstoned_at.toISOString()
-        : String(rows[0]!.tombstoned_at),
-    publishedRevisionId: rows[0]!.published_revision_id,
-    workingDraftRevisionId: rows[0]!.working_draft_revision_id,
-  };
+  return mapSitePageScopeRow(rows[0]!);
 }
 
 /**
@@ -1391,16 +1302,16 @@ async function readSiteAreaModulesSelectionWithDb(
   return { revisionId: revision.id, config: readValidatedAreaModulesRevision(revision).config };
 }
 
-async function getExactSiteAreaPresetTreeWithDb(
+/** The published structure of a Scope the caller has read already. */
+async function buildPublishedSiteAreaPresetTreeWithDb(
   db: DbQueryable,
   siteId: number,
-  areaMask: number,
+  scope: SiteAreaScopeRecord,
   locale?: string | null,
   sourcePreset?: SitePresetIdentity | null,
   stage: SiteWidgetContentStage = "published",
 ): Promise<SiteResolvedAreaPresetTree | null> {
-  const scope = await getSiteAreaScopeWithDb(db, siteId, areaMask);
-  if (!scope?.publishedRevisionId) {
+  if (!scope.publishedRevisionId) {
     return null;
   }
 
@@ -1495,6 +1406,21 @@ async function normalizeRevisionContentWidgetsWithDb(
     siteId,
     widgets.filter((widget) => widget.contentBinding).map((widget) => widget.id),
   );
+  // Read on the transaction's client: a second pool checkout per Widget can exhaust the pool.
+  const assetIds = widgets.flatMap((widget) => {
+    const binding = widget.contentBinding;
+    if (binding?.storage !== "asset") return [];
+    const assetId = Number(widget.config?.[binding.sourceField]);
+    return Number.isInteger(assetId) && assetId > 0 ? [assetId] : [];
+  });
+  const assets = new Map(assetIds.length === 0 ? [] : (await db.query<{
+    id: number;
+    title: string | null;
+    alt_text: string | null;
+  }>(
+    `SELECT id, title, alt_text FROM phis.media_assets WHERE site_id = $1 AND id = ANY($2::int[])`,
+    [siteId, assetIds],
+  )).rows.map((row) => [row.id, { title: row.title, altText: row.alt_text }]));
   const normalizedWidgets: typeof widgets = [];
 
   for (const widget of widgets) {
@@ -1521,7 +1447,7 @@ async function normalizeRevisionContentWidgetsWithDb(
       );
       if (contentBinding.storage === "asset") {
         const assetId = readWidgetAssetContentBindingSourceValue(stableWidget.config, contentBinding, stableWidget.id);
-        const asset = await getMediaAssetBySiteAndId(siteId, assetId);
+        const asset = assets.get(assetId);
         if (!asset) {
           throw new Error(`Widget ${stableWidget.id} references unknown media asset ${assetId}.`);
         }
@@ -1533,7 +1459,7 @@ async function normalizeRevisionContentWidgetsWithDb(
           baseVersionId: row ? baseVersionId ?? null : null,
           slug,
           referenceAreaId: scope.areaMask,
-          asset: { title: asset.title, altText: asset.altText },
+          asset,
           place,
           createdByUserId: scope.createdByUserId ?? null,
         });
@@ -1859,10 +1785,17 @@ export async function publishSitePageRevision(
     areaMask: number;
     address: SitePageScopeAddress;
     revisionId?: number | null;
+    /** Set by the publish route: refuses a Draft that names a target that is gone, as a save does. */
+    checkReferences?: boolean;
   },
   options?: {
     createdByUserId?: number | null;
     locale?: string | null;
+    /**
+     * Runs once the publish is committed, before the answer is read: what has to happen for every publish
+     * (the audit entry) belongs here, since that read can still fail.
+     */
+    onCommitted?: (published: { revisionId: number; moved: { movedFrom: string; movedTo: string } | null }) => void;
   },
 ): Promise<{
   revisionId: number;
@@ -1870,7 +1803,9 @@ export async function publishSitePageRevision(
   /** The address this publish actually moved, so the audit trail names it where it happened. */
   moved: { movedFrom: string; movedTo: string } | null;
 }> {
-  return withTransaction(async (client) => {
+  // The answer is resolved after the commit: its reads take their own pool connections, and asked for
+  // while this transaction holds one, concurrent publishes could wait on each other for good.
+  const published = await withTransaction(async (client) => {
     const scope = await getSitePageScopeWithDb(client, siteId, input.areaMask, input.address, {
       forUpdate: true,
     });
@@ -1898,15 +1833,12 @@ export async function publishSitePageRevision(
         if (!publishedRevision || publishedRevision.scopeId !== scope.id) {
           throw new Error("Published page revision pointer belongs to a different scope.");
         }
-        const movedPage = await buildResolvedPageTreeFromRevisionWithDb(
-          client,
-          siteId,
-          { ...scope, path: movedOnly.movedTo, draftPath: null },
-          readValidatedPageRevisionTree(publishedRevision.treeJson),
-          options?.locale ?? null,
-          "published",
-        );
-        return { revisionId: publishedRevision.id, page: movedPage, moved: movedOnly };
+        return {
+          revisionId: publishedRevision.id,
+          scope: { ...scope, path: movedOnly.movedTo, draftPath: null },
+          tree: readValidatedPageRevisionTree(publishedRevision.treeJson),
+          moved: movedOnly,
+        };
       }
       throw new Error("No page draft revision available to publish.");
     }
@@ -1927,15 +1859,6 @@ export async function publishSitePageRevision(
     const materializedTree = validateCmsPageRevisionForPublish(revisionTree);
     const materializedTreeJson = { ...materializedTree } as Record<string, unknown>;
     delete materializedTreeJson.areaMask;
-    const page = await buildResolvedPageTreeFromRevisionWithDb(
-      client,
-      siteId,
-      scope,
-      materializedTree,
-      options?.locale ?? null,
-      "published",
-    );
-
     const deleted = isDeletedPageRevision(revisionTree, revision.flags);
     const nextFlags =
       PhiCmsRevisionFlags.Published |
@@ -1944,18 +1867,34 @@ export async function publishSitePageRevision(
       flags: nextFlags,
       treeJson: materializedTreeJson,
     });
+    // A restored Draft that was not saved since may name a target that is gone; indexing the tree that
+    // goes live refuses it. The published revision again, a deletion and a Site transfer are not checked.
+    if (input.checkReferences && !deleted && revision.id !== scope.publishedRevisionId) {
+      await replaceSiteRevisionReferencesWithDb(client, PAGE, {
+        siteId,
+        scopeId: scope.id,
+        revisionId: revision.id,
+        references: collectSiteCmsReferences(materializedTree, { targetAreaId: input.areaMask }),
+      });
+    }
     await setSiteRevisionScopePointersWithDb(client, PAGE, scope.id, {
       publishedRevisionId: revision.id,
       workingDraftRevisionId: null,
     });
     await setSitePageScopeTombstoneWithDb(client, scope.id, deleted);
     const moved = await promoteSitePageDraftPathWithDb(client, scope);
-    return {
-      revisionId: revision.id,
-      page,
-      moved,
-    };
+    return { revisionId: revision.id, scope, tree: materializedTree, moved };
   });
+  options?.onCommitted?.({ revisionId: published.revisionId, moved: published.moved });
+  const page = await buildResolvedPageTreeFromRevisionWithDb(
+    getPool(),
+    siteId,
+    published.scope,
+    published.tree,
+    options?.locale ?? null,
+    "published",
+  );
+  return { revisionId: published.revisionId, page, moved: published.moved };
 }
 
 /** The Module ids a stored Area preset config carries, in the shape a diff can compare. */
@@ -2099,10 +2038,16 @@ export async function publishSiteAreaRevision(
   options?: {
     createdByUserId?: number | null;
     locale?: string | null;
+    /**
+     * Runs once the publish is committed, before the answer is read: what has to happen for every publish
+     * (the audit entry) belongs here, since that read can still fail.
+     */
+    onCommitted?: (published: { revisionId: number }) => void;
   },
 ): Promise<{ revisionId: number; preset: SiteResolvedAreaPresetTree }> {
 
-  return withTransaction(async (client) => {
+  // As for a Page publish, the answer is resolved after the commit.
+  const published = await withTransaction(async (client) => {
     const scope = await getSiteAreaScopeWithDb(client, siteId, input.areaMask, {
       forUpdate: true,
     });
@@ -2128,15 +2073,6 @@ export async function publishSiteAreaRevision(
     const materializedTree = validateCmsAreaRevisionForPublish(revisionTree);
     const materializedTreeJson = { ...materializedTree } as Record<string, unknown>;
     delete materializedTreeJson.areaMask;
-    const preset = await buildResolvedAreaTreeFromRevisionWithDb(
-      client,
-      siteId,
-      scope,
-      materializedTree,
-      options?.locale ?? null,
-      "published",
-    );
-
     await writePublishedSiteRevisionWithDb(client, AREA, revision.id, {
       flags: PhiCmsAreaRevisionFlags.Published,
       treeJson: materializedTreeJson,
@@ -2155,11 +2091,18 @@ export async function publishSiteAreaRevision(
       workingDraftRevisionId: null,
     });
 
-    return {
-      revisionId: revision.id,
-      preset,
-    };
+    return { revisionId: revision.id, scope, tree: materializedTree };
   });
+  options?.onCommitted?.({ revisionId: published.revisionId });
+  const preset = await buildResolvedAreaTreeFromRevisionWithDb(
+    getPool(),
+    siteId,
+    published.scope,
+    published.tree,
+    options?.locale ?? null,
+    "published",
+  );
+  return { revisionId: published.revisionId, preset };
 }
 
 /**
@@ -2327,6 +2270,32 @@ export async function getSiteCurrentPageDraft(
  * structure only when the caller names the identity it is stored under. phis-ui reads the selection
  * first, decides from it which shell applies, and takes a structure only for that shell.
  */
+/**
+ * The message ids of a Page's title and description as its Working Draft, else its published revision,
+ * holds them: what a save carries over, without resolving the tree around them.
+ */
+export async function readSitePageMetaMessageIds(
+  siteId: number,
+  areaMask: number,
+  address: SitePageScopeAddress,
+): Promise<{ titleMsgId: number | null; descriptionMsgId: number | null }> {
+  const db = getPool();
+  const none = { titleMsgId: null, descriptionMsgId: null };
+  const scope = await getSitePageScopeWithDb(db, siteId, areaMask, address);
+  const revisionId = scope?.workingDraftRevisionId ?? scope?.publishedRevisionId ?? null;
+  const revision = revisionId == null ? null : await getSiteRevisionByIdWithDb(db, PAGE, revisionId);
+  if (!scope || !revision || revision.scopeId !== scope.id) {
+    return none;
+  }
+  // A published deletion answers no Page.
+  if (scope.workingDraftRevisionId == null && hasPhiFlag(revision.flags, PhiCmsRevisionFlags.Deleted)) {
+    return none;
+  }
+  const page = toPhiRecord(revision.treeJson.page);
+  const readId = (value: unknown) => (typeof value === "number" && value > 0 ? value : null);
+  return { titleMsgId: readId(page.titleMsgId), descriptionMsgId: readId(page.descriptionMsgId) };
+}
+
 export type SiteAreaRead = {
   preset: SiteResolvedAreaPresetTree | null;
   modules: SiteAreaModulesSelection | null;
@@ -2366,7 +2335,7 @@ async function readSiteAreaRevisionInPlaceWithDb(
       revisionId,
       modules: { revisionId: revision.id, config: readValidatedAreaModulesRevision(revision).config },
       preset: input.sourcePreset
-        ? await getExactSiteAreaPresetTreeWithDb(db, siteId, input.areaMask, null, input.sourcePreset, "published")
+        ? await buildPublishedSiteAreaPresetTreeWithDb(db, siteId, scope, null, input.sourcePreset, "published")
         : null,
     };
   }
@@ -2475,14 +2444,101 @@ export async function getSiteCurrentAreaModulesDraft(
   };
 }
 
-/** The Area's published Module selection, or `null` when none was ever published. */
-export async function getSitePublishedAreaModules(
+/** What one Area stores for a shell identity: the open draft of each half, else what is published. */
+export type SiteStoredArea = {
+  structure:
+    | { draft: { revisionId: number; draft: SiteCmsDraftState; preset: SiteResolvedAreaPresetTree }; published: null }
+    | { draft: null; published: SiteResolvedAreaPresetTree | null };
+  modules:
+    | { draft: { revisionId: number; draft: SiteCmsDraftState; config: Record<string, unknown> }; published: null }
+    | { draft: null; published: SiteAreaModulesSelection | null };
+};
+
+/**
+ * The current structure draft (`getSiteCurrentAreaDraft`) or published structure (stage `current`) and the
+ * Module draft or published selection of several Areas, with one read of their scopes and one of the
+ * revisions those name. Answers in request order; `locale` applies to published structures.
+ */
+export async function readSiteStoredAreas(
   siteId: number,
-  areaMask: number,
-): Promise<SiteAreaModulesSelection | null> {
+  requests: ReadonlyArray<{ areaMask: number; sourcePreset: SitePresetIdentity }>,
+  locale: string | null,
+): Promise<SiteStoredArea[]> {
   const db = getPool();
-  const scope = await getSiteAreaScopeWithDb(db, siteId, areaMask);
-  return scope ? readSiteAreaModulesSelectionWithDb(db, scope, scope.publishedModulesRevisionId) : null;
+  const { rows } = await db.query<SiteAreaScopeRow>(
+    `SELECT ${SITE_AREA_SCOPE_COLUMNS}
+     FROM phis.site_area_scopes
+     WHERE site_id = $1
+       AND area_id = ANY($2::int[])`,
+    [siteId, requests.map((request) => request.areaMask)],
+  );
+  const scopes = new Map(rows.map(mapSiteAreaScopeRow).map((scope) => [scope.areaMask, scope]));
+  const revisions = await getSiteRevisionsByIdsWithDb(db, AREA, [...scopes.values()].flatMap((scope) =>
+    [
+      scope.workingDraftRevisionId,
+      scope.publishedRevisionId,
+      scope.workingModuleDraftRevisionId,
+      scope.publishedModulesRevisionId,
+    ].filter((id): id is number => id != null)));
+  const ownRevision = (scope: SiteAreaScopeRecord, revisionId: number | null) => {
+    const revision = revisionId == null ? undefined : revisions.get(revisionId);
+    return revision && revision.scopeId === scope.id ? revision : null;
+  };
+
+  const readStructure = async (
+    scope: SiteAreaScopeRecord,
+    sourcePreset: SitePresetIdentity,
+  ): Promise<SiteStoredArea["structure"]> => {
+    const draft = ownRevision(scope, scope.workingDraftRevisionId);
+    if (draft && hasPhiFlag(draft.flags, PhiCmsRevisionFlags.Draft)) {
+      const tree = readValidatedAreaRevision(draft);
+      if (hasSamePresetIdentity(tree.sourcePreset, sourcePreset)) {
+        return {
+          draft: {
+            revisionId: draft.id,
+            draft: readSiteCmsDraftState(draft),
+            preset: await buildResolvedAreaTreeFromRevisionWithDb(db, siteId, scope, tree, null, "current"),
+          },
+          published: null,
+        };
+      }
+    }
+    const published = ownRevision(scope, scope.publishedRevisionId);
+    const tree = published ? readValidatedAreaRevision(published) : null;
+    return {
+      draft: null,
+      published: tree && hasSamePresetIdentity(tree.sourcePreset, sourcePreset)
+        ? await buildResolvedAreaTreeFromRevisionWithDb(db, siteId, scope, tree, locale, "current")
+        : null,
+    };
+  };
+  const readModules = (scope: SiteAreaScopeRecord): SiteStoredArea["modules"] => {
+    const draft = ownRevision(scope, scope.workingModuleDraftRevisionId);
+    if (draft && hasPhiFlag(draft.flags, PhiCmsAreaRevisionFlags.Draft)) {
+      return {
+        draft: {
+          revisionId: draft.id,
+          draft: readSiteCmsDraftState(draft),
+          config: readValidatedAreaModulesRevision(draft).config,
+        },
+        published: null,
+      };
+    }
+    const published = ownRevision(scope, scope.publishedModulesRevisionId);
+    return {
+      draft: null,
+      published: published
+        ? { revisionId: published.id, config: readValidatedAreaModulesRevision(published).config }
+        : null,
+    };
+  };
+
+  return Promise.all(requests.map(async ({ areaMask, sourcePreset }): Promise<SiteStoredArea> => {
+    const scope = scopes.get(areaMask);
+    return scope
+      ? { structure: await readStructure(scope, sourcePreset), modules: readModules(scope) }
+      : { structure: { draft: null, published: null }, modules: { draft: null, published: null } };
+  }));
 }
 
 /**
@@ -2515,7 +2571,10 @@ export async function deleteSitePageDraftRevision(
   },
 ): Promise<{ deleted: boolean }> {
   return withTransaction(async (client) => {
-    const scope = await getSitePageScopeWithDb(client, siteId, input.areaMask, input.address);
+    // Held, so a publish of this Draft cannot run between the read and the delete.
+    const scope = await getSitePageScopeWithDb(client, siteId, input.areaMask, input.address, {
+      forUpdate: true,
+    });
     if (!scope) {
       return { deleted: false };
     }
@@ -2560,7 +2619,8 @@ export async function deleteSiteAreaDraftRevision(
   },
 ): Promise<{ deleted: boolean }> {
   return withTransaction(async (client) => {
-    const scope = await getSiteAreaScopeWithDb(client, siteId, input.areaMask);
+    // Held, so a publish of this Draft cannot run between the read and the delete.
+    const scope = await getSiteAreaScopeWithDb(client, siteId, input.areaMask, { forUpdate: true });
     if (!scope || scope.workingDraftRevisionId == null) {
       return { deleted: false };
     }
@@ -2682,26 +2742,6 @@ export async function deleteSitePageOverride(
   return withTransaction((client) => deleteSitePageOverrideWithDb(client, siteId, input));
 }
 
-export async function getExactSiteAreaPresetTree(
-  siteId: number,
-  areaMask: number,
-  pageId = 0,
-  locale?: string | null,
-  sourcePreset?: SitePresetIdentity | null,
-  /** `current` for an editor reading what is published as the base of its next draft (CONTENT.md). */
-  stage: SiteWidgetContentStage = "published",
-): Promise<SiteResolvedAreaPresetTree | null> {
-  void pageId;
-  return getExactSiteAreaPresetTreeWithDb(
-    getPool(),
-    siteId,
-    areaMask,
-    locale ?? null,
-    sourcePreset,
-    stage,
-  );
-}
-
 /**
  * The live Area read: the published Module selection whatever identity is asked for, and the published
  * structure only when `sourcePreset` names the identity it is stored under. Without an identity the
@@ -2728,10 +2768,10 @@ export async function getSiteAreaLiveRead(
    * page view stays one request. With an identity it is the exact read it always was.
    */
   const [preset, modules] = await Promise.all([
-    getExactSiteAreaPresetTreeWithDb(
+    buildPublishedSiteAreaPresetTreeWithDb(
       db,
       siteId,
-      areaMask,
+      scope,
       input.locale ?? null,
       input.sourcePreset ?? null,
       input.stage ?? "published",

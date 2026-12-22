@@ -283,7 +283,8 @@ export async function guardApiV1(request: Request, options: GuardOptions = {}) {
   }
 
   const ua = userAgent.toLowerCase();
-  if (/(bot|crawler|spider|scrapy|slurp|duckduckbot|bingbot|yandex|baiduspider)/.test(ua)) {
+  // "cubot" is a maker of Android phones, whose browsers are people.
+  if (/((?<!cu)bot|crawler|spider|scrapy|slurp|duckduckbot|bingbot|yandex|baiduspider)/.test(ua)) {
     return NextResponse.json({ error: "Forbidden." }, { status: 403 });
   }
 

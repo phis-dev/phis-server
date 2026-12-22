@@ -26,12 +26,14 @@ import {
   setPhiTestMediaConfig,
   type PhiTestSite,
 } from "../../test/pg/harness";
-import { readSiteCdn, readSiteCdnProfile, withdrawSiteCdnFile } from "@/db/site-cdn.mts";
+import { insertSiteCdnUpload, startSiteCdnUploadHashing, readSiteCdn, readSiteCdnProfile, withdrawSiteCdnFile } from "@/db/site-cdn.mts";
 import { buildPhisAddonCdnCapability } from "@/lib/addons/cdn-capability";
 import { buildPhisAddonCdnPublishCapability } from "@/lib/addons/cdn-publish-capability";
 import { PhisCdnUploadStatusCode } from "@/lib/cdn-core";
 import { PhiMediaStorageProfileFlags } from "@/lib/constants/media";
+import { adoptPhisCdnObjects, checkPhisCdnBucket } from "@/lib/cdn-catalogue.mts";
 import {
+  abortPhisCdnUpload,
   importPhisCdnFile,
   linkPhisCdnFile,
   prunePhisCdnUploads,
@@ -437,5 +439,28 @@ describe.skipIf(!configured)("cdn-publish:v1 and the CDN pipeline", () => {
     // The import notices it no longer owns the row and gives nothing back twice.
     expect(await pending).toMatchObject({ ok: false });
     expect(await readPhiTestSpaceBytes(site.siteSpaceId)).toEqual({ used: 0, reserved: 0 });
+  });
+
+  it("neither offers nor takes an object for adoption while its upload is open, and an abort keeps a hashing one", async () => {
+    await setPhiTestMediaConfig(site, {});
+    const key = "phis/0.8.1-1/open.bin";
+    const upload = (await insertSiteCdnUpload(pool, {
+      token: "open-upload-token", siteId: site.id, key, name: "phis", version: "0.8.1-1", fileName: "open.bin",
+      sizeBytes: 4, contentType: "application/octet-stream", partSizeBytes: 4, partSha256: [sha("open")],
+      expectedSha256: null, fileFlags: 0, origin: PhisCdnFileOrigin.Upload, actorUserId: null, addonId: null,
+      sourceUrl: null, providerUploadId: null, ttlMs: 60_000,
+    }))!;
+    storage.objects.set(key, { body: Buffer.from("open"), contentType: "application/octet-stream" });
+
+    expect((await checkPhisCdnBucket(pool, target)).unrecorded).toMatchObject([{ key, flags: 0, reason: "an upload of the key is open" }]);
+    expect(await adoptPhisCdnObjects(pool, target, [key])).toEqual({
+      adopted: [], refused: [{ key, reason: "an upload of the key is open" }],
+    });
+
+    expect(await startSiteCdnUploadHashing(pool, upload.token)).toBe(true);
+    expect(await abortPhisCdnUpload(pool, target, upload, PhisCdnUploadStatusCode.Aborted, null, {
+      from: [PhisCdnUploadStatusCode.Pending, PhisCdnUploadStatusCode.Uploading],
+    })).toBe(false);
+    expect(storage.objects.has(key)).toBe(true);
   });
 });

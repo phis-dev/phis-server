@@ -74,7 +74,7 @@ export class SiteContentPrivateAssetError extends Error {
   readonly assetId: number;
 
   constructor(assetId: number) {
-    super(`Media asset ${assetId} lies in a personal Space; content can only show files of the Site's library.`);
+    super(`Media asset ${assetId} lies outside the Site's library; content can only show files of that library.`);
     this.name = "SiteContentPrivateAssetError";
     this.assetId = assetId;
   }
@@ -251,7 +251,7 @@ export async function writeSiteWidgetContentWithClient(
     const { rowCount } = await client.query(
       `SELECT 1 FROM phis.media_assets a
          JOIN phis.media_spaces s ON s.id = a.space_id AND s.site_id = a.site_id
-        WHERE a.site_id = $1 AND a.id = $2 AND s.kind = ${PhisMediaSpaceKind.User}`,
+        WHERE a.site_id = $1 AND a.id = $2 AND s.kind <> ${PhisMediaSpaceKind.Site}`,
       [input.siteId, value],
     );
     if ((rowCount ?? 0) > 0) {

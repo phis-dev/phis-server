@@ -34,7 +34,7 @@ describe("a job whose build the registry does not describe", () => {
   it("is refused before anything of the Add-on's runs", async () => {
     mocks.state.mockResolvedValue("unavailable");
 
-    await expect(runPhisAddonJob({ addonId: "acme.shop", jobId: "sync", site: { id: 7, key: "site", timeZone: "UTC" } }))
+    await expect(runPhisAddonJob({ addonId: "acme.shop", jobId: "sync", runId: "41", site: { id: 7, key: "site", timeZone: "UTC" } }))
       .rejects.toThrow(PhisAddonJobError);
     expect(mocks.deliver).not.toHaveBeenCalled();
     expect(mocks.build).not.toHaveBeenCalled();
@@ -42,7 +42,7 @@ describe("a job whose build the registry does not describe", () => {
 
   it("is refused as switched off where the Site does not have it", async () => {
     mocks.state.mockResolvedValue("hidden");
-    await expect(runPhisAddonJob({ addonId: "acme.shop", jobId: "sync", site: { id: 7, key: "site", timeZone: "UTC" } }))
+    await expect(runPhisAddonJob({ addonId: "acme.shop", jobId: "sync", runId: "41", site: { id: 7, key: "site", timeZone: "UTC" } }))
       .rejects.toThrow(/not enabled for site/);
   });
 });
@@ -51,7 +51,7 @@ describe("a job that runs", () => {
   it.each(["Europe/Zurich", "UTC"])("is handed its Site with the Site's zone (%s)", async (timeZone) => {
     mocks.state.mockResolvedValue("ready");
     mocks.sync.mockClear();
-    const outcome = await runPhisAddonJob({ addonId: "acme.shop", jobId: "sync", site: { id: 7, key: "site", timeZone } });
+    const outcome = await runPhisAddonJob({ addonId: "acme.shop", jobId: "sync", runId: "41", site: { id: 7, key: "site", timeZone } });
     expect(outcome.ok).toBe(true);
     expect(mocks.sync).toHaveBeenCalledOnce();
     expect(mocks.sync.mock.calls[0]![0].site).toEqual({ id: 7, key: "site", timeZone });

@@ -100,6 +100,11 @@ describe("housekeeping through the clock and through `phis maintain`", () => {
 
         expect(await sessionRows(token)).toBe(0);
         expect(await reserved(space.id)).toBe(before);
+        const noted = await (await requirePhiTestDatabase()).query(
+          `SELECT 1 FROM phis.media_discarded_objects WHERE site_id = $1 AND storage_key = $2`,
+          [site.id, `staging/${token}`],
+        );
+        expect(noted.rowCount).toBe(1);
       });
 
       it("addon-assets: sweeps an Add-on's Space, the lapsed reservations included", async () => {

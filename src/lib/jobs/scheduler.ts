@@ -18,6 +18,7 @@ import { logRuntimeEvent, normalizeLogThrowable } from "@/lib/log";
 import {
   claimPhiJobSlot,
   finishPhiJobRun,
+  readClaimedPhiJobSlots,
   renewPhiJobLease,
   takeOverPhiJobRuns,
   type PhiJobKey,
@@ -47,12 +48,14 @@ import { resolvePhiJobSlot } from "./slots";
  * as it renewed its lease; what keeps a job from running beside itself is its row, not the tick.
  */
 
-type JobWork = (signal: AbortSignal) => Promise<void>;
+type JobWork = (signal: AbortSignal, runId: string) => Promise<void>;
 
 let timer: NodeJS.Timeout | null = null;
 let ticking = false;
 /** The runs this instance has going, so that a tick never waits for one and nothing is lost track of. */
 const runs = new Set<Promise<unknown>>();
+/** The ledger ids of the runs this process is executing, which a takeover must leave alone. */
+const runningIds = new Set<string>();
 
 function launch(run: PhiJobRunRecord, work: JobWork | null) {
   const pending: Promise<unknown> = execute(run, work)
@@ -67,7 +70,7 @@ function instanceId(): string {
   return resolvePhisInstanceId(getDefaultServerPhiRoot());
 }
 
-async function runAddonJob(addonId: string, jobId: string, siteId: number | null, signal: AbortSignal) {
+async function runAddonJob(addonId: string, jobId: string, siteId: number | null, signal: AbortSignal, runId: string) {
   if (siteId === null) {
     throw new PhisAddonJobError("An Add-on job runs for one Site.");
   }
@@ -75,7 +78,7 @@ async function runAddonJob(addonId: string, jobId: string, siteId: number | null
   if (!site) {
     throw new PhisAddonJobError(`Site ${siteId} does not exist.`);
   }
-  const outcome = await runPhisAddonJob({ addonId, jobId, site, signal });
+  const outcome = await runPhisAddonJob({ addonId, jobId, site, signal, runId });
   if (!outcome.ok) {
     throw new Error(outcome.error ?? "The job failed.");
   }
@@ -94,7 +97,7 @@ function resolveWork(key: PhiJobKey): JobWork | null {
   if (!entry || (entry.flags & PhisAddonInstallationFlag.Enabled) === 0 || !entry.manifest.jobs.some((job) => job.id === key.jobId)) {
     return null;
   }
-  return (signal) => runAddonJob(key.owner, key.jobId, key.siteId, signal);
+  return (signal, runId) => runAddonJob(key.owner, key.jobId, key.siteId, signal, runId);
 }
 
 /**
@@ -115,17 +118,20 @@ async function execute(run: PhiJobRunRecord, work: JobWork | null): Promise<{ ok
       .catch(() => undefined);
   }, PHI_JOB_LEASE_RENEWAL_MS);
   renewal.unref();
+  runningIds.add(run.id);
 
   let error: string | null = null;
   try {
     if (!work) {
       throw new Error(`${run.owner} no longer declares the job ${run.jobId}.`);
     }
-    await work(controller.signal);
+    await work(controller.signal, run.id);
   } catch (thrown) {
     error = thrown instanceof Error ? thrown.message : String(thrown);
   } finally {
     clearInterval(renewal);
+    // Before the outcome is written: a row that cannot be finished stays open for a later takeover.
+    runningIds.delete(run.id);
   }
 
   const written = await finishPhiJobRun(getPool(), {
@@ -141,10 +147,10 @@ async function execute(run: PhiJobRunRecord, work: JobWork | null): Promise<{ ok
   return { ok: error === null, error };
 }
 
-async function attempt(key: PhiJobKey, schedule: PhisAddonJobSchedule, now: Date, work: JobWork) {
+async function attempt(key: PhiJobKey, slotAt: Date, work: JobWork) {
   const claim = await claimPhiJobSlot(getPool(), {
     ...key,
-    slotAt: resolvePhiJobSlot(schedule, now),
+    slotAt,
     instanceId: instanceId(),
     leaseMs: PHI_JOB_LEASE_MS,
   });
@@ -166,11 +172,16 @@ async function tick() {
   ticking = true;
   try {
     const now = new Date();
-    for (const run of await takeOverPhiJobRuns(getPool(), { instanceId: instanceId(), leaseMs: PHI_JOB_LEASE_MS })) {
+    for (const run of await takeOverPhiJobRuns(getPool(), {
+      instanceId: instanceId(), leaseMs: PHI_JOB_LEASE_MS, runningIds: [...runningIds],
+    })) {
       launch(run, resolveWork({ owner: run.owner, jobId: run.jobId, siteId: run.siteId }));
     }
+    const moments: Array<PhiJobKey & { slotAt: Date; work: JobWork }> = [];
+    const due = (key: PhiJobKey, schedule: PhisAddonJobSchedule, work: JobWork) =>
+      moments.push({ ...key, slotAt: resolvePhiJobSlot(schedule, now), work });
     for (const job of PHI_CORE_JOBS) {
-      await attempt({ owner: PHI_CORE_JOB_OWNER, jobId: job.id, siteId: null }, job.schedule, now, (signal) => job.run(signal));
+      due({ owner: PHI_CORE_JOB_OWNER, jobId: job.id, siteId: null }, job.schedule, (signal) => job.run(signal));
     }
     for (const [addonId, entry] of Object.entries(getPhisAddonInstalledManifest())) {
       if ((entry.flags & PhisAddonInstallationFlag.Enabled) === 0) continue;
@@ -179,14 +190,17 @@ async function tick() {
       const siteIds = await readPhisAddonReadySiteIds(getPool(), addonId);
       for (const job of scheduled) {
         for (const siteId of siteIds) {
-          await attempt(
+          due(
             { owner: addonId, jobId: job.id, siteId },
             job.schedule!,
-            now,
-            (signal) => runAddonJob(addonId, job.id, siteId, signal),
+            (signal, runId) => runAddonJob(addonId, job.id, siteId, signal, runId),
           );
         }
       }
+    }
+    const claimed = await readClaimedPhiJobSlots(getPool(), moments);
+    for (const [index, { slotAt, work, ...key }] of moments.entries()) {
+      if (!claimed.has(index)) await attempt(key, slotAt, work);
     }
   } catch (error) {
     // A tick that cannot reach the database claims nothing and runs nothing; the next one tries again.
@@ -234,13 +248,16 @@ export async function runPhiJobNow(key: PhiJobKey): Promise<{ runId: string; ok:
   if (key.owner === PHI_CORE_JOB_OWNER && key.siteId !== null) {
     throw new PhisAddonJobError("A Core job runs for the stage, not for a Site.");
   }
-  const claim = await claimPhiJobSlot(getPool(), {
+  const claimNow = () => claimPhiJobSlot(getPool(), {
     ...key,
     slotAt: new Date(),
     instanceId: instanceId(),
     leaseMs: PHI_JOB_LEASE_MS,
     manual: true,
   });
+  let claim = await claimNow();
+  // `taken` is also what losing a claim made in the same moment answers; asked again, that one is running.
+  if (claim.outcome === "taken") claim = await claimNow();
   if (claim.outcome === "taken") {
     throw new PhisAddonJobError("This job is paused.");
   }

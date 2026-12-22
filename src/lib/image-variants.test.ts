@@ -10,6 +10,8 @@ const mocks = vi.hoisted(() => ({
   getMediaStorageProfile: vi.fn(),
   getObject: vi.fn(),
   putObject: vi.fn(),
+  headObject: vi.fn(),
+  deleteObject: vi.fn(),
 }));
 
 vi.mock("@/db/media", async (importOriginal) => ({
@@ -24,8 +26,11 @@ vi.mock("@/lib/media-storage", () => ({
   createPhisMediaStorageServiceForProfile: async () => ({
     getObject: mocks.getObject,
     putObject: mocks.putObject,
+    headObject: mocks.headObject,
+    deleteObject: mocks.deleteObject,
   }),
 }));
+vi.mock("@/lib/addons/services", () => ({ PhiServiceProviderUnavailableError: class extends Error {} }));
 
 import { ensureImageAssetVariant } from "./image-variants";
 
@@ -71,6 +76,8 @@ async function smallTransparentPng() {
 
 describe("ensureImageAssetVariant", () => {
   beforeEach(async () => {
+    vi.clearAllMocks();
+    mocks.deleteObject.mockResolvedValue(true);
     mocks.getImageAssetVariantByAssetIdAndKey.mockResolvedValue(null);
     mocks.getMediaStorageProfile.mockResolvedValue({ id: 5 });
     mocks.getObject.mockResolvedValue(await smallTransparentPng());
@@ -117,5 +124,37 @@ describe("ensureImageAssetVariant", () => {
     expect(result).toMatchObject({ width: 600, height: 400, contentType: "image/webp" });
     const stored = mocks.putObject.mock.calls[0]![0] as { storageKey: string };
     expect(stored.storageKey).toBe("sites/example/picture.png.__variants/5.webp");
+  });
+
+  it("crops on the picture as it is shown where the file stores it turned", async () => {
+    // Stored 800 x 400 with orientation 6, shown 400 x 800: red above, blue below.
+    const stored = await sharp({ create: { width: 800, height: 400, channels: 3, background: "#0000ff" } })
+      .composite([{ input: { create: { width: 400, height: 400, channels: 3, background: "#ff0000" } }, left: 0, top: 0 }])
+      .jpeg()
+      .withMetadata({ orientation: 6 })
+      .toBuffer();
+    mocks.getObject.mockResolvedValue(stored);
+    await ensureImageAssetVariant(
+      asset({ meta: { focalRect: { x: 0.4, y: 0.1, width: 0.2, height: 0.1 } } }),
+      PhiImageAssetVariantKey.Share,
+    );
+    const put = mocks.putObject.mock.calls[0]![0] as { body: Buffer };
+    const { data, info } = await sharp(put.body).raw().toBuffer({ resolveWithObject: true });
+    expect(info).toMatchObject({ width: 1200, height: 630 });
+    expect(data[0]).toBeGreaterThan(200);
+    expect(data[2]).toBeLessThan(60);
+  });
+
+  it("does not serve a crop made for another focal rectangle, and removes its object", async () => {
+    mocks.getImageAssetVariantByAssetIdAndKey.mockResolvedValue({
+      variantKey: PhiImageAssetVariantKey.Share, storageProfileId: 5, width: 1200, height: 630,
+      storageKey: "sites/example/picture.png.__variants/11.jpg",
+    });
+    await ensureImageAssetVariant(asset({ meta: { focalRect: { x: 0.1, y: 0.1, width: 0.2, height: 0.2 } } }), PhiImageAssetVariantKey.Share);
+
+    const put = mocks.putObject.mock.calls[0]![0] as { storageKey: string };
+    expect(put.storageKey).toMatch(/__variants\/11\.[0-9a-f]{12}\.jpg$/u);
+    expect(mocks.headObject).not.toHaveBeenCalled();
+    expect(mocks.deleteObject).toHaveBeenCalledWith("sites/example/picture.png.__variants/11.jpg");
   });
 });

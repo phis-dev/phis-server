@@ -3,33 +3,32 @@ import { NextRequest, NextResponse } from "next/server";
 import {
   getUserAccountByEmail,
 } from "@/db/user-accounts";
+import { readSiteAuthSettings } from "@/db/site-auth";
 import { getSiteRuntimeConfig } from "@/db/sites";
 import { getEffectiveUserSiteAuthorization, recordUserSiteLogin } from "@/db/user-site-memberships";
 import {
-  setAreaCookie,
-  clearAreaCookie,
   readRequestIp,
   readRequestUserAgent,
   resolveSignedInLocale,
-  setCsrfCookie,
-  setLocaleCookie,
-  setDeviceCookie,
-  setSessionCookie,
-  setThemeModeCookie,
-  createCsrfToken,
 } from "@/lib/auth";
 import { logRuntimeEvent, normalizeLogThrowable } from "@/lib/log";
-import { verifyPasswordHash } from "@/lib/password";
+import { verifyAbsentPassword, verifyPasswordHash } from "@/lib/password";
 import { resolvePhiUserArea } from "@/lib/user-area";
-import { isUserAccountEnabled, resolveUserThemeModeName } from "@/lib/user-flags";
+import { isUserAccountEnabled } from "@/lib/user-flags";
 import { beginSiteAuthenticationSession } from "@/lib/site-auth/assurance";
 import { requireCsrfCheckedSite } from "@/lib/site-auth/authenticated-site-user";
 import { normalizeAuthNextPath, PHI_AUTH_SESSION_STATES } from "@/lib/site-auth/contracts";
-import { checkAuthAttemptLimit, tooManyAttemptsResponse } from "@/lib/site-auth/attempt-limit";
 import {
-  isSitePasswordMethodEnabled,
+  checkAuthAddressLimit,
+  checkAuthAttemptLimit,
+  PASSWORD_SIGN_INS_PER_MINUTE_PER_ADDRESS,
+  tooManyAttemptsResponse,
+} from "@/lib/site-auth/attempt-limit";
+import {
+  isPasswordMethodEnabledIn,
   PASSWORD_METHOD_DISABLED_RESPONSE,
 } from "@/lib/site-auth/password-method";
+import { setSignInCookies } from "@/lib/site-auth/sign-in-cookies";
 import { normalizeString } from "@/lib/helpers/request";
 
 type LoginPayload = {
@@ -67,7 +66,9 @@ export async function POST(request: NextRequest) {
   }
 
   // Before the credentials are even looked at: a method that is switched off answers nobody.
-  if (!await isSitePasswordMethodEnabled(site.id)) {
+  // Read once for the whole sign-in: the method switch here, the factor policy when the session begins.
+  const settings = await readSiteAuthSettings(site.id);
+  if (!isPasswordMethodEnabledIn(settings.methods)) {
     logRuntimeEvent("warn", "auth.login.method_disabled", {
       message: "Login rejected because the password method is disabled.",
       siteKey: site.key,
@@ -80,9 +81,11 @@ export async function POST(request: NextRequest) {
   const email = normalizeString(payload.email).toLowerCase();
   const password = normalizeString(payload.password);
 
-  // Measured per account, because the Site's key this route arrives with is exempt from the
-  // per-address limit and nothing else counted the guesses.
-  const retryAfter = email ? await checkAuthAttemptLimit(request, [`login:${site.id}:${email}`]) : null;
+  // Measured per client address and per account, because the Site's key this route arrives with is exempt
+  // from the guard's limit. The address bucket holds one password tried against many accounts.
+  const retryAfter =
+    await checkAuthAddressLimit(request, "password-login", PASSWORD_SIGN_INS_PER_MINUTE_PER_ADDRESS) ??
+    (email ? await checkAuthAttemptLimit([`login:${site.id}:${email}`]) : null);
   if (retryAfter !== null) {
     logRuntimeEvent("warn", "auth.login.throttled", {
       message: "Login throttled after too many attempts.",
@@ -111,6 +114,7 @@ export async function POST(request: NextRequest) {
   const user = await getUserAccountByEmail(email);
 
   if (!user || !user.siteIds.includes(site.id) || !user.passwordHash) {
+    await verifyAbsentPassword(password);
     logRuntimeEvent("warn", "auth.login.failed", {
       message: "Login failed.",
       siteKey: site.key,
@@ -129,7 +133,6 @@ export async function POST(request: NextRequest) {
       { status: 401 },
     );
   }
-  const siteRole = await getEffectiveUserSiteAuthorization(user.id, site.id);
 
   try {
     const validPassword = await verifyPasswordHash(user.passwordHash, password);
@@ -153,6 +156,7 @@ export async function POST(request: NextRequest) {
         { status: 401 },
       );
     }
+    const siteRole = await getEffectiveUserSiteAuthorization(user.id, site.id);
     if (!isUserAccountEnabled(user.flags) || !siteRole.enabled) {
       logRuntimeEvent("warn", "auth.login.account_disabled", {
         message: "Login blocked for disabled account.",
@@ -183,6 +187,7 @@ export async function POST(request: NextRequest) {
       nextPath: normalizeAuthNextPath(payload.next),
       ipAddress: readRequestIp(request),
       userAgent: readRequestUserAgent(request),
+      settings,
     });
     const complete = session.authState === PHI_AUTH_SESSION_STATES.complete;
     if (complete) {
@@ -208,7 +213,6 @@ export async function POST(request: NextRequest) {
       },
     });
 
-    const csrfToken = createCsrfToken();
     const runtimeConfig = await getSiteRuntimeConfig(site.id);
     const preferredLocale = resolveSignedInLocale(request, {
       user,
@@ -234,18 +238,7 @@ export async function POST(request: NextRequest) {
       },
     });
 
-    setSessionCookie(response, session.id, session.secret, session.expiresAt);
-    setDeviceCookie(response, session.deviceId);
-    setCsrfCookie(response, csrfToken);
-    if (complete) {
-      setAreaCookie(response, area, session.expiresAt);
-    } else {
-      clearAreaCookie(response);
-    }
-    setLocaleCookie(response, preferredLocale, session.expiresAt);
-    // Signing in on a browser this account has not used before is exactly when the mirror earns its
-    // keep, and withdrawing the choice has to clear a cookie that browser may already carry.
-    setThemeModeCookie(response, resolveUserThemeModeName(user.flags), session.expiresAt);
+    setSignInCookies(response, { session, complete, area, locale: preferredLocale, accountFlags: user.flags });
     return response;
   } catch (error) {
     const message = error instanceof Error ? error.message : "Login failed.";

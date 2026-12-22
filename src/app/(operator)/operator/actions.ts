@@ -363,8 +363,8 @@ export async function deleteOperatorSiteTranslations(formData: FormData) {
 export async function openOperatorTranslationWriteWindow() {
   await requireOperatorActionSession();
 
-  const runtimeConfig = readMergedPhiConfigSync();
-  if (runtimeConfig.translation?.allowPublicWrites !== true) {
+  // The right may come from either file; only the runtime file's own values are written back to it.
+  if (readMergedPhiConfigSync().translation?.allowPublicWrites !== true) {
     redirect(
       buildTranslationsHref({
         error: "Public write access has to be enabled and saved before a window can be opened.",
@@ -372,6 +372,7 @@ export async function openOperatorTranslationWriteWindow() {
     );
   }
 
+  const runtimeConfig = readPhiRuntimeConfigSync();
   writePhiRuntimeConfigSync({
     ...runtimeConfig,
     translation: {
@@ -390,7 +391,7 @@ export async function openOperatorTranslationWriteWindow() {
 export async function closeOperatorTranslationWriteWindow() {
   await requireOperatorActionSession();
 
-  const runtimeConfig = readMergedPhiConfigSync();
+  const runtimeConfig = readPhiRuntimeConfigSync();
   writePhiRuntimeConfigSync({
     ...runtimeConfig,
     translation: {

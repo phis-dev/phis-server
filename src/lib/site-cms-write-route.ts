@@ -9,12 +9,12 @@ import {
   deleteSiteAreaModulesDraftRevision,
   deleteSitePageOverride,
   deleteSitePageDraftRevision,
-  getExactSiteAreaPresetTree,
   getSiteCurrentAreaDraft,
   getSiteCurrentAreaModulesDraft,
   getSiteCurrentPageDraft,
-  getSitePublishedAreaModules,
   getResolvedSitePageTree,
+  readSitePageMetaMessageIds,
+  readSiteStoredAreas,
   publishSiteAreaModulesRevision,
   publishSiteAreaRevision,
   publishSitePageRevision,
@@ -27,7 +27,7 @@ import {
 } from "@/db/site-pages";
 import { SiteCmsDraftConflictError } from "@/db/site-revision-scopes";
 import { SiteContentConflictError, SiteContentPrivateAssetError } from "@/db/site-widget-content";
-import { resolvePhisCmsAreaKey, resolvePhisCmsAreaMask } from "@/lib/constants/cms-areas";
+import { isPhisCmsAreaKey, resolvePhisCmsAreaMask } from "@/lib/constants/cms-areas";
 import { PhiCmsAuditEvent } from "@/lib/constants/phi-cms";
 import {
   type CmsAreaModulesWriteInput,
@@ -57,8 +57,10 @@ import { logRuntimeEvent, normalizeLogThrowable } from "@/lib/log";
 import { logSiteCmsAuditEvent } from "@/lib/site-cms-audit";
 import { takeModuleProductProposalsOnActivation } from "@/lib/module-products-apply";
 
+/** The mask of a named Area, or null for an unknown key, which the mask lookup would answer as Public. */
 function resolveAreaMask(area: unknown) {
-  return resolvePhisCmsAreaMask(typeof area === "string" ? area.trim().toLowerCase() : "");
+  const key = typeof area === "string" ? area.trim().toLowerCase() : "";
+  return isPhisCmsAreaKey(key) ? resolvePhisCmsAreaMask(key) : null;
 }
 
 function normalizeCmsPath(value: unknown) {
@@ -142,25 +144,17 @@ export async function applySitePageMetaPatch(input: {
   basePageTree?: SiteResolvedPageTree | null;
 }) {
   const sourceLocale = input.sourceLocale;
-  const basePageTree = input.basePageTree ??
-    (
-      (await getSiteCurrentPageDraft(input.siteId, {
-        areaMask: input.pageInput.areaMask,
-        address: resolveCmsPageWriteScopeAddress(input.pageInput),
-        locale: sourceLocale,
-      }))?.tree ??
-      (await getResolvedSitePageTree(
-        input.siteId,
-        input.pageInput.areaMask,
-        resolveCmsPageWriteScopeAddress(input.pageInput),
-        sourceLocale,
-      ))
-    );
+  const basePageTree = input.basePageTree ?? null;
   const metaPatch = input.pageMeta ?? input.pageInput.pageMeta ?? null;
-  const currentPage = basePageTree?.page ?? null;
+  // A save without a resolved tree needs the stored message ids only.
+  const currentPage = basePageTree?.page ?? await readSitePageMetaMessageIds(
+    input.siteId,
+    input.pageInput.areaMask,
+    resolveCmsPageWriteScopeAddress(input.pageInput),
+  );
   // Never from the request: message ids are one sequence across all Sites.
-  let titleMsgId = currentPage?.titleMsgId ?? null;
-  let descriptionMsgId = currentPage?.descriptionMsgId ?? null;
+  let titleMsgId = currentPage.titleMsgId ?? null;
+  let descriptionMsgId = currentPage.descriptionMsgId ?? null;
   let changed = false;
 
   if (metaPatch && hasOwnProperty(metaPatch, "title")) {
@@ -639,16 +633,13 @@ export async function handleSiteCmsAreaModulesWrite(request: NextRequest) {
   }
 }
 
-/**
- * The Area a Module route names, by its key in the query or the body. An unknown key is refused rather
- * than resolved: the mask lookup would otherwise answer Public for it.
- */
+/** The Area a Module route names, by its key in the query or the body. */
 function readSiteCmsAreaModulesTarget(request: NextRequest, payload: { area?: unknown } | null) {
   const area = (
     readSiteCmsRequestSearchParam(request, "area") ?? (typeof payload?.area === "string" ? payload.area : "")
   ).trim().toLowerCase();
   const areaMask = resolveAreaMask(area);
-  return area && resolvePhisCmsAreaKey(areaMask) === area ? { area, areaMask } : null;
+  return areaMask ? { area, areaMask } : null;
 }
 
 /**
@@ -887,6 +878,10 @@ export async function handleSiteCmsPageDelete(request: NextRequest) {
   }
 
   const areaMask = resolveAreaMask(area);
+  if (!areaMask) {
+    return NextResponse.json({ error: "Invalid area." }, { status: 400 });
+  }
+
   try {
     const result = await deleteSitePageDraftRevision(context!.site!.id, {
       areaMask,
@@ -952,6 +947,9 @@ export async function handleSiteCmsPageDraftRead(request: NextRequest) {
   }
 
   const areaMask = resolveAreaMask(area);
+  if (!areaMask) {
+    return NextResponse.json({ error: "Invalid area." }, { status: 400 });
+  }
 
   try {
     const draft = await getSiteCurrentPageDraft(context!.site!.id, {
@@ -1021,6 +1019,9 @@ export async function handleSiteCmsAreaDelete(request: NextRequest) {
   }
 
   const areaMask = resolveAreaMask(area);
+  if (!areaMask) {
+    return NextResponse.json({ error: "Invalid area." }, { status: 400 });
+  }
 
   try {
     const result = await deleteSiteAreaDraftRevision(context!.site!.id, {
@@ -1099,6 +1100,9 @@ export async function handleSiteCmsAreaOverrideDelete(request: NextRequest) {
   }
 
   const areaMask = resolveAreaMask(area);
+  if (!areaMask) {
+    return NextResponse.json({ error: "Invalid area." }, { status: 400 });
+  }
 
   try {
     const result = await deleteSiteAreaOverride(context!.site!.id, {
@@ -1177,6 +1181,10 @@ export async function handleSiteCmsPageOverrideDelete(request: NextRequest) {
   }
 
   const areaMask = resolveAreaMask(area);
+  if (!areaMask) {
+    return NextResponse.json({ error: "Invalid area." }, { status: 400 });
+  }
+
   try {
     const result = await deleteSitePageOverride(context!.site!.id, { areaMask, sourcePreset });
     if (result.deleted) {
@@ -1225,6 +1233,9 @@ export async function handleSiteCmsAreaDraftRead(request: NextRequest) {
   }
 
   const areaMask = resolveAreaMask(area);
+  if (!areaMask) {
+    return NextResponse.json({ error: "Invalid area." }, { status: 400 });
+  }
 
   try {
     const draft = await getSiteCurrentAreaDraft(context!.site!.id, {
@@ -1313,8 +1324,7 @@ export async function handleSiteCmsAreaStructuresRead(request: NextRequest) {
       ownerModuleId: typeof value.ownerModuleId === "string" ? value.ownerModuleId : null,
       presetKey: typeof value.presetKey === "string" ? value.presetKey : null,
     });
-    // An unknown key would resolve to Public: refused instead of answered for the wrong Area.
-    if (!area || resolvePhisCmsAreaKey(areaMask) !== area || !sourcePreset) {
+    if (!areaMask || !sourcePreset) {
       return NextResponse.json(
         { error: "Every Area needs a known area, an ownerModuleId and a presetKey." },
         { status: 400 },
@@ -1326,50 +1336,38 @@ export async function handleSiteCmsAreaStructuresRead(request: NextRequest) {
   const siteId = context!.site!.id;
   const locale = resolveSiteReadLocale(request);
   try {
-    const readModules = async (areaMask: number) => {
-      const draft = await getSiteCurrentAreaModulesDraft(siteId, { areaMask });
-      if (draft) {
-        return {
-          draft: {
-            areaMask,
-            revisionId: draft.revisionId,
-            version: draft.draft.version,
-            nextNodeSequence: draft.draft.nextNodeSequence,
-            config: draft.config,
-          },
-          published: null,
-        };
-      }
-      return { draft: null, published: await getSitePublishedAreaModules(siteId, areaMask) };
-    };
-    const readStructure = async (areaMask: number, sourcePreset: { ownerModuleId: string; presetKey: string }) => {
-      const draft = await getSiteCurrentAreaDraft(siteId, { areaMask, sourcePreset });
-      if (draft) {
-        return {
-          draft: {
-            areaMask,
-            revisionId: draft.revisionId,
-            version: draft.draft.version,
-            nextNodeSequence: draft.draft.nextNodeSequence,
-            sourcePreset: draft.preset.sourcePreset,
-            preset: draft.preset,
-          },
-          published: null,
-        };
-      }
-      const preset = await getExactSiteAreaPresetTree(siteId, areaMask, 0, locale, sourcePreset, "current");
+    const stored = await readSiteStoredAreas(siteId, requests, locale);
+    const areas = requests.map(({ area, areaMask }, index) => {
+      const { structure, modules } = stored[index]!;
       return {
-        draft: null,
-        published: preset ? { areaMask, sourcePreset: preset.sourcePreset, preset } : null,
+        area,
+        draft: structure.draft
+          ? {
+              areaMask,
+              revisionId: structure.draft.revisionId,
+              version: structure.draft.draft.version,
+              nextNodeSequence: structure.draft.draft.nextNodeSequence,
+              sourcePreset: structure.draft.preset.sourcePreset,
+              preset: structure.draft.preset,
+            }
+          : null,
+        published: structure.published
+          ? { areaMask, sourcePreset: structure.published.sourcePreset, preset: structure.published }
+          : null,
+        modules: {
+          draft: modules.draft
+            ? {
+                areaMask,
+                revisionId: modules.draft.revisionId,
+                version: modules.draft.draft.version,
+                nextNodeSequence: modules.draft.draft.nextNodeSequence,
+                config: modules.draft.config,
+              }
+            : null,
+          published: modules.published,
+        },
       };
-    };
-    const areas = await Promise.all(requests.map(async ({ area, areaMask, sourcePreset }) => {
-      const [structure, modules] = await Promise.all([
-        readStructure(areaMask, sourcePreset),
-        readModules(areaMask),
-      ]);
-      return { area, ...structure, modules };
-    }));
+    });
     return NextResponse.json({ areas });
   } catch (error) {
     const detail = readSiteCmsErrorDetail(error);
@@ -1428,6 +1426,10 @@ export async function handleSiteCmsPagePublish(request: NextRequest) {
   const revisionId =
     revisionIdValue && Number.isInteger(Number(revisionIdValue)) ? Number(revisionIdValue) : null;
   const areaMask = resolveAreaMask(area);
+  if (!areaMask) {
+    return NextResponse.json({ error: "Invalid area." }, { status: 400 });
+  }
+
   const locale = resolveSiteReadLocale(request);
 
   try {
@@ -1437,32 +1439,34 @@ export async function handleSiteCmsPagePublish(request: NextRequest) {
         areaMask,
         address,
         revisionId,
+        checkReferences: true,
       },
       {
         createdByUserId: context!.session?.userId ?? null,
         locale,
+        onCommitted: (committed) => {
+          logSiteCmsAuditEvent(PhiCmsAuditEvent.PagePublished, {
+            request,
+            siteKey: context!.site!.key,
+            area,
+            userId: context!.session?.userId ?? null,
+            targetType: "cms-page",
+            targetId: path,
+            meta: {
+              areaMask,
+              cmsPath: path,
+              locale,
+              revisionId: committed.revisionId,
+              /*
+               * The rename is audited here rather than where it was requested, because this is where the
+               * address actually changes: a pending path that is never published never moved anything.
+               */
+              ...(committed.moved ? { movedFrom: committed.moved.movedFrom, movedTo: committed.moved.movedTo } : {}),
+            },
+          });
+        },
       },
     );
-
-    logSiteCmsAuditEvent(PhiCmsAuditEvent.PagePublished, {
-      request,
-      siteKey: context!.site!.key,
-      area,
-      userId: context!.session?.userId ?? null,
-      targetType: "cms-page",
-      targetId: path,
-      meta: {
-        areaMask,
-        cmsPath: path,
-        locale,
-        revisionId: result.revisionId,
-        /*
-         * The rename is audited here rather than where it was requested, because this is where the
-         * address actually changes: a pending path that is never published never moved anything.
-         */
-        ...(result.moved ? { movedFrom: result.moved.movedFrom, movedTo: result.moved.movedTo } : {}),
-      },
-    });
 
     return NextResponse.json({
       areaMask,
@@ -1536,6 +1540,10 @@ export async function handleSiteCmsAreaPublish(request: NextRequest) {
   const revisionId =
     revisionIdValue && Number.isInteger(Number(revisionIdValue)) ? Number(revisionIdValue) : null;
   const areaMask = resolveAreaMask(area);
+  if (!areaMask) {
+    return NextResponse.json({ error: "Invalid area." }, { status: 400 });
+  }
+
   const locale = resolveSiteReadLocale(request);
 
   try {
@@ -1549,22 +1557,23 @@ export async function handleSiteCmsAreaPublish(request: NextRequest) {
       {
         createdByUserId: context!.session?.userId ?? null,
         locale,
+        onCommitted: (committed) => {
+          logSiteCmsAuditEvent(PhiCmsAuditEvent.AreaPublished, {
+            request,
+            siteKey: context!.site!.key,
+            area,
+            userId: context!.session?.userId ?? null,
+            targetType: "cms-area",
+            targetId: area,
+            meta: {
+              areaMask,
+              locale,
+              revisionId: committed.revisionId,
+            },
+          });
+        },
       },
     );
-
-    logSiteCmsAuditEvent(PhiCmsAuditEvent.AreaPublished, {
-      request,
-      siteKey: context!.site!.key,
-      area,
-      userId: context!.session?.userId ?? null,
-      targetType: "cms-area",
-      targetId: area,
-      meta: {
-        areaMask,
-        locale,
-        revisionId: result.revisionId,
-      },
-    });
 
     return NextResponse.json({
       areaMask,

@@ -27,8 +27,8 @@ import {
 import {
   normalizeNullableInteger,
   normalizeString,
-  parsePositiveIntWithFallback,
   readRequestBody,
+  parseStrictPositiveInt,
 } from "@/lib/helpers/request";
 import { logRuntimeEvent } from "@/lib/log";
 
@@ -257,7 +257,7 @@ export async function handleSiteEditorContentSubmit(request: NextRequest) {
   if (error) return error;
   const site = context!.site!;
   if (request.method === "DELETE") {
-    const contentId = parsePositiveIntWithFallback(new URL(request.url).searchParams.get("contentId"), 0);
+    const contentId = parseStrictPositiveInt(new URL(request.url).searchParams.get("contentId")) ?? 0;
     if (contentId <= 0) {
       return NextResponse.json({ error: "A valid contentId is required." }, { status: 400 });
     }
@@ -279,7 +279,7 @@ export async function handleSiteEditorContentPublish(request: NextRequest) {
   const site = context!.site!;
   const userId = context!.session?.userId ?? null;
   if (request.method === "DELETE") {
-    const contentId = parsePositiveIntWithFallback(new URL(request.url).searchParams.get("contentId"), 0);
+    const contentId = parseStrictPositiveInt(new URL(request.url).searchParams.get("contentId")) ?? 0;
     if (contentId <= 0) {
       return NextResponse.json({ error: "A valid contentId is required." }, { status: 400 });
     }

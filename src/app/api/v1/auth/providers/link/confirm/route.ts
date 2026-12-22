@@ -4,17 +4,10 @@ import { getSiteRuntimeConfig } from "@/db/sites";
 import { recordUserSiteLogin } from "@/db/user-site-memberships";
 import {
   AUTH_LINK_COOKIE_NAME,
-  clearAreaCookie,
   clearAuthLinkCookie,
-  createCsrfToken,
   readRequestIp,
   readRequestUserAgent,
   resolveSignedInLocale,
-  setAreaCookie,
-  setCsrfCookie,
-  setLocaleCookie,
-  setDeviceCookie,
-  setSessionCookie,
   verifyCsrfRequest,
 } from "@/lib/auth";
 import { guardApiV1 } from "@/lib/api-v1-guard";
@@ -23,6 +16,7 @@ import { logRuntimeEvent, normalizeLogThrowable } from "@/lib/log";
 import { beginSiteAuthenticationSession } from "@/lib/site-auth/assurance";
 import { PHI_AUTH_SESSION_STATES } from "@/lib/site-auth/contracts";
 import { confirmExternalIdentityLink } from "@/lib/site-auth/identity-link-flow";
+import { setSignInCookies } from "@/lib/site-auth/sign-in-cookies";
 import { requireSiteFromExplicitKeyRequest } from "@/lib/site-context";
 import { resolvePhiUserArea } from "@/lib/user-area";
 
@@ -99,17 +93,8 @@ export async function POST(request: NextRequest) {
         },
       }),
     });
-    const csrfToken = createCsrfToken();
-    setSessionCookie(response, session.id, session.secret, session.expiresAt);
-    setDeviceCookie(response, session.deviceId);
-    setCsrfCookie(response, csrfToken);
+    setSignInCookies(response, { session, complete, area, locale, accountFlags: confirmed.user.flags });
     clearAuthLinkCookie(response);
-    if (complete) {
-      setAreaCookie(response, area, session.expiresAt);
-    } else {
-      clearAreaCookie(response);
-    }
-    setLocaleCookie(response, locale, session.expiresAt);
     logRuntimeEvent("info", complete ? "auth.provider.linked" : "auth.provider.linked_factor_required", {
       message: complete
         ? "Provider identity linked and login succeeded."

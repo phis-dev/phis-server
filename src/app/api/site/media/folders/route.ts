@@ -5,6 +5,7 @@ import { clearSiteConfigCache } from "@/db/site-config";
 import {
   readRequestedMediaSpaceId,
   requireMediaManagementSiteContext,
+  requireMediaSpaceReadContext,
 } from "@/lib/guards/site-media-api";
 import { logRuntimeEvent, normalizeLogThrowable } from "@/lib/log";
 import { resolveAuthorizedMediaSpace } from "@/db/media-spaces";
@@ -24,14 +25,15 @@ function normalizeFlags(value: FormDataEntryValue | null) {
 
 export async function GET(request: NextRequest) {
   let siteKey: string | null = null;
-  const { site, session, siteWide, error } = await requireMediaManagementSiteContext(request);
-  if (error) {
-    return error;
+  const context = await requireMediaSpaceReadContext(request);
+  if (context.error) {
+    return context.error;
   }
+  const { site, session, siteWide } = context;
   siteKey = site.key;
 
   try {
-    const resolution = await resolveAuthorizedMediaSpace({
+    const resolution = context.resolution ?? await resolveAuthorizedMediaSpace({
       siteId: site.id,
       siteWide,
       userId: session!.userId,

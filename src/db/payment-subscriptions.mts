@@ -4,6 +4,7 @@ import { PhisBillingDocumentFlag } from "@phis/contracts/billing";
 import type { PhisPaymentChangedEventFacts, PhisPaymentPricing, PhisPaymentSubscriptionChange, PhisPaymentSubscriptionPeriod } from "@phis/contracts/payments";
 import { PhisPaymentSubscriptionFlag } from "@phis/contracts/payments";
 import { PHIS_PAYMENT_LEASE_SECONDS } from "../lib/constants/payments.ts";
+import { phisUuidParam } from "./uuid-param.mts";
 import { announceSubscriptionEntitlements } from "./entitlements.mts";
 import type { PhisPaymentScope, PhisStoredPaymentSubscription, PhisStoredPaymentSubscriptionChange } from "../lib/payments/types.ts";
 
@@ -67,8 +68,8 @@ export async function insertPhisPaymentSubscription(db: Db, subscription: PhisSt
 }
 
 export async function readPhisPaymentSubscription(db: Db, siteId: number, id: string, consumerAddonId: string | null = null, lock = false): Promise<PhisStoredPaymentSubscription | null> {
-  const { rows } = await db.query<SubscriptionRow>(`SELECT * FROM phis.payment_subscriptions WHERE site_id = $1 AND id::text = $2
-    AND ($3::text IS NULL OR consumer_addon_id = $3) ${lock ? "FOR UPDATE" : ""}`, [siteId, id, consumerAddonId]);
+  const { rows } = await db.query<SubscriptionRow>(`SELECT * FROM phis.payment_subscriptions WHERE site_id = $1 AND id = $2::uuid
+    AND ($3::text IS NULL OR consumer_addon_id = $3) ${lock ? "FOR UPDATE" : ""}`, [siteId, phisUuidParam(id), consumerAddonId]);
   return rows[0] ? fromRow(rows[0]) : null;
 }
 
@@ -139,20 +140,20 @@ function periodFromRow(row: PeriodRow): PhisStoredPaymentSubscriptionPeriod {
 
 export async function readPhisPaymentSubscriptionPeriod(db: Db, subscriptionId: string, index: number, lock = false): Promise<PhisStoredPaymentSubscriptionPeriod | null> {
   const { rows } = await db.query<PeriodRow>(`SELECT record, attempts, moments, settlement_key FROM phis.payment_subscription_periods
-    WHERE subscription_id::text = $1 AND period_index = $2 ${lock ? "FOR UPDATE" : ""}`, [subscriptionId, index]);
+    WHERE subscription_id = $1::uuid AND period_index = $2 ${lock ? "FOR UPDATE" : ""}`, [phisUuidParam(subscriptionId), index]);
   return rows[0] ? periodFromRow(rows[0]) : null;
 }
 
 /** The period a `settlePeriodByDocument` with this key settled, for its idempotency; `null` where none did. */
 export async function findPhisPaymentSubscriptionPeriodBySettlementKey(db: Db, subscriptionId: string, key: string): Promise<PhisStoredPaymentSubscriptionPeriod | null> {
   const { rows } = await db.query<PeriodRow>(`SELECT record, attempts, moments, settlement_key FROM phis.payment_subscription_periods
-    WHERE subscription_id::text = $1 AND settlement_key = $2`, [subscriptionId, key]);
+    WHERE subscription_id = $1::uuid AND settlement_key = $2`, [phisUuidParam(subscriptionId), key]);
   return rows[0] ? periodFromRow(rows[0]) : null;
 }
 
 export async function listPhisPaymentSubscriptionPeriods(db: Db, subscriptionId: string): Promise<PhisPaymentSubscriptionPeriod[]> {
   return (await db.query<PeriodRow>(`SELECT record, attempts, moments, settlement_key FROM phis.payment_subscription_periods
-    WHERE subscription_id::text = $1 ORDER BY period_index DESC LIMIT 500`, [subscriptionId])).rows.map(row => periodFromRow(row).record);
+    WHERE subscription_id = $1::uuid ORDER BY period_index DESC LIMIT 500`, [phisUuidParam(subscriptionId)])).rows.map(row => periodFromRow(row).record);
 }
 
 export async function writePhisPaymentSubscriptionPeriod(db: Db, period: PhisStoredPaymentSubscriptionPeriod) {
@@ -265,8 +266,8 @@ export async function writePhisPaymentSubscriptionChange(db: Db, change: PhisSto
 }
 
 export async function readPhisPaymentSubscriptionChange(db: Db, subscriptionId: string, changeId: string, lock = false): Promise<PhisStoredPaymentSubscriptionChange | null> {
-  const { rows } = await db.query<ChangeRow>(`SELECT * FROM phis.payment_subscription_changes WHERE subscription_id::text = $1 AND id::text = $2
-    ${lock ? "FOR UPDATE" : ""}`, [subscriptionId, changeId]);
+  const { rows } = await db.query<ChangeRow>(`SELECT * FROM phis.payment_subscription_changes WHERE subscription_id = $1::uuid AND id = $2::uuid
+    ${lock ? "FOR UPDATE" : ""}`, [phisUuidParam(subscriptionId), phisUuidParam(changeId)]);
   return rows[0] ? changeFromRow(rows[0]) : null;
 }
 
@@ -279,5 +280,5 @@ export async function findPhisPaymentSubscriptionChangeByPayment(db: Db, payment
 /** Newest first; a subscription changes seldom, so the bound is generous. */
 export async function listPhisPaymentSubscriptionChanges(db: Db, subscriptionId: string): Promise<PhisPaymentSubscriptionChange[]> {
   return (await db.query<{ record: PhisPaymentSubscriptionChange }>(`SELECT record FROM phis.payment_subscription_changes
-    WHERE subscription_id::text = $1 ORDER BY created_at DESC, id DESC LIMIT 500`, [subscriptionId])).rows.map(row => row.record);
+    WHERE subscription_id = $1::uuid ORDER BY created_at DESC, id DESC LIMIT 500`, [phisUuidParam(subscriptionId)])).rows.map(row => row.record);
 }

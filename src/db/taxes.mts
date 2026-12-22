@@ -11,6 +11,7 @@ import { formatPhisTaxRate } from "../lib/taxes/arithmetic.ts";
 import type { PhisTaxRateRow } from "../lib/taxes/calculation.ts";
 import { PhisTaxError, type PhisTaxProfileDraft, type PhisTaxRateRowDraft } from "../lib/taxes/validation.ts";
 import type { PhisTaxActor, PhisTaxGrant, PhisTaxProfile, PhisTaxRateChange, PhisTaxRateSourceRecord, PhisTaxRegistration } from "../lib/taxes/types.ts";
+import { phisUuidParam } from "./uuid-param.mts";
 
 /**
  * `taxes:v1`'s configuration: tax profiles and their grants, a rates profile's registrations, rows and change
@@ -147,6 +148,13 @@ export async function readPhisTaxGrant(db: Db, siteId: number, profileKey: strin
   return rows[0] ? grantFromRow(rows[0]) : null;
 }
 
+/** Whether the Add-on holds the operation on any profile of the Site. */
+export async function hasPhisTaxGrantOperation(db: Db, siteId: number, consumerAddonId: string, operation: PhisTaxGrantedOperation): Promise<boolean> {
+  const { rows } = await db.query("SELECT 1 FROM phis.tax_profile_grants WHERE site_id = $1 AND consumer_addon_id = $2 AND (operations & $3) <> 0 LIMIT 1",
+    [siteId, consumerAddonId, PHIS_TAX_GRANT_OPERATION_BITS[operation]]);
+  return rows.length > 0;
+}
+
 export async function listPhisTaxGrants(db: Db, siteId: number, profileKey: string): Promise<PhisTaxGrant[]> {
   const { rows } = await db.query<GrantRow>("SELECT * FROM phis.tax_profile_grants WHERE site_id = $1 AND profile_key = $2 ORDER BY consumer_addon_id", [siteId, profileKey]);
   return rows.map(grantFromRow);
@@ -183,7 +191,7 @@ export async function insertPhisTaxRegistration(db: Db, siteId: number, profileK
 
 export async function endPhisTaxRegistration(db: Db, siteId: number, profileKey: string, id: string, expiresAt: string): Promise<boolean> {
   const result = await db.query(`UPDATE phis.tax_registrations SET expires_at = $4::date
-    WHERE site_id = $1 AND profile_key = $2 AND id::text = $3 AND active_from <= $4::date`, [siteId, profileKey, id, expiresAt]);
+    WHERE site_id = $1 AND profile_key = $2 AND id = $3::uuid AND active_from <= $4::date`, [siteId, profileKey, phisUuidParam(id), expiresAt]);
   return (result.rowCount ?? 0) > 0;
 }
 
@@ -214,7 +222,7 @@ export async function listPhisTaxRates(db: Db, siteId: number, profileKey: strin
 }
 
 export async function readPhisTaxRate(db: Db, siteId: number, id: string): Promise<(PhisStoredTaxRate & { profileKey: string }) | null> {
-  const { rows } = await db.query<RateRow & { profile_key: string }>(`SELECT ${RATE_COLUMNS}, profile_key FROM phis.tax_rates WHERE site_id = $1 AND id::text = $2`, [siteId, id]);
+  const { rows } = await db.query<RateRow & { profile_key: string }>(`SELECT ${RATE_COLUMNS}, profile_key FROM phis.tax_rates WHERE site_id = $1 AND id = $2::uuid`, [siteId, phisUuidParam(id)]);
   return rows[0] ? { ...rateFromRow(rows[0]), profileKey: rows[0].profile_key } : null;
 }
 
@@ -232,7 +240,7 @@ export async function insertPhisTaxRate(db: Db, siteId: number, profileKey: stri
 }
 
 export async function closePhisTaxRate(db: Db, id: string, validTo: string) {
-  const result = await db.query("UPDATE phis.tax_rates SET valid_to = $2::date WHERE id::text = $1 AND valid_from <= $2::date", [id, validTo]);
+  const result = await db.query("UPDATE phis.tax_rates SET valid_to = $2::date WHERE id = $1::uuid AND valid_from <= $2::date", [phisUuidParam(id), validTo]);
   if (!result.rowCount) throw new PhisTaxError("invalid_input", "A row is closed on or after its first day.");
 }
 
@@ -297,7 +305,7 @@ export async function insertPhisTaxRateChange(db: Db, siteId: number, change: {
 }
 
 export async function readPhisTaxRateChange(db: Db, siteId: number, id: string, lock = false): Promise<PhisTaxRateChange | null> {
-  const { rows } = await db.query<ChangeRow>(`SELECT ${CHANGE_COLUMNS} FROM phis.tax_rate_changes WHERE site_id = $1 AND id::text = $2 ${lock ? "FOR UPDATE" : ""}`, [siteId, id]);
+  const { rows } = await db.query<ChangeRow>(`SELECT ${CHANGE_COLUMNS} FROM phis.tax_rate_changes WHERE site_id = $1 AND id = $2::uuid ${lock ? "FOR UPDATE" : ""}`, [siteId, phisUuidParam(id)]);
   return rows[0] ? changeFromRow(rows[0]) : null;
 }
 
@@ -334,8 +342,8 @@ export async function decidePhisTaxRateChange(db: Db, id: string, decision: {
 }) {
   const result = await db.query(`UPDATE phis.tax_rate_changes SET state = $2, decided_by = $3, decided_by_user_id = $4, decided_at = NOW(), reason = $5,
       opened_rate_id = $6, effective_on = COALESCE($7::date, effective_on)
-    WHERE id::text = $1 AND state = 'proposed'`,
-  [id, decision.state, decision.decider?.kind ?? null, decision.decider?.kind === "user" ? decision.decider.userId : null, decision.reason, decision.openedRateId,
+    WHERE id = $1::uuid AND state = 'proposed'`,
+  [phisUuidParam(id), decision.state, decision.decider?.kind ?? null, decision.decider?.kind === "user" ? decision.decider.userId : null, decision.reason, decision.openedRateId,
     decision.effectiveOn ?? null]);
   if (!result.rowCount) throw new PhisTaxError("invalid_state", "The change was decided meanwhile.");
 }

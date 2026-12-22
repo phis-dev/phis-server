@@ -20,10 +20,9 @@ import { readPhiGrantLocale, translatePhiLadderLabels } from "@/lib/grants-api";
 import { requireSiteAdminOnlyApiContext, requireSiteMaintainerApiContext } from "@/lib/guards/site-admin-api";
 import { PHI_BASE_ROLE_OPTIONS } from "@/lib/constants/phi-base-role-metadata";
 import { sendPhiPasswordSetupMail } from "@/lib/notifications/password-setup";
-import { addPhisSiteMember, normalizePhisCoreRoleFlags, PhisSiteMemberError, setPhisSiteMemberCoreRoles } from "@/lib/site-members";
+import { addPhisSiteMember, normalizePhisCoreRoleFlags, PhisSiteMemberError, setPhisSiteMemberCoreRoles, buildPhisRoleTags } from "@/lib/site-members";
 import { logRuntimeEvent, normalizeLogThrowable } from "@/lib/log";
 import { hashPassword } from "@/lib/password";
-import { hasPhiFlag } from "@/lib/helpers/flags";
 import { listUserSessionsForSite, revokeUserSessionsForSite } from "@/db/user-sessions";
 import { resolveUserAccountFlagTags } from "@/lib/user-flags";
 import { USER_SITE_FLAG_DISABLED } from "@/lib/user-site-flags";
@@ -98,12 +97,6 @@ function parseAccountType(value: QueryValue) {
   }
 
   return "all";
-}
-
-function buildRoleTags(coreRoleFlags: number) {
-  return PHI_BASE_ROLE_OPTIONS.filter((option) => hasPhiFlag(coreRoleFlags, option.flag)).map(
-    (option) => option.value,
-  );
 }
 
 function buildUserSiteFlagTags(siteFlags: number) {
@@ -247,9 +240,9 @@ export async function GET(request: NextRequest) {
         customerNumber,
         enabled: membership.enabled,
         coreRoleFlags: membership.coreRoleFlags,
-        roleTags: buildRoleTags(membership.coreRoleFlags),
+        roleTags: buildPhisRoleTags(membership.coreRoleFlags),
         effectiveCoreRoleFlags: standing.coreRoles.flags,
-        effectiveRoleTags: buildRoleTags(standing.coreRoles.flags),
+        effectiveRoleTags: buildPhisRoleTags(standing.coreRoles.flags),
         standing,
         self: target.id === session.userId,
       },
@@ -310,9 +303,9 @@ export async function GET(request: NextRequest) {
       enabled: row.enabled,
       userFlagTags: resolveUserAccountFlagTags(row.flags),
       siteFlagTags: buildUserSiteFlagTags(row.siteFlags),
-      roleTags: buildRoleTags(row.coreRoleFlags),
+      roleTags: buildPhisRoleTags(row.coreRoleFlags),
       coreRoleFlags: row.coreRoleFlags,
-      effectiveRoleTags: buildRoleTags(row.effectiveCoreRoleFlags),
+      effectiveRoleTags: buildPhisRoleTags(row.effectiveCoreRoleFlags),
       effectiveCoreRoleFlags: row.effectiveCoreRoleFlags,
       levels: row.levels.map((entry) => ({ ladder: entry.ladder, label: labels.get(entry.ladder) ?? entry.ladder, level: entry.level })),
       lastLoginAt: row.lastLoginAt,
@@ -542,7 +535,7 @@ export async function PUT(request: NextRequest) {
     userId: target.id,
     email: requestedEmail,
     self: isSelf,
-    roleTags: buildRoleTags(effectiveRoleFlags),
+    roleTags: buildPhisRoleTags(effectiveRoleFlags),
     coreRoleFlags: effectiveRoleFlags,
     firstName: requestedFirstName,
     lastName: requestedLastName,
@@ -550,7 +543,7 @@ export async function PUT(request: NextRequest) {
     enabled: savedEnabled,
     // As `GET ?userId=` answers it, read after the commit.
     effectiveCoreRoleFlags: standing.coreRoles.flags,
-    effectiveRoleTags: buildRoleTags(standing.coreRoles.flags),
+    effectiveRoleTags: buildPhisRoleTags(standing.coreRoles.flags),
     standing,
   });
 }

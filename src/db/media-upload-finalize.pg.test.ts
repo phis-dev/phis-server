@@ -12,7 +12,12 @@ import {
   type PhiTestSite,
 } from "../../test/pg/harness";
 import { reserveMediaSpaceQuota } from "./media-spaces";
-import { claimMediaUploadSessionForFinalize, createMediaAssetFromUploadSession } from "./media";
+import {
+  abortMediaUploadSessionByToken,
+  claimMediaUploadSessionForFinalize,
+  createMediaAssetFromUploadSession,
+  releaseMediaUploadSessionFinalizeClaim,
+} from "./media";
 import { PhiMediaUploadSessionStatus } from "@/lib/media-upload-sessions";
 
 /**
@@ -66,6 +71,22 @@ describe("finalizing an upload against PostgreSQL", () => {
       claimMediaUploadSessionForFinalize(token),
     ]);
     expect(answers.filter(Boolean)).toHaveLength(1);
+  });
+
+  it("keeps a claimed session from anybody but the finalize that holds it", async () => {
+    const spaceId = await createPhiTestGroupSpace(site, 1_000);
+    await reserveMediaSpaceQuota({ spaceId, bytes: 300 });
+    const token = await session(spaceId);
+    await claimMediaUploadSessionForFinalize(token);
+
+    expect(await abortMediaUploadSessionByToken(token)).toBe(false);
+    expect(await readPhiTestSpaceBytes(spaceId)).toEqual({ used: 0, reserved: 300 });
+
+    // A claim given back can be taken again, and its holder may still tear the session down.
+    await releaseMediaUploadSessionFinalizeClaim(token, PhiMediaUploadSessionStatus.Uploading);
+    expect(await claimMediaUploadSessionForFinalize(token)).toBe(true);
+    expect(await abortMediaUploadSessionByToken(token, { claimed: true })).toBe(true);
+    expect(await readPhiTestSpaceBytes(spaceId)).toEqual({ used: 0, reserved: 0 });
   });
 
   it("refuses a proxied session whose body has not arrived", async () => {

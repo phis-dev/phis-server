@@ -171,12 +171,19 @@ export async function deletePhisAccount(pool: Pool, input: {
          UNION ALL
          SELECT f.id, f.site_id, f.space_id FROM phis.media_folders f JOIN sites ON sites.id = f.space_id AND sites.site_id = f.site_id
           WHERE f.parent_id IS NULL AND LOWER(f.name) = LOWER('${SUPPORT_ATTACHMENTS_FOLDER}')
-       )
+       ), moved AS (
        UPDATE phis.media_assets a
           SET space_id = target.space_id, folder_id = target.id, owner_user_id = NULL, updated_at = NOW()
          FROM spaces s, target
         WHERE a.space_id = s.id AND a.site_id = s.site_id AND target.site_id = a.site_id
-          AND EXISTS (SELECT 1 FROM phis.thread_message_assets link WHERE link.asset_id = a.id)`,
+          AND EXISTS (SELECT 1 FROM phis.thread_message_assets link WHERE link.asset_id = a.id)
+       RETURNING a.space_id, a.bytes
+       )
+       -- The Site Space carries the moved bytes now; discarding the files later gives them back.
+       UPDATE phis.media_spaces space
+          SET used_bytes = space.used_bytes + taken.bytes, updated_at = NOW()
+         FROM (SELECT space_id, SUM(COALESCE(bytes, 0)) AS bytes FROM moved GROUP BY space_id) AS taken
+        WHERE space.id = taken.space_id`,
       [userId, siteIds],
     );
     const { rows: noted } = await client.query<{ id: string; site_id: number; storage_profile_id: number; storage_key: string }>(

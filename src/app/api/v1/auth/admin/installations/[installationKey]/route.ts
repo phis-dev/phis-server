@@ -1,7 +1,7 @@
 import { NextRequest, NextResponse } from "next/server";
 
 import {
-  countSiteUserIdentitiesByIssuer,
+  countSiteUserIdentitiesByIssuers,
   deleteAuthProviderInstallation,
   listAuthProviderInstallations,
 } from "@/db/site-auth";
@@ -71,7 +71,8 @@ export async function DELETE(request: NextRequest, routeContext: Context) {
     );
   }
 
-  const linkedIdentities = await countSiteUserIdentitiesByIssuer(context.siteId, existing.issuer);
+  const linkedIdentities =
+    (await countSiteUserIdentitiesByIssuers(context.siteId, [existing.issuer])).get(existing.issuer) ?? 0;
   const body = (await request.json().catch(() => null)) as Record<string, unknown> | null;
   if (body?.confirm !== true) {
     return NextResponse.json(

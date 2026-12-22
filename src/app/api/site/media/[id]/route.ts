@@ -16,7 +16,7 @@ import { logRuntimeEvent } from "@/lib/log";
 import { serializeMediaAssetForDetail } from "@/lib/media-response";
 import { resolvePhisCmsAreaKey } from "@/lib/constants/cms-areas";
 import { MediaAssetUpdateError, updateSiteMediaAsset } from "@/lib/media-asset-update";
-import { parsePositiveInt, requireJsonObjectBody } from "@/lib/helpers/request";
+import { parseStrictPositiveInt, requireJsonObjectBody } from "@/lib/helpers/request";
 import { readPhisMediaRequestArea } from "@/lib/media-request-area";
 
 export const dynamic = "force-dynamic";
@@ -85,7 +85,7 @@ export async function GET(
   let siteKey: string | null = null;
   try {
     const resolvedParams = await Promise.resolve(params);
-    const assetId = parsePositiveInt(resolvedParams.id);
+    const assetId = parseStrictPositiveInt(resolvedParams.id);
     if (!assetId) {
       return NextResponse.json({ error: "Missing asset id." }, { status: 400 });
     }
@@ -126,7 +126,7 @@ export async function PATCH(
   let siteKey: string | null = null;
   try {
     const resolvedParams = await Promise.resolve(params);
-    const assetId = parsePositiveInt(resolvedParams.id);
+    const assetId = parseStrictPositiveInt(resolvedParams.id);
     if (!assetId) {
       return NextResponse.json({ error: "Missing asset id." }, { status: 400 });
     }
@@ -175,7 +175,7 @@ export async function DELETE(
   const area = readPhisMediaRequestArea(request);
   try {
     const resolvedParams = await Promise.resolve(params);
-    const assetId = parsePositiveInt(resolvedParams.id);
+    const assetId = parseStrictPositiveInt(resolvedParams.id);
     if (!assetId) {
       return NextResponse.json({ error: "Missing asset id." }, { status: 400 });
     }

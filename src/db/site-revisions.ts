@@ -185,7 +185,7 @@ function mapRevisionRows(
     created_at: string;
     saved_at: string | null;
     saved_by_label: string | null;
-    tree_json: Record<string, unknown> | null;
+    source_preset: unknown;
   }>,
   kind: SiteRevisionListKind,
   scope: {
@@ -194,7 +194,7 @@ function mapRevisionRows(
   },
 ): SiteRevisionHistoryRow[] {
   return rows.map((row) => {
-    const source = row.tree_json?.sourcePreset;
+    const source = row.source_preset;
     const sourceRecord = source && typeof source === "object" && !Array.isArray(source)
       ? source as Record<string, unknown>
       : null;
@@ -255,7 +255,7 @@ async function listRevisionRowsWithDb(
     created_at: string;
     saved_at: string | null;
     saved_by_label: string | null;
-    tree_json: Record<string, unknown> | null;
+    source_preset: unknown;
   }>(
     `SELECT revision.id,
             revision.flags,
@@ -286,7 +286,8 @@ async function listRevisionRowsWithDb(
               )
               ELSE NULL
             END AS saved_by_label,
-            revision.tree_json
+            -- The whole tree is not needed for the list, and history grows with every publish.
+            revision.tree_json->'sourcePreset' AS source_preset
      FROM phis.${table.revisionTable} revision
      LEFT JOIN phis.user_account_directory account
        ON account.id = revision.created_by_user_id
@@ -732,7 +733,7 @@ export async function restoreSiteRevision(
         publishedRevisionId: scope.publishedRevisionId,
         workingDraftRevisionId: newRevisionId,
       });
-      // Indexed here as a save would: the Page, Navigation and Theme publishes do not index.
+      // Indexed here as a save would, so the delete guard holds what the Draft shows before it is published.
       const targetAreaId = input.kind === "theme"
         ? undefined
         : input.kind === "navigation"

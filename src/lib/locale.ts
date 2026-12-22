@@ -199,6 +199,23 @@ export function resolvePhiLocaleCapability(locale: string | null | undefined): P
 }
 
 /**
+ * The installation's own spelling of a locale among `supportedLocales`, or "" where it serves none.
+ *
+ * A Site is read back in the catalog's spellings (`zh-Hans`, `nb`) while the installation may name the
+ * same language `zh` or `no`; a write has to recognise the one as the other.
+ */
+export function resolvePhiSupportedLocaleCode(input: string, supportedLocales: readonly string[]) {
+  const normalized = input.trim().toLowerCase().replace(/_/g, "-");
+  if (supportedLocales.includes(normalized)) {
+    return normalized;
+  }
+  // Exact keys and aliases only: with the language-subtag fallback `de-CH` would be stored as `de`.
+  const named = (code: string) => PHI_LOCALE_CAPABILITY_BY_KEY.get(normalizeLocaleKey(code))?.locale;
+  const capability = named(normalized);
+  return (capability && supportedLocales.find((code) => named(code) === capability)) || "";
+}
+
+/**
  * The catalog's own spelling of a locale a translation is stored under.
  *
  * `tr_*_lang.locale` is compared as written, so `DE`, `de` and `de_de` used to become separate rows and

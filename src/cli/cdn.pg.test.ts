@@ -136,6 +136,28 @@ describe.skipIf(!configured)("phis cdn", () => {
     expect(storage.uploads.size).toBe(0);
   });
 
+  it("holds the key's upload row and reservation while it sends, and leaves neither behind", async () => {
+    await cdn("attach", { profile: "cdn", "public-base-url": "https://cdn.example.invalid" });
+    const open = async () => (await pool.query(`SELECT 1 FROM phis.site_cdn_uploads WHERE site_id = $1 AND status < 4`, [site.id])).rowCount;
+    const adapter = storage.adapter();
+    let during: unknown;
+    const watching: PhisCdnCommandDeps = {
+      ...deps,
+      adapterFor: async () => ({
+        ...adapter,
+        completeUpload: async (input) => {
+          during = [await open(), (await readPhiTestSpaceBytes(site.siteSpaceId))!.reserved];
+          return adapter.completeUpload(input);
+        },
+      }),
+    };
+    const source = file("held.bin", Buffer.from("held"));
+    await runPhisCdnCommand(watching, "publish", flags({ site: site.key, name: "held", version: "1", file: source }));
+    expect(during).toEqual([1, 4]);
+    expect(await open()).toBe(0);
+    expect(await readPhiTestSpaceBytes(site.siteSpaceId)).toEqual({ used: 4, reserved: 0 });
+  });
+
   it("withdraws, deletes on request, and checks the bucket against the catalogue", async () => {
     await cdn("attach", { profile: "cdn", "public-base-url": "https://cdn.example.invalid" });
     await cdn("publish", { name: "a", version: "1", file: file("a.zip", Buffer.from("a")) });

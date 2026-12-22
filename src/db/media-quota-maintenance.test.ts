@@ -197,7 +197,7 @@ describe("What a reader is told is reserved", () => {
       "export async function listAuthorizedMediaSpaces",
       "export async function getMediaSpaceById",
       "export async function getGroupMediaSpace",
-      "export async function ensureUserMediaSpace",
+      "export async function getUserMediaSpace",
       "export async function setMediaSpaceQuotaBytes",
     ]) {
       const start = source.indexOf(reader);

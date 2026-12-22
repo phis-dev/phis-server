@@ -5,8 +5,8 @@ import { createPendingTotpFactor } from "@/db/user-auth-factors";
 import { getSessionFromRequest } from "@/db/user-sessions";
 import { verifyCsrfRequest } from "@/lib/auth";
 import { guardApiV1 } from "@/lib/api-v1-guard";
-import { pendingSessionMayEnrollFactor } from "@/lib/site-auth/assurance";
-import { PHI_AUTH_SESSION_STATES } from "@/lib/site-auth/contracts";
+import { isSecondFactorMethodEnabled, pendingSessionMayEnrollFactor } from "@/lib/site-auth/assurance";
+import { PHI_AUTH_SESSION_STATES, TOTP_METHOD_DISABLED_RESPONSE } from "@/lib/site-auth/contracts";
 import { buildTotpUri } from "@/lib/site-auth/totp";
 import { requireSiteFromExplicitKeyRequest } from "@/lib/site-context";
 
@@ -29,6 +29,9 @@ export async function POST(request: NextRequest) {
   }
   if (session.authState !== PHI_AUTH_SESSION_STATES.complete && !(await pendingSessionMayEnrollFactor(session))) {
     return NextResponse.json({ error: "TOTP enrollment is not available in this workflow." }, { status: 409 });
+  }
+  if (session.authState !== PHI_AUTH_SESSION_STATES.complete && !(await isSecondFactorMethodEnabled(session.siteId, "totp"))) {
+    return NextResponse.json(TOTP_METHOD_DISABLED_RESPONSE, { status: 403 });
   }
   const user = await getUserAccountById(session.userId);
   if (!user) {

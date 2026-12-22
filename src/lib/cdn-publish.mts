@@ -39,6 +39,7 @@ import type {
 import {
   changeMediaSpaceUsedBytesWithDb,
   commitMediaSpaceReservationWithDb,
+  holdMediaSpaceBytesWithDb,
   readSiteMediaSpaceIdWithDb,
   releaseMediaSpaceReservationWithDb,
   reserveMediaSpaceQuotaWithDb,
@@ -79,6 +80,7 @@ import {
 } from "./cdn-core.ts";
 import { isPhisProductId } from "./addons/product-draft.ts";
 import { PhiMediaStorageProfileFlags } from "./constants/media.ts";
+import { withPoolTransaction } from "./db-transaction.ts";
 import {
   buildPhisCdnImportPolicy,
   explainPhisOutboundUrlRefusal,
@@ -186,21 +188,6 @@ export function phisCdnVerifiesSha256(profile: Pick<SiteCdnProfileRecord, "check
   return profile.checksumAlgorithm === "sha256";
 }
 
-async function inTransaction<T>(pool: Pool, work: (client: PoolClient) => Promise<T>): Promise<T> {
-  const client = await pool.connect();
-  try {
-    await client.query("BEGIN");
-    const result = await work(client);
-    await client.query("COMMIT");
-    return result;
-  } catch (error) {
-    await client.query("ROLLBACK").catch(() => {});
-    throw error;
-  } finally {
-    client.release();
-  }
-}
-
 /* ---------------------------------------------------------------------------------------------- */
 /* Checks every road shares                                                                       */
 /* ---------------------------------------------------------------------------------------------- */
@@ -291,12 +278,6 @@ export async function resolvePhisCdnAccess(
   return { stateFlags: PhisCdnFileFlags.Private, productIds, requires: [...requires], bucket };
 }
 
-async function refuseBusy(db: Pool | PoolClient, siteId: number, key: string) {
-  if (await readOpenSiteCdnUpload(db, siteId, key)) {
-    throw new PhisCdnPublishRefusal("busy", `An upload of ${key} is open elsewhere.`);
-  }
-}
-
 async function refuseObjectPresent(bucket: PhisCdnBucket, key: string) {
   if (await bucket.storage.headObject(key)) {
     throw new PhisCdnPublishRefusal(
@@ -328,6 +309,22 @@ async function releaseSiteBytes(db: Pool | PoolClient, siteId: number, bytes: nu
 }
 
 /**
+ * Opens the upload row of a key and takes its reservation in one transaction, so a process that dies or a
+ * refused reservation leaves neither without the other. Null where an upload of the key is open already.
+ */
+async function openReservedSiteCdnUpload(
+  pool: Pool,
+  input: Parameters<typeof insertSiteCdnUpload>[1],
+  reserve: (client: PoolClient) => Promise<void> = (client) => reserveSiteBytes(client, input.siteId, input.sizeBytes),
+) {
+  return await withPoolTransaction(pool, async (client) => {
+    const upload = await insertSiteCdnUpload(client, input);
+    if (upload) await reserve(client);
+    return upload;
+  });
+}
+
+/**
  * How a recorded copy is booked into the Site Space: `reserved` moves a reservation taken earlier to
  * used, `stored` adds to used without a quota check (the operator's publish, an adopted object), and
  * `none` books nothing (a link).
@@ -350,7 +347,7 @@ async function recordPhisCdnFile(pool: Pool, target: Pick<PhisCdnTarget, "siteId
   /** The products a Private file requires (`resolvePhisCdnAccess`); none for a public one. */
   requiredProductIds?: readonly number[];
 }): Promise<PhisCdnFileRow> {
-  return await inTransaction(pool, async (client) => {
+  return await withPoolTransaction(pool, async (client) => {
     const recorded = await insertSiteCdnFile(client, {
       requiredProductIds: input.requiredProductIds ?? [],
       siteId: target.siteId,
@@ -365,15 +362,17 @@ async function recordPhisCdnFile(pool: Pool, target: Pick<PhisCdnTarget, "siteId
       origin: input.origin,
     });
     if (!recorded) throw new PhisCdnPublishRefusal("key-taken", `${input.parts.key} was recorded by somebody else at the same time.`);
+    // Ended before the booking, in the order `abortPhisCdnUpload` locks them. An upload somebody ended
+    // meanwhile has had its reservation given back: nothing is recorded for it.
+    if (input.uploadToken && !await endSiteCdnUpload(client, input.uploadToken, PhisCdnUploadStatusCode.Published)) {
+      throw new PhisCdnPublishRefusal("busy", `The upload of ${input.parts.key} was ended before it could be recorded.`);
+    }
     if (input.booking === "reserved") {
       await commitMediaSpaceReservationWithDb(client, { spaceId: await requireSiteSpaceId(client, target.siteId), bytes: input.sizeBytes });
     } else if (input.booking === "stored") {
       // The operator's bytes are stored whether or not they fit; without a Site Space there is nothing to count in.
       const spaceId = await readSiteMediaSpaceIdWithDb(client, target.siteId);
       if (spaceId !== null) await changeMediaSpaceUsedBytesWithDb(client, { spaceId, delta: input.sizeBytes });
-    }
-    if (input.uploadToken) {
-      await endSiteCdnUpload(client, input.uploadToken, PhisCdnUploadStatusCode.Published);
     }
     return (await readSiteCdnFile(client, target.siteId, input.parts.key, { includeWithdrawn: true }))!;
   });
@@ -646,11 +645,15 @@ export async function publishPhisCdnFileFromDisk(pool: Pool, target: PhisCdnTarg
   if (await readSiteCdnFile(pool, target.siteId, parts.key, { includeWithdrawn: true })) {
     throw new PhisCdnPublishRefusal("key-taken", `${parts.key} is already published on ${target.siteKey}. A key is written once: publish a new version.`);
   }
-  await refuseBusy(pool, target.siteId, parts.key);
+  const sizeBytes = stat.size;
+  // The row an interrupted run of this command left open is its own to carry on: it names no person.
+  const isOwn = (open: SiteCdnUploadRecord) =>
+    open.origin === PhisCdnFileOrigin.Upload && open.actorUserId === null && open.sizeBytes === sizeBytes;
+  const early = await readOpenSiteCdnUpload(pool, target.siteId, parts.key);
+  if (early && !isOwn(early)) throw new PhisCdnPublishRefusal("busy", `An upload of ${parts.key} is open elsewhere.`);
   await refuseObjectPresent(bucket, parts.key);
 
   const { storage } = bucket;
-  const sizeBytes = stat.size;
   const partSizeBytes = resolvePhiMediaUploadPartSizeBytes(sizeBytes);
   const multipart = sizeBytes > partSizeBytes;
   input.progress(`Reading ${path.basename(input.file)} (${sizeBytes} bytes)...`);
@@ -658,6 +661,47 @@ export async function publishPhisCdnFileFromDisk(pool: Pool, target: PhisCdnTarg
   if (multipart && digest.parts.length !== resolvePhiMediaUploadPartCount(sizeBytes)) {
     throw new Error("The file changed while it was read.");
   }
+  const partSha256 = multipart ? digest.parts : [digest.sha256];
+  const spaceId = await readSiteMediaSpaceIdWithDb(pool, target.siteId);
+  let upload = await readOpenSiteCdnUpload(pool, target.siteId, parts.key);
+  if (upload) {
+    if (!isOwn(upload) || !samePartDigests(upload.partSha256, partSha256)
+      || !await renewSiteCdnUpload(pool, upload.token, PHIS_CDN_UPLOAD_TTL_MS)) {
+      throw new PhisCdnPublishRefusal("busy", `An upload of ${parts.key} is open elsewhere.`);
+    }
+  } else {
+    upload = await openReservedSiteCdnUpload(pool, {
+      token: randomUUID().replace(/-/gu, "") + randomUUID().replace(/-/gu, ""),
+      siteId: target.siteId,
+      key: parts.key,
+      name: parts.name,
+      version: parts.version,
+      fileName: parts.fileName,
+      sizeBytes,
+      contentType,
+      partSizeBytes,
+      partSha256,
+      expectedSha256: null,
+      fileFlags: flags,
+      // The table knows uploads of parts and Add-ons' fetches; this is the former, by nobody signed in.
+      origin: PhisCdnFileOrigin.Upload,
+      actorUserId: null,
+      addonId: null,
+      sourceUrl: null,
+      providerUploadId: null,
+      ttlMs: PHIS_CDN_UPLOAD_TTL_MS,
+    }, async (client) => {
+      if (spaceId !== null) await holdMediaSpaceBytesWithDb(client, { spaceId, bytes: sizeBytes });
+    });
+    if (!upload) throw new PhisCdnPublishRefusal("busy", `An upload of ${parts.key} is open elsewhere.`);
+  }
+  const token = upload.token;
+  try {
+  // Asked again with the row held: the key may have been recorded while the file was read.
+  if (await readSiteCdnFile(pool, target.siteId, parts.key, { includeWithdrawn: true })) {
+    throw new PhisCdnPublishRefusal("key-taken", `${parts.key} is already published on ${target.siteKey}. A key is written once: publish a new version.`);
+  }
+  await refuseObjectPresent(bucket, parts.key);
   // Digests go into the signature only where the probe found the storage verifies SHA-256.
   const verifies = phisCdnVerifiesSha256(bucket.profile);
   const expiresAt = new Date(Date.now() + PRESIGN_TTL_MS).toISOString();
@@ -723,6 +767,7 @@ export async function publishPhisCdnFileFromDisk(pool: Pool, target: PhisCdnTarg
         }));
         if (!eTag) throw new Error(`The storage answered part ${next.partNumber} without an entity tag.`);
         sent.push({ partNumber: next.partNumber, eTag });
+        await renewSiteCdnUpload(pool, token, PHIS_CDN_UPLOAD_TTL_MS);
         input.progress(`part ${uploaded.length + sent.length}/${total}`);
       }
     };
@@ -747,10 +792,20 @@ export async function publishPhisCdnFileFromDisk(pool: Pool, target: PhisCdnTarg
     contentType,
     flags,
     origin: { origin: PhisCdnFileOrigin.Cli, addonId: null, actorUserId: null, sourceUrl: null },
-    booking: "stored",
+    booking: spaceId === null ? "stored" : "reserved",
+    uploadToken: token,
     requiredProductIds: access.productIds,
   });
   return { file: presentPhisCdnFile(row, target.cdn.publicBaseUrl), verified: verifies };
+  } catch (error) {
+    // The row and its reservation go; the assembly and its resume state stay for the next run.
+    await withPoolTransaction(pool, async (client) => {
+      if (await endSiteCdnUpload(client, token, PhisCdnUploadStatusCode.Aborted, { code: "publish_failed", message: String(error) })) {
+        await releaseSiteBytes(client, target.siteId, sizeBytes);
+      }
+    }).catch(() => {});
+    throw error;
+  }
 }
 
 /* ---------------------------------------------------------------------------------------------- */
@@ -845,7 +900,7 @@ export async function openPhisCdnBrowserUpload(pool: Pool, target: PhisCdnTarget
   const partSizeBytes = resolvePhiMediaUploadPartSizeBytes(init.sizeBytes);
   const multipart = init.sizeBytes > partSizeBytes;
   const token = randomUUID().replace(/-/gu, "") + randomUUID().replace(/-/gu, "");
-  const upload = await insertSiteCdnUpload(pool, {
+  const upload = await openReservedSiteCdnUpload(pool, {
     token,
     siteId: target.siteId,
     key: parts.key,
@@ -866,12 +921,6 @@ export async function openPhisCdnBrowserUpload(pool: Pool, target: PhisCdnTarget
     ttlMs: PHIS_CDN_UPLOAD_TTL_MS,
   });
   if (!upload) throw new PhisCdnPublishRefusal("busy", `An upload of ${parts.key} is open elsewhere.`);
-  try {
-    await reserveSiteBytes(pool, target.siteId, init.sizeBytes);
-  } catch (error) {
-    await endSiteCdnUpload(pool, token, PhisCdnUploadStatusCode.Aborted, { code: "quota_exceeded", message: String(error) });
-    throw error;
-  }
   try {
     const verifies = phisCdnVerifiesSha256(target.profile);
     const plan = await target.storage.createUploadPlan({
@@ -1035,10 +1084,15 @@ export async function abortPhisCdnUpload(
   upload: SiteCdnUploadRecord,
   status: number,
   error: { code: string; message: string } | null,
+  /** `from`: the statuses the row may be ended from; every open one where not stated. */
+  options: { from?: readonly number[] } = {},
 ) {
-  const ended = await endSiteCdnUpload(pool, upload.token, status, error);
+  const ended = await withPoolTransaction(pool, async (client) => {
+    const row = await endSiteCdnUpload(client, upload.token, status, error, options);
+    if (row) await releaseSiteBytes(client, upload.siteId, upload.sizeBytes);
+    return row;
+  });
   if (!ended) return false;
-  await releaseSiteBytes(pool, upload.siteId, upload.sizeBytes);
   // A Private import or put went to the private bucket; a CDN that lost it since has nothing there to give up.
   const bucket = target && ((upload.fileFlags & PhisCdnFileFlags.Private) === 0 ? target : target.private);
   if (bucket) {
@@ -1276,35 +1330,34 @@ export async function importPhisCdnFile(
   const partSizeBytes = resolvePhiMediaUploadPartSizeBytes(request.sizeBytes);
   const multipart = request.sizeBytes > partSizeBytes;
   const token = randomUUID().replace(/-/gu, "") + randomUUID().replace(/-/gu, "");
-  const upload = await insertSiteCdnUpload(pool, {
-    token,
-    siteId: cdn.siteId,
-    key: parts.key,
-    name: parts.name,
-    version: parts.version,
-    fileName: parts.fileName,
-    sizeBytes: request.sizeBytes,
-    contentType,
-    partSizeBytes,
-    partSha256: null,
-    expectedSha256: request.sha256,
-    fileFlags: encodePhisCdnPlatformFlags(os, arch) | access.stateFlags,
-    origin: PhisCdnFileOrigin.Addon,
-    actorUserId: null,
-    addonId: caller.addonId,
-    sourceUrl: request.url,
-    providerUploadId: null,
-    ttlMs: PHIS_CDN_IMPORT_TTL_MS,
-  });
-  if (!upload) return refuse("busy", `An upload of ${parts.key} is open elsewhere.`, parts.key);
+  let upload: SiteCdnUploadRecord | null;
   try {
-    await reserveSiteBytes(pool, cdn.siteId, request.sizeBytes);
+    upload = await openReservedSiteCdnUpload(pool, {
+      token,
+      siteId: cdn.siteId,
+      key: parts.key,
+      name: parts.name,
+      version: parts.version,
+      fileName: parts.fileName,
+      sizeBytes: request.sizeBytes,
+      contentType,
+      partSizeBytes,
+      partSha256: null,
+      expectedSha256: request.sha256,
+      fileFlags: encodePhisCdnPlatformFlags(os, arch) | access.stateFlags,
+      origin: PhisCdnFileOrigin.Addon,
+      actorUserId: null,
+      addonId: caller.addonId,
+      sourceUrl: request.url,
+      providerUploadId: null,
+      ttlMs: PHIS_CDN_IMPORT_TTL_MS,
+    });
   } catch (error) {
-    await endSiteCdnUpload(pool, token, PhisCdnUploadStatusCode.Aborted, { code: "quota_exceeded", message: String(error) });
     const refusal = asRefusal(error, IMPORT_REFUSALS, "storage-failed");
     if (!refusal) throw error;
     return refuse(refusal.code, refusal.message, parts.key);
   }
+  if (!upload) return refuse("busy", `An upload of ${parts.key} is open elsewhere.`, parts.key);
 
   const stop = async (failure: ImportFailure, status: number = PhisCdnUploadStatusCode.Failed) => {
     await abortPhisCdnUpload(pool, cdn, upload, status, { code: failure.refusal, message: failure.message });
@@ -1411,23 +1464,18 @@ export async function importPhisCdnFile(
     }
     // The assembly is complete: nothing is left to abandon if recording fails, only the object to remove.
     upload.providerUploadId = null;
-    try {
-      const row = await recordPhisCdnFile(pool, cdn, {
-        parts,
-        sizeBytes: request.sizeBytes,
-        sha256,
-        contentType,
-        flags: upload.fileFlags,
-        origin: { origin: PhisCdnFileOrigin.Addon, addonId: caller.addonId, actorUserId: null, sourceUrl: request.url },
-        booking: "reserved",
-        uploadToken: token,
-        requiredProductIds: access.productIds,
-      });
-      return { ok: true, file: presentPhisCdnFile(row, cdn.cdn.publicBaseUrl), flags: 0 };
-    } catch (error) {
-      await bucket.storage.deleteObject(parts.key).catch(() => false);
-      throw error;
-    }
+    const row = await recordPhisCdnFile(pool, cdn, {
+      parts,
+      sizeBytes: request.sizeBytes,
+      sha256,
+      contentType,
+      flags: upload.fileFlags,
+      origin: { origin: PhisCdnFileOrigin.Addon, addonId: caller.addonId, actorUserId: null, sourceUrl: request.url },
+      booking: "reserved",
+      uploadToken: token,
+      requiredProductIds: access.productIds,
+    });
+    return { ok: true, file: presentPhisCdnFile(row, cdn.cdn.publicBaseUrl), flags: 0 };
   } catch (error) {
     response?.discard();
     if (error instanceof ImportStop) return await stop(error.failure);
@@ -1630,35 +1678,34 @@ export async function putPhisCdnFile(
   }
 
   const token = randomUUID().replace(/-/gu, "") + randomUUID().replace(/-/gu, "");
-  const upload = await insertSiteCdnUpload(pool, {
-    token,
-    siteId: cdn.siteId,
-    key: parts.key,
-    name: parts.name,
-    version: parts.version,
-    fileName: parts.fileName,
-    sizeBytes,
-    contentType,
-    partSizeBytes: resolvePhiMediaUploadPartSizeBytes(sizeBytes),
-    partSha256: null,
-    expectedSha256: sha256,
-    fileFlags: encodePhisCdnPlatformFlags(os, arch) | access.stateFlags,
-    origin: PhisCdnFileOrigin.Addon,
-    actorUserId: null,
-    addonId: caller.addonId,
-    sourceUrl: null,
-    providerUploadId: null,
-    ttlMs: PHIS_CDN_IMPORT_TTL_MS,
-  });
-  if (!upload) return refuse("busy", `An upload of ${parts.key} is open elsewhere.`, parts.key);
+  let upload: SiteCdnUploadRecord | null;
   try {
-    await reserveSiteBytes(pool, cdn.siteId, sizeBytes);
+    upload = await openReservedSiteCdnUpload(pool, {
+      token,
+      siteId: cdn.siteId,
+      key: parts.key,
+      name: parts.name,
+      version: parts.version,
+      fileName: parts.fileName,
+      sizeBytes,
+      contentType,
+      partSizeBytes: resolvePhiMediaUploadPartSizeBytes(sizeBytes),
+      partSha256: null,
+      expectedSha256: sha256,
+      fileFlags: encodePhisCdnPlatformFlags(os, arch) | access.stateFlags,
+      origin: PhisCdnFileOrigin.Addon,
+      actorUserId: null,
+      addonId: caller.addonId,
+      sourceUrl: null,
+      providerUploadId: null,
+      ttlMs: PHIS_CDN_IMPORT_TTL_MS,
+    });
   } catch (error) {
-    await endSiteCdnUpload(pool, token, PhisCdnUploadStatusCode.Aborted, { code: "quota_exceeded", message: String(error) });
     const refusal = asRefusal(error, PUT_REFUSALS, "storage-failed");
     if (!refusal) throw error;
     return refuse(refusal.code, refusal.message, parts.key);
   }
+  if (!upload) return refuse("busy", `An upload of ${parts.key} is open elsewhere.`, parts.key);
   const stop = async (message: string) => {
     await abortPhisCdnUpload(pool, cdn, upload, PhisCdnUploadStatusCode.Failed, { code: "storage-failed", message });
     return refuse("storage-failed", message, parts.key);
@@ -1747,9 +1794,10 @@ export async function prunePhisCdnUploads(
   let aborted = 0;
   for (const upload of await listExpiredSiteCdnUploads(pool, PRUNE_BATCH)) {
     if (input.signal?.aborted) break;
+    // An upload that started hashing since it was listed is left to finish.
     if (await abortPhisCdnUpload(pool, await targetOf(upload.siteId), upload, PhisCdnUploadStatusCode.Aborted, {
       code: "expired", message: "Nothing was sent for this upload before it ran out.",
-    })) aborted += 1;
+    }, { from: [PhisCdnUploadStatusCode.Pending, PhisCdnUploadStatusCode.Uploading] })) aborted += 1;
   }
   let finished = 0;
   let failed = 0;

@@ -2,6 +2,8 @@ import "server-only";
 
 import { createHash, randomBytes } from "node:crypto";
 
+import type { PoolClient } from "pg";
+
 import { getPool, withTransaction } from "@/lib/db";
 import { encryptRegistrationPassword } from "@/lib/registration-secret";
 import { normalizePhiEmail } from "@/lib/helpers/normalize";
@@ -331,8 +333,8 @@ export async function releaseRegistrationIntentClaim(id: number) {
   );
 }
 
-export async function consumeRegistrationIntent(id: number, userId: number) {
-  const pool = getPool();
+export async function consumeRegistrationIntent(id: number, userId: number, db?: Pick<PoolClient, "query">) {
+  const pool = db ?? getPool();
   await pool.query(
     `UPDATE phis.registration_intents
      SET user_id = $2,

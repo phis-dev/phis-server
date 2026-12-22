@@ -15,7 +15,7 @@ import {
   getTranslations,
   readTranslationChangeMarkers,
   upsertSiteTranslations,
-  upsertTranslation,
+  upsertTranslations,
 } from "@/db/translations";
 import { getPhisConfigSync } from "@/lib/config";
 import {
@@ -232,6 +232,27 @@ async function withMessageIsolation<T>(
 }
 
 /**
+ * Writes provider answers to the global store. The translations are already in hand, so failing to cache
+ * them is logged and no reason to withhold them.
+ */
+async function storeGlobalTranslations(
+  locale: string,
+  ctx: string,
+  entries: Array<{ msg: string; hash: string; translation: string }>,
+) {
+  const context = (msg: string): MessageIsolationContext => ({ stage: "upsertTranslation", locale, ctx, msg });
+  try {
+    for (const refused of await upsertTranslations(locale, ctx, entries)) {
+      recordSkippedMessage(refused.error, context(refused.msg));
+    }
+  } catch (error) {
+    for (const entry of entries) {
+      recordSkippedMessage(error, context(entry.msg));
+    }
+  }
+}
+
+/**
  * The store's way of asking the translation unit, and the one thing it adds.
  *
  * The provider call itself moved to `translation-unit.ts`; what stays here is the flag envelope and
@@ -385,7 +406,8 @@ async function translateCanonicalGlobalBatch(input: Required<Pick<BatchTranslati
       sourceLocale: PHI_CANONICAL_SOURCE_LOCALE,
       format: input.format,
     });
-    await Promise.all(askable.map(async (entry, index) => {
+    const answered: Array<{ msg: string; hash: string; translation: string }> = [];
+    askable.forEach((entry, index) => {
       const value = fresh.translations[index] ?? entry.msg;
       /*
        * Stored whenever the provider answered, also where the answer reads like the source: "Dashboard"
@@ -394,14 +416,11 @@ async function translateCanonicalGlobalBatch(input: Required<Pick<BatchTranslati
        * same thing. A stand-in never gets here: it arrives as not `accepted`.
        */
       if (fresh.accepted[index]) {
-        // The translation itself is in hand; failing to cache it is not a reason to withhold it.
-        await withMessageIsolation(
-          () => upsertTranslation(input.locale, entry.msg, cacheContext, value, entry.hash),
-          { stage: "upsertTranslation", locale: input.locale, ctx: cacheContext, msg: entry.msg },
-        );
+        answered.push({ msg: entry.msg, hash: entry.hash, translation: value });
       }
       result.set(entry.msg, value);
-    }));
+    });
+    await storeGlobalTranslations(input.locale, cacheContext, answered);
   }
   return input.msgs.map((msg) => result.get(msg) ?? msg);
 }
@@ -528,18 +547,17 @@ async function translateExternalGlobalBatch(input: Required<Pick<BatchTranslatio
       sourceLocale: PHI_CANONICAL_SOURCE_LOCALE,
       format: input.format,
     });
-    await Promise.all(targetPending.map(async (entry, index) => {
+    const answered: Array<{ msg: string; hash: string; translation: string }> = [];
+    targetPending.forEach((entry, index) => {
       const value = fresh.translations[index] ?? entry.source;
       if (fresh.accepted[index]) {
-        await withMessageIsolation(
-          () => upsertTranslation(input.locale, entry.canonicalMsg, cacheContext, value, entry.hash),
-          { stage: "upsertTranslation", locale: input.locale, ctx: cacheContext, msg: entry.canonicalMsg },
-        );
+        answered.push({ msg: entry.canonicalMsg, hash: entry.hash, translation: value });
         resolved.set(entry.source, value);
       } else {
         resolved.set(entry.source, entry.source);
       }
-    }));
+    });
+    await storeGlobalTranslations(input.locale, cacheContext, answered);
   }
   return input.msgs.map((source) => resolved.get(source) ?? source);
 }

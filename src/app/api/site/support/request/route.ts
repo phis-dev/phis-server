@@ -5,6 +5,7 @@ import {
   createSupportTicket,
   getRequestableSupportTicketType,
   hasSupportEntryQueue,
+  SupportAdministrationError,
 } from "@/db/support";
 import { SupportAllowanceExhaustedError } from "@/db/support-allowance";
 import { normalizeMessageSourceLang, PhisThreadError } from "@/db/threads";
@@ -133,7 +134,8 @@ export async function POST(request: NextRequest) {
       assetIds: normalizePositiveIdArray(body.assetIds),
     });
   } catch (cause) {
-    if (cause instanceof PhisThreadError) {
+    // A requester without a membership of this Site, or a type retired since it was looked up.
+    if (cause instanceof PhisThreadError || cause instanceof SupportAdministrationError) {
       return NextResponse.json({ error: cause.message }, { status: 400 });
     }
     if (cause instanceof SupportAllowanceExhaustedError) {

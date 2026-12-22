@@ -13,6 +13,7 @@ import {
   insertSiteCdnFile,
   listSiteCdnFiles,
   markSiteCdnFileDeleted,
+  readOpenSiteCdnUpload,
   readSiteCdnFile,
   withdrawSiteCdnFile,
 } from "../db/site-cdn.mts";
@@ -25,6 +26,7 @@ import {
   type PhisCdnFileRow,
 } from "./cdn-core.ts";
 import { hashPhisCdnObject, phisCdnBucketOf, type PhisCdnTarget } from "./cdn-publish.mts";
+import { withPoolTransaction } from "./db-transaction.ts";
 
 /*
  * What happens to the catalogue after a file is in it, for `phis cdn` and the CDN page alike: withdraw,
@@ -51,22 +53,14 @@ export async function withdrawPhisCdnFile(pool: Pool, target: PhisCdnTarget, key
   if (options.remove && (row.flags & PhisCdnFileFlags.Deleted) === 0) {
     // The bytes first, from the bucket that holds them: a file is never marked deleted while its bytes are still served.
     if (!isPhisCdnFileLinked(row)) await phisCdnBucketOf(target, row.flags).storage.deleteObject(key);
-    const client = await pool.connect();
-    try {
-      await client.query("BEGIN");
+    deleted = await withPoolTransaction(pool, async (client) => {
       const marked = await markSiteCdnFileDeleted(client, target.siteId, key);
       if (marked && marked.storedBytes > 0) {
         const spaceId = await readSiteMediaSpaceIdWithDb(client, target.siteId);
         if (spaceId !== null) await changeMediaSpaceUsedBytesWithDb(client, { spaceId, delta: -marked.storedBytes });
       }
-      await client.query("COMMIT");
-      deleted = marked !== null;
-    } catch (error) {
-      await client.query("ROLLBACK").catch(() => {});
-      throw error;
-    } finally {
-      client.release();
-    }
+      return marked !== null;
+    });
   }
   const after = (await readSiteCdnFile(pool, target.siteId, key, { includeWithdrawn: true }))!;
   return {
@@ -75,6 +69,9 @@ export async function withdrawPhisCdnFile(pool: Pool, target: PhisCdnTarget, key
     deleted,
   };
 }
+
+/** An object of an open upload is not yet compared and recorded; its upload does both. */
+const OPEN_UPLOAD_REASON = "an upload of the key is open";
 
 /** Why an object in the bucket cannot be adopted, or its content type where it can. */
 function readAdoptable(storageKey: string, storedType: string | null | undefined) {
@@ -157,7 +154,9 @@ async function checkOneBucket(pool: Pool, target: PhisCdnTarget, side: "public" 
       unrecorded.push({ key: object.storageKey, sizeBytes: object.byteSize, flags: 0, reason: "the key is recorded as a link" });
       continue;
     }
-    const { reason } = readAdoptable(object.storageKey, object.contentType);
+    const reason = await readOpenSiteCdnUpload(pool, target.siteId, object.storageKey)
+      ? OPEN_UPLOAD_REASON
+      : readAdoptable(object.storageKey, object.contentType).reason;
     unrecorded.push({
       key: object.storageKey,
       sizeBytes: object.byteSize,
@@ -193,6 +192,10 @@ export async function adoptPhisCdnObjects(pool: Pool, target: PhisCdnTarget, key
       refused.push({ key, reason: "the key is in the catalogue already" });
       continue;
     }
+    if (await readOpenSiteCdnUpload(pool, target.siteId, key)) {
+      refused.push({ key, reason: OPEN_UPLOAD_REASON });
+      continue;
+    }
     const head = await target.storage.headObject(key);
     if (!head) {
       refused.push({ key, reason: "no object lies at the key" });
@@ -208,10 +211,8 @@ export async function adoptPhisCdnObjects(pool: Pool, target: PhisCdnTarget, key
       refused.push({ key, reason: "the object could not be read whole" });
       continue;
     }
-    const client = await pool.connect();
-    try {
-      await client.query("BEGIN");
-      const recorded = await insertSiteCdnFile(client, {
+    const recorded = await withPoolTransaction(pool, async (client) => {
+      const inserted = await insertSiteCdnFile(client, {
         siteId: target.siteId,
         key: parts.key,
         name: parts.name,
@@ -223,19 +224,14 @@ export async function adoptPhisCdnObjects(pool: Pool, target: PhisCdnTarget, key
         flags: 0,
         origin: { origin: PhisCdnFileOrigin.Cli, addonId: null, actorUserId: null, sourceUrl: null },
       });
-      if (recorded) {
+      if (inserted) {
         const spaceId = await readSiteMediaSpaceIdWithDb(client, target.siteId);
         if (spaceId !== null) await changeMediaSpaceUsedBytesWithDb(client, { spaceId, delta: head.byteSize });
       }
-      await client.query("COMMIT");
-      if (recorded) adopted.push(key);
-      else refused.push({ key, reason: "the key was recorded at the same time" });
-    } catch (error) {
-      await client.query("ROLLBACK").catch(() => {});
-      throw error;
-    } finally {
-      client.release();
-    }
+      return inserted;
+    });
+    if (recorded) adopted.push(key);
+    else refused.push({ key, reason: "the key was recorded at the same time" });
   }
   return { adopted, refused };
 }

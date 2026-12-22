@@ -11,6 +11,8 @@ const mocks = vi.hoisted(() => ({
   createPending: vi.fn(),
   confirmPending: vi.fn(),
   verifyRegistration: vi.fn(),
+  revokePending: vi.fn(),
+  methods: [] as Array<{ methodKey: string; stage: string; enabled: boolean }>,
 }));
 
 vi.mock("@/lib/config", () => ({ getPhisConfigSync: () => ({}) }));
@@ -26,10 +28,7 @@ vi.mock("@/lib/log", () => ({ logRuntimeEvent: vi.fn() }));
 vi.mock("@/db/site-auth", () => ({
   readSiteAuthSettings: async () => ({
     policy: null,
-    methods: [
-      { methodKey: "totp", stage: "second-factor", enabled: true },
-      { methodKey: "passkey", stage: "second-factor", enabled: true },
-    ],
+    methods: mocks.methods,
   }),
   getSiteAuthPolicy: vi.fn(),
   pickSiteAuthMethod: (
@@ -38,7 +37,10 @@ vi.mock("@/db/site-auth", () => ({
     stage: string,
   ) => methods.find((method) => method.methodKey === methodKey && method.stage === stage) ?? null,
 }));
-vi.mock("@/db/user-sessions", () => ({ getSessionFromRequest: mocks.session }));
+vi.mock("@/db/user-sessions", () => ({
+  getSessionFromRequest: mocks.session,
+  revokeOtherPendingUserSessionsForSite: mocks.revokePending,
+}));
 vi.mock("@/db/user-accounts", () => ({ getUserAccountById: async () => ({ emailNormalized: "a@example.test" }) }));
 vi.mock("@/db/user-auth-factors", () => ({
   listConfirmedSecondFactorMethodKeys: mocks.enrolled,
@@ -73,11 +75,45 @@ const session = (authState: number, id = "session") => ({ id, userId: 42, siteId
 beforeEach(() => {
   vi.clearAllMocks();
   resetRateLimitsForTest();
+  mocks.methods.splice(0, mocks.methods.length,
+    { methodKey: "totp", stage: "second-factor", enabled: true },
+    { methodKey: "passkey", stage: "second-factor", enabled: true },
+  );
   mocks.enrolled.mockResolvedValue([]);
   mocks.verifyTotp.mockResolvedValue(false);
   mocks.createPending.mockResolvedValue({ id: "factor", manualKey: "KEY" });
   mocks.confirmPending.mockResolvedValue({ factorId: "factor", recoveryCodes: [] });
   mocks.verifyRegistration.mockResolvedValue({ passkey: { id: "passkey" }, recoveryCodes: null });
+});
+
+describe("TOTP switched off", () => {
+  const off = () => mocks.methods.splice(0, 1);
+
+  it("takes no TOTP code", async () => {
+    off();
+    mocks.enrolled.mockResolvedValue(["totp"]);
+    mocks.session.mockResolvedValue(session(PHI_AUTH_SESSION_STATES.factorChallengeRequired));
+    expect((await verify(request())).status).toBe(403);
+    expect(mocks.verifyTotp).not.toHaveBeenCalled();
+  });
+
+  it("enrolls none from a waiting sign-in", async () => {
+    off();
+    mocks.session.mockResolvedValue(session(PHI_AUTH_SESSION_STATES.factorEnrollmentRequired));
+    expect((await enrollTotp(request())).status).toBe(403);
+    expect(mocks.createPending).not.toHaveBeenCalled();
+  });
+});
+
+describe("a confirmed factor", () => {
+  it.each([["totp/confirm", confirmTotp], ["passkeys/register/verify", registerPasskey]] as const)(
+    "%s ends the other waiting sign-ins of the account",
+    async (_name, route) => {
+      mocks.session.mockResolvedValue(session(PHI_AUTH_SESSION_STATES.complete));
+      await route(request());
+      expect(mocks.revokePending).toHaveBeenCalledWith({ userId: 42, siteId: 7, exceptSessionId: "session" });
+    },
+  );
 });
 
 describe("second-factor attempts", () => {

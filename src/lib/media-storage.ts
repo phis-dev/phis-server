@@ -1,7 +1,7 @@
 import "server-only";
 
 import { createHash, randomUUID } from "node:crypto";
-import { chmod, copyFile, mkdir, open, readFile, readdir, rm, stat, writeFile } from "node:fs/promises";
+import { chmod, copyFile, mkdir, open, readFile, readdir, rename, rm, stat, writeFile } from "node:fs/promises";
 import type { FileHandle } from "node:fs/promises";
 import path from "node:path";
 import { Readable, Transform } from "node:stream";
@@ -230,6 +230,9 @@ async function makeLocalMediaDirectory(directory: string) {
   }
 }
 
+/** The end of the name a Local object is written under before it takes its key; no key is listed under it. */
+const PHI_LOCAL_MEDIA_WRITING_SUFFIX = ".writing";
+
 /** A Local object's file or its metadata, 0640 whatever the umask or the mode of the file copied. */
 async function closeLocalMediaFile(file: string) {
   await chmod(file, PHI_MEDIA_FILE_MODE);
@@ -267,8 +270,13 @@ export class PhisLocalMediaStorageAdapter implements PhisMediaStorageAdapter {
 
     await makeLocalMediaDirectory(path.dirname(filePath));
 
+    // Written beside the key and renamed onto it: a reader of an object written over gets the old bytes
+    // or the new ones, never a truncated file.
+    const writing = `.${randomUUID()}${PHI_LOCAL_MEDIA_WRITING_SUFFIX}`;
+    const tempPath = `${filePath}${writing}`;
+    const tempMetaPath = `${metaPath}${writing}`;
     const fileStream = await import("node:fs").then(({ createWriteStream }) =>
-      createWriteStream(filePath, { flags: "w", mode: PHI_MEDIA_FILE_MODE }),
+      createWriteStream(tempPath, { flags: "w", mode: PHI_MEDIA_FILE_MODE }),
     );
 
     const hashingTransform = new Transform({
@@ -285,16 +293,16 @@ export class PhisLocalMediaStorageAdapter implements PhisMediaStorageAdapter {
       // the sweep would later find and what the catch below is here to prevent.
       await pipeline(readable, hashingTransform, fileStream, signal ? { signal } : {});
     } catch (error) {
-      await rm(filePath, { force: true }).catch(() => {});
-      await rm(metaPath, { force: true }).catch(() => {});
+      await rm(tempPath, { force: true }).catch(() => {});
       throw error;
     }
-    // An object written over keeps the mode of the file it replaced; `mode` above applies to a new one only.
-    await closeLocalMediaFile(filePath);
+    // `mode` above is cut by the umask.
+    await closeLocalMediaFile(tempPath);
+    await rename(tempPath, filePath);
 
     const etag = hash.digest("hex");
     await writeFile(
-      metaPath,
+      tempMetaPath,
       JSON.stringify(
         {
           contentType,
@@ -308,7 +316,8 @@ export class PhisLocalMediaStorageAdapter implements PhisMediaStorageAdapter {
       ),
       { encoding: "utf-8", mode: PHI_MEDIA_FILE_MODE },
     );
-    await closeLocalMediaFile(metaPath);
+    await closeLocalMediaFile(tempMetaPath);
+    await rename(tempMetaPath, metaPath);
 
     return {
       storageKey: normalizedStorageKey,
@@ -544,7 +553,7 @@ export class PhisLocalMediaStorageAdapter implements PhisMediaStorageAdapter {
           continue;
         }
 
-        if (!entry.isFile() || entry.name.endsWith(".meta.json")) {
+        if (!entry.isFile() || entry.name.endsWith(".meta.json") || entry.name.endsWith(PHI_LOCAL_MEDIA_WRITING_SUFFIX)) {
           continue;
         }
 

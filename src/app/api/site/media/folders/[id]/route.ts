@@ -12,6 +12,7 @@ import { clearSiteConfigCache } from "@/db/site-config";
 import {
   readRequestedMediaSpaceId,
   requireMediaManagementSiteContext,
+  requireMediaSpaceReadContext,
 } from "@/lib/guards/site-media-api";
 import { logRuntimeEvent, normalizeLogThrowable } from "@/lib/log";
 import { resolveAuthorizedMediaSpace } from "@/db/media-spaces";
@@ -20,33 +21,52 @@ import { collectInstalledModuleMediaFolderReferences } from "@/lib/site-module-m
 import {
   normalizeNonNegativeInteger,
   normalizeString,
-  parsePositiveInt,
   parseStrictPositiveInt,
   requireJsonObjectBody,
 } from "@/lib/helpers/request";
 
 export const dynamic = "force-dynamic";
 
+/** The Folder a write names, in the Space the actor may write into, or the refusal to answer with. */
+async function loadMediaFolderForWrite(
+  request: NextRequest,
+  actor: { siteId: number; siteWide: boolean; userId: number },
+  folderId: number,
+) {
+  const resolution = await resolveAuthorizedMediaSpace({
+    ...actor,
+    // A write is what brings a Group Space into existence.
+    intent: "write",
+    requestedSpaceId: readRequestedMediaSpaceId(request),
+  });
+  if (!resolution.ok) return { response: nextMediaSpaceError(resolution.reason) };
+  const folder = await getMediaFolderBySiteAndId(actor.siteId, resolution.space.id, folderId);
+  if (!folder) {
+    return { response: NextResponse.json({ error: "Media Folder not found." }, { status: 404 }) };
+  }
+  return { response: null, space: resolution.space, folder };
+}
 
 export async function GET(
   request: NextRequest,
   { params }: { params: Promise<{ id: string }> | { id: string } },
 ) {
   let siteKey: string | null = null;
-  const { site, session, siteWide, error } = await requireMediaManagementSiteContext(request);
-  if (error) {
-    return error;
+  const context = await requireMediaSpaceReadContext(request);
+  if (context.error) {
+    return context.error;
   }
+  const { site, session, siteWide } = context;
   siteKey = site.key;
 
   try {
     const resolvedParams = await Promise.resolve(params);
-    const folderId = parsePositiveInt(resolvedParams.id);
+    const folderId = parseStrictPositiveInt(resolvedParams.id);
     if (!folderId) {
       return NextResponse.json({ error: "Missing Folder id." }, { status: 400 });
     }
 
-    const resolution = await resolveAuthorizedMediaSpace({
+    const resolution = context.resolution ?? await resolveAuthorizedMediaSpace({
       siteId: site.id,
       siteWide,
       userId: session!.userId,
@@ -90,7 +110,7 @@ export async function PATCH(
 
   try {
     const resolvedParams = await Promise.resolve(params);
-    const folderId = parsePositiveInt(resolvedParams.id);
+    const folderId = parseStrictPositiveInt(resolvedParams.id);
     if (!folderId) {
       return NextResponse.json({ error: "Missing Folder id." }, { status: 400 });
     }
@@ -123,20 +143,9 @@ export async function PATCH(
       return NextResponse.json({ error: "Invalid flags value." }, { status: 400 });
     }
 
-    const resolution = await resolveAuthorizedMediaSpace({
-      // A write is what brings a Group Space into existence.
-      intent: "write",
-      siteId: site.id,
-      siteWide,
-      userId: session!.userId,
-      requestedSpaceId: readRequestedMediaSpaceId(request),
-    });
-    if (!resolution.ok) return nextMediaSpaceError(resolution.reason);
-    const { space } = resolution;
-    const folder = await getMediaFolderBySiteAndId(site.id, space.id, folderId);
-    if (!folder) {
-      return NextResponse.json({ error: "Media Folder not found." }, { status: 404 });
-    }
+    const loaded = await loadMediaFolderForWrite(request, { siteId: site.id, siteWide, userId: session!.userId }, folderId);
+    if (loaded.response) return loaded.response;
+    const { space, folder } = loaded;
 
     /*
      * A locked Folder takes one change: its flags, which is how it is unlocked again. A Folder also
@@ -202,25 +211,14 @@ export async function DELETE(
 
   try {
     const resolvedParams = await Promise.resolve(params);
-    const folderId = parsePositiveInt(resolvedParams.id);
+    const folderId = parseStrictPositiveInt(resolvedParams.id);
     if (!folderId) {
       return NextResponse.json({ error: "Missing Folder id." }, { status: 400 });
     }
 
-    const resolution = await resolveAuthorizedMediaSpace({
-      // A write is what brings a Group Space into existence.
-      intent: "write",
-      siteId: site.id,
-      siteWide,
-      userId: session!.userId,
-      requestedSpaceId: readRequestedMediaSpaceId(request),
-    });
-    if (!resolution.ok) return nextMediaSpaceError(resolution.reason);
-    const { space } = resolution;
-    const folder = await getMediaFolderBySiteAndId(site.id, space.id, folderId);
-    if (!folder) {
-      return NextResponse.json({ error: "Media Folder not found." }, { status: 404 });
-    }
+    const loaded = await loadMediaFolderForWrite(request, { siteId: site.id, siteWide, userId: session!.userId }, folderId);
+    if (loaded.response) return loaded.response;
+    const { space, folder } = loaded;
 
     // Deleting a Folder deletes its branch, and takes it out of its parent.
     if (

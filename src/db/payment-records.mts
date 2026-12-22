@@ -2,6 +2,7 @@ import { randomUUID } from "node:crypto";
 import type { PoolClient } from "pg";
 import type { PhisPaymentSettlement } from "@phis/contracts/payments";
 import type { PhisStoredPayment } from "../lib/payments/types.ts";
+import { phisUuidParam } from "./uuid-param.mts";
 
 type Db = Pick<PoolClient, "query">;
 
@@ -68,7 +69,7 @@ export async function claimDuePhisPaymentRecordTasks(db: Db, limit: number, leas
 /** The state of one task of a fact; `null` where none was written (the fact owes no such task). */
 export async function readPhisPaymentRecordTaskState(db: Db, paymentId: string, refundId: string | null, kind: PhisPaymentRecordKind) {
   const { rows } = await db.query<{ state: "pending" | "done" | "failed" }>(`SELECT state FROM phis.payment_record_tasks
-    WHERE payment_id::text = $1 AND refund_id IS NOT DISTINCT FROM $2::uuid AND kind = $3`, [paymentId, refundId, kind]);
+    WHERE payment_id = $1::uuid AND refund_id IS NOT DISTINCT FROM $2::uuid AND kind = $3`, [phisUuidParam(paymentId), refundId, kind]);
   return rows[0]?.state ?? null;
 }
 
@@ -121,8 +122,8 @@ export async function finishPhisPaymentRecordTask(db: Db, task: Pick<PhisPayment
 export async function retryPhisPaymentRecordTasks(db: Db, siteId: number, paymentId: string, kind: PhisPaymentRecordKind, refundId?: string | null): Promise<number> {
   const { rowCount } = await db.query(`UPDATE phis.payment_record_tasks SET state = 'pending', attempts = 0, next_attempt_at = NOW(), created_at = NOW(),
       last_error = NULL, updated_at = NOW()
-    WHERE site_id = $1 AND payment_id::text = $2 AND kind = $3 AND state = 'failed' AND ($4::boolean IS FALSE OR refund_id IS NOT DISTINCT FROM $5::uuid)`,
-  [siteId, paymentId, kind, refundId !== undefined, refundId ?? null]);
+    WHERE site_id = $1 AND payment_id = $2::uuid AND kind = $3 AND state = 'failed' AND ($4::boolean IS FALSE OR refund_id IS NOT DISTINCT FROM $5::uuid)`,
+  [siteId, phisUuidParam(paymentId), kind, refundId !== undefined, refundId ?? null]);
   return rowCount ?? 0;
 }
 
@@ -149,7 +150,7 @@ export async function listPhisPaymentSettlements(db: Db, siteId: number, payment
   const { rows } = await db.query<SettlementRow>(`SELECT id::text, payment_id::text, refund_id::text, provider_reference, gross_currency,
       gross_minor::text, settled_currency, settled_minor::text, fee_minor::text, withheld_tax_minor::text, net_minor::text, exchange_rate::text,
       available_at, booked_at, recorded_at
-    FROM phis.payment_settlements WHERE site_id = $1 AND payment_id::text = $2 ORDER BY booked_at, recorded_at, id LIMIT 500`, [siteId, paymentId]);
+    FROM phis.payment_settlements WHERE site_id = $1 AND payment_id = $2::uuid ORDER BY booked_at, recorded_at, id LIMIT 500`, [siteId, phisUuidParam(paymentId)]);
   return rows.map(settlementFromRow);
 }
 
@@ -177,6 +178,6 @@ export async function insertPhisPaymentSettlements(db: Db, input: {
 
 /** Which of the payment's capture (`null`) and refunds have at least one settlement recorded. */
 export async function listSettledPhisPaymentParts(db: Db, paymentId: string): Promise<(string | null)[]> {
-  const { rows } = await db.query<{ refund_id: string | null }>(`SELECT DISTINCT refund_id::text FROM phis.payment_settlements WHERE payment_id::text = $1`, [paymentId]);
+  const { rows } = await db.query<{ refund_id: string | null }>(`SELECT DISTINCT refund_id::text FROM phis.payment_settlements WHERE payment_id = $1::uuid`, [phisUuidParam(paymentId)]);
   return rows.map(row => row.refund_id);
 }

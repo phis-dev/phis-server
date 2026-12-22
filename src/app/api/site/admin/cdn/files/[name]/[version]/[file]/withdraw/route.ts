@@ -5,7 +5,7 @@ import type { PhisCdnAdminWithdrawResultV1 } from "@phis/contracts/addon";
 import { logPhisCdnAdminEvent, readPhisCdnRouteKey, requirePhisCdnAdmin } from "@/lib/cdn-admin-route";
 import { PhisCdnUnknownFileError, withdrawPhisCdnFile } from "@/lib/cdn-catalogue.mts";
 import { presentPhisCdnAdminFile } from "@/lib/cdn-core";
-import { nextCdnError } from "@/lib/cdn-server";
+import { nextCdnError, respondToPhisCdnError } from "@/lib/cdn-server";
 import { getPool } from "@/lib/db";
 
 export const dynamic = "force-dynamic";
@@ -28,6 +28,8 @@ export async function POST(request: NextRequest, { params }: { params: Promise<{
     } satisfies PhisCdnAdminWithdrawResultV1);
   } catch (error) {
     if (error instanceof PhisCdnUnknownFileError) return nextCdnError("unknown_file", error.message, 404);
+    const response = respondToPhisCdnError(error);
+    if (response) return response;
     throw error;
   }
 }

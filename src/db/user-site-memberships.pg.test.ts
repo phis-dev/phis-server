@@ -5,7 +5,10 @@ import {
   getPhiUserModuleState,
   getPhiUserModuleStateKey,
   setPhiUserModuleStateKey,
+  upsertUserSiteMembership,
+  userHoldsCoreRoleOnAnySite,
 } from "@/db/user-site-memberships";
+import { PhiBaseRole } from "@/lib/constants/phi-base-roles";
 import {
   closePhiTestPool,
   createPhiTestSite,
@@ -40,6 +43,13 @@ describe("user module state", () => {
   afterAll(async () => {
     await dropPhiTestSites();
     await closePhiTestPool();
+  });
+
+  it("answers an Admin role held on any Site, and none otherwise", async () => {
+    const person = await createPhiTestUser(site);
+    expect(await userHoldsCoreRoleOnAnySite(person, PhiBaseRole.Admin)).toBe(false);
+    await upsertUserSiteMembership({ userId: person, siteId: site.id, coreRoleFlags: PhiBaseRole.Admin });
+    expect(await userHoldsCoreRoleOnAnySite(person, PhiBaseRole.Admin)).toBe(true);
   });
 
   it("starts empty and answers null without a membership", async () => {

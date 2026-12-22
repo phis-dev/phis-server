@@ -1,8 +1,6 @@
 import "server-only";
 import { PhisAddonInstallationFlag } from "@phis/contracts/addon";
 
-import { randomUUID } from "node:crypto";
-
 import type { PhisAddonBuildEntry, PhisAddonJobContext } from "./contract.ts";
 import { buildPhisAddonCapabilities } from "./capabilities.ts";
 import { isPhisAddonCapabilityDeliverable } from "./core-capabilities.ts";
@@ -73,9 +71,10 @@ export async function runPhisAddonJob(input: {
   jobId: string;
   site: PhisAddonJobContext["site"];
   signal?: AbortSignal;
+  /** The id of the run's ledger row, which `phis addon jobs` and the logs name it by. */
+  runId: string;
 }): Promise<PhisAddonJobOutcome> {
-  const { addonId, jobId, site } = input;
-  const runId = randomUUID();
+  const { addonId, jobId, site, runId } = input;
   const entry = requirePhisAddonServableEntry(addonId, (message) => new PhisAddonJobError(message));
 
   const descriptor = entry.manifest.jobs.find((job) => job.id === jobId);

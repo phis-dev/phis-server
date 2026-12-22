@@ -90,7 +90,7 @@ export async function readPhisUserDescriptions(input: {
        SELECT email.email_normalized
        FROM phis.user_emails email
        WHERE $4::boolean AND email.user_id = m.user_id
-       ORDER BY (email.flags & 1) DESC, email.verified_at ASC, email.id ASC
+       ORDER BY (email.flags & 1) DESC, email.verified_at DESC, email.id ASC
        LIMIT 1
      ) e ON TRUE
      ORDER BY ask.ord`,

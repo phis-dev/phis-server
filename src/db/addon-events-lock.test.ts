@@ -21,3 +21,19 @@ describe("the event delivery lock", () => {
     await expect(withPhisAddonEventDeliveryLock("@unit/lock", 5, body)).resolves.toBe("ran");
   });
 });
+
+describe("a handler Core stopped waiting for", () => {
+  it("keeps its lock until it settles, without keeping the caller", async () => {
+    const release = vi.fn();
+    mocks.connect.mockImplementation(async () => ({ query: async () => ({ rows: [{ locked: true }] }), release }));
+    let settle!: () => void;
+    const running = new Promise<void>((resolve) => { settle = resolve; });
+    await expect(withPhisAddonEventDeliveryLock("@unit/lock", 1, async (holdUntil) => {
+      holdUntil(running);
+      return "failed";
+    })).resolves.toBe("failed");
+    expect(release).not.toHaveBeenCalled();
+    settle();
+    await vi.waitFor(() => expect(release).toHaveBeenCalledOnce());
+  });
+});

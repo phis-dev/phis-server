@@ -92,7 +92,7 @@ export async function ensureSiteMediaImportFolder(
         parentId = existing;
       } else {
         // As an upload and a hand-made sub-folder: nothing is created in a locked Folder.
-        if (parentId !== null && await hasLockedMediaFolder(site.id, space.id, [parentId])) {
+        if (parentId !== null && await hasLockedMediaFolder(site.id, space.id, [parentId], db)) {
           return refuse("media_folder_locked", `The Media Folder "${path.join("/")}" is locked; "${name}" cannot be made in it.`);
         }
         parentId = await insertMediaFolder(db, { siteId: site.id, spaceId: space.id, parentId, name });
@@ -100,7 +100,7 @@ export async function ensureSiteMediaImportFolder(
       }
       path.push(name);
     }
-    if (created.length === 0 && await hasLockedMediaFolder(site.id, space.id, [parentId])) {
+    if (created.length === 0 && await hasLockedMediaFolder(site.id, space.id, [parentId], db)) {
       return refuse("media_folder_locked", "The Media Folder is locked.");
     }
     return { status: "ready", folderId: parentId!, path, created };
@@ -243,14 +243,14 @@ export async function importSiteMediaFile(site: Site, input: SiteMediaImportFile
       written,
     });
     const outcome = await withMediaSourceImportLock({ spaceId: space.id, checksum: object.sha256 }, async (db): Promise<PhisMediaImportFileOutcome> => {
-      const existing = await getMediaAssetBySiteAndChecksum(site.id, space.id, { algorithm: "sha256", value: object.sha256 });
+      const existing = await getMediaAssetBySiteAndChecksum(site.id, space.id, { algorithm: "sha256", value: object.sha256 }, db);
       if (existing && existing.lifecycleStatus === PhiMediaLifecycleStatus.Ready) return existingAnswer(existing);
       // The Folder may have gone or been locked while the body arrived.
       if (input.folderId !== null) {
         if (!await siteSpaceHoldsFolder(db, site.id, space.id, input.folderId)) {
           return refuse("folder_not_found", `Folder ${input.folderId} is not in the Site Space of ${site.key}.`);
         }
-        if (await hasLockedMediaFolder(site.id, space.id, [input.folderId])) {
+        if (await hasLockedMediaFolder(site.id, space.id, [input.folderId], db)) {
           return refuse("media_folder_locked", "The Media Folder is locked.");
         }
       }

@@ -109,6 +109,10 @@ describe("TOTP codes against PostgreSQL", () => {
     expect(await confirmPendingTotpFactor({
       factorId: id, userId: enrolled, siteId: site.id, code: createTotpCode(enrolledSecret),
     })).not.toBeNull();
+    // The confirming code is spent: it cannot answer a challenge too.
+    expect(await verifyConfirmedTotpFactor({
+      userId: enrolled, siteId: site.id, code: createTotpCode(enrolledSecret),
+    })).toBe(false);
     expect(await verifyConfirmedTotpFactor({
       userId: enrolled, siteId: site.id, code: createTotpCode(enrolledSecret, Date.now() + 30_000),
     })).toBe(true);

@@ -9,6 +9,7 @@ import { updateUserAccountPasswordHash } from "@/db/user-accounts";
 import { PhiUserAccountFlag } from "@/lib/constants/user-account-flags";
 import { hashPassword } from "@/lib/password";
 import { requireCsrfCheckedSite } from "@/lib/site-auth/authenticated-site-user";
+import { PHI_PASSWORD_MIN_LENGTH } from "@/lib/site-auth/contracts";
 import {
   isSitePasswordMethodEnabled,
   PASSWORD_METHOD_DISABLED_RESPONSE,
@@ -51,7 +52,7 @@ export async function POST(request: NextRequest) {
     return NextResponse.json({ error: "Missing password fields." }, { status: 400 });
   }
 
-  if (password.length < 10) {
+  if (password.length < PHI_PASSWORD_MIN_LENGTH) {
     return NextResponse.json({ error: "Password is too short." }, { status: 400 });
   }
 

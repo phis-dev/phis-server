@@ -106,3 +106,26 @@ describe("HEAD on an Add-on's routes and hooks", () => {
     expect(state.seen).toEqual([]);
   });
 });
+
+describe("a body without a declared length", () => {
+  it("is refused as soon as it passes the limit, without being read to its end", async () => {
+    let pulled = 0;
+    const body = new ReadableStream<Uint8Array>({
+      pull(controller) {
+        pulled += 1;
+        if (pulled > 16) controller.close();
+        else controller.enqueue(new Uint8Array(512 * 1024));
+      },
+    });
+    const response = await dispatchPhisAddonRequest(
+      new NextRequest(
+        "http://localhost/api/v1/addons/acme/files/upload",
+        { method: "POST", headers, body, duplex: "half" } as ConstructorParameters<typeof NextRequest>[1],
+      ),
+      "api",
+      params(["upload"]),
+    );
+    expect(response.status).toBe(413);
+    expect(pulled).toBeLessThan(6);
+  });
+});

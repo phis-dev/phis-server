@@ -10,7 +10,7 @@ import {
 import { readEntryKind, type EntryRouteContext } from "@/lib/site-content-entry-route";
 import { readSiteContentCategoryBody } from "@/lib/site-content-category-body";
 import { requireSiteAuthorApiContext, requireSitePublisherApiContext } from "@/lib/guards/site-admin-api";
-import { normalizeNullableInteger, parsePositiveIntWithFallback, readRequestBody } from "@/lib/helpers/request";
+import { normalizeNullableInteger, readRequestBody, parseStrictPositiveInt } from "@/lib/helpers/request";
 import { logRuntimeEvent } from "@/lib/log";
 
 export const dynamic = "force-dynamic";
@@ -104,7 +104,7 @@ export async function DELETE(request: NextRequest, { params }: EntryRouteContext
   if ("error" in route) {
     return route.error;
   }
-  const id = parsePositiveIntWithFallback(request.nextUrl.searchParams.get("id"), 0);
+  const id = parseStrictPositiveInt(request.nextUrl.searchParams.get("id")) ?? 0;
   if (id <= 0) {
     return NextResponse.json({ error: "A valid category id is required." }, { status: 400 });
   }

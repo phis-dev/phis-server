@@ -17,6 +17,7 @@ import { resolveEffectivePhiViewerRoleClaims } from "@/lib/effective-authorizati
 import { resolveEffectivePhiViewerGroupClaims } from "@/db/site-groups";
 import {
   phiEffectiveCoreRoleFlagsSql,
+  phiSiteStaffCandidateIdsSql,
   readPhiLadderStandingRows,
   readPhiTeamCoreRoleFlags,
   type PhiLadderStandingRow,
@@ -93,6 +94,19 @@ export async function getUserSiteMembership(userId: number, siteId: number, db?:
     return null;
   }
   return mapMembership(row, await readRoleClaims(pool, userId, siteId));
+}
+
+/** Whether the account holds one of the Core role flags on any Site, by its own claim or through a Team. */
+export async function userHoldsCoreRoleOnAnySite(userId: number, roleFlags: number, db?: Pick<PoolClient, "query">) {
+  const { rows } = await (db ?? getPool()).query<{ held: boolean }>(
+    `SELECT EXISTS (
+       SELECT 1 FROM phis.user_site_memberships AS membership
+       WHERE membership.user_id = $1
+         AND (${phiEffectiveCoreRoleFlagsSql("membership.site_id", "membership.user_id")} & $2::int) <> 0
+     ) AS held`,
+    [userId, roleFlags],
+  );
+  return rows[0]?.held === true;
 }
 
 export async function getEffectiveUserSiteAuthorization(userId: number, siteId: number, db?: Pick<PoolClient, "query">) {
@@ -416,6 +430,7 @@ export async function listPhiSiteUserIdsWithCoreRoles(siteId: number, roleFlags:
     `SELECT membership.user_id
      FROM phis.user_site_memberships membership
      WHERE membership.site_id = $1
+       AND membership.user_id IN (${phiSiteStaffCandidateIdsSql("$1")})
        AND (${phiEffectiveCoreRoleFlagsSql("membership.site_id", "membership.user_id")} & $2) <> 0
        AND (membership.user_site_flags & $3) = 0
      ORDER BY membership.user_id`,

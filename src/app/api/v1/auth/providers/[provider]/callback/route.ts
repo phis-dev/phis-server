@@ -8,21 +8,12 @@ import {
   AUTH_FLOW_COOKIE_NAME,
   clearAuthAppleNameCookie,
   clearAuthFlowCookie,
-  createCsrfToken,
   setAuthAppleNameCookie,
   setAuthLinkCookie,
-  clearAreaCookie,
   readRequestIp,
   readRequestUserAgent,
   resolveSignedInLocale,
-  setAreaCookie,
-  setCsrfCookie,
-  setLocaleCookie,
-  setDeviceCookie,
-  setSessionCookie,
-  setThemeModeCookie,
 } from "@/lib/auth";
-import { resolveUserThemeModeName } from "@/lib/user-flags";
 import { guardApiV1 } from "@/lib/api-v1-guard";
 import { logRuntimeEvent } from "@/lib/log";
 import { normalizeProviderKey } from "@/lib/site-auth/contracts";
@@ -35,6 +26,7 @@ import { parseAppleUserParameter } from "@/lib/site-auth/external-profile";
 import { resolveExternalLogin } from "@/lib/site-auth/external-login";
 import { createExternalIdentityLinkChallenge } from "@/lib/site-auth/identity-link-flow";
 import { completeProviderAuthentication } from "@/lib/site-auth/provider-flow";
+import { setSignInCookies } from "@/lib/site-auth/sign-in-cookies";
 import { requireSiteFromExplicitKeyRequest } from "@/lib/site-context";
 import { resolvePhiUserArea } from "@/lib/user-area";
 
@@ -191,12 +183,18 @@ export async function GET(request: NextRequest, context: Context) {
       nextPath: completed.nextPath,
       ipAddress: readRequestIp(request),
       userAgent: readRequestUserAgent(request),
+      settings: resolution.settings,
     });
     const complete = session.authState === PHI_AUTH_SESSION_STATES.complete;
     if (complete) {
       await recordUserSiteLogin(resolution.userId, siteContext.site.id);
     }
-    const area = resolvePhiUserArea({ authenticated: true, roleClaims: authorization.roleClaims });
+    const user = await getUserAccountById(resolution.userId);
+    const area = resolvePhiUserArea({
+      authenticated: true,
+      roleClaims: authorization.roleClaims,
+      accountFlags: user?.flags,
+    });
     const destination = complete
       ? new URL(completed.nextPath, runtime.publicUrl)
       : new URL("/login", runtime.publicUrl);
@@ -209,23 +207,12 @@ export async function GET(request: NextRequest, context: Context) {
     // Redeemed: the flow this browser started is over, whichever way it ended.
     clearAuthFlowCookie(response);
     clearAuthAppleNameCookie(response);
-    const csrfToken = createCsrfToken();
-    const user = await getUserAccountById(resolution.userId);
     const locale = resolveSignedInLocale(request, {
       user,
       defaultLocale: runtime.defaultLocale,
       availableLocales: runtime.availableLocales.map((option) => option.code),
     });
-    setSessionCookie(response, session.id, session.secret, session.expiresAt);
-    setDeviceCookie(response, session.deviceId);
-    setCsrfCookie(response, csrfToken);
-    if (complete) {
-      setAreaCookie(response, area, session.expiresAt);
-    } else {
-      clearAreaCookie(response);
-    }
-    setLocaleCookie(response, locale, session.expiresAt);
-    setThemeModeCookie(response, resolveUserThemeModeName(user?.flags), session.expiresAt);
+    setSignInCookies(response, { session, complete, area, locale, accountFlags: user?.flags });
     // Names and the picture are read once, when the account is created through this sign-in -- never at a
     // later one, so a field the person cleared does not come back. After the response is on its way: a
     // failure there is logged and never reaches the person signing in.

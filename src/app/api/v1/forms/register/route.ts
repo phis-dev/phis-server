@@ -14,14 +14,15 @@ import { getFormGuardSecret, getFormTimingWindow, getSiteMailConfig } from "@/li
 import { logFormAbuse } from "@/lib/form-abuse-log";
 import { verifyFormGuard } from "@/lib/form-guard";
 import { verifyPasswordHash } from "@/lib/password";
-import { checkAuthAttemptLimit } from "@/lib/site-auth/attempt-limit";
-import { isSitePasswordMethodEnabled } from "@/lib/site-auth/password-method";
+import { checkFormSubmissionLimit } from "@/lib/form-submission-limit";
+import { checkAuthAttemptLimit, tooManyAttemptsResponse } from "@/lib/site-auth/attempt-limit";
+import { isSitePasswordMethodEnabled, PASSWORD_METHOD_DISABLED_RESPONSE } from "@/lib/site-auth/password-method";
 import { isUserAccountEnabled } from "@/lib/user-flags";
 
 import { PhiUserEmailSource } from "@phis/contracts/access";
 import { normalizeString } from "@/lib/helpers/request";
 import { isPhiEmailAddress } from "@/lib/helpers/normalize";
-import { normalizeAuthNextPath } from "@/lib/site-auth/contracts";
+import { normalizeAuthNextPath, PHI_PASSWORD_MIN_LENGTH } from "@/lib/site-auth/contracts";
 
 type RegistrationPayload = {
   firstName?: unknown;
@@ -52,12 +53,11 @@ function REGISTRATION_ACCEPTED() {
  * form cannot be turned into a way of filling somebody's inbox; the form answers the same either way.
  */
 async function notifyExistingAccountOwner(
-  request: Request,
   site: NonNullable<Awaited<ReturnType<typeof requireSiteFromRequest>>>,
   email: string,
   locale: string,
 ) {
-  if (await checkAuthAttemptLimit(request, [`register-notice:${site.id}:${email}`], 3) !== null) {
+  if (await checkAuthAttemptLimit([`register-notice:${site.id}:${email}`], 3) !== null) {
     return;
   }
   try {
@@ -114,7 +114,7 @@ export async function POST(request: Request) {
     honeypotValue: website,
     issuedAt,
     formToken,
-    ...getFormTimingWindow("registration"),
+    ...getFormTimingWindow(),
   });
 
   if (!guardResult.ok) {
@@ -156,7 +156,7 @@ export async function POST(request: Request) {
     );
   }
 
-  if (password.length < 10) {
+  if (password.length < PHI_PASSWORD_MIN_LENGTH) {
     return NextResponse.json({ error: "Password is too short." }, { status: 400 });
   }
 
@@ -175,6 +175,15 @@ export async function POST(request: Request) {
       { status: 403 },
     );
   }
+  // The account would get a password nobody can sign in with.
+  if (!await isSitePasswordMethodEnabled(site.id)) {
+    return NextResponse.json(PASSWORD_METHOD_DISABLED_RESPONSE, { status: 403 });
+  }
+  // Counted before the address is looked up, so the limit answers the same whether it has an account.
+  const submissionRetryAfter = await checkFormSubmissionLimit(request, "register", site.id, email);
+  if (submissionRetryAfter !== null) {
+    return tooManyAttemptsResponse(submissionRetryAfter);
+  }
   const existingUser = await getUserAccountByEmail(email);
 
   /*
@@ -187,17 +196,16 @@ export async function POST(request: Request) {
     const mayLink =
       !existingUser.siteIds.includes(site.id) &&
       authPolicy.existingAccountLinking !== "disabled" &&
-      Boolean(existingUser.passwordHash) &&
-      await isSitePasswordMethodEnabled(site.id);
+      Boolean(existingUser.passwordHash);
     // Linking verifies a password, so it is a place to guess at one: measured like the login, and a
     // guess past the limit is simply not believed.
     const withinLimit = mayLink &&
-      await checkAuthAttemptLimit(request, [`login:${site.id}:${email}`]) === null;
+      await checkAuthAttemptLimit([`login:${site.id}:${email}`]) === null;
     const linked = withinLimit &&
       isUserAccountEnabled(existingUser.flags) &&
       await verifyPasswordHash(existingUser.passwordHash!, password);
     if (!linked) {
-      await notifyExistingAccountOwner(request, site, existingUser.emailNormalized, locale);
+      await notifyExistingAccountOwner(site, existingUser.emailNormalized, locale);
       return REGISTRATION_ACCEPTED();
     }
 
@@ -257,7 +265,7 @@ export async function POST(request: Request) {
   } catch (error) {
     // Registered between the lookup above and this write: the same answer as everywhere else.
     if (error instanceof Error && error.message === "ACCOUNT_EXISTS") {
-      await notifyExistingAccountOwner(request, site, email, locale);
+      await notifyExistingAccountOwner(site, email, locale);
       return REGISTRATION_ACCEPTED();
     }
     throw error;

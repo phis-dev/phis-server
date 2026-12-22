@@ -341,6 +341,7 @@ import { parsePhisArgv, type FlagMap } from "./argv.mts";
 import { ensurePhisAddonGeneratedSecrets, findPhisAddonMissingSecrets } from "../lib/addons/secrets-declared.ts";
 import { normalizePhiEmail, normalizePhiSiteKey } from "../lib/helpers/normalize.ts";
 import { normalizePhiTimeZone } from "../lib/helpers/time-zone.ts";
+import { buildMailHost, normalizeHostname } from "../lib/mail-host.mts";
 
 let configRoot = getDefaultPhiRoot();
 
@@ -926,23 +927,6 @@ function getSiteSupportEmailFlag(flags: FlagMap, required = false) {
   }
 
   return value;
-}
-
-function normalizeHostname(value: string) {
-  return value.trim().toLowerCase();
-}
-
-function buildMailHost(hostname: string, publicBaseUrl: string) {
-  const normalizedHostname = normalizeHostname(hostname);
-  if (normalizedHostname) {
-    return normalizedHostname;
-  }
-
-  try {
-    return new URL(publicBaseUrl).hostname.toLowerCase();
-  } catch {
-    return "";
-  }
 }
 
 function getSupportedLocales() {

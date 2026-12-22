@@ -148,7 +148,8 @@ Site policy also owns:
 - registration mode: `disabled`, `invite-only`, or `automatic`;
 - existing-account linking mode: `disabled`, `verified-email-confirm`, or `verified-email-auto`;
 - whether privileged-account automatic linking is explicitly allowed, defaulting to `false`;
-- password, passkey, MFA, step-up, recovery, and session policy;
+- password, passkey, MFA, step-up, recovery, and session policy (of these Core enforces the factor policy
+  only; the password, passkey, recovery and session sections are stored and not read);
 - the required factor's audience (staff, customers) and optional grace deadline;
 - provider restrictions such as Google hosted domains or GitHub organizations;
 - approved callback origins and relative post-authentication destinations.
@@ -275,7 +276,7 @@ may link without that extra prompt only when all of these conditions hold:
   email;
 - the external identity is not linked to another Phi user;
 - the target user and Site membership state permit login;
-- the account is not privileged, unless privileged automatic linking was explicitly enabled.
+- the account is not privileged on any Site, unless privileged automatic linking was explicitly enabled.
 
 After a validated provider callback resolves `link_required`, Core stores the validated external identity
 only in an encrypted, expiring, one-use `step-up` transaction. The browser receives a host-bound HttpOnly
@@ -299,7 +300,9 @@ conflict is re-resolved under the same rules; it must not create a second user.
 
 Password credentials are global user credentials whose availability is controlled per Site. Password
 hashing, verification, rehash policy, reset-token consumption, and session revocation are Core-only
-operations. Login and recovery responses must not disclose whether an email or account exists.
+operations. Login and recovery responses must not disclose whether an email or account exists. A stored
+password is at least ten characters. While the Site has the password method off, the registration form is
+refused as well.
 
 TOTP enrollment is Site-scoped. Core creates the secret and `otpauth` payload; the Auth UI may render its
 QR code and manual setup key. The `otpauth` payload names the account by the person's normalized email address
@@ -382,7 +385,8 @@ approved recovery/support escape paths, and Core logout only. It never authorize
 Editor, Accounting, their APIs, or another protected resource.
 
 The factor policy's `requirement` is `"second-factor"` or `null`. A second factor is a confirmed TOTP or a
-passkey of the Site's current host, among the second-factor methods the Site has enabled. When policy
+passkey of the Site's current host, among the second-factor methods the Site has enabled. Confirming a factor
+revokes the account's other sessions on the Site that still wait for a second factor. When policy
 requires one and the user has none, Core returns a mandatory enrollment workflow (`methodKeys`: every
 enabled second-factor method) instead of issuing the complete session: a TOTP is activated only after the
 six-digit confirmation, a passkey by its verified registration. A user with an acceptable active factor

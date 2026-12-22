@@ -14,7 +14,7 @@ import {
   type SiteRevisionListKind,
   type SiteRevisionScopeInput,
 } from "@/db/site-revisions";
-import { resolvePhisCmsAreaMask } from "@/lib/constants/cms-areas";
+import { isPhisCmsAreaKey, resolvePhisCmsAreaMask } from "@/lib/constants/cms-areas";
 import { PhiCmsAuditEvent } from "@/lib/constants/phi-cms";
 import {
   requireSiteBuilderApiContext,
@@ -69,6 +69,9 @@ function resolveRevisionScopeInput(
   const areaValue = typeof source.area === "string" ? source.area.trim().toLowerCase() : "";
   if (!areaValue) {
     throw new Error("area must be provided.");
+  }
+  if (!isPhisCmsAreaKey(areaValue)) {
+    throw new Error("Invalid area.");
   }
 
   const areaMask = resolvePhisCmsAreaMask(areaValue);

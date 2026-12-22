@@ -318,10 +318,6 @@ function matchesField(record: PhiAdminLogRecord, field: string, expected: string
     return true;
   }
 
-  if (field === "event" && expected.trim().length < 3) {
-    return true;
-  }
-
   const value = normalizeString((record as Record<string, unknown>)[field]);
   return value.toLowerCase().startsWith(expected.toLowerCase());
 }

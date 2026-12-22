@@ -20,6 +20,7 @@ import {
   addSupportTicketTask,
   createSupportTicket,
   getSupportTicketDetail,
+  readSupportTicketForForward,
   SupportAdministrationError,
   updateSupportTicket,
   type UpdateSupportTicketInput,
@@ -115,7 +116,7 @@ describe("support tickets", () => {
   it("keeps a ticket's queue, type and people within its own Site", async () => {
     const pool = await requirePhiTestDatabase();
     const site = await createPhiTestSite("tickets-references");
-    const { queueId, typeId } = await seedSupport(site);
+    const { groupId, queueId, typeId } = await seedSupport(site);
     const elsewhere = await createPhiTestSite("tickets-elsewhere");
     const foreign = await seedSupport(elsewhere);
     const requester = await createPhiTestUser(site);
@@ -151,7 +152,44 @@ describe("support tickets", () => {
     await pool.query(`UPDATE phis.support_queues SET retired_at = NOW() WHERE id = $1`, [queueId]);
     await expect(patch({ queueId })).rejects.toThrow(/no such queue/u);
     await pool.query(`UPDATE phis.support_queues SET retired_at = NULL WHERE id = $1`, [queueId]);
-    expect((await patch({ queueId, assigneeUserId: requester }))?.ticket.assigneeUserId).toBe(requester);
+    // Somebody of the Site outside the queue is no assignee; its members are.
+    await expect(patch({ queueId, assigneeUserId: requester })).rejects.toThrow(/belong to the assigned queue/u);
+    const supporter = await createPhiTestUser(site);
+    await addPhiTestGroupMember({ site, groupId, userId: supporter });
+    expect((await patch({ queueId, assigneeUserId: supporter }))?.ticket.assigneeUserId).toBe(supporter);
+  });
+
+  it("withholds a former requester's words, but not those of one who still works the queue", async () => {
+    const pool = await requirePhiTestDatabase();
+    const site = await createPhiTestSite("tickets-former-requester");
+    const { groupId, typeId } = await seedSupport(site);
+    const supporter = await createPhiTestUser(site);
+    await addPhiTestGroupMember({ site, groupId, userId: supporter });
+    const customer = await createPhiTestUser(site);
+    const other = await createPhiTestUser(site);
+    const external = async (requester: number) => {
+      const created = await createSupportTicket({
+        siteId: site.id, typeId, channel: 0, subject: "Whose words", message: "Opening text.",
+        requesterUserId: requester, createdByUserId: requester,
+      });
+      const { id: ticketId, threadId } = created!.ticket;
+      await updateSupportTicket({ siteId: site.id, ticketId, requesterUserId: other });
+      await pool.query(
+        `INSERT INTO phis.resource_links (site_id, thread_id, provider_id, type, external_id, flags, created_by_user_id)
+         VALUES ($1, $2, '@probe/tickets', 20, $3, 1, $4)`,
+        [site.id, threadId, `issue-${threadId}`, supporter],
+      );
+      const read = await getThreadDetail(site.id, { kind: "provider", providerId: "@probe/tickets" }, threadId);
+      return {
+        forwarded: (await readSupportTicketForForward(site.id, ticketId))?.body,
+        exported: read?.messages[0]?.bodyText,
+      };
+    };
+
+    expect(await external(supporter)).toEqual({ forwarded: "Opening text.", exported: "Opening text." });
+    const silent = await external(customer);
+    expect(silent.forwarded).toBeNull();
+    expect(silent.exported).not.toBe("Opening text.");
   });
 
   it("hands the ticket's thread to the group of the queue it moves to", async () => {

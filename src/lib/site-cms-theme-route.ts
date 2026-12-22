@@ -161,6 +161,7 @@ export async function handleSiteCmsThemePublish(request: NextRequest) {
     const result = await publishSiteThemeRevision(context!.site!.id, {
       key,
       revisionId,
+      checkReferences: true,
     });
 
     logSiteCmsKeyedAuditEvent(request, context!, ROUTE, "published", {

@@ -1,6 +1,7 @@
 import type { Pool, PoolClient } from "pg";
 
 import { computePhiMessageHash, ensurePhiGlobalMessageId, ensurePhiSiteMessageId } from "../db/translation-message.mts";
+import { withPoolTransaction } from "../lib/db-transaction.ts";
 import { PHI_CANONICAL_SOURCE_LOCALE, requirePhiTranslationLocale, resolvePhiLocaleCapability } from "../lib/locale.ts";
 import {
   buildTranslationContext,
@@ -320,130 +321,135 @@ export async function importPhiTranslations(pool: Pool, file: PhiTranslationExch
     const problems = readPhiTranslationCreationProblems(file);
     if (problems.length > 0) throw new Error(`--add cannot create from this file; nothing was written:\n  ${problems.join("\n  ")}`);
   }
-  const client = await pool.connect();
+  // A dry run does the whole import and then throws its own result, which rolls the transaction back.
+  class DryRun {
+    readonly result: PhiTranslationImportResult;
+    constructor(result: PhiTranslationImportResult) {
+      this.result = result;
+    }
+  }
   try {
-    await client.query("BEGIN");
-    const store = await resolveStore(client, options.siteKey);
-    if (store.name !== file.store) {
-      throw new Error(`The file was exported from the store "${file.store}", not "${store.name}"; name that store.`);
-    }
-    if (store.siteId != null) {
-      // As the editor's translation route does: only a locale the Site offers is written into its store.
-      const { rows: [site] } = await client.query<{ default_locale: string; available_locales: string[] | null }>(
-        "SELECT default_locale, available_locales FROM phis.sites WHERE id = $1", [store.siteId],
-      );
-      const offered = [...new Set([site?.default_locale, ...(site?.available_locales ?? [])].flatMap((code) => resolvePhiLocaleCapability(code)?.locale ?? []))];
-      if (!offered.includes(locale)) {
-        throw new Error(`The file's locale ${locale} is not one of the Site "${store.name}"'s locales (${offered.join(", ")}); nothing was written.`);
+    return await withPoolTransaction(pool, async (client) => {
+      const store = await resolveStore(client, options.siteKey);
+      if (store.name !== file.store) {
+        throw new Error(`The file was exported from the store "${file.store}", not "${store.name}"; name that store.`);
       }
-    }
-    const t = tables(store);
-    const result: PhiTranslationImportResult = {
-      store: store.name,
-      locale,
-      dryRun: options.dryRun === true,
-      counts: { created: 0, written: 0, replaced: 0, sourceReplaced: 0, unchanged: 0, kept: 0, refused: 0 },
-      created: [],
-      refused: [],
-      kept: [],
-      sourceReplaced: [],
-    };
-    /** The source each message replaced in this run was given: a later entry naming another one is refused. */
-    const replacedInRun = new Map<number, string>();
-    const refuse = (entry: PhiTranslationExchangeEntry, reason: string) => {
-      result.counts.refused += 1;
-      result.refused.push({ hash: entry.hash, ctx: entry.ctx, msg: entry.msg.slice(0, 80), reason });
-    };
-    for (const entry of file.entries) {
-      if (entry.translation == null) continue;
-      if (hasTranslationContextFlag(entry.ctx, "extern")) {
-        refuse(entry, "an `extern` unit is not exchanged; its key is a source in another language");
-        continue;
+      if (store.siteId != null) {
+        // As the editor's translation route does: only a locale the Site offers is written into its store.
+        const { rows: [site] } = await client.query<{ default_locale: string; available_locales: string[] | null }>(
+          "SELECT default_locale, available_locales FROM phis.sites WHERE id = $1", [store.siteId],
+        );
+        const offered = [...new Set([site?.default_locale, ...(site?.available_locales ?? [])].flatMap((code) => resolvePhiLocaleCapability(code)?.locale ?? []))];
+        if (!offered.includes(locale)) {
+          throw new Error(`The file's locale ${locale} is not one of the Site "${store.name}"'s locales (${offered.join(", ")}); nothing was written.`);
+        }
       }
-      if (computePhiMessageHash(entry.msg) !== entry.hash.toLowerCase()) {
-        refuse(entry, "its hash is not the hash of its msg");
-        continue;
-      }
-      const defect = readPhiTranslationDefect(entry.msg, entry.ctx, entry.translation);
-      if (defect) {
-        refuse(entry, defect);
-        continue;
-      }
-      const hashParam = `$${t.params.length + 1}`;
-      const ctxParam = `$${t.params.length + 2}`;
-      const { rows: [found] } = await client.query<{ id: number; msg: string }>(
-        `SELECT m.id, m.msg FROM ${t.msg} m
-          WHERE ${t.where} AND m.msg_hash = decode(${hashParam}, 'hex') AND m.ctx = ${ctxParam}`,
-        [...t.params, entry.hash.toLowerCase(), entry.ctx],
-      );
-      let message = found;
-      let created = false;
-      if (!message) {
-        if (!options.add) {
-          refuse(entry, "the store holds no such message any more");
+      const t = tables(store);
+      const result: PhiTranslationImportResult = {
+        store: store.name,
+        locale,
+        dryRun: options.dryRun === true,
+        counts: { created: 0, written: 0, replaced: 0, sourceReplaced: 0, unchanged: 0, kept: 0, refused: 0 },
+        created: [],
+        refused: [],
+        kept: [],
+        sourceReplaced: [],
+      };
+      /** The source each message replaced in this run was given: a later entry naming another one is refused. */
+      const replacedInRun = new Map<number, string>();
+      const refuse = (entry: PhiTranslationExchangeEntry, reason: string) => {
+        result.counts.refused += 1;
+        result.refused.push({ hash: entry.hash, ctx: entry.ctx, msg: entry.msg.slice(0, 80), reason });
+      };
+      for (const entry of file.entries) {
+        if (entry.translation == null) continue;
+        if (hasTranslationContextFlag(entry.ctx, "extern")) {
+          refuse(entry, "an `extern` unit is not exchanged; its key is a source in another language");
           continue;
         }
-        if (locale === PHI_CANONICAL_SOURCE_LOCALE) {
-          refuse(entry, `its source language is ${locale}, the language it would be translated into`);
+        if (computePhiMessageHash(entry.msg) !== entry.hash.toLowerCase()) {
+          refuse(entry, "its hash is not the hash of its msg");
           continue;
         }
-        const id = store.siteId == null
-          ? await ensurePhiGlobalMessageId(client, entry.msg, entry.ctx, entry.hash.toLowerCase())
-          : await ensurePhiSiteMessageId(client, store.siteId, entry.msg, entry.ctx);
-        message = { id, msg: entry.msg };
-        created = true;
-      }
-      if (message.msg !== entry.msg) {
-        if (!options.replaceSource) {
-          refuse(entry, "its source text changed since the export (same key; --replace-source takes the file's text)");
+        const defect = readPhiTranslationDefect(entry.msg, entry.ctx, entry.translation);
+        if (defect) {
+          refuse(entry, defect);
           continue;
         }
-        const replaced = await replaceSource(client, store, message, entry, locale, replacedInRun);
-        if (typeof replaced === "string") {
-          refuse(entry, replaced);
+        const hashParam = `$${t.params.length + 1}`;
+        const ctxParam = `$${t.params.length + 2}`;
+        const { rows: [found] } = await client.query<{ id: number; msg: string }>(
+          `SELECT m.id, m.msg FROM ${t.msg} m
+            WHERE ${t.where} AND m.msg_hash = decode(${hashParam}, 'hex') AND m.ctx = ${ctxParam}`,
+          [...t.params, entry.hash.toLowerCase(), entry.ctx],
+        );
+        let message = found;
+        let created = false;
+        if (!message) {
+          if (!options.add) {
+            refuse(entry, "the store holds no such message any more");
+            continue;
+          }
+          if (locale === PHI_CANONICAL_SOURCE_LOCALE) {
+            refuse(entry, `its source language is ${locale}, the language it would be translated into`);
+            continue;
+          }
+          const id = store.siteId == null
+            ? await ensurePhiGlobalMessageId(client, entry.msg, entry.ctx, entry.hash.toLowerCase())
+            : await ensurePhiSiteMessageId(client, store.siteId, entry.msg, entry.ctx);
+          message = { id, msg: entry.msg };
+          created = true;
+        }
+        if (message.msg !== entry.msg) {
+          if (!options.replaceSource) {
+            refuse(entry, "its source text changed since the export (same key; --replace-source takes the file's text)");
+            continue;
+          }
+          const replaced = await replaceSource(client, store, message, entry, locale, replacedInRun);
+          if (typeof replaced === "string") {
+            refuse(entry, replaced);
+            continue;
+          }
+          result.counts.sourceReplaced += 1;
+          result.sourceReplaced.push(replaced);
           continue;
         }
-        result.counts.sourceReplaced += 1;
-        result.sourceReplaced.push(replaced);
-        continue;
+        const { rows: [held] } = await client.query<{ translation: string; external: boolean }>(
+          `SELECT translation, source_hash IS NOT NULL AS external FROM ${t.lang} WHERE msg_id = $1 AND locale = $2`,
+          [message.id, locale],
+        );
+        if (held?.external) {
+          refuse(entry, "the store holds it as an external unit for this locale");
+          continue;
+        }
+        if (held && held.translation === entry.translation) {
+          result.counts.unchanged += 1;
+          continue;
+        }
+        if (held && !options.overwrite) {
+          result.counts.kept += 1;
+          result.kept.push({ hash: entry.hash, ctx: entry.ctx, msg: entry.msg.slice(0, 80) });
+          continue;
+        }
+        await client.query(
+          `INSERT INTO ${t.lang} (msg_id, locale, translation)
+             VALUES ($1, $2, $3)
+           ON CONFLICT (msg_id, locale) DO UPDATE SET translation = EXCLUDED.translation, updated_at = now()`,
+          [message.id, locale, entry.translation],
+        );
+        if (created) {
+          result.counts.created += 1;
+          result.created.push({ hash: entry.hash, ctx: entry.ctx, msg: entry.msg.slice(0, 80) });
+        } else {
+          result.counts[held ? "replaced" : "written"] += 1;
+        }
       }
-      const { rows: [held] } = await client.query<{ translation: string; external: boolean }>(
-        `SELECT translation, source_hash IS NOT NULL AS external FROM ${t.lang} WHERE msg_id = $1 AND locale = $2`,
-        [message.id, locale],
-      );
-      if (held?.external) {
-        refuse(entry, "the store holds it as an external unit for this locale");
-        continue;
-      }
-      if (held && held.translation === entry.translation) {
-        result.counts.unchanged += 1;
-        continue;
-      }
-      if (held && !options.overwrite) {
-        result.counts.kept += 1;
-        result.kept.push({ hash: entry.hash, ctx: entry.ctx, msg: entry.msg.slice(0, 80) });
-        continue;
-      }
-      await client.query(
-        `INSERT INTO ${t.lang} (msg_id, locale, translation)
-           VALUES ($1, $2, $3)
-         ON CONFLICT (msg_id, locale) DO UPDATE SET translation = EXCLUDED.translation, updated_at = now()`,
-        [message.id, locale, entry.translation],
-      );
-      if (created) {
-        result.counts.created += 1;
-        result.created.push({ hash: entry.hash, ctx: entry.ctx, msg: entry.msg.slice(0, 80) });
-      } else {
-        result.counts[held ? "replaced" : "written"] += 1;
-      }
-    }
-    await client.query(options.dryRun ? "ROLLBACK" : "COMMIT");
-    return result;
+      if (options.dryRun) throw new DryRun(result);
+      return result;
+    });
   } catch (error) {
-    await client.query("ROLLBACK").catch(() => {});
+    if (error instanceof DryRun) return error.result;
     throw error;
-  } finally {
-    client.release();
   }
 }
 

@@ -6,6 +6,7 @@ import { isPhisCmsAreaKey, resolvePhisCmsAreaMask } from "@/lib/constants/cms-ar
 import { PhiCmsAuditEvent } from "@/lib/constants/phi-cms";
 import { requireSiteBuilderApiContext } from "@/lib/guards/site-admin-api";
 import { logSiteCmsAuditEvent } from "@/lib/site-cms-audit";
+import { parseStrictPositiveInt } from "@/lib/helpers/request";
 
 export async function POST(
   request: NextRequest,
@@ -14,7 +15,7 @@ export async function POST(
   const guarded = await requireSiteBuilderApiContext(request);
   if (guarded.error) return guarded.error;
   const { scopeId: rawScopeId } = await context.params;
-  const scopeId = Number.parseInt(rawScopeId, 10);
+  const scopeId = parseStrictPositiveInt(rawScopeId) ?? 0;
   const body = await request.json().catch(() => null) as { area?: unknown; path?: unknown } | null;
   const area = typeof body?.area === "string" ? body.area.trim().toLowerCase() : "";
   if (!Number.isSafeInteger(scopeId) || scopeId <= 0 || !isPhisCmsAreaKey(area) || typeof body?.path !== "string") {

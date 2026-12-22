@@ -8,7 +8,7 @@ import {
   type PhisTaxesCapabilityV1,
 } from "@phis/contracts/taxes";
 import {
-  claimPhisTaxProfileRefresh, listPhisTaxProfilesGrantedTo, listPhisTaxRates, listPhisTaxRegistrations, readPhisTaxGrant, readPhisTaxProfile, readPhisTaxSite,
+  claimPhisTaxProfileRefresh, hasPhisTaxGrantOperation, listPhisTaxProfilesGrantedTo, listPhisTaxRates, listPhisTaxRegistrations, readPhisTaxGrant, readPhisTaxProfile, readPhisTaxSite,
   recordPhisTaxProfileFeatures,
 } from "../../db/taxes.mts";
 import {
@@ -194,13 +194,7 @@ export class PhisTaxEngine implements PhisTaxesCapabilityV1 {
     if (!isPhisTaxCountry(input.country)) throw new PhisTaxError("invalid_input", "country is an ISO code.");
     if (input.level !== "format" && input.level !== "registry") throw new PhisTaxError("invalid_input", "level is format or registry.");
     // It comes with `calculate`: the consumer holds that on some profile of the Site.
-    const profiles = await listPhisTaxProfilesGrantedTo(this.pool, this.scope.siteId, this.scope.consumerAddonId);
-    let allowed = false;
-    for (const profile of profiles) {
-      const grant = await readPhisTaxGrant(this.pool, this.scope.siteId, profile.profileKey, this.scope.consumerAddonId);
-      if (grant?.operations.includes("calculate")) { allowed = true; break; }
-    }
-    if (!allowed) throw new PhisTaxError("forbidden");
+    if (!await hasPhisTaxGrantOperation(this.pool, this.scope.siteId, this.scope.consumerAddonId, "calculate")) throw new PhisTaxError("forbidden");
     return (await this.check(type, input.value, input.country, input.level)).check;
   }
 

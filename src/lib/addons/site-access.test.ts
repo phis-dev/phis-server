@@ -61,7 +61,7 @@ describe("an Add-on's Site access question", () => {
     expect(holds(PHIS_SITE_ACCESS.support)).toBe(false);
     expect(holds(PHIS_SITE_ACCESS.siteAdmin)).toBe(false);
     expect(mocks.role).toHaveBeenCalledTimes(1);
-    expect(mocks.role).toHaveBeenCalledWith(41, 7);
+    expect(mocks.role).toHaveBeenCalledWith(41, 7, undefined);
 
     const supporter = phisSiteAccessHolderOf({
       enabled: true,

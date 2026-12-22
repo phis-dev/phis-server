@@ -8,7 +8,7 @@ import {
 } from "@/db/media";
 import {
   readRequestedMediaSpaceId,
-  requireMediaManagementSiteContext,
+  requireMediaSpaceReadContext,
 } from "@/lib/guards/site-media-api";
 import { normalizePhiMediaKind, PHI_MEDIA_LIST_MAX_IDS } from "@/lib/constants/media";
 import { logRuntimeEvent } from "@/lib/log";
@@ -16,9 +16,9 @@ import { serializeMediaAssetForTile } from "@/lib/media-response";
 import {
   ensureSiteMediaConfig,
   listSelectableMediaSpaces,
+  readMediaGroupNames,
   resolveAuthorizedMediaSpace,
 } from "@/db/media-spaces";
-import { listSiteGroups } from "@/db/site-groups";
 import {
   nextMediaSpaceError,
   serializeMediaSpace,
@@ -41,10 +41,11 @@ function parseDateTimeOrNull(value: string | null | undefined) {
 export async function GET(request: NextRequest) {
   let siteKey: string | null = null;
   try {
-    const { site, session, siteWide, error } = await requireMediaManagementSiteContext(request);
-    if (error) {
-      return error;
+    const context = await requireMediaSpaceReadContext(request);
+    if (context.error) {
+      return context.error;
     }
+    const { site, session, siteWide, mediaAuthority } = context;
     siteKey = site.key;
 
     const url = new URL(request.url);
@@ -60,7 +61,7 @@ export async function GET(request: NextRequest) {
     const requestedIds = url.searchParams.getAll("id");
     const parsedIds = requestedIds.map((value) => parseStrictPositiveInt(value));
     const ids = [...new Set(parsedIds.filter((value): value is number => value !== null))];
-    const folderId = parsePositiveInt(url.searchParams.get("folderId"));
+    const folderId = parseStrictPositiveInt(url.searchParams.get("folderId"));
     /*
      * The name the list contract states in `DB.md`, and the one the site UI sends.
      *
@@ -108,7 +109,7 @@ export async function GET(request: NextRequest) {
     const normalizedPageSize = Math.min(pageSize, PHI_MAX_PAGE_SIZE);
     const offset = (page - 1) * normalizedPageSize;
     const requestedSpaceId = readRequestedMediaSpaceId(request);
-    const resolution = await resolveAuthorizedMediaSpace({
+    const resolution = context.resolution ?? await resolveAuthorizedMediaSpace({
       siteId: site.id,
       siteWide,
       userId: session!.userId,
@@ -124,68 +125,72 @@ export async function GET(request: NextRequest) {
       return nextMediaSpaceError(resolution.reason);
     }
     const config = resolution.ok ? resolution.config : await ensureSiteMediaConfig(site.id);
-    // A materialized Group Space carries only its group id; the selector needs the group's name too.
-    // Retired groups included: a Space outlives the group's service, and it still needs its name.
-    const groupNames = new Map(
-      (await listSiteGroups(site.id, { includeRetired: true })).map((group) => [group.id, group.name]),
-    );
-    const selectable = await listSelectableMediaSpaces({
+    const selectablePromise = listSelectableMediaSpaces({
       siteId: site.id,
       userId: session!.userId,
-      includeSiteSpace: true,
+      // The Site Space is Media administration; a reader of their own Spaces is not offered it.
+      includeSiteSpace: mediaAuthority,
       config,
     });
-    const spaceList = [
+    // A materialized Group Space carries only its group id; the selector needs the group's name too.
+    const groupNamesPromise = selectablePromise.then((selectable) => readMediaGroupNames(site.id, [
+      ...selectable.spaces.map((entry) => entry.groupId),
+      resolution.ok ? resolution.space.groupId : null,
+    ].filter((groupId): groupId is number => groupId != null)));
+    const serializeSelector = (
+      selectable: Awaited<typeof selectablePromise>,
+      groupNames: ReadonlyMap<number, string>,
+    ) => [
       ...selectable.spaces.map((entry) => serializeMediaSpace(entry, selectable.config, groupNames.get(entry.groupId ?? -1))),
       ...selectable.pendingGroups.map((group) => serializeUnmaterializedGroupMediaSpace(group, selectable.config)),
     ];
     if (!resolution.ok) {
+      const [selectable, groupNames] = await Promise.all([selectablePromise, groupNamesPromise]);
       const pending = typeof requestedSpaceId === "object" && requestedSpaceId?.kind === "group"
         ? selectable.pendingGroups.find((group) => group.id === requestedSpaceId.groupId)
         : undefined;
       return NextResponse.json({
         activeSpace: pending ? serializeUnmaterializedGroupMediaSpace(pending, selectable.config) : null,
-        spaces: spaceList,
+        spaces: serializeSelector(selectable, groupNames),
         folders: [],
         assets: [],
         pagination: { page, pageSize: normalizedPageSize, total: 0, hasMore: false },
       });
     }
     const { space } = resolution;
-    const folders = await listMediaFolders(site.id, space.id);
-    const folderIds = folderId ? await listMediaFolderDescendantIds(site.id, space.id, folderId) : null;
-    const assets = await listMediaAssetsBySiteWithFilters(site.id, {
-      ids,
-      spaceId: space.id,
-      folderId: folderIds && folderIds.length > 0 ? null : folderId,
-      folderIds,
-      query: q,
-      presentationFlags,
-      kinds,
-      since,
-      until,
-      sort: "created_at_desc",
-      limit: normalizedPageSize + 1,
-      offset,
-    });
-    const total = await countMediaAssetsBySiteWithFilters(site.id, {
-      ids,
-      spaceId: space.id,
-      folderId: folderIds && folderIds.length > 0 ? null : folderId,
-      folderIds,
-      query: q,
-      presentationFlags,
-      kinds,
-      since,
-      until,
-      sort: "created_at_desc",
-    });
+    const filters = async () => {
+      const folderIds = folderId ? await listMediaFolderDescendantIds(site.id, space.id, folderId) : null;
+      return {
+        ids,
+        spaceId: space.id,
+        folderId: folderIds && folderIds.length > 0 ? null : folderId,
+        folderIds,
+        query: q,
+        presentationFlags,
+        kinds,
+        since,
+        until,
+        sort: "created_at_desc" as const,
+      };
+    };
+    const filtersPromise = filters();
+    const [selectable, groupNames, folders, assets, total] = await Promise.all([
+      selectablePromise,
+      groupNamesPromise,
+      listMediaFolders(site.id, space.id),
+      filtersPromise.then((filter) => listMediaAssetsBySiteWithFilters(site.id, {
+        ...filter,
+        limit: normalizedPageSize + 1,
+        offset,
+      })),
+      filtersPromise.then((filter) => countMediaAssetsBySiteWithFilters(site.id, filter)),
+    ]);
     const hasMore = assets.length > normalizedPageSize;
     const pagedAssets = hasMore ? assets.slice(0, normalizedPageSize) : assets;
 
     return NextResponse.json({
       activeSpace: serializeMediaSpace(space, selectable.config, groupNames.get(space.groupId ?? -1)),
-      spaces: spaceList,
+      spaces: serializeSelector(selectable, groupNames),
       folders,
       assets: pagedAssets.map(serializeMediaAssetForTile),
       pagination: {

@@ -11,11 +11,11 @@ import {
   REGISTRATION_INTENT_STATUS_VERIFIED,
 } from "@/db/registration-intents";
 import { readPhisCustomerNumber } from "@/db/customer-numbers.mts";
-import { ensureUserAccount, getUserAccountById, getUserAccountByEmail, updateUserAccountProfileFields } from "@/db/user-accounts";
-import { upsertUserSiteMembership } from "@/db/user-site-memberships";
+import { ensureUserAccountWithDb, getUserAccountById, getUserAccountByEmail, updateUserAccountProfileFields } from "@/db/user-accounts";
 import { getUserProfileByUserId, upsertUserProfile } from "@/db/user-profiles";
 import { guardApiV1 } from "@/lib/api-v1-guard";
-import { getPool } from "@/lib/db";
+import { schedulePhisUserEventDelivery } from "@/lib/addons/user-events";
+import { getPool, withTransaction } from "@/lib/db";
 import { notifyPhiPerson } from "@/lib/notifications/enqueue";
 import { getSiteMailConfig } from "@/lib/form-config";
 import { logRuntimeEvent } from "@/lib/log";
@@ -193,24 +193,36 @@ export async function POST(request: Request) {
     });
     const passwordHash = await hashPassword(password);
 
-    let user: Awaited<ReturnType<typeof ensureUserAccount>>;
+    let user: Awaited<ReturnType<typeof ensureUserAccountWithDb>>;
     try {
-      user = await ensureUserAccount({
-        email: normalizedEmail,
-        siteId: site.id,
-        emailSource: PhiUserEmailSource.Registration,
-        passwordHash,
-        /*
-         * Not `intent.locale`, although that is the language this person registered in.
-         *
-         * `preferred_locale` is the answer to "which language do you want", and its absence is how the
-         * rest of the system knows nobody has answered yet: then the cookie the language switch wrote,
-         * and the browser's own preference, decide -- which for this person is the very language they
-         * registered in, reached without writing anything down. The intent keeps its locale, because the
-         * confirmation mail has to be written in some language and nobody is signed in to ask.
-         */
-        preferredLocale: null,
-        flags: 0,
+      // Account, profile and the spent intent together: an account left behind by a half confirmation
+      // would answer every repeat with "already in use".
+      user = await withTransaction(async (client) => {
+        const account = await ensureUserAccountWithDb(client, {
+          email: normalizedEmail,
+          siteId: site.id,
+          emailSource: PhiUserEmailSource.Registration,
+          passwordHash,
+          /*
+           * Not `intent.locale`, although that is the language this person registered in.
+           *
+           * `preferred_locale` is the answer to "which language do you want", and its absence is how the
+           * rest of the system knows nobody has answered yet: then the cookie the language switch wrote,
+           * and the browser's own preference, decide -- which for this person is the very language they
+           * registered in, reached without writing anything down. The intent keeps its locale, because
+           * the confirmation mail has to be written in some language and nobody is signed in to ask.
+           */
+          preferredLocale: null,
+          flags: 0,
+        });
+        await upsertUserProfile({
+          userId: account.id,
+          firstName: intent.firstName ?? "",
+          lastName: intent.lastName ?? "",
+          companyName: intent.companyName ?? null,
+        }, client);
+        await consumeRegistrationIntent(intent.id, account.id, client);
+        return account;
       });
     } catch (error) {
       // The address became somebody's -- any of their addresses, not only a primary one -- between the
@@ -223,16 +235,7 @@ export async function POST(request: Request) {
       }
       throw error;
     }
-    await upsertUserSiteMembership({
-      userId: user.id,
-      siteId: site.id,
-    });
-    await upsertUserProfile({
-      userId: user.id,
-      firstName: intent.firstName ?? "",
-      lastName: intent.lastName ?? "",
-      companyName: intent.companyName ?? null,
-    });
+    schedulePhisUserEventDelivery(user.registered);
     logRuntimeEvent("info", "registration.profile_upserted", {
       message: "Registration profile persisted locally.",
       siteKey: site.key,
@@ -252,7 +255,6 @@ export async function POST(request: Request) {
       : "";
     const recipientName = profileRecipientName || intent.fullName || normalizedEmail;
 
-    await consumeRegistrationIntent(intent.id, user.id);
     logRuntimeEvent("info", "registration.confirmed", {
       message: "Registration confirmed.",
       siteKey: site.key,

@@ -3,6 +3,7 @@ import "server-only";
 import { PhiBaseRole } from "@phis/contracts/access";
 
 import { PHI_CORE_ROLE_PROVIDER_ID } from "@/lib/authorization";
+import { phiEffectiveMembershipSql } from "@/lib/effective-membership";
 import { PhiGroupMembershipFlags } from "@/lib/constants/site-groups";
 
 /*
@@ -40,10 +41,11 @@ export function readSupportTicketReach(context: {
 }
 
 /**
- * The condition a ticket row `alias` meets within the reach, with the reader's id at `$userParam`; `null`
- * where the reach is everything and nothing needs saying.
+ * The condition a ticket row `alias` meets within the reach, with the reader's id at `$userParam` and the
+ * providers that count on the Site at `$providersParam` (`readPhiMembershipProviderIds`); `null` where the
+ * reach is everything and nothing needs saying, neither parameter included.
  */
-export function supportTicketReachSql(alias: string, userParam: string, reach: SupportTicketReach) {
+export function supportTicketReachSql(alias: string, userParam: string, reach: SupportTicketReach, providersParam: string) {
   if (reach.all) return null;
   return `(${alias}.queue_id IS NULL OR EXISTS (
     SELECT 1
@@ -54,8 +56,7 @@ export function supportTicketReachSql(alias: string, userParam: string, reach: S
      AND reach_member.site_id = reach_queue.site_id
     WHERE reach_queue.id = ${alias}.queue_id
       AND reach_member.user_id = ${userParam}
-      AND reach_group.retired_at IS NULL
-      AND (reach_member.valid_until IS NULL OR reach_member.valid_until > NOW())
+      AND ${phiEffectiveMembershipSql("reach_member", "reach_group", providersParam)}
   ))`;
 }
 
@@ -69,7 +70,7 @@ export const SUPPORT_WORKING_QUEUE_LEVEL = PhiGroupMembershipFlags.Editor;
  * The reader's level in a queue's group as SQL: the union of their valid memberships while the group is in
  * service, NULL for none. `queueIdSql` names the queue.
  */
-export function supportQueueLevelSql(queueIdSql: string, userParam: string) {
+export function supportQueueLevelSql(queueIdSql: string, userParam: string, providersParam: string) {
   return `(SELECT bit_or(level_member.membership_flags)::int
     FROM phis.support_queues level_queue
     JOIN phis.site_groups level_group ON level_group.id = level_queue.group_id
@@ -78,16 +79,20 @@ export function supportQueueLevelSql(queueIdSql: string, userParam: string) {
      AND level_member.site_id = level_queue.site_id
     WHERE level_queue.id = ${queueIdSql}
       AND level_member.user_id = ${userParam}
-      AND level_group.retired_at IS NULL
-      AND (level_member.valid_until IS NULL OR level_member.valid_until > NOW()))`;
+      AND ${phiEffectiveMembershipSql("level_member", "level_group", providersParam)})`;
 }
 
 /**
  * The reader's level on a ticket row `alias` as SQL (`queueLevel`): Manager for everything-reach, the triage
  * level for a ticket without a queue, else their level in the queue's group.
  */
-export function supportTicketQueueLevelSql(alias: string, userParam: string, reach: SupportTicketReach) {
+export function supportTicketQueueLevelSql(
+  alias: string,
+  userParam: string,
+  reach: SupportTicketReach,
+  providersParam: string,
+) {
   if (reach.all) return `${PhiGroupMembershipFlags.Manager}`;
   return `(CASE WHEN ${alias}.queue_id IS NULL THEN ${SUPPORT_TRIAGE_QUEUE_LEVEL}
-    ELSE ${supportQueueLevelSql(`${alias}.queue_id`, userParam)} END)`;
+    ELSE ${supportQueueLevelSql(`${alias}.queue_id`, userParam, providersParam)} END)`;
 }

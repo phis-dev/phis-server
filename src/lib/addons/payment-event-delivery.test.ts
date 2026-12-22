@@ -11,7 +11,10 @@ vi.mock("./installed.ts", () => ({ getPhisAddonInstalledManifest: () => ({ "@tes
 vi.mock("./registry-state.ts", () => ({ verifyPhisAddonRegistryState: async () => state.active ? "ready" : "hidden" }));
 vi.mock("./capabilities.ts", () => ({ buildPhisAddonCapabilities: (...args: unknown[]) => state.build(...args as []) }));
 vi.mock("@/db/sites", () => ({ getSiteIdentityById: async () => ({ id: 1, key: "demo", timeZone: "Europe/Zurich" }) }));
-vi.mock("@/db/addon-events", () => ({ listPendingPhisAddonEvents: async () => state.pending, markPhisAddonEventDelivered: (...args: unknown[]) => state.delivered(...args),
+vi.mock("@/db/addon-events", () => ({ listPendingPhisAddonEvents: async () => state.pending, markPhisAddonEventDelivered: (id: string) => {
+    state.pending = state.pending.filter((row) => (row as { id: string }).id !== id);
+    state.delivered(id);
+  },
   markPhisAddonEventFailed: (...args: unknown[]) => state.failed(...args), listPhisAddonEventAddonIds: async () => [],
   withPhisAddonEventDeliveryLock: async (_addonId: string, _siteId: number, body: () => Promise<unknown>) => state.lockHeld ? null : body() }));
 vi.mock("@/lib/log", () => ({ logRuntimeEvent: vi.fn() }));
@@ -61,6 +64,15 @@ describe("owner Payment outbox delivery", () => {
     expect((state.build.mock.calls[0] as unknown[])[0]).not.toHaveProperty("unauthenticated", true);
     state.pending = [{ id: "bad", event: "asset.changed", subjectKind: "thread", paymentId: null, threadId: null, payload: {}, attempts: 0 }];
     expect((await deliverPhisAddonEvents({ addonId: "@test/consumer", siteId: 1 })).failed).toBe(1);
+  });
+  it("delivers what was written while it was delivering, under the same lock", async () => {
+    const event = (id: string) => ({ id, event: "thread.status.changed", subjectKind: "thread", paymentId: null, threadId: 42, payload: {}, attempts: 0 });
+    state.pending = [event("first")];
+    state.handler.mockImplementationOnce(() => {
+      state.pending = [...state.pending, event("second")];
+    });
+    expect(await deliverPhisAddonEvents({ addonId: "@test/consumer", siteId: 1 })).toEqual({ delivered: 2, failed: 0 });
+    expect(state.handler).toHaveBeenCalledTimes(2);
   });
   it("keeps thread events on the thread subject", async () => {
     state.pending = [{ id: "thread-receipt", event: "thread.status.changed", subjectKind: "thread", paymentId: null, threadId: 42, payload: {}, attempts: 0 }];

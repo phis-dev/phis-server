@@ -11,7 +11,7 @@ import { phisOfferedLadderLevels } from "@phis/contracts/levels";
 
 import { holdsPhiLadderRequiredRole, PHI_CORE_ROLE_PROVIDER_ID, readPhiLadderRequiredRoleFlags } from "@/lib/authorization";
 import { PhiBaseRole } from "@/lib/constants/phi-base-roles";
-import { phiEffectiveCoreRoleFlagsSql, phiLadderStandingRowsSql } from "@/db/ladder-grants.mts";
+import { phiEffectiveCoreRoleFlagsSql, phiLadderStandingRowsSql, phiSiteStaffCandidateIdsSql } from "@/db/ladder-grants.mts";
 import { phiEffectiveOriginLevel, type PhiCountingLadder } from "@/lib/addons/ladders";
 import { PHI_NESTED_CONNECTION_KEY } from "@/db/site-group-nesting.mts";
 import { findPhisCustomerNumberHolders } from "@/db/customer-numbers.mts";
@@ -168,7 +168,7 @@ export async function listAdminUsersForSite(siteId: number, options: ListAdminUs
 
   const accountType = options.accountType?.trim().toLowerCase();
   if (accountType === "staff") {
-    conditions.push(`effective_roles.flags <> 0`);
+    conditions.push(`usr.user_id IN (SELECT user_id FROM staff_candidates)`, `effective_roles.flags <> 0`);
   } else if (accountType === "customer") {
     conditions.push(`effective_roles.flags = 0`);
   }
@@ -226,13 +226,13 @@ export async function listAdminUsersForSite(siteId: number, options: ListAdminUs
   const sortOrder = normalizeSortOrder(options.sortOrder);
 
   const sql = `
-    WITH base AS (
+    WITH staff_candidates AS MATERIALIZED (${phiSiteStaffCandidateIdsSql("$1")}),
+    base AS (
       SELECT
         ua.id,
         email.email_normalized,
         credential.password_hash,
         ua.preferred_locale,
-        membership_sites.site_ids,
         ua.flags,
         ua.created_at,
         ua.updated_at,
@@ -262,11 +262,6 @@ export async function listAdminUsersForSite(siteId: number, options: ListAdminUs
       ) email ON TRUE
       LEFT JOIN phis.user_password_credentials credential
         ON credential.user_id = ua.id
-      JOIN LATERAL (
-        SELECT ARRAY_AGG(membership.site_id ORDER BY membership.site_id)::int[] AS site_ids
-        FROM phis.user_site_memberships membership
-        WHERE membership.user_id = ua.id
-      ) membership_sites ON TRUE
       LEFT JOIN phis.user_profiles up
         ON up.user_id = ua.id
       LEFT JOIN phis.site_customer_numbers cn
@@ -277,7 +272,8 @@ export async function listAdminUsersForSite(siteId: number, options: ListAdminUs
        AND core_claim.site_id = $1
        AND core_claim.provider_id = '${PHI_CORE_ROLE_PROVIDER_ID}'
       CROSS JOIN LATERAL (
-        SELECT ${phiEffectiveCoreRoleFlagsSql("$1", "ua.id")}::int AS flags
+        SELECT CASE WHEN ua.id IN (SELECT user_id FROM staff_candidates)
+                    THEN ${phiEffectiveCoreRoleFlagsSql("$1", "ua.id")} ELSE 0 END::int AS flags
       ) effective_roles
       WHERE usr.site_id = $1${conditions.length > 0 ? ` AND ${conditions.join(" AND ")}` : ""}
     ),
@@ -290,8 +286,13 @@ export async function listAdminUsersForSite(siteId: number, options: ListAdminUs
       LIMIT $${params.length - 1}
       OFFSET $${params.length}
     )
-    SELECT paged.*, ladder_levels.levels AS ladder_levels
+    SELECT paged.*, membership_sites.site_ids, ladder_levels.levels AS ladder_levels
     FROM paged
+    CROSS JOIN LATERAL (
+      SELECT ARRAY_AGG(membership.site_id ORDER BY membership.site_id)::int[] AS site_ids
+      FROM phis.user_site_memberships membership
+      WHERE membership.user_id = paged.id
+    ) membership_sites
     -- Per ladder the highest stored level over every origin, for the page's rows only; nobody without a Core role
     -- holds a level, so customers are not read.
     CROSS JOIN LATERAL (
@@ -450,7 +451,8 @@ export async function searchSiteMembers(input: {
          )
          OR ($6::text IS NOT NULL AND (up.phone_digits LIKE '%' || $6 || '%' OR up.mobile_digits LIKE '%' || $6 || '%')))))
        AND (NOT $7 OR (
-         ${phiEffectiveCoreRoleFlagsSql("usm.site_id", "usm.user_id")} <> 0
+         usm.user_id IN (${phiSiteStaffCandidateIdsSql("$1")})
+         AND ${phiEffectiveCoreRoleFlagsSql("usm.site_id", "usm.user_id")} <> 0
          AND ($8::int = 0 OR (${phiEffectiveCoreRoleFlagsSql("usm.site_id", "usm.user_id")} & $8::int) <> 0)
          AND (usm.user_site_flags & ${USER_SITE_FLAG_DISABLED}) = 0
        ))
@@ -507,7 +509,8 @@ export async function searchSiteGroupMemberCandidates(input: {
      WHERE usm.site_id = $1
        AND ($7::int IS NULL OR ua.id <> $7)
        AND ($6 <> 'staff' OR (
-         ${phiEffectiveCoreRoleFlagsSql("usm.site_id", "usm.user_id")} <> 0
+         usm.user_id IN (${phiSiteStaffCandidateIdsSql("$1")})
+         AND ${phiEffectiveCoreRoleFlagsSql("usm.site_id", "usm.user_id")} <> 0
          AND (usm.user_site_flags & ${USER_SITE_FLAG_DISABLED}) = 0
        ))
        AND (

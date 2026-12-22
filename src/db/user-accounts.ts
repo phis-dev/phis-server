@@ -65,7 +65,7 @@ export function userAccountProjection() {
             SELECT value.email_normalized
             FROM phis.user_emails AS value
             WHERE value.user_id = account.id
-            ORDER BY (value.flags & 1) DESC, value.verified_at ASC, value.id ASC
+            ORDER BY (value.flags & 1) DESC, value.verified_at DESC, value.id ASC
             LIMIT 1
           ) AS email ON TRUE
           LEFT JOIN phis.user_password_credentials AS password ON password.user_id = account.id
@@ -96,70 +96,75 @@ async function upsertPasswordCredential(
 }
 
 export async function ensureUserAccount(input: EnsureUserAccountInput) {
+  const { registered, ...account } = await withTransaction((client) => ensureUserAccountWithDb(client, input));
+  schedulePhisUserEventDelivery(registered);
+  return account;
+}
+
+/**
+ * `ensureUserAccount` inside the caller's transaction, for a write that must not leave an account behind
+ * when it fails. `registered` are the Sites whose event delivery the caller schedules after the commit.
+ */
+export async function ensureUserAccountWithDb(client: PoolClient, input: EnsureUserAccountInput) {
   const normalizedEmail = normalizePhiEmail(input.email);
   if (!normalizedEmail) {
     throw new Error("INVALID_EMAIL");
   }
 
-  return withTransaction(async (client) => {
-    const existing = await client.query<{ user_id: number }>(
-      `SELECT user_id
-       FROM phis.user_emails
-       WHERE email_normalized = $1
-       FOR UPDATE`,
-      [normalizedEmail],
-    );
+  const existing = await client.query<{ user_id: number }>(
+    `SELECT user_id
+     FROM phis.user_emails
+     WHERE email_normalized = $1
+     FOR UPDATE`,
+    [normalizedEmail],
+  );
 
-    let userId = existing.rows[0]?.user_id ?? null;
-    if (userId && !input.reuseExisting) {
+  let userId = existing.rows[0]?.user_id ?? null;
+  if (userId && !input.reuseExisting) {
+    throw new Error("ACCOUNT_EXISTS");
+  }
+
+  if (!userId) {
+    const created = await client.query<{ id: number }>(
+      `INSERT INTO phis.user_accounts (preferred_locale, flags)
+       VALUES ($1, $2)
+       RETURNING id`,
+      [input.preferredLocale ?? null, input.flags ?? 0],
+    );
+    userId = created.rows[0].id;
+    /*
+     * The lock above holds a row that exists; an address nobody has yet has no row to lock, so two
+     * registrations of it at once both got here. The unique index decides, and the one it refuses
+     * reports the address as taken -- the transaction takes the account it just made back with it.
+     */
+    const claimed = await client.query(
+      `INSERT INTO phis.user_emails (
+         user_id, email_normalized, verified_at, flags, source
+       )
+       VALUES ($1, $2, NOW(), $3, $4)
+       ON CONFLICT (email_normalized) DO NOTHING`,
+      [userId, normalizedEmail, PhiUserEmailFlag.Primary, input.emailSource],
+    );
+    if ((claimed.rowCount ?? 0) === 0) {
       throw new Error("ACCOUNT_EXISTS");
     }
+  } else {
+    await client.query(
+      `UPDATE phis.user_accounts
+       SET preferred_locale = COALESCE($2, preferred_locale),
+           flags = flags | $3,
+           updated_at = NOW()
+       WHERE id = $1`,
+      [userId, input.preferredLocale ?? null, input.flags ?? 0],
+    );
+  }
 
-    if (!userId) {
-      const created = await client.query<{ id: number }>(
-        `INSERT INTO phis.user_accounts (preferred_locale, flags)
-         VALUES ($1, $2)
-         RETURNING id`,
-        [input.preferredLocale ?? null, input.flags ?? 0],
-      );
-      userId = created.rows[0].id;
-      /*
-       * The lock above holds a row that exists; an address nobody has yet has no row to lock, so two
-       * registrations of it at once both got here. The unique index decides, and the one it refuses
-       * reports the address as taken -- the transaction takes the account it just made back with it.
-       */
-      const claimed = await client.query(
-        `INSERT INTO phis.user_emails (
-           user_id, email_normalized, verified_at, flags, source
-         )
-         VALUES ($1, $2, NOW(), $3, $4)
-         ON CONFLICT (email_normalized) DO NOTHING`,
-        [userId, normalizedEmail, PhiUserEmailFlag.Primary, input.emailSource],
-      );
-      if ((claimed.rowCount ?? 0) === 0) {
-        throw new Error("ACCOUNT_EXISTS");
-      }
-    } else {
-      await client.query(
-        `UPDATE phis.user_accounts
-         SET preferred_locale = COALESCE($2, preferred_locale),
-             flags = flags | $3,
-             updated_at = NOW()
-         WHERE id = $1`,
-        [userId, input.preferredLocale ?? null, input.flags ?? 0],
-      );
-    }
-
-    // Becoming a member owes `user.registered` on this Site.
-    const registered = await ensurePhiDefaultSiteMembership(client, userId, input.siteId)
-      ? await announcePhisUserEvent(client, { userId, siteIds: [input.siteId], event: "user.registered" })
-      : [];
-    await upsertPasswordCredential(client, userId, input.passwordHash);
-    return { id: userId, emailNormalized: normalizedEmail, registered };
-  }).then(({ registered, ...account }) => {
-    schedulePhisUserEventDelivery(registered);
-    return account;
-  });
+  // Becoming a member owes `user.registered` on this Site.
+  const registered = await ensurePhiDefaultSiteMembership(client, userId, input.siteId)
+    ? await announcePhisUserEvent(client, { userId, siteIds: [input.siteId], event: "user.registered" })
+    : [];
+  await upsertPasswordCredential(client, userId, input.passwordHash);
+  return { id: userId, emailNormalized: normalizedEmail, registered };
 }
 
 export async function getUserAccountById(userId: number) {
@@ -276,7 +281,7 @@ export async function updateUserAccountProfileFields(
       `SELECT email_normalized
        FROM phis.user_emails
        WHERE user_id = $1
-       ORDER BY (flags & 1) DESC, verified_at ASC, id ASC
+       ORDER BY (flags & 1) DESC, verified_at DESC, id ASC
        LIMIT 1`,
       [userId],
     )).rows[0]?.email_normalized ?? null;

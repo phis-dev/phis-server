@@ -1,5 +1,7 @@
 import "server-only";
 
+import type { PoolClient } from "pg";
+
 import { getPool, withTransaction } from "@/lib/db";
 import {
   isPhiAuthFactorRequirement,
@@ -262,6 +264,17 @@ async function getSiteAuthConfiguration(siteId: number) {
   return rows[0] ? mapConfigRow(rows[0]) : null;
 }
 
+/** What a running session is judged by: the factor policy and the second-factor methods switched on. */
+function sessionRelevantAuthConfiguration(config: SiteAuthConfiguration) {
+  return JSON.stringify([
+    config.policy.factorPolicy,
+    config.methods
+      .filter((method) => method.stage === "second-factor" && method.enabled)
+      .map((method) => method.methodKey)
+      .sort(),
+  ]);
+}
+
 async function updateSiteAuthConfiguration(
   siteId: number,
   update: (current: SiteAuthConfiguration) => SiteAuthConfiguration,
@@ -280,7 +293,9 @@ async function updateSiteAuthConfiguration(
        FOR UPDATE`,
       [siteId],
     );
-    const next = update(rows[0] ? mapConfigRow(rows[0]) : createDefaultSiteAuthConfiguration());
+    const current = rows[0] ? mapConfigRow(rows[0]) : createDefaultSiteAuthConfiguration();
+    const before = sessionRelevantAuthConfiguration(current);
+    const next = update(current);
     const validated = parseSiteAuthConfiguration(siteId, {
       policy: next.policy,
       methods: next.methods.map((method) => ({
@@ -289,10 +304,11 @@ async function updateSiteAuthConfiguration(
       })),
       providers: next.providers,
     });
+    const revisionStep = sessionRelevantAuthConfiguration(validated) === before ? 0 : 1;
     await client.query(
       `UPDATE phis.site_auth_config
        SET config = $2::jsonb,
-           policy_revision = policy_revision + 1,
+           policy_revision = policy_revision + $3::int,
            updated_at = NOW()
        WHERE site_id = $1`,
       [siteId, JSON.stringify({
@@ -306,11 +322,11 @@ async function updateSiteAuthConfiguration(
           presentation: method.presentation,
         })),
         providers: validated.providers,
-      })],
+      }), revisionStep],
     );
     return {
       ...validated,
-      revision: rows[0].policy_revision + 1,
+      revision: rows[0].policy_revision + revisionStep,
     };
   });
 }
@@ -421,19 +437,20 @@ export async function deleteAuthProviderInstallation(siteId: number, installatio
 }
 
 /**
- * Counts the Site's member identities linked through an issuer. Identities hang off the issuer
+ * Counts the Site's member identities linked through each of the issuers. Identities hang off the issuer
  * (installations of the same provider share it), so the count is per issuer, scoped to users with
- * a membership on this Site.
+ * a membership on this Site. An issuer nobody is linked through is absent from the answer.
  */
-export async function countSiteUserIdentitiesByIssuer(siteId: number, issuer: string) {
-  const { rows } = await getPool().query<{ count: string }>(
-    `SELECT COUNT(*) AS count
+export async function countSiteUserIdentitiesByIssuers(siteId: number, issuers: readonly string[]) {
+  const { rows } = await getPool().query<{ issuer: string; count: string }>(
+    `SELECT i.issuer, COUNT(*) AS count
      FROM phis.user_auth_identities i
      JOIN phis.user_site_memberships m ON m.user_id = i.user_id AND m.site_id = $1
-     WHERE i.issuer = $2`,
-    [siteId, issuer],
+     WHERE i.issuer = ANY($2::text[])
+     GROUP BY i.issuer`,
+    [siteId, issuers],
   );
-  return Number(rows[0]?.count ?? 0);
+  return new Map(rows.map((row) => [row.issuer, Number(row.count)]));
 }
 
 export async function listAuthProviderInstallations(siteId: number) {
@@ -475,8 +492,8 @@ export async function linkExternalIdentity(input: {
   issuer: string;
   subject: string;
   providerKey: string;
-}) {
-  const pool = getPool();
+}, db?: Pick<PoolClient, "query">) {
+  const pool = db ?? getPool();
   const { rows } = await pool.query<{ user_id: number }>(
     `INSERT INTO phis.user_auth_identities (user_id, issuer, subject, provider_key, last_used_at)
      VALUES ($1, $2, $3, $4, NOW())

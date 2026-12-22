@@ -46,7 +46,14 @@ export async function readPhisActingSubject(
   /** The client of a transaction the caller holds. */
   db?: Pick<PoolClient, "query">,
 ): Promise<PhisActingSubject> {
-  const role = await getEffectiveUserSiteAuthorization(userId, siteId, db);
+  return phisActingSubjectWithLadder(await getEffectiveUserSiteAuthorization(userId, siteId, db), ownLadder);
+}
+
+/** `readPhisActingSubject` for a caller that already read the authorization snapshot. */
+export function phisActingSubjectWithLadder(
+  role: Parameters<typeof phisActingSubjectOf>[0] & { ladderRows?: Parameters<typeof projectPhiViewerLevelClaims>[0] },
+  ownLadder?: PhiCountingLadder,
+): PhisActingSubject {
   const subject = phisActingSubjectOf(role);
   if (!ownLadder || !subject.enabled || subject.levelClaims.some((claim) => claim.ladder === ownLadder.ladder)) {
     return subject;

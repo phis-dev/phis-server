@@ -20,8 +20,9 @@ import { PhisThreadKind, PhisThreadParticipantFlag } from "@phis/contracts/threa
 import { PhisResourceLinkFlag } from "@phis/contracts/addon";
 
 import { getPool, withTransaction } from "@/lib/db";
+import { phiEffectiveMembershipSql, readPhiMembershipProviderIds } from "@/lib/effective-membership";
 import { PhiBaseRole } from "@phis/contracts/access";
-import { PhisThreadError, addThreadMessageWithDb, createThreadWithDb, readCoreRoleFlags, type ThreadReader } from "@/db/threads";
+import { PhisThreadError, addThreadMessageWithDb, createThreadWithDb, readCoreRoleFlags, supportStandingSql, type ThreadReader } from "@/db/threads";
 import { schedulePhisAddonEventDelivery } from "@/lib/addons/event-trigger";
 import {
   supportQueueLevelSql,
@@ -29,7 +30,7 @@ import {
   supportTicketReachSql,
   type SupportTicketReach,
 } from "@/lib/support-reach";
-import { PHIS_THREAD_PARTICIPANT_KIND_GROUP } from "@/lib/constants/threads";
+import { PHIS_THREAD_AUTHOR_KIND_USER, PHIS_THREAD_PARTICIPANT_KIND_GROUP, PHIS_THREAD_PARTICIPANT_KIND_USER } from "@/lib/constants/threads";
 import { consumeSupportAllowanceWithDb, readSupportAllowance } from "@/db/support-allowance";
 import { toPhiRecord } from "@/lib/helpers/record";
 import {
@@ -278,6 +279,8 @@ export type ListSupportTicketsOptions = {
 };
 
 export type CreateSupportTicketInput = {
+  /** The Add-on opening the ticket for a person, under whose name `externalRef` is kept. */
+  referenceProviderId?: string | null;
   siteId: number;
   /** One of the Site's own ticket types, which decides what may leave the Site and what ends the ticket. */
   typeId: number;
@@ -605,10 +608,13 @@ export async function listSupportTicketsForSite(siteId: number, options: ListSup
   const conditions: string[] = [`t.site_id = $1`];
   const reach = options.reach ?? { all: true };
   let readerParam = "NULL";
+  let providersParam = "NULL";
   if (!reach.all) {
     params.push(reach.userId);
     readerParam = `$${params.length}`;
-    conditions.push(supportTicketReachSql("t", readerParam, reach)!);
+    params.push(await readPhiMembershipProviderIds(siteId));
+    providersParam = `$${params.length}`;
+    conditions.push(supportTicketReachSql("t", readerParam, reach, providersParam)!);
   }
 
   const search = normalizeSearch(options.search);
@@ -653,28 +659,30 @@ export async function listSupportTicketsForSite(siteId: number, options: ListSup
   const offset = (page - 1) * pageSize;
   params.push(pageSize, offset);
 
+  // The settled columns cost subqueries per row, so they are computed for the page's rows only.
   const { rows } = await pool.query<SupportTicketListRow>(
     `WITH base AS (
        SELECT
          t.*,
-         ${settledSupportTicketColumnsSql("t")},
          COUNT(*) OVER()::int AS total_count
        FROM phis.support_tickets t
        WHERE ${conditions.join(" AND ")}
+       ORDER BY t.updated_at DESC, t.id DESC
+       LIMIT $${params.length - 1}
+       OFFSET $${params.length}
      )
      SELECT
        base.*,
+       ${settledSupportTicketColumnsSql("base")},
        assignee.email_normalized AS assignee_email,
        queue.name AS queue_name,
-       ${supportTicketQueueLevelSql("base", readerParam, reach)} AS queue_level
+       ${supportTicketQueueLevelSql("base", readerParam, reach, providersParam)} AS queue_level
      FROM base
      LEFT JOIN phis.user_account_directory assignee
        ON assignee.id = base.assignee_user_id
      LEFT JOIN phis.support_queues queue
        ON queue.id = base.queue_id
-     ORDER BY base.updated_at DESC, base.id DESC
-     LIMIT $${params.length - 1}
-     OFFSET $${params.length}`,
+     ORDER BY base.updated_at DESC, base.id DESC`,
     params,
   );
 
@@ -700,17 +708,22 @@ export async function listSupportTicketsForSite(siteId: number, options: ListSup
 async function countSupportTicketsByState(siteId: number, reach: SupportTicketReach) {
   const status = settledSupportTicketStatusSql("t");
   // What the reader reaches, as the listing beside it: a count of tickets they cannot see says nothing.
-  const condition = supportTicketReachSql("t", "$2", reach);
+  const condition = supportTicketReachSql("t", "$2", reach, "$3");
   const { rows } = await getPool().query<{ open: number; resolved: number; closed: number }>(
+    // OFFSET 0 keeps the settled status one value per row instead of one evaluation per filter.
     `SELECT
        COUNT(*) FILTER (
-         WHERE ${status} NOT IN (${PhisSupportTicketStatus.Resolved}, ${PhisSupportTicketStatus.Closed})
+         WHERE settled.status NOT IN (${PhisSupportTicketStatus.Resolved}, ${PhisSupportTicketStatus.Closed})
        )::int AS open,
-       COUNT(*) FILTER (WHERE ${status} = ${PhisSupportTicketStatus.Resolved})::int AS resolved,
-       COUNT(*) FILTER (WHERE ${status} = ${PhisSupportTicketStatus.Closed})::int AS closed
-     FROM phis.support_tickets t
-     WHERE t.site_id = $1${condition ? ` AND ${condition}` : ""}`,
-    reach.all ? [siteId] : [siteId, reach.userId],
+       COUNT(*) FILTER (WHERE settled.status = ${PhisSupportTicketStatus.Resolved})::int AS resolved,
+       COUNT(*) FILTER (WHERE settled.status = ${PhisSupportTicketStatus.Closed})::int AS closed
+     FROM (
+       SELECT ${status} AS status
+       FROM phis.support_tickets t
+       WHERE t.site_id = $1${condition ? ` AND ${condition}` : ""}
+       OFFSET 0
+     ) AS settled`,
+    reach.all ? [siteId] : [siteId, reach.userId, await readPhiMembershipProviderIds(siteId)],
   );
   return rows[0] ?? { open: 0, resolved: 0, closed: 0 };
 }
@@ -768,9 +781,14 @@ export async function getSupportQueueBySiteAndId(siteId: number, queueId: number
  * Queue membership is group membership -- there is no Support-owned membership table any more -- so
  * this asks the one place every other membership question is asked, retirement and expiry included.
  */
-export async function isSupportQueueMember(siteId: number, queueId: number, userId: number) {
-  const pool = getPool();
-  const { rowCount } = await pool.query(
+export async function isSupportQueueMember(
+  siteId: number,
+  queueId: number,
+  userId: number,
+  /** The transaction's client where one holds locks: a second pooled connection could wait on itself. */
+  db: DbQueryable = getPool(),
+) {
+  const { rowCount } = await db.query(
     `SELECT 1
      FROM phis.support_queues queue
      JOIN phis.site_groups grp
@@ -781,17 +799,15 @@ export async function isSupportQueueMember(siteId: number, queueId: number, user
      WHERE queue.site_id = $1
        AND queue.id = $2
        AND member.user_id = $3
-       AND grp.retired_at IS NULL
-       AND (member.valid_until IS NULL OR member.valid_until > NOW())
+       AND ${phiEffectiveMembershipSql("member", "grp", "$4")}
      LIMIT 1`,
-    [siteId, queueId, userId],
+    [siteId, queueId, userId, await readPhiMembershipProviderIds(siteId, db === getPool() ? undefined : db)],
   );
   return (rowCount ?? 0) > 0;
 }
 
-export async function isSupportSiteUser(siteId: number, userId: number) {
-  const pool = getPool();
-  const { rows } = await pool.query<{ exists: boolean }>(
+export async function isSupportSiteUser(siteId: number, userId: number, db: DbQueryable = getPool()) {
+  const { rows } = await db.query<{ exists: boolean }>(
     `SELECT EXISTS(
        SELECT 1
        FROM phis.user_site_memberships
@@ -822,7 +838,7 @@ export async function applySupportTicketAssignmentAction(input: SupportTicketAss
       const roleFlags = await readCoreRoleFlags(client, input.siteId, input.userId);
       const reachesEveryQueue = (roleFlags & (PhiBaseRole.Admin | PhiBaseRole.Maintainer)) !== 0;
       if (existing.queue_id && !reachesEveryQueue) {
-        const member = await isSupportQueueMember(input.siteId, existing.queue_id, input.userId);
+        const member = await isSupportQueueMember(input.siteId, existing.queue_id, input.userId, client);
         if (!member) {
           throw new Error("You must belong to the assigned queue before claiming this ticket.");
         }
@@ -864,13 +880,13 @@ export async function applySupportTicketAssignmentAction(input: SupportTicketAss
     }
 
     if (input.action === "assign_to_user") {
-      const targetUserExists = await isSupportSiteUser(input.siteId, input.targetUserId);
+      const targetUserExists = await isSupportSiteUser(input.siteId, input.targetUserId, client);
       if (!targetUserExists) {
         throw new Error("Target user is not available for this site.");
       }
 
       if (existing.queue_id) {
-        const member = await isSupportQueueMember(input.siteId, existing.queue_id, input.targetUserId);
+        const member = await isSupportQueueMember(input.siteId, existing.queue_id, input.targetUserId, client);
         if (!member) {
           throw new Error("Target user must belong to the assigned queue.");
         }
@@ -1101,6 +1117,28 @@ export async function getSupportTicketDetail(siteId: number, ticketId: number) {
   } satisfies SupportTicketDetailRecord;
 }
 
+/**
+ * What an integration's `externalRef` already names: the ticket whose conversation holds that message
+ * (`ticketId` null where it is no ticket's), or null where the reference is free.
+ */
+export async function findSupportTicketByExternalRef(siteId: number, providerId: string, externalRef: string) {
+  const { rows } = await getPool().query<{ ticket_id: number | null }>(
+    `SELECT ticket.id AS ticket_id
+     FROM phis.thread_message_refs ref
+     JOIN phis.thread_messages message ON message.id = ref.message_id
+     LEFT JOIN phis.support_tickets ticket ON ticket.thread_id = message.thread_id AND ticket.site_id = ref.site_id
+     WHERE ref.site_id = $1 AND ref.provider_id = $2 AND ref.external_id = $3`,
+    [siteId, providerId, externalRef],
+  );
+  return rows[0] ? { ticketId: rows[0].ticket_id } : null;
+}
+
+/** Whether a write was refused because another one already holds that `externalRef`. */
+export function isSupportExternalRefTaken(error: unknown) {
+  const pgError = error as { code?: unknown; constraint?: unknown } | null;
+  return pgError?.code === "23505" && pgError.constraint === "thread_message_refs_pkey";
+}
+
 export async function createSupportTicket(input: CreateSupportTicketInput) {
   const createdTicketId = await withTransaction(async (client) => {
     // The queue is resolved below; type and people come from the caller and are checked as on update.
@@ -1168,6 +1206,7 @@ export async function createSupportTicket(input: CreateSupportTicketInput) {
       createdByUserId: input.createdByUserId ?? input.requesterUserId ?? null,
       ownerProviderId: input.ownerProviderId ?? null,
       externalRef: input.externalRef ?? null,
+      referenceProviderId: input.referenceProviderId ?? null,
       requesterExternalConsent: input.requesterExternalConsent ?? false,
       assetIds: input.assetIds ?? [],
     });
@@ -1284,6 +1323,32 @@ async function moveSupportThreadToQueueGroupWithDb(
 }
 
 /**
+ * Moves the requester's place in a ticket's thread to another person, or takes it away.
+ *
+ * The former requester is marked `Left` rather than removed: their row carries whether their words may
+ * leave the Site, which still applies to what they wrote. Consent is each person's own and is not carried over.
+ */
+async function moveSupportThreadRequesterWithDb(
+  db: DbQueryable,
+  input: { threadId: number; toUserId: number | null },
+) {
+  await db.query(
+    `UPDATE phis.thread_participants
+     SET flags = (flags & ~${PhisThreadParticipantFlag.Requester}) | ${PhisThreadParticipantFlag.Left}
+     WHERE thread_id = $1 AND (flags & ${PhisThreadParticipantFlag.Requester}) <> 0`,
+    [input.threadId],
+  );
+  if (input.toUserId == null) return;
+  await db.query(
+    `INSERT INTO phis.thread_participants AS participant (thread_id, participant_kind, user_id, flags)
+     VALUES ($1, $2, $3, ${PhisThreadParticipantFlag.Requester})
+     ON CONFLICT (thread_id, user_id) WHERE user_id IS NOT NULL DO UPDATE
+     SET flags = (participant.flags | ${PhisThreadParticipantFlag.Requester}) & ~${PhisThreadParticipantFlag.Left}`,
+    [input.threadId, PHIS_THREAD_PARTICIPANT_KIND_USER, input.toUserId],
+  );
+}
+
+/**
  * What a ticket write may point at: this Site's queues and types, and this Site's members.
  *
  * `support_queues.id` and `support_ticket_types.id` are keyed without a Site component, and a user id
@@ -1345,6 +1410,24 @@ export async function updateSupportTicket(input: UpdateSupportTicketInput) {
       requesterUserId: input.requesterUserId,
     });
 
+    /*
+     * A change of hands follows the assignment actions: another queue puts the ticket down unless this write
+     * names an assignee, and whoever is named stands in the ticket's queue -- an Admin or a Maintainer may
+     * take it themselves without.
+     */
+    const queueAfter = input.queueId !== undefined ? (input.queueId ?? null) : existing.queue_id;
+    const queueChanged = queueAfter !== existing.queue_id;
+    const assigneeAfter = input.assigneeUserId !== undefined
+      ? (input.assigneeUserId ?? null)
+      : queueChanged ? null : existing.assignee_user_id;
+    if (assigneeAfter != null && queueAfter != null && (queueChanged || assigneeAfter !== existing.assignee_user_id)) {
+      const takesItThemselves = assigneeAfter === input.updatedByUserId
+        && (await readCoreRoleFlags(client, input.siteId, assigneeAfter) & (PhiBaseRole.Admin | PhiBaseRole.Maintainer)) !== 0;
+      if (!takesItThemselves && !await isSupportQueueMember(input.siteId, queueAfter, assigneeAfter, client)) {
+        throw new SupportAdministrationError("Target user must belong to the assigned queue.");
+      }
+    }
+
     const sets: string[] = [];
     const params: unknown[] = [input.siteId, input.ticketId];
     const addSet = (column: string, value: unknown) => {
@@ -1358,7 +1441,7 @@ export async function updateSupportTicket(input: UpdateSupportTicketInput) {
     if (input.severity !== undefined) addSet("severity", input.severity ?? null);
     if (input.requesterUserId !== undefined) addSet("requester_user_id", input.requesterUserId ?? null);
     if (input.requesterEmail !== undefined) addSet("requester_email", input.requesterEmail ?? null);
-    if (input.assigneeUserId !== undefined) addSet("assignee_user_id", input.assigneeUserId ?? null);
+    if (input.assigneeUserId !== undefined || queueChanged) addSet("assignee_user_id", assigneeAfter);
     if (input.queueId !== undefined) addSet("queue_id", input.queueId ?? null);
     if (typeof input.subject === "string") addSet("subject", input.subject);
     if (input.summary !== undefined) addSet("summary", input.summary ?? null);
@@ -1378,24 +1461,27 @@ export async function updateSupportTicket(input: UpdateSupportTicketInput) {
          AND id = $2`,
       params,
     );
-    if (input.queueId !== undefined && (input.queueId ?? null) !== existing.queue_id) {
+    if (queueChanged) {
       await moveSupportThreadToQueueGroupWithDb(client, {
         threadId: existing.thread_id,
         fromQueueId: existing.queue_id,
-        toQueueId: input.queueId ?? null,
+        toQueueId: queueAfter,
+      });
+    }
+    if (input.requesterUserId !== undefined && (input.requesterUserId ?? null) !== existing.requester_user_id) {
+      await moveSupportThreadRequesterWithDb(client, {
+        threadId: existing.thread_id,
+        toUserId: input.requesterUserId ?? null,
       });
     }
 
-    const assigneeChanged =
-      (input.assigneeUserId !== undefined && (input.assigneeUserId ?? null) !== existing.assignee_user_id) ||
-      (input.queueId !== undefined && (input.queueId ?? null) !== existing.queue_id);
-    if (assigneeChanged) {
+    if (queueChanged || assigneeAfter !== existing.assignee_user_id) {
       await insertSupportTicketAssignment(client, {
         ticketId: input.ticketId,
         fromUserId: existing.assignee_user_id,
-        toUserId: input.assigneeUserId !== undefined ? (input.assigneeUserId ?? null) : existing.assignee_user_id,
+        toUserId: assigneeAfter,
         fromQueueId: existing.queue_id,
-        toQueueId: input.queueId !== undefined ? (input.queueId ?? null) : existing.queue_id,
+        toQueueId: queueAfter,
         createdByUserId: input.updatedByUserId ?? null,
         reason: "ticket_update",
       });
@@ -1405,9 +1491,9 @@ export async function updateSupportTicket(input: UpdateSupportTicketInput) {
         createdByUserId: input.updatedByUserId ?? null,
         payload: {
           fromUserId: existing.assignee_user_id,
-          toUserId: input.assigneeUserId !== undefined ? (input.assigneeUserId ?? null) : existing.assignee_user_id,
+          toUserId: assigneeAfter,
           fromQueueId: existing.queue_id,
-          toQueueId: input.queueId !== undefined ? (input.queueId ?? null) : existing.queue_id,
+          toQueueId: queueAfter,
         },
       });
     }
@@ -1417,11 +1503,10 @@ export async function updateSupportTicket(input: UpdateSupportTicketInput) {
      * putting it down does. The status is written by the move alone, which stamps `resolved_at` and
      * `closed_at` -- they are what the move did, not fields a caller supplies.
      */
-    const assigneeAfter = input.assigneeUserId !== undefined ? (input.assigneeUserId ?? null) : existing.assignee_user_id;
     const nextStatus = typeof input.status === "number"
       ? input.status as PhisSupportTicketStatusValue
-      : input.queueId !== undefined && (input.queueId ?? null) !== existing.queue_id
-        ? supportTicketStatusAfterHandover(existing.status, "moved")
+      : queueChanged
+        ? supportTicketStatusAfterHandover(existing.status, assigneeAfter == null ? "moved" : "taken")
         : assigneeAfter !== existing.assignee_user_id
           ? supportTicketStatusAfterHandover(existing.status, assigneeAfter == null ? "released" : "taken")
           : null;
@@ -1569,21 +1654,25 @@ export async function updateSupportTicketTask(input: UpdateSupportTicketTaskInpu
     );
 
     if (typeof input.status === "number" && input.status !== existing.status) {
-      await insertSupportTicketEvent(client, {
-        ticketId: input.ticketId,
-        eventType:
-          input.status === SUPPORT_TICKET_TASK_STATUS_DONE
-            ? SUPPORT_TICKET_EVENT_TASK_COMPLETED
-            : SUPPORT_TICKET_EVENT_TASK_REOPENED,
-        createdByUserId: input.updatedByUserId ?? null,
-        payload: {
-          taskId: input.taskId,
-          fromStatus: existing.status,
-          toStatus: input.status,
-        },
-      });
       const finished = (status: number) =>
         status === SUPPORT_TICKET_TASK_STATUS_DONE || status === SUPPORT_TICKET_TASK_STATUS_CANCELED;
+      const eventType = input.status === SUPPORT_TICKET_TASK_STATUS_DONE
+        ? SUPPORT_TICKET_EVENT_TASK_COMPLETED
+        : finished(existing.status) && !finished(input.status)
+          ? SUPPORT_TICKET_EVENT_TASK_REOPENED
+          : null;
+      if (eventType != null) {
+        await insertSupportTicketEvent(client, {
+          ticketId: input.ticketId,
+          eventType,
+          createdByUserId: input.updatedByUserId ?? null,
+          payload: {
+            taskId: input.taskId,
+            fromStatus: existing.status,
+            toStatus: input.status,
+          },
+        });
+      }
       if (finished(input.status) !== finished(existing.status)) {
         await followSupportTicketTasksWithDb(client, {
           ticketId: input.ticketId,
@@ -2210,13 +2299,21 @@ export async function readSupportTicketForForward(siteId: number, ticketId: numb
             first_message.body_text AS first_body,
             first_message.author_user_id AS first_author_user_id,
             (
-              (participant.flags & ${PhisThreadParticipantFlag.Requester}) <> 0
-              AND (participant.flags & ${PhisThreadParticipantFlag.ExternalConsent}) = 0
+              -- A person whose account is gone took their consent with it.
+              (first_message.author_kind = ${PHIS_THREAD_AUTHOR_KIND_USER} AND first_message.author_user_id IS NULL)
+              OR (
+                (participant.flags & ${PhisThreadParticipantFlag.Requester | PhisThreadParticipantFlag.Left}) <> 0
+                AND (participant.flags & ${PhisThreadParticipantFlag.ExternalConsent}) = 0
+                AND NOT (
+                  (participant.flags & ${PhisThreadParticipantFlag.Left}) <> 0
+                  AND ${supportStandingSql("t.thread_id", "participant.user_id", "$1", "$3")}
+                )
+              )
             ) AS author_withheld
      FROM phis.support_tickets t
      JOIN phis.support_ticket_types type ON type.id = t.type_id
      LEFT JOIN LATERAL (
-       SELECT message.body_text, message.author_user_id, message.flags
+       SELECT message.body_text, message.author_kind, message.author_user_id, message.flags
        FROM phis.thread_messages message
        WHERE message.thread_id = t.thread_id
        ORDER BY message.id ASC
@@ -2227,7 +2324,7 @@ export async function readSupportTicketForForward(siteId: number, ticketId: numb
       AND participant.user_id = first_message.author_user_id
      WHERE t.site_id = $1
        AND t.id = $2`,
-    [siteId, ticketId],
+    [siteId, ticketId, await readPhiMembershipProviderIds(siteId)],
   );
   const row = rows[0];
   if (!row) {
@@ -2424,16 +2521,11 @@ export async function announceSupportTicketDelivery(input: {
   } catch (error) {
     // Another write took the reference between the look and the insert (a call on another ticket, a
     // `threads:v1` reply): the key refused this one, and asked again it finds that message.
-    if (isReferenceTaken(error)) {
+    if (isSupportExternalRefTaken(error)) {
       return announceSupportTicketDeliveryOnce(input);
     }
     throw error;
   }
-}
-
-function isReferenceTaken(error: unknown) {
-  const pgError = error as { code?: unknown; constraint?: unknown } | null;
-  return pgError?.code === "23505" && pgError.constraint === "thread_message_refs_pkey";
 }
 
 async function announceSupportTicketDeliveryOnce(
@@ -2512,11 +2604,11 @@ export async function supportTicketWithinReach(siteId: number, ticketId: number,
  * absent or out of reach. A reader in reach always has a level: the reach is that level being at least Member.
  */
 export async function readSupportTicketQueueLevel(siteId: number, ticketId: number, reach: SupportTicketReach) {
-  const condition = supportTicketReachSql("t", "$3", reach);
+  const condition = supportTicketReachSql("t", "$3", reach, "$4");
   const { rows } = await getPool().query<{ queue_level: number | null }>(
-    `SELECT ${supportTicketQueueLevelSql("t", "$3", reach)} AS queue_level FROM phis.support_tickets t
+    `SELECT ${supportTicketQueueLevelSql("t", "$3", reach, "$4")} AS queue_level FROM phis.support_tickets t
      WHERE t.site_id = $1 AND t.id = $2${condition ? ` AND ${condition}` : ""}`,
-    reach.all ? [siteId, ticketId] : [siteId, ticketId, reach.userId],
+    reach.all ? [siteId, ticketId] : [siteId, ticketId, reach.userId, await readPhiMembershipProviderIds(siteId)],
   );
   return rows.length === 0 ? null : rows[0]!.queue_level ?? 0;
 }
@@ -2524,9 +2616,9 @@ export async function readSupportTicketQueueLevel(siteId: number, ticketId: numb
 /** The reader's level in each queue of the Site they stand in (queue id to level), for the queue routes. */
 export async function readSupportQueueLevels(siteId: number, userId: number) {
   const { rows } = await getPool().query<{ id: number; level: number | null }>(
-    `SELECT queue.id, ${supportQueueLevelSql("queue.id", "$2")} AS level
+    `SELECT queue.id, ${supportQueueLevelSql("queue.id", "$2", "$3")} AS level
      FROM phis.support_queues queue WHERE queue.site_id = $1`,
-    [siteId, userId],
+    [siteId, userId, await readPhiMembershipProviderIds(siteId)],
   );
   return new Map(rows.flatMap((row) => (row.level ? [[row.id, row.level] as const] : [])));
 }

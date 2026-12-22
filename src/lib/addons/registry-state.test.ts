@@ -5,7 +5,13 @@ vi.mock("server-only", () => ({}));
 const mocks = vi.hoisted(() => ({ registry: vi.fn(), enabled: vi.fn() }));
 vi.mock("@/db/server-addons", () => ({
   getPhisAddonRegistryRecord: mocks.registry,
-  isPhisAddonEnabledForSite: mocks.enabled,
+  readPhisAddonCapabilityStates: async (addonIds: string[]) => {
+    const registry = await mocks.registry();
+    return new Map(registry ? [[addonIds[0], {
+      registry,
+      siteState: { requestedEnabled: await mocks.enabled(), configurationStatus: "ready" },
+    }]] : []);
+  },
 }));
 
 import { verifyPhisAddonRegistryState } from "./registry-state";

@@ -6,6 +6,7 @@ import {
   createMediaAssetFromUploadSession,
   getMediaAssetBySiteAndChecksum,
   getMediaUploadSessionByToken,
+  releaseMediaUploadSessionFinalizeClaim,
 } from "@/db/media";
 import {
   ensureSiteMediaConfig,
@@ -64,9 +65,27 @@ function readUploadCompletion(body: unknown) {
   return (body as { completion?: unknown }).completion;
 }
 
-export async function POST(
+type FinalizeParams = { params: Promise<{ token: string }> | { token: string } };
+/** The claim one request holds, and the status the session had before it. */
+type FinalizeClaim = { token: string; status: number };
+
+export async function POST(request: NextRequest, context: FinalizeParams) {
+  const held: { claim?: FinalizeClaim } = {};
+  try {
+    return await finalizeUpload(request, context, held);
+  } catch (error) {
+    // Everything that tears the session down has its own handling; anything else leaves it retryable.
+    if (held.claim) {
+      await releaseMediaUploadSessionFinalizeClaim(held.claim.token, held.claim.status).catch(() => {});
+    }
+    throw error;
+  }
+}
+
+async function finalizeUpload(
   request: NextRequest,
-  { params }: { params: Promise<{ token: string }> | { token: string } },
+  { params }: FinalizeParams,
+  held: { claim?: FinalizeClaim },
 ) {
   const resolvedParams = await Promise.resolve(params);
   const token = resolvedParams.token?.trim() || "";
@@ -100,6 +119,11 @@ export async function POST(
     return nextMediaError("upload_session_not_found", "Upload session not found.", 404);
   }
 
+  // Another finalize holds it; nothing here may touch the staged object or the reservation.
+  if (session.status === PhiMediaUploadSessionStatus.Finalizing) {
+    return nextMediaError("upload_session_finalizing", "Upload session is already being finalized.", 409);
+  }
+
   if (new Date(session.expiresAt).getTime() <= Date.now()) {
     await abortMediaUploadSessionByToken(token);
     return nextMediaError("upload_session_expired", "Upload session expired.", 410);
@@ -120,6 +144,22 @@ export async function POST(
   if (openedStorage.refusal) return openedStorage.refusal;
   const storageService = openedStorage.storage;
 
+  // From here on a failure deletes the objects, so only one request per session may get here. A second
+  // finalize for the same token is told so and touches nothing -- its cleanup is what used to delete the
+  // bytes the first one's Asset points at.
+  const claimed = await claimMediaUploadSessionForFinalize(
+    token,
+    isPhiMediaUploadBodyProxied(session.uploadPlanKind) ? PhiMediaUploadSessionStatus.Uploaded : null,
+  );
+  if (!claimed) {
+    return nextMediaError(
+      "upload_session_finalizing",
+      "Upload session is already being finalized.",
+      409,
+    );
+  }
+  held.claim = { token, status: session.status };
+
   // Settle the staged object first: a Provider that had the Client deliver its body in pieces assembles
   // it here, and one that took it whole simply looks. What the Client brought back travels through
   // unread -- Core has no business interpreting another Provider's completion report.
@@ -128,12 +168,12 @@ export async function POST(
     completion: readUploadCompletion(body),
   }).catch(() => null);
   if (!staged) {
-    await abortMediaUploadSessionByToken(token);
+    await abortMediaUploadSessionByToken(token, { claimed: true });
     return nextMediaError("temporary_upload_not_found", "Temporary upload not found.", 404);
   }
   if (staged.byteSize !== session.sizeBytes) {
     await storageService.deleteObject(session.stagingStorageKey).catch(() => {});
-    await abortMediaUploadSessionByToken(token);
+    await abortMediaUploadSessionByToken(token, { claimed: true });
     return nextMediaError("upload_size_mismatch", "Upload size mismatch.", 400);
   }
 
@@ -162,7 +202,7 @@ export async function POST(
   const { contentType, sniffed } = judged;
   if (!judged.allowed) {
     await storageService.deleteObject(session.stagingStorageKey).catch(() => {});
-    await abortMediaUploadSessionByToken(token);
+    await abortMediaUploadSessionByToken(token, { claimed: true });
     logRuntimeEvent("warn", "media.upload.content_refused", {
       area: readPhisMediaRequestArea(request),
       userId: authSession.userId,
@@ -213,7 +253,7 @@ export async function POST(
     session.checksumAlgorithm && session.checksumValue && staged.checksum &&
     (staged.checksum.algorithm !== session.checksumAlgorithm || staged.checksum.value !== session.checksumValue)
   ) {
-    await abortMediaUploadSessionByToken(token);
+    await abortMediaUploadSessionByToken(token, { claimed: true });
     logRuntimeEvent("error", "media.upload.checksum_mismatch", {
       area: readPhisMediaRequestArea(request),
       userId: authSession.userId,
@@ -238,7 +278,7 @@ export async function POST(
     const existingAsset = await getMediaAssetBySiteAndChecksum(site.id, session.spaceId, stagedChecksum);
     if (existingAsset) {
       await storageService.deleteObject(session.stagingStorageKey).catch(() => {});
-      await abortMediaUploadSessionByToken(token);
+      await abortMediaUploadSessionByToken(token, { claimed: true });
       logRuntimeEvent("warn", "media.upload.duplicate", {
         area: readPhisMediaRequestArea(request),
         userId: authSession.userId,
@@ -272,7 +312,7 @@ export async function POST(
   if (isSvgContentType(contentType)) {
     if (staged.byteSize > PHI_SVG_SCAN_LIMIT_BYTES) {
       await storageService.deleteObject(session.stagingStorageKey).catch(() => {});
-      await abortMediaUploadSessionByToken(token);
+      await abortMediaUploadSessionByToken(token, { claimed: true });
       return nextMediaError(
         "unsafe_svg_upload",
         `An SVG larger than ${PHI_SVG_SCAN_LIMIT_BYTES} bytes cannot be checked and is not accepted.`,
@@ -282,14 +322,14 @@ export async function POST(
     scannedBody = await storageService.readObjectHead(session.stagingStorageKey, staged.byteSize);
   }
   if (isSvgContentType(contentType) && !scannedBody) {
-    await abortMediaUploadSessionByToken(token);
+    await abortMediaUploadSessionByToken(token, { claimed: true });
     return nextMediaError("temporary_upload_not_found", "Temporary upload not found.", 404);
   }
 
   const svgValidationError = scannedBody ? validateSvgUpload(scannedBody, contentType) : null;
   if (svgValidationError) {
     await storageService.deleteObject(session.stagingStorageKey).catch(() => {});
-    await abortMediaUploadSessionByToken(token);
+    await abortMediaUploadSessionByToken(token, { claimed: true });
     logRuntimeEvent("warn", "media.upload.svg_rejected", {
       area: readPhisMediaRequestArea(request),
       userId: authSession.userId,
@@ -323,7 +363,7 @@ export async function POST(
    */
   if (isPhiImageTooLarge(imageMeta)) {
     await storageService.deleteObject(session.stagingStorageKey).catch(() => {});
-    await abortMediaUploadSessionByToken(token);
+    await abortMediaUploadSessionByToken(token, { claimed: true });
     return nextMediaError(
       "image_too_large",
       `An image may be at most ${PHI_IMAGE_MAX_EDGE_PX} pixels on either edge.`,
@@ -348,21 +388,6 @@ export async function POST(
     : null;
   const fontMetrics = fontBody ? readPhiFontMetrics(fontBody) : null;
   const assetMeta = fontMetrics ? { ...(session.meta ?? {}), font: fontMetrics } : session.meta ?? null;
-
-  // From here on a failure deletes the objects, so only one request per session may get here. A second
-  // finalize for the same token is told so and touches nothing -- its cleanup is what used to delete the
-  // bytes the first one's Asset points at.
-  const claimed = await claimMediaUploadSessionForFinalize(
-    token,
-    isPhiMediaUploadBodyProxied(session.uploadPlanKind) ? PhiMediaUploadSessionStatus.Uploaded : null,
-  );
-  if (!claimed) {
-    return nextMediaError(
-      "upload_session_finalizing",
-      "Upload session is already being finalized.",
-      409,
-    );
-  }
 
   try {
     const targetStorageKey = session.finalStorageKey ?? session.stagingStorageKey;
@@ -445,7 +470,7 @@ export async function POST(
     if (session.finalStorageKey) {
       await storageService.deleteObject(session.finalStorageKey).catch(() => {});
     }
-    await abortMediaUploadSessionByToken(token);
+    await abortMediaUploadSessionByToken(token, { claimed: true });
     return NextResponse.json(
       {
         error: "finalize_failed",

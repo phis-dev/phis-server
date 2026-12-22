@@ -48,6 +48,7 @@ export type UserSessionRecord = {
   user_site_flags?: number;
   core_role_flags?: number;
   current_policy_revision?: number;
+  factor_grace_until?: string | null;
 };
 
 // Only this file writes the column, from the same list; a state it cannot read is a broken row. Reading
@@ -81,6 +82,7 @@ export function mapSessionRow(row: UserSessionRecord) {
     siteFlags: row.user_site_flags ?? 0,
     coreRoleFlags: row.core_role_flags ?? 0,
     currentPolicyRevision: row.current_policy_revision ?? row.auth_policy_revision,
+    factorGraceUntil: row.factor_grace_until ?? null,
   };
 }
 
@@ -178,7 +180,8 @@ export const PHI_SESSION_ROW_COLUMNS = `session.id,
             account.flags AS account_flags,
             membership.user_site_flags,
             ${phiEffectiveCoreRoleFlagsSql("session.site_id", "session.user_id")} AS core_role_flags,
-            auth_config.policy_revision AS current_policy_revision`;
+            auth_config.policy_revision AS current_policy_revision,
+            auth_config.config->'policy'->'factorPolicy'->>'graceUntil' AS factor_grace_until`;
 
 export const PHI_SESSION_ROW_FROM = `phis.user_sessions AS session
      JOIN phis.user_accounts AS account
@@ -318,6 +321,35 @@ export async function getSessionFromRequest(
 }
 
 /**
+ * The language the signed-in account chose, or null: the session and the account it joins anyway, without
+ * the authorization the request actor reads. Null too where the request carries no session that counts.
+ */
+export async function getSessionPreferredLocale(
+  request: NextRequest,
+  expectedSiteId: number,
+  options: SessionAcceptOptions = {},
+) {
+  const parsed = readSessionCookie(request);
+  if (!parsed) {
+    return null;
+  }
+  const { rows } = await getPool().query<UserSessionRecord & { preferred_locale: string | null }>(phiPrepared(
+    `SELECT ${PHI_SESSION_ROW_COLUMNS},
+            account.preferred_locale
+     FROM ${PHI_SESSION_ROW_FROM}
+     WHERE session.id = $1
+     LIMIT 1`,
+    [parsed.sessionId],
+  ));
+  const row = rows[0];
+  if (!row) {
+    return null;
+  }
+  const session = await acceptSession(mapSessionRow(row), parsed, expectedSiteId, options);
+  return session ? row.preferred_locale : null;
+}
+
+/**
  * Every check a session row has to pass before it counts, for whichever read fetched it.
  *
  * `getSessionFromRequest` reads the row alone; the request-actor read fetches it together with the
@@ -373,7 +405,9 @@ export async function acceptSession(
     if (session.authState !== PHI_AUTH_SESSION_STATES.complete) {
       return null;
     }
-    if (session.currentPolicyRevision > session.authPolicyRevision) {
+    // While the factor deadline is ahead every complete session stays complete, so the settings need not be read.
+    const graceRunning = session.factorGraceUntil !== null && new Date(session.factorGraceUntil).getTime() > Date.now();
+    if (!graceRunning && session.currentPolicyRevision > session.authPolicyRevision) {
       const nextState = await import("@/lib/site-auth/assurance")
         .then(({ reevaluateCompleteSession }) => reevaluateCompleteSession({
           sessionId: session.id,
@@ -556,6 +590,28 @@ export async function revokeOtherUserSessionsForSite(input: {
        AND revoked_at IS NULL
        AND expires_at > NOW()`,
     [input.userId, input.siteId, input.exceptSessionId],
+  );
+  return rowCount ?? 0;
+}
+
+/**
+ * The other sessions of this account on this Site that still wait for a second factor, revoked: called
+ * when a factor is confirmed. Complete sessions stay. Answers how many it revoked.
+ */
+export async function revokeOtherPendingUserSessionsForSite(input: {
+  userId: number;
+  siteId: number;
+  exceptSessionId: string;
+}) {
+  const { rowCount } = await getPool().query(
+    `UPDATE phis.user_sessions
+     SET revoked_at = NOW()
+     WHERE user_id = $1
+       AND site_id = $2
+       AND id <> $3::uuid
+       AND auth_state <> $4::smallint
+       AND revoked_at IS NULL`,
+    [input.userId, input.siteId, input.exceptSessionId, PHI_AUTH_SESSION_STATES.complete],
   );
   return rowCount ?? 0;
 }

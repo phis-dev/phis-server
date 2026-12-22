@@ -288,6 +288,56 @@ describe("subscriptions on Core's own schedule", () => {
       .rejects.toMatchObject({ code: "invalid_state" });
   });
 
+  it("keeps looking hourly at a charge that cannot be made, and ends nothing over it", async () => {
+    const pool = await requirePhiTestDatabase();
+    const { api, id, subscription } = await running();
+    const dueAt = new Date(subscription.period!.endsAt).getTime();
+    const profile = async (enabled: boolean) => setPhisPaymentProfileEnabled(pool, (await readPhisPaymentProfile(pool, site.id, "sandbox"))!, enabled);
+    await profile(false);
+    try {
+      for (const at of [dueAt + 1_000, dueAt + 30 * DAY]) {
+        expect(await api.advanceSubscription(id, new Date(at))).toMatchObject({ postponed: expect.anything() });
+        expect(await read(api, id)).toMatchObject({ nextChargeAt: new Date(at + 3_600_000).toISOString() });
+      }
+      expect((await read(api, id)).status).toBe("active");
+      expect((await api.listSubscriptionPeriods(id))[0]).toMatchObject({ index: 1, status: "open" });
+      expect(remote.charges).toHaveLength(0);
+    } finally { await profile(true); }
+  });
+
+  it("looks at a subscription with an unresolved payment again in an hour, not at every run", async () => {
+    const { api, id, subscription } = await running();
+    const dueAt = new Date(subscription.period!.endsAt).getTime();
+    remote.next = "pending";
+    await api.advanceSubscription(id, new Date(dueAt + 1_000));
+    await api.advanceSubscription(id, new Date(dueAt + 60_000));
+
+    expect((await read(api, id)).nextChargeAt).toBe(new Date(dueAt + 60_000 + 3_600_000).toISOString());
+    expect(remote.charges).toHaveLength(1);
+  });
+
+  it("credits no more for the first period than was paid for it", async () => {
+    const api = await service();
+    const created = await api.createSubscription(agreement({ first: { amount: { currency: "CHF", minor: "100" }, pricing: FINAL, description: "Introductory quarter" } }));
+    remote.customerPays(created.payment!.payment.id);
+    await api.refresh(created.payment!.payment.id);
+
+    const credit = await api.subscriptionCredit(created.subscription.id);
+    expect(BigInt(credit!.credit.minor)).toBeLessThanOrEqual(BigInt(100));
+  });
+
+  it("keeps a subscription whose first payment was reserved although creating it failed afterwards", async () => {
+    const api = await service();
+    const inner = api as unknown as { createPayment(...args: unknown[]): Promise<unknown> };
+    const original = inner.createPayment.bind(api);
+    vi.spyOn(inner, "createPayment").mockImplementation(async (...args: unknown[]) => { await original(...args); throw new Error("lost after the reservation"); });
+    const input = agreement();
+    await expect(api.createSubscription(input)).rejects.toThrow("lost after the reservation");
+
+    const again = await (await service()).createSubscription(input);
+    expect(again.subscription.status).toBe("pending");
+  });
+
   it("ends at once on a declined renewal with a grace of 0", async () => {
     const { api, id, subscription } = await running({ graceDays: 0, collection: { mode: "automatic", dunning: { retryAfterDays: [] } } });
     remote.next = "declined";
@@ -360,7 +410,8 @@ describe("subscriptions on Core's own schedule", () => {
 
     const state = remote.states.get(paymentId)!;
     state.status = "captured"; state.capturedMinor = "2700";
-    await api.advanceSubscription(id, new Date(due.getTime() + 600_000));
+    // While the answer is out the schedule asks once an hour.
+    await api.advanceSubscription(id, new Date(due.getTime() + 300_000 + 3_600_000));
 
     expect(await read(api, id)).toMatchObject({ status: "active", period: { index: 1 } });
     expect(remote.charges).toHaveLength(1);

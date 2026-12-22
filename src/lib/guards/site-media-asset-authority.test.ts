@@ -14,6 +14,7 @@ const mocks = vi.hoisted(() => ({
   asset: vi.fn(),
   space: vi.fn(),
   flags: vi.fn(),
+  authorized: vi.fn(),
 }));
 
 vi.mock("@/lib/guards/site-admin-api", () => ({
@@ -23,8 +24,8 @@ vi.mock("@/lib/guards/site-admin-api", () => ({
 vi.mock("@/db/media", () => ({ getMediaAssetBySiteAndId: mocks.asset }));
 vi.mock("@/db/media-spaces", () => ({
   getMediaSpaceById: mocks.space,
-  resolveAuthorizedMediaSpace: vi.fn(),
-  PhisMediaSpaceKind: { Site: 1, User: 2, Group: 3 },
+  resolveAuthorizedMediaSpace: mocks.authorized,
+  PhisMediaSpaceKind: { Site: 1, User: 2, Group: 3, Addon: 4 },
 }));
 vi.mock("@/db/site-groups", () => ({ readEffectiveGroupMembershipFlags: mocks.flags }));
 vi.mock("@/lib/authorization", () => ({
@@ -36,6 +37,7 @@ import { PhiGroupMembershipFlags } from "@/lib/constants/site-groups";
 import {
   canTransferMediaAssetOwnership,
   requireMediaAssetContext,
+  requireMediaSpaceReadContext,
 } from "./site-media-api";
 
 const ACTOR = 42;
@@ -183,5 +185,57 @@ describe("the guard chain behind a Media refusal", () => {
     const result = await requireMediaAssetContext(request, 3, "read");
     expect(result.error?.status).toBe(401);
     expect(mocks.asset).not.toHaveBeenCalled();
+  });
+});
+
+/** Holding Media authority: the policy passes, and the Space still says whose the Asset is. */
+describe("Site Media authority and another person's Space", () => {
+  beforeEach(() => {
+    mocks.resolution.mockResolvedValue({
+      context: { site: { id: 1, key: "s" }, session: { userId: ACTOR }, siteRole: {} },
+      error: null,
+      refusedByPolicy: false,
+    });
+    mocks.asset.mockResolvedValue({ id: 3, spaceId: 5, ownerUserId: OTHER });
+  });
+
+  it.each([
+    ["the Site Space", { id: 5, kind: 1, userId: null, groupId: null }, true],
+    ["a Group Space", GROUP_SPACE, true],
+    ["their own User Space", { id: 5, kind: 2, userId: ACTOR, groupId: null }, true],
+    ["another person's User Space", { id: 5, kind: 2, userId: OTHER, groupId: null }, false],
+    ["an Add-on Space", { id: 5, kind: 4, userId: null, groupId: null }, false],
+  ] as const)("acting in %s", async (_name, space, expected) => {
+    mocks.space.mockResolvedValue(space);
+    const result = await requireMediaAssetContext(request, 3, "delete");
+    expect(result.error === null).toBe(expected);
+    if (result.error) expect(result.error.status).toBe(403);
+  });
+});
+
+describe("reading a Space without Media authority", () => {
+  const read = (spaceId: string | null) => requireMediaSpaceReadContext({
+    nextUrl: { searchParams: new URLSearchParams(spaceId ? { spaceId } : {}) },
+  } as unknown as NextRequest);
+
+  it("passes for the actor's own User Space", async () => {
+    mocks.authorized.mockResolvedValue({ ok: true, space: { id: 9, kind: 2 }, config: {} });
+    const result = await read("user");
+    expect(result.error).toBeNull();
+    expect(result.mediaAuthority).toBe(false);
+  });
+
+  it("passes for a group's Space nothing has been written to", async () => {
+    mocks.authorized.mockResolvedValue({ ok: false, reason: "space_not_materialized" });
+    expect((await read("group:7")).error).toBeNull();
+  });
+
+  it.each([
+    ["no Space named", null, undefined],
+    ["a Space that is not theirs", "group:7", { ok: false, reason: "space_forbidden" }],
+    ["the Site Space by number", "1", { ok: true, space: { id: 1, kind: 1 }, config: {} }],
+  ] as const)("refuses %s", async (_name, spaceId, resolution) => {
+    mocks.authorized.mockResolvedValue(resolution);
+    expect((await read(spaceId)).error?.status).toBe(403);
   });
 });

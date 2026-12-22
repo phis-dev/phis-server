@@ -22,6 +22,7 @@ import { requirePhisOperatorSurface } from "@/lib/operator-surfaces";
 import { hashPassword } from "@/lib/password-core";
 import { slugifyPhiSiteKey } from "@/lib/helpers/normalize";
 import type { PhiSiteInsertInput } from "@/db/cli-sites.mts";
+import { buildMailHost, normalizeHostname } from "@/lib/mail-host.mts";
 
 /**
  * Every action here writes the installation's configuration, and a Server Action is an endpoint of its
@@ -172,23 +173,6 @@ function buildDatabaseUri({
   }
 
   return url.toString();
-}
-
-function normalizeHostname(value: string) {
-  return value.trim().toLowerCase();
-}
-
-function buildMailHost(hostname: string, publicBaseUrl: string) {
-  const normalizedHostname = normalizeHostname(hostname);
-  if (normalizedHostname) {
-    return normalizedHostname;
-  }
-
-  try {
-    return new URL(publicBaseUrl).hostname.toLowerCase();
-  } catch {
-    return "";
-  }
 }
 
 function buildAvailableLocales(defaultLocale: string) {

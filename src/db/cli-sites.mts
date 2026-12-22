@@ -5,6 +5,7 @@ import type { Pool, PoolClient } from "pg";
 import { PHIS_BILLING_CUSTOMER_NUMBER_SERIES_KEY } from "@phis/contracts/billing";
 
 import { withPoolTransaction } from "../lib/db-transaction.ts";
+import { resolvePhiSupportedLocaleCode } from "../lib/locale.ts";
 import { insertPhisBillingSeries } from "./billing.mts";
 import { SITE_FLAG_ACTIVE } from "../lib/site-flags.ts";
 
@@ -320,10 +321,7 @@ export async function writePhiSiteLocalesWithDb(
   input: { siteId: number; defaultLocale: string; availableLocales: readonly string[]; supportedLocales: readonly string[] },
 ) {
   const supported = new Set(input.supportedLocales);
-  const normalize = (code: string) => {
-    const normalized = code.trim().toLowerCase().replace(/_/g, "-");
-    return supported.has(normalized) ? normalized : "";
-  };
+  const normalize = (code: string) => resolvePhiSupportedLocaleCode(code, input.supportedLocales);
   const defaultLocale = normalize(input.defaultLocale);
   if (!defaultLocale) {
     throw new Error(`The default locale must be one of translation.supportedLocales (${[...supported].join(", ")}).`);

@@ -225,7 +225,6 @@ describe("POST account/recovery-codes/regenerate", () => {
     expect(await response.json()).toEqual({ recoveryCodes: codes });
     expect(mocks.regenerate).toHaveBeenCalledWith({ userId: 42, siteId: 7 });
     expect(mocks.attemptLimit).toHaveBeenCalledWith(
-      expect.anything(),
       ["recovery-codes:current-session", "recovery-codes:7:42"],
       5,
     );

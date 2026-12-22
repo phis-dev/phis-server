@@ -2,6 +2,8 @@ import "server-only";
 
 import { createHash } from "node:crypto";
 
+import type { PoolClient } from "pg";
+
 import {
   PHIS_MEDIA_SOURCE_CURSOR_MAX_LENGTH,
   PHIS_MEDIA_SOURCE_ITEM_ID_MAX_LENGTH,
@@ -34,7 +36,7 @@ import {
 import { PhiMediaKind } from "@/lib/constants/media";
 import { logRuntimeEvent, normalizeLogThrowable } from "@/lib/log";
 import { inspectPhiMediaObject } from "@/lib/media-content-check";
-import { openSiteMediaWriteStorage, writeSiteMediaAsset } from "@/lib/site-media-write";
+import { openSiteMediaWriteStorage, putSiteMediaObject, recordSiteMediaAsset } from "@/lib/site-media-write";
 
 /*
  * Taking a file from somewhere else into the Site's library: `@phis/server/service/media-source`
@@ -114,9 +116,9 @@ type MediaSourceTarget = {
  * The resolver loads Add-on code and checks the registry; a test of what Core does around a source has
  * no business doing either.
  */
-export type MediaSourceTargetSource = (site: Site) => Promise<MediaSourceTarget[]>;
+export type MediaSourceTargetSource = (site: Site, providerKey?: string) => Promise<MediaSourceTarget[]>;
 
-const installedTargets: MediaSourceTargetSource = async (site) => {
+const installedTargets: MediaSourceTargetSource = async (site, providerKey) => {
   // Imported here rather than at the top, as the other service kinds do: the resolver reaches the
   // installed manifest, the registry and the database, and most requests never ask for a source.
   const { listPhisServiceProviders, resolvePhisServiceProvider } = await import("@/lib/addons/services");
@@ -128,6 +130,8 @@ const installedTargets: MediaSourceTargetSource = async (site) => {
   const targets: MediaSourceTarget[] = [];
   for (const provider of listPhisServiceProviders(PHIS_SERVICE_KINDS.mediaSource)) {
     if (!provider.enabled || !provider.interfaceCurrent) continue;
+    // A request that names its source builds that implementation only.
+    if (providerKey !== undefined && provider.providerKey !== providerKey) continue;
     try {
       const resolved = await resolvePhisServiceProvider(
         PHIS_SERVICE_KINDS.mediaSource,
@@ -256,7 +260,7 @@ export async function listMediaSources(site: Site) {
 async function resolveSource(site: Site, address: string) {
   const chosen = parseMediaSource(address);
   const target = chosen
-    ? (await targetSource(site)).find((candidate) => candidate.providerKey === chosen.providerKey)
+    ? (await targetSource(site, chosen.providerKey)).find((candidate) => candidate.providerKey === chosen.providerKey)
     : undefined;
   if (!chosen || !target) {
     throw new MediaSourceError("media_source_not_found", "That is not a media source this Site is offered.");
@@ -478,34 +482,56 @@ export async function importMediaSourceItem(input: {
   const profile = await getMediaStorageProfile(site.id, space.defaultStorageProfileId);
   if (!profile) throw new MediaSourceError("storage_profile_unavailable", "Storage Profile unavailable.");
 
+  // The same lookup the upload's duplicate check makes; here it is the answer, not a refusal.
+  const findExisting = async (db?: PoolClient) => {
+    const existing = await getMediaAssetBySiteAndChecksum(site.id, space.id, { algorithm: "sha256", value: sha256 }, db);
+    return existing && existing.lifecycleStatus === PhiMediaLifecycleStatus.Ready ? existing : null;
+  };
+  const before = await findExisting();
+  if (before) return before;
+
+  const opened = await openSiteMediaWriteStorage(site, profile);
+  if ("reason" in opened) {
+    throw opened.reason === "storage_profile_disabled"
+      ? new MediaSourceError("storage_profile_disabled", "Uploads into this Media Space are paused: its Storage Profile is disabled.")
+      : new MediaSourceError("storage_provider_unavailable", "Storage is not available on this server.");
+  }
+  const inspection = await inspectPhiMediaObject({
+    body: file.body,
+    declaredContentType: file.contentType,
+    space,
+    mediaConfig,
+  });
+  if (!inspection.ok) throw new MediaSourceError(inspection.code, inspection.message);
+  const overQuota = () => new MediaSourceError("media_quota_exceeded", "Media Space quota exceeded.");
+  // An early answer for a Space that is plainly full; the reservation below is what decides.
+  if (space.quotaBytes !== null && space.usedBytes + space.reservedBytes + file.body.byteLength > space.quotaBytes) {
+    throw overQuota();
+  }
+
   /*
-   * The object is written inside the transaction but outlives a failure of it: whatever rejects after
-   * `putObject` succeeded -- the callback or the COMMIT -- leaves an object no Asset points at, so the
-   * cleanup covers the whole transaction.
+   * The object is written first, so no transaction or pool connection is held while the Provider takes the
+   * bytes. It outlives every refusal and failure after that, so each of those discards it.
    */
   const written: { discard?: () => Promise<void> } = {};
   try {
-    return await withMediaSourceImportLock({ spaceId: space.id, checksum: sha256 }, async (db) => {
-      // The same lookup the upload's duplicate check makes; here it is the answer, not a refusal.
-      const existing = await getMediaAssetBySiteAndChecksum(site.id, space.id, { algorithm: "sha256", value: sha256 });
-      if (existing && existing.lifecycleStatus === PhiMediaLifecycleStatus.Ready) return existing;
-
-      const opened = await openSiteMediaWriteStorage(site, profile);
-      if ("reason" in opened) {
-        throw opened.reason === "storage_profile_disabled"
-          ? new MediaSourceError("storage_profile_disabled", "Uploads into this Media Space are paused: its Storage Profile is disabled.")
-          : new MediaSourceError("storage_provider_unavailable", "Storage is not available on this server.");
+    const object = await putSiteMediaObject({
+      site,
+      storage: opened.storage,
+      source: { body: file.body },
+      contentType: inspection.contentType,
+      originalName: file.fileName,
+      written,
+    });
+    const outcome = await withMediaSourceImportLock({ spaceId: space.id, checksum: sha256 }, async (db) => {
+      const existing = await findExisting(db);
+      if (existing) return { asset: existing, created: false };
+      // The Folder may have been locked while the bytes were written.
+      if (input.folderId !== null && await hasLockedMediaFolder(site.id, space.id, [input.folderId], db)) {
+        throw new MediaSourceError("folder_locked", "The Media Folder is locked.");
       }
-      const inspection = await inspectPhiMediaObject({
-        body: file.body,
-        declaredContentType: file.contentType,
-        space,
-        mediaConfig,
-      });
-      if (!inspection.ok) throw new MediaSourceError(inspection.code, inspection.message);
-
-      const asset = await writeSiteMediaAsset(db, {
-        site, space, profile, inspection, storage: opened.storage, body: file.body, written,
+      const asset = await recordSiteMediaAsset(db, {
+        site, space, profile, inspection, object,
         folderId: input.folderId,
         actorUserId: input.actorUserId,
         originalName: file.fileName,
@@ -520,9 +546,11 @@ export async function importMediaSourceItem(input: {
         title: file.title,
         altText: file.altText,
       });
-      if (!asset) throw new MediaSourceError("media_quota_exceeded", "Media Space quota exceeded.");
-      return asset;
+      if (!asset) throw overQuota();
+      return { asset, created: true };
     });
+    if (!outcome.created) await written.discard?.();
+    return outcome.asset;
   } catch (error) {
     await written.discard?.();
     throw error;

@@ -7,6 +7,7 @@ import { readPhisBillingDocumentNumbers, readPhisBillingSubjectNames } from "@/d
 import { getPhisAddonInstalledManifest } from "@/lib/addons/installed";
 import { getPool } from "@/lib/db";
 
+import { decodePhisBillingCursor as decodeCursor, encodePhisBillingCursor } from "./cursor.ts";
 import { PhisBillingError } from "./validation.ts";
 import { PHIS_BILLING_KINDS } from "./validation.ts";
 
@@ -105,13 +106,9 @@ export function readPhisBillingLimitParam(value: string | null): number {
   return limit;
 }
 
-export function encodePhisBillingCursor(cursor: { issuedAt: string; id: string } | null) {
-  return cursor ? Buffer.from(`${cursor.issuedAt}|${cursor.id}`).toString("base64url") : null;
-}
+export { encodePhisBillingCursor };
 
-export function decodePhisBillingCursor(value: string | null): { issuedAt: string; id: string } | null {
-  if (!value) return null;
-  const [issuedAt, id] = Buffer.from(value, "base64url").toString("utf8").split("|");
-  if (!issuedAt || !id || !Number.isFinite(Date.parse(issuedAt)) || !/^[0-9a-f-]{36}$/u.test(id)) throw new PhisBillingError("invalid_input", "cursor is the one a listing answered.");
-  return { issuedAt, id };
+/** The cursor of a query string, where an empty value is none. */
+export function decodePhisBillingCursor(value: string | null) {
+  return decodeCursor(value || null);
 }

@@ -1,4 +1,4 @@
-import { brotliCompressSync } from "node:zlib";
+import { brotliCompressSync, constants } from "node:zlib";
 import { describe, expect, it } from "vitest";
 
 import { readPhiFontMetrics, resolvePhiFontCoverage } from "@/lib/font-metrics";
@@ -157,7 +157,7 @@ const WOFF2_KNOWN_TAGS = [
  * transformed one, and taking the original instead does not lose those two tables -- it shifts every
  * table after them, so the metrics come back as noise rather than as an error.
  */
-function buildWoff2() {
+function buildWoff2(padding = 0) {
   const header = Buffer.alloc(48);
   header.write("wOF2", 0, 4, "latin1");
   header.writeUInt32BE(0x00010000, 4);
@@ -178,7 +178,7 @@ function buildWoff2() {
     stream.push(stored);
   }
 
-  const compressed = brotliCompressSync(Buffer.concat(stream));
+  const compressed = brotliCompressSync(Buffer.concat([...stream, Buffer.alloc(padding)]), { params: { [constants.BROTLI_PARAM_QUALITY]: 1 } });
   return Buffer.concat([header, ...directory, compressed]);
 }
 
@@ -217,6 +217,10 @@ describe("Font metrics", () => {
     expect(metrics!.ascent).toBe(950);
     expect(metrics!.xWidthAvg).toBe(456);
     expect(metrics!.familyName).toBe("Phi Test Sans");
+  });
+
+  it("does not unpack a woff2 past its limit", () => {
+    expect(readPhiFontMetrics(buildWoff2(65 * 1024 * 1024))).toBeNull();
   });
 
   it("records which unicode cuts a font has characters in", () => {

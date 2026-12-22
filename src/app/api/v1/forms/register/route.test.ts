@@ -8,6 +8,8 @@ const mocks = vi.hoisted(() => ({
   verifyPassword: vi.fn(),
   notify: vi.fn(),
   createIntent: vi.fn(),
+  passwordEnabled: vi.fn(),
+  submissionLimit: vi.fn(),
 }));
 
 vi.mock("@/lib/api-v1-guard", () => ({ guardApiV1: () => null }));
@@ -30,13 +32,14 @@ vi.mock("@/db/user-accounts", () => ({
 }));
 vi.mock("@/lib/password", () => ({ verifyPasswordHash: mocks.verifyPassword }));
 vi.mock("@/lib/site-auth/password-method", () => ({
-  isSitePasswordMethodEnabled: async () => true,
+  isSitePasswordMethodEnabled: mocks.passwordEnabled,
   PASSWORD_METHOD_DISABLED_RESPONSE: { code: "method_disabled" },
 }));
 vi.mock("@/lib/site-auth/attempt-limit", () => ({
   checkAuthAttemptLimit: () => null,
-  tooManyAttemptsResponse: vi.fn(),
+  tooManyAttemptsResponse: () => new Response(null, { status: 429 }),
 }));
+vi.mock("@/lib/form-submission-limit", () => ({ checkFormSubmissionLimit: mocks.submissionLimit }));
 vi.mock("@/db/registration-intents", () => ({ createRegistrationIntent: mocks.createIntent }));
 vi.mock("@/db/user-profiles", () => ({ getUserProfileByUserId: vi.fn(), upsertUserProfile: vi.fn() }));
 vi.mock("@/db/user-site-memberships", () => ({ upsertUserSiteMembership: vi.fn() }));
@@ -78,6 +81,8 @@ function noticeSent() {
 describe("registration and existing addresses", () => {
   beforeEach(() => {
     vi.clearAllMocks();
+    mocks.passwordEnabled.mockResolvedValue(true);
+    mocks.submissionLimit.mockResolvedValue(null);
     mocks.verifyPassword.mockResolvedValue(true);
     mocks.notify.mockResolvedValue("1");
     mocks.createIntent.mockResolvedValue({
@@ -91,6 +96,22 @@ describe("registration and existing addresses", () => {
     const response = await POST(request());
     expect(await response.json()).toEqual(ACCEPTED);
     expect(noticeSent()).toBe(false);
+  });
+
+  it("sends nothing past the submission limit, whether or not the address has an account", async () => {
+    mocks.submissionLimit.mockResolvedValue(60);
+    expect((await POST(request())).status).toBe(429);
+    expect(mocks.getByEmail).not.toHaveBeenCalled();
+    expect(mocks.createIntent).not.toHaveBeenCalled();
+    expect(mocks.notify).not.toHaveBeenCalled();
+  });
+
+  it("is refused while the password method is off", async () => {
+    mocks.passwordEnabled.mockResolvedValue(false);
+    const response = await POST(request());
+    expect(response.status).toBe(403);
+    expect(await response.json()).toMatchObject({ code: "method_disabled" });
+    expect(mocks.createIntent).not.toHaveBeenCalled();
   });
 
   it("keeps a usable next path, and drops an overlong one without refusing the registration", async () => {

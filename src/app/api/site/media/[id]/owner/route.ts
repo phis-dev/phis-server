@@ -8,7 +8,7 @@ import {
 } from "@/lib/guards/site-media-api";
 import { logRuntimeEvent } from "@/lib/log";
 import { serializeMediaAssetForDetail } from "@/lib/media-response";
-import { parsePositiveInt } from "@/lib/helpers/request";
+import { parseStrictPositiveInt } from "@/lib/helpers/request";
 
 export const dynamic = "force-dynamic";
 
@@ -38,7 +38,7 @@ export async function PUT(
   let siteKey: string | null = null;
   try {
     const resolvedParams = await Promise.resolve(params);
-    const assetId = parsePositiveInt(resolvedParams.id);
+    const assetId = parseStrictPositiveInt(resolvedParams.id);
     if (!assetId) {
       return NextResponse.json({ error: "Missing asset id." }, { status: 400 });
     }
@@ -57,7 +57,7 @@ export async function PUT(
     }
     const nextOwnerUserId = body.ownerUserId == null
       ? null
-      : parsePositiveInt(String(body.ownerUserId));
+      : parseStrictPositiveInt(body.ownerUserId);
     if (body.ownerUserId != null && nextOwnerUserId == null) {
       return NextResponse.json({ error: "Invalid ownerUserId." }, { status: 400 });
     }

@@ -14,10 +14,10 @@ import { PHIS_SERVICE_KINDS } from "../lib/addons/core-services.ts";
 import {
   reconcilePhiMediaStoragePoliciesWith,
   type PhiMediaStoragePolicyAdapter,
-  type PhiMediaStoragePolicyProfile,
 } from "../lib/media-storage-policies-core.ts";
 import { readMergedPhiConfigSync } from "../lib/config-files-cli.ts";
 import { buildPhiSecretReference } from "../lib/secrets/reference.ts";
+import { readPhiMediaStoragePolicyProfilesWithDb } from "../db/media-storage-policy-profiles.mts";
 
 /**
  * Storage Profiles, as an operator writes them.
@@ -324,7 +324,8 @@ export async function reconcileStoragePolicies(
   readSecret: StorageSecretReader,
 ) {
   return reconcilePhiMediaStoragePoliciesWith(
-    await readStoragePolicyProfiles(root, pool),
+    // Read the same way the Server reads it, from the merged configuration rather than from a second default.
+    await readPhiMediaStoragePolicyProfilesWithDb(pool, readMergedPhiConfigSync(root).media?.storageKeyPrefix ?? "sites"),
     (profile) => resolveProviderAdapter(
       root,
       profile.providerId,
@@ -333,44 +334,6 @@ export async function reconcileStoragePolicies(
       readSecret,
     ),
   );
-}
-
-/**
- * The same read the Server's database layer performs, here because the CLI cannot import that layer.
- *
- * `src/db/` modules are marked `server-only`, and that marker is the Client boundary -- so the CLI runs
- * under the exemption in AGENTS.md and reads with the migration connection it already holds. The shared
- * core takes these rows and holds no SQL of its own, which is what keeps one derivation for both.
- */
-async function readStoragePolicyProfiles(
-  root: string,
-  pool: Pool,
-): Promise<PhiMediaStoragePolicyProfile[]> {
-  const { rows } = await pool.query<{
-    id: number; site_id: number; provider_id: string; config: Record<string, unknown>;
-    secret_reference: string | null; site_key: string; public_base_url: string;
-  }>(
-    `SELECT p.id, p.site_id, p.provider_id, p.config, p.secret_reference,
-            s.key AS site_key, s.public_base_url
-     FROM phis.media_storage_profiles p
-     JOIN phis.sites s ON s.id = p.site_id
-     WHERE (p.flags & $1::int) = 0
-     ORDER BY p.id`,
-    // As the Server reads it: a CDN bucket takes no browser upload and stages nothing.
-    [PhiMediaStorageProfileFlags.Cdn],
-  );
-  // Read the same way the Server reads it, from the merged configuration rather than from a second default.
-  const storageKeyPrefix = readMergedPhiConfigSync(root).media?.storageKeyPrefix ?? "sites";
-  return rows.map((row): PhiMediaStoragePolicyProfile => ({
-    id: row.id,
-    siteId: row.site_id,
-    siteKey: row.site_key,
-    providerId: row.provider_id,
-    config: row.config ?? {},
-    secretReference: row.secret_reference,
-    publicBaseUrl: row.public_base_url,
-    storageKeyPrefix,
-  }));
 }
 
 /**

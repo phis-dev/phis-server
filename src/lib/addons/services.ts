@@ -1,15 +1,16 @@
 import "server-only";
 import { PhisAddonInstallationFlag } from "@phis/contracts/addon";
 
-import { getPhisAddonInstalledManifest } from "@/lib/addons/installed";
+import {
+  getPhisAddonInstalledManifest,
+  isPhisAddonRuntimeManifestCurrent,
+  readPhisAddonServability,
+} from "@/lib/addons/installed";
 import { isPhisAddonCapabilityDeliverable } from "@/lib/addons/core-capabilities";
 import { isPhisServiceInterfaceCurrent } from "@/lib/addons/core-services";
 import { verifyPhisAddonRegistryState } from "@/lib/addons/registry-state";
-import {
-  digestPhisAddonManifest,
-  validatePhisAddonManifest,
-} from "@/lib/addons/manifest";
 import type {
+  PhisAddonBuildEntry,
   PhisAddonServiceFactory,
   PhisAddonServiceProviderDescriptor,
 } from "@/lib/addons/contract";
@@ -44,13 +45,12 @@ type ResolvedServiceProvider = {
 };
 
 /**
- * Keyed by `serviceKind:providerKey:manifestDigest`.
+ * Held on the installed entry, keyed by `serviceKind:providerKey`.
  *
- * The digest belongs in the key now that an installation is no longer a build: an upgraded Add-on is
- * a different manifest, and a factory resolved from the version it replaced must not answer for it.
- * An entry from a superseded version simply stops being looked up.
+ * The entry, not the manifest digest: an artifact rebuilt under the same manifest is another module, and
+ * the desired state that names it is read into new entries. A superseded entry goes with its factories.
  */
-const resolvedProviders = new Map<string, ResolvedServiceProvider>();
+const resolvedProviders = new WeakMap<PhisAddonBuildEntry, Map<string, ResolvedServiceProvider>>();
 
 function findDeclaringEntry(serviceKind: string, providerKey: string) {
   for (const [addonId, entry] of Object.entries(getPhisAddonInstalledManifest())) {
@@ -112,8 +112,8 @@ export async function resolvePhisServiceProvider(
     throw new PhiServiceProviderUnavailableError(serviceKind, providerKey, "no installed Add-on declares it");
   }
   const { addonId, entry, descriptor } = found;
-  const cacheKey = `${serviceKind}:${providerKey}:${entry.manifestDigest}`;
-  const cached = resolvedProviders.get(cacheKey);
+  const cacheKey = `${serviceKind}:${providerKey}`;
+  const cached = resolvedProviders.get(entry)?.get(cacheKey);
   if ((entry.flags & PhisAddonInstallationFlag.Enabled) === 0) {
     throw new PhiServiceProviderUnavailableError(serviceKind, providerKey, `${addonId} is disabled`);
   }
@@ -125,11 +125,7 @@ export async function resolvePhisServiceProvider(
     );
   }
 
-  const manifestValidation = validatePhisAddonManifest(entry.manifest);
-  if (
-    !manifestValidation.manifest ||
-    digestPhisAddonManifest(manifestValidation.manifest) !== entry.manifestDigest
-  ) {
+  if (readPhisAddonServability(entry) === "invalid_manifest") {
     throw new PhiServiceProviderUnavailableError(serviceKind, providerKey, `${addonId} has an invalid build manifest`);
   }
   for (const capability of [
@@ -169,11 +165,7 @@ export async function resolvePhisServiceProvider(
 
   const runtimeModule = await entry.load();
   const runtime = runtimeModule.phisAddon;
-  const runtimeValidation = validatePhisAddonManifest(runtime?.manifest);
-  if (
-    !runtimeValidation.manifest ||
-    digestPhisAddonManifest(runtimeValidation.manifest) !== entry.manifestDigest
-  ) {
+  if (!isPhisAddonRuntimeManifestCurrent(entry, runtime)) {
     throw new PhiServiceProviderUnavailableError(
       serviceKind,
       providerKey,
@@ -190,6 +182,6 @@ export async function resolvePhisServiceProvider(
   }
 
   const resolved: ResolvedServiceProvider = { addonId, descriptor, factory };
-  resolvedProviders.set(cacheKey, resolved);
+  resolvedProviders.set(entry, (resolvedProviders.get(entry) ?? new Map()).set(cacheKey, resolved));
   return resolved;
 }

@@ -1,4 +1,4 @@
-import { mkdtemp, rm } from "node:fs/promises";
+import { mkdtemp, readdir, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
@@ -70,5 +70,24 @@ describe("reading part of a locally stored object", () => {
 
   it("answers null for an object that is not there, the way the whole-object read does", async () => {
     expect(await adapter().getObjectRangeStream("sites/demo/absent.bin", { offset: 0, length: 4 })).toBeNull();
+  });
+});
+
+describe("writing over a locally stored object", () => {
+  it("leaves a reader of the old object its whole bytes, and no half-written file behind", async () => {
+    const directory = await mkdtemp(path.join(tmpdir(), "phis-over-"));
+    try {
+      const adapter = new PhisLocalMediaStorageAdapter({ rootDir: directory, storageKeyPrefix: "sites" });
+      await adapter.putObject({ storageKey: KEY, body: BODY, contentType: "application/octet-stream" });
+      const reader = (await adapter.getObjectStream(KEY))!;
+      await adapter.putObject({ storageKey: KEY, body: Buffer.from("new"), contentType: "application/octet-stream" });
+
+      expect(await new Response(reader).text()).toBe(BODY.toString());
+      expect((await adapter.getObject(KEY))!.toString()).toBe("new");
+      expect((await adapter.listPrefix("sites/demo")).map((head) => head.storageKey)).toEqual([KEY]);
+      expect(await readdir(path.join(directory, "sites/demo"))).toEqual(["ranged.bin", "ranged.bin.meta.json"]);
+    } finally {
+      await rm(directory, { recursive: true, force: true });
+    }
   });
 });

@@ -3,6 +3,7 @@ import { beforeEach, describe, expect, it, vi } from "vitest";
 const mocks = vi.hoisted(() => ({
   createSupportTicket: vi.fn(),
   getSupportTicketWithType: vi.fn(),
+  findSupportTicketByExternalRef: vi.fn(),
 }));
 
 vi.mock("@/lib/db", () => ({ getPool: () => ({}) }));
@@ -17,7 +18,9 @@ vi.mock("@/db/support-allowance", () => ({
 vi.mock("@/db/support", () => ({
   addSupportTicketTask: vi.fn(),
   createSupportTicket: mocks.createSupportTicket,
+  findSupportTicketByExternalRef: mocks.findSupportTicketByExternalRef,
   findSupportTicketByThread: vi.fn(),
+  isSupportExternalRefTaken: (error: { code?: string }) => error.code === "23505",
   getSupportQueueIdByKey: async () => 3,
   getSupportTicketDetail: vi.fn(),
   getSupportTicketIdForTask: vi.fn(),
@@ -60,5 +63,37 @@ describe("support:v1 create and the opening message's language", () => {
   it("declares nothing where the integration said nothing", async () => {
     await capability().create({ typeKey: "request", subject: "s", message: "m" });
     expect(mocks.createSupportTicket).toHaveBeenCalledWith(expect.objectContaining({ messageSourceLang: null }));
+  });
+});
+
+describe("support:v1 create delivered again", () => {
+  const ticket = {
+    id: 11, threadId: 90, subject: "s", status: 0, queueId: 3,
+    typeId: 5, typeKey: "request", typeFlags: 0, typeClosePolicy: 0,
+    createdAt: "2026-11-26T00:00:00.000Z", updatedAt: "2026-11-26T00:00:00.000Z",
+  };
+  const create = () => capability().create({ typeKey: "request", subject: "s", message: "m", externalRef: "issue-1" });
+
+  beforeEach(() => {
+    mocks.createSupportTicket.mockReset().mockResolvedValue({ ticket: { id: 11 } });
+    mocks.getSupportTicketWithType.mockReset().mockResolvedValue(ticket);
+    mocks.findSupportTicketByExternalRef.mockReset().mockResolvedValue(null);
+  });
+
+  it("keeps the reference under the Add-on's name", async () => {
+    await create();
+    expect(mocks.createSupportTicket).toHaveBeenCalledWith(expect.objectContaining({ referenceProviderId: "@phis/github" }));
+  });
+
+  it("answers with the ticket the reference opened", async () => {
+    mocks.findSupportTicketByExternalRef.mockResolvedValue({ ticketId: 11 });
+    await expect(create()).resolves.toMatchObject({ id: 11 });
+    expect(mocks.createSupportTicket).not.toHaveBeenCalled();
+  });
+
+  it("answers with the other ticket where the reference was taken meanwhile", async () => {
+    mocks.findSupportTicketByExternalRef.mockResolvedValueOnce(null).mockResolvedValue({ ticketId: 11 });
+    mocks.createSupportTicket.mockRejectedValue(Object.assign(new Error("duplicate"), { code: "23505" }));
+    await expect(create()).resolves.toMatchObject({ id: 11 });
   });
 });

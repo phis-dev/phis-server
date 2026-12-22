@@ -518,6 +518,7 @@ Sets the Site's active flag.
 Destructive. Deletes the `phis.sites` row (and whatever cascades from it in the database) and removes
 `sites.overrides.<key>` from `phis-runtime.json`. It does not touch the Site's source directory,
 release artifacts, secrets stored under `site:<key>:...`, or web server and service configuration.
+Stored media and CDN objects stay in their storage, and no row names them afterwards.
 There is no confirmation.
 
 ### `phis site locale add --key <site key> --locale <locale>`
@@ -2070,7 +2071,8 @@ Uploads one file to `<name>/<version>/<file>` (the file name is `--as`, else the
 with origin `cli`. It is the operator's road into the CDN pipeline the CDN page and `cdn-publish:v1` share
 (`src/lib/cdn-publish.mts`). The bytes go from the file straight to the storage over the Provider's presigned
 plan, in 16 MiB parts above one part, with each part's SHA-256 signed in where the Profile verifies SHA-256.
-A key that is taken, in the catalogue or in the bucket, or with an upload open on the CDN page, is refused:
+A key that is taken, in the catalogue or in the bucket, or with an upload open (the CDN page's, an Add-on's,
+or a killed run of this command with another file, until `cdn-uploads.prune` ends it a day later), is refused:
 publish a new version instead. A failed run of a multipart upload is carried on by running the same command
 again, which sends only the missing parts.
 
@@ -2120,6 +2122,7 @@ expires, and `--delete` removes the bytes from the private bucket.
 Lists the bucket and compares it with the catalogue's copies (links are not checked): objects nobody recorded
 (written with another tool), offered files whose bytes are gone, and sizes that disagree. `--adopt` records the
 unrecorded objects whose keys and types are publishable with origin `cli`, hashing each once, and checks again.
+An object of an upload that is still open is left to that upload.
 The result says `ok: false` unless bucket and catalogue agree (`PhisCdnCheckReportFlags.Consistent`). Where the
 CDN has a private bucket it is checked against the Private files the same way; an object in the wrong bucket is
 named, and nothing in the private bucket is adopted.

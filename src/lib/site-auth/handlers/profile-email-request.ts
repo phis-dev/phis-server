@@ -10,6 +10,7 @@ import { notifyPhiPerson } from "@/lib/notifications/enqueue";
 import { getSiteMailConfig } from "@/lib/form-config";
 import { logRuntimeEvent } from "@/lib/log";
 import { verifyPasswordHash } from "@/lib/password";
+import { checkAuthAttemptLimit, tooManyAttemptsResponse } from "@/lib/site-auth/attempt-limit";
 import { requireAuthenticatedSiteUser } from "@/lib/site-auth/authenticated-site-user";
 import { normalizeString } from "@/lib/helpers/request";
 import { isPhiEmailAddress } from "@/lib/helpers/normalize";
@@ -47,6 +48,11 @@ export async function POST(request: NextRequest) {
 
   if (!user.passwordHash) {
     return NextResponse.json({ error: "Unauthorized." }, { status: 401 });
+  }
+
+  const retryAfter = await checkAuthAttemptLimit([`profile-password:${user.id}`]);
+  if (retryAfter !== null) {
+    return tooManyAttemptsResponse(retryAfter);
   }
 
   const validPassword = await verifyPasswordHash(user.passwordHash, currentPassword);

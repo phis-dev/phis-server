@@ -1,7 +1,7 @@
 import "server-only";
 
 import type { PhisAddonBuildEntry } from "./contract.ts";
-import { getPhisAddonRegistryRecord, isPhisAddonEnabledForSite } from "@/db/server-addons";
+import { getPhisAddonRegistryRecord, readPhisAddonCapabilityStates } from "@/db/server-addons";
 
 /**
  * Whether the build in this process and the registry row agree enough to run the Add-on's code.
@@ -16,7 +16,10 @@ export async function verifyPhisAddonRegistryState(
   entry: PhisAddonBuildEntry,
   siteId: number | null,
 ) {
-  const registry = await getPhisAddonRegistryRecord(entry.manifest.addonId);
+  const { addonId } = entry.manifest;
+  // For a Site, the registry row and the Site's row come from one statement.
+  const state = siteId === null ? null : (await readPhisAddonCapabilityStates([addonId], siteId)).get(addonId);
+  const registry = siteId === null ? await getPhisAddonRegistryRecord(addonId) : state?.registry;
   if (!registry) {
     return "unavailable" as const;
   }
@@ -34,7 +37,7 @@ export async function verifyPhisAddonRegistryState(
   }
   if (
     siteId !== null &&
-    !(await isPhisAddonEnabledForSite(entry.manifest.addonId, siteId))
+    !(state?.siteState?.requestedEnabled && state.siteState.configurationStatus === "ready")
   ) {
     return "hidden" as const;
   }

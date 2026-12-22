@@ -107,12 +107,15 @@ export function buildPhisAddonStorageCapability(input: {
   siteId: number;
   siteKey: string;
   readMaxObjectBytes: () => Promise<number>;
-  /** An unverified hook: it gets no signed address, since one hands an object to whoever holds it. */
+  /** An unverified hook: it changes nothing, and gets no signed address, which hands an object to whoever holds it. */
   unauthenticated?: boolean;
 }): PhisStorageCapabilityV1 {
   const { addonId, siteId, siteKey, readMaxObjectBytes } = input;
   return Object.freeze({
     async put({ key, body, byteSize, contentType }) {
+      if (input.unauthenticated) {
+        throw new PhisAddonStorageError("An unverified hook writes nothing.");
+      }
       const relative = requireKey(key);
       if (!Number.isInteger(byteSize) || byteSize <= 0) {
         throw new PhisAddonStorageError("A write must state a whole number of bytes above zero.");
@@ -278,6 +281,9 @@ export function buildPhisAddonStorageCapability(input: {
     },
 
     async remove(key) {
+      if (input.unauthenticated) {
+        throw new PhisAddonStorageError("An unverified hook removes nothing.");
+      }
       const relative = requireKey(key);
       const { service, prefix } = await resolveStorage(siteId, siteKey, addonId);
       const existed = await service.headObject(`${prefix}/${relative}`);

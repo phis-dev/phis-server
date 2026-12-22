@@ -28,9 +28,9 @@ import { createPhisMediaStorageServiceForProfile, type PhisMediaStorageService }
  *   or its Provider cannot be opened on this Instance;
  * - the object put through it, from bytes in hand or streamed, its SHA-256 taken from what was written;
  * - the Asset row and the quota booked in the caller's transaction: reserved and committed together, so a
- *   refusal or a rollback books nothing. Bytes in hand are reserved before they are written
- *   (`writeSiteMediaAsset`); a stream is written first and booked after (`recordSiteMediaAsset`), because
- *   no transaction is held open while a body arrives.
+ *   refusal or a rollback books nothing. The three importers write the object first and book it after
+ *   (`recordSiteMediaAsset`), so no transaction or pool connection is held while the Provider takes it;
+ *   `writeSiteMediaAsset` reserves before it writes, for a small body inside its caller's transaction.
  *
  * The object is written before the row and outlives a failure of the transaction, so the caller keeps the
  * `discard` of what was written and calls it on every path that does not end in a committed Asset.
@@ -169,8 +169,7 @@ export async function writeSiteMediaAsset(db: PoolClient, input: SiteMediaAssetF
 }
 
 /**
- * The Asset for an object already written -- streamed outside any transaction, as `phis media import` does
- * -- with its bytes reserved and committed in `db`'s. Null where the quota has no room: nothing is booked
+ * The Asset for an object already written outside any transaction -- as the three importers do -- with its bytes reserved and committed in `db`'s. Null where the quota has no room: nothing is booked
  * then, and the caller discards the object.
  */
 export async function recordSiteMediaAsset(db: PoolClient, input: SiteMediaAssetFields & {

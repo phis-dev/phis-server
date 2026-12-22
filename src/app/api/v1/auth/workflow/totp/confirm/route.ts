@@ -1,7 +1,7 @@
 import { NextRequest, NextResponse } from "next/server";
 
 import { confirmPendingTotpFactor } from "@/db/user-auth-factors";
-import { getSessionFromRequest } from "@/db/user-sessions";
+import { getSessionFromRequest, revokeOtherPendingUserSessionsForSite } from "@/db/user-sessions";
 import { verifyCsrfRequest } from "@/lib/auth";
 import { guardApiV1 } from "@/lib/api-v1-guard";
 import { pendingSessionMayEnrollFactor } from "@/lib/site-auth/assurance";
@@ -42,6 +42,12 @@ export async function POST(request: NextRequest) {
   if (!confirmed) {
     return NextResponse.json({ error: "Invalid authenticator code." }, { status: 400 });
   }
+  // A sign-in still waiting elsewhere was begun before this factor existed.
+  await revokeOtherPendingUserSessionsForSite({
+    userId: session.userId,
+    siteId: session.siteId,
+    exceptSessionId: session.id,
+  });
   if (session.authState === PHI_AUTH_SESSION_STATES.factorEnrollmentRequired) {
     return createCompletedAuthWorkflowResponse({
       session,

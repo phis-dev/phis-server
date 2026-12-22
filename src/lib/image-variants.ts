@@ -1,5 +1,7 @@
 import "server-only";
 
+import { createHash } from "node:crypto";
+
 import sharp, { type Sharp } from "sharp";
 
 import { getImageAssetVariantByAssetIdAndKey, upsertImageAssetVariant, type MediaAssetRecord } from "@/db/media";
@@ -13,7 +15,8 @@ import {
 } from "@/lib/constants/media";
 import { normalizeMediaFocalRect } from "@/db/media";
 import type { PhisMediaObjectHead } from "@phis/contracts/addon";
-import { createPhisMediaStorageServiceForProfile } from "@/lib/media-storage";
+import type { PhisMediaStorageService } from "@/lib/media-storage";
+import { requirePhisMediaStorage } from "@/lib/media-storage-route";
 import { getMediaStorageProfile } from "@/db/media-spaces";
 
 export type EnsureImageAssetVariantResult = {
@@ -30,13 +33,25 @@ export type EnsureImageAssetVariantResult = {
    * reading the variant row, the Profile and the head again after this cost it twice the work.
    */
   head: PhisMediaObjectHead;
-  storage: Awaited<ReturnType<typeof createPhisMediaStorageServiceForProfile>>;
+  storage: PhisMediaStorageService;
 };
 
-/** The object key of one rendition, ending in its format's extension. */
-function buildVariantStorageKey(assetStorageKey: string, variantKey: number, format: PhiImageAssetVariantSpec["format"]) {
+/**
+ * The object key of one rendition, ending in its format's extension. A crop around a focal rectangle names
+ * the rectangle: a render still running for the previous one writes elsewhere, and its row no longer
+ * matches. Not `variantVersion`, which starts over once the rectangle was cleared.
+ */
+function buildVariantStorageKey(
+  assetStorageKey: string,
+  variantKey: number,
+  format: PhiImageAssetVariantSpec["format"],
+  focalRect: ReturnType<typeof normalizeMediaFocalRect>,
+) {
   const normalizedAssetKey = assetStorageKey.trim().replace(/\/+$/g, "");
-  return `${normalizedAssetKey}.__variants/${variantKey}.${format === "jpeg" ? "jpg" : "webp"}`;
+  const crop = focalRect
+    ? `.${createHash("sha256").update([focalRect.x, focalRect.y, focalRect.width, focalRect.height].join(",")).digest("hex").slice(0, 12)}`
+    : "";
+  return `${normalizedAssetKey}.__variants/${variantKey}${crop}.${format === "jpeg" ? "jpg" : "webp"}`;
 }
 
 function clamp(value: number, min: number, max: number) {
@@ -129,6 +144,7 @@ function isImageAsset(asset: MediaAssetRecord) {
 export async function ensureImageAssetVariant(
   asset: MediaAssetRecord,
   variantKey: number,
+  siteKey?: string | null,
 ): Promise<EnsureImageAssetVariantResult | null> {
   if (!isImageAsset(asset)) {
     return null;
@@ -140,16 +156,21 @@ export async function ensureImageAssetVariant(
   }
 
   const existing = await getImageAssetVariantByAssetIdAndKey(asset.id, variantKey);
+  // Only a cover crop depends on the focal rectangle.
+  const focalRect = spec.fit === "cover"
+    ? normalizeMediaFocalRect(asset.meta && typeof asset.meta === "object" ? asset.meta.focalRect : null)
+    : null;
+  const variantStorageKey = buildVariantStorageKey(asset.storageKey, variantKey, spec.format, focalRect);
 
   const createStorageService = async (storageProfileId: number) => {
     const profile = await getMediaStorageProfile(asset.siteId, storageProfileId);
     if (!profile) {
       throw new Error(`Media Storage Profile ${storageProfileId} is unavailable.`);
     }
-    return await createPhisMediaStorageServiceForProfile(profile);
+    return await requirePhisMediaStorage(profile, siteKey);
   };
 
-  if (existing) {
+  if (existing && existing.storageKey === variantStorageKey) {
     const existingStorageService = await createStorageService(existing.storageProfileId);
     const existingHead = await existingStorageService.headObject(existing.storageKey);
     if (existingHead) {
@@ -175,34 +196,24 @@ export async function ensureImageAssetVariant(
   }
 
   const normalizedVariantKey = variantKey;
-  const variantStorageKey = buildVariantStorageKey(asset.storageKey, normalizedVariantKey, spec.format);
   /*
    * A variant is never larger than its original, unless it promises its exact box: a link preview's
    * picture is stated in the head as 1200 x 630 before anybody fetches it, so a smaller original is
    * enlarged to that rather than delivered at its own size.
    */
   const withoutEnlargement = (spec.flags & PhiImageAssetVariantSpecFlags.ExactSize) === 0;
-  const orientedSourceBody = await sharp(sourceBody, { failOn: "none" }).rotate().toBuffer();
-  const sourceMetadata = await sharp(orientedSourceBody, { failOn: "none" }).metadata();
-  const focalRect = normalizeMediaFocalRect(asset.meta && typeof asset.meta === "object" ? asset.meta.focalRect : null);
+  // One decode: the orientation is applied in the pipeline that resizes, never to an encoded copy first.
+  const oriented = () => sharp(sourceBody, { failOn: "none" }).autoOrient();
+  const sourceMetadata = await sharp(sourceBody, { failOn: "none" }).metadata();
+  // The crop box is measured on the picture as it is shown, not as it is stored.
+  const { width: sourceWidth, height: sourceHeight } = sourceMetadata.autoOrient ?? sourceMetadata;
 
-  let pipeline = sharp(orientedSourceBody, { failOn: "none" });
+  let pipeline = oriented();
   let fallbackPipeline: Sharp | null = null;
-  if (
-    focalRect &&
-    sourceMetadata.width &&
-    sourceMetadata.height &&
-    spec.fit === "cover"
-  ) {
-    const cropBox = resolveCoverCropBox(
-      sourceMetadata.width,
-      sourceMetadata.height,
-      spec.width,
-      spec.height,
-      focalRect,
-    );
-    const extractArea = sanitizeExtractArea(cropBox, sourceMetadata.width, sourceMetadata.height);
-    fallbackPipeline = sharp(orientedSourceBody, { failOn: "none" }).resize(spec.width, spec.height, {
+  if (focalRect && sourceWidth && sourceHeight) {
+    const cropBox = resolveCoverCropBox(sourceWidth, sourceHeight, spec.width, spec.height, focalRect);
+    const extractArea = sanitizeExtractArea(cropBox, sourceWidth, sourceHeight);
+    fallbackPipeline = oriented().resize(spec.width, spec.height, {
       fit: spec.fit,
       withoutEnlargement,
     });
@@ -257,6 +268,11 @@ export async function ensureImageAssetVariant(
     height: rendered.info.height ?? spec.height,
     blurDataUrl: null,
   });
+
+  // The row no longer names the rendition it held: its object goes, or nothing would ever name it again.
+  if (existing && existing.storageKey !== storedObject.storageKey) {
+    await (await createStorageService(existing.storageProfileId)).deleteObject(existing.storageKey).catch(() => false);
+  }
 
   return {
     storageKey: storedObject.storageKey,

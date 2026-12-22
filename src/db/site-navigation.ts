@@ -868,7 +868,12 @@ export async function saveSiteNavigationDraftRevision(
 
 export async function publishSiteNavigationRevision(
   siteId: number,
-  input: { key: string; revisionId?: number | null },
+  input: {
+    key: string;
+    revisionId?: number | null;
+    /** Set by the publish route: refuses a Draft that names a target that is gone, as a save does. */
+    checkReferences?: boolean;
+  },
 ) {
   if (!Number.isInteger(siteId) || siteId <= 0) {
     throw new Error("siteId must be a positive integer.");
@@ -884,6 +889,18 @@ export async function publishSiteNavigationRevision(
       { key: normalizedKey, revisionId: input.revisionId },
     );
     const overlay = parseSiteNavigationOverlay(revision.treeJson, normalizedKey);
+    // A restored Draft that was not saved since may name a target that is gone; indexing what goes live
+    // refuses it. The published revision again and a Site transfer are not checked.
+    if (input.checkReferences && revision.id !== scope.publishedRevisionId) {
+      await replaceSiteRevisionReferencesWithDb(client, NAVIGATION, {
+        siteId,
+        scopeId: scope.id,
+        revisionId: revision.id,
+        references: collectSiteCmsReferences(overlay, {
+          targetAreaId: resolvePhisCmsAreaMask(normalizedKey.slice(0, normalizedKey.indexOf(":"))),
+        }),
+      });
+    }
     await publishSiteKeyedRevisionWithDb(client, NAVIGATION, scope, revision);
     return { revisionId: revision.id, nextNodeSequence: revision.nextNodeSequence, overlay };
   });

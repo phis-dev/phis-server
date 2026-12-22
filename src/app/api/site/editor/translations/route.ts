@@ -25,8 +25,8 @@ import { logRuntimeEvent } from "@/lib/log";
 import {
   normalizeString,
   parsePhiPagination,
-  parsePositiveIntWithFallback,
   readRequestBody,
+  parseStrictPositiveInt,
 } from "@/lib/helpers/request";
 
 export const dynamic = "force-dynamic";
@@ -38,11 +38,7 @@ const TRANSLATION_EDITOR_STATUSES = new Set<SiteTranslationEditorStatus>([
 ]);
 
 function normalizePositiveInt(value: unknown) {
-  if (typeof value === "number" && Number.isInteger(value) && value > 0) {
-    return value;
-  }
-
-  return Number.parseInt(normalizeString(value), 10);
+  return parseStrictPositiveInt(value) ?? 0;
 }
 
 function normalizeStatus(value: string | null): SiteTranslationEditorStatus {
@@ -227,7 +223,7 @@ export async function DELETE(request: NextRequest) {
     return NextResponse.json({ error: "Site not found." }, { status: 404 });
   }
 
-  const msgId = parsePositiveIntWithFallback(searchParams.get("msgId"), 0);
+  const msgId = parseStrictPositiveInt(searchParams.get("msgId")) ?? 0;
 
   if (scope === "external-unit") {
     const result = await deleteSiteExternalTranslationUnit({ siteId: site.id, msgId });

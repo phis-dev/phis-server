@@ -81,7 +81,7 @@ export async function GET(
     return new NextResponse(null, { status: 404 });
   }
   if (variantKey != null) {
-    const variant = await ensureImageAssetVariant(asset, variantKey).catch(() => null);
+    const variant = await ensureImageAssetVariant(asset, variantKey, site.key).catch(() => null);
     const body = variant ? await variant.storage.getObjectStream(variant.storageKey) : null;
     if (variant && body) {
       return new NextResponse(body, {

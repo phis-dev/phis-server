@@ -6,7 +6,8 @@ import { describe, expect, it } from "vitest";
 import { isPhiCodepointInRanges, PHI_FONT_SUBSET_RANGES, PhiFontSubsetKey } from "@phis/contracts/media";
 
 import { readPhiFontCodepoints } from "@/lib/font-metrics";
-import { cutPhiFontSubset, selectPhiFontSubsetCodepoints } from "@/lib/font-subsets";
+import type { MediaAssetRecord } from "@/db/media";
+import { cutPhiFontSubset, ensureFontAssetSubset, selectPhiFontSubsetCodepoints } from "@/lib/font-subsets";
 
 const require = createRequire(import.meta.url);
 
@@ -80,5 +81,14 @@ describe("Font subsets", () => {
   it("keeps in the rest exactly what no named range holds", () => {
     const rest = selectPhiFontSubsetCodepoints([0x41, 0x416, 0x3042, 0x1f600], PhiFontSubsetKey.Rest);
     expect(rest).toEqual([0x3042, 0x1f600]);
+  });
+
+  it("answers a cut the upload did not record without reading the Asset's storage or rows", async () => {
+    const asset = {
+      id: 1, siteId: 1, contentType: "font/woff2", storageKey: "k", storageProfileId: 1,
+      meta: { font: { coverage: { subsets: [PhiFontSubsetKey.Latin] } } },
+    } as unknown as MediaAssetRecord;
+    // No database is mocked: reaching for one would fail.
+    await expect(ensureFontAssetSubset(asset, PhiFontSubsetKey.Greek)).resolves.toBeNull();
   });
 });

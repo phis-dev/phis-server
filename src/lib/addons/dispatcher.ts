@@ -33,7 +33,8 @@ import {
 import {
   } from "@/lib/addons/manifest";
 import { guardApiV1 } from "@/lib/api-v1-guard";
-import { decidePhisAreaAdmission, phisOwnLadderOf, readPhisActingSubject } from "@/lib/addons/levels-capability";
+import { decidePhisAreaAdmission, phisActingSubjectWithLadder, phisOwnLadderOf } from "@/lib/addons/levels-capability";
+import { getEffectiveUserSiteAuthorization } from "@/db/user-site-memberships";
 import { isPhiCmsStaffAreaKey } from "@phis/contracts/cms";
 import { createLogger } from "@/lib/log";
 import { getPhisConfigSync } from "@/lib/config";
@@ -114,23 +115,40 @@ function findDescriptor<T extends { method: string; path: string }>(
   return null;
 }
 
+/**
+ * The body, read no further than the limit: a chunked request declares no length, and buffering it whole
+ * before comparing would let a public hook be handed as much memory as a caller cares to send.
+ */
 async function readRequestBody(request: Request, limit: number) {
+  const tooLarge = () => ({
+    body: null,
+    error: NextResponse.json({ error: "Request body too large." }, { status: 413 }),
+  });
   const declaredLength = Number(request.headers.get("content-length") ?? "0");
   if (Number.isFinite(declaredLength) && declaredLength > limit) {
-    return {
-      body: null,
-      error: NextResponse.json({ error: "Request body too large." }, { status: 413 }),
-    };
+    return tooLarge();
   }
 
-  const body = new Uint8Array(await request.arrayBuffer());
-  if (body.byteLength > limit) {
-    return {
-      body: null,
-      error: NextResponse.json({ error: "Request body too large." }, { status: 413 }),
-    };
+  const chunks: Uint8Array[] = [];
+  let length = 0;
+  const reader = request.body?.getReader();
+  while (reader) {
+    const { done, value } = await reader.read();
+    if (done) break;
+    length += value.byteLength;
+    if (length > limit) {
+      await reader.cancel().catch(() => undefined);
+      return tooLarge();
+    }
+    chunks.push(value);
   }
 
+  const body = new Uint8Array(length);
+  let offset = 0;
+  for (const chunk of chunks) {
+    body.set(chunk, offset);
+    offset += chunk.byteLength;
+  }
   return { body, error: null };
 }
 
@@ -189,8 +207,10 @@ async function resolveApiIdentity(
      * nothing more is read for it. Refused with 403 and nothing more: what would have been needed is the
      * Site's staffing, not the caller's business.
      */
+    let authorization: Awaited<ReturnType<typeof getEffectiveUserSiteAuthorization>> | undefined;
     if (isPhiCmsStaffAreaKey(descriptor.area)) {
-      const subject = await readPhisActingSubject(site.id, session.userId, phisOwnLadderOf(ownManifest));
+      authorization = await getEffectiveUserSiteAuthorization(session.userId, site.id);
+      const subject = phisActingSubjectWithLadder(authorization, phisOwnLadderOf(ownManifest));
       const admission = decidePhisAreaAdmission(subject, descriptor.area, descriptor.requires);
       if (!admission.admitted) {
         return {
@@ -204,6 +224,8 @@ async function resolveApiIdentity(
       error: null,
       site,
       actor: { kind: "user", id: session.userId } as const,
+      // Read once per request: the capabilities answer the handler's questions from the same snapshot.
+      authorization,
     };
   }
 
@@ -810,6 +832,7 @@ async function dispatchAddonRequest(
           paymentHook: kind === "hook" ? { method: request.method, headers: Object.fromEntries(withoutPhisClientHeaders(request.headers).entries()), body: bodyResult.body } : undefined,
           unauthenticated: identity.actor === null,
           availableLocales: siteLocales,
+          actorAuthorization: "authorization" in identity ? identity.authorization : undefined,
         }),
         signal: request.signal,
       },

@@ -384,10 +384,12 @@ export async function hasLockedMediaFolder(
   siteId: number,
   spaceId: number,
   folderIds: readonly (number | null | undefined)[],
+  // The caller's transaction client: a holder of one connection must not ask the pool for a second.
+  db?: DbQueryable,
 ) {
   const ids = Array.from(new Set(folderIds.filter((id): id is number => typeof id === "number" && id > 0)));
   if (ids.length === 0) return false;
-  const { rowCount } = await getPool().query(
+  const { rowCount } = await (db ?? getPool()).query(
     `SELECT 1 FROM phis.media_folders
       WHERE site_id = $1 AND space_id = $2 AND id = ANY($3::int[]) AND (flags & $4) <> 0 LIMIT 1`,
     [siteId, spaceId, ids, PhiMediaFolderFlags.Locked],
@@ -625,9 +627,10 @@ export async function getMediaAssetBySiteAndChecksum(
   siteId: number,
   spaceId: number,
   checksum: { algorithm: string; value: string },
+  db?: DbQueryable,
 ) {
   if (!isPhisMediaIdentityChecksum(checksum.algorithm)) return null;
-  const { rows } = await getPool().query<AssetRow>(
+  const { rows } = await (db ?? getPool()).query<AssetRow>(
     `SELECT ${ASSET_COLUMNS} FROM phis.media_assets
       WHERE site_id = $1 AND space_id = $2 AND checksum_algorithm = $3 AND checksum_value = $4 LIMIT 1`,
     [siteId, spaceId, checksum.algorithm, checksum.value.trim()],
@@ -1091,18 +1094,21 @@ export async function deleteMediaUploadSessionByToken(token: string) {
  * release idempotent: a second call finds no row and therefore releases nothing, so a retry can never
  * free bytes that belong to another session's reservation. The plain delete remains for the success
  * path, where the reservation has already been committed to `used_bytes`.
+ *
+ * A session a finalize has claimed is left alone unless the caller is that finalize (`claimed`):
+ * removing it would pull the reservation out from under the Asset being created.
  */
-export async function abortMediaUploadSessionByToken(token: string) {
+export async function abortMediaUploadSessionByToken(token: string, options: { claimed?: boolean } = {}) {
   const result = await getPool().query(
     `WITH removed AS (
-       DELETE FROM phis.media_upload_sessions WHERE token = $1
+       DELETE FROM phis.media_upload_sessions WHERE token = $1 AND ($2 OR status <> $3)
        RETURNING space_id, size_bytes
      )
      UPDATE phis.media_spaces s
      SET reserved_bytes = GREATEST(0, s.reserved_bytes - r.size_bytes), updated_at = NOW()
      FROM removed r
      WHERE s.id = r.space_id`,
-    [token.trim()],
+    [token.trim(), options.claimed === true, PhiMediaUploadSessionStatus.Finalizing],
   );
   return (result.rowCount ?? 0) > 0;
 }
@@ -1240,4 +1246,12 @@ export async function claimMediaUploadSessionForFinalize(
     [token.trim(), PhiMediaUploadSessionStatus.Finalizing, requiredStatus],
   );
   return (result.rowCount ?? 0) > 0;
+}
+
+/** Gives a claim back where the finalize failed before touching anything, so it can be retried. */
+export async function releaseMediaUploadSessionFinalizeClaim(token: string, status: number) {
+  await getPool().query(
+    `UPDATE phis.media_upload_sessions SET status = $2, updated_at = NOW() WHERE token = $1 AND status = $3`,
+    [token.trim(), status, PhiMediaUploadSessionStatus.Finalizing],
+  );
 }

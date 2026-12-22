@@ -2,6 +2,8 @@ import "server-only";
 
 import { createHash } from "node:crypto";
 
+import type { PoolClient } from "pg";
+
 import { hasLockedMediaFolder, normalizeFolderPathSegment } from "@/db/media";
 import {
   ensureSiteMediaConfig,
@@ -24,8 +26,9 @@ import {
   writeSiteModuleMediaFolder,
 } from "@/db/site-module-media";
 import { PhisSiteModuleMediaFlag } from "@/lib/constants/media";
+import { getPool } from "@/lib/db";
 import { inspectPhiMediaObject } from "@/lib/media-content-check";
-import { openSiteMediaWriteStorage, writeSiteMediaAsset } from "@/lib/site-media-write";
+import { openSiteMediaWriteStorage, putSiteMediaObject, recordSiteMediaAsset } from "@/lib/site-media-write";
 import {
   PHIS_MODULE_MEDIA_FOLDER_NAME_MAX_LENGTH,
   PHIS_MODULE_MEDIA_TEXT_MAX_LENGTH,
@@ -105,7 +108,7 @@ export async function importModuleMediaFolder(site: Site, input: PhisModuleMedia
       }
       parentId = parent.folderId;
       // As an upload and a hand-made sub-folder: nothing is created in a locked Folder.
-      if (await hasLockedMediaFolder(site.id, space.id, [parentId])) {
+      if (await hasLockedMediaFolder(site.id, space.id, [parentId], db)) {
         return refused("folder", packageName, key, "media_folder_locked", "The Media Folder is locked.");
       }
     }
@@ -142,28 +145,25 @@ export async function importModuleMediaFile(site: Site, input: PhisModuleMediaFi
   const profile = await getMediaStorageProfile(site.id, space.defaultStorageProfileId);
   if (!profile) return fail("storage_profile_unavailable", "The Site Space's Storage Profile is unavailable.");
 
-  /*
-   * The object is written inside the transaction but outlives a failure of it: whatever rejects after
-   * `putObject` succeeded -- the callback or the COMMIT -- leaves an object no Asset points at, so the
-   * cleanup covers the whole transaction.
-   */
-  const written: { discard?: () => Promise<void> } = {};
-  try {
-  return await withSiteModuleMediaLock(site.id, async (db): Promise<PhisModuleMediaOutcome> => {
+  type Plan = { replacing: number | null; folderId: number | null; repaired: boolean };
+  // What the rows say is to be done: an answer that writes nothing, or where the file goes.
+  const decide = async (db: Pick<PoolClient, "query">): Promise<{ outcome: PhisModuleMediaOutcome } | { plan: Plan }> => {
     const row = await getSiteModuleMediaFile(db, site.id, packageName, key);
     if (row?.assetId != null && isSiteModuleMediaBound(row)) {
-      return { kind: "file", packageName, key, status: "bound-left", assetId: row.assetId };
+      return { outcome: { kind: "file", packageName, key, status: "bound-left", assetId: row.assetId } };
     }
 
     let replacing: number | null = null;
     if (row?.assetId != null) {
       if (row.sourceChecksum === sha256) {
-        return { kind: "file", packageName, key, status: "unchanged", assetId: row.assetId };
+        return { outcome: { kind: "file", packageName, key, status: "unchanged", assetId: row.assetId } };
       }
       if (row.sourceChecksum === null || row.assetChecksum !== row.sourceChecksum) {
         return {
-          kind: "file", packageName, key, status: "unchanged", assetId: row.assetId,
-          detail: "The package file changed, but the Asset is no longer what the import wrote; it is left.",
+          outcome: {
+            kind: "file", packageName, key, status: "unchanged", assetId: row.assetId,
+            detail: "The package file changed, but the Asset is no longer what the import wrote; it is left.",
+          },
         };
       }
       replacing = row.assetId;
@@ -173,39 +173,67 @@ export async function importModuleMediaFile(site: Site, input: PhisModuleMediaFi
     if (input.folderKey !== null) {
       const folder = await getSiteModuleMediaFolder(db, site.id, packageName, input.folderKey);
       if (!folder || folder.folderId === null) {
-        return fail("folder_missing", `The folder "${input.folderKey}" has no Folder on this Site; folders are imported first.`);
+        return { outcome: fail("folder_missing", `The folder "${input.folderKey}" has no Folder on this Site; folders are imported first.`) };
       }
       folderId = folder.folderId;
       // The same check `uploads/init` makes on the target Folder, hand-bound ones included.
-      if (await hasLockedMediaFolder(site.id, space.id, [folderId])) {
-        return fail("media_folder_locked", "The Media Folder is locked.");
+      if (await hasLockedMediaFolder(site.id, space.id, [folderId], db)) {
+        return { outcome: fail("media_folder_locked", "The Media Folder is locked.") };
       }
     }
+    return { plan: { replacing, folderId, repaired: Boolean(row) } };
+  };
 
-    const opened = await openSiteMediaWriteStorage(site, profile);
-    if ("reason" in opened) return fail(opened.reason, opened.detail);
-    const inspection = await inspectPhiMediaObject({
-      body: input.body,
-      declaredContentType: "application/octet-stream",
-      space,
-      mediaConfig,
-    });
-    if (!inspection.ok) return fail(inspection.code, inspection.message);
-
-    const originalName = input.originalName.slice(0, PHIS_MODULE_MEDIA_TEXT_MAX_LENGTH);
-    const asset = await writeSiteMediaAsset(db, {
-      site, space, profile, inspection, folderId, originalName, storage: opened.storage, body: input.body, written,
-      title: input.title, altText: input.alt, meta: { source: "module", package: packageName, key },
-    });
-    if (!asset) return fail("media_quota_exceeded", "The Site Space's quota is used up.");
-    await writeSiteModuleMediaFile(db, { siteId: site.id, packageName, key, assetId: asset.id, sourceChecksum: sha256, flags: 0 });
-    return replacing !== null
-      ? {
-        kind: "file", packageName, key, status: "replaced", assetId: asset.id, previousAssetId: replacing,
-        detail: `Core cannot replace an Asset's content under its id: Asset ${asset.id} was created, the name moved to it, and Asset ${replacing} is left in the library; a stored Page keeps the old picture.`,
-      }
-      : { kind: "file", packageName, key, status: row ? "repaired" : "created", assetId: asset.id };
+  // Asked once ahead of the write, so a file that is not to be written is never sent to the Provider.
+  const ahead = await decide(getPool());
+  if ("outcome" in ahead) return ahead.outcome;
+  const opened = await openSiteMediaWriteStorage(site, profile);
+  if ("reason" in opened) return fail(opened.reason, opened.detail);
+  const inspection = await inspectPhiMediaObject({
+    body: input.body,
+    declaredContentType: "application/octet-stream",
+    space,
+    mediaConfig,
   });
+  if (!inspection.ok) return fail(inspection.code, inspection.message);
+  const overQuota = () => fail("media_quota_exceeded", "The Site Space's quota is used up.");
+  if (space.quotaBytes !== null && space.usedBytes + space.reservedBytes + input.body.byteLength > space.quotaBytes) {
+    return overQuota();
+  }
+  const originalName = input.originalName.slice(0, PHIS_MODULE_MEDIA_TEXT_MAX_LENGTH);
+
+  /*
+   * The object is written first, so no transaction, lock or pool connection is held while the Provider takes
+   * the bytes; the rows are asked again under the lock. It outlives every answer and failure that does not
+   * end in a committed Asset, so each of those discards it.
+   */
+  const written: { discard?: () => Promise<void> } = {};
+  try {
+    const object = await putSiteMediaObject({
+      site, storage: opened.storage, source: { body: input.body }, contentType: inspection.contentType, originalName, written,
+    });
+    const result = await withSiteModuleMediaLock(site.id, async (db): Promise<{ outcome: PhisModuleMediaOutcome; created: boolean }> => {
+      const decided = await decide(db);
+      if ("outcome" in decided) return { outcome: decided.outcome, created: false };
+      const { replacing, folderId, repaired } = decided.plan;
+      const asset = await recordSiteMediaAsset(db, {
+        site, space, profile, inspection, object, folderId, originalName,
+        title: input.title, altText: input.alt, meta: { source: "module", package: packageName, key },
+      });
+      if (!asset) return { outcome: overQuota(), created: false };
+      await writeSiteModuleMediaFile(db, { siteId: site.id, packageName, key, assetId: asset.id, sourceChecksum: sha256, flags: 0 });
+      return {
+        created: true,
+        outcome: replacing !== null
+          ? {
+            kind: "file", packageName, key, status: "replaced", assetId: asset.id, previousAssetId: replacing,
+            detail: `Core cannot replace an Asset's content under its id: Asset ${asset.id} was created, the name moved to it, and Asset ${replacing} is left in the library; a stored Page keeps the old picture.`,
+          }
+          : { kind: "file", packageName, key, status: repaired ? "repaired" : "created", assetId: asset.id },
+      };
+    });
+    if (!result.created) await written.discard?.();
+    return result.outcome;
   } catch (error) {
     await written.discard?.();
     throw error;

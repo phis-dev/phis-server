@@ -15,6 +15,7 @@ const state = vi.hoisted(() => ({
   seen: [] as string[],
   subject: null as null | Record<string, unknown>,
   subjectReads: 0,
+  handed: null as unknown,
 }));
 const entry = vi.hoisted(() => {
   const manifest = {
@@ -53,7 +54,12 @@ vi.mock("@/lib/addons/installed", () => ({
   isPhisAddonRuntimeManifestCurrent: () => true,
 }));
 vi.mock("@/lib/addons/registry-state", () => ({ verifyPhisAddonRegistryState: async () => "ready" }));
-vi.mock("@/lib/addons/capabilities", () => ({ buildPhisAddonCapabilities: () => ({}) }));
+vi.mock("@/lib/addons/capabilities", () => ({
+  buildPhisAddonCapabilities: (input: { actorAuthorization?: unknown }) => {
+    state.handed = input.actorAuthorization;
+    return {};
+  },
+}));
 vi.mock("@/lib/addons/core-capabilities", () => ({ isPhisAddonCapabilityDeliverable: () => true }));
 vi.mock("@/lib/api-v1-guard", () => ({ guardApiV1: async () => null }));
 vi.mock("@/lib/rate-limit", () => ({ checkRateLimit: async () => null, getClientIp: () => "127.0.0.1" }));
@@ -134,6 +140,13 @@ describe("Area admission and requires, before the handler", () => {
   it("refuses a disabled membership whatever it holds", async () => {
     state.subject = viewer(PhiBaseRole.Admin, [], false);
     expect(await call("GET", "orders")).toBe(403);
+  });
+
+  it("hands the capabilities the standing it admitted on, so they do not read it again", async () => {
+    state.subject = viewer(PhiBaseRole.Admin);
+    expect(await call("GET", "orders")).toBe(200);
+    expect(state.handed).toBe(state.subject);
+    expect(state.subjectReads).toBe(1);
   });
 
   it("asks an App route for a signed-in member only, without reading the standing", async () => {

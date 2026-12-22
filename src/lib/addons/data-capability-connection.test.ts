@@ -67,6 +67,32 @@ describe("authority asked inside a data transaction", () => {
     expect(mayUseGroup.mock.calls[1]![1]).toBeUndefined();
   });
 
+  it("lets one transaction hold the group flags it read, and nothing outside one", async () => {
+    const client = { query: vi.fn(async () => ({ rows: [{ id: 1 }], rowCount: 1 })), release: vi.fn() };
+    mocks.getPool.mockReturnValue({
+      query: vi.fn(async () => ({ rows: [{ id: 1 }], rowCount: 1 })),
+      connect: vi.fn(async () => client),
+    });
+    const mayUseGroup = vi.fn(async (_groupId: unknown, _db?: unknown, _held?: Map<number, Promise<number>>) => true);
+    const data = buildPhisAddonDataCapability({
+      manifest, manifestDigest: "unit-connection", siteId: 1, actorUserId: 7,
+      mayActOnRow: async () => false, mayUseGroup, meets: async () => true, caller: true,
+      resolveOwner: async () => null, unauthenticated: false,
+    });
+    for (let round = 0; round < 2; round += 1) {
+      await data.transaction(async (tx) => {
+        await tx.insert("add", { group: 3, title: "a" });
+        await tx.insert("add", { group: 3, title: "b" });
+      });
+    }
+    await data.insert("add", { group: 3, title: "c" });
+    const held = mayUseGroup.mock.calls.map((call) => call[2]);
+    expect(held[0]).toBeInstanceOf(Map);
+    expect(held[1]).toBe(held[0]);
+    expect(held[2]).not.toBe(held[0]);
+    expect(held[4]).toBeUndefined();
+  });
+
   it("reads a group membership on the client it is given, never on the pool", async () => {
     mocks.getPool.mockImplementation(() => {
       throw new Error("a second connection was asked for");

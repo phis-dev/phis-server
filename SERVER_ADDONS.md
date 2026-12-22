@@ -1027,7 +1027,10 @@ because events about one thread are a sequence and applying them out of order le
 happened. One drain at a time per Add-on and Site, across every instance of Core: the drain holds a
 database advisory lock for its length, and a drain that finds it taken leaves the rows to the one that
 holds it. Without that, the after-commit attempt on one instance and the `addon-events.deliver` job on
-another read the same owed rows and handed the handler each of them twice.
+another read the same owed rows and handed the handler each of them twice. The holder reads again until
+nothing is owed (at most ten batches of 200), so an event written during a drain does not wait for the job.
+A handler Core stopped waiting for after 15 seconds keeps the lock until it settles, for at most another
+minute, so its event is not handed over again while the first call still runs.
 
 An event context carries `addonId`, `event`, `deliveryId` (the outbox key, stable across retries),
 `site` (`{ id, key, timeZone }`, the zone as on a request, section 10), a discriminated `subject`,
@@ -1497,6 +1500,8 @@ on a path that only moves bytes. `put` therefore takes a `ReadableStream` and a 
 `get` answers with one; an Add-on that already holds its bytes wraps them in a one-chunk
 `ReadableStream`.
 
+An unverified hook may read and list, and may not `put`, `remove` or sign a download address.
+
 The size is declared because the ceiling is booked before a byte is written -- nothing can be booked
 that has not been stated. It is not taken on trust: Core counts while it writes, ends a body at the
 first byte past what it claimed, and refuses one that turns out shorter, removing the object and the
@@ -1787,7 +1792,7 @@ Add-on's server never sees the request.
   never a secret). A decrypting read sets `lastReadAt`, at most once a minute.
 - **Binding.** `bindInstance(ref, label)` records what uses the instance (at most 160 characters, shown as
   "used by"); `releaseInstance(ref)` says nothing does any more. Both are allowed for any instance the
-  caller can read, and change a label, not authority. An instance that was never bound and never read is
+  caller can read, and change a label, not authority; an unverified hook is refused both. An instance that was never bound and never read is
   purged 7 days after its creation by the Core job `secret-instances.purge` (an abandoned form), audited.
 - **Changing it.** A replace writes the whole set and raises `version` in one transaction, so a reader never
   sees a user name of one version beside a password of another; an optional field left empty is cleared. A

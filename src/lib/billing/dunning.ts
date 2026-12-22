@@ -6,7 +6,6 @@ import {
   PhisBillingDocumentFlag, phisBillingOpenMinor, type PhisBillingDocument, type PhisBillingDocumentContent, type PhisBillingDocumentLine,
   type PhisBillingParty,
 } from "@phis/contracts/billing";
-import { PHIS_PAYMENT_CURRENCY_EXPONENTS } from "@phis/contracts/payments";
 import { PhisSiteAddressFlags } from "@phis/contracts/users";
 import type { PoolClient } from "pg";
 
@@ -22,12 +21,11 @@ import { schedulePhisAddonEventDelivery } from "@/lib/addons/event-trigger";
 import { PHI_CORE_JOB_OWNER } from "@/lib/constants/jobs";
 import { getPool } from "@/lib/db";
 import { withPoolTransaction } from "@/lib/db-transaction";
-import { PHI_CANONICAL_SOURCE_LOCALE, normalizeLocale } from "@/lib/locale";
 import { logRuntimeEvent, normalizeLogThrowable } from "@/lib/log";
-import { translateWithCache } from "@/lib/translations";
 
 import { settlePhiBillingDunningFailedNotices } from "@/lib/notices/core-conditions";
 
+import { phisBillingMoney, phisBillingTranslator } from "./words.ts";
 import { listPhisBillingListeners } from "./capability.ts";
 import { phisBillingDeliveryChannel } from "./delivery-rules.ts";
 import {
@@ -147,18 +145,6 @@ const WORDS = {
   interest: "Default interest of %1 % a year on %2 from %3 to %4",
 } as const;
 
-function translator(locale: string) {
-  const target = normalizeLocale(locale);
-  return (msg: string, ctx: string) => target === PHI_CANONICAL_SOURCE_LOCALE ? Promise.resolve(msg) : translateWithCache({ locale: target, msg, ctx });
-}
-
-function money(minor: bigint, currency: string, locale: string) {
-  const exponent = PHIS_PAYMENT_CURRENCY_EXPONENTS[currency as keyof typeof PHIS_PAYMENT_CURRENCY_EXPONENTS] ?? 2;
-  const value = Number(minor) / 10 ** exponent;
-  try { return new Intl.NumberFormat(locale, { style: "currency", currency, minimumFractionDigits: exponent, maximumFractionDigits: exponent }).format(value); }
-  catch { return `${currency} ${value.toFixed(exponent)}`; }
-}
-
 function day(instant: number, locale: string, timeZone: string) {
   try { return new Intl.DateTimeFormat(locale, { dateStyle: "medium", timeZone }).format(new Date(instant)); }
   catch { return new Date(instant).toISOString().slice(0, 10); }
@@ -243,7 +229,7 @@ export async function dunPhisBillingInvoice(siteId: number, invoiceId: string, n
     if (fee > BigInt(0) && (planned.settings.dunningFlags & PhisBillingDunningFlag.FeeTaxable) !== 0) {
       try {
         feeTax = await (deps.feeTax ?? recordPhisBillingFeeTax)({
-          siteId, siteKey: site.key, invoice: planned.invoice.record, level, feeMinor: fee, description: await translator(content.locale)(WORDS.fee, "billing reminder line"),
+          siteId, siteKey: site.key, invoice: planned.invoice.record, level, feeMinor: fee, description: await phisBillingTranslator(content.locale)(WORDS.fee, "billing reminder line"),
           now, signal: deps.signal ?? AbortSignal.timeout(60_000),
         });
       } catch (error) {
@@ -339,7 +325,7 @@ async function issueReminder(db: Db, input: {
   if (open <= BigInt(0)) return null;
   const levelSettings = settings.dunningLevels[level - 1]!;
   const locale = content.locale;
-  const translate = translator(locale);
+  const translate = phisBillingTranslator(locale);
   const lines: PhisBillingDocumentLine[] = [];
   const taxes: PhisBillingDocumentContent["totals"]["taxes"][number][] = [];
   let tax = BigInt(0);
@@ -369,7 +355,7 @@ async function issueReminder(db: Db, input: {
     const interest = phisBillingInterestMinor(open, rate, from, to);
     if (interest > BigInt(0)) {
       const description = (await translate(WORDS.interest, "billing reminder line")).replace(/%(\d)/gu, (token, digit: string) => (
-        { 1: rate, 2: money(open, content.currency, locale), 3: day(from, locale, input.timeZone), 4: day(to, locale, input.timeZone) } as Record<string, string>)[digit] ?? token);
+        { 1: rate, 2: phisBillingMoney(open, content.currency, locale), 3: day(from, locale, input.timeZone), 4: day(to, locale, input.timeZone) } as Record<string, string>)[digit] ?? token);
       // Interest is damages everywhere: never any tax.
       lines.push({ reference: "default-interest", kind: "interest", description: description.slice(0, 500), quantity: "1", unit: null,
         unitMinor: interest.toString(), lineMinor: interest.toString(), taxRate: null, taxCategory: "general", taxability: "outside-scope",
@@ -513,7 +499,9 @@ export async function listPhisBillingDunning(siteId: number, query: { state: "ru
   const settings = await readPhisBillingSettingsRow(getPool(), siteId);
   const firstLevelDisabled = ((settings?.dunningLevels[0]?.flags ?? 0) & PhisBillingDunningLevelFlag.Disabled) !== 0;
   const invoices = await phisBillingWithRecorderNames(siteId, await phisBillingListRows(siteId, page.documents.map(document => document.record)));
-  const rows = await Promise.all(page.documents.map(async (document, index) => {
+  // All reminders of the page in one call, which reads the numbers they correct in one statement.
+  const reminderRows = await phisBillingListRows(siteId, reminders.map(reminder => reminder.record));
+  const rows = page.documents.map((document, index) => {
     const own = reminders.filter(reminder => reminder.record.correctsId === document.record.id);
     const counted = own.filter(reminder => reminder.record.status !== "voided");
     const level = counted.reduce((top, reminder) => Math.max(top, reminder.record.content?.reminder?.level ?? 0), 0);
@@ -531,10 +519,10 @@ export async function listPhisBillingDunning(siteId: number, query: { state: "ru
     return {
       invoice: invoices[index]!,
       level: level === 0 ? null : level,
-      reminders: await phisBillingListRows(siteId, own.map(reminder => reminder.record)),
+      reminders: reminderRows.filter(row => row.correctsId === document.record.id),
       next,
     };
-  }));
+  });
   return { rows, cursor: page.next ? Buffer.from(`${page.next.dueAt}|${page.next.id}`).toString("base64url") : null };
 }
 

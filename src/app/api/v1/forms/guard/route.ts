@@ -50,7 +50,7 @@ export async function GET(request: Request) {
    * its own clock, which need not agree with this one. Without them it could only learn of expiry by
    * having a submit refused.
    */
-  const { minAgeMs, maxAgeMs } = getFormTimingWindow(form);
+  const { minAgeMs, maxAgeMs } = getFormTimingWindow();
   return NextResponse.json({
     form,
     siteKey: site.key,

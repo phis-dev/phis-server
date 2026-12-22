@@ -6,7 +6,7 @@ import {
 } from "@phis/contracts/billing";
 
 import {
-  closePhisBillingSeries, insertPhisBillingSeries, listPhisBillingSeries, lockPhisBillingSeriesKey, peekPhisBillingSerial, readOpenPhisBillingSeriesByKey,
+  closePhisBillingSeries, insertPhisBillingSeries, listPhisBillingSeries, lockPhisBillingSeriesKey, peekPhisBillingSerial, peekPhisBillingSerials, readOpenPhisBillingSeriesByKey,
   readPhisBillingSeries, updatePhisBillingSeries, writePhisBillingSeriesSources, type PhisStoredBillingSeries,
 } from "../../db/billing.mts";
 import { withPoolTransaction } from "../db-transaction.ts";
@@ -64,17 +64,24 @@ async function nextNumber(db: Db, siteId: number, template: unknown, reset: Phis
   return renderPhisBillingNumber(parts, serial, calendar);
 }
 
-async function seriesRecord(db: Db, series: PhisStoredBillingSeries, timeZone: string): Promise<PhisBillingNumberSeries> {
+function recordOf(series: PhisStoredBillingSeries, next: string): PhisBillingNumberSeries {
   return {
     id: series.id, key: series.key, label: series.label, template: series.template, reset: series.reset, kinds: series.kinds, sources: series.sources,
-    next: await nextNumber(db, series.siteId, series.template, series.reset, series.id, timeZone), flags: series.flags, createdAt: series.createdAt, closedAt: series.closedAt,
+    next, flags: series.flags, createdAt: series.createdAt, closedAt: series.closedAt,
   };
+}
+
+async function seriesRecord(db: Db, series: PhisStoredBillingSeries, timeZone: string): Promise<PhisBillingNumberSeries> {
+  return recordOf(series, await nextNumber(db, series.siteId, series.template, series.reset, series.id, timeZone));
 }
 
 /** A Site's series as staff and the CLI read them, newest first, each with its next number. */
 export async function listPhisBillingSeriesOf(pool: Pool, siteId: number, timeZone: string, filter: { open?: boolean; source?: string } = {}): Promise<PhisBillingNumberSeries[]> {
   const series = await listPhisBillingSeries(pool, siteId, filter);
-  return Promise.all(series.map(entry => seriesRecord(pool, entry, timeZone)));
+  const serials = await peekPhisBillingSerials(pool, series.map(entry => entry.id));
+  const calendar = phisBillingCalendarOf(new Date(), timeZone);
+  return series.map(entry => recordOf(entry, renderPhisBillingNumber(readTemplate(entry.template, entry.reset),
+    serials.get(`${entry.id}:${phisBillingCounterYear(entry.reset, calendar)}`) ?? BigInt(1), calendar)));
 }
 
 /** What `preview` answers: the next number of a template now, or the rule it breaks. */

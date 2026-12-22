@@ -175,6 +175,10 @@ describe.skipIf(process.env.PHIS_PG_TEST !== "1")("account deletion", () => {
     const loose = await createPhiTestAsset(site, `removal/loose-${ada}`, { spaceId: space });
     const kept = await createPhiTestAsset(site, `removal/site-${ada}`);
     const staffSpace = await privateSpace(site, staff);
+    await pool.query(`UPDATE phis.media_assets SET bytes = 100 WHERE id = ANY($1::int[])`, [[attachment, sentAsStaff]]);
+    const siteUsage = async () => Number((await pool.query(`SELECT used_bytes FROM phis.media_spaces WHERE id = $1`, [site.siteSpaceId])).rows[0].used_bytes);
+    const movedBytes = Number((await pool.query(`SELECT SUM(bytes) AS bytes FROM phis.media_assets WHERE id = ANY($1::int[])`, [[attachment, sentAsStaff]])).rows[0].bytes);
+    const usedBefore = await siteUsage();
 
     const result = await remove(ada, site.id);
 
@@ -192,6 +196,8 @@ describe.skipIf(process.env.PHIS_PG_TEST !== "1")("account deletion", () => {
     expect(stayed).toEqual([attachment, sentAsStaff].sort((x, y) => x - y)
       .map((id) => ({ id, space_id: site.siteSpaceId, owner_user_id: null, folder: "Support attachments" })));
     expect((await pool.query(`SELECT 1 FROM phis.media_folders WHERE space_id = $1 AND LOWER(name) = 'support attachments'`, [site.siteSpaceId])).rowCount).toBe(1);
+    expect(movedBytes).toBeGreaterThan(0);
+    expect(await siteUsage()).toBe(usedBefore + movedBytes);
     // Nothing else moved into the Site's library, and nobody else's Space or file was touched.
     expect((await pool.query(`SELECT 1 FROM phis.media_assets WHERE space_id = $1 AND storage_key LIKE $2`, [site.siteSpaceId, `removal/%-${ada}`])).rowCount).toBe(3);
     expect((await pool.query(`SELECT 1 FROM phis.media_assets WHERE id = $1`, [kept])).rowCount).toBe(1);

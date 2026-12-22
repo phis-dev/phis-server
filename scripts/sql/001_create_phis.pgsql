@@ -2451,6 +2451,10 @@ CREATE TABLE IF NOT EXISTS phis.site_content_version_text (
   CONSTRAINT site_content_version_text_pkey PRIMARY KEY (version_id, field_name)
 );
 
+-- For the cascade from `tr_site_msg`, which without it scans the table once per deleted message.
+CREATE INDEX IF NOT EXISTS site_content_version_text_msg_idx
+  ON phis.site_content_version_text (msg_id);
+
 CREATE TABLE IF NOT EXISTS phis.site_nav_scopes (
   id SERIAL PRIMARY KEY,
   site_id SMALLINT NOT NULL REFERENCES phis.sites(id) ON DELETE CASCADE,
@@ -2995,12 +2999,12 @@ CREATE TABLE IF NOT EXISTS phis.payments (
   method_features JSONB NOT NULL,
   binding JSONB NULL,
   record JSONB NOT NULL,
-  generation SMALLINT NOT NULL DEFAULT 0,
+  generation INTEGER NOT NULL DEFAULT 0,
   lease_token UUID NULL,
   lease_until TIMESTAMPTZ NULL,
   -- A verified notification arrived while another call held the lease: the generation it met. Cleared by the
   -- reconciliation that claimed after it and asked the Provider; until then the maintenance run selects the payment.
-  notified_generation SMALLINT NULL,
+  notified_generation INTEGER NULL,
   -- Whose documents this payment's are (`billing:v1`): the buyer's entitlement subject, and the list line of
   -- its documents; NULL for a guest's and for the payment's description. Core's own, never in `record`.
   document_subject VARCHAR(255) NULL,
@@ -3087,6 +3091,8 @@ CREATE TABLE IF NOT EXISTS phis.payment_operations (
 );
 CREATE INDEX IF NOT EXISTS payment_operations_unresolved_idx ON phis.payment_operations (payment_id)
   WHERE record->>'state' IN ('reserved','pending','indeterminate');
+-- A payment's operations in the order they were reserved: read by every command and every observation.
+CREATE INDEX IF NOT EXISTS payment_operations_payment_idx ON phis.payment_operations (payment_id, first_possible_submission_at, id);
 
 CREATE TABLE IF NOT EXISTS phis.payment_refunds (
   id UUID PRIMARY KEY,
@@ -4269,6 +4275,12 @@ CREATE TABLE IF NOT EXISTS phis.job_runs (
 
 CREATE UNIQUE INDEX IF NOT EXISTS job_runs_slot_unique
   ON phis.job_runs (owner, job_id, COALESCE(site_id, 0), slot_at);
+
+-- A job never runs beside itself: two claims in the same moment (the clock's and an operator's) see no
+-- running row yet, and this index admits one of them.
+CREATE UNIQUE INDEX IF NOT EXISTS job_runs_one_unfinished
+  ON phis.job_runs (owner, job_id, COALESCE(site_id, 0))
+  WHERE finished_at IS NULL;
 
 -- The takeover read: runs nobody finished whose lease ran out, and the retention read by age.
 CREATE INDEX IF NOT EXISTS job_runs_unfinished_idx

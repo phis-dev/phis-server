@@ -9,12 +9,14 @@ import {
   addSupportTicketTask,
   announceSupportTicketDelivery,
   createSupportTicket,
+  findSupportTicketByExternalRef,
   findSupportTicketByThread,
   getSupportQueueIdByKey,
   getSupportTicketDetail,
   getSupportTicketIdForTask,
   getSupportTicketTypeIdByKey,
   getSupportTicketWithType,
+  isSupportExternalRefTaken,
   markSupportTicketDelivered,
   setSupportTicketAwaitingDelivery,
   updateSupportTicketTask,
@@ -174,6 +176,18 @@ export function buildPhisAddonSupportCapability(input: {
 
     async create({ typeKey, queueKey, subject, message, messageSourceLang, externalRef }) {
       requireBelievableCaller("create");
+      // A call delivered again answers with the ticket its `externalRef` opened.
+      const openedEarlier = async () => {
+        const known = externalRef ? await findSupportTicketByExternalRef(siteId, addonId, externalRef) : null;
+        if (!known) return null;
+        const ticket = known.ticketId === null ? null : await reachTicket("create", known.ticketId);
+        if (!ticket) {
+          throw new PhisAddonSupportError(`${addonId} opened a ticket with an externalRef that already names something else.`);
+        }
+        return asTicket(ticket);
+      };
+      const earlier = await openedEarlier();
+      if (earlier) return earlier;
       const typeId = await getSupportTicketTypeIdByKey(siteId, typeKey);
       if (typeId == null) {
         throw new PhisAddonSupportError(
@@ -196,7 +210,7 @@ export function buildPhisAddonSupportCapability(input: {
         }
       }
 
-      const created = await createSupportTicket({
+      const open = () => createSupportTicket({
         siteId,
         typeId,
         queueId,
@@ -212,8 +226,18 @@ export function buildPhisAddonSupportCapability(input: {
         // one ticket opened on somebody's behalf would hand it actorless reach for good.
         ownerProviderId: actorUserId == null ? addonId : null,
         externalRef: externalRef ?? null,
+        referenceProviderId: addonId,
         createdByUserId: actorUserId,
       });
+      let created: Awaited<ReturnType<typeof open>>;
+      try {
+        created = await open();
+      } catch (cause) {
+        // The same reference written meanwhile: that write's ticket is the answer.
+        const other = isSupportExternalRefTaken(cause) ? await openedEarlier() : null;
+        if (other) return other;
+        throw cause;
+      }
       // Read back through the same join every other call answers with, so an Add-on is handed one shape.
       const ticket = created && await getSupportTicketWithType(siteId, created.ticket.id);
       if (!ticket) {

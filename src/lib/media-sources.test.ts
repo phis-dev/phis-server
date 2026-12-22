@@ -14,6 +14,7 @@ const mocks = vi.hoisted(() => ({
   put: vi.fn(),
   del: vi.fn(),
   lock: vi.fn(),
+  space: vi.fn(),
 }));
 
 vi.mock("@/lib/log", () => ({ logRuntimeEvent: mocks.log, normalizeLogThrowable: (e: unknown) => String(e) }));
@@ -26,7 +27,7 @@ vi.mock("@/db/media", () => ({
 }));
 vi.mock("@/db/media-spaces", () => ({
   ensureSiteMediaConfig: mocks.config,
-  ensureSiteMediaSpace: async () => ({ space: { id: 7, kind: 1, defaultStorageProfileId: 3 } }),
+  ensureSiteMediaSpace: async () => ({ space: mocks.space() }),
   getMediaStorageProfile: mocks.profile,
   isMediaStorageProfileWritable: () => true,
   isPhiMediaObjectSizeAllowed: (size: number, config: { maxObjectBytes: number }) => size <= config.maxObjectBytes,
@@ -89,6 +90,7 @@ beforeEach(() => {
   vi.clearAllMocks();
   setMediaSourceTargetSourceForTests(null);
   mocks.folder.mockResolvedValue({ id: 4 });
+  mocks.space.mockReturnValue({ id: 7, kind: 1, defaultStorageProfileId: 3, quotaBytes: null, usedBytes: 0, reservedBytes: 0 });
   mocks.locked.mockResolvedValue(false);
   mocks.existing.mockResolvedValue(null);
   mocks.config.mockResolvedValue({ maxObjectBytes: 1000 });
@@ -242,9 +244,28 @@ describe("importing an item", () => {
     mocks.inspect.mockResolvedValue({ ok: false, code: "content_type_not_allowed", message: "no" });
     expect(await codeOf(run())).toBe("content_type_not_allowed:415");
     mocks.inspect.mockResolvedValue({ ok: true, contentType: "image/png", width: 1, height: 1, blurDataUrl: null });
-    mocks.reserve.mockResolvedValue(false);
+    mocks.space.mockReturnValue({ id: 7, kind: 1, defaultStorageProfileId: 3, quotaBytes: 2, usedBytes: 0, reservedBytes: 0 });
     expect(await codeOf(run())).toBe("media_quota_exceeded:413");
     expect(mocks.put).not.toHaveBeenCalled();
+    // The reservation decides: refused after the write, so the object goes again.
+    mocks.space.mockReturnValue({ id: 7, kind: 1, defaultStorageProfileId: 3, quotaBytes: null, usedBytes: 0, reservedBytes: 0 });
+    mocks.reserve.mockResolvedValue(false);
+    expect(await codeOf(run())).toBe("media_quota_exceeded:413");
+    expect(mocks.del).toHaveBeenCalledWith("k/1");
+  });
+
+  it("writes the object before it takes the lock, and reads on the lock's connection inside it", async () => {
+    offer(["p", adapter()]);
+    const db = { marker: "transaction client" };
+    mocks.lock.mockImplementation((body: (client: unknown) => unknown) => {
+      expect(mocks.put).toHaveBeenCalled();
+      mocks.existing.mockClear();
+      mocks.locked.mockClear();
+      return body(db);
+    });
+    await run({ folderId: 4 });
+    expect(mocks.existing.mock.calls.map((call) => call[3])).toEqual([db]);
+    expect(mocks.locked.mock.calls.map((call) => call[3])).toEqual([db]);
   });
 
   it("removes the object again when something after the write fails", async () => {

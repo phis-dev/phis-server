@@ -66,27 +66,6 @@ export async function getPhisAddonRegistryRecord(addonId: string) {
   return row ? mapPhisAddonRegistryRow(row) : null;
 }
 
-export async function isPhisAddonEnabledForSite(addonId: string, siteId: number) {
-  const { rows } = await getPool().query<{
-    flags: number;
-    configuration_status: string;
-  }>(
-    `SELECT flags, configuration_status
-       FROM phis.site_server_addons
-      WHERE addon_id = $1
-        AND site_id = $2
-      LIMIT 1`,
-    [addonId, siteId],
-  );
-
-  const row = rows[0];
-  return Boolean(
-    row &&
-      hasPhiFlag(row.flags, PHI_SITE_SERVER_ADDON_FLAG_REQUESTED_ENABLED) &&
-      row.configuration_status === "ready",
-  );
-}
-
 export type PhisAddonCapabilityStateRow = PhisAddonRegistryRow & {
   site_flags: number | null;
   configuration_status: string | null;

@@ -34,6 +34,7 @@ import {
   getMediaAssetBySiteAndChecksum,
   getMediaAssetBySiteAndId,
   getMediaUploadSessionByToken,
+  releaseMediaUploadSessionFinalizeClaim,
 } from "@/db/media";
 import {
   PhiMediaUploadPurpose,
@@ -425,6 +426,11 @@ export function buildPhisAddonAssetsCapability(input: {
        * that lost the answer asks `list` whether the file is there, which is what the finished row
        * is for.
        */
+      // Another finalize holds it; nothing here may touch the staged object or the reservation.
+      const beingFinished = `Reservation ${token} is already being finished.`;
+      if (session.status === PhiMediaUploadSessionStatus.Finalizing) {
+        throw new PhisAddonAssetError(beingFinished);
+      }
       if (new Date(session.expiresAt).getTime() <= Date.now()) {
         // Lapsed reservations are already discounted from the Space, and may since have been given to
         // somebody else; redeeming one now would charge bytes the quota no longer holds room for.
@@ -433,171 +439,179 @@ export function buildPhisAddonAssetsCapability(input: {
       }
       const { space, profile, service } = await resolveSessionStore(session);
       /*
-       * What actually landed, asked of the storage rather than of the caller.
-       *
-       * A Provider that assembles parts does it in `completeUpload`; one that received the whole body
-       * simply looks. `null` is how an unfinished upload tells itself apart from a finished one.
+       * One finalize per session, as on the Media route, and taken before anything here can delete: the
+       * duplicate check of a second call would find the first one's Asset and delete the object it names.
+       * A proxied body must have been recorded as arrived.
        */
-      const stored = await service
-        .completeUpload({ storageKey: session.stagingStorageKey, completion })
-        .catch(() => null);
-      if (!stored) {
-        throw new PhisAddonAssetError(
-          `Nothing has been delivered for reservation ${token}, so there is no file to finish.`,
-        );
-      }
-      if (stored.byteSize !== session.sizeBytes) {
-        /*
-         * The size was agreed before any bytes moved, and this is where it is held to. Accepting a
-         * different one would make the ceiling advisory: reserve a kilobyte, deliver a gigabyte, be
-         * charged for the kilobyte.
-         */
-        await service.deleteObject(session.stagingStorageKey).catch(() => {});
-        await abortMediaUploadSessionByToken(token);
-        throw new PhisAddonAssetError(
-          `Reservation ${token} was made for ${session.sizeBytes} bytes and ${stored.byteSize} arrived.`,
-        );
-      }
-
-      /*
-       * What the bytes say they are, against what the slot was told they would be.
-       *
-       * A floor and not a roof: text carries no signature, so bytes nothing recognises are accepted
-       * rather than treated as proof of a lie. What it catches is the one that matters -- an executable
-       * delivered into a slot that said it takes images.
-       */
-      const head = await service.readObjectHead(session.stagingStorageKey, SNIFF_BYTES).catch(() => null);
-      const sniffed = head ? sniffPhiMediaContentType(head, session.contentType) : null;
-      if (sniffed?.evidence === "signature" && sniffed.contentType !== session.contentType) {
-        await service.deleteObject(session.stagingStorageKey).catch(() => {});
-        await abortMediaUploadSessionByToken(token);
-        throw new PhisAddonAssetError(
-          `Reservation ${token} was made for "${session.contentType}" and the bytes are a ` +
-          `"${sniffed.contentType}".`,
-        );
-      }
-
-      /*
-       * The digest, settled the same way the upload route settles it.
-       *
-       * The session's own first: it was signed into the request, so the endpoint refused anything that did
-       * not match, or Core hashed the body as it streamed. Failing that, whatever the Provider can attest
-       * about the stored object -- an MD5 from a single-request ETag is evidence of an intact transfer and
-       * is recorded as that, never compared. Where neither holds, nothing is recorded.
-       */
-      const settledChecksum = session.checksumAlgorithm && session.checksumValue
-        ? { algorithm: session.checksumAlgorithm, value: session.checksumValue }
-        : stored.checksum ?? null;
-      if (
-        session.checksumAlgorithm && session.checksumValue && stored.checksum &&
-        (stored.checksum.algorithm !== session.checksumAlgorithm ||
-          stored.checksum.value !== session.checksumValue)
-      ) {
-        await service.deleteObject(session.stagingStorageKey).catch(() => {});
-        await abortMediaUploadSessionByToken(token);
-        throw new PhisAddonAssetError(
-          `Reservation ${token} was signed for ${session.checksumAlgorithm}:${session.checksumValue} and the ` +
-          `stored object carries ${stored.checksum.algorithm}:${stored.checksum.value}.`,
-        );
-      }
-
-      /*
-       * Duplicate detection, which this path did not do.
-       *
-       * The upload route refuses a body whose digest already names an Asset in the same Space, and there is
-       * no reason an Add-on's upload should be the exception: it would mean the same file stored twice,
-       * charged twice against the Space, with nothing able to tell the two rows apart. Scoped to this
-       * Space, as the route's is, and only for digests strong enough to answer the question --
-       * `getMediaAssetBySiteAndChecksum` decides that.
-       *
-       * The existing Asset is named rather than reused. Pointing this slot at an Asset the Add-on did not
-       * upload is a decision about custody, not a saving.
-       */
-      if (settledChecksum) {
-        const existing = await getMediaAssetBySiteAndChecksum(siteId, space.id, settledChecksum);
-        if (existing) {
-          await service.deleteObject(session.stagingStorageKey).catch(() => {});
-          await abortMediaUploadSessionByToken(token);
-          throw new PhisAddonAssetError(
-            `What was delivered for reservation ${token} is already stored in this Space as Asset ` +
-            `${existing.id}.`,
-          );
-        }
-      }
-
-      /*
-       * One finalize per session, as on the Media route. A second call for the same token is refused
-       * before it can write anything; a proxied body must have been recorded as arrived.
-       */
+      const nothingDelivered = `Nothing has been delivered for reservation ${token}, so there is no file to finish.`;
+      const proxied = isPhiMediaUploadBodyProxied(session.uploadPlanKind);
       const claimed = await claimMediaUploadSessionForFinalize(
         token,
-        isPhiMediaUploadBodyProxied(session.uploadPlanKind) ? PhiMediaUploadSessionStatus.Uploaded : null,
+        proxied ? PhiMediaUploadSessionStatus.Uploaded : null,
       );
       if (!claimed) {
-        throw new PhisAddonAssetError(`Reservation ${token} is already being finished or has no body yet.`);
+        throw new PhisAddonAssetError(
+          proxied && session.status !== PhiMediaUploadSessionStatus.Uploaded ? nothingDelivered : beingFinished,
+        );
       }
-
-      const linked = await withTransaction(async (client) => {
-        const asset = await createMediaAsset({
-          siteId,
-          spaceId: space.id,
-          spaceKind: PhisMediaSpaceKind.Addon,
-          createdByUserId: input.actorUserId,
-          storageProfileId: profile.id,
-          storageKey: session.stagingStorageKey,
-          originalName: session.filename,
-          contentType: session.contentType,
-          bytes: stored.byteSize,
-          // Settled above, where it is also compared against what is already in the Space.
-          checksumAlgorithm: settledChecksum?.algorithm ?? null,
-          checksumValue: settledChecksum?.value ?? null,
-          deliveryPolicy: DELIVERY_POLICIES[declared.delivery ?? "public"],
-        }, client);
-        if (!asset) {
-          throw new PhisAddonAssetError("The Media Asset could not be created.");
+      try {
+        /*
+         * What actually landed, asked of the storage rather than of the caller.
+         *
+         * A Provider that assembles parts does it in `completeUpload`; one that received the whole body
+         * simply looks. `null` is how an unfinished upload tells itself apart from a finished one.
+         */
+        const stored = await service
+          .completeUpload({ storageKey: session.stagingStorageKey, completion })
+          .catch(() => null);
+        if (!stored) {
+          throw new PhisAddonAssetError(nothingDelivered);
         }
-        const link = await linkPhisAddonAsset(client, {
-          location, siteId, ownerId: ref.ownerId, slot: ref.slot,
-          mediaAssetId: asset.id,
-          single: declared.cardinality === "one",
-          announceTo: input.announcesChanges ? addonId : undefined,
-        });
-        if (declared.mirrorColumn) {
-          // In the same transaction as the link, because they say the same thing. The path carries the
-          // cache revision, which is why it is the path and not the id that is kept.
-          await writePhisAddonAssetMirror(client, location, {
+        if (stored.byteSize !== session.sizeBytes) {
+          /*
+           * The size was agreed before any bytes moved, and this is where it is held to. Accepting a
+           * different one would make the ceiling advisory: reserve a kilobyte, deliver a gigabyte, be
+           * charged for the kilobyte.
+           */
+          await service.deleteObject(session.stagingStorageKey).catch(() => {});
+          await abortMediaUploadSessionByToken(token, { claimed: true });
+          throw new PhisAddonAssetError(
+            `Reservation ${token} was made for ${session.sizeBytes} bytes and ${stored.byteSize} arrived.`,
+          );
+        }
+
+        /*
+         * What the bytes say they are, against what the slot was told they would be.
+         *
+         * A floor and not a roof: text carries no signature, so bytes nothing recognises are accepted
+         * rather than treated as proof of a lie. What it catches is the one that matters -- an executable
+         * delivered into a slot that said it takes images.
+         */
+        const head = await service.readObjectHead(session.stagingStorageKey, SNIFF_BYTES).catch(() => null);
+        const sniffed = head ? sniffPhiMediaContentType(head, session.contentType) : null;
+        if (sniffed?.evidence === "signature" && sniffed.contentType !== session.contentType) {
+          await service.deleteObject(session.stagingStorageKey).catch(() => {});
+          await abortMediaUploadSessionByToken(token, { claimed: true });
+          throw new PhisAddonAssetError(
+            `Reservation ${token} was made for "${session.contentType}" and the bytes are a ` +
+            `"${sniffed.contentType}".`,
+          );
+        }
+
+        /*
+         * The digest, settled the same way the upload route settles it.
+         *
+         * The session's own first: it was signed into the request, so the endpoint refused anything that did
+         * not match, or Core hashed the body as it streamed. Failing that, whatever the Provider can attest
+         * about the stored object -- an MD5 from a single-request ETag is evidence of an intact transfer and
+         * is recorded as that, never compared. Where neither holds, nothing is recorded.
+         */
+        const settledChecksum = session.checksumAlgorithm && session.checksumValue
+          ? { algorithm: session.checksumAlgorithm, value: session.checksumValue }
+          : stored.checksum ?? null;
+        if (
+          session.checksumAlgorithm && session.checksumValue && stored.checksum &&
+          (stored.checksum.algorithm !== session.checksumAlgorithm ||
+            stored.checksum.value !== session.checksumValue)
+        ) {
+          await service.deleteObject(session.stagingStorageKey).catch(() => {});
+          await abortMediaUploadSessionByToken(token, { claimed: true });
+          throw new PhisAddonAssetError(
+            `Reservation ${token} was signed for ${session.checksumAlgorithm}:${session.checksumValue} and the ` +
+            `stored object carries ${stored.checksum.algorithm}:${stored.checksum.value}.`,
+          );
+        }
+
+        /*
+         * Duplicate detection, which this path did not do.
+         *
+         * The upload route refuses a body whose digest already names an Asset in the same Space, and there is
+         * no reason an Add-on's upload should be the exception: it would mean the same file stored twice,
+         * charged twice against the Space, with nothing able to tell the two rows apart. Scoped to this
+         * Space, as the route's is, and only for digests strong enough to answer the question --
+         * `getMediaAssetBySiteAndChecksum` decides that.
+         *
+         * The existing Asset is named rather than reused. Pointing this slot at an Asset the Add-on did not
+         * upload is a decision about custody, not a saving.
+         */
+        if (settledChecksum) {
+          const existing = await getMediaAssetBySiteAndChecksum(siteId, space.id, settledChecksum);
+          if (existing) {
+            await service.deleteObject(session.stagingStorageKey).catch(() => {});
+            await abortMediaUploadSessionByToken(token, { claimed: true });
+            throw new PhisAddonAssetError(
+              `What was delivered for reservation ${token} is already stored in this Space as Asset ` +
+              `${existing.id}.`,
+            );
+          }
+        }
+
+        const linked = await withTransaction(async (client) => {
+          const asset = await createMediaAsset({
             siteId,
-            ownerId: ref.ownerId,
-            keyColumn: ownerKeyColumn(table),
-            column: declared.mirrorColumn,
-            path: resolvePhiMediaDeliveryUrl({
-              id: asset.id,
-              deliveryRevision: asset.deliveryRevision,
-            }),
+            spaceId: space.id,
+            spaceKind: PhisMediaSpaceKind.Addon,
+            createdByUserId: input.actorUserId,
+            storageProfileId: profile.id,
+            storageKey: session.stagingStorageKey,
+            originalName: session.filename,
+            contentType: session.contentType,
+            bytes: stored.byteSize,
+            // Settled above, where it is also compared against what is already in the Space.
+            checksumAlgorithm: settledChecksum?.algorithm ?? null,
+            checksumValue: settledChecksum?.value ?? null,
+            deliveryPolicy: DELIVERY_POLICIES[declared.delivery ?? "public"],
+          }, client);
+          if (!asset) {
+            throw new PhisAddonAssetError("The Media Asset could not be created.");
+          }
+          const link = await linkPhisAddonAsset(client, {
+            location, siteId, ownerId: ref.ownerId, slot: ref.slot,
+            mediaAssetId: asset.id,
+            single: declared.cardinality === "one",
+            announceTo: input.announcesChanges ? addonId : undefined,
           });
-        }
-        // Reservation becomes usage in the same act that creates the row it paid for, and the session
-        // row goes with it: while it exists its bytes are reserved, once gone they are used. A session an
-        // expiry release took in the meantime is no longer there to commit, and the whole act is refused.
-        await commitMediaUploadSessionWithDb(client, token);
-        return link;
-      }).catch(async (error: unknown) => {
-        // Nothing points at the staged object now; give it and whatever reservation is left back.
-        await service.deleteObject(session.stagingStorageKey).catch(() => {});
-        await abortMediaUploadSessionByToken(token).catch(() => {});
-        throw error;
-      });
+          if (declared.mirrorColumn) {
+            // In the same transaction as the link, because they say the same thing. The path carries the
+            // cache revision, which is why it is the path and not the id that is kept.
+            await writePhisAddonAssetMirror(client, location, {
+              siteId,
+              ownerId: ref.ownerId,
+              keyColumn: ownerKeyColumn(table),
+              column: declared.mirrorColumn,
+              path: resolvePhiMediaDeliveryUrl({
+                id: asset.id,
+                deliveryRevision: asset.deliveryRevision,
+              }),
+            });
+          }
+          // Reservation becomes usage in the same act that creates the row it paid for, and the session
+          // row goes with it: while it exists its bytes are reserved, once gone they are used. A session an
+          // expiry release took in the meantime is no longer there to commit, and the whole act is refused.
+          await commitMediaUploadSessionWithDb(client, token);
+          return link;
+        }).catch(async (error: unknown) => {
+          // Nothing points at the staged object now; give it and whatever reservation is left back.
+          await service.deleteObject(session.stagingStorageKey).catch(() => {});
+          await abortMediaUploadSessionByToken(token, { claimed: true }).catch(() => {});
+          throw error;
+        });
 
-      // The displaced file, removed after the row that pointed at it is gone. Media's own delete takes
-      // the object and the Space's figures with it.
-      if (linked.supersededMediaAssetId != null) {
-        await release(space.id, linked.supersededMediaAssetId);
+        // The displaced file, removed after the row that pointed at it is gone. Media's own delete takes
+        // the object and the Space's figures with it.
+        if (linked.supersededMediaAssetId != null) {
+          await release(space.id, linked.supersededMediaAssetId);
+        }
+        const row = await readPhisAddonAsset(getPool(), location, { siteId, id: linked.id });
+        if (!row) {
+          throw new PhisAddonAssetError(`Asset ${linked.id} vanished between writing and reading it.`);
+        }
+        return view(row);
+      } catch (error) {
+        // Where the session was torn down this finds no row; otherwise the upload can be finished again.
+        await releaseMediaUploadSessionFinalizeClaim(token, session.status).catch(() => {});
+        throw error;
       }
-      const row = await readPhisAddonAsset(getPool(), location, { siteId, id: linked.id });
-      if (!row) {
-        throw new PhisAddonAssetError(`Asset ${linked.id} vanished between writing and reading it.`);
-      }
-      return view(row);
     },
 
     async put({ table, ownerId, slot, contentType, bytes, fileName }) {
@@ -778,6 +792,8 @@ export function buildPhisAddonAssetsCapability(input: {
         || ref?.addonId !== addonId
         || ref?.table !== table
         || session.actorUserId !== input.actorUserId
+        // A finalize holds it, and the staged object is the one its Asset will name.
+        || session.status === PhiMediaUploadSessionStatus.Finalizing
       ) {
         return false;
       }
@@ -862,18 +878,22 @@ export function buildPhisAddonAssetsCapability(input: {
       await requireSlotAuthority(table, [requireSlot(table, existing.slot)], existing.ownerId, "update");
       // The link first, the file second: a failure there leaves a file nobody points at, which is
       // findable, rather than a row pointing at nothing, which is not.
-      const mediaAssetId = await withTransaction((client) => unlinkPhisAddonAsset(client, location, {
-        siteId, id, announceTo: input.announcesChanges ? addonId : undefined,
-      }));
+      // Only a slot that holds one file has a mirror column.
+      const mirror = requireSlot(table, existing.slot).mirrorColumn;
+      const mediaAssetId = await withTransaction(async (client) => {
+        const unlinked = await unlinkPhisAddonAsset(client, location, {
+          siteId, id, announceTo: input.announcesChanges ? addonId : undefined,
+        });
+        if (unlinked != null && mirror) {
+          // With the unlink: a file put into the slot meanwhile writes the mirror after this, never before.
+          await writePhisAddonAssetMirror(client, location, {
+            siteId, ownerId: existing.ownerId, keyColumn: ownerKeyColumn(table), column: mirror, path: null,
+          });
+        }
+        return unlinked;
+      });
       if (mediaAssetId == null) {
         return false;
-      }
-      const mirror = requireSlot(table, existing.slot).mirrorColumn;
-      if (mirror) {
-        // Cleared before the file goes, so no moment shows a row pointing at something already removed.
-        await writePhisAddonAssetMirror(getPool(), location, {
-          siteId, ownerId: existing.ownerId, keyColumn: ownerKeyColumn(table), column: mirror, path: null,
-        });
       }
       const space = await ensureAddonMediaSpace(siteId, addonId);
       await release(space.id, mediaAssetId);

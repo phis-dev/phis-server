@@ -258,3 +258,11 @@ export function normalizeProviderKey(value: unknown) {
   const normalized = typeof value === "string" ? value.trim().toLowerCase() : "";
   return /^[a-z0-9][a-z0-9-]{0,63}$/.test(normalized) ? normalized : null;
 }
+
+/** The shortest password Core stores, wherever a person sets one. */
+export const PHI_PASSWORD_MIN_LENGTH = 10;
+
+export const TOTP_METHOD_DISABLED_RESPONSE = {
+  code: "method_disabled",
+  error: "Authenticator app codes are not available on this site.",
+} as const;

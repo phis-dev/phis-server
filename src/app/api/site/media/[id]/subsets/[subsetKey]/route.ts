@@ -2,11 +2,11 @@ import type { NextRequest } from "next/server";
 import { NextResponse } from "next/server";
 
 import { getMediaAssetBySiteAndId } from "@/db/media";
-import { getMediaStorageProfile } from "@/db/media-spaces";
 import { ensureFontAssetSubset } from "@/lib/font-subsets";
 import { canDeliverMediaAsset, mediaDeliveryCacheControl, mediaDeliverySafetyHeaders } from "@/lib/media-delivery";
-import { openPhisMediaStorageForRoute } from "@/lib/media-storage-route";
+import { PhisMediaStorageRefusedError } from "@/lib/media-storage-route";
 import { requireSiteFromRequest } from "@/lib/site-context";
+import { parseStrictPositiveInt } from "@/lib/helpers/request";
 
 /**
  * One unicode cut of a font Asset, made on the first request for it.
@@ -18,7 +18,7 @@ import { requireSiteFromRequest } from "@/lib/site-context";
  */
 async function deliver(request: NextRequest, rawId: string, rawSubsetKey: string) {
   const site = await requireSiteFromRequest(request);
-  const id = Number.parseInt(rawId, 10);
+  const id = parseStrictPositiveInt(rawId) ?? 0;
   const subsetKey = Number.parseInt(rawSubsetKey, 10);
   if (!site || !Number.isSafeInteger(id) || id <= 0 || !Number.isSafeInteger(subsetKey) || subsetKey < 0) {
     return new NextResponse(null, { status: 404 });
@@ -27,15 +27,15 @@ async function deliver(request: NextRequest, rawId: string, rawSubsetKey: string
   if (!asset || !await canDeliverMediaAsset(request, asset)) {
     return new NextResponse(null, { status: 404 });
   }
-  const subset = await ensureFontAssetSubset(asset, subsetKey);
+  let subset;
+  try {
+    subset = await ensureFontAssetSubset(asset, subsetKey, site.key);
+  } catch (error) {
+    if (error instanceof PhisMediaStorageRefusedError) return error.refusal;
+    throw error;
+  }
   if (!subset) return new NextResponse(null, { status: 404 });
-  const profile = await getMediaStorageProfile(site.id, subset.storageProfileId);
-  if (!profile) return NextResponse.json({ error: "Storage Profile unavailable." }, { status: 503 });
-  const openedStorage = await openPhisMediaStorageForRoute(profile);
-  if (openedStorage.refusal) return openedStorage.refusal;
-  const storage = openedStorage.storage;
-  const head = await storage.headObject(subset.storageKey);
-  if (!head) return new NextResponse(null, { status: 404 });
+  const { head, storage } = subset;
   const contentType = "font/woff2";
   const headers = new Headers({
     "content-type": contentType,

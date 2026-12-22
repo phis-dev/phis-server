@@ -10,6 +10,7 @@ vi.mock("@/lib/guards/site-admin-api", () => ({
   }),
 }));
 vi.mock("@/db/support", () => ({
+  SupportAdministrationError: class SupportAdministrationError extends Error {},
   SUPPORT_TICKET_CHANNEL_PORTAL: 1,
   createSupportTicket: mocks.create,
   getRequestableSupportTicketType: async () => ({ id: 3, external: false }),
@@ -17,6 +18,7 @@ vi.mock("@/db/support", () => ({
 }));
 vi.mock("@/db/support-allowance", () => ({ SupportAllowanceExhaustedError: class extends Error {} }));
 
+import { SupportAdministrationError } from "@/db/support";
 import { POST } from "./route";
 
 function ask(extra: Record<string, unknown>) {
@@ -48,5 +50,12 @@ describe("a request's first message language", () => {
       expect((await ask({ sourceLang })).status).toBe(400);
     }
     expect(mocks.create).not.toHaveBeenCalled();
+  });
+});
+
+describe("a request the ticket write refuses", () => {
+  it("is the request's fault", async () => {
+    mocks.create.mockRejectedValue(new SupportAdministrationError("not members of this Site"));
+    expect((await ask({})).status).toBe(400);
   });
 });

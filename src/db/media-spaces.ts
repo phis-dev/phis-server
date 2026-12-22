@@ -2,6 +2,7 @@ import "server-only";
 
 import type { PoolClient } from "pg";
 
+import { phiEffectiveMembershipSql, readPhiMembershipProviderIds } from "@/lib/effective-membership";
 import { getPhisConfigSync } from "@/lib/config";
 import { PhiMediaStorageProfileFlags, PhiSiteMediaFlags, resolvePhiMediaKindFromContentType } from "@/lib/constants/media";
 import { PhisMediaSpaceKind, type PhisMediaSpaceKindValue } from "@/lib/constants/media-space-kinds";
@@ -220,11 +221,7 @@ export async function ensureSiteMediaSpace(siteId: number) {
 
   return withTransaction(async (client) => {
     const profile = await ensureLocalStorageProfileWithDb(client, siteId);
-    const { rows } = await client.query<{
-      id: number; site_id: number; kind: number; user_id: number | null; group_id: number | null;
-      default_storage_profile_id: number; quota_bytes: number | string | null; used_bytes: number | string;
-      reserved_bytes: number | string; flags: number;
-    }>(
+    const { rows } = await client.query<SpaceRow>(
       `INSERT INTO phis.media_spaces (site_id, kind, default_storage_profile_id)
        VALUES ($1, $2, $3)
        ON CONFLICT (site_id) WHERE kind = 1
@@ -357,35 +354,26 @@ export async function listAuthorizedMediaSpaces(input: {
   userId: number;
   includeSiteSpace: boolean;
 }) {
-  const { rows } = await getPool().query<{
-    id: number; site_id: number; kind: number; user_id: number | null; group_id: number | null;
-    default_storage_profile_id: number; quota_bytes: number | string | null; used_bytes: number | string;
-    reserved_bytes: number | string; flags: number;
-  }>(
+  const { rows } = await getPool().query<SpaceRow>(
     `SELECT DISTINCT s.id, s.site_id, s.kind, s.user_id, s.group_id, s.default_storage_profile_id,
             s.quota_bytes, s.used_bytes, ${liveReservedBytes("s")} AS reserved_bytes, s.flags
      FROM phis.media_spaces s
      LEFT JOIN phis.site_groups g ON g.id = s.group_id AND g.site_id = s.site_id
      LEFT JOIN phis.site_group_members gm
        ON s.kind = 3 AND gm.group_id = s.group_id AND gm.site_id = s.site_id AND gm.user_id = $2
-       AND (gm.valid_until IS NULL OR gm.valid_until > NOW())
        -- A retired group disappears from Space selection. The Space itself is not retired with it: it
        -- stays where it is and comes back when the group does.
-       AND g.retired_at IS NULL
+       AND ${phiEffectiveMembershipSql("gm", "g", "$4")}
      WHERE s.site_id = $1 AND (
        ($3 AND s.kind = 1) OR (s.kind = 2 AND s.user_id = $2) OR (s.kind = 3 AND gm.user_id IS NOT NULL)
      ) ORDER BY s.kind, s.id`,
-    [input.siteId, input.userId, input.includeSiteSpace],
+    [input.siteId, input.userId, input.includeSiteSpace, await readPhiMembershipProviderIds(input.siteId)],
   );
   return rows.map(mapSpace);
 }
 
 export async function getMediaSpaceById(siteId: number, spaceId: number) {
-  const { rows } = await getPool().query<{
-    id: number; site_id: number; kind: number; user_id: number | null; group_id: number | null;
-    default_storage_profile_id: number; quota_bytes: number | string | null; used_bytes: number | string;
-    reserved_bytes: number | string; flags: number;
-  }>(
+  const { rows } = await getPool().query<SpaceRow>(
     `SELECT id, site_id, kind, user_id, group_id, default_storage_profile_id,
             quota_bytes, used_bytes, ${liveReservedBytes("")} AS reserved_bytes, flags
      FROM phis.media_spaces WHERE site_id = $1 AND id = $2`,
@@ -398,9 +386,9 @@ export async function isEffectiveMediaGroupMember(siteId: number, groupId: numbe
   const { rows } = await getPool().query<{ member: boolean }>(
     `SELECT TRUE AS member FROM phis.site_group_members m
      JOIN phis.site_groups g ON g.id = m.group_id AND g.site_id = m.site_id
-     WHERE m.site_id = $1 AND m.group_id = $2 AND m.user_id = $3 AND g.retired_at IS NULL
-       AND (m.valid_until IS NULL OR m.valid_until > NOW()) LIMIT 1`,
-    [siteId, groupId, userId],
+     WHERE m.site_id = $1 AND m.group_id = $2 AND m.user_id = $3
+       AND ${phiEffectiveMembershipSql("m", "g", "$4")} LIMIT 1`,
+    [siteId, groupId, userId, await readPhiMembershipProviderIds(siteId)],
   );
   return rows[0]?.member === true;
 }
@@ -643,11 +631,7 @@ export async function ensureGroupMediaSpace(siteId: number, groupId: number) {
 
   return withTransaction(async (client) => {
     const profileId = await resolveNewSpaceStorageProfileIdWithDb(client, siteId, PhisMediaSpaceKind.Group);
-    const { rows } = await client.query<{
-      id: number; site_id: number; kind: number; user_id: number | null; group_id: number | null;
-      default_storage_profile_id: number; quota_bytes: number | string | null; used_bytes: number | string;
-      reserved_bytes: number | string; flags: number;
-    }>(
+    const { rows } = await client.query<SpaceRow>(
       `INSERT INTO phis.media_spaces (site_id, kind, group_id, default_storage_profile_id)
        SELECT $1, $2, g.id, $4
        FROM phis.site_groups g
@@ -664,11 +648,7 @@ export async function ensureGroupMediaSpace(siteId: number, groupId: number) {
 }
 
 export async function getGroupMediaSpace(siteId: number, groupId: number) {
-  const { rows } = await getPool().query<{
-    id: number; site_id: number; kind: number; user_id: number | null; group_id: number | null;
-    default_storage_profile_id: number; quota_bytes: number | string | null; used_bytes: number | string;
-    reserved_bytes: number | string; flags: number;
-  }>(
+  const { rows } = await getPool().query<SpaceRow>(
     `SELECT id, site_id, kind, user_id, group_id, default_storage_profile_id,
             quota_bytes, used_bytes, ${liveReservedBytes("")} AS reserved_bytes, flags
      FROM phis.media_spaces WHERE site_id = $1 AND kind = $2 AND group_id = $3`,
@@ -677,14 +657,20 @@ export async function getGroupMediaSpace(siteId: number, groupId: number) {
   return rows[0] ? mapSpace(rows[0]) : null;
 }
 
+/** The names of several groups, retired ones included: a Space outlives its group's service. */
+export async function readMediaGroupNames(siteId: number, groupIds: readonly number[]) {
+  if (groupIds.length === 0) return new Map<number, string>();
+  const { rows } = await getPool().query<{ id: number; name: string }>(
+    `SELECT id, name FROM phis.site_groups WHERE site_id = $1 AND id = ANY($2::int[])`,
+    [siteId, groupIds],
+  );
+  return new Map(rows.map((row) => [row.id, row.name]));
+}
+
 /** The Spaces of several groups in one read, by group id; a group without one is absent. */
 export async function listGroupMediaSpaces(siteId: number, groupIds: readonly number[]) {
   if (groupIds.length === 0) return new Map<number, MediaSpaceRecord>();
-  const { rows } = await getPool().query<{
-    id: number; site_id: number; kind: number; user_id: number | null; group_id: number | null;
-    default_storage_profile_id: number; quota_bytes: number | string | null; used_bytes: number | string;
-    reserved_bytes: number | string; flags: number;
-  }>(
+  const { rows } = await getPool().query<SpaceRow>(
     `SELECT id, site_id, kind, user_id, group_id, default_storage_profile_id,
             quota_bytes, used_bytes, ${liveReservedBytes("")} AS reserved_bytes, flags
      FROM phis.media_spaces WHERE site_id = $1 AND kind = $2 AND group_id = ANY($3::int[])`,
@@ -764,8 +750,10 @@ export async function resolveAuthorizedMediaSpace(input: {
    * see listed but not open would be a broken half of that rule.
    */
   siteWide?: boolean;
+  /** Reuses the Site's Media config where the caller has already read it in this request. */
+  config?: SiteMediaConfigRecord;
 }): Promise<MediaSpaceResolution> {
-  const config = await ensureSiteMediaConfig(input.siteId);
+  const config = input.config ?? await ensureSiteMediaConfig(input.siteId);
   if (input.requestedSpaceId == null) {
     const { space } = await ensureSiteMediaSpace(input.siteId);
     return { ok: true, space, config };
@@ -901,11 +889,10 @@ export async function listGroupsWithoutMediaSpace(siteId: number, userId: number
      FROM phis.site_groups g
      JOIN phis.site_group_members gm
        ON gm.group_id = g.id AND gm.site_id = g.site_id AND gm.user_id = $2
-       AND (gm.valid_until IS NULL OR gm.valid_until > NOW())
      LEFT JOIN phis.media_spaces s ON s.site_id = g.site_id AND s.kind = $3 AND s.group_id = g.id
-     WHERE g.site_id = $1 AND s.id IS NULL AND g.retired_at IS NULL
+     WHERE g.site_id = $1 AND s.id IS NULL AND ${phiEffectiveMembershipSql("gm", "g", "$4")}
      ORDER BY g.name, g.id`,
-    [siteId, userId, PhisMediaSpaceKind.Group],
+    [siteId, userId, PhisMediaSpaceKind.Group, await readPhiMembershipProviderIds(siteId)],
   );
   return rows;
 }
@@ -923,11 +910,7 @@ export async function setMediaSpaceQuotaBytes(
   spaceId: number,
   quotaBytes: number | null,
 ) {
-  const { rows } = await getPool().query<{
-    id: number; site_id: number; kind: number; user_id: number | null; group_id: number | null;
-    default_storage_profile_id: number; quota_bytes: number | string | null; used_bytes: number | string;
-    reserved_bytes: number | string; flags: number;
-  }>(
+  const { rows } = await getPool().query<SpaceRow>(
     `UPDATE phis.media_spaces SET quota_bytes = $3, updated_at = NOW()
      WHERE site_id = $1 AND id = $2
      RETURNING id, site_id, kind, user_id, group_id, default_storage_profile_id,
@@ -993,26 +976,23 @@ export async function updateSiteMediaConfig(
  * idempotent creation. The Space starts with a NULL quota override, so it inherits the current Site
  * default live, and it binds to the Site's Local Storage Profile like the Site Space does.
  */
-export async function ensureUserMediaSpace(siteId: number, userId: number) {
-  const existing = await getPool().query<{
-    id: number; site_id: number; kind: number; user_id: number | null; group_id: number | null;
-    default_storage_profile_id: number; quota_bytes: number | string | null; used_bytes: number | string;
-    reserved_bytes: number | string; flags: number;
-  }>(
+export async function getUserMediaSpace(siteId: number, userId: number) {
+  const { rows } = await getPool().query<SpaceRow>(
     `SELECT id, site_id, kind, user_id, group_id, default_storage_profile_id,
             quota_bytes, used_bytes, ${liveReservedBytes("")} AS reserved_bytes, flags
      FROM phis.media_spaces WHERE site_id = $1 AND kind = $2 AND user_id = $3`,
     [siteId, PhisMediaSpaceKind.User, userId],
   );
-  if (existing.rows[0]) return mapSpace(existing.rows[0]);
+  return rows[0] ? mapSpace(rows[0]) : null;
+}
+
+export async function ensureUserMediaSpace(siteId: number, userId: number) {
+  const existing = await getUserMediaSpace(siteId, userId);
+  if (existing) return existing;
 
   return withTransaction(async (client) => {
     const profileId = await resolveNewSpaceStorageProfileIdWithDb(client, siteId, PhisMediaSpaceKind.User);
-    const { rows } = await client.query<{
-      id: number; site_id: number; kind: number; user_id: number | null; group_id: number | null;
-      default_storage_profile_id: number; quota_bytes: number | string | null; used_bytes: number | string;
-      reserved_bytes: number | string; flags: number;
-    }>(
+    const { rows } = await client.query<SpaceRow>(
       `INSERT INTO phis.media_spaces (site_id, kind, user_id, default_storage_profile_id)
        VALUES ($1, $2, $3, $4)
        ON CONFLICT (site_id, user_id) WHERE kind = 2

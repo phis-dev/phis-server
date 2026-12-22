@@ -13,21 +13,17 @@ import { checkRateLimit } from "@/lib/rate-limit";
  * person behind it. So nothing measured the person: a password, a TOTP code or a reset request could be
  * tried as fast as the wire allowed, and six digits at a hundred a second is an hour's work.
  *
- * Keyed on what is being guessed at rather than on where from. The address is added where a trusted
- * proxy hands one over, but it is never the only key: with no trusted hop there is no address, and a
- * limit that then shared one bucket among everybody would lock the Site's door for all of them at once.
+ * Keyed on what is being guessed at rather than on where from. A limit on where from is
+ * `checkAuthAddressLimit`, which a door adds beside this one.
  */
 export const AUTH_ATTEMPTS_PER_MINUTE = 10;
 
 export async function checkAuthAttemptLimit(
-  request: { headers: Headers },
   keys: readonly string[],
   limit = AUTH_ATTEMPTS_PER_MINUTE,
 ) {
-  const address = readPhiClientIp(request);
-  const subjects = address ? [...keys, `${keys[0]}@${address}`] : [...keys];
   let retryAfter: number | null = null;
-  for (const subject of subjects) {
+  for (const subject of keys) {
     const answer = await checkRateLimit(`auth-attempt:${subject}`, limit);
     if (answer !== null && (retryAfter === null || answer > retryAfter)) {
       retryAfter = answer;
@@ -44,11 +40,10 @@ export const SECOND_FACTOR_ATTEMPTS_PER_HOUR = 30;
  * hour's window stands beside it.
  */
 export async function checkSecondFactorAttemptLimit(
-  request: { headers: Headers },
   session: { id: string; siteId: number; userId: number },
 ) {
   const account = `verify:${session.siteId}:${session.userId}`;
-  const retryAfter = await checkAuthAttemptLimit(request, [account, `verify:${session.id}`]);
+  const retryAfter = await checkAuthAttemptLimit([account, `verify:${session.id}`]);
   return retryAfter ?? checkRateLimit(`auth-attempt:hour:${account}`, SECOND_FACTOR_ATTEMPTS_PER_HOUR, 3_600_000);
 }
 
@@ -65,12 +60,15 @@ export function tooManyAttemptsResponse(retryAfter: number) {
  */
 export const RECOVERY_CODE_REGENERATIONS_PER_MINUTE = 5;
 
+/** Password sign-ins a minute from one client address, across all accounts. */
+export const PASSWORD_SIGN_INS_PER_MINUTE_PER_ADDRESS = 30;
+
 /** Passkey sign-in options a minute per client address: a login page asks for one on every load. */
 export const PASSKEY_SIGN_IN_OPTIONS_PER_MINUTE = 30;
 
 /**
  * A limit on one client address alone, for the doors nobody has to be anybody to knock at -- the
- * passwordless sign-in, where there is no account, session or Site-wide key that would not lock out
+ * password and passwordless sign-ins, where there is no account, session or Site-wide key that would not lock out
  * everybody else at once. Without a trusted address there is nothing to key on, and the request goes
  * through: one bucket for every unattributable caller would be a Site-wide key by another name.
  */

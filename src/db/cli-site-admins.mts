@@ -9,6 +9,7 @@ import {
 } from "@phis/contracts/access";
 
 import { withPoolTransaction } from "../lib/db-transaction.ts";
+import { bumpPhiAuthorizationRevision } from "./ladder-grants.mts";
 import { ensurePhiDefaultSiteMembership } from "./user-site-membership-default.mts";
 import { enqueuePhisUserEvent } from "./user-events.mts";
 
@@ -151,13 +152,9 @@ export async function grantPhiCliSiteAdmin(
       [userId, input.siteId, PHI_CORE_ROLE_PROVIDER_ID, PhiBaseRole.Admin],
     );
     if (!alreadyAdmin) {
-      // As every Core role change does: a factor policy scoped to Admin reaches this person's live
-      // sessions on their next read, not at their next sign-in.
-      await client.query(
-        `UPDATE phis.user_sessions SET auth_policy_revision = 0
-         WHERE user_id = $1 AND site_id = $2 AND revoked_at IS NULL AND auth_policy_revision <> 0`,
-        [userId, input.siteId],
-      );
+      // As every Core role change does: cached viewers are read again, and a factor policy scoped to Admin
+      // reaches this person's live sessions on their next read, not at their next sign-in.
+      await bumpPhiAuthorizationRevision(client, { siteId: input.siteId, userIds: [userId], sessions: true });
     }
 
     return {
@@ -212,6 +209,7 @@ export async function revokePhiCliSiteAdmin(
         [userId, input.siteId, PHI_CORE_ROLE_PROVIDER_ID, remaining],
       );
     }
+    await bumpPhiAuthorizationRevision(client, { siteId: input.siteId, userIds: [userId], sessions: true });
     return { userId, wasAdmin: true };
   });
 }

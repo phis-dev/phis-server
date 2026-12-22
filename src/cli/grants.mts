@@ -28,6 +28,7 @@ import {
 import { PHI_CORE_LADDER_LEVELS, PHI_CORE_LADDERS, holdsPhiLadderRequiredRole } from "../lib/authorization.ts";
 import { validatePhisAddonManifest } from "../lib/addons/manifest.ts";
 import { readAddonDesiredStateForChange } from "./addons.mts";
+import { withPoolTransaction } from "../lib/db-transaction.ts";
 
 type FlagMap = Map<string, string | boolean>;
 
@@ -126,21 +127,6 @@ function roleFlags(list: string) {
   }, 0);
 }
 
-async function withClient<T>(pool: Pool, body: (client: import("pg").PoolClient) => Promise<T>) {
-  const client = await pool.connect();
-  try {
-    await client.query("BEGIN");
-    const result = await body(client);
-    await client.query("COMMIT");
-    return result;
-  } catch (error) {
-    await client.query("ROLLBACK");
-    throw error;
-  } finally {
-    client.release();
-  }
-}
-
 export async function runPhisGrantCommand(
   root: string,
   pool: Pool,
@@ -226,7 +212,7 @@ export async function runPhisGrantCommand(
     // The entry this call sets names a level its ladder offers; entries left as they were stay as they are.
     const set = ladder ? read.grants.ladders.find((entry) => entry.ladder === ladder) : undefined;
     if (set) requireOffered(known, set.ladder, set.maxLevel);
-    const result = await withClient(pool, (client) =>
+    const result = await withPoolTransaction(pool, (client) =>
       writePhiTeamGrants(client, { siteId: selected.id, grants: read.grants!, grantedByUserId: null }));
     const after = await loadPhiTeamGrants(pool, selected.id, groupId);
     return { data: { site: selected.key, team: after, changed: result.changed }, lines: [result.changed ? `Team ${group.name} now carries:` : "No change.", JSON.stringify(after, null, 2)] };

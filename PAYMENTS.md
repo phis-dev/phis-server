@@ -920,7 +920,8 @@ the stored method can carry under `automatic`.
   periodStart))` by the second, rounded down in the customer's favour, summed over the paid periods that
   have not ended by `at` (the running one and, under `payment-request`, a requested one paid early). `R` is
   the recurring amount the period was charged under less what was refunded of its payment; period 0 counts
-  the subscription's `recurring` at the start, never the one-time part of `first`. `charge` is the first
+  the subscription's `recurring` at the start, never the one-time part of `first` and no more than what was paid
+  for the period. A period opened by a `now` change counts the change's recurring amount, not its `due`. `charge` is the first
   period under the new terms plus `oneTime`; `due = charge − credit`. A credit beyond the charge is
   refused (`invalid_input`): that is a downgrade, which goes at the period end. No credit balance is kept.
   `period-end` quotes credit and due 0 and the boundary as `effectiveAt`. `tax` and `additions`: under `stated`
@@ -1005,7 +1006,7 @@ or address), and under `stated` their customer and tax profile do in either case
 **The schedule** is the Core job `payments.subscriptions.advance`, every five minutes: it takes what is due
 under a lease, acts as nobody with the consumer's scope and grant, and never charges while an earlier
 payment for the same period is unresolved. A charge that could not be made at all (a disabled profile, a
-withdrawn grant) uses no attempt; it is logged and looked at again in an hour.
+withdrawn grant) uses no attempt; it is logged and looked at again in an hour. A subscription whose last payment is unresolved is reconciled once an hour.
 
 **Events.** `payment.changed` has two subjects: a payment, and a subscription with the period it concerns,
 the change (`changeId`) and the moment of a requested period (`moment`) where it is about one. A renewal

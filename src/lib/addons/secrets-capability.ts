@@ -58,6 +58,8 @@ export function buildPhisAddonSecretsCapability(input: {
   manifest: Pick<PhisAddonManifestV1, "secrets" | "secretKinds" | "secretUses">;
   /** The kind `kind` of the installed Add-on `addonId`, as its manifest declares it today; null where there is none. */
   ownerKind: (addonId: string, kind: string) => PhisAddonSecretKind | null;
+  /** An unverified hook: it records no binding and releases none. */
+  unauthenticated?: boolean;
   /** The root keys; read per call, never kept. */
   keyring?: () => PhiSecretKeyring;
 }): PhisSecretsCapabilityV1 {
@@ -74,6 +76,12 @@ export function buildPhisAddonSecretsCapability(input: {
       throw phisSecretInstanceError("invalid", `${input.addonId} names kind ${JSON.stringify(kind).slice(0, 60)}, which its manifest declares neither in secretKinds nor in secretUses.`);
     }
     return { siteId: input.siteId, siteKey: input.siteKey, addonId: input.addonId, kind, ownsKind, usedFrom };
+  };
+
+  const requireBelievableCaller = (call: string) => {
+    if (input.unauthenticated) {
+      throw phisSecretInstanceError("forbidden", `${input.addonId} called secrets.${call} from an unverified hook, which changes nothing.`);
+    }
   };
 
   return Object.freeze({
@@ -162,6 +170,7 @@ export function buildPhisAddonSecretsCapability(input: {
     },
 
     async bindInstance(ref, boundLabel) {
+      requireBelievableCaller("bindInstance");
       const reader = readerOf(ref);
       const label = readPhisSecretInstanceBoundLabel(boundLabel);
       if (!(await setPhisSecretInstanceBindingWithDb(getPool(), reader, ref?.id, label))) {
@@ -170,6 +179,7 @@ export function buildPhisAddonSecretsCapability(input: {
     },
 
     async releaseInstance(ref) {
+      requireBelievableCaller("releaseInstance");
       const reader = readerOf(ref);
       if (!(await setPhisSecretInstanceBindingWithDb(getPool(), reader, ref?.id, null))) {
         throw phisSecretInstanceError("not_found", `No secret instance of kind ${reader.kind} with this id that ${input.addonId} can read on this Site.`);

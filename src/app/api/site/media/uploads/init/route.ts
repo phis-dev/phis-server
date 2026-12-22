@@ -111,7 +111,7 @@ function buildUploadHeartbeat(token: string) {
 }
 
 export async function POST(request: NextRequest) {
-  const { site, session: authSession, siteWide, error } = await requireMediaSpaceWriteContext(request, async ({ site: ownSite, session }) => {
+  const { site, session: authSession, siteWide, resolution: authorized, error } = await requireMediaSpaceWriteContext(request, async ({ site: ownSite, session }) => {
     // The Space this upload is for, resolved through the same reader the body below uses, so the
     // authority and the destination can never be answered from two different values.
     const requested = await resolveAuthorizedMediaSpace({
@@ -120,7 +120,7 @@ export async function POST(request: NextRequest) {
       requestedSpaceId: readRequestedMediaSpaceId(request),
       intent: "write",
     });
-    return requested.ok ? requested.space.id : null;
+    return requested.ok ? requested : null;
   });
   if (error) {
     return error;
@@ -190,7 +190,7 @@ export async function POST(request: NextRequest) {
    * How much fits is a Site question, so it is answered before the Space is even resolved: the answer
    * is the same wherever the file was headed, and a refusal here never holds capacity it will not use.
    */
-  const mediaConfig = await ensureSiteMediaConfig(site.id);
+  const mediaConfig = authorized?.config ?? await ensureSiteMediaConfig(site.id);
   if (!isPhiMediaObjectSizeAllowed(size, mediaConfig)) {
     return refuseUpload(request, actor, {
       reason: "media_asset_too_large",
@@ -200,13 +200,15 @@ export async function POST(request: NextRequest) {
     });
   }
 
-  const resolution = await resolveAuthorizedMediaSpace({
+  // The guard has resolved it already for an actor without Media authority.
+  const resolution = authorized ?? await resolveAuthorizedMediaSpace({
     // A write is what brings a Group Space into existence.
     intent: "write",
     siteId: site.id,
     siteWide,
     userId: authSession.userId,
     requestedSpaceId: readRequestedMediaSpaceId(request),
+    config: mediaConfig,
   });
   if (!resolution.ok) {
     // Its own response shape, so the reason is logged here rather than inside `refuseUpload`.

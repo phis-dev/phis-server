@@ -82,12 +82,13 @@ type Bound = {
     id: unknown;
     intent: "update" | "delete";
     db: Queryable;
+    groupFlags?: Map<number, Promise<number>>;
   }) => Promise<boolean>;
   /**
    * Whether the actor stands in the group an insert names. Injected for the same reason as above. `db`, here
    * and below, is the transaction's client where one is held: a second connection could starve the pool.
    */
-  mayUseGroup: (groupId: unknown, db?: Queryable) => Promise<boolean>;
+  mayUseGroup: (groupId: unknown, db?: Queryable, groupFlags?: Map<number, Promise<number>>) => Promise<boolean>;
   /**
    * Whether the actor meets a requirement (`PhisLevelRequirement`, any one condition) on the Add-on's ladder,
    * the Admin and Manager rules included. Injected, like the two above; a job and a verified hook meet all.
@@ -112,6 +113,11 @@ type Bound = {
    * capability's. The two meet at the row: one owns the statement, the other owns the files it leaves.
    */
   rowAssets: PhisAddonRowAssets | null;
+  /**
+   * The group flags read in this transaction, so many rows of one group ask once. Absent outside a
+   * transaction, where every call asks again.
+   */
+  groupFlags?: Map<number, Promise<number>>;
 };
 
 /**
@@ -389,7 +395,7 @@ async function run(
      * validation enforces, and that is then the whole of the authority rather than half of it.
      */
     const id = readArgument(args, parameters.id!, name);
-    if (!await bound.mayActOnRow({ table: query.table, id, intent: kind, db })) {
+    if (!await bound.mayActOnRow({ table: query.table, id, intent: kind, db, groupFlags: bound.groupFlags })) {
       /*
        * The declared bypass, and the only thing that is asked after the row rather than before it.
        *
@@ -417,7 +423,7 @@ async function run(
      * the Add-on exactly like one that happened.
      */
     const groupId = readArgument(args, parameters.group, name);
-    if (!await bound.mayUseGroup(groupId, held)) {
+    if (!await bound.mayUseGroup(groupId, held, bound.groupFlags)) {
       throw new PhisAddonQueryError(
         `Query "${name}" names a group the acting user does not stand in.`,
       );
@@ -643,7 +649,7 @@ export function buildPhisAddonDataCapability(input: {
       const pending: PhiDiscardedMediaObject[] = [];
       // The handle offers the four operations and nothing else, so an Add-on has no way to commit,
       // roll back, or leave the transaction open. Returning ends it; throwing undoes it.
-      const result = await withTransaction((client) => body(buildOperations(client, bound, pending)));
+      const result = await withTransaction((client) => body(buildOperations(client, { ...bound, groupFlags: new Map() }, pending)));
       // Only now: a rollback would have put the rows back, and the objects have to still be there
       // when it does. Notes written inside the transaction leave with it.
       if (pending.length > 0) {

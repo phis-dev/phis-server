@@ -177,17 +177,8 @@ function validatePositiveInteger(
   }
 }
 
-function validateApiRoute(
-  value: unknown,
-  index: number,
-  issues: string[],
-): value is PhisAddonApiRouteDescriptor {
-  const field = `apiRoutes[${index}]`;
-  if (!isPhiRecord(value)) {
-    issues.push(`${field} must be an object.`);
-    return false;
-  }
-
+/** What an API route and a hook both state: which request they answer, and with what. */
+function validateRouteHead(value: Record<string, unknown>, field: string, issues: string[]) {
   const id = readString(value.id, `${field}.id`, issues);
   const method = readString(value.method, `${field}.method`, issues);
   const path = typeof value.path === "string" ? value.path.trim() : "";
@@ -197,7 +188,6 @@ function validateApiRoute(
     issues.push(`${field}.path must not contain surrounding whitespace.`);
   }
   const handler = readString(value.handler, `${field}.handler`, issues);
-  const auth = readString(value.auth, `${field}.auth`, issues);
 
   if (id && !DESCRIPTOR_ID_PATTERN.test(id)) {
     issues.push(`${field}.id is invalid.`);
@@ -209,6 +199,22 @@ function validateApiRoute(
   if (handler && !HANDLER_ID_PATTERN.test(handler)) {
     issues.push(`${field}.handler is invalid.`);
   }
+}
+
+function validateApiRoute(
+  value: unknown,
+  index: number,
+  issues: string[],
+): value is PhisAddonApiRouteDescriptor {
+  const field = `apiRoutes[${index}]`;
+  if (!isPhiRecord(value)) {
+    issues.push(`${field} must be an object.`);
+    return false;
+  }
+
+  validateRouteHead(value, field, issues);
+  const auth = readString(value.auth, `${field}.auth`, issues);
+
   if (auth && !AUTH_POLICIES.has(auth)) {
     issues.push(`${field}.auth is unsupported.`);
   }
@@ -245,27 +251,9 @@ function validateHook(
     return false;
   }
 
-  const id = readString(value.id, `${field}.id`, issues);
-  const method = readString(value.method, `${field}.method`, issues);
-  const path = typeof value.path === "string" ? value.path.trim() : "";
-  if (typeof value.path !== "string") {
-    issues.push(`${field}.path must be a string.`);
-  } else if (value.path !== path) {
-    issues.push(`${field}.path must not contain surrounding whitespace.`);
-  }
-  const handler = readString(value.handler, `${field}.handler`, issues);
+  validateRouteHead(value, field, issues);
   const rateLimitClass = readString(value.rateLimitClass, `${field}.rateLimitClass`, issues);
 
-  if (id && !DESCRIPTOR_ID_PATTERN.test(id)) {
-    issues.push(`${field}.id is invalid.`);
-  }
-  if (method && !HTTP_METHODS.has(method)) {
-    issues.push(`${field}.method is unsupported.`);
-  }
-  validateRoutePath(path, `${field}.path`, issues);
-  if (handler && !HANDLER_ID_PATTERN.test(handler)) {
-    issues.push(`${field}.handler is invalid.`);
-  }
   if (rateLimitClass && !DESCRIPTOR_ID_PATTERN.test(rateLimitClass)) {
     issues.push(`${field}.rateLimitClass is invalid.`);
   }

@@ -74,8 +74,9 @@ All under `/api/site/media/sources`, for somebody who may manage the Site's Medi
 The same steps an upload takes, with the bytes in hand instead of a session: the size against
 `PHIS_MEDIA_SOURCE_TAKE_MAX_BYTES` and the Site's ceiling for one object, the Space's storage profile,
 the Folder (it exists, it is not locked), the content read from the bytes and judged against what the
-Site Space takes, the quota, the object written, the Asset created as ready, the bytes committed. A
-failure after the object was written removes it again.
+Site Space takes, the object written, then in one transaction the quota reserved, the Asset created as
+ready and the bytes committed. No transaction is held while the storage takes the object; a refusal or a
+failure after it was written removes it again.
 
 - The Asset is created by the person who chose it, in the Site Space, in the Folder the picker shows.
 - Its title and alt text are what the implementation hands over with the bytes. Core imports by the

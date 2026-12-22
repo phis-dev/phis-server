@@ -24,6 +24,7 @@ import { PHIS_ENTITLEMENT_LIST_MAX, PHIS_ENTITLEMENT_SOURCE_FLAG_ALL_PRODUCTS, P
 import { PHI_SITE_SERVER_ADDON_FLAG_REQUESTED_ENABLED } from "../lib/constants/server-addons.ts";
 import { splitPhisProductId } from "../lib/addons/product-draft.ts";
 import { PhisEntitlementError } from "../lib/addons/entitlement-error.ts";
+import { phisUuidParam } from "./uuid-param.mts";
 import { ENTRY_PRODUCT_JOIN_SQL, claimProductDeliverer, readProductDeliverer } from "./products.mts";
 import { newEntitlementSubjectReference } from "./entitlement-subject-reference.mts";
 
@@ -1084,8 +1085,8 @@ export async function announceEndedEntitlements(pool: Pool, listeners: readonly 
 /** Whether the subscription exists on the Site and was created by this Add-on: a subscription belongs to its consumer. */
 export async function isSubscriptionOfAddon(db: DbQueryable, siteId: number, subscriptionId: string, addonId: string) {
   const { rowCount } = await db.query(
-    `SELECT 1 FROM phis.payment_subscriptions WHERE site_id = $1 AND id::text = $2 AND consumer_addon_id = $3`,
-    [siteId, subscriptionId, addonId],
+    `SELECT 1 FROM phis.payment_subscriptions WHERE site_id = $1 AND id = $2::uuid AND consumer_addon_id = $3`,
+    [siteId, phisUuidParam(subscriptionId), addonId],
   );
   return (rowCount ?? 0) > 0;
 }
@@ -1103,8 +1104,8 @@ export async function announceSubscriptionEntitlements(db: DbQueryable, input: {
   const { rows } = await db.query<{ subject: string; product: string }>(
     `SELECT DISTINCT s.reference AS subject, e.product
      FROM phis.entitlements e JOIN phis.entitlement_subjects s ON s.id = e.subject_id
-     WHERE e.subscription_id::text = $1 AND (e.flags & ${PhisEntitlementFlag.Revoked}) = 0`,
-    [input.subscriptionId],
+     WHERE e.subscription_id = $1::uuid AND (e.flags & ${PhisEntitlementFlag.Revoked}) = 0`,
+    [phisUuidParam(input.subscriptionId)],
   );
   if (rows.length === 0) return;
   const recipients = input.listeners();

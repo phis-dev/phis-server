@@ -231,7 +231,7 @@ export const PHI_ACCESS_PRODUCT_DIRECTORY = {
  * Supporter, Accountant, and Admin through the evaluator). Not a Site access of its own: no Add-on names
  * it, and the Site member picker (`GET /api/site/members`) and the customer file are what it guards. The
  * member picker also admits a person holding at least Editor on a ladder that counts on the Site
- * (`requireSiteMemberPickerApiContext`), who names members inside that Add-on's own staff routes.
+ * (the rule stands in that route), who names members inside that Add-on's own staff routes.
  */
 export const PHI_ACCESS_ACCOUNTING_OR_SUPPORT = {
   access: "roles",
