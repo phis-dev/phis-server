@@ -511,7 +511,7 @@ async function readSigningSecret(deps: PhisCdnCommandDeps, cdn: SiteCdnRecord, s
   if (!cdn.signingSecretReference) throw new Error(`The CDN of ${siteKey} has no signing secret. Attach a private bucket: phis cdn attach --private-profile <key>.`);
   const secret = await deps.readSecret(cdn.signingSecretReference);
   if (!secret || !PHIS_CDN_SIGNING_SECRET_PATTERN.test(secret)) {
-    throw new Error(`The signing secret of ${siteKey} (${cdn.signingSecretReference}) is missing or not one phis wrote. Rotate it: phis cdn rotate-secret.`);
+    throw new Error(`The signing secret of ${siteKey} (${cdn.signingSecretReference}) is missing or not one PhiS wrote. Rotate it: phis cdn rotate-secret.`);
   }
   return secret;
 }

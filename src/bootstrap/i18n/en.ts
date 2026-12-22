@@ -1,6 +1,6 @@
 export const bootstrapEn = {
   languageLabel: "Language",
-  title: "phis setup",
+  title: "PhiS setup",
   subtitle:
     "Bootstrap mode is active. Use this flow to prepare the runtime before the main admin becomes available.",
   windowClosesAt: "The setup closes at {time}. `phis setup enable` opens it again.",
@@ -36,10 +36,10 @@ export const bootstrapEn = {
   operatorClearConfirm:
     "Do you want to remove all configured operator accounts?",
   cancelLabel: "Cancel",
-  translationChooseLabel: "Choose the translation mode for phis and the managed sites.",
+  translationChooseLabel: "Choose the translation mode for PhiS and the managed sites.",
   translationAiLabel: "AI-assisted with DeepL",
   translationAiDescription:
-    "Use automatic translations with a DeepL API key and custom API endpoint. Both the phis UI and managed sites can be translated automatically, and translations can still be adjusted at any time.",
+    "Use automatic translations with a DeepL API key and custom API endpoint. Both the PhiS UI and managed sites can be translated automatically, and translations can still be adjusted at any time.",
   translationAiKeyLabel: "DeepL key",
   translationAiEndpointLabel: "API endpoint",
   translationAiLinkBefore: "Get a free token at ",
@@ -68,7 +68,7 @@ export const bootstrapEn = {
   databaseCurrentLabel: "Current connection",
   databaseConnectionLabel: "Connection details",
   databaseConnectionDescription:
-    "If a database connection is already configured, phis shows it here and pre-fills the fields below.",
+    "If a database connection is already configured, PhiS shows it here and pre-fills the fields below.",
   databaseTestingLabel: "Testing connection...",
   databaseContinueLabel: "Continue >",
   databaseErrorPrefix: "Database error:",
@@ -82,13 +82,13 @@ export const bootstrapEn = {
   schemaErrorPrefix: "Schema error:",
   siteCurrentLabel: "Current sites",
   siteExistingDescription:
-    "phis already has one or more configured sites. Review their base URLs or continue to the final review.",
+    "PhiS already has one or more configured sites. Review their base URLs or continue to the final review.",
   siteDemoToggleLabel: "Create demo site record",
   siteDemoToggleHint:
-    "Add a ready-made demo site entry to the phis database. This does not create a Next.js project or deploy a runtime yet.",
+    "Add a ready-made demo site entry to the PhiS database. This does not create a Next.js project or deploy a runtime yet.",
   siteCreateToggleLabel: "Create new site",
   siteCreateToggleHint:
-    "Define the first real managed site now and persist its core runtime values in the phis database.",
+    "Define the first real managed site now and persist its core runtime values in the PhiS database.",
   siteKeyLabel: "Site key",
   siteNameLabel: "Site name",
   siteHostnameLabel: "Hostname",
@@ -108,7 +108,7 @@ export const bootstrapEn = {
   finishTermsLabel: "Terms & Conditions",
   finishTermsAcceptLabel: "I understand and accept these terms.",
   finishTermsBody:
-    "phis is distributed under the GNU General Public License v3 or later and is provided without warranty, to the extent permitted by that license. The operator remains responsible for deployment, configuration, security, backups, and legal compliance.",
+    "PhiS is distributed under the GNU General Public License v3 or later and is provided without warranty, to the extent permitted by that license. The operator remains responsible for deployment, configuration, security, backups, and legal compliance.",
   finishCompleteLabel: "Complete setup >",
   finishCompletingLabel: "Completing setup...",
   finishErrorPrefix: "Finish error:",
@@ -127,7 +127,7 @@ export const bootstrapEn = {
     },
     node: {
       title: "Node.js version",
-      description: "Verify the runtime has a usable Node.js version for phis.",
+      description: "Verify the runtime has a usable Node.js version for PhiS.",
     },
     memory: {
       title: "Available memory",
@@ -139,19 +139,19 @@ export const bootstrapEn = {
     },
     configStatic: {
       title: "Static config readable",
-      description: "Verify tracked config can be read by the running phis process.",
+      description: "Verify tracked config can be read by the running PhiS process.",
     },
     configRuntime: {
       title: "Runtime config writable",
       description: "Verify runtime config can be created and updated by setup flows.",
     },
     cli: {
-      title: "phis CLI",
+      title: "PhiS CLI",
       description: "Verify the local phis command can run config validation successfully.",
     },
     containerized: {
       title: "Container mode",
-      description: "Show whether phis is configured to run in a containerized environment.",
+      description: "Show whether PhiS is configured to run in a containerized environment.",
     },
   },
   steps: {
@@ -170,7 +170,7 @@ export const bootstrapEn = {
     runtime: {
       title: "Runtime checks",
       summary:
-        "Verify the host can actually run phis before writing persistent configuration.",
+        "Verify the host can actually run PhiS before writing persistent configuration.",
       description:
         "Run the host-level checks first so missing runtime requirements, writable config paths, platform mode, and basic setup state are visible before database details are entered.",
       actions: [
@@ -180,7 +180,7 @@ export const bootstrapEn = {
       ],
       goodToKnowTitle: "Open source",
       goodToKnowBodyBeforeLink:
-        "phis is open source under the Apache License 2.0. Contributions are welcome via pull requests on ",
+        "PhiS is open source under the Apache License 2.0. Contributions are welcome via pull requests on ",
       goodToKnowLinkLabel: "GitHub",
       goodToKnowBodyAfterLink: ".",
       goodToKnowLinkHref: "https://github.com/phis-dev",
@@ -188,40 +188,40 @@ export const bootstrapEn = {
     operator: {
       title: "Platform operator",
       summary:
-        "Create the operational account that can always access phis setup and recovery flows.",
+        "Create the operational account that can always access PhiS setup and recovery flows.",
       description:
         "Review the configured operator accounts or create the first one now.",
       actions: [
         "Collect email, display name, and password.",
         "Store only a password hash in phis-runtime.json.",
-        "Allow later management through the planned phis CLI.",
+        "Allow later management through the planned PhiS CLI.",
       ],
       goodToKnowTitle: "Built with AI",
       goodToKnowBodyBeforeLink:
-        "phis was built fully with the help of AI and deliberately relies on modern technologies across its stack.",
+        "PhiS was built fully with the help of AI and deliberately relies on modern technologies across its stack.",
     },
     translations: {
       title: "Translation mode",
       summary:
-        "Choose how phis should handle UI translations and multilingual site support.",
+        "Choose how PhiS should handle UI translations and multilingual site support.",
       description:
         "Pick one translation strategy before the first site is configured. DeepL needs credentials, mirror mode depends on api.phis.dev, custom mode forwards to your own endpoint, and English-only keeps the UI in English while multilingual sites must be translated manually.",
       actions: [
         "DeepL with API key and endpoint.",
         "CDN-based translation for UI only.",
-        "Custom endpoint with the phis translation payload format.",
+        "Custom endpoint with the PhiS translation payload format.",
         "English-only UI with site-managed translations.",
       ],
       goodToKnowTitle: "Multilingual site translations",
       goodToKnowBodyBeforeLink:
-        "phis caches DeepL translations in its own database so only new translation requests need to be sent to DeepL.",
+        "PhiS caches DeepL translations in its own database so only new translation requests need to be sent to DeepL.",
     },
     database: {
       title: "Database connection",
       summary:
-        "Configure the PostgreSQL connection for the phis control-plane database.",
+        "Configure the PostgreSQL connection for the PhiS control-plane database.",
       description:
-        "Use the existing connection if one is already configured, or enter a new one now. phis only continues when it can connect and verify write access on the target database.",
+        "Use the existing connection if one is already configured, or enter a new one now. PhiS only continues when it can connect and verify write access on the target database.",
       actions: [
         "Host, port, database name, user, password, SSL mode.",
         "Connection test against the server-level bootstrap connection.",
@@ -236,12 +236,12 @@ export const bootstrapEn = {
         "This step applies the bootstrap SQL script for new installations. If the phis schema already exists, the script runs idempotently and simply verifies the current structure.",
       actions: [
         "Create database if missing.",
-        "Apply the phis SQL bootstrap script.",
+        "Apply the PhiS SQL bootstrap script.",
         "Verify the core tables are readable afterwards.",
       ],
       goodToKnowTitle: "Plugin marketplace",
       goodToKnowBodyBeforeLink:
-        "phis includes a plugin system for themes, layouts, and widgets. Third parties can publish their extensions in the marketplace and even monetize them.",
+        "PhiS includes a plugin system for themes, layouts, and widgets. Third parties can publish their extensions in the marketplace and even monetize them.",
     },
     site: {
       title: "Initial site",
@@ -255,7 +255,7 @@ export const bootstrapEn = {
       ],
       goodToKnowTitle: "Multi-site ready",
       goodToKnowBodyBeforeLink:
-        "phis keeps site runtime data in its own database so more sites can be added later without rebuilding the platform itself.",
+        "PhiS keeps site runtime data in its own database so more sites can be added later without rebuilding the platform itself.",
     },
     finish: {
       title: "Review and apply",
@@ -270,7 +270,7 @@ export const bootstrapEn = {
       ],
       goodToKnowTitle: "Bootstrap hand-off",
       goodToKnowBodyBeforeLink:
-        "After setup is completed, phis hands over to the normal admin workflow. Infrastructure provisioning and site runtime deployment continue outside bootstrap mode.",
+        "After setup is completed, PhiS hands over to the normal admin workflow. Infrastructure provisioning and site runtime deployment continue outside bootstrap mode.",
     },
   },
 } as const;

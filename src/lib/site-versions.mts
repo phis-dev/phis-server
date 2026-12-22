@@ -135,7 +135,7 @@ export async function resolvePhiSiteVersions(input: {
       "Check registry access, npm authentication and proxy settings, then retry the command.");
   }
   if (!chosen) {
-    throw new Error(`The registry has no ${PHI_UI_PACKAGE} in the line of phis ${input.serverVersion}. ` +
+    throw new Error(`The registry has no ${PHI_UI_PACKAGE} in the line of PhiS ${input.serverVersion}. ` +
       "Publish a matching UI release to the configured registry before retrying the command.");
   }
   if (!packages) {

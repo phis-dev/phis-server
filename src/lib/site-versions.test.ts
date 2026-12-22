@@ -74,7 +74,7 @@ describe("Site versions", () => {
     await expect(resolvePhiSiteVersions({ serverVersion: "7.8.0", registry: down }))
       .rejects.toThrow(/registry could not be asked.*Check registry access.*retry/);
     await expect(resolvePhiSiteVersions({ serverVersion: "7.8.0", registry: registry({ "7.7.0": {} }) }))
-      .rejects.toThrow(/no @phis\/ui in the line of phis 7\.8\.0.*Publish a matching UI release/);
+      .rejects.toThrow(/no @phis\/ui in the line of PhiS 7\.8\.0.*Publish a matching UI release/);
   });
 
   it("refuses a field that is not a map of exact versions, and never takes @phis/ui from it", async () => {

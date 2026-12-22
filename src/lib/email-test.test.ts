@@ -344,7 +344,7 @@ describe("a test email", () => {
       via: "cli",
     });
     expect(readPhiEmailTestStatus(root).detail).toContain(`accepted by ${accepting.target}`);
-    expect(accepting.received[0].data).toContain("Subject: phis test email");
+    expect(accepting.received[0].data).toContain("Subject: PhiS test email");
   });
 
   it("uses the Site's own sender with a Site, and records nothing when no target accepted", async () => {

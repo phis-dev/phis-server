@@ -27,7 +27,7 @@ export default async function RecoveryPage() {
     <main className="ui_shell">
       <section className="ui_card">
         <p className="ui_section_eyebrow">Recovery</p>
-        <p className="ui_section_title">phis recovery</p>
+        <p className="ui_section_title">PhiS recovery</p>
         <p className="ui_section_body">
           The normal operator flow is not available because the database could not be
           reached.

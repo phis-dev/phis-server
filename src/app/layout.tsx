@@ -2,7 +2,7 @@ import type { Metadata } from "next";
 import "./globals.css";
 
 export const metadata: Metadata = {
-  title: "phis",
+  title: "PhiS",
   description:
     "API backend for Phi ecosystem frontends and admin tools.",
 };

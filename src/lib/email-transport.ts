@@ -112,7 +112,7 @@ function createMailTransport(target: PhiSmtpTarget, emailConfig: PhiEmailConfig)
 /** The sender a message gets when its caller names none: `email.fromName <email.from>`. */
 export function buildPhiMailFromHeader(emailConfig: PhiEmailConfig) {
   const configuredFrom = emailConfig?.from?.trim();
-  const senderName = emailConfig?.fromName?.trim() || "phis";
+  const senderName = emailConfig?.fromName?.trim() || "PhiS";
   const senderAddress = configuredFrom ?? "no-reply@localhost";
 
   if (configuredFrom && configuredFrom.includes("<")) {

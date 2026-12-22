@@ -63,7 +63,7 @@ export function OperatorShellFrame({
         <header className="operator-header">
           <div className="operator-header_brand">
             <div className="operator-header_title-row">
-              <h1 className="operator-header_title">phis operator</h1>
+              <h1 className="operator-header_title">PhiS operator</h1>
               <span className="ui_version">v{packageJson.version}</span>
               <span className="operator-header_mode">{operationalMode}</span>
             </div>

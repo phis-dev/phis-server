@@ -50,7 +50,7 @@ export const OPERATOR_TRANSLATIONS_LABELS = {
   intro:
     "Select the platform locales that should stay available for sites and the operator panel.",
   mode: "Translation mode",
-  modeHelp: "Choose how phis should resolve platform and website translations.",
+  modeHelp: "Choose how PhiS should resolve platform and website translations.",
   source: "Locale source",
   supportedLocales: "Supported locales",
   supportedLocalesHelp:
@@ -81,19 +81,19 @@ export const OPERATOR_TRANSLATIONS_LABELS = {
   localeSelectionPlaceholder: "Select locales",
   modeDeepl: "DeepL targets",
   modeDeeplDescription:
-    "Use automatic translations with a DeepL API key and custom API endpoint. Both the phis UI and managed sites can be translated automatically, and translations can still be adjusted at any time.",
+    "Use automatic translations with a DeepL API key and custom API endpoint. Both the PhiS UI and managed sites can be translated automatically, and translations can still be adjusted at any time.",
   deeplKey: "DeepL key",
   deeplKeyHelp:
-    "The configured DeepL API key used for automatic translation requests from this phis instance.",
+    "The configured DeepL API key used for automatic translation requests from this PhiS instance.",
   deeplEndpoint: "DeepL endpoint",
   deeplEndpointHelp:
-    "The configured DeepL API endpoint used by phis for translation requests.",
-  modeCdn: "phis CDN, then DeepL",
+    "The configured DeepL API endpoint used by PhiS for translation requests.",
+  modeCdn: "PhiS CDN, then DeepL",
   modeCdnDescription:
     "Ask the CDN for the platform's own messages first and DeepL for the rest. A DeepL key is optional: without one the interface is still translated, and only site content and conversation messages are not.",
   cdnEndpoint: "CDN endpoint",
   cdnEndpointHelp:
-    "The phis CDN base URL comes from phis-config.json and is used for the shared locale and UI translation source.",
+    "The PhiS CDN base URL comes from phis-config.json and is used for the shared locale and UI translation source.",
   modeAddon: "Translation add-on",
   modeAddonDescription:
     "Hand translation to the service provider an add-on supplies and the operator selects. What it talks to is the provider's own business.",
@@ -108,7 +108,7 @@ export const OPERATOR_TRANSLATIONS_LABELS = {
   customSchema: "Schema",
   customSchemaTitle: "Custom translation schema",
   customSchemaIntro:
-    "phis forwards JSON requests to the configured custom endpoint and returns the response payload back to the caller.",
+    "PhiS forwards JSON requests to the configured custom endpoint and returns the response payload back to the caller.",
   customSchemaForwardedHeaders: "Forwarded headers",
   customSchemaSingleRequest: "Single translation request",
   customSchemaBatchRequest: "Batch translation request",
@@ -205,7 +205,7 @@ export const OPERATOR_SITES_LABELS = {
 export const OPERATOR_INFRASTRUCTURE_LABELS = {
   title: "Infrastructure",
   intro:
-    "Inspect the local runtime environment and the current operator-managed runtime configuration for this phis instance.",
+    "Inspect the local runtime environment and the current operator-managed runtime configuration for this PhiS instance.",
   runtimeTitle: "Runtime",
   pathsTitle: "Paths",
   configFilesTitle: "Config files",

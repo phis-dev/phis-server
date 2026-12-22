@@ -1,6 +1,6 @@
 export const bootstrapDe = {
   languageLabel: "Sprache",
-  title: "phis setup",
+  title: "PhiS setup",
   subtitle:
     "Der Bootstrap-Modus ist aktiv. Mit diesem Ablauf wird die Runtime vorbereitet, bevor das eigentliche Admin verfügbar ist.",
   windowClosesAt: "Das Setup schließt um {time}. `phis setup enable` öffnet es wieder.",
@@ -36,7 +36,7 @@ export const bootstrapDe = {
   operatorClearConfirm:
     "Sollen alle konfigurierten Operator-Accounts entfernt werden?",
   cancelLabel: "Abbrechen",
-  translationChooseLabel: "Den Übersetzungsmodus für phis und die verwalteten Sites wählen.",
+  translationChooseLabel: "Den Übersetzungsmodus für PhiS und die verwalteten Sites wählen.",
   translationAiLabel: "KI-gestützt mit DeepL",
   translationAiDescription:
     "Automatische Übersetzungen mit DeepL-Key und eigenem API-Endpunkt verwenden. Sowohl die phis-UI als auch verwaltete Sites können automatisch übersetzt werden, und Übersetzungen lassen sich jederzeit anpassen.",
@@ -68,7 +68,7 @@ export const bootstrapDe = {
   databaseCurrentLabel: "Aktuelle Verbindung",
   databaseConnectionLabel: "Verbindungsdaten",
   databaseConnectionDescription:
-    "Wenn bereits eine Datenbankverbindung konfiguriert ist, zeigt phis sie hier an und befüllt die Felder darunter vor.",
+    "Wenn bereits eine Datenbankverbindung konfiguriert ist, zeigt PhiS sie hier an und befüllt die Felder darunter vor.",
   databaseTestingLabel: "Verbindung wird geprüft...",
   databaseContinueLabel: "Weiter >",
   databaseErrorPrefix: "Datenbankfehler:",
@@ -82,7 +82,7 @@ export const bootstrapDe = {
   schemaErrorPrefix: "Schemafehler:",
   siteCurrentLabel: "Aktuelle Sites",
   siteExistingDescription:
-    "phis hat bereits eine oder mehrere konfigurierte Sites. Die Base-URLs können hier geprüft werden, bevor es zum letzten Review weitergeht.",
+    "PhiS hat bereits eine oder mehrere konfigurierte Sites. Die Base-URLs können hier geprüft werden, bevor es zum letzten Review weitergeht.",
   siteDemoToggleLabel: "Demo-Site-Datensatz anlegen",
   siteDemoToggleHint:
     "Einen vorbereiteten Demo-Site-Eintrag in der phis-Datenbank anlegen. Dadurch wird noch kein Next.js-Projekt oder Deployment erzeugt.",
@@ -108,7 +108,7 @@ export const bootstrapDe = {
   finishTermsLabel: "Terms & Conditions",
   finishTermsAcceptLabel: "Ich habe diese Bedingungen gelesen und akzeptiere sie.",
   finishTermsBody:
-    "phis wird unter der GNU General Public License v3 oder höher vertrieben und im Rahmen dieser Lizenz ohne Gewährleistung bereitgestellt. Der Betreiber bleibt für Deployment, Konfiguration, Sicherheit, Backups und rechtliche Compliance selbst verantwortlich.",
+    "PhiS wird unter der GNU General Public License v3 oder höher vertrieben und im Rahmen dieser Lizenz ohne Gewährleistung bereitgestellt. Der Betreiber bleibt für Deployment, Konfiguration, Sicherheit, Backups und rechtliche Compliance selbst verantwortlich.",
   finishCompleteLabel: "Setup abschließen >",
   finishCompletingLabel: "Setup wird abgeschlossen...",
   finishErrorPrefix: "Abschlussfehler:",
@@ -127,7 +127,7 @@ export const bootstrapDe = {
     },
     node: {
       title: "Node.js-Version",
-      description: "Prüfen, ob eine brauchbare Node.js-Version für phis vorhanden ist.",
+      description: "Prüfen, ob eine brauchbare Node.js-Version für PhiS vorhanden ist.",
     },
     memory: {
       title: "Verfügbarer RAM",
@@ -146,12 +146,12 @@ export const bootstrapDe = {
       description: "Prüfen, ob die Runtime-Config durch Setup-Flows angelegt und geändert werden kann.",
     },
     cli: {
-      title: "phis CLI",
+      title: "PhiS CLI",
       description: "Prüfen, ob der lokale phis-Befehl die Config-Validierung erfolgreich ausführen kann.",
     },
     containerized: {
       title: "Container-Modus",
-      description: "Anzeigen, ob phis für eine containerisierte Umgebung konfiguriert ist.",
+      description: "Anzeigen, ob PhiS für eine containerisierte Umgebung konfiguriert ist.",
     },
   },
   steps: {
@@ -170,7 +170,7 @@ export const bootstrapDe = {
     runtime: {
       title: "Runtime-Prüfungen",
       summary:
-        "Zuerst prüfen, ob der Host phis überhaupt sauber ausführen kann.",
+        "Zuerst prüfen, ob der Host PhiS überhaupt sauber ausführen kann.",
       description:
         "Zuerst die Host-Prüfungen ausführen, damit Runtime-Anforderungen, beschreibbare Config-Pfade, Plattformmodus und der grundlegende Setup-Zustand sichtbar sind, bevor Datenbankdetails erfasst werden.",
       actions: [
@@ -180,7 +180,7 @@ export const bootstrapDe = {
       ],
       goodToKnowTitle: "Open Source",
       goodToKnowBodyBeforeLink:
-        "phis ist Open-Source-Software unter der Apache License 2.0. Beiträge per Pull Request in ",
+        "PhiS ist Open-Source-Software unter der Apache License 2.0. Beiträge per Pull Request in ",
       goodToKnowLinkLabel: "GitHub",
       goodToKnowBodyAfterLink: " sind ausdrücklich willkommen.",
       goodToKnowLinkHref: "https://github.com/phis-dev",
@@ -194,16 +194,16 @@ export const bootstrapDe = {
       actions: [
         "E-Mail, Anzeigename und Passwort erfassen.",
         "Nur einen Passwort-Hash in phis-runtime.json speichern.",
-        "Spätere Verwaltung über die geplante phis CLI erlauben.",
+        "Spätere Verwaltung über die geplante PhiS CLI erlauben.",
       ],
       goodToKnowTitle: "Mit KI entwickelt",
       goodToKnowBodyBeforeLink:
-        "phis wurde vollständig mit Hilfe von KI entwickelt und setzt bewusst auf modernste Technologien im gesamten Stack.",
+        "PhiS wurde vollständig mit Hilfe von KI entwickelt und setzt bewusst auf modernste Technologien im gesamten Stack.",
     },
     translations: {
       title: "Übersetzungsmodus",
       summary:
-        "Festlegen, wie phis UI-Übersetzungen und mehrsprachige Site-Unterstützung behandeln soll.",
+        "Festlegen, wie PhiS UI-Übersetzungen und mehrsprachige Site-Unterstützung behandeln soll.",
       description:
         "Vor der ersten Site muss ein Übersetzungsmodus gewählt werden. DeepL braucht Zugangsdaten, Mirror-Modus hängt von api.phis.dev ab, der Custom-Modus leitet an einen eigenen Endpoint weiter, und bei Englisch-only bleibt die UI englisch, während mehrsprachige Sites manuell übersetzt werden müssen.",
       actions: [
@@ -214,14 +214,14 @@ export const bootstrapDe = {
       ],
       goodToKnowTitle: "Übersetzungsstrategie",
       goodToKnowBodyBeforeLink:
-        "phis cached DeepL-Übersetzungen in der eigenen Datenbank, sodass nur neue Übersetzungen überhaupt bei DeepL angefragt werden müssen.",
+        "PhiS cached DeepL-Übersetzungen in der eigenen Datenbank, sodass nur neue Übersetzungen überhaupt bei DeepL angefragt werden müssen.",
     },
     database: {
       title: "Datenbank-Verbindung",
       summary:
         "Die PostgreSQL-Verbindung für die phis-Control-Plane konfigurieren.",
       description:
-        "Eine bereits konfigurierte Verbindung kann direkt weiterverwendet werden. Andernfalls wird sie jetzt erfasst. phis geht nur weiter, wenn Verbindung und Schreibzugriff auf der Zieldatenbank funktionieren.",
+        "Eine bereits konfigurierte Verbindung kann direkt weiterverwendet werden. Andernfalls wird sie jetzt erfasst. PhiS geht nur weiter, wenn Verbindung und Schreibzugriff auf der Zieldatenbank funktionieren.",
       actions: [
         "Host, Port, Datenbankname, User, Passwort, SSL-Modus.",
         "Verbindungstest über die Bootstrap-Verbindung.",
@@ -241,7 +241,7 @@ export const bootstrapDe = {
       ],
       goodToKnowTitle: "Plugin-Marketplace",
       goodToKnowBodyBeforeLink:
-        "phis bringt ein Plugin-System für Themes, Layouts und Widgets mit. Drittanbieter können ihre Erweiterungen im Marketplace veröffentlichen und sogar monetarisieren.",
+        "PhiS bringt ein Plugin-System für Themes, Layouts und Widgets mit. Drittanbieter können ihre Erweiterungen im Marketplace veröffentlichen und sogar monetarisieren.",
     },
     site: {
       title: "Erste Site",
@@ -255,7 +255,7 @@ export const bootstrapDe = {
       ],
       goodToKnowTitle: "Multi-Site-ready",
       goodToKnowBodyBeforeLink:
-        "phis speichert Site-Runtime-Daten in der eigenen Datenbank, sodass später weitere Sites ergänzt werden können, ohne die Plattform selbst neu zu bauen.",
+        "PhiS speichert Site-Runtime-Daten in der eigenen Datenbank, sodass später weitere Sites ergänzt werden können, ohne die Plattform selbst neu zu bauen.",
     },
     finish: {
       title: "Prüfen und anwenden",

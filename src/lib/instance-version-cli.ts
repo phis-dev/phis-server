@@ -68,7 +68,7 @@ export function writePhiInstanceStamp(
     writePhiStageConfigFileSync(stampPath, `${JSON.stringify(stamp, null, 2)}\n`);
   } catch (error) {
     const cause = error instanceof Error ? error.message : String(error);
-    warn(`Note: could not record phis ${phisVersion} in ${stampPath}: ${cause}`);
+    warn(`Note: could not record PhiS ${phisVersion} in ${stampPath}: ${cause}`);
   }
 }
 

@@ -310,7 +310,7 @@ function readAreaKey(value: string, path: string) {
 
 function readPartVersion(record: Record<string, unknown>, part: PhisSiteTransferPart, path: string) {
   if (record.version !== PHIS_SITE_TRANSFER_PART_VERSIONS[part]) {
-    fail(`${path}.version`, `is ${JSON.stringify(record.version)}; this phis reads version ${PHIS_SITE_TRANSFER_PART_VERSIONS[part]} of the ${part} part.`);
+    fail(`${path}.version`, `is ${JSON.stringify(record.version)}; this PhiS reads version ${PHIS_SITE_TRANSFER_PART_VERSIONS[part]} of the ${part} part.`);
   }
 }
 
@@ -347,7 +347,7 @@ export function readPhisSiteTransferFile(value: unknown): PhisSiteTransferFile {
     fail("format", `must be "${PHIS_SITE_TRANSFER_FORMAT}".`);
   }
   if (file.version !== PHIS_SITE_TRANSFER_VERSION) {
-    fail("version", `is ${JSON.stringify(file.version)}; this phis reads version ${PHIS_SITE_TRANSFER_VERSION}.`);
+    fail("version", `is ${JSON.stringify(file.version)}; this PhiS reads version ${PHIS_SITE_TRANSFER_VERSION}.`);
   }
   const sourceLocale = readString(file.sourceLocale, "sourceLocale");
   const origin = readString(file.origin, "origin");

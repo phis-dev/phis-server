@@ -7,10 +7,10 @@ import { trGlobalLabelSet } from "@/lib/landing-tr";
  * only through the installation's translator (`translation.mode`), like the operator login.
  */
 const ROOT_PAGE_LABELS = {
-  title: "phis server is running",
+  title: "PhiS server is running",
   installed: "The server was installed successfully and answers its APIs under /api.",
   noSite:
-    "No Site is served at this address yet: Sites run as instances of their own, set up with the phis CLI.",
+    "No Site is served at this address yet: Sites run as instances of their own, set up with the PhiS CLI.",
 } as const;
 
 const WEB_UI_MESSAGE_CONTEXT = "Web UI message";

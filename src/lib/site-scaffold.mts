@@ -732,7 +732,7 @@ export async function resolvePhiSitePackageManager(
     if ((PHI_SITE_SCAFFOLD_PACKAGE_MANAGERS as readonly string[]).includes(declared)) {
       return declared as PhiSiteScaffoldPackageManager;
     }
-    throw new Error(`The Site at ${root} declares packageManager "${declared}", which phis does not run. Pass --package-manager.`);
+    throw new Error(`The Site at ${root} declares packageManager "${declared}", which PhiS does not run. Pass --package-manager.`);
   }
   const found: PhiSiteScaffoldPackageManager[] = [];
   for (const manager of PHI_SITE_SCAFFOLD_PACKAGE_MANAGERS) {

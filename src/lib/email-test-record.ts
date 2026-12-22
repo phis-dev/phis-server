@@ -97,9 +97,9 @@ export function buildPhiTestEmail(input: { to: string; from: string; siteKey: st
   return {
     to: input.to,
     from: input.from,
-    subject: "phis test email",
+    subject: "PhiS test email",
     text: [
-      `This is a test message from phis on ${input.host}, sent by ${by}.`,
+      `This is a test message from PhiS on ${input.host}, sent by ${by}.`,
       "",
       `It went through the configured SMTP targets with ${sender} (${input.from}).`,
       "If it arrived, outgoing mail works; nothing needs to be done with it.",

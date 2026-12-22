@@ -254,7 +254,7 @@ export function detectPhiProxyKind(named: string | null): PhiProxyKind | null {
   if (named) return readPhiProxyKind(named);
   const installed = (["apache", "nginx", "caddy"] as const).filter((kind) => isPhiProxyInstalled(kind));
   if (installed.length > 1) {
-    throw new Error(`${installed.join(" and ")} are installed: name the one in front of phis with --proxy apache|nginx|caddy.`);
+    throw new Error(`${installed.join(" and ")} are installed: name the one in front of PhiS with --proxy apache|nginx|caddy.`);
   }
   return installed[0] ?? null;
 }
@@ -423,7 +423,7 @@ export function removePhiServerProxyConfig(plan: PhiServerProxyRemovalPlan, opti
     rmSync(record.path, { force: true });
     steps.push({ action: `removed ${record.path}`, done: true });
   } else if (plan.fileState === "changed") {
-    steps.push({ action: `kept ${record.path}`, done: false, note: "changed since phis wrote it" });
+    steps.push({ action: `kept ${record.path}`, done: false, note: "changed since PhiS wrote it" });
   }
   if (plan.modules.length > 0) {
     // Dependents ahead of what they depend on: `lbmethod_byrequests` before `proxy_balancer`, that before
@@ -478,7 +478,7 @@ function removePhiCaddyServerProxy(plan: PhiServerProxyRemovalPlan) {
     const reloaded = reloadPhiCaddy();
     steps.push(reloaded ? { action: "reloaded caddy", done: true } : { action: "caddy not reloaded", done: false, note: "it does not run" });
   } else if (plan.fileState === "changed") {
-    steps.push({ action: `kept ${record.path}`, done: false, note: "changed since phis wrote it" });
+    steps.push({ action: `kept ${record.path}`, done: false, note: "changed since PhiS wrote it" });
   }
   return steps;
 }
