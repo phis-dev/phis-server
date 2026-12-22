@@ -14,7 +14,12 @@ import { PHIS_PRODUCT_TERMS_FLAG_MASK, PhisProductFlag, type PhisProductLink } f
 import { readPhiPageReference, type PhiLinkTarget } from "@phis/contracts/references";
 
 import { PHIS_PRODUCT_FLAG } from "../lib/constants/products.ts";
-import { PHI_SITE_SERVER_ADDON_FLAG_REQUESTED_ENABLED, PHIS_ADDON_FLAG_GLOBALLY_ENABLED } from "../lib/constants/server-addons.ts";
+import { phiCanonicalJson } from "../lib/helpers/canonical-json.ts";
+import {
+  PHI_SITE_SERVER_ADDON_FLAG_REQUESTED_ENABLED,
+  PHIS_ADDON_FLAG_GLOBALLY_ENABLED,
+  phisAddonReadyOnSiteSql,
+} from "../lib/constants/server-addons.ts";
 import { PhisMediaSpaceKind } from "../lib/constants/media-space-kinds.ts";
 import { withPoolTransaction } from "../lib/db-transaction.ts";
 import { splitPhisProductId, type PhisNormalizedProductDraft } from "../lib/addons/product-draft.ts";
@@ -28,6 +33,7 @@ import {
 import { PhiCmsReferenceSourceKind } from "./site-revision-pointers.mts";
 import { lockPhiGroupNesting } from "./site-group-nesting-lock.mts";
 import { buildTranslationContext } from "../lib/translation-context.ts";
+import { phiLikePattern } from "../lib/helpers/sql-like.ts";
 
 /** Pool or client alike: every read here is equally correct inside a caller's transaction and outside. */
 type DbQueryable = Pick<PoolClient, "query">;
@@ -189,11 +195,15 @@ function suppliedSql(alias: string) {
       AND (a.flags & ${PHIS_ADDON_FLAG_GLOBALLY_ENABLED}) <> 0)`;
 }
 
+/** A `products` row and a product id (`supplier:key`) that names it: the id split into the row's two halves. */
+export const PRODUCT_ID_MATCH_SQL = (id: string, product: string) =>
+  `${product}.supplier_addon_id = regexp_replace(${id}, ':[^:]+$', '')
+   AND ${product}.key = substring(${id} from '[^:]+$')`;
+
 /** The product an entitlement entry `e` names; the entry carries the id, the table its two halves. */
 export const ENTRY_PRODUCT_JOIN_SQL = (entry: string, product: string) =>
   `${product}.site_id = ${entry}.site_id
-   AND ${product}.supplier_addon_id = regexp_replace(${entry}.product, ':[^:]+$', '')
-   AND ${product}.key = substring(${entry}.product from '[^:]+$')`;
+   AND ${PRODUCT_ID_MATCH_SQL(`${entry}.product`, product)}`;
 
 type ProductRow = {
   id: number;
@@ -403,17 +413,9 @@ const draftTexts = (draft: PhisNormalizedProductDraft) => ({
 });
 
 /** A value with its keys sorted, so two link targets compare by content and not by the order jsonb keeps. */
-function canonicalJson(value: unknown): string {
-  if (Array.isArray(value)) return `[${value.map(canonicalJson).join(",")}]`;
-  if (value && typeof value === "object") {
-    return `{${Object.keys(value).sort().map((key) => `${JSON.stringify(key)}:${canonicalJson((value as Record<string, unknown>)[key])}`).join(",")}}`;
-  }
-  return JSON.stringify(value);
-}
-
 const sameLink = (row: ProductRow, link: PhisProductLink | null) => link === null
   ? row.link_target === null
-  : row.link_target !== null && (row.link_label ?? "") === link.label && canonicalJson(row.link_target) === canonicalJson(link.target);
+  : row.link_target !== null && (row.link_label ?? "") === link.label && phiCanonicalJson(row.link_target) === phiCanonicalJson(link.target);
 
 /** The Site Page Scope a link leads to, where it leads to one; a Module Page or an https address names none. */
 function linkedSitePage(link: PhisProductLink | null) {
@@ -575,11 +577,6 @@ export async function listProducts(db: DbQueryable, input: ProductListFilter & {
   return { products, nextCursor: rows.length > input.limit ? encodeCursor(page[page.length - 1]!.id) : null };
 }
 
-/** `%` and `_` are a LIKE's own; a search names them literally. */
-function escapeLike(value: string) {
-  return value.replace(/[\\%_]/g, "\\$&");
-}
-
 /**
  * One page of the Site's product directory as its operator administers it (`GET /api/site/products`):
  * every state unless `states` narrows it, by supplier, by whether it waits for a release, and by a
@@ -598,7 +595,7 @@ export async function listProductDirectory(db: DbQueryable, input: {
   page: number;
   pageSize: number;
 }): Promise<{ products: PhisStoredProduct[]; total: number }> {
-  const search = input.search ? `%${escapeLike(input.search.toLowerCase())}%` : null;
+  const search = input.search ? phiLikePattern(input.search.toLowerCase()) : null;
   const where = `p.site_id = $1
        AND p.state = ANY($2::text[])
        AND ($3::text IS NULL OR p.supplier_addon_id = $3)
@@ -650,8 +647,7 @@ async function enqueueProductChanged(
      FROM phis.site_server_addons installed
      WHERE installed.site_id = $1
        AND installed.addon_id = ANY($2::text[])
-       AND (installed.flags & ${PHI_SITE_SERVER_ADDON_FLAG_REQUESTED_ENABLED}) <> 0
-       AND installed.configuration_status = 'ready'`,
+       AND ${phisAddonReadyOnSiteSql("installed")}`,
     [input.siteId, input.recipients, JSON.stringify({ productId: input.productId })],
   );
 }

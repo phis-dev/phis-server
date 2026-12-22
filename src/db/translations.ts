@@ -14,6 +14,7 @@ import {
   ensurePhiSiteMessageId,
   normalizePhiMessageHash,
 } from "@/db/translation-message.mts";
+import { phiLikePattern } from "@/lib/helpers/sql-like";
 
 type TranslationQueryClient = Pick<Pool | PoolClient, "query">;
 
@@ -690,6 +691,43 @@ function buildSiteTranslationOrderBy(sort: SiteTranslationSort | undefined, fall
   return `${expression[key]} ${direction} NULLS LAST, msg.id ${direction}`;
 }
 
+function readSiteTranslationListPage(input: { siteId: number; locale: string; page: number; pageSize: number }) {
+  const siteId = input.siteId;
+  const locale = input.locale.trim();
+  const page = Math.max(1, Math.trunc(input.page) || 1);
+  const pageSize = Math.max(1, Math.min(100, Math.trunc(input.pageSize) || 25));
+  if (!Number.isInteger(siteId) || siteId <= 0) {
+    throw new Error("A valid site id is required.");
+  }
+  if (!locale) {
+    throw new Error("A valid locale is required.");
+  }
+  return { siteId, locale, page, pageSize, offset: (page - 1) * pageSize };
+}
+
+/** The columns both translation lists read the same way. */
+type SiteTranslationMessageDbRow = {
+  msg_id: number;
+  source: string;
+  source_context: string;
+  created_at: string | Date | null;
+  updated_at: string | Date | null;
+  last_used_on: string | null;
+  protected: boolean;
+};
+
+function toSiteTranslationMessage(row: SiteTranslationMessageDbRow) {
+  return {
+    msgId: row.msg_id,
+    source: row.source,
+    sourceContext: row.source_context,
+    createdAt: toPhiIsoString(row.created_at),
+    updatedAt: toPhiIsoString(row.updated_at),
+    lastUsedOn: row.last_used_on,
+    protected: row.protected,
+  };
+}
+
 export async function listSiteTranslationRows(input: {
   siteId: number;
   locale: string;
@@ -698,20 +736,8 @@ export async function listSiteTranslationRows(input: {
   search?: string | null;
   sort?: SiteTranslationSort;
 }) {
-  const siteId = input.siteId;
-  const locale = input.locale.trim();
-  const page = Math.max(1, Math.trunc(input.page) || 1);
-  const pageSize = Math.max(1, Math.min(100, Math.trunc(input.pageSize) || 25));
-  const offset = (page - 1) * pageSize;
+  const { siteId, locale, page, pageSize, offset } = readSiteTranslationListPage(input);
   const search = input.search?.trim() ?? "";
-
-  if (!Number.isInteger(siteId) || siteId <= 0) {
-    throw new Error("A valid site id is required.");
-  }
-
-  if (!locale) {
-    throw new Error("A valid locale is required.");
-  }
 
   const params: Array<number | string> = [siteId, locale];
   const searchWhere = search
@@ -722,7 +748,7 @@ export async function listSiteTranslationRows(input: {
        )`
     : "";
   if (search) {
-    params.push(`%${search}%`);
+    params.push(phiLikePattern(search));
   }
   const limitParamIndex = params.length + 1;
   const offsetParamIndex = params.length + 2;
@@ -730,17 +756,7 @@ export async function listSiteTranslationRows(input: {
 
   const pool = getPool();
   const [rowsResult, totalsResult] = await Promise.all([
-    pool.query<{
-      msg_id: number;
-      locale: string;
-      source: string;
-      source_context: string;
-      translation: string;
-      created_at: string | Date | null;
-      updated_at: string | Date | null;
-      last_used_on: string | null;
-      protected: boolean;
-    }>(
+    pool.query<SiteTranslationMessageDbRow & { locale: string; translation: string }>(
       `SELECT
          msg.id AS msg_id,
          lang.locale,
@@ -779,7 +795,7 @@ export async function listSiteTranslationRows(input: {
        JOIN phis.tr_site_msg msg ON msg.id = lang.msg_id
        WHERE msg.site_id = $1
          AND lang.locale = $2`,
-      [siteId, locale, search ? `%${search}%` : ""],
+      [siteId, locale, search ? phiLikePattern(search) : ""],
     ),
   ]);
   const rows = rowsResult.rows;
@@ -787,16 +803,10 @@ export async function listSiteTranslationRows(input: {
 
   return {
     rows: rows.map((row): SiteTranslationListRow => ({
+      ...toSiteTranslationMessage(row),
       id: `${row.msg_id}:${row.locale}`,
-      msgId: row.msg_id,
       locale: row.locale,
-      source: row.source,
-      sourceContext: row.source_context,
       translation: row.translation,
-      createdAt: toPhiIsoString(row.created_at),
-      updatedAt: toPhiIsoString(row.updated_at),
-      lastUsedOn: row.last_used_on,
-      protected: row.protected,
     })),
     total: Number(totals?.filtered_total ?? 0),
     localeTotal: Number(totals?.locale_total ?? 0),
@@ -837,22 +847,10 @@ export async function listSiteTranslationEditorRows(input: {
   status?: SiteTranslationEditorStatus | null;
   sort?: SiteTranslationSort;
 }) {
-  const siteId = input.siteId;
-  const locale = input.locale.trim();
-  const page = Math.max(1, Math.trunc(input.page) || 1);
-  const pageSize = Math.max(1, Math.min(100, Math.trunc(input.pageSize) || 25));
-  const offset = (page - 1) * pageSize;
+  const { siteId, locale, page, pageSize, offset } = readSiteTranslationListPage(input);
   const context = input.context?.trim() ?? "";
   const search = input.search?.trim() ?? "";
   const status = input.status ?? "all";
-
-  if (!Number.isInteger(siteId) || siteId <= 0) {
-    throw new Error("A valid site id is required.");
-  }
-
-  if (!locale) {
-    throw new Error("A valid locale is required.");
-  }
 
   const params: Array<number | string> = [siteId, locale];
   const whereParts: string[] = ["msg.site_id = $1"];
@@ -863,7 +861,7 @@ export async function listSiteTranslationEditorRows(input: {
   }
 
   if (search) {
-    params.push(`%${search}%`);
+    params.push(phiLikePattern(search));
     whereParts.push(`(
       msg.msg ILIKE $${params.length}
       OR msg.ctx ILIKE $${params.length}
@@ -882,17 +880,10 @@ export async function listSiteTranslationEditorRows(input: {
   params.push(pageSize, offset);
 
   const pool = getPool();
-  const { rows } = await pool.query<{
-    msg_id: number;
+  const { rows } = await pool.query<SiteTranslationMessageDbRow & {
     locale: string | null;
-    source: string;
-    source_context: string;
     translation: string | null;
     has_translation: boolean;
-    created_at: string | Date | null;
-    updated_at: string | Date | null;
-    last_used_on: string | null;
-    protected: boolean;
     total_count: string | number;
   }>(
     `SELECT
@@ -925,17 +916,11 @@ export async function listSiteTranslationEditorRows(input: {
 
   return {
     rows: rows.map((row): SiteTranslationEditorRow => ({
+      ...toSiteTranslationMessage(row),
       id: `${row.msg_id}:${row.locale ?? locale}`,
-      msgId: row.msg_id,
       locale: row.locale ?? locale,
-      source: row.source,
-      sourceContext: row.source_context,
       translation: row.translation,
       hasTranslation: row.has_translation,
-      createdAt: toPhiIsoString(row.created_at),
-      updatedAt: toPhiIsoString(row.updated_at),
-      lastUsedOn: row.last_used_on,
-      protected: row.protected,
     })),
     total: Number(rows[0]?.total_count ?? 0),
     page,
@@ -943,12 +928,10 @@ export async function listSiteTranslationEditorRows(input: {
   };
 }
 
-export async function upsertSiteTranslationForSite(input: {
-  siteId: number;
-  msgId: number;
-  locale: string;
-  translation: string;
-}) {
+type SiteTranslationWrite = { msgId: number; locale: string; translation: string };
+
+/** One row a single write names, trimmed; an unusable one is the caller's mistake. */
+function readSiteTranslationWrite(input: SiteTranslationWrite & { siteId: number }) {
   const siteId = input.siteId;
   const msgId = input.msgId;
   const locale = input.locale.trim();
@@ -963,22 +946,46 @@ export async function upsertSiteTranslationForSite(input: {
   if (!locale || !translation) {
     throw new Error("A valid locale and translation are required.");
   }
+  return { siteId, msgId, locale, translation };
+}
 
-  const pool = getPool();
-  const { rowCount } = await pool.query(
+/**
+ * Upserts a Site's translations in one statement and answers how many rows it touched. A message that is
+ * not this Site's, or a translation with a source hash of its own, is left alone; `onlyChanged` also leaves
+ * an equal one untouched. No message and locale may be named twice.
+ */
+async function writeSiteTranslationsWithDb(
+  db: Pick<PoolClient, "query">,
+  siteId: number,
+  rows: readonly SiteTranslationWrite[],
+  options?: { onlyChanged?: boolean },
+) {
+  const { rowCount } = await db.query(
     `INSERT INTO phis.tr_site_lang (msg_id, locale, translation)
-     SELECT msg.id, $3, $4
-     FROM phis.tr_site_msg msg
-     WHERE msg.site_id = $1
-       AND msg.id = $2
+     SELECT msg.id, input.locale, input.translation
+     FROM UNNEST($2::int[], $3::text[], $4::text[]) AS input(msg_id, locale, translation)
+     JOIN phis.tr_site_msg msg
+       ON msg.id = input.msg_id
+      AND msg.site_id = $1
      ON CONFLICT (msg_id, locale)
      DO UPDATE SET translation = EXCLUDED.translation,
                    updated_at = NOW()
-     WHERE phis.tr_site_lang.source_hash IS NULL`,
-    [siteId, msgId, locale, translation],
+     WHERE phis.tr_site_lang.source_hash IS NULL${options?.onlyChanged
+       ? "\n       AND phis.tr_site_lang.translation IS DISTINCT FROM EXCLUDED.translation"
+       : ""}`,
+    [siteId, rows.map((row) => row.msgId), rows.map((row) => row.locale), rows.map((row) => row.translation)],
   );
+  return rowCount ?? 0;
+}
 
-  return (rowCount ?? 0) > 0;
+export async function upsertSiteTranslationForSite(input: {
+  siteId: number;
+  msgId: number;
+  locale: string;
+  translation: string;
+}) {
+  const { siteId, ...row } = readSiteTranslationWrite(input);
+  return (await writeSiteTranslationsWithDb(getPool(), siteId, [row])) > 0;
 }
 
 /** The most rows one bulk write takes; the editor sends a page of them, not a store. */
@@ -1014,21 +1021,7 @@ export async function upsertSiteTranslationsForSite(
   if (unique.size === 0) {
     return 0;
   }
-  const entries = [...unique.values()];
-  const { rowCount } = await getPool().query(
-    `INSERT INTO phis.tr_site_lang (msg_id, locale, translation)
-     SELECT msg.id, input.locale, input.translation
-     FROM UNNEST($2::int[], $3::text[], $4::text[]) AS input(msg_id, locale, translation)
-     JOIN phis.tr_site_msg msg
-       ON msg.id = input.msg_id
-      AND msg.site_id = $1
-     ON CONFLICT (msg_id, locale)
-     DO UPDATE SET translation = EXCLUDED.translation,
-                   updated_at = NOW()
-     WHERE phis.tr_site_lang.source_hash IS NULL`,
-    [siteId, entries.map((row) => row.msgId), entries.map((row) => row.locale), entries.map((row) => row.translation)],
-  );
-  return rowCount ?? 0;
+  return writeSiteTranslationsWithDb(getPool(), siteId, [...unique.values()]);
 }
 
 /**
@@ -1062,22 +1055,7 @@ export async function importSiteTranslations(
     if (rows.size === 0) {
       return 0;
     }
-    const values = [...rows.values()];
-    const { rowCount } = await client.query(
-      `INSERT INTO phis.tr_site_lang (msg_id, locale, translation)
-       SELECT msg.id, input.locale, input.translation
-       FROM UNNEST($2::int[], $3::text[], $4::text[]) AS input(msg_id, locale, translation)
-       JOIN phis.tr_site_msg msg
-         ON msg.id = input.msg_id
-        AND msg.site_id = $1
-       ON CONFLICT (msg_id, locale)
-       DO UPDATE SET translation = EXCLUDED.translation,
-                     updated_at = NOW()
-       WHERE phis.tr_site_lang.source_hash IS NULL
-         AND phis.tr_site_lang.translation IS DISTINCT FROM EXCLUDED.translation`,
-      [siteId, values.map((row) => row.msgId), values.map((row) => row.locale), values.map((row) => row.translation)],
-    );
-    return rowCount ?? 0;
+    return writeSiteTranslationsWithDb(client, siteId, [...rows.values()], { onlyChanged: true });
   });
 }
 
@@ -1087,20 +1065,7 @@ export async function updateSiteTranslation(input: {
   locale: string;
   translation: string;
 }) {
-  const siteId = input.siteId;
-  const msgId = input.msgId;
-  const locale = input.locale.trim();
-  const translation = input.translation.trim();
-
-  if (!Number.isInteger(siteId) || siteId <= 0) {
-    throw new Error("A valid site id is required.");
-  }
-  if (!Number.isInteger(msgId) || msgId <= 0) {
-    throw new Error("A valid message id is required.");
-  }
-  if (!locale || !translation) {
-    throw new Error("A valid locale and translation are required.");
-  }
+  const { siteId, msgId, locale, translation } = readSiteTranslationWrite(input);
 
   const pool = getPool();
   const { rows } = await pool.query<{

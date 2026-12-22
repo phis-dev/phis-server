@@ -7,6 +7,7 @@ import type {
   PhisBillingPaymentState, PhisBillingSettlement, PhisBillingSettlementMethod,
 } from "@phis/contracts/billing";
 import { phisUuidParam } from "./uuid-param.mts";
+import { escapePhiLike } from "../lib/helpers/sql-like.ts";
 
 type Db = Pick<PoolClient, "query">;
 
@@ -384,8 +385,8 @@ export async function listPhisBillingDocuments(db: Db, filter: PhisBillingDocume
     ORDER BY d.issued_at DESC, d.id DESC
     LIMIT $20`,
   [filter.siteId, filter.subjectId ?? null, filter.addonId ?? null, filter.references ?? null, filter.consumerAddonId ?? null, filter.sourceAddonId ?? null,
-    filter.issuerKind ?? null, filter.issuerName ?? null, filter.paymentId ?? null, filter.subscriptionId ?? null, filter.periodIndex ?? null,
-    filter.kinds ?? null, filter.statuses ?? null, filter.paymentStates ?? null, filter.issuedFrom ?? null, filter.issuedTo ?? null, filter.search ?? null,
+    filter.issuerKind ?? null, filter.issuerName == null ? null : escapePhiLike(filter.issuerName), filter.paymentId ?? null, filter.subscriptionId ?? null, filter.periodIndex ?? null,
+    filter.kinds ?? null, filter.statuses ?? null, filter.paymentStates ?? null, filter.issuedFrom ?? null, filter.issuedTo ?? null, filter.search == null ? null : escapePhiLike(filter.search),
     page.cursor?.issuedAt ?? null, page.cursor?.id ?? null, page.limit + 1, filter.dueBefore ?? null, filter.dueAfter ?? null, filter.number ?? null,
     filter.correctsId ?? null]);
   const documents = rows.slice(0, page.limit).map(documentFromRow);

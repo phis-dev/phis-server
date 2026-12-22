@@ -4,13 +4,10 @@ import { listUserAuthIdentities, pickSiteAuthMethod, readSiteAuthSettings } from
 import { getUserAccountById } from "@/db/user-accounts";
 import { deleteUserAuthFactor, listUserAuthFactors, PHI_AUTH_FACTOR_TYPES } from "@/db/user-auth-factors";
 import { listUserPasskeys } from "@/db/user-passkeys";
-import { getSessionFromRequest } from "@/db/user-sessions";
-import { verifyCsrfRequest } from "@/lib/auth";
-import { guardApiV1 } from "@/lib/api-v1-guard";
 import { siteFactorPolicyRequiresSecondFactor } from "@/lib/site-auth/assurance";
+import { requirePhisAuthSession } from "@/lib/site-auth/auth-request";
 import { decideFactorRemoval, type RemovableFactor } from "@/lib/site-auth/factor-removal";
 import { resolvePasskeyRelyingParty } from "@/lib/site-auth/passkey-scope";
-import { requireSiteFromExplicitKeyRequest } from "@/lib/site-context";
 
 export const dynamic = "force-dynamic";
 
@@ -28,17 +25,8 @@ const REFUSALS = {
  * and no linked provider it offers. An unfinished TOTP enrollment always goes. Answers `{ ok }`.
  */
 export async function DELETE(request: NextRequest, context: Context) {
-  const guardError = await guardApiV1(request, { token: "site" });
-  if (guardError) return guardError;
-  const siteContext = await requireSiteFromExplicitKeyRequest(request);
-  if (siteContext.error || !siteContext.site) return siteContext.error;
-  if (!verifyCsrfRequest(request)) {
-    return NextResponse.json({ error: "Invalid CSRF token." }, { status: 403 });
-  }
-  const session = await getSessionFromRequest(request, siteContext.site.id);
-  if (!session) {
-    return NextResponse.json({ error: "Authentication required." }, { status: 401 });
-  }
+  const { site, session, error } = await requirePhisAuthSession(request);
+  if (error) return error;
   const factorId = (await context.params).factorId;
   const [settings, factors, passkeys, user, identities] = await Promise.all([
     readSiteAuthSettings(session.siteId),
@@ -47,7 +35,7 @@ export async function DELETE(request: NextRequest, context: Context) {
     getUserAccountById(session.userId),
     listUserAuthIdentities(session.userId),
   ]);
-  const relyingParty = resolvePasskeyRelyingParty(siteContext.site.publicBaseUrl);
+  const relyingParty = resolvePasskeyRelyingParty(site.publicBaseUrl);
   const passkeyHosts = new Map(passkeys.map((passkey) => [passkey.id, passkey.rpId]));
   const removable: RemovableFactor[] = factors
     .filter((entry) => entry.type === PHI_AUTH_FACTOR_TYPES.totp || entry.type === PHI_AUTH_FACTOR_TYPES.passkey)

@@ -21,7 +21,11 @@ import {
   PHI_ACCESS_SITE_ADMIN,
   PHI_ACCESS_SITE_MAINTENANCE,
 } from "@/lib/authorization";
-import { requireSiteAuthenticatedApiContext, type SiteAdminApiContext } from "@/lib/guards/site-admin-api";
+import {
+  requireSiteAuthenticatedApiContext,
+  type SiteAdminApiContext,
+  type SiteAdminApiGuardedContext,
+} from "@/lib/guards/site-admin-api";
 
 /**
  * What one actor is to one group (GROUPS_AND_STORAGE.md, "Who administers a group").
@@ -63,7 +67,12 @@ export type SiteGroupApiAuthority = {
   delegated: boolean;
 };
 
-export type SiteGroupApiContext = SiteAdminApiContext & { authority: SiteGroupApiAuthority };
+export type SiteGroupApiContext = SiteAdminApiGuardedContext & { authority: SiteGroupApiAuthority };
+
+/** A group guard answers a context or an error, as `SiteAdminApiGuard` does. */
+export type SiteGroupApiGuard =
+  | { context: SiteGroupApiContext; error: null }
+  | { context: null; error: NextResponse };
 
 type Subject = Pick<NonNullable<SiteAdminApiContext["siteRole"]>, "roleClaims" | "groupClaims">;
 
@@ -90,13 +99,13 @@ const isManager = (flags: number) =>
  */
 export async function requireSiteGroupManagerAnywhereApiContext(
   request: NextRequest,
-): Promise<{ context: SiteGroupApiContext | null; error: NextResponse | null }> {
+): Promise<SiteGroupApiGuard> {
   const guarded = await requireSiteAuthenticatedApiContext(request);
-  if (guarded.error || !guarded.context) return { context: null, error: guarded.error };
+  if (guarded.error) return { context: null, error: guarded.error };
 
   const context = guarded.context;
   const { siteWide, admin } = readSiteGroupSiteRoles(context.siteRole);
-  const managesSomething = siteWide || (context.siteRole?.groupClaims ?? []).some((claim) => isManager(claim.flags));
+  const managesSomething = siteWide || (context.siteRole.groupClaims ?? []).some((claim) => isManager(claim.flags));
   if (!managesSomething) {
     return {
       context: null,
@@ -130,7 +139,7 @@ export async function requireSiteGroupManagerAnywhereApiContext(
 export async function requireSiteGroupMemberApiContext(
   request: NextRequest,
   groupId: number,
-): Promise<{ context: SiteGroupApiContext | null; error: NextResponse | null }> {
+): Promise<SiteGroupApiGuard> {
   return authorizeSiteGroupRequest(request, groupId, PhiGroupMembershipFlags.Member);
 }
 
@@ -142,7 +151,7 @@ export async function requireSiteGroupMemberApiContext(
 export async function requireSiteGroupManagerApiContext(
   request: NextRequest,
   groupId: number,
-): Promise<{ context: SiteGroupApiContext | null; error: NextResponse | null }> {
+): Promise<SiteGroupApiGuard> {
   return authorizeSiteGroupRequest(request, groupId, PhiGroupMembershipFlags.Manager);
 }
 
@@ -150,31 +159,31 @@ async function authorizeSiteGroupRequest(
   request: NextRequest,
   groupId: number,
   requiredLevel: number,
-): Promise<{ context: SiteGroupApiContext | null; error: NextResponse | null }> {
+): Promise<SiteGroupApiGuard> {
   const guarded = await requireSiteAuthenticatedApiContext(request);
-  if (guarded.error || !guarded.context) return { context: null, error: guarded.error };
+  if (guarded.error) return { context: null, error: guarded.error };
 
   const context = guarded.context;
   const { siteWide, admin } = readSiteGroupSiteRoles(context.siteRole);
-  const group = await getSiteGroupById(context.site!.id, groupId);
+  const group = await getSiteGroupById(context.site.id, groupId);
   const ownFlags = group
     ? await readEffectiveGroupMembershipFlags(
-      context.site!.id,
+      context.site.id,
       groupId,
-      context.session!.userId,
+      context.session.userId,
       // The actor's own claims, which the guard above has just read.
-      context.siteRole?.groupClaims,
+      context.siteRole.groupClaims,
     )
     : 0;
   const administration = group
-    ? await readPhiSiteGroupAdministration(context.site!.id, group)
+    ? await readPhiSiteGroupAdministration(context.site.id, group)
     : { administeredHere: false, delegatedTo: null, refusal: null };
   /*
    * Asked only where it can matter -- an Add-on's group the Site administers, for somebody the Site's role
    * does not already admit -- because it reads the actor's standing on the Add-on's ladder.
    */
   const delegated = !siteWide && administration.delegatedTo !== null
-    && await meetsPhiSiteGroupDelegation(context.site!.id, context.session!.userId, administration);
+    && await meetsPhiSiteGroupDelegation(context.site.id, context.session.userId, administration);
   // A delegated administrator reads the group as its administration does, as Maintainer and Admin do.
   const membershipFlags = siteWide || delegated ? PhiGroupMembershipFlags.Manager : ownFlags;
 
@@ -380,7 +389,7 @@ export async function authorizeSiteGroupMembershipWrite(
   context: SiteGroupApiContext,
   input: { groupId: number; targetUserId: number; next?: number },
 ): Promise<{ refusal: NextResponse | null; current: number }> {
-  const siteId = context.site!.id;
+  const siteId = context.site.id;
   if (!context.authority.administeredHere) {
     return {
       refusal: NextResponse.json({
@@ -392,9 +401,9 @@ export async function authorizeSiteGroupMembershipWrite(
   }
   const current = await readEffectiveGroupMembershipFlags(siteId, input.groupId, input.targetUserId);
   const asksStaff = context.authority.kind === PhiSiteGroupKind.Team && input.next !== undefined && current === 0
-    && !context.authority.admin && input.targetUserId !== context.session!.userId;
+    && !context.authority.admin && input.targetUserId !== context.session.userId;
   const decision = decideSiteGroupMembershipWrite(context.authority, {
-    actorUserId: context.session!.userId,
+    actorUserId: context.session.userId,
     targetUserId: input.targetUserId,
     current,
     next: input.next,
@@ -411,7 +420,7 @@ export async function requireSiteGroupRemovalApiContext(request: NextRequest, gr
   const member = await requireSiteGroupMemberApiContext(request, groupId);
   if (member.error || !member.context) return member;
   const leaving = member.context.authority.kind === PhiSiteGroupKind.Team
-    && member.context.session!.userId === targetUserId
+    && member.context.session.userId === targetUserId
     && member.context.authority.ownFlags !== 0;
   if (leaving || member.context.authority.siteWide || member.context.authority.delegated
     || isManager(member.context.authority.ownFlags)) return member;

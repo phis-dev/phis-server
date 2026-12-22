@@ -1,9 +1,7 @@
-import { NextResponse } from "next/server";
 
+import { requirePhisSiteRequest } from "@/lib/api-v1-site-request";
 import { buildAuthAdminSectionSettings } from "@/lib/site-auth/admin-sections";
 import { createJsonResponse } from "@/lib/api-response";
-import { guardApiV1 } from "@/lib/api-v1-guard";
-import { requireSiteFromRequest } from "@/lib/site-context";
 
 export const dynamic = "force-dynamic";
 
@@ -13,15 +11,8 @@ export const dynamic = "force-dynamic";
  * installations and no secrets; mutations stay on the session-guarded section endpoints.
  */
 export async function GET(request: Request) {
-  const guardError = await guardApiV1(request, { token: "site" });
-  if (guardError) {
-    return guardError;
-  }
-
-  const site = await requireSiteFromRequest(request);
-  if (!site) {
-    return NextResponse.json({ error: "Site not found." }, { status: 404 });
-  }
+  const { site, error } = await requirePhisSiteRequest(request);
+  if (error) return error;
 
   return createJsonResponse(request, {
     auth: await buildAuthAdminSectionSettings(site.id),

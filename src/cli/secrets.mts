@@ -33,8 +33,7 @@ import {
   readPhisSecretWithDb,
   reencryptPhisSecretsWithDb,
 } from "../db/server-secrets-store.mts";
-
-type FlagMap = Map<string, string | boolean>;
+import { type FlagMap, readNonEmptyFlag as flag, requireFlag as required } from "./argv.mts";
 
 /**
  * `phis secret` beyond single named secrets: the root key's rotation and the secret instances
@@ -64,17 +63,6 @@ export const PHIS_SECRET_KEY_USAGE = `  phis secret check                  where
   phis secret instance revoke   --site <site key> --id <uuid> --to <@scope/name>
                                  create and replace read the fields as a JSON object ({"apiKey": "..."})
                                  from --fields-file or, without it, from standard input`;
-
-function flag(flags: FlagMap, name: string) {
-  const value = flags.get(name);
-  return typeof value === "string" && value.trim() ? value.trim() : undefined;
-}
-
-function required(flags: FlagMap, name: string) {
-  const value = flag(flags, name);
-  if (!value) throw new Error(`Missing --${name}.`);
-  return value;
-}
 
 /** The keyring the runtime configuration states; a configuration without a key is refused. */
 export function requirePhisCliSecretKeyring(runtime: PhisConfig): PhiSecretKeyring {

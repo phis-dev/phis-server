@@ -28,7 +28,7 @@ export async function GET(request: NextRequest) {
   }
 
   const areaMask = resolvePhisCmsAreaMask(area);
-  const pages = await listSitePageScopes(context!.site!.id, areaMask);
+  const pages = await listSitePageScopes(context.site.id, areaMask);
 
   return NextResponse.json({
     area,

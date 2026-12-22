@@ -1,5 +1,6 @@
 import { NextRequest, NextResponse } from "next/server";
 
+import { isPhisAddonNotInRegistry } from "@/db/addon-grant-rows.mts";
 import { grantPhisAddonUsersBackground, revokePhisAddonUsersBackground } from "@/db/users-grants.mts";
 import { getPool } from "@/lib/db";
 import { readPhisUsersGrantFields } from "@/lib/addons/users-access";
@@ -11,11 +12,6 @@ import { readSitePhisUsersAccess } from "@/lib/site-users-access";
 export const dynamic = "force-dynamic";
 
 type Params = { params: Promise<{ addonId: string }> };
-
-/** A foreign key refusing the grant: the Add-on is installed and not yet in the registry. */
-function isMissingRegistryRow(error: unknown) {
-  return typeof error === "object" && error !== null && (error as { code?: unknown }).code === "23503";
-}
 
 /**
  * Grants an Add-on background access to `users:v1` on this Site: `{ fields }`, a non-empty part of what its
@@ -44,7 +40,7 @@ export async function PUT(request: NextRequest, { params }: Params) {
       grantedByUserId: context.session.userId,
     });
   } catch (grantError) {
-    if (isMissingRegistryRow(grantError)) {
+    if (isPhisAddonNotInRegistry(grantError)) {
       return NextResponse.json({ error: "The Add-on is not in the registry yet; the operator reconciles it first." }, { status: 409 });
     }
     throw grantError;

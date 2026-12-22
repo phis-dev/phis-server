@@ -65,6 +65,8 @@ import {
   settledSupportTicketColumnsSql,
   settledSupportTicketStatusSql,
 } from "@/db/support-requester-window.mts";
+import { phiLikePattern } from "@/lib/helpers/sql-like";
+import { isPhiPgError } from "@/lib/helpers/pg-error";
 
 /*
  * The ticket vocabulary, from the contract rather than spelled out again.
@@ -415,10 +417,6 @@ export type SupportTicketAssignmentActionInput =
       queueId: number;
     };
 
-function escapeLike(value: string) {
-  return value.replace(/[\\%_]/g, "\\$&");
-}
-
 function normalizeSearch(value?: string) {
   return value?.trim().toLowerCase() ?? "";
 }
@@ -619,7 +617,7 @@ export async function listSupportTicketsForSite(siteId: number, options: ListSup
 
   const search = normalizeSearch(options.search);
   if (search) {
-    params.push(`%${escapeLike(search)}%`);
+    params.push(phiLikePattern(search));
     const searchIndex = params.length;
     conditions.push(
       `(
@@ -1135,8 +1133,7 @@ export async function findSupportTicketByExternalRef(siteId: number, providerId:
 
 /** Whether a write was refused because another one already holds that `externalRef`. */
 export function isSupportExternalRefTaken(error: unknown) {
-  const pgError = error as { code?: unknown; constraint?: unknown } | null;
-  return pgError?.code === "23505" && pgError.constraint === "thread_message_refs_pkey";
+  return isPhiPgError(error, "23505", "thread_message_refs_pkey");
 }
 
 export async function createSupportTicket(input: CreateSupportTicketInput) {

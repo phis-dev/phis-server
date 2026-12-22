@@ -17,8 +17,8 @@ import {
   normalizeNullableInteger,
   normalizeString,
   parsePhiPagination,
-  readRequestBody,
   parseStrictPositiveInt,
+  readRequestBody,
 } from "@/lib/helpers/request";
 import { logRuntimeEvent } from "@/lib/log";
 import { readPhiLinkTarget, type PhiLinkTarget } from "@/lib/internal-references";
@@ -210,7 +210,7 @@ function readEntryDraftBody(
   return {
     input: {
       contentId: contentId !== null && contentId > 0 ? contentId : null,
-      baseVersionId: readPositiveInteger(body.versionId),
+      baseVersionId: parseStrictPositiveInt(body.versionId),
       slug: slug || null,
       title,
       subtitle: subtitle || null,
@@ -222,11 +222,6 @@ function readEntryDraftBody(
       translate,
     },
   };
-}
-
-function readPositiveInteger(value: unknown) {
-  const number = normalizeNullableInteger(value);
-  return number !== null && number > 0 ? number : null;
 }
 
 /**

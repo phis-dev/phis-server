@@ -3,23 +3,15 @@ import { NextRequest, NextResponse } from "next/server";
 import { readSiteLocaleCodes } from "@/db/sites";
 import { getSessionPreferredLocale } from "@/db/user-sessions";
 import { createJsonResponse } from "@/lib/api-response";
-import { guardApiV1 } from "@/lib/api-v1-guard";
+import { requirePhisSiteRequest } from "@/lib/api-v1-site-request";
 import { LOCALE_COOKIE_NAME } from "@/lib/auth";
 import { resolveSiteLocale } from "@/lib/locale";
-import { requireSiteFromRequest } from "@/lib/site-context";
 
 export const dynamic = "force-dynamic";
 
 export async function GET(request: NextRequest) {
-  const guardError = await guardApiV1(request, { token: "site" });
-  if (guardError) {
-    return guardError;
-  }
-
-  const site = await requireSiteFromRequest(request);
-  if (!site) {
-    return NextResponse.json({ error: "Site not found." }, { status: 404 });
-  }
+  const { site, error } = await requirePhisSiteRequest(request);
+  if (error) return error;
 
   // The locale codes and nothing else: the full runtime config also resolves the theme and the logos,
   // and this is asked on every page render. The session and the account's language are one statement,

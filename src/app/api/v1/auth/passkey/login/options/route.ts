@@ -1,16 +1,14 @@
 import { NextRequest, NextResponse } from "next/server";
 
-import { verifyCsrfRequest } from "@/lib/auth";
-import { guardApiV1 } from "@/lib/api-v1-guard";
 import { toPhiRecord } from "@/lib/helpers/record";
 import { checkAuthAddressLimit, PASSKEY_SIGN_IN_OPTIONS_PER_MINUTE, tooManyAttemptsResponse } from "@/lib/site-auth/attempt-limit";
+import { requirePhisAuthRequest } from "@/lib/site-auth/auth-request";
 import { normalizeAuthNextPath } from "@/lib/site-auth/contracts";
 import {
   PASSKEY_METHOD_DISABLED_RESPONSE,
   readSitePasskeyAvailability,
 } from "@/lib/site-auth/passkey-responses";
 import { createPasskeyAuthenticationOptions } from "@/lib/site-auth/passkeys";
-import { requireSiteFromExplicitKeyRequest } from "@/lib/site-context";
 
 export const dynamic = "force-dynamic";
 
@@ -23,13 +21,8 @@ export const dynamic = "force-dynamic";
  * too_many_attempts` (with `Retry-After`) past 30 requests a minute from one client address.
  */
 export async function POST(request: NextRequest) {
-  const guardError = await guardApiV1(request, { token: "site" });
-  if (guardError) return guardError;
-  const siteContext = await requireSiteFromExplicitKeyRequest(request);
-  if (siteContext.error || !siteContext.site) return siteContext.error;
-  if (!verifyCsrfRequest(request)) {
-    return NextResponse.json({ error: "Invalid CSRF token." }, { status: 403 });
-  }
+  const { site, error } = await requirePhisAuthRequest(request);
+  if (error) return error;
   // Per client address, not per Site: every visitor of the login page asks here.
   const retryAfter = await checkAuthAddressLimit(
     request,
@@ -39,12 +32,12 @@ export async function POST(request: NextRequest) {
   if (retryAfter !== null) {
     return tooManyAttemptsResponse(retryAfter);
   }
-  if (!(await readSitePasskeyAvailability(siteContext.site.id)).signIn) {
+  if (!(await readSitePasskeyAvailability(site.id)).signIn) {
     return NextResponse.json(PASSKEY_METHOD_DISABLED_RESPONSE, { status: 403 });
   }
   const body = toPhiRecord(await request.json().catch(() => null));
   const options = await createPasskeyAuthenticationOptions({
-    site: siteContext.site,
+    site,
     ceremony: "sign-in",
     nextPath: normalizeAuthNextPath(body.next),
   });

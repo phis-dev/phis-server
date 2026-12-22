@@ -60,7 +60,7 @@ export async function GET(request: NextRequest) {
   if (!groupId) return NextResponse.json({ error: "groupId is required." }, { status: 400 });
   const { error, context } = await requireTeamInviter(request, groupId);
   if (error) return error;
-  const invitations = await listPhiTeamInvitations(context.site!.id, groupId);
+  const invitations = await listPhiTeamInvitations(context.site.id, groupId);
   return NextResponse.json({
     invitations: invitations.map((invitation) => ({
       id: invitation.id,
@@ -85,14 +85,14 @@ export async function POST(request: NextRequest) {
   if (!read.input) return NextResponse.json({ error: "invalid_invitation", issues: read.issues }, { status: 400 });
   const { error, context } = await requireTeamInviter(request, read.input.groupId);
   if (error) return error;
-  const team = await getSiteGroupById(context.site!.id, read.input.groupId);
+  const team = await getSiteGroupById(context.site.id, read.input.groupId);
   if (!team) return NextResponse.json({ error: "group_not_found" }, { status: 404 });
   if (team.retiredAt != null) return NextResponse.json({ error: "group_retired" }, { status: 409 });
   await sendPhiTeamInvitation({
-    site: context.site!,
+    site: context.site,
     team: { id: team.id, name: team.name },
     invitation: read.input,
-    invitedByUserId: context.session!.userId,
+    invitedByUserId: context.session.userId,
   });
   return NextResponse.json({ status: "sent" });
 }
@@ -105,16 +105,16 @@ export async function DELETE(request: NextRequest) {
   const { error, context } = await requireTeamInviter(request, groupId);
   if (error) return error;
   // The invitation has to be this Team's: the Team's administration is what was checked.
-  const invitation = await getPhiTeamInvitation(context.site!.id, id);
+  const invitation = await getPhiTeamInvitation(context.site.id, id);
   if (!invitation || invitation.groupId !== groupId) {
     return NextResponse.json({ error: "invitation_not_found" }, { status: 404 });
   }
-  if (!await revokePhiTeamInvitation(context.site!.id, id)) {
+  if (!await revokePhiTeamInvitation(context.site.id, id)) {
     return NextResponse.json({ error: "invitation_closed" }, { status: 409 });
   }
   logRuntimeEvent("info", "site.groups.invitation.revoked", {
-    siteKey: context.site!.key,
-    userId: context.session!.userId,
+    siteKey: context.site.key,
+    userId: context.session.userId,
     meta: { groupId, invitationId: id },
   });
   return NextResponse.json({ id, state: "revoked" });

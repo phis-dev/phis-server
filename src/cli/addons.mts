@@ -68,8 +68,7 @@ import {
   digestPhisAddonManifest,
   validatePhisAddonDesiredState,
 } from "../lib/addons/manifest.ts";
-
-type FlagMap = Map<string, string | boolean>;
+import { type FlagMap, readTrimmedFlag as getOptionalFlag, requireFlag as getRequiredFlag } from "./argv.mts";
 
 type AddonArtifactModule = {
   phisAddon?: {
@@ -79,19 +78,6 @@ type AddonArtifactModule = {
 };
 
 type LoadedAddon = PhisAddonReconcileEntry;
-
-function getOptionalFlag(flags: FlagMap, key: string) {
-  const value = flags.get(key);
-  return typeof value === "string" ? value.trim() : undefined;
-}
-
-function getRequiredFlag(flags: FlagMap, key: string) {
-  const value = getOptionalFlag(flags, key);
-  if (!value) {
-    throw new Error(`Missing --${key}.`);
-  }
-  return value;
-}
 
 function getAddonPaths(root: string) {
   return {

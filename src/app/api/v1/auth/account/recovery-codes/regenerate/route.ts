@@ -1,16 +1,13 @@
 import { NextRequest, NextResponse } from "next/server";
 
 import { regenerateRecoveryCodes } from "@/db/user-auth-factors";
-import { getSessionFromRequest } from "@/db/user-sessions";
-import { verifyCsrfRequest } from "@/lib/auth";
-import { guardApiV1 } from "@/lib/api-v1-guard";
 import { logRuntimeEvent } from "@/lib/log";
 import {
   checkAuthAttemptLimit,
   RECOVERY_CODE_REGENERATIONS_PER_MINUTE,
   tooManyAttemptsResponse,
 } from "@/lib/site-auth/attempt-limit";
-import { requireSiteFromExplicitKeyRequest } from "@/lib/site-context";
+import { requirePhisAuthSession } from "@/lib/site-auth/auth-request";
 
 export const dynamic = "force-dynamic";
 
@@ -23,17 +20,8 @@ export const dynamic = "force-dynamic";
  * five a minute per session and per account.
  */
 export async function POST(request: NextRequest) {
-  const guardError = await guardApiV1(request, { token: "site" });
-  if (guardError) return guardError;
-  const siteContext = await requireSiteFromExplicitKeyRequest(request);
-  if (siteContext.error || !siteContext.site) return siteContext.error;
-  if (!verifyCsrfRequest(request)) {
-    return NextResponse.json({ error: "Invalid CSRF token." }, { status: 403 });
-  }
-  const session = await getSessionFromRequest(request, siteContext.site.id);
-  if (!session) {
-    return NextResponse.json({ error: "Authentication required." }, { status: 401 });
-  }
+  const { site, session, error } = await requirePhisAuthSession(request);
+  if (error) return error;
   const retryAfter = await checkAuthAttemptLimit(
     [`recovery-codes:${session.id}`, `recovery-codes:${session.siteId}:${session.userId}`],
     RECOVERY_CODE_REGENERATIONS_PER_MINUTE,
@@ -50,7 +38,7 @@ export async function POST(request: NextRequest) {
   }
   logRuntimeEvent("info", "auth.recovery_codes.regenerated", {
     message: "The account replaced its recovery codes.",
-    siteKey: siteContext.site.key,
+    siteKey: site.key,
     userId: session.userId,
     targetType: "session",
     targetId: session.id,

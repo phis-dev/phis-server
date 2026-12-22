@@ -13,7 +13,7 @@ vi.mock("@/lib/config", async (importOriginal) => ({
   ...(await importOriginal<typeof import("@/lib/config")>()),
   getPhisConfigSync: mocks.getPhisConfigSync,
 }));
-vi.mock("@/lib/site-context", () => ({ requireSiteFromRequest: mocks.site }));
+vi.mock("@/lib/site-context", () => ({ resolveSiteFromHeaders: mocks.site }));
 vi.mock("@/lib/db", () => ({ getPool: () => ({}) }));
 // "site-key" is a key of whichever Site the request names: a Site's key, which these routes refuse.
 vi.mock("@/db/site-credentials.mts", async () => {

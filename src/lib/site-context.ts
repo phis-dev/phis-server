@@ -29,10 +29,6 @@ export async function resolveSiteFromHeaders(headers: HeaderReader): Promise<Sit
   return site;
 }
 
-export async function requireSiteFromRequest(request: Request) {
-  return resolveSiteFromHeaders(request.headers);
-}
-
 export async function requireSiteFromExplicitKeyRequest(request: Request) {
   const explicitKey = normalizePhiSiteKey(request.headers.get(PHIS_SITE_KEY_HEADER));
   if (!explicitKey) {

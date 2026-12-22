@@ -1,23 +1,15 @@
 import { NextRequest, NextResponse } from "next/server";
 
 import { resolvePublishedSiteNavigationFolderTarget } from "@/db/site-navigation";
-import { guardApiV1 } from "@/lib/api-v1-guard";
-import { requireSiteFromRequest } from "@/lib/site-context";
+import { requirePhisSiteRequest } from "@/lib/api-v1-site-request";
 
 /**
  * Where a folder address of an Area leads, as a Page reference, for the Site to answer a request that
  * found no Page with a 307. Asked on the miss path only; 404 when the address leads nowhere.
  */
 export async function GET(request: NextRequest) {
-  const guardError = await guardApiV1(request, { token: "site" });
-  if (guardError) {
-    return guardError;
-  }
-
-  const site = await requireSiteFromRequest(request);
-  if (!site) {
-    return NextResponse.json({ error: "Site not found." }, { status: 404 });
-  }
+  const { site, error } = await requirePhisSiteRequest(request);
+  if (error) return error;
 
   const { searchParams } = new URL(request.url);
   const area = searchParams.get("area")?.trim().toLowerCase() ?? "";

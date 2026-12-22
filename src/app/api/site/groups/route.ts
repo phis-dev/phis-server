@@ -39,7 +39,11 @@ import {
 import { requireSiteAuthenticatedApiContext } from "@/lib/guards/site-admin-api";
 import { PHI_CORE_GROUP_PROVIDER_ID } from "@/lib/constants/site-groups";
 import { getPool } from "@/lib/db";
-import { parsePhiPagination, parseStrictPositiveInt } from "@/lib/helpers/request";
+import {
+  parsePhiPagination,
+  parseStrictPositiveInt,
+  readTextOrNumber as readValue,
+} from "@/lib/helpers/request";
 import { logRuntimeEvent } from "@/lib/log";
 
 export const dynamic = "force-dynamic";
@@ -54,11 +58,6 @@ export const dynamic = "force-dynamic";
  * capability a Module speaks to, not a session surface.
  */
 /** A Form control hands back a string even for a numeric choice. */
-function readValue(value: unknown) {
-  if (typeof value === "number") return String(value);
-  return typeof value === "string" ? value : null;
-}
-
 /*
  * A list is paged when it asks to be: a table names its page, a Form that offers groups to choose from
  * needs every one of them and names none.
@@ -71,7 +70,7 @@ function readPage(searchParams: URLSearchParams) {
 async function readAbilities(context: SiteGroupApiContext, group: { id: number; providerId: string; retiredAt: string | null }) {
   const retired = group.retiredAt != null;
   const carriesGrants = retired && context.authority.kind === PhiSiteGroupKind.Team
-    ? await phiTeamCarriesGrants(getPool(), context.site!.id, group.id)
+    ? await phiTeamCarriesGrants(getPool(), context.site.id, group.id)
     : false;
   return siteGroupAbilities(context.authority, {
     local: group.providerId === PHI_CORE_GROUP_PROVIDER_ID,
@@ -94,13 +93,13 @@ export async function GET(request: NextRequest) {
   if (groupId != null) {
     const guarded = await requireSiteGroupMemberApiContext(request, groupId);
     if (guarded.error) return guarded.error;
-    const siteId = guarded.context!.site!.id;
+    const siteId = guarded.context.site.id;
     const group = await getSiteGroupById(siteId, groupId);
     if (!group) return NextResponse.json({ error: "group_not_found" }, { status: 404 });
     const page = readPage(request.nextUrl.searchParams);
-    const can = await readAbilities(guarded.context!, group);
+    const can = await readAbilities(guarded.context, group);
     // Maintainer and Admin read every group as its administration does, a Team's too.
-    const seesAll = guarded.context!.authority.siteWide || can.members;
+    const seesAll = guarded.context.authority.siteWide || can.members;
     /*
      * A colleague reads the direct members only, and only as one: an edge grants reach, never
      * acquaintance, so somebody in this group through a member group sees nobody here, and nobody sees
@@ -108,7 +107,7 @@ export async function GET(request: NextRequest) {
      */
     const colleague = !seesAll;
     const listed = !colleague
-      || (await listDirectSiteGroupIdsForUser(siteId, guarded.context!.session!.userId)).has(groupId);
+      || (await listDirectSiteGroupIdsForUser(siteId, guarded.context.session.userId)).has(groupId);
     const [members, total] = listed
       ? await Promise.all([
         listSiteGroupMembers(siteId, groupId, { page, direct: colleague }),
@@ -122,7 +121,7 @@ export async function GET(request: NextRequest) {
      * The interface reads this rather than comparing a provider id of its own (owner, 2026-12-13).
      */
     const editable = (member: { sourceProviderId: string; sourceConnectionKey: string }) =>
-      guarded.context!.authority.administeredHere
+      guarded.context.authority.administeredHere
       && member.sourceConnectionKey === "local"
       && member.sourceProviderId === group.providerId;
     return NextResponse.json({
@@ -146,12 +145,12 @@ export async function GET(request: NextRequest) {
 
   const guarded = await requireSiteAuthenticatedApiContext(request);
   if (guarded.error) return guarded.error;
-  const siteId = guarded.context!.site!.id;
+  const siteId = guarded.context.site.id;
   /*
    * Maintainer and Admin administer every group, so the rows say so too -- otherwise a page would offer
    * them nothing while the routes accept everything, and the two would disagree about the same actor.
    */
-  const { siteWide, admin } = readSiteGroupSiteRoles(guarded.context!.siteRole);
+  const { siteWide, admin } = readSiteGroupSiteRoles(guarded.context.siteRole);
 
   /*
    * Which groups, not whose authority: "the ones I am in" and "all of them" are different questions
@@ -168,7 +167,7 @@ export async function GET(request: NextRequest) {
    * "which groups": the same projection every authorization decision reads, asked once.
    */
   // The guard read these for the authorization above; the same projection, not a second read of it.
-  const claims = guarded.context!.siteRole?.groupClaims ?? [];
+  const claims = guarded.context.siteRole.groupClaims ?? [];
   const memberships = new Map(claims.map((claim) => [`${claim.providerId}\u0000${claim.key}`, claim.flags]));
   /*
    * Retired groups are asked for, never included by default. Every caller that offers a group to choose
@@ -183,7 +182,7 @@ export async function GET(request: NextRequest) {
    * group one only reaches through a member group is not one of one's groups (owner, 2026-12-13).
    */
   const direct = scope === "mine"
-    ? await listDirectSiteGroupIdsForUser(siteId, guarded.context!.session!.userId)
+    ? await listDirectSiteGroupIdsForUser(siteId, guarded.context.session.userId)
     : null;
   const filter = scope === "site"
     ? { includeRetired }
@@ -319,8 +318,8 @@ export async function PATCH(request: NextRequest) {
   }
   const guarded = await requireSiteGroupManagerApiContext(request, groupId);
   if (guarded.error) return guarded.error;
-  const context = guarded.context!;
-  const siteId = context.site!.id;
+  const context = guarded.context;
+  const siteId = context.site.id;
   const group = await getSiteGroupById(siteId, groupId);
   if (!group) return NextResponse.json({ error: "group_not_found" }, { status: 404 });
   const can = await readAbilities(context, group);
@@ -337,8 +336,8 @@ export async function PATCH(request: NextRequest) {
     if (!can.rename) return notPermitted("A Team is renamed by a maintainer or admin.");
     const renamed = await renameLocalSiteGroup(siteId, groupId, name);
     logRuntimeEvent("info", "site.groups.renamed", {
-      siteKey: context.site!.key,
-      userId: context.session?.userId ?? null,
+      siteKey: context.site.key,
+      userId: context.session.userId ?? null,
       method: request.method,
       path: request.nextUrl.pathname,
       meta: { groupId, key: group.key },
@@ -372,8 +371,8 @@ export async function PATCH(request: NextRequest) {
       }, { status: 409 });
     }
     logRuntimeEvent("info", retired ? "site.groups.retired" : "site.groups.reactivated", {
-      siteKey: context.site!.key,
-      userId: context.session?.userId ?? null,
+      siteKey: context.site.key,
+      userId: context.session.userId ?? null,
       method: request.method,
       path: request.nextUrl.pathname,
       meta: { groupId: updated.id, key: updated.key },
@@ -422,7 +421,7 @@ export async function PUT(request: NextRequest) {
   }
   const guarded = await requireSiteGroupManagerApiContext(request, groupId);
   if (guarded.error) return guarded.error;
-  const siteId = guarded.context!.site!.id;
+  const siteId = guarded.context.site.id;
   // A retired group takes nobody new. Refused here rather than left to the write to fail, so the answer
   // says what happened instead of reporting a broken request.
   const group = await getSiteGroupById(siteId, groupId);
@@ -432,13 +431,13 @@ export async function PUT(request: NextRequest) {
       message: "This group has been retired. Put it back in service before changing its members.",
     }, { status: 409 });
   }
-  const { refusal } = await authorizeSiteGroupMembershipWrite(guarded.context!, { groupId, targetUserId: userId, next });
+  const { refusal } = await authorizeSiteGroupMembershipWrite(guarded.context, { groupId, targetUserId: userId, next });
   if (refusal) return refusal;
   try {
     return NextResponse.json({
       // The group's own provider: a delegated write is the row the Add-on's writer would have written.
       membership: await setLocalSiteGroupMembership({
-        siteId, groupId, userId, membershipFlags: next, providerId: guarded.context!.authority.providerId!,
+        siteId, groupId, userId, membershipFlags: next, providerId: guarded.context.authority.providerId!,
       }),
     });
   } catch (error) {
@@ -458,12 +457,12 @@ export async function DELETE(request: NextRequest) {
   }
   const guarded = await requireSiteGroupRemovalApiContext(request, groupId, userId);
   if (guarded.error) return guarded.error;
-  const siteId = guarded.context!.site!.id;
-  const { refusal } = await authorizeSiteGroupMembershipWrite(guarded.context!, { groupId, targetUserId: userId });
+  const siteId = guarded.context.site.id;
+  const { refusal } = await authorizeSiteGroupMembershipWrite(guarded.context, { groupId, targetUserId: userId });
   if (refusal) return refusal;
   return NextResponse.json({
     membership: await removeLocalSiteGroupMembership({
-      siteId, groupId, userId, providerId: guarded.context!.authority.providerId!,
+      siteId, groupId, userId, providerId: guarded.context.authority.providerId!,
     }),
   });
 }

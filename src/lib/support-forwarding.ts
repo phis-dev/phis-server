@@ -5,7 +5,6 @@ import {
   PhisSupportForwardingProbeFlag,
   PhisSupportTicketStatus,
   type PhisSupportForwardingAdapterV1,
-  type PhisSupportForwardingServiceContext,
   type PhisSupportForwardResult,
   type PhisSupportLinkResult,
 } from "@phis/contracts/support";
@@ -56,51 +55,21 @@ export type SupportForwardingTargetSource = (site: { id: number; key: string }) 
 const installedTargets: SupportForwardingTargetSource = async (site) => {
   // Imported here rather than at the top, as the other service kinds do: the resolver reaches the
   // installed manifest, the registry and the database, and most requests never forward anything.
-  const { listPhisServiceProviders, resolvePhisServiceProvider } = await import("@/lib/addons/services");
+  const { resolvePhisSiteServiceAdapters } = await import("@/lib/addons/service-adapters");
   const { PHIS_SERVICE_KINDS } = await import("@/lib/addons/core-services");
-  const { getPhisAddonInstalledManifest } = await import("@/lib/addons/installed");
-  const { buildPhisInstalledAddonSecretsCapability } = await import("@/lib/addons/secrets-capability");
-  const { buildPhisAddonSettingsCapability } = await import("@/lib/addons/settings-capability");
 
-  const targets: ForwardingTarget[] = [];
-  for (const provider of listPhisServiceProviders(PHIS_SERVICE_KINDS.supportForwarding)) {
-    if (!provider.enabled || !provider.interfaceCurrent) continue;
-    try {
-      const resolved = await resolvePhisServiceProvider(
-        PHIS_SERVICE_KINDS.supportForwarding,
-        provider.providerKey,
-        { siteId: site.id },
-      );
-      // The implementation's own configuration on this Site, read the way its hooks and jobs read it.
-      const context: PhisSupportForwardingServiceContext = {
-        providerId: resolved.addonId,
-        siteKey: site.key,
-        secrets: buildPhisInstalledAddonSecretsCapability({ addonId: resolved.addonId, siteId: site.id, siteKey: site.key }),
-        settings: buildPhisAddonSettingsCapability({
-          addonId: resolved.addonId,
-          siteId: site.id,
-          declared: getPhisAddonInstalledManifest()[resolved.addonId]?.manifest.settings ?? [],
-        }),
-      };
-      const adapter = resolved.factory(null, context) as PhisSupportForwardingAdapterV1;
-      if (
-        typeof adapter?.forward !== "function"
-        || typeof adapter?.probe !== "function"
-        || typeof adapter?.lookup !== "function"
-        || typeof adapter?.linked !== "function"
-      ) {
-        throw new Error(`${resolved.addonId} built something that is not a forwarding adapter.`);
-      }
-      targets.push({ providerKey: provider.providerKey, providerId: resolved.addonId, adapter });
-    } catch (error) {
-      // Not offered, and said where an operator looks: a Supporter can do nothing about it.
-      logRuntimeEvent("warn", "support.forward.target_unavailable", {
-        message: "A support forwarding add-on could not be used on this Site.",
-        siteKey: site.key,
-        error: normalizeLogThrowable(error),
-        meta: { providerKey: provider.providerKey },
-      });
-    }
+  const { targets, unavailable } = await resolvePhisSiteServiceAdapters<PhisSupportForwardingAdapterV1>(PHIS_SERVICE_KINDS.supportForwarding, site, {
+    methods: ["forward", "probe", "lookup", "linked"],
+    label: "a forwarding adapter",
+  });
+  for (const { providerKey, error } of unavailable) {
+    // Not offered, and said where an operator looks: a Supporter can do nothing about it.
+    logRuntimeEvent("warn", "support.forward.target_unavailable", {
+      message: "A support forwarding add-on could not be used on this Site.",
+      siteKey: site.key,
+      error: normalizeLogThrowable(error),
+      meta: { providerKey },
+    });
   }
   return targets;
 };

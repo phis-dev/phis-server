@@ -19,11 +19,8 @@ export async function GET(request: NextRequest) {
     return error;
   }
 
-  const site = context?.site;
-  const userId = context?.session?.userId ?? null;
-  if (!site || !userId) {
-    return NextResponse.json({ error: "Authentication required." }, { status: 401 });
-  }
+  const { site } = context;
+  const { userId } = context.session;
 
   const [candidates, config] = await Promise.all([
     listThreadCandidates(site.id, userId),

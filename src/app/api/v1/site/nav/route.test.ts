@@ -10,7 +10,7 @@ const mocks = vi.hoisted(() => ({
 }));
 
 vi.mock("@/lib/api-v1-guard", () => ({ guardApiV1: mocks.guard, readApiV1TokenMode: async () => "site" }));
-vi.mock("@/lib/site-context", () => ({ requireSiteFromRequest: mocks.site }));
+vi.mock("@/lib/site-context", () => ({ resolveSiteFromHeaders: mocks.site }));
 vi.mock("@/lib/guards/site-admin-api", () => ({ requireSiteCmsPreviewApiContext: mocks.preview }));
 vi.mock("@/db/site-navigation", () => ({
   getPublishedSiteNavigationOverlay: mocks.published,

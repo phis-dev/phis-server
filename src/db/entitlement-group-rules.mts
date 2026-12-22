@@ -5,7 +5,7 @@ import type { PhisProductId } from "@phis/contracts/products";
 
 import { withPoolTransaction } from "../lib/db-transaction.ts";
 import { splitPhisProductId } from "../lib/addons/product-draft.ts";
-import { PHI_SITE_SERVER_ADDON_FLAG_REQUESTED_ENABLED } from "../lib/constants/server-addons.ts";
+import { phisAddonReadyOnSiteSql } from "../lib/constants/server-addons.ts";
 import {
   PHIS_GROUP_RULE_REFERENCE_PREFIX,
   PhisEntitlementOriginFlag,
@@ -16,6 +16,7 @@ import {
   type PhisInstalledProviders,
 } from "./entitlement-group-rule-sync.mts";
 import { lockPhiGroupNesting } from "./site-group-nesting-lock.mts";
+import { PRODUCT_ID_MATCH_SQL } from "./products.mts";
 
 /**
  * "Members of this group hold this product" (`entitlements:v1` group rules, `PhisEntitlementGroupRule`; owner
@@ -262,7 +263,7 @@ export async function announcePhisGroupRuleEntitlements(pool: Pool, input: {
          SELECT r.site_id, r.subject, part.product::text
          FROM reach r
          JOIN phis.products b ON b.site_id = r.site_id
-           AND b.supplier_addon_id = regexp_replace(r.product, ':[^:]+$', '') AND b.key = substring(r.product from '[^:]+$')
+           AND ${PRODUCT_ID_MATCH_SQL("r.product", "b")}
          CROSS JOIN LATERAL unnest(b.parts) AS part(product)
        ),
        written AS (
@@ -272,8 +273,7 @@ export async function announcePhisGroupRuleEntitlements(pool: Pool, input: {
          FROM reach r
          JOIN phis.site_server_addons installed ON installed.site_id = r.site_id
          WHERE installed.addon_id = ANY($2::text[])
-           AND (installed.flags & ${PHI_SITE_SERVER_ADDON_FLAG_REQUESTED_ENABLED}) <> 0
-           AND installed.configuration_status = 'ready'
+           AND ${phisAddonReadyOnSiteSql("installed")}
          ORDER BY r.site_id, r.subject,
            EXISTS (SELECT 1 FROM announced a WHERE a.site_id = r.site_id AND a.subject = r.subject AND a.product = r.product) DESC,
            r.product COLLATE "C", installed.addon_id

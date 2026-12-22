@@ -13,7 +13,10 @@ import {
   type PhisSecretKindViewV1,
 } from "@phis/contracts/addon";
 
-import { PHI_SITE_SERVER_ADDON_FLAG_REQUESTED_ENABLED } from "../lib/constants/server-addons.ts";
+import {
+  PHI_SITE_SERVER_ADDON_FLAG_REQUESTED_ENABLED,
+  phisAddonReadyOnSiteSql,
+} from "../lib/constants/server-addons.ts";
 import { withPoolTransaction } from "../lib/db-transaction.ts";
 import type { PhiSecretKeyring } from "../lib/secrets/crypto.ts";
 import {
@@ -185,8 +188,7 @@ export async function enqueuePhisSecretInstanceEvent(db: Db, input: {
        FROM phis.site_server_addons installed
       WHERE installed.site_id = $1
         AND installed.addon_id = ANY($2::text[])
-        AND (installed.flags & ${PHI_SITE_SERVER_ADDON_FLAG_REQUESTED_ENABLED}) <> 0
-        AND installed.configuration_status = 'ready'
+        AND ${phisAddonReadyOnSiteSql("installed")}
       ORDER BY installed.addon_id`,
     [input.siteId, [...new Set(input.recipients)], PHIS_ADDON_EVENTS.secretInstanceChanged, input.instanceId, input.kind, input.action, input.version],
   );

@@ -28,7 +28,7 @@ const state = vi.hoisted(() => ({
 }));
 
 vi.mock("@/lib/api-v1-guard", () => ({ guardApiV1: async () => null, readApiV1TokenMode: async () => null }));
-vi.mock("@/lib/site-context", () => ({ requireSiteFromRequest: async () => state.site }));
+vi.mock("@/lib/site-context", () => ({ resolveSiteFromHeaders: async () => state.site }));
 vi.mock("@/lib/log", () => ({ logRuntimeEvent: () => {}, normalizeLogThrowable: (error: unknown) => error }));
 vi.mock("@/lib/addons/event-trigger", () => ({ schedulePhisAddonEventDelivery: () => {} }));
 vi.mock("@/db/site-request-actor", () => ({

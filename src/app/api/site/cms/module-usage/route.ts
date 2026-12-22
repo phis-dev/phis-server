@@ -29,7 +29,7 @@ export async function GET(request: NextRequest) {
   }
 
   const usage = await listSiteModuleBlockUsage(
-    context!.site!.id,
+    context.site.id,
     resolvePhisCmsAreaMask(area),
     moduleId,
   );

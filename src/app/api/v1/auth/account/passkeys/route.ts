@@ -1,11 +1,9 @@
 import { NextRequest, NextResponse } from "next/server";
 
 import { listUserPasskeys } from "@/db/user-passkeys";
-import { getSessionFromRequest } from "@/db/user-sessions";
-import { guardApiV1 } from "@/lib/api-v1-guard";
+import { requirePhisAuthSession } from "@/lib/site-auth/auth-request";
 import { resolvePasskeyRelyingParty } from "@/lib/site-auth/passkey-scope";
 import { serializePasskey } from "@/lib/site-auth/passkeys";
-import { requireSiteFromExplicitKeyRequest } from "@/lib/site-context";
 
 export const dynamic = "force-dynamic";
 
@@ -15,15 +13,9 @@ export const dynamic = "force-dynamic";
  * (a synced passkey), 4 registered for a host the Site no longer answers on (it cannot sign in).
  */
 export async function GET(request: NextRequest) {
-  const guardError = await guardApiV1(request, { token: "site" });
-  if (guardError) return guardError;
-  const siteContext = await requireSiteFromExplicitKeyRequest(request);
-  if (siteContext.error || !siteContext.site) return siteContext.error;
-  const session = await getSessionFromRequest(request, siteContext.site.id);
-  if (!session) {
-    return NextResponse.json({ error: "Authentication required." }, { status: 401 });
-  }
-  const relyingParty = resolvePasskeyRelyingParty(siteContext.site.publicBaseUrl);
+  const { site, session, error } = await requirePhisAuthSession(request);
+  if (error) return error;
+  const relyingParty = resolvePasskeyRelyingParty(site.publicBaseUrl);
   const passkeys = await listUserPasskeys(session.userId, session.siteId);
   return NextResponse.json({ passkeys: passkeys.map((passkey) => serializePasskey(passkey, relyingParty)) });
 }

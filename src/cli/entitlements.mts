@@ -18,22 +18,11 @@ import { cliInstalledProviders } from "./group-rule-providers.mts";
 import {
   announcePhisGroupRuleEntitlements, listPhisGroupRules, removePhisGroupRule, setPhisGroupRule, type PhisStoredGroupRule,
 } from "../db/entitlement-group-rules.mts";
-
-type Flags = Map<string, string | boolean>;
+import { type FlagMap as Flags, requireFlag as flag, readNonEmptyFlag as optionalFlag } from "./argv.mts";
 
 const REFERENCE_MAX_LENGTH = 190;
 const QUANTITY_MAX = 2_000_000_000;
 const USAGE = "Use entitlement source list|allow|deny, list, grant, revoke, delivery or group-rule list|set|remove. What can be held is listed by phis product list.";
-
-function flag(flags: Flags, key: string) {
-  const value = flags.get(key);
-  if (typeof value !== "string" || !value.trim()) throw new Error(`Missing --${key}.`);
-  return value.trim();
-}
-function optionalFlag(flags: Flags, key: string) {
-  const value = flags.get(key);
-  return typeof value === "string" && value.trim() ? value.trim() : undefined;
-}
 
 async function site(pool: Pool, key: string) {
   const row = (await pool.query<{ id: number; key: string }>("SELECT id, key FROM phis.sites WHERE key = $1", [key])).rows[0];

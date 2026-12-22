@@ -1,25 +1,17 @@
 import { NextResponse } from "next/server";
 
 import { isPhisAccessRecording } from "@/db/access-records";
+import { requirePhisSiteRequest } from "@/lib/api-v1-site-request";
 import { loadPhisAccessSiteState } from "@/lib/site-access-log";
 import { readSiteReadMarker } from "@/db/site-read-marker";
 import { getSiteRuntimeConfig } from "@/db/sites";
 import { createJsonResponse } from "@/lib/api-response";
-import { guardApiV1 } from "@/lib/api-v1-guard";
 import { resolveSiteLocaleCapabilities } from "@/lib/locale";
-import { requireSiteFromRequest } from "@/lib/site-context";
 import { getTranslationChangeMarkers } from "@/lib/translations";
 
 export async function GET(request: Request) {
-  const guardError = await guardApiV1(request, { token: "site" });
-  if (guardError) {
-    return guardError;
-  }
-
-  const site = await requireSiteFromRequest(request);
-  if (!site) {
-    return NextResponse.json({ error: "Site not found." }, { status: 404 });
-  }
+  const { site, error } = await requirePhisSiteRequest(request);
+  if (error) return error;
 
   const [config, translationMarkers, readMarker, accessState] = await Promise.all([
     getSiteRuntimeConfig(site.id),

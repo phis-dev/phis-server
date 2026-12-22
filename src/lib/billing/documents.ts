@@ -53,6 +53,7 @@ import {
   PhisBillingError, phisBillingRetainUntil, readPhisBillingContent, readPhisBillingInstant, readPhisBillingIssuer, readPhisBillingMinor, readPhisBillingMoney,
   readPhisBillingText,
 } from "./validation.ts";
+import { isPhiPgError } from "@/lib/helpers/pg-error";
 
 /**
  * Core's billing documents (`billing:v1`; PAYMENTS.md, billing documents): issuing, the file, voiding,
@@ -560,7 +561,7 @@ export async function issuePhisBillingDocument(actor: PhisBillingActor, input: P
     if (hasState) stored.record.paymentState = phisBillingDerivePaymentState(stored.record);
     try { await insertPhisBillingDocument(db, stored); }
     catch (error) {
-      if ((error as { code?: string }).code === "23505") throw new PhisBillingError("invalid_input", "This number is already used by a document of the issuer.");
+      if (isPhiPgError(error, "23505")) throw new PhisBillingError("invalid_input", "This number is already used by a document of the issuer.");
       throw error;
     }
     if (settled) {

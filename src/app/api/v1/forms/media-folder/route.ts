@@ -5,6 +5,7 @@ import { clearSiteConfigCache } from "@/db/site-config";
 import { requireSiteMediaApiContext } from "@/lib/guards/site-admin-api";
 import { logRuntimeEvent, normalizeLogThrowable } from "@/lib/log";
 import { ensureSiteMediaSpace } from "@/db/media-spaces";
+import { isPhiPgError } from "@/lib/helpers/pg-error";
 
 function normalizeFolderPath(value: unknown) {
   if (typeof value !== "string") {
@@ -16,22 +17,10 @@ function normalizeFolderPath(value: unknown) {
     .filter(Boolean);
 }
 
-function readDatabaseErrorCode(error: unknown) {
-  return error && typeof error === "object" && "code" in error
-    ? String((error as { code?: unknown }).code ?? "")
-    : "";
-}
-
 export async function POST(request: NextRequest) {
   const { context, error } = await requireSiteMediaApiContext(request);
   if (error) {
     return error;
-  }
-  if (!context?.site) {
-    return NextResponse.json(
-      { ok: false, error: "Site Builder context is unavailable." },
-      { status: 500 },
-    );
   }
   const site = context.site;
   const body = await request.json().catch(() => null) as Record<string, unknown> | null;
@@ -84,7 +73,7 @@ export async function POST(request: NextRequest) {
     clearSiteConfigCache(site.id);
     return NextResponse.json({ ok: true, folder });
   } catch (createError) {
-    if (readDatabaseErrorCode(createError) === "23505") {
+    if (isPhiPgError(createError, "23505")) {
       return NextResponse.json(
         { ok: false, error: "A Media Folder with this name already exists below the selected parent." },
         { status: 409 },
@@ -93,7 +82,7 @@ export async function POST(request: NextRequest) {
     logRuntimeEvent("error", "media.folder.form_create_failed", {
       message: createError instanceof Error ? createError.message : "Media Folder Form creation failed.",
       siteKey: site.key,
-      userId: context.session?.userId ?? null,
+      userId: context.session.userId ?? null,
       method: request.method,
       path: request.nextUrl.pathname,
       error: normalizeLogThrowable(createError),

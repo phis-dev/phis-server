@@ -256,7 +256,7 @@ function zoneOffsetMs(at: number, timeZone: string): number {
 }
 
 /** The first moment of a day in a time zone, as an epoch instant. */
-function startOfDayIn(year: number, month: number, day: number, timeZone: string): number {
+export function startOfDayIn(year: number, month: number, day: number, timeZone: string): number {
   const midnight = Date.UTC(year, month - 1, day);
   // Twice: the offset at the guess, then at the start the first answer found (a day that begins in a change).
   const first = midnight - zoneOffsetMs(midnight, timeZone);

@@ -29,11 +29,8 @@ export async function POST(request: NextRequest, { params }: { params: Promise<{
     return error;
   }
 
-  const site = context?.site;
-  const userId = context?.session?.userId ?? null;
-  if (!site || !userId) {
-    return NextResponse.json({ error: "Authentication required." }, { status: 401 });
-  }
+  const { site } = context;
+  const { userId } = context.session;
 
   const ticketId = parseStrictPositiveInt((await params).ticketId);
   if (!ticketId) {

@@ -42,8 +42,8 @@ export async function GET(
   if (error) {
     return error;
   }
-  const site = context?.site;
-  const userId = context?.session?.userId ?? null;
+  const site = context.site;
+  const userId = context.session.userId ?? null;
   if (!site || userId == null) {
     return NextResponse.json({ error: "Authentication required." }, { status: 401 });
   }

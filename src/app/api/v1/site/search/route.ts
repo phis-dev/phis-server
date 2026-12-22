@@ -10,10 +10,9 @@ import {
 
 import { searchSiteDocuments } from "@/db/site-search";
 import { createJsonResponse } from "@/lib/api-response";
-import { guardApiV1 } from "@/lib/api-v1-guard";
+import { requirePhisSiteRequest } from "@/lib/api-v1-site-request";
 import { isPhisCmsAreaKey, resolvePhisCmsAreaMask } from "@/lib/constants/cms-areas";
 import { resolveSiteLocale } from "@/lib/locale";
-import { requireSiteFromRequest } from "@/lib/site-context";
 
 /**
  * `GET /api/v1/site/search?q=&areas=public,app&limit=` -- the Site's Pages matching a visitor's query
@@ -28,11 +27,8 @@ import { requireSiteFromRequest } from "@/lib/site-context";
  * so to the visitor, and the one request that still arrives is a link somebody typed.
  */
 export async function GET(request: NextRequest) {
-  const guardError = await guardApiV1(request, { token: "site" });
-  if (guardError) return guardError;
-
-  const site = await requireSiteFromRequest(request);
-  if (!site) return NextResponse.json({ error: "Site not found." }, { status: 404 });
+  const { site, error } = await requirePhisSiteRequest(request);
+  if (error) return error;
 
   const { searchParams } = new URL(request.url);
   const rawAreas = (searchParams.get("areas") ?? "public").split(",").map((entry) => entry.trim().toLowerCase());

@@ -3,6 +3,7 @@ import { closeSync, fchmodSync, fchownSync, openSync, unlinkSync, writeSync } fr
 import path from "node:path";
 
 import type { PoolClient } from "pg";
+import { isPhiPgError } from "../lib/helpers/pg-error.ts";
 
 /**
  * A Site's transport keys (T1, `phis.site_credentials`): what a Site runtime proves itself with when it
@@ -112,7 +113,7 @@ async function insertPhisSiteCredential(db: Db, input: { siteId: number; secretH
     );
   } catch (error) {
     // site_credentials_secret_hash_unique: the same key twice would open two Sites or name one key twice.
-    if ((error as { code?: string }).code === "23505") {
+    if (isPhiPgError(error, "23505")) {
       throw new Error("A key with this SHA-256 is registered already; generate a new key.");
     }
     throw error;

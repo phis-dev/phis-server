@@ -26,18 +26,14 @@ function readApiHost(flags: FlagMap) {
   return host;
 }
 
+/** The headers the Site's doors never pass on (as the nginx file sets them empty); the mirror's doors keep `x-phis-token`. */
+const API_STRIPPED_HEADERS = ["Authorization", "x-phis-site-key", "x-phis-token", "x-phis-internal-token", "x-phis-actions-key", "x-phis-user"];
+
 /** The server blocks of an API host: an allowlist of paths to the Site and to the Core, a 404 for the rest. */
 export function renderPhisApiNginxConfig(input: { site: string; host: string; upstream: string; core: string; tls: boolean }) {
   // The Site's proxy sets the Site key and the token itself; nothing a caller sends under these names
   // may reach it, and a caller's own credentials are no business of a public endpoint.
-  const stripped = [
-    "        proxy_set_header Authorization \"\";",
-    "        proxy_set_header x-phis-site-key \"\";",
-    "        proxy_set_header x-phis-token \"\";",
-    "        proxy_set_header x-phis-internal-token \"\";",
-    "        proxy_set_header x-phis-actions-key \"\";",
-    "        proxy_set_header x-phis-user \"\";",
-  ];
+  const stripped = API_STRIPPED_HEADERS.map((header) => `        proxy_set_header ${header} "";`);
   const forwarded = [
     "        proxy_http_version 1.1;",
     "        proxy_set_header Host $host;",
@@ -112,9 +108,6 @@ export function renderPhisApiNginxConfig(input: { site: string; host: string; up
   }
   return `${lines.join("\n")}\n`;
 }
-
-/** The headers the Site's doors never pass on (as the nginx file sets them empty); the mirror's doors keep `x-phis-token`. */
-const API_STRIPPED_HEADERS = ["Authorization", "x-phis-site-key", "x-phis-token", "x-phis-internal-token", "x-phis-actions-key", "x-phis-user"];
 
 /** The modules the Apache file of an API host needs, in the order `a2enmod` takes them. */
 export function requiredPhisApiApacheModules(tls: boolean) {

@@ -16,14 +16,13 @@ import {
   readPhisAccessVisitorSalts,
   ensurePhisAccessSiteSource,
 } from "@/db/access-records";
-import { guardApiV1 } from "@/lib/api-v1-guard";
 import { getPhisAccessBurstTracker } from "@/lib/access-records/burst";
 import { normalizePhiAccessRecord, readAccessBurstAddressKey, readAccessIpPrefix, type PhisAccessNormalized } from "@/lib/access-records/normalize";
+import { requirePhisSiteRequest } from "@/lib/api-v1-site-request";
 import { getPool } from "@/lib/db";
 import { requireJsonObjectBody } from "@/lib/helpers/request";
 import { logRuntimeEvent } from "@/lib/log";
 import { checkRateLimit } from "@/lib/rate-limit";
-import { requireSiteFromRequest } from "@/lib/site-context";
 import { loadPhisAccessSiteState } from "@/lib/site-access-log";
 
 export const dynamic = "force-dynamic";
@@ -50,10 +49,8 @@ function result(status: PhiAccessBatchResult["status"], accepted: number, reject
  * stores or returns the address. Site key only.
  */
 export async function POST(request: Request) {
-  const guardError = await guardApiV1(request, { token: "site" });
-  if (guardError) return guardError;
-  const site = await requireSiteFromRequest(request);
-  if (!site) return NextResponse.json({ error: "Site not found." }, { status: 404 });
+  const { site, error } = await requirePhisSiteRequest(request);
+  if (error) return error;
 
   const state = await loadPhisAccessSiteState(site.id);
   if (!state) return NextResponse.json({ error: "Site not found." }, { status: 404 });

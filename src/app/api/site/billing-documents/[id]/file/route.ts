@@ -6,7 +6,7 @@ import { guardApiV1 } from "@/lib/api-v1-guard";
 import { verifyPhisBillingOpen } from "@/lib/billing/documents";
 import { readPhisBillingFile } from "@/lib/billing/store";
 import { renderPhisBillingContentPage } from "@/lib/billing/content-page";
-import { requireSiteFromRequest } from "@/lib/site-context";
+import { resolveSiteFromHeaders } from "@/lib/site-context";
 
 export const dynamic = "force-dynamic";
 
@@ -19,7 +19,7 @@ export const dynamic = "force-dynamic";
 export async function GET(request: NextRequest, { params }: { params: Promise<{ id: string }> }) {
   const guard = await guardApiV1(request, { token: "site" });
   if (guard) return guard;
-  const site = await requireSiteFromRequest(request);
+  const site = await resolveSiteFromHeaders(request.headers);
   const id = (await params).id;
   const query = request.nextUrl.searchParams;
   const disposition = site ? verifyPhisBillingOpen(site.id, id, { d: query.get("d"), e: query.get("e"), s: query.get("s") }) : null;

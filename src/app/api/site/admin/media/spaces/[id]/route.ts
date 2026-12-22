@@ -37,7 +37,7 @@ function refuse(message: string, status = 400) {
 export async function PATCH(request: NextRequest, context: { params: Promise<{ id: string }> }) {
   const guarded = await requireSiteMaintainerApiContext(request);
   if (guarded.error) return guarded.error;
-  const site = guarded.context!.site!;
+  const site = guarded.context.site!;
   const spaceId = parseStrictPositiveInt((await context.params).id);
   if (!spaceId) return refuse("Unknown Media Space.", 404);
   const space = await getMediaSpaceById(site.id, spaceId);
@@ -90,7 +90,7 @@ export async function PATCH(request: NextRequest, context: { params: Promise<{ i
   const updated = quotaBytes !== undefined ? await setMediaSpaceQuotaBytes(site.id, space.id, quotaBytes) : null;
   logRuntimeEvent("info", "admin.media.space.updated", {
     siteKey: site.key,
-    userId: guarded.context!.session!.userId,
+    userId: guarded.context.session.userId,
     method: request.method,
     path: request.nextUrl.pathname,
     meta: { spaceId: space.id, ...(profileId !== undefined ? { storageProfileId: profileId } : {}), ...(quotaBytes !== undefined ? { quotaBytes } : {}) },

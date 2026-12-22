@@ -82,6 +82,13 @@ import type { PhiViewerAccessPolicy } from "@/lib/authorization";
 import { toPhiRecord } from "@/lib/helpers/record";
 import { phiPrepared } from "@/lib/db-prepared";
 import {
+  getSiteAreaScopeWithDb,
+  mapSiteAreaScopeRow,
+  SITE_AREA_SCOPE_COLUMNS,
+  type SiteAreaScopeRecord,
+  type SiteAreaScopeRow,
+} from "@/db/site-area-scope";
+import {
   getSitePageScopeWithDb,
   mapSitePageScopeRow,
   SITE_PAGE_SCOPE_COLUMNS,
@@ -90,6 +97,7 @@ import {
   type SitePageScopeRecord,
 } from "@/db/site-page-scope.mts";
 import { deleteSitePageOverrideWithDb } from "@/db/site-page-override.mts";
+import { isPhiPgError } from "@/lib/helpers/pg-error";
 
 type DbQueryable = Pick<PoolClient, "query">;
 
@@ -272,43 +280,6 @@ export type SiteAreaModulesSelection = {
 };
 
 export type SitePageRevisionRecord = SiteRevisionRecord;
-
-type SiteAreaScopeRecord = {
-  id: number;
-  siteId: number;
-  areaMask: number;
-  /** The structure: Regions, Layouts, Widgets, Overlays and `config.shell`, under a `sourcePreset`. */
-  publishedRevisionId: number | null;
-  workingDraftRevisionId: number | null;
-  /** The Module selection, drafted and published apart from the structure in Modules revisions. */
-  workingModuleDraftRevisionId: number | null;
-  publishedModulesRevisionId: number | null;
-};
-
-type SiteAreaScopeRow = {
-  id: number;
-  site_id: number;
-  area_id: number;
-  published_revision_id: number | null;
-  working_draft_revision_id: number | null;
-  working_module_draft_revision_id: number | null;
-  published_modules_revision_id: number | null;
-};
-
-const SITE_AREA_SCOPE_COLUMNS = `id, site_id, area_id, published_revision_id, working_draft_revision_id,
-            working_module_draft_revision_id, published_modules_revision_id`;
-
-function mapSiteAreaScopeRow(row: SiteAreaScopeRow): SiteAreaScopeRecord {
-  return {
-    id: row.id,
-    siteId: row.site_id,
-    areaMask: row.area_id,
-    publishedRevisionId: row.published_revision_id,
-    workingDraftRevisionId: row.working_draft_revision_id,
-    workingModuleDraftRevisionId: row.working_module_draft_revision_id,
-    publishedModulesRevisionId: row.published_modules_revision_id,
-  };
-}
 
 export type { SitePageScopeAddress };
 
@@ -564,6 +535,57 @@ function readPageRegionConfig(layoutConfig: Record<string, unknown>, regionKey: 
   return toPhiRecord(pageRegionConfigs[regionKey]);
 }
 
+/** The overlays, Layout nodes and content Widgets of a preview, the same for a Page's and an Area's. */
+function buildDraftPreviewNodes(
+  siteId: number,
+  input: Pick<CmsPageWriteInput, "areaMask" | "overlays" | "layoutNodes" | "contentWidgets">,
+) {
+  return {
+    overlays: input.overlays.map((overlay) => ({
+      id: overlay.id,
+      overlayType: overlay.overlayType,
+      headerLayoutNodeId: overlay.headerLayoutNodeId,
+      bodyLayoutNodeId: overlay.bodyLayoutNodeId,
+      footerLayoutNodeId: overlay.footerLayoutNodeId,
+      status: overlay.status ?? 0,
+      flags: overlay.flags ?? 0,
+      visibilityMask: overlay.visibilityMask ?? input.areaMask,
+      sortOrder: overlay.sortOrder ?? 0,
+      label: overlay.label ?? null,
+      config: toPhiRecord(overlay.config),
+    })),
+    layoutNodes: input.layoutNodes.map((node) => ({
+      id: node.id,
+      siteId,
+      parentLayoutNodeId: node.parentLayoutNodeId,
+      widgetType: node.widgetType,
+      slotIndex: node.slotIndex,
+      sortOrder: node.sortOrder ?? 0,
+      status: node.status ?? 0,
+      flags: node.flags ?? 0,
+      visibilityMask: node.visibilityMask ?? 0,
+      label: node.label ?? null,
+      config: toPhiRecord(node.config),
+    })),
+    contentWidgets: input.contentWidgets.map((widget) => ({
+      id: widget.id,
+      siteId,
+      parentLayoutNodeId: widget.parentLayoutNodeId,
+      widgetType: widget.widgetType,
+      slotIndex: widget.slotIndex,
+      sortOrder: widget.sortOrder ?? 0,
+      status: widget.status ?? 0,
+      flags: widget.flags ?? 0,
+      visibilityMask: widget.visibilityMask ?? 0,
+      label: widget.label ?? null,
+      config: toPhiRecord(widget.config),
+      contentBinding: widget.contentBinding ?? null,
+      contentVersionId: null,
+      resolvedContent: null,
+    })),
+  };
+}
+
 function buildDraftPreviewPageTree(siteId: number, input: CmsPageWriteInput): SiteResolvedWidgetTree {
   const normalizedPath = normalizeSiteCmsPath(input.path);
   const pageId = input.page?.id ?? -1;
@@ -621,48 +643,7 @@ function buildDraftPreviewPageTree(siteId: number, input: CmsPageWriteInput): Si
     page,
     pageMeta: null,
     regions,
-    overlays: input.overlays.map((overlay) => ({
-      id: overlay.id,
-      overlayType: overlay.overlayType,
-      headerLayoutNodeId: overlay.headerLayoutNodeId,
-      bodyLayoutNodeId: overlay.bodyLayoutNodeId,
-      footerLayoutNodeId: overlay.footerLayoutNodeId,
-      status: overlay.status ?? 0,
-      flags: overlay.flags ?? 0,
-      visibilityMask: overlay.visibilityMask ?? input.areaMask,
-      sortOrder: overlay.sortOrder ?? 0,
-      label: overlay.label ?? null,
-      config: toPhiRecord(overlay.config),
-    })),
-    layoutNodes: input.layoutNodes.map((node) => ({
-      id: node.id,
-      siteId,
-      parentLayoutNodeId: node.parentLayoutNodeId,
-      widgetType: node.widgetType,
-      slotIndex: node.slotIndex,
-      sortOrder: node.sortOrder ?? 0,
-      status: node.status ?? 0,
-      flags: node.flags ?? 0,
-      visibilityMask: node.visibilityMask ?? 0,
-      label: node.label ?? null,
-      config: toPhiRecord(node.config),
-    })),
-    contentWidgets: input.contentWidgets.map((widget) => ({
-      id: widget.id,
-      siteId,
-      parentLayoutNodeId: widget.parentLayoutNodeId,
-      widgetType: widget.widgetType,
-      slotIndex: widget.slotIndex,
-      sortOrder: widget.sortOrder ?? 0,
-      status: widget.status ?? 0,
-      flags: widget.flags ?? 0,
-      visibilityMask: widget.visibilityMask ?? 0,
-      label: widget.label ?? null,
-      config: toPhiRecord(widget.config),
-      contentBinding: widget.contentBinding ?? null,
-      contentVersionId: null,
-      resolvedContent: null,
-    })),
+    ...buildDraftPreviewNodes(siteId, input),
     controllerSettings: input.controllerSettings,
   };
 }
@@ -691,48 +672,7 @@ function buildDraftPreviewAreaTree(siteId: number, input: CmsAreaPresetWriteInpu
       sortOrder: region.sortOrder ?? index,
       config: toPhiRecord(region.config),
     })),
-    overlays: input.overlays.map((overlay) => ({
-      id: overlay.id,
-      overlayType: overlay.overlayType,
-      headerLayoutNodeId: overlay.headerLayoutNodeId,
-      bodyLayoutNodeId: overlay.bodyLayoutNodeId,
-      footerLayoutNodeId: overlay.footerLayoutNodeId,
-      status: overlay.status ?? 0,
-      flags: overlay.flags ?? 0,
-      visibilityMask: overlay.visibilityMask ?? input.areaMask,
-      sortOrder: overlay.sortOrder ?? 0,
-      label: overlay.label ?? null,
-      config: toPhiRecord(overlay.config),
-    })),
-    layoutNodes: input.layoutNodes.map((node) => ({
-      id: node.id,
-      siteId,
-      parentLayoutNodeId: node.parentLayoutNodeId,
-      widgetType: node.widgetType,
-      slotIndex: node.slotIndex,
-      sortOrder: node.sortOrder ?? 0,
-      status: node.status ?? 0,
-      flags: node.flags ?? 0,
-      visibilityMask: node.visibilityMask ?? 0,
-      label: node.label ?? null,
-      config: toPhiRecord(node.config),
-    })),
-    contentWidgets: input.contentWidgets.map((widget) => ({
-      id: widget.id,
-      siteId,
-      parentLayoutNodeId: widget.parentLayoutNodeId,
-      widgetType: widget.widgetType,
-      slotIndex: widget.slotIndex,
-      sortOrder: widget.sortOrder ?? 0,
-      status: widget.status ?? 0,
-      flags: widget.flags ?? 0,
-      visibilityMask: widget.visibilityMask ?? 0,
-      label: widget.label ?? null,
-      config: toPhiRecord(widget.config),
-      contentBinding: widget.contentBinding ?? null,
-      contentVersionId: null,
-      resolvedContent: null,
-    })),
+    ...buildDraftPreviewNodes(siteId, input),
     controllerSettings: input.controllerSettings,
   };
 }
@@ -891,28 +831,6 @@ function parseWidgetNamespacedTypeKey(value: string) {
 
   return { pluginKey, typeKey };
 }
-
-async function getSiteAreaScopeWithDb(
-  db: DbQueryable,
-  siteId: number,
-  areaMask: number,
-  options?: { forUpdate?: boolean },
-): Promise<SiteAreaScopeRecord | null> {
-  const { rows } = await db.query<SiteAreaScopeRow>(
-    `SELECT ${SITE_AREA_SCOPE_COLUMNS}
-     FROM phis.site_area_scopes
-     WHERE site_id = $1
-       AND area_id = $2
-     LIMIT 1
-     ${options?.forUpdate ? "FOR UPDATE" : ""}`,
-    [siteId, areaMask],
-  );
-
-  const row = rows[0];
-  return row ? mapSiteAreaScopeRow(row) : null;
-}
-
-
 
 async function getSitePageScopeByIdWithDb(
   db: DbQueryable,
@@ -2854,7 +2772,7 @@ async function assertSitePageAddressFreeWithDb(
 }
 
 function toSitePagePathCollisionError(error: unknown) {
-  return typeof error === "object" && error !== null && (error as { code?: unknown }).code === "23505"
+  return isPhiPgError(error, "23505")
     ? new SitePagePathChangeError("path_collision", "Another Page already owns this canonical path.")
     : error;
 }

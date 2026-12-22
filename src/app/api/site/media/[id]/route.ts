@@ -13,7 +13,8 @@ import {
   deleteStoredPhiMediaAsset,
 } from "@/lib/media-asset-delete";
 import { logRuntimeEvent } from "@/lib/log";
-import { serializeMediaAssetForDetail } from "@/lib/media-response";
+import { isPhiPgError } from "@/lib/helpers/pg-error";
+import { nextMediaRouteFailure, serializeMediaAssetForDetail } from "@/lib/media-response";
 import { resolvePhisCmsAreaKey } from "@/lib/constants/cms-areas";
 import { MediaAssetUpdateError, updateSiteMediaAsset } from "@/lib/media-asset-update";
 import { parseStrictPositiveInt, requireJsonObjectBody } from "@/lib/helpers/request";
@@ -70,8 +71,8 @@ function buildMediaAssetInUseMessage(references: Awaited<ReturnType<typeof colle
 }
 
 function resolveMediaAssetDeleteErrorMessage(error: unknown) {
-  const typedError = error as { constraint?: unknown; code?: unknown } | null;
-  if (typedError?.constraint === "site_content_versions_asset_id_fkey" || typedError?.code === "23503") {
+  const constraint = (error as { constraint?: unknown } | null)?.constraint;
+  if (constraint === "site_content_versions_asset_id_fkey" || isPhiPgError(error, "23503")) {
     return "Media asset is still referenced and cannot be deleted.";
   }
 
@@ -105,17 +106,12 @@ export async function GET(
       asset: serializeMediaAssetForDetail(asset),
     });
   } catch (error) {
-    logRuntimeEvent("error", "media.asset.read_failed", {
-      message: error instanceof Error ? error.message : "Media asset read failed.",
+    return nextMediaRouteFailure(request, error, {
       siteKey,
-      method: request.method,
-      path: request.nextUrl.pathname,
-      error,
+      event: "media.asset.read_failed",
+      code: "media_asset_read_failed",
+      message: "Media asset read failed.",
     });
-    return NextResponse.json(
-      { error: "media_asset_read_failed", message: "Media asset read failed." },
-      { status: 500 },
-    );
   }
 }
 
@@ -152,17 +148,12 @@ export async function PATCH(
     if (error instanceof MediaAssetUpdateError) {
       return NextResponse.json({ error: error.message }, { status: error.status });
     }
-    logRuntimeEvent("error", "media.asset.update_failed", {
-      message: error instanceof Error ? error.message : "Media asset update failed.",
+    return nextMediaRouteFailure(request, error, {
       siteKey,
-      method: request.method,
-      path: request.nextUrl.pathname,
-      error,
+      event: "media.asset.update_failed",
+      code: "media_asset_update_failed",
+      message: "Media asset update failed.",
     });
-    return NextResponse.json(
-      { error: "media_asset_update_failed", message: "Media asset update failed." },
-      { status: 500 },
-    );
   }
 }
 

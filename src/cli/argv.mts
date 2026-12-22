@@ -16,6 +16,24 @@ export type ParsedArgv = {
   positionals: string[];
 };
 
+/** A value flag's text, trimmed; undefined where it was not given. `--flag=` reads as "". */
+export function readTrimmedFlag(flags: FlagMap, key: string) {
+  const value = flags.get(key);
+  return typeof value === "string" ? value.trim() : undefined;
+}
+
+/** As `readTrimmedFlag`, but an empty value is one that was not given. */
+export function readNonEmptyFlag(flags: FlagMap, key: string) {
+  return readTrimmedFlag(flags, key) || undefined;
+}
+
+/** A flag the command cannot do without. */
+export function requireFlag(flags: FlagMap, key: string) {
+  const value = readNonEmptyFlag(flags, key);
+  if (!value) throw new Error(`Missing --${key}.`);
+  return value;
+}
+
 /** `list`: a value flag that may be given more than once, read as every value in the order given. */
 type FlagKind = "string" | "boolean" | "list";
 type FlagSpec = Record<string, FlagKind>;

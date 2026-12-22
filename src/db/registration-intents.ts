@@ -7,6 +7,7 @@ import type { PoolClient } from "pg";
 import { getPool, withTransaction } from "@/lib/db";
 import { encryptRegistrationPassword } from "@/lib/registration-secret";
 import { normalizePhiEmail } from "@/lib/helpers/normalize";
+import { phiLikePattern } from "@/lib/helpers/sql-like";
 
 export const REGISTRATION_INTENT_STATUS_PENDING = 0;
 export const REGISTRATION_INTENT_STATUS_VERIFIED = 1;
@@ -430,7 +431,7 @@ export async function searchLatestRegistrationIntentProfiles(siteId: number, que
        )
      ORDER BY COALESCE(email, CONCAT('__consumed__', id::text)), created_at DESC
      LIMIT $3`,
-    [siteId, `%${normalizedQuery}%`, limit],
+    [siteId, phiLikePattern(normalizedQuery), limit],
   );
 
   return rows.map(

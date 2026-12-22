@@ -8,16 +8,14 @@ import {
   readRequestIp,
   readRequestUserAgent,
   resolveSignedInLocale,
-  verifyCsrfRequest,
 } from "@/lib/auth";
-import { guardApiV1 } from "@/lib/api-v1-guard";
 import { normalizeString } from "@/lib/helpers/request";
 import { logRuntimeEvent, normalizeLogThrowable } from "@/lib/log";
 import { beginSiteAuthenticationSession } from "@/lib/site-auth/assurance";
+import { requirePhisAuthRequest } from "@/lib/site-auth/auth-request";
 import { PHI_AUTH_SESSION_STATES } from "@/lib/site-auth/contracts";
 import { confirmExternalIdentityLink } from "@/lib/site-auth/identity-link-flow";
 import { setSignInCookies } from "@/lib/site-auth/sign-in-cookies";
-import { requireSiteFromExplicitKeyRequest } from "@/lib/site-context";
 import { resolvePhiUserArea } from "@/lib/user-area";
 
 export const dynamic = "force-dynamic";
@@ -29,13 +27,8 @@ function errorResponse(error: string, code: string, status: number) {
 }
 
 export async function POST(request: NextRequest) {
-  const guardError = await guardApiV1(request, { token: "site" });
-  if (guardError) return guardError;
-  const siteContext = await requireSiteFromExplicitKeyRequest(request);
-  if (siteContext.error || !siteContext.site) return siteContext.error;
-  if (!verifyCsrfRequest(request)) {
-    return NextResponse.json({ error: "Invalid CSRF token." }, { status: 403 });
-  }
+  const { site, error } = await requirePhisAuthRequest(request);
+  if (error) return error;
   const token = request.cookies.get(AUTH_LINK_COOKIE_NAME)?.value?.trim() ?? "";
   const payload = await request.json().catch(() => null) as { password?: unknown } | null;
   // Trimmed like every other place a password is entered, so the one typed here is the one the login
@@ -51,14 +44,14 @@ export async function POST(request: NextRequest) {
 
   try {
     const confirmed = await confirmExternalIdentityLink({
-      siteId: siteContext.site.id,
+      siteId: site.id,
       token,
       password,
     });
     const session = await beginSiteAuthenticationSession({
       request,
       userId: confirmed.user.id,
-      siteId: siteContext.site.id,
+      siteId: site.id,
       coreRoleFlags: confirmed.authorization.coreRoleFlags,
       authMethodKeys: [confirmed.methodKey, "password"],
       nextPath: confirmed.nextPath,
@@ -67,18 +60,18 @@ export async function POST(request: NextRequest) {
     });
     const complete = session.authState === PHI_AUTH_SESSION_STATES.complete;
     if (complete) {
-      await recordUserSiteLogin(confirmed.user.id, siteContext.site.id);
+      await recordUserSiteLogin(confirmed.user.id, site.id);
     }
     const area = resolvePhiUserArea({
       authenticated: true,
       roleClaims: confirmed.authorization.roleClaims,
       accountFlags: confirmed.user.flags,
     });
-    const runtime = await getSiteRuntimeConfig(siteContext.site.id);
+    const runtime = await getSiteRuntimeConfig(site.id);
     const locale = resolveSignedInLocale(request, {
       user: confirmed.user,
-      defaultLocale: runtime?.defaultLocale ?? siteContext.site.defaultLocale,
-      availableLocales: runtime?.availableLocales.map((option) => option.code) ?? [siteContext.site.defaultLocale],
+      defaultLocale: runtime?.defaultLocale ?? site.defaultLocale,
+      availableLocales: runtime?.availableLocales.map((option) => option.code) ?? [site.defaultLocale],
     });
     const response = NextResponse.json({
       complete,
@@ -99,7 +92,7 @@ export async function POST(request: NextRequest) {
       message: complete
         ? "Provider identity linked and login succeeded."
         : "Provider identity linked and requires another factor.",
-      siteKey: siteContext.site.key,
+      siteKey: site.key,
       userId: confirmed.user.id,
       method: request.method,
       path: request.nextUrl.pathname,
@@ -110,7 +103,7 @@ export async function POST(request: NextRequest) {
     const reason = error instanceof Error ? error.message : "AUTH_LINK_FAILED";
     logRuntimeEvent("warn", "auth.provider.link_failed", {
       message: "Provider identity link confirmation failed.",
-      siteKey: siteContext.site.key,
+      siteKey: site.key,
       method: request.method,
       path: request.nextUrl.pathname,
       error: normalizeLogThrowable(error),

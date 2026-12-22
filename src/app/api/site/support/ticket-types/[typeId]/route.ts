@@ -6,13 +6,13 @@ import {
   updateSupportTicketType,
 } from "@/db/support";
 import { requireSiteMaintainerApiContext } from "@/lib/guards/site-admin-api";
-import { readRequestBody } from "@/lib/helpers/request";
+import { normalizeNullableInteger, readRequestBody } from "@/lib/helpers/request";
 import {
   readSupportAdministrationName,
   readSupportAllowanceInput,
   readSupportFlag,
-  readSupportInteger,
   refuseSupportAdministration,
+  refuseSupportIntegers,
 } from "@/lib/guards/site-support-administration";
 
 export const dynamic = "force-dynamic";
@@ -37,7 +37,7 @@ export async function PATCH(
   }
   const site = context.site;
 
-  const typeId = readSupportInteger((await params).typeId);
+  const typeId = normalizeNullableInteger((await params).typeId);
   const types = await listSupportTicketTypes(site.id);
   if (typeId == null || !types.some((type) => type.id === typeId)) {
     return NextResponse.json({ error: "This Site has no such ticket type." }, { status: 404 });
@@ -47,6 +47,10 @@ export async function PATCH(
   const name = body.name === undefined ? undefined : readSupportAdministrationName(body.name);
   if (name === null) {
     return NextResponse.json({ error: "A ticket type's name cannot be empty." }, { status: 400 });
+  }
+  const refusal = refuseSupportIntegers(body, ["flags", "closePolicy", "requesterWindowDays", "sortOrder"]);
+  if (refusal) {
+    return refusal;
   }
   const requesterAllowance = readSupportAllowanceInput(body.requesterAllowance);
   if (requesterAllowance === false) {
@@ -62,13 +66,13 @@ export async function PATCH(
       siteId: site.id,
       typeId,
       name,
-      flags: body.flags === undefined ? undefined : readSupportInteger(body.flags) ?? undefined,
+      flags: body.flags === undefined ? undefined : normalizeNullableInteger(body.flags) ?? undefined,
       closePolicy: body.closePolicy === undefined
         ? undefined
-        : readSupportInteger(body.closePolicy) ?? undefined,
+        : normalizeNullableInteger(body.closePolicy) ?? undefined,
       requesterWindowDays: body.requesterWindowDays === undefined
         ? undefined
-        : readSupportInteger(body.requesterWindowDays),
+        : normalizeNullableInteger(body.requesterWindowDays),
       // `<providerKey>#<key>` of a forwarding target, or null/empty for none. Which targets exist is asked
       // of the implementations when a forward happens, so a stored one that stopped existing is just unused.
       forwardTarget: body.forwardTarget === undefined
@@ -76,7 +80,7 @@ export async function PATCH(
         : typeof body.forwardTarget === "string" && body.forwardTarget.trim()
           ? body.forwardTarget.trim().slice(0, 512)
           : null,
-      sortOrder: body.sortOrder === undefined ? undefined : readSupportInteger(body.sortOrder) ?? undefined,
+      sortOrder: body.sortOrder === undefined ? undefined : normalizeNullableInteger(body.sortOrder) ?? undefined,
       retired: readSupportFlag(body.retired),
     });
     return NextResponse.json({ ok: true });

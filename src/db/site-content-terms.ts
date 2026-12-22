@@ -6,6 +6,7 @@ import {
   SITE_CONTENT_VOCABULARY_TAG,
   type DbQueryable,
 } from "@/db/site-content";
+import { isPhiPgError } from "@/lib/helpers/pg-error";
 
 /*
  * The words a content type's entries are filed under (CONTENT.md, Terms): tags and categories.
@@ -51,10 +52,6 @@ export function slugifySiteContentTerm(label: string) {
     .replace(/^-+|-+$/gu, "")
     .slice(0, SITE_CONTENT_TERM_SLUG_MAX_LENGTH)
     .replace(/-+$/u, "");
-}
-
-function isUniqueViolation(error: unknown) {
-  return typeof error === "object" && error !== null && (error as { code?: unknown }).code === "23505";
 }
 
 /**
@@ -190,7 +187,7 @@ export async function updateSiteContentCategory(input: {
     );
     return rows[0] ? toCategory(rows[0]) : "missing";
   } catch (error) {
-    if (isUniqueViolation(error)) {
+    if (isPhiPgError(error, "23505")) {
       return "slug_taken";
     }
     throw error;

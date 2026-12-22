@@ -5,8 +5,8 @@ import { getMediaAssetBySiteAndId } from "@/db/media";
 import { ensureFontAssetSubset } from "@/lib/font-subsets";
 import { canDeliverMediaAsset, mediaDeliveryCacheControl, mediaDeliverySafetyHeaders } from "@/lib/media-delivery";
 import { PhisMediaStorageRefusedError } from "@/lib/media-storage-route";
-import { requireSiteFromRequest } from "@/lib/site-context";
-import { parseStrictPositiveInt } from "@/lib/helpers/request";
+import { resolveSiteFromHeaders } from "@/lib/site-context";
+import { normalizeNonNegativeInteger, parseStrictPositiveInt } from "@/lib/helpers/request";
 
 /**
  * One unicode cut of a font Asset, made on the first request for it.
@@ -17,10 +17,10 @@ import { parseStrictPositiveInt } from "@/lib/helpers/request";
  * only shorter.
  */
 async function deliver(request: NextRequest, rawId: string, rawSubsetKey: string) {
-  const site = await requireSiteFromRequest(request);
+  const site = await resolveSiteFromHeaders(request.headers);
   const id = parseStrictPositiveInt(rawId) ?? 0;
-  const subsetKey = Number.parseInt(rawSubsetKey, 10);
-  if (!site || !Number.isSafeInteger(id) || id <= 0 || !Number.isSafeInteger(subsetKey) || subsetKey < 0) {
+  const subsetKey = normalizeNonNegativeInteger(rawSubsetKey);
+  if (!site || id <= 0 || subsetKey === null) {
     return new NextResponse(null, { status: 404 });
   }
   const asset = await getMediaAssetBySiteAndId(site.id, id);

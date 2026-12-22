@@ -3,10 +3,12 @@ import "server-only";
 import type { NextRequest } from "next/server";
 import { NextResponse } from "next/server";
 
+import { SitePagePathChangeError } from "@/db/site-pages";
 import { SiteCmsDraftConflictError } from "@/db/site-revision-scopes";
+import { SiteContentConflictError, SiteContentPrivateAssetError } from "@/db/site-widget-content";
 import { PhiCmsAuditEvent } from "@/lib/constants/phi-cms";
 import type { SiteAdminApiContext } from "@/lib/guards/site-admin-api";
-import { readSiteCmsErrorMessage } from "@/lib/helpers/site-cms-route";
+import { readSiteCmsErrorDetail, readSiteCmsErrorMessage } from "@/lib/helpers/site-cms-route";
 import { logRuntimeEvent, normalizeLogThrowable } from "@/lib/log";
 import { logSiteCmsAuditEvent } from "@/lib/site-cms-audit";
 
@@ -49,6 +51,66 @@ export const SITE_CMS_KEYED_ROUTES = {
   },
 } as const satisfies Record<SiteCmsKeyedRoute["noun"], SiteCmsKeyedRoute>;
 
+/**
+ * The status of a failed CMS route call. A write that did not build on what is stored now (another Working
+ * Draft, or a Widget's content somebody saved since it was read, CONTENT.md, Concurrent writers) is a
+ * conflict the writer resolves by reloading. So is a pending path another Page took or settled beneath, on
+ * the routes that say `pathChangeConflicts`. A file of a private Space in a Widget is the request's fault;
+ * anything else is the server's.
+ */
+function siteCmsErrorStatus(error: unknown, pathChangeConflicts: boolean) {
+  if (
+    error instanceof SiteCmsDraftConflictError ||
+    error instanceof SiteContentConflictError ||
+    (pathChangeConflicts && error instanceof SitePagePathChangeError)
+  ) {
+    return 409;
+  }
+  return error instanceof SiteContentPrivateAssetError ? 400 : 500;
+}
+
+/** Runs one CMS route action and turns what it throws into the logged error answer. */
+export async function runSiteCmsRouteAction(
+  request: NextRequest,
+  context: SiteAdminApiContext,
+  failure: {
+    event: string;
+    message: string;
+    targetType: string;
+    /** Answered where the error has no message of its own. */
+    answer: string;
+    /** Whether the answer carries the error's `details`, which the delete and keyed routes do not. */
+    withDetails?: boolean;
+    /** Whether a refused Page path change is answered as a conflict. */
+    pathChangeConflicts?: boolean;
+    meta: Record<string, unknown>;
+  },
+  run: () => Promise<NextResponse>,
+): Promise<NextResponse> {
+  try {
+    return await run();
+  } catch (error) {
+    const detail = readSiteCmsErrorDetail(error);
+    logRuntimeEvent("error", failure.event, {
+      message: failure.message,
+      siteKey: context.site!.key,
+      userId: context.session?.userId ?? null,
+      method: request.method,
+      path: request.nextUrl.pathname,
+      targetType: failure.targetType,
+      error: normalizeLogThrowable(error),
+      meta: failure.meta,
+    });
+    return NextResponse.json(
+      {
+        error: readSiteCmsErrorMessage(error, failure.answer),
+        ...(failure.withDetails ? { details: detail ? [detail] : [] } : {}),
+      },
+      { status: siteCmsErrorStatus(error, failure.pathChangeConflicts === true) },
+    );
+  }
+}
+
 export type SiteCmsKeyedRouteAction = "read" | "draft_read" | "write" | "delete" | "publish";
 
 /** The log event, log message, target type and answer of a failed call, per action. */
@@ -89,11 +151,7 @@ function describeSiteCmsKeyedRouteFailure(route: SiteCmsKeyedRoute, action: Site
   }
 }
 
-/**
- * Runs one action of a keyed CMS route and turns what it throws into the logged error answer. A Draft
- * conflict answers 409, since the caller acted on a Draft that is no longer the one it named; anything
- * else is the server's failure. `key` is logged as the request gave it, under the route's key field.
- */
+/** Runs one action of a keyed CMS route. `key` is logged as the request gave it, under the route's key field. */
 export async function runSiteCmsKeyedRouteAction(
   request: NextRequest,
   context: SiteAdminApiContext,
@@ -102,27 +160,16 @@ export async function runSiteCmsKeyedRouteAction(
   log: { key: string | null; meta?: Record<string, unknown> },
   run: () => Promise<NextResponse>,
 ): Promise<NextResponse> {
-  try {
-    return await run();
-  } catch (routeError) {
-    const failure = describeSiteCmsKeyedRouteFailure(route, action);
-    logRuntimeEvent("error", failure.event, {
-      message: failure.message,
-      siteKey: context.site!.key,
-      userId: context.session?.userId ?? null,
-      method: request.method,
-      path: request.nextUrl.pathname,
-      targetType: failure.targetType,
-      error: normalizeLogThrowable(routeError),
+  return runSiteCmsRouteAction(
+    request,
+    context,
+    {
+      ...describeSiteCmsKeyedRouteFailure(route, action),
+      pathChangeConflicts: true,
       meta: { [route.keyMeta]: log.key, ...log.meta },
-    });
-    return NextResponse.json(
-      {
-        error: readSiteCmsErrorMessage(routeError, failure.answer),
-      },
-      { status: routeError instanceof SiteCmsDraftConflictError ? 409 : 500 },
-    );
-  }
+    },
+    run,
+  );
 }
 
 /**

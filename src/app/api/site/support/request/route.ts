@@ -34,8 +34,8 @@ export async function POST(request: NextRequest) {
   if (error) {
     return error;
   }
-  const site = context?.site;
-  const requesterUserId = context?.session?.userId ?? null;
+  const site = context.site;
+  const requesterUserId = context.session.userId ?? null;
   if (!site || !requesterUserId) {
     return NextResponse.json({ error: "Authentication required." }, { status: 401 });
   }

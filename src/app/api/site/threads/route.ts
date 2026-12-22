@@ -36,11 +36,8 @@ export async function GET(request: NextRequest) {
     return error;
   }
 
-  const site = context?.site;
-  const userId = context?.session?.userId ?? null;
-  if (!site || !userId) {
-    return NextResponse.json({ error: "Authentication required." }, { status: 401 });
-  }
+  const { site } = context;
+  const { userId } = context.session;
 
   const { searchParams } = new URL(request.url);
   const result = await listThreadsForUser(site.id, userId, {
@@ -59,11 +56,8 @@ export async function POST(request: NextRequest) {
     return error;
   }
 
-  const site = context?.site;
-  const userId = context?.session?.userId ?? null;
-  if (!site || !userId) {
-    return NextResponse.json({ error: "Authentication required." }, { status: 401 });
-  }
+  const { site } = context;
+  const { userId } = context.session;
 
   const body = await readRequestBody(request);
   const message = normalizeString(body.message);

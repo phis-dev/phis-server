@@ -39,12 +39,12 @@ export async function GET(request: NextRequest) {
   if (groupId == null) {
     const guarded = await requireSiteGroupManagerAnywhereApiContext(request);
     if (guarded.error) return guarded.error;
-    if (!guarded.context!.authority.siteWide) {
+    if (!guarded.context.authority.siteWide) {
       return NextResponse.json({ error: "groupId is required." }, { status: 400 });
     }
     return NextResponse.json({
       rows: await searchSiteGroupMemberCandidates({
-        siteId: guarded.context!.site!.id,
+        siteId: guarded.context.site.id,
         query,
         limit: Number.isSafeInteger(limit) ? limit : undefined,
       }),
@@ -53,7 +53,7 @@ export async function GET(request: NextRequest) {
 
   const guarded = await requireSiteGroupManagerApiContext(request, groupId);
   if (guarded.error) return guarded.error;
-  const authority = guarded.context!.authority;
+  const authority = guarded.context.authority;
   if (authority.kind === null) return NextResponse.json({ error: "group_not_found" }, { status: 404 });
   const scope = siteGroupCandidateScope(authority);
   if (scope === null) {
@@ -62,10 +62,10 @@ export async function GET(request: NextRequest) {
       message: "A Team's members are administered by the Admin and the Team's Manager.",
     }, { status: 403 });
   }
-  const actorUserId = guarded.context!.session!.userId;
+  const actorUserId = guarded.context.session.userId;
   return NextResponse.json({
     rows: await searchSiteGroupMemberCandidates({
-      siteId: guarded.context!.site!.id,
+      siteId: guarded.context.site.id,
       query,
       limit: Number.isSafeInteger(limit) ? limit : undefined,
       groupId,

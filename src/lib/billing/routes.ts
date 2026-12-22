@@ -8,7 +8,7 @@ import { getPhisAddonInstalledManifest } from "@/lib/addons/installed";
 import { getPool } from "@/lib/db";
 
 import { decodePhisBillingCursor as decodeCursor, encodePhisBillingCursor } from "./cursor.ts";
-import { PhisBillingError } from "./validation.ts";
+import { PhisBillingError, startOfDayIn } from "./validation.ts";
 import { PHIS_BILLING_KINDS } from "./validation.ts";
 
 /**
@@ -91,12 +91,15 @@ export function readPhisBillingKindsParam(value: string | null): PhisBillingDocu
   return kinds as PhisBillingDocumentKind[];
 }
 
-/** `year=2026` as the instants it spans, in UTC; `null` for none given. */
-export function readPhisBillingYearParam(value: string | null): { from: string; to: string } | null {
+/** `year=2026` as the instants it spans in the Site's time zone; `null` for none given. */
+export function readPhisBillingYearParam(value: string | null, timeZone: string): { from: string; to: string } | null {
   if (!value) return null;
   if (!/^[0-9]{4}$/.test(value)) throw new PhisBillingError("invalid_input", "year is four digits.");
   const year = Number(value);
-  return { from: new Date(Date.UTC(year, 0, 1)).toISOString(), to: new Date(Date.UTC(year + 1, 0, 1)).toISOString() };
+  return {
+    from: new Date(startOfDayIn(year, 1, 1, timeZone)).toISOString(),
+    to: new Date(startOfDayIn(year + 1, 1, 1, timeZone)).toISOString(),
+  };
 }
 
 export function readPhisBillingLimitParam(value: string | null): number {

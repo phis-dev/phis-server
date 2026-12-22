@@ -11,7 +11,7 @@ const mocks = vi.hoisted(() => ({
 }));
 
 vi.mock("@/lib/api-v1-guard", () => ({ guardApiV1: mocks.guard }));
-vi.mock("@/lib/site-context", () => ({ requireSiteFromRequest: mocks.site }));
+vi.mock("@/lib/site-context", () => ({ resolveSiteFromHeaders: mocks.site }));
 vi.mock("@/db/notifications", () => ({
   readPhiNotificationLinkSalt: mocks.readSalt,
   touchPhiNotificationLinkSalt: mocks.touchSalt,

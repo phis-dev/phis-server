@@ -91,14 +91,15 @@ export async function readPhiTranslationUsage(pool: Pool, options: {
   examples?: number;
 }): Promise<PhiTranslationUsageStore[]> {
   const examples = options.examples ?? 5;
+  const siteKey = options.siteKey?.trim().toLowerCase();
   const { rows: sites } = await pool.query<{ id: number; key: string }>(
-    options.siteKey
+    siteKey
       ? "SELECT id, key FROM phis.sites WHERE key = $1"
       : "SELECT id, key FROM phis.sites ORDER BY key",
-    options.siteKey ? [options.siteKey] : [],
+    siteKey ? [siteKey] : [],
   );
-  if (options.siteKey && sites.length === 0) {
-    throw new Error(`No Site has the key "${options.siteKey}".`);
+  if (siteKey && sites.length === 0) {
+    throw new Error(`No Site has the key "${siteKey}".`);
   }
   const stores: PhiTranslationUsageStore[] = [];
   if (!options.siteKey) {

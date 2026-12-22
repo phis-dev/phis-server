@@ -110,12 +110,12 @@ export async function PATCH(
 
   const guarded = await requireSiteAuthenticatedApiContext(request);
   if (guarded.error) return guarded.error;
-  const siteId = guarded.context!.site!.id;
-  const userId = guarded.context!.session!.userId;
+  const siteId = guarded.context.site.id;
+  const userId = guarded.context.session.userId;
   const siteWide = canPhiViewerAccess({
     authenticated: true,
-    roleClaims: guarded.context!.siteRole?.roleClaims ?? [],
-    groupClaims: guarded.context!.siteRole?.groupClaims ?? [],
+    roleClaims: guarded.context.siteRole.roleClaims ?? [],
+    groupClaims: guarded.context.siteRole.groupClaims ?? [],
   }, PHI_ACCESS_SITE_MAINTENANCE);
   // A group's Manager sizes their group's Space; where its files are kept is not theirs to decide.
   if (setsProfile && !siteWide) {
@@ -137,7 +137,7 @@ export async function PATCH(
     if (!siteWide) {
       // A Manager reaches their own group's Space by any address; nothing else is theirs to size.
       const flags = space.kind === PhisMediaSpaceKind.Group && space.groupId != null
-        ? await readEffectiveGroupMembershipFlags(siteId, space.groupId, userId, guarded.context!.siteRole?.groupClaims)
+        ? await readEffectiveGroupMembershipFlags(siteId, space.groupId, userId, guarded.context.siteRole.groupClaims)
         : 0;
       if ((flags & PhiGroupMembershipFlags.Manager) !== PhiGroupMembershipFlags.Manager) {
         return NextResponse.json({ error: "space_forbidden" }, { status: 403 });
@@ -153,7 +153,7 @@ export async function PATCH(
         siteId,
         requested.groupId,
         userId,
-        guarded.context!.siteRole?.groupClaims,
+        guarded.context.siteRole.groupClaims,
       );
       if ((flags & PhiGroupMembershipFlags.Manager) !== PhiGroupMembershipFlags.Manager) {
         return NextResponse.json({ error: "space_forbidden" }, { status: 403 });
@@ -230,7 +230,7 @@ export async function PATCH(
   if (quotaBytes !== undefined) updated = await setMediaSpaceQuotaBytes(siteId, space!.id, quotaBytes);
   if (!updated) return NextResponse.json({ error: "space_not_found" }, { status: 404 });
   logRuntimeEvent("info", "site.media.space.updated", {
-    siteKey: guarded.context!.site!.key,
+    siteKey: guarded.context.site.key,
     userId,
     method: request.method,
     path: request.nextUrl.pathname,

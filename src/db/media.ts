@@ -17,6 +17,7 @@ import {
   PhisMediaSpaceKind,
 } from "@/db/media-spaces";
 import { phiPrepared } from "@/lib/db-prepared";
+import { phiLikePattern } from "@/lib/helpers/sql-like";
 
 type DbQueryable = Pick<PoolClient, "query">;
 
@@ -441,7 +442,7 @@ function appendAssetFilters(parts: string[], values: Array<number | string | num
   if (filters.ids?.length) { values.push([...filters.ids]); parts.push(`AND id = ANY($${values.length}::int[])`); }
   if (filters.folderId) { values.push(filters.folderId); parts.push(`AND folder_id = $${values.length}`); }
   if (filters.folderIds?.length) { values.push(filters.folderIds); parts.push(`AND folder_id = ANY($${values.length}::int[])`); }
-  if (filters.query?.trim()) { values.push(`%${filters.query.trim().toLowerCase()}%`); parts.push(`AND (LOWER(original_name) LIKE $${values.length} OR LOWER(COALESCE(title, '')) LIKE $${values.length} OR LOWER(COALESCE(alt_text, '')) LIKE $${values.length})`); }
+  if (filters.query?.trim()) { values.push(phiLikePattern(filters.query.trim().toLowerCase())); parts.push(`AND (LOWER(original_name) LIKE $${values.length} OR LOWER(COALESCE(title, '')) LIKE $${values.length} OR LOWER(COALESCE(alt_text, '')) LIKE $${values.length})`); }
   if (filters.contentType?.trim()) { values.push(filters.contentType.trim()); parts.push(`AND content_type = $${values.length}`); }
   if (filters.presentationFlags) { values.push(filters.presentationFlags); parts.push(`AND (presentation_flags & $${values.length}) <> 0`); }
   if (filters.since) { values.push(filters.since); parts.push(`AND created_at >= $${values.length}::timestamptz`); }

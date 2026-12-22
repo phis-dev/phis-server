@@ -4,7 +4,7 @@ import { getMediaUploadSessionByToken } from "@/db/media";
 import { getSessionFromRequest } from "@/db/user-sessions";
 import { requireMediaSpaceWriteContext } from "@/lib/guards/site-media-api";
 import { PhiMediaUploadPurpose } from "@/lib/media-upload-sessions";
-import { requireSiteFromRequest } from "@/lib/site-context";
+import { resolveSiteFromHeaders } from "@/lib/site-context";
 
 export function nextMediaError(
   error: string,
@@ -37,7 +37,7 @@ export async function requirePhiMediaUploadSession(request: NextRequest, token: 
   // The Media branch's guard already read the session; only the Add-on branch, which has no guard
   // of that kind, reads it below.
   const actor = session?.purpose === PhiMediaUploadPurpose.AddonAsset
-    ? { site: await requireSiteFromRequest(request), session: undefined }
+    ? { site: await resolveSiteFromHeaders(request.headers), session: undefined }
     : await (async () => {
         const context = await requireMediaSpaceWriteContext(request, async () => session?.spaceId ?? null);
         return context.error ? { site: null, session: null } : { site: context.site, session: context.session };

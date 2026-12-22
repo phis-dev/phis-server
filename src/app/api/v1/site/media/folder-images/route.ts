@@ -2,21 +2,15 @@ import { NextResponse } from "next/server";
 
 import { listMediaFolderDescendantIds, listPublicSiteSpaceMediaImagesInFolders, type PublicMediaFolderImagesSort } from "@/db/media";
 import { ensureSiteMediaSpace } from "@/db/media-spaces";
-import { guardApiV1 } from "@/lib/api-v1-guard";
+import { requirePhisSiteRequest } from "@/lib/api-v1-site-request";
+import { normalizeNullableInteger, parseStrictPositiveInt } from "@/lib/helpers/request";
 import { serializeMediaAssetForPublicReference } from "@/lib/media-response";
-import { requireSiteFromRequest } from "@/lib/site-context";
 
 export const dynamic = "force-dynamic";
 
 /** However many a Folder holds, a page gets at most this many; the Widget asks for fewer. */
 const MAX_FOLDER_IMAGES = 200;
 const DEFAULT_FOLDER_IMAGES = 50;
-
-function parsePositiveInt(value: string | null) {
-  if (value == null) return null;
-  const parsed = Number.parseInt(value, 10);
-  return Number.isSafeInteger(parsed) && parsed > 0 ? parsed : null;
-}
 
 /**
  * The public pictures of a Media Folder, for a page that shows a Folder rather than named Assets.
@@ -27,13 +21,11 @@ function parsePositiveInt(value: string | null) {
  * Folder must be in the Site Space; a Group's Folder answers empty rather than leaking its pictures.
  */
 export async function GET(request: Request) {
-  const guardError = await guardApiV1(request, { token: "site" });
-  if (guardError) return guardError;
-  const site = await requireSiteFromRequest(request);
-  if (!site) return NextResponse.json({ error: "Site not found." }, { status: 404 });
+  const { site, error } = await requirePhisSiteRequest(request);
+  if (error) return error;
 
   const url = new URL(request.url);
-  const folderId = parsePositiveInt(url.searchParams.get("folderId"));
+  const folderId = parseStrictPositiveInt(url.searchParams.get("folderId"));
   if (!folderId) return NextResponse.json({ error: "Invalid folder." }, { status: 400 });
   const subfolders = url.searchParams.get("subfolders") !== "0";
   const sortParam = url.searchParams.get("sort") ?? "name_asc";
@@ -41,7 +33,12 @@ export async function GET(request: Request) {
     return NextResponse.json({ error: "Invalid sort." }, { status: 400 });
   }
   const sort: PublicMediaFolderImagesSort = sortParam;
-  const limit = Math.min(parsePositiveInt(url.searchParams.get("limit")) ?? DEFAULT_FOLDER_IMAGES, MAX_FOLDER_IMAGES);
+  // Only an absent limit means the default; one that is no number is refused.
+  const rawLimit = url.searchParams.get("limit")?.trim();
+  if (rawLimit && normalizeNullableInteger(rawLimit) === null) {
+    return NextResponse.json({ error: "Invalid limit." }, { status: 400 });
+  }
+  const limit = Math.min(parseStrictPositiveInt(rawLimit) ?? DEFAULT_FOLDER_IMAGES, MAX_FOLDER_IMAGES);
 
   const { space } = await ensureSiteMediaSpace(site.id);
   const folderIds = subfolders

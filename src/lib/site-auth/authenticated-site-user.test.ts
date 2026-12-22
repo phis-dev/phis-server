@@ -10,7 +10,7 @@ const mocks = vi.hoisted(() => ({
   user: vi.fn(),
   role: vi.fn(),
 }));
-vi.mock("@/lib/site-context", () => ({ requireSiteFromRequest: mocks.site }));
+vi.mock("@/lib/site-context", () => ({ resolveSiteFromHeaders: mocks.site }));
 vi.mock("@/lib/auth", () => ({ verifyCsrfRequest: mocks.csrf }));
 // One read answers session, account and authorization; the fixtures keep stating each link apart.
 vi.mock("@/db/site-request-actor", () => ({

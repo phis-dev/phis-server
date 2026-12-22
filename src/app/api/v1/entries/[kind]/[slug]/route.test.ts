@@ -13,7 +13,7 @@ const mocks = vi.hoisted(() => ({
 const readSiteAvailableLocales = vi.fn();
 vi.mock("@/db/sites", () => ({ readSiteAvailableLocales }));
 vi.mock("@/lib/api-v1-guard", () => ({ guardApiV1: () => null }));
-vi.mock("@/lib/site-context", () => ({ requireSiteFromRequest: mocks.site }));
+vi.mock("@/lib/site-context", () => ({ resolveSiteFromHeaders: mocks.site }));
 vi.mock("@/db/site-content-entries", () => ({
   isSiteContentEntryKind: (value: unknown) => value === "blog",
   readPublishedSiteContentEntry: (_kind: string, ...args: unknown[]) => mocks.read(...args),

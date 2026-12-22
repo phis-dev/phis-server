@@ -3,7 +3,7 @@ import type { Pool, PoolClient } from "pg";
 import { PhisPaymentFlag, type PhisPayment, type PhisPaymentProfileDraft, type PhisPaymentProfileFeatures, type PhisPaymentProfileSummary } from "@phis/contracts/payments";
 import { withPoolTransaction } from "../lib/db-transaction.ts";
 import { PHIS_PAYMENT_LEASE_SECONDS } from "../lib/constants/payments.ts";
-import { PHI_SITE_SERVER_ADDON_FLAG_REQUESTED_ENABLED } from "../lib/constants/server-addons.ts";
+import { phisAddonReadyOnSiteSql } from "../lib/constants/server-addons.ts";
 import { PhisPaymentError, requirePhisPaymentReference } from "../lib/payments/validation.ts";
 import type {
   PhisPaymentProfile, PhisPaymentReceipt, PhisPaymentScope, PhisStoredPayment, PhisStoredPaymentMethod,
@@ -291,7 +291,7 @@ export async function writePhisPayment(db: Db, payment: PhisStoredPayment, event
       FROM phis.payment_profiles p
       CROSS JOIN LATERAL jsonb_array_elements(p.draft->'observers') o
       JOIN phis.site_server_addons installed ON installed.site_id = p.site_id AND installed.addon_id = o->>'observerAddonId'
-        AND (installed.flags & ${PHI_SITE_SERVER_ADDON_FLAG_REQUESTED_ENABLED}) <> 0 AND installed.configuration_status = 'ready'
+        AND ${phisAddonReadyOnSiteSql("installed")}
       WHERE p.site_id = $1 AND p.key = $5 AND installed.addon_id <> $2
       ORDER BY installed.addon_id`,
       [payment.siteId, payment.consumerAddonId, payment.record.id, facts, payment.record.profileKey]);

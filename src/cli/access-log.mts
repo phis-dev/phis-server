@@ -9,8 +9,7 @@ import {
 } from "../db/access-log-grants.mts";
 import { describePhisAddonAccessLogAccess, isPhisAccessLogReader, readPhisAccessLogAsked, readPhisAccessLogGrantFields } from "../lib/addons/access-log-access.ts";
 import { phisAccessFieldBitsOf, phisAccessFieldsOf } from "../lib/constants/access-log.ts";
-
-type Flags = Map<string, string | boolean>;
+import type { FlagMap as Flags } from "./argv.mts";
 
 /**
  * `phis addon access-log`: the Site's grants of `access-log:v1` (SERVER_ADDONS.md, access-log:v1), the operator

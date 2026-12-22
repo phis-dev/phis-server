@@ -331,8 +331,8 @@ export async function listSites() {
   return rows.map(mapSiteListRow);
 }
 
-export async function createSite(input: {
-  key: string;
+/** The fields creating a Site and saving its settings share, normalized; refuses an incomplete or unusable set. */
+function readPhiSiteFields(input: {
   name: string;
   hostname: string;
   publicBaseUrl: string;
@@ -340,7 +340,6 @@ export async function createSite(input: {
   availableLocales: string[];
   supportEmail: string;
 }) {
-  const key = normalizePhiSiteKey(input.key);
   const name = input.name.trim();
   const hostname = normalizeHostname(input.hostname);
   const publicBaseUrl = input.publicBaseUrl.trim();
@@ -350,7 +349,7 @@ export async function createSite(input: {
   );
   const supportEmail = normalizePhiEmail(input.supportEmail);
 
-  if (!key || !name || !hostname || !publicBaseUrl || !defaultLocale || !supportEmail) {
+  if (!name || !hostname || !publicBaseUrl || !defaultLocale || !supportEmail) {
     throw new Error("Please complete all site fields.");
   }
 
@@ -364,6 +363,25 @@ export async function createSite(input: {
   if (!mailHost) {
     throw new Error("A valid hostname or public base URL is required.");
   }
+
+  return { name, hostname, publicBaseUrl, defaultLocale, availableLocales, supportEmail, mailHost };
+}
+
+export async function createSite(input: {
+  key: string;
+  name: string;
+  hostname: string;
+  publicBaseUrl: string;
+  defaultLocale: string;
+  availableLocales: string[];
+  supportEmail: string;
+}) {
+  const key = normalizePhiSiteKey(input.key);
+  if (!key) {
+    throw new Error("Please complete all site fields.");
+  }
+  const { name, hostname, publicBaseUrl, defaultLocale, availableLocales, supportEmail, mailHost } =
+    readPhiSiteFields(input);
 
   await withTransaction((client) => insertPhiSite(client, {
     key,
@@ -390,33 +408,11 @@ export async function updateSiteSettings(input: {
   supportEmail: string;
 }) {
   const siteId = input.id;
-  const name = input.name.trim();
-  const hostname = normalizeHostname(input.hostname);
-  const publicBaseUrl = input.publicBaseUrl.trim();
-  const { defaultLocale, availableLocales } = normalizeSiteLocaleCodes(
-    input.defaultLocale,
-    input.availableLocales,
-  );
-  const supportEmail = normalizePhiEmail(input.supportEmail);
-
   if (!Number.isInteger(siteId) || siteId <= 0) {
     throw new Error("A valid site id is required.");
   }
-
-  if (!name || !hostname || !publicBaseUrl || !defaultLocale || !supportEmail) {
-    throw new Error("Please complete all site fields.");
-  }
-
-  try {
-    new URL(publicBaseUrl);
-  } catch {
-    throw new Error("Please provide a valid public base URL.");
-  }
-
-  const mailHost = buildMailHost(hostname, publicBaseUrl);
-  if (!mailHost) {
-    throw new Error("A valid hostname or public base URL is required.");
-  }
+  const { name, hostname, publicBaseUrl, defaultLocale, availableLocales, supportEmail, mailHost } =
+    readPhiSiteFields(input);
 
   const pool = getPool();
   const existing = await pool.query<{

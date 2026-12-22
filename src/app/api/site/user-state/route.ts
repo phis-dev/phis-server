@@ -98,10 +98,8 @@ function measureNamespaceBytes(
 
 async function resolveActor(request: NextRequest) {
   const { context, error } = await requireSiteAuthenticatedApiContext(request);
-  if (error || !context?.site || !context.session) {
-    return {
-      error: error ?? NextResponse.json({ error: "Authentication required." }, { status: 401 }),
-    };
+  if (error) {
+    return { error };
   }
   return { site: context.site, session: context.session };
 }

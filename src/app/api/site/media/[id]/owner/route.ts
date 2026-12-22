@@ -7,7 +7,7 @@ import {
   requireMediaAssetContext,
 } from "@/lib/guards/site-media-api";
 import { logRuntimeEvent } from "@/lib/log";
-import { serializeMediaAssetForDetail } from "@/lib/media-response";
+import { nextMediaRouteFailure, serializeMediaAssetForDetail } from "@/lib/media-response";
 import { parseStrictPositiveInt } from "@/lib/helpers/request";
 
 export const dynamic = "force-dynamic";
@@ -122,16 +122,11 @@ export async function PUT(
 
     return NextResponse.json({ asset: serializeMediaAssetForDetail(updated) });
   } catch (error) {
-    logRuntimeEvent("error", "media.asset.owner_transfer_failed", {
-      message: error instanceof Error ? error.message : "Media asset owner transfer failed.",
+    return nextMediaRouteFailure(request, error, {
       siteKey,
-      method: request.method,
-      path: request.nextUrl.pathname,
-      error,
+      event: "media.asset.owner_transfer_failed",
+      code: "media_asset_owner_transfer_failed",
+      message: "Media asset owner transfer failed.",
     });
-    return NextResponse.json(
-      { error: "media_asset_owner_transfer_failed", message: "Media asset owner transfer failed." },
-      { status: 500 },
-    );
   }
 }

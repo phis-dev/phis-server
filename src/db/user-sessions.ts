@@ -221,12 +221,14 @@ export async function listUserSessionsForSite(userId: number, siteId: number, li
  * is shown (`GET /api/v1/auth/account/security`), each one something it can still sign out; the history
  * of past logins is not the account's to read (owner, 2026-11-26).
  */
-export async function listLiveUserSessionsForSite(userId: number, siteId: number, limit = 25) {
-  return selectUserSessionsForSite(userId, siteId, limit, true);
+/** All of them: a session the account cannot see is one it cannot end by itself. */
+export async function listLiveUserSessionsForSite(userId: number, siteId: number) {
+  return selectUserSessionsForSite(userId, siteId, null, true);
 }
 
-async function selectUserSessionsForSite(userId: number, siteId: number, limit: number, liveOnly: boolean) {
-  const normalizedLimit = Math.max(1, Math.min(100, Math.trunc(limit) || 25));
+async function selectUserSessionsForSite(userId: number, siteId: number, limit: number | null, liveOnly: boolean) {
+  // `LIMIT NULL` is no limit.
+  const normalizedLimit = limit === null ? null : Math.max(1, Math.min(100, Math.trunc(limit) || 25));
   const pool = getPool();
   const liveCondition = liveOnly
     ? `

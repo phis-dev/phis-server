@@ -1,11 +1,9 @@
 import { NextResponse } from "next/server";
 
-import { guardApiV1 } from "@/lib/api-v1-guard";
-import { requireSiteFromRequest } from "@/lib/site-context";
+import { requirePhisSiteRequest } from "@/lib/api-v1-site-request";
 import { notifyPhiPerson } from "@/lib/notifications/enqueue";
-import { getFormGuardSecret, getFormTimingWindow, getSiteMailConfig } from "@/lib/form-config";
-import { logFormAbuse } from "@/lib/form-abuse-log";
-import { verifyFormGuard } from "@/lib/form-guard";
+import { getSiteMailConfig } from "@/lib/form-config";
+import { checkPhisFormGuard } from "@/lib/form-guard-request";
 import { normalizeString } from "@/lib/helpers/request";
 import { checkFormSubmissionLimit } from "@/lib/form-submission-limit";
 import { tooManyAttemptsResponse } from "@/lib/site-auth/attempt-limit";
@@ -26,15 +24,8 @@ function sanitizeHeaderValue(value: string) {
 }
 
 export async function POST(request: Request) {
-  const guardError = await guardApiV1(request, { token: "site" });
-  if (guardError) {
-    return guardError;
-  }
-
-  const site = await requireSiteFromRequest(request);
-  if (!site) {
-    return NextResponse.json({ error: "Site not found." }, { status: 404 });
-  }
+  const { site, error } = await requirePhisSiteRequest(request);
+  if (error) return error;
 
   let payload: ContactPayload = {};
   try {
@@ -47,37 +38,10 @@ export async function POST(request: Request) {
   const email = normalizeString(payload.email);
   const subject = normalizeString(payload.subject);
   const message = normalizeString(payload.message);
-  const website = normalizeString(payload.website);
-  const issuedAt = normalizeString(payload.issuedAt);
-  const formToken = normalizeString(payload.formToken);
 
-  const guardResult = verifyFormGuard({
-    form: "@phis/ui/modules/public/forms/contact",
-    siteKey: site.key,
-    secret: await getFormGuardSecret(site.id),
-    honeypotValue: website,
-    issuedAt,
-    formToken,
-    ...getFormTimingWindow(),
-  });
-
-  if (!guardResult.ok) {
-    logFormAbuse(request, "@phis/ui/modules/public/forms/contact", guardResult.reason, {
-      ageMs: guardResult.ageMs ?? null,
-      field: guardResult.reason === "honeypot" ? "website" : null,
-      siteKey: site.key,
-    });
-
-    // Expiry is the one refusal a person causes: the form stood open too long. Answering it with the
-    // silent success a bot gets lost their message; the code lets the browser renew the token.
-    if (guardResult.reason === "expired") {
-      return NextResponse.json(
-        { error: "The form expired. Please reload the page and try again.", code: "form_expired" },
-        { status: 409 },
-      );
-    }
-
-    return NextResponse.json({ ok: true });
+  const refused = await checkPhisFormGuard(request, site, "@phis/ui/modules/public/forms/contact", payload);
+  if (refused) {
+    return refused;
   }
 
   if (!name || !email || !subject || !message) {

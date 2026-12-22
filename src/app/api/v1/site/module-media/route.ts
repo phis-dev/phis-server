@@ -1,10 +1,8 @@
-import { NextResponse } from "next/server";
 
+import { requirePhisSiteRequest } from "@/lib/api-v1-site-request";
 import { getPool } from "@/lib/db";
 import { listSiteModuleMediaFiles, listSiteModuleMediaFolders } from "@/db/site-module-media";
 import { createJsonResponse } from "@/lib/api-response";
-import { guardApiV1 } from "@/lib/api-v1-guard";
-import { requireSiteFromRequest } from "@/lib/site-context";
 import type { PhisModuleMediaSiteMapping } from "@/lib/module-media";
 
 export const dynamic = "force-dynamic";
@@ -18,10 +16,8 @@ export const dynamic = "force-dynamic";
  * the same way, `/api/v1/site/capabilities`: the Site's own key and the Site named by `x-phis-site-key`.
  */
 export async function GET(request: Request) {
-  const guardError = await guardApiV1(request, { token: "site" });
-  if (guardError) return guardError;
-  const site = await requireSiteFromRequest(request);
-  if (!site) return NextResponse.json({ error: "Site not found." }, { status: 404 });
+  const { site, error } = await requirePhisSiteRequest(request);
+  if (error) return error;
 
   const [files, folders] = await Promise.all([
     listSiteModuleMediaFiles(getPool(), site.id),

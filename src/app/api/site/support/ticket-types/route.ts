@@ -11,13 +11,13 @@ import {
   requireSiteMaintainerApiContext,
   requireSiteSupportApiContext,
 } from "@/lib/guards/site-admin-api";
-import { readRequestBody } from "@/lib/helpers/request";
+import { normalizeNullableInteger, readRequestBody } from "@/lib/helpers/request";
 import {
   readSupportAdministrationKey,
   readSupportAdministrationName,
   readSupportAllowanceInput,
-  readSupportInteger,
   refuseSupportAdministration,
+  refuseSupportIntegers,
 } from "@/lib/guards/site-support-administration";
 
 export const dynamic = "force-dynamic";
@@ -60,7 +60,7 @@ export async function PATCH(request: NextRequest) {
   const site = context.site;
 
   const body = await readRequestBody(request);
-  const requesterWindowDays = readSupportInteger(body.requesterWindowDays);
+  const requesterWindowDays = normalizeNullableInteger(body.requesterWindowDays);
   if (requesterWindowDays == null) {
     return NextResponse.json({ error: "requesterWindowDays is required." }, { status: 400 });
   }
@@ -92,6 +92,10 @@ export async function POST(request: NextRequest) {
   if (!key || !name) {
     return NextResponse.json({ error: "A ticket type needs a key and a name." }, { status: 400 });
   }
+  const refusal = refuseSupportIntegers(body, ["flags", "closePolicy", "requesterWindowDays", "sortOrder"]);
+  if (refusal) {
+    return refusal;
+  }
   const requesterAllowance = readSupportAllowanceInput(body.requesterAllowance);
   if (requesterAllowance === false) {
     return NextResponse.json(
@@ -105,11 +109,11 @@ export async function POST(request: NextRequest) {
       siteId: site.id,
       key,
       name,
-      flags: readSupportInteger(body.flags) ?? 0,
-      closePolicy: readSupportInteger(body.closePolicy) ?? 0,
-      requesterWindowDays: readSupportInteger(body.requesterWindowDays),
+      flags: normalizeNullableInteger(body.flags) ?? 0,
+      closePolicy: normalizeNullableInteger(body.closePolicy) ?? 0,
+      requesterWindowDays: normalizeNullableInteger(body.requesterWindowDays),
       requesterAllowance,
-      sortOrder: readSupportInteger(body.sortOrder) ?? 0,
+      sortOrder: normalizeNullableInteger(body.sortOrder) ?? 0,
     });
     return NextResponse.json({ id }, { status: 201 });
   } catch (cause) {

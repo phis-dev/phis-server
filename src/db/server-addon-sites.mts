@@ -1,6 +1,9 @@
 import type { Pool, PoolClient } from "pg";
 
-import { PHI_SITE_SERVER_ADDON_FLAG_REQUESTED_ENABLED } from "../lib/constants/server-addons.ts";
+import {
+  PHI_SITE_SERVER_ADDON_FLAG_REQUESTED_ENABLED,
+  phisAddonReadyOnSiteSql,
+} from "../lib/constants/server-addons.ts";
 
 /**
  * Whether an Add-on runs on one Site, and who says so.
@@ -78,10 +81,10 @@ export async function readPhisAddonEnabledSiteIds(db: Queryable, addonId: string
  */
 export async function readPhisAddonReadySiteIds(db: Queryable, addonId: string) {
   const { rows } = await db.query<{ site_id: number }>(
-    `SELECT site_id FROM phis.site_server_addons
-      WHERE addon_id = $1 AND (flags & $2) <> 0 AND configuration_status = 'ready'
+    `SELECT site_id FROM phis.site_server_addons installed
+      WHERE addon_id = $1 AND ${phisAddonReadyOnSiteSql("installed")}
       ORDER BY site_id`,
-    [addonId, PHI_SITE_SERVER_ADDON_FLAG_REQUESTED_ENABLED],
+    [addonId],
   );
   return rows.map((row) => row.site_id);
 }

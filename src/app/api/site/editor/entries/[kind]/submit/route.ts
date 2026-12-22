@@ -27,7 +27,7 @@ export async function POST(request: NextRequest, { params }: EntryRouteContext) 
   if (contentId === null || contentId <= 0 || versionId === null || versionId <= 0) {
     return NextResponse.json({ error: "contentId and versionId are required." }, { status: 400 });
   }
-  const outcome = await submitSiteContentEntry({ kind: entryKind.kind, siteId: context!.site!.id, contentId, versionId });
+  const outcome = await submitSiteContentEntry({ kind: entryKind.kind, siteId: context.site.id, contentId, versionId });
   if (outcome === "missing") {
     return NextResponse.json({ error: "Entry not found." }, { status: 404 });
   }
@@ -53,7 +53,7 @@ export async function DELETE(request: NextRequest, { params }: EntryRouteContext
   if (contentId <= 0) {
     return NextResponse.json({ error: "A valid contentId is required." }, { status: 400 });
   }
-  return (await withdrawSiteContentEntrySubmission({ kind: entryKind.kind, siteId: context!.site!.id, contentId }))
+  return (await withdrawSiteContentEntrySubmission({ kind: entryKind.kind, siteId: context.site.id, contentId }))
     ? NextResponse.json({ withdrawn: true })
     : NextResponse.json({ error: "Entry not found." }, { status: 404 });
 }

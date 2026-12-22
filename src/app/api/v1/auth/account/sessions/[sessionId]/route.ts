@@ -1,26 +1,15 @@
 import { NextRequest, NextResponse } from "next/server";
 
-import { getSessionFromRequest, revokeUserSessionForSite } from "@/db/user-sessions";
-import { verifyCsrfRequest } from "@/lib/auth";
-import { guardApiV1 } from "@/lib/api-v1-guard";
-import { requireSiteFromExplicitKeyRequest } from "@/lib/site-context";
+import { revokeUserSessionForSite } from "@/db/user-sessions";
+import { requirePhisAuthSession } from "@/lib/site-auth/auth-request";
 
 export const dynamic = "force-dynamic";
 
 type Context = { params: Promise<{ sessionId: string }> };
 
 export async function DELETE(request: NextRequest, context: Context) {
-  const guardError = await guardApiV1(request, { token: "site" });
-  if (guardError) return guardError;
-  const siteContext = await requireSiteFromExplicitKeyRequest(request);
-  if (siteContext.error || !siteContext.site) return siteContext.error;
-  if (!verifyCsrfRequest(request)) {
-    return NextResponse.json({ error: "Invalid CSRF token." }, { status: 403 });
-  }
-  const session = await getSessionFromRequest(request, siteContext.site.id);
-  if (!session) {
-    return NextResponse.json({ error: "Authentication required." }, { status: 401 });
-  }
+  const { session, error } = await requirePhisAuthSession(request);
+  if (error) return error;
   const targetSessionId = (await context.params).sessionId;
   if (targetSessionId === session.id) {
     return NextResponse.json(

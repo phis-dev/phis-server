@@ -15,6 +15,7 @@ import { withTransaction } from "@/lib/db";
 import { logRuntimeEvent } from "@/lib/log";
 import { drainPhiDiscardedMediaObjects } from "@/lib/media-asset-delete";
 import { collectMediaAssetDeleteReferences } from "@/lib/media-delete-guard";
+import { isPhiPgError } from "@/lib/helpers/pg-error";
 
 /**
  * `media-release:v1`: an Add-on gives up Assets of the Site's Media library (SERVER_ADDONS.md,
@@ -35,7 +36,7 @@ type Released = { outcome: PhisMediaReleaseOutcome; spaceId?: number; folderId?:
 
 /** A reference the count did not see -- a stale index row, say -- still refuses through its foreign key. */
 function isForeignKeyRefusal(error: unknown) {
-  return (error as { code?: unknown } | null)?.code === "23503";
+  return isPhiPgError(error, "23503");
 }
 
 async function releaseOne(siteId: number, assetId: number): Promise<Released> {

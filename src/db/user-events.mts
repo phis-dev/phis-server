@@ -2,7 +2,7 @@ import type { PoolClient } from "pg";
 
 import type { PhisUserField } from "@phis/contracts/users";
 
-import { PHI_SITE_SERVER_ADDON_FLAG_REQUESTED_ENABLED } from "../lib/constants/server-addons.ts";
+import { phisAddonReadyOnSiteSql } from "../lib/constants/server-addons.ts";
 import { newEntitlementSubjectReference } from "./entitlement-subject-reference.mts";
 
 type DbQueryable = Pick<PoolClient, "query">;
@@ -43,8 +43,7 @@ export async function enqueuePhisUserEvent(
          SELECT 1 FROM phis.site_server_addons installed
          WHERE installed.site_id = m.site_id
            AND installed.addon_id = ANY($3::text[])
-           AND (installed.flags & ${PHI_SITE_SERVER_ADDON_FLAG_REQUESTED_ENABLED}) <> 0
-           AND installed.configuration_status = 'ready'
+           AND ${phisAddonReadyOnSiteSql("installed")}
        )
      ORDER BY m.site_id`,
     [input.userId, input.siteIds, input.recipients],
@@ -71,8 +70,7 @@ export async function enqueuePhisUserEvent(
      JOIN phis.site_server_addons installed
        ON installed.site_id = s.site_id
       AND installed.addon_id = ANY($4::text[])
-      AND (installed.flags & ${PHI_SITE_SERVER_ADDON_FLAG_REQUESTED_ENABLED}) <> 0
-      AND installed.configuration_status = 'ready'
+      AND ${phisAddonReadyOnSiteSql("installed")}
      WHERE s.user_id = $1 AND s.site_id = ANY($2::smallint[])
      ORDER BY s.site_id, installed.addon_id`,
     [input.userId, siteIds, input.event, input.recipients, [...(input.fields ?? [])]],

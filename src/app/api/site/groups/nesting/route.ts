@@ -18,7 +18,10 @@ import {
   siteGroupAbilities,
   type SiteGroupApiContext,
 } from "@/lib/guards/site-group-api";
-import { parseStrictPositiveInt } from "@/lib/helpers/request";
+import {
+  parseStrictPositiveInt,
+  readTextOrNumber as readValue,
+} from "@/lib/helpers/request";
 import { logRuntimeEvent } from "@/lib/log";
 
 export const dynamic = "force-dynamic";
@@ -35,11 +38,6 @@ export const dynamic = "force-dynamic";
  */
 
 /** A Form control hands back a string even for a numeric choice. */
-function readValue(value: unknown) {
-  if (typeof value === "number") return String(value);
-  return typeof value === "string" ? value : null;
-}
-
 /** What `siteGroupAbilities` says about nesting into this group, for this actor. */
 function readNest(context: SiteGroupApiContext, group: { providerId: string; retiredAt: string | null }) {
   return siteGroupAbilities(context.authority, {
@@ -79,8 +77,8 @@ export async function GET(request: NextRequest) {
   if (!groupId) return NextResponse.json({ error: "invalid_group" }, { status: 400 });
   const guarded = await requireSiteGroupManagerApiContext(request, groupId);
   if (guarded.error) return guarded.error;
-  const context = guarded.context!;
-  const siteId = context.site!.id;
+  const context = guarded.context;
+  const siteId = context.site.id;
   const group = await getSiteGroupById(siteId, groupId);
   if (!group) return NextResponse.json({ error: "group_not_found" }, { status: 404 });
   const nest = readNest(context, group);
@@ -119,8 +117,8 @@ export async function PUT(request: NextRequest) {
   }
   const guarded = await requireSiteGroupManagerApiContext(request, groupId);
   if (guarded.error) return guarded.error;
-  const context = guarded.context!;
-  const siteId = context.site!.id;
+  const context = guarded.context;
+  const siteId = context.site.id;
   if (!context.authority.siteWide) {
     return NextResponse.json({
       error: "not_permitted",
@@ -142,12 +140,12 @@ export async function PUT(request: NextRequest) {
   try {
     const edge = await writePhiGroupEdge(getPool(), {
       siteId, groupId, memberGroupId, membershipFlags: level,
-      providerId: PHI_CORE_GROUP_PROVIDER_ID, createdByUserId: context.session!.userId, providers: readPhisInstalledProviders,
+      providerId: PHI_CORE_GROUP_PROVIDER_ID, createdByUserId: context.session.userId, providers: readPhisInstalledProviders,
     });
     schedulePhisGroupRuleAnnouncement(siteId);
     logRuntimeEvent("info", "site.groups.nested", {
-      siteKey: context.site!.key,
-      userId: context.session!.userId,
+      siteKey: context.site.key,
+      userId: context.session.userId,
       method: request.method,
       path: request.nextUrl.pathname,
       meta: { groupId, memberGroupId, level },
@@ -169,7 +167,7 @@ export async function DELETE(request: NextRequest) {
   if (!groupId || !memberGroupId) return NextResponse.json({ error: "invalid_nesting" }, { status: 400 });
   const guarded = await requireSiteGroupManagerApiContext(request, groupId);
   if (guarded.error) return guarded.error;
-  const context = guarded.context!;
+  const context = guarded.context;
   if (!context.authority.siteWide) {
     return NextResponse.json({
       error: "not_permitted",
@@ -177,13 +175,13 @@ export async function DELETE(request: NextRequest) {
     }, { status: 403 });
   }
   const removed = await removePhiGroupEdge(getPool(), {
-    siteId: context.site!.id, groupId, memberGroupId, providerId: PHI_CORE_GROUP_PROVIDER_ID, providers: readPhisInstalledProviders,
+    siteId: context.site.id, groupId, memberGroupId, providerId: PHI_CORE_GROUP_PROVIDER_ID, providers: readPhisInstalledProviders,
   });
   if (removed) {
-    schedulePhisGroupRuleAnnouncement(context.site!.id);
+    schedulePhisGroupRuleAnnouncement(context.site.id);
     logRuntimeEvent("info", "site.groups.unnested", {
-      siteKey: context.site!.key,
-      userId: context.session!.userId,
+      siteKey: context.site.key,
+      userId: context.session.userId,
       method: request.method,
       path: request.nextUrl.pathname,
       meta: { groupId, memberGroupId },

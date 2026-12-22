@@ -2,7 +2,7 @@ import type { Pool, PoolClient } from "pg";
 
 import { quotePhiIdentifier } from "@/lib/addons/schema-ddl";
 import { composePhisAddonAssetTableName } from "@/lib/addons/schema-name";
-import { PHI_SITE_SERVER_ADDON_FLAG_REQUESTED_ENABLED } from "@/lib/constants/server-addons";
+import { phisAddonReadyOnSiteSql } from "@/lib/constants/server-addons";
 
 /**
  * The rows that say which of an Add-on's files sits in which slot on which row.
@@ -84,8 +84,7 @@ async function enqueueAssetChanged(
      SELECT $1::smallint, installed.addon_id, 'asset.changed', 'asset', $3::jsonb
      FROM phis.site_server_addons installed
      WHERE installed.site_id = $1 AND installed.addon_id = $2
-       AND (installed.flags & ${PHI_SITE_SERVER_ADDON_FLAG_REQUESTED_ENABLED}) <> 0
-       AND installed.configuration_status = 'ready'`,
+       AND ${phisAddonReadyOnSiteSql("installed")}`,
     [input.siteId, input.addonId, JSON.stringify({ table: input.table, ownerId: input.ownerId, slot: input.slot })],
   );
 }

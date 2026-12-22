@@ -15,6 +15,7 @@ import { phiEffectiveCoreRoleFlagsSql, phiLadderStandingRowsSql, phiSiteStaffCan
 import { phiEffectiveOriginLevel, type PhiCountingLadder } from "@/lib/addons/ladders";
 import { PHI_NESTED_CONNECTION_KEY } from "@/db/site-group-nesting.mts";
 import { findPhisCustomerNumberHolders } from "@/db/customer-numbers.mts";
+import { phiLikePattern } from "@/lib/helpers/sql-like";
 
 /**
  * `staff`: holds at least one Core role, their own or a Team's (effective flags not 0); `customer`: holds
@@ -89,10 +90,6 @@ function normalizeSortOrder(value?: string): AdminUserSortOrder {
   return value?.trim().toLowerCase() === "descend" ? "descend" : "ascend";
 }
 
-function escapeLike(value: string) {
-  return value.replace(/[\\%_]/g, "\\$&");
-}
-
 function buildOrderBy(sortKey: string | undefined, sortOrder: AdminUserSortOrder, alias: string) {
   const direction = sortOrder === "descend" ? "DESC" : "ASC";
   switch (sortKey) {
@@ -151,7 +148,7 @@ export async function listAdminUsersForSite(siteId: number, options: ListAdminUs
     params.push(numbered);
     conditions.push(`ua.id = ANY($${params.length}::int[])`);
   } else if (search) {
-    const searchParam = `%${escapeLike(search)}%`;
+    const searchParam = phiLikePattern(search);
     params.push(searchParam);
     const index = params.length;
     conditions.push(
@@ -434,7 +431,7 @@ export async function searchSiteMembers(input: {
   const query = input.query.trim();
   const holders = query ? await findPhisCustomerNumberHolders(getPool(), input.siteId, query) : [];
   const numbered = holders.length > 0 ? holders : null;
-  const pattern = `%${query.replace(/[%_\\]/gu, (match) => `\\${match}`)}%`;
+  const pattern = phiLikePattern(query);
   const digits = numbered === null ? phisPhoneQueryDigits(query) : null;
   const roleFlags = input.roleFlags ? input.roleFlags | PhiBaseRole.Admin : 0;
   const { rows } = await getPool().query<{ id: number; display_name: string | null }>(
@@ -480,7 +477,7 @@ export async function searchSiteGroupMemberCandidates(input: {
 }) {
   const query = input.query.trim();
   const limit = Math.min(Math.max(input.limit ?? 20, 1), 50);
-  const pattern = `%${query.replace(/[%_\\]/gu, (match) => `\\${match}`)}%`;
+  const pattern = phiLikePattern(query);
   const scope = input.scope ?? "all";
   const { rows } = await getPool().query<{
     id: number; display_name: string | null; company_name: string | null; member: boolean;

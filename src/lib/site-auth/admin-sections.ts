@@ -29,11 +29,8 @@ export async function requireAuthAdminSectionReadContext(
   request: NextRequest,
 ): Promise<{ context: AuthAdminSectionContext | null; error: NextResponse | null }> {
   const { context, error } = await requireSiteAdminOnlyApiContext(request);
-  if (error || !context?.site || !context.session) {
-    return {
-      context: null,
-      error: error ?? NextResponse.json({ error: "Authentication required." }, { status: 401 }),
-    };
+  if (error) {
+    return { context: null, error };
   }
   return {
     context: {

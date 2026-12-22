@@ -40,11 +40,11 @@ async function readPublisherRoute(request: NextRequest, params: EntryRouteContex
   if (error) {
     return { error };
   }
-  const site = context?.site;
+  const site = context.site;
   if (!site) {
     return { error: NextResponse.json({ error: "Authentication required." }, { status: 401 }) };
   }
-  return { kind: entryKind.kind, site, userId: context.session?.userId ?? null };
+  return { kind: entryKind.kind, site, userId: context.session.userId ?? null };
 }
 
 export async function GET(request: NextRequest, { params }: EntryRouteContext) {

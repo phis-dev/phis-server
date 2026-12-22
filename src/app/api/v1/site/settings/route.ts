@@ -3,8 +3,7 @@ import { NextResponse } from "next/server";
 import { getSiteRuntimeConfig } from "@/db/sites";
 import { getSiteConfigBySiteId } from "@/db/site-config";
 import { createJsonResponse } from "@/lib/api-response";
-import { guardApiV1 } from "@/lib/api-v1-guard";
-import { requireSiteFromRequest } from "@/lib/site-context";
+import { requirePhisSiteRequest } from "@/lib/api-v1-site-request";
 
 export const dynamic = "force-dynamic";
 
@@ -14,15 +13,8 @@ export const dynamic = "force-dynamic";
  * session-guarded /api/site/admin/settings route; this endpoint is internal-token read-only.
  */
 export async function GET(request: Request) {
-  const guardError = await guardApiV1(request, { token: "site" });
-  if (guardError) {
-    return guardError;
-  }
-
-  const site = await requireSiteFromRequest(request);
-  if (!site) {
-    return NextResponse.json({ error: "Site not found." }, { status: 404 });
-  }
+  const { site, error } = await requirePhisSiteRequest(request);
+  if (error) return error;
 
   const [runtime, config] = await Promise.all([
     getSiteRuntimeConfig(site.id),

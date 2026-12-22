@@ -2,26 +2,19 @@ import { NextRequest, NextResponse } from "next/server";
 
 import { consumeRecoveryCode, verifyConfirmedTotpFactor } from "@/db/user-auth-factors";
 import { getSessionFromRequest } from "@/db/user-sessions";
-import { verifyCsrfRequest } from "@/lib/auth";
-import { guardApiV1 } from "@/lib/api-v1-guard";
 import { checkSecondFactorAttemptLimit, tooManyAttemptsResponse } from "@/lib/site-auth/attempt-limit";
 import { isSecondFactorMethodEnabled } from "@/lib/site-auth/assurance";
+import { requirePhisAuthRequest } from "@/lib/site-auth/auth-request";
 import { PHI_AUTH_SESSION_STATES, TOTP_METHOD_DISABLED_RESPONSE } from "@/lib/site-auth/contracts";
 import { createCompletedAuthWorkflowResponse } from "@/lib/site-auth/workflow";
-import { requireSiteFromExplicitKeyRequest } from "@/lib/site-context";
 import { toPhiRecord } from "@/lib/helpers/record";
 
 export const dynamic = "force-dynamic";
 
 export async function POST(request: NextRequest) {
-  const guardError = await guardApiV1(request, { token: "site" });
-  if (guardError) return guardError;
-  const siteContext = await requireSiteFromExplicitKeyRequest(request);
-  if (siteContext.error || !siteContext.site) return siteContext.error;
-  if (!verifyCsrfRequest(request)) {
-    return NextResponse.json({ error: "Invalid CSRF token." }, { status: 403 });
-  }
-  const session = await getSessionFromRequest(request, siteContext.site.id, {
+  const { site, error } = await requirePhisAuthRequest(request);
+  if (error) return error;
+  const session = await getSessionFromRequest(request, site.id, {
     allowIncomplete: true,
     allowPasswordChangeRequired: true,
   });

@@ -7,13 +7,12 @@ import {
   readRequestIp,
   readRequestUserAgent,
   resolveSignedInLocale,
-  verifyCsrfRequest,
 } from "@/lib/auth";
-import { guardApiV1 } from "@/lib/api-v1-guard";
 import { toPhiRecord } from "@/lib/helpers/record";
 import { logRuntimeEvent } from "@/lib/log";
 import { beginSiteAuthenticationSession } from "@/lib/site-auth/assurance";
 import { checkAuthAddressLimit, tooManyAttemptsResponse } from "@/lib/site-auth/attempt-limit";
+import { requirePhisAuthRequest } from "@/lib/site-auth/auth-request";
 import { PHI_AUTH_SESSION_STATES } from "@/lib/site-auth/contracts";
 import {
   PASSKEY_METHOD_DISABLED_RESPONSE,
@@ -24,7 +23,6 @@ import {
 import { verifyPasskeyAuthentication } from "@/lib/site-auth/passkeys";
 import { setSignInCookies } from "@/lib/site-auth/sign-in-cookies";
 import { readAuthWorkflowStateName } from "@/lib/site-auth/workflow";
-import { requireSiteFromExplicitKeyRequest } from "@/lib/site-context";
 import { isUserAccountEnabled } from "@/lib/user-flags";
 import { resolvePhiUserArea } from "@/lib/user-area";
 
@@ -40,14 +38,8 @@ export const dynamic = "force-dynamic";
  * `too_many_attempts` (429, `Retry-After`) past 10 attempts a minute from one client address.
  */
 export async function POST(request: NextRequest) {
-  const guardError = await guardApiV1(request, { token: "site" });
-  if (guardError) return guardError;
-  const siteContext = await requireSiteFromExplicitKeyRequest(request);
-  if (siteContext.error || !siteContext.site) return siteContext.error;
-  const site = siteContext.site;
-  if (!verifyCsrfRequest(request)) {
-    return NextResponse.json({ error: "Invalid CSRF token." }, { status: 403 });
-  }
+  const { site, error } = await requirePhisAuthRequest(request);
+  if (error) return error;
   // Per client address, not per Site: nobody is known yet, and a Site-wide key would lock out everyone.
   const retryAfter = await checkAuthAddressLimit(request, "passkey-login-verify");
   if (retryAfter !== null) {

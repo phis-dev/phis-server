@@ -5,7 +5,7 @@ import { logRuntimeEvent, normalizeLogThrowable } from "@/lib/log";
 import { PhisMediaImportQuery } from "@/lib/media-import";
 import { PhiMediaUploadAbort, watchPhiMediaUploadBody } from "@/lib/media-upload-stream";
 import { importSiteMediaFile } from "@/lib/site-media-import";
-import { requireSiteFromRequest } from "@/lib/site-context";
+import { resolveSiteFromHeaders } from "@/lib/site-context";
 
 export const dynamic = "force-dynamic";
 
@@ -26,7 +26,7 @@ export const dynamic = "force-dynamic";
 export async function POST(request: Request) {
   const guardError = await guardApiV1(request, { token: "operator" });
   if (guardError) return guardError;
-  const site = await requireSiteFromRequest(request);
+  const site = await resolveSiteFromHeaders(request.headers);
   if (!site) return NextResponse.json({ error: "site_not_found" }, { status: 404 });
 
   const query = new URL(request.url).searchParams;

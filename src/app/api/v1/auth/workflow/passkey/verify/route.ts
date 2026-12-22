@@ -1,12 +1,11 @@
 import { NextRequest, NextResponse } from "next/server";
 
 import { getSessionFromRequest } from "@/db/user-sessions";
-import { verifyCsrfRequest } from "@/lib/auth";
-import { guardApiV1 } from "@/lib/api-v1-guard";
 import { toPhiRecord } from "@/lib/helpers/record";
 import { logRuntimeEvent } from "@/lib/log";
 import { resolveWorkflowMethodKeys } from "@/lib/site-auth/assurance";
 import { checkSecondFactorAttemptLimit, tooManyAttemptsResponse } from "@/lib/site-auth/attempt-limit";
+import { requirePhisAuthRequest } from "@/lib/site-auth/auth-request";
 import { PHI_AUTH_SESSION_STATES } from "@/lib/site-auth/contracts";
 import {
   PASSKEY_METHOD_DISABLED_RESPONSE,
@@ -15,7 +14,6 @@ import {
 } from "@/lib/site-auth/passkey-responses";
 import { verifyPasskeyAuthentication } from "@/lib/site-auth/passkeys";
 import { createCompletedAuthWorkflowResponse } from "@/lib/site-auth/workflow";
-import { requireSiteFromExplicitKeyRequest } from "@/lib/site-context";
 
 export const dynamic = "force-dynamic";
 
@@ -26,14 +24,9 @@ export const dynamic = "force-dynamic";
  * `relying_party_changed`, `verification_failed`).
  */
 export async function POST(request: NextRequest) {
-  const guardError = await guardApiV1(request, { token: "site" });
-  if (guardError) return guardError;
-  const siteContext = await requireSiteFromExplicitKeyRequest(request);
-  if (siteContext.error || !siteContext.site) return siteContext.error;
-  if (!verifyCsrfRequest(request)) {
-    return NextResponse.json({ error: "Invalid CSRF token." }, { status: 403 });
-  }
-  const session = await getSessionFromRequest(request, siteContext.site.id, {
+  const { site, error } = await requirePhisAuthRequest(request);
+  if (error) return error;
+  const session = await getSessionFromRequest(request, site.id, {
     allowIncomplete: true,
     allowPasswordChangeRequired: true,
   });
@@ -51,7 +44,7 @@ export async function POST(request: NextRequest) {
   const body = toPhiRecord(await request.json().catch(() => null));
   try {
     await verifyPasskeyAuthentication({
-      site: siteContext.site,
+      site,
       ceremony: "second-factor",
       response: body.response,
       session,
@@ -60,7 +53,7 @@ export async function POST(request: NextRequest) {
     if (!(error instanceof PasskeyError)) throw error;
     logRuntimeEvent("warn", "auth.passkey.second_factor_failed", {
       message: "Passkey second factor refused.",
-      siteKey: siteContext.site.key,
+      siteKey: site.key,
       userId: session.userId,
       method: request.method,
       path: request.nextUrl.pathname,

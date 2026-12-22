@@ -43,7 +43,7 @@ import { resolveRequestLocale, resolveSiteLocale } from "@/lib/locale";
 import { getOperatorSessionFromRequest } from "@/lib/operator-auth";
 import { checkRateLimit, getClientIp } from "@/lib/rate-limit";
 import { readPhisAddonClient, withoutPhisClientHeaders } from "@/lib/addons/client-context";
-import { requireSiteFromRequest } from "@/lib/site-context";
+import { resolveSiteFromHeaders } from "@/lib/site-context";
 
 const DEFAULT_API_BODY_LIMIT_BYTES = 1024 * 1024;
 const DEFAULT_API_TIMEOUT_MS = 15_000;
@@ -167,7 +167,7 @@ async function resolveApiIdentity(
         actor: null,
       };
     }
-    const site = descriptor.siteScoped ? await requireSiteFromRequest(request) : null;
+    const site = descriptor.siteScoped ? await resolveSiteFromHeaders(request.headers) : null;
     if (descriptor.siteScoped && !site) {
       return { error: notFound(), site: null, actor: null };
     }
@@ -182,7 +182,7 @@ async function resolveApiIdentity(
   if (guardError) {
     return { error: guardError, site: null, actor: null };
   }
-  const site = descriptor.siteScoped ? await requireSiteFromRequest(request) : null;
+  const site = descriptor.siteScoped ? await resolveSiteFromHeaders(request.headers) : null;
   if (descriptor.siteScoped && !site) {
     return { error: notFound(), site: null, actor: null };
   }
@@ -463,7 +463,7 @@ async function resolveHookIdentity(
   if (!descriptor.siteScoped) {
     return { error: null, site: null, actor: null };
   }
-  const site = await requireSiteFromRequest(request);
+  const site = await resolveSiteFromHeaders(request.headers);
   if (!site) {
     return { error: notFound(), site: null, actor: null };
   }

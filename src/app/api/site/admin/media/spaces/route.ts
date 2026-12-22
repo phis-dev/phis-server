@@ -20,7 +20,7 @@ const MAX_PAGE_SIZE = 100;
 export async function GET(request: NextRequest) {
   const { context, error } = await requireSiteMaintainerApiContext(request);
   if (error) return error;
-  const site = context!.site!;
+  const site = context.site!;
   const params = request.nextUrl.searchParams;
   const kind = params.get("kind");
   if (kind !== "user" && kind !== "group") {

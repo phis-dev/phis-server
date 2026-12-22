@@ -11,8 +11,7 @@ import {
 } from "../db/users-grants.mts";
 import { isPhisUserField, phisUserFieldBitsOf, phisUserFieldsOf } from "../lib/constants/users.ts";
 import { describePhisAddonUsersAccess, isPhisUsersReader, readPhisUsersGrantFields } from "../lib/addons/users-access.ts";
-
-type Flags = Map<string, string | boolean>;
+import type { FlagMap as Flags } from "./argv.mts";
 
 /**
  * `phis addon users`: the Site's background grants of `users:v1` (SERVER_ADDONS.md, users:v1), the

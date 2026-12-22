@@ -4,7 +4,7 @@ import { guardApiV1 } from "@/lib/api-v1-guard";
 import { logRuntimeEvent } from "@/lib/log";
 import { readPhisMediaImportFolderRequest } from "@/lib/media-import";
 import { ensureSiteMediaImportFolder } from "@/lib/site-media-import";
-import { requireSiteFromRequest } from "@/lib/site-context";
+import { resolveSiteFromHeaders } from "@/lib/site-context";
 
 export const dynamic = "force-dynamic";
 
@@ -20,7 +20,7 @@ export const dynamic = "force-dynamic";
 export async function POST(request: Request) {
   const guardError = await guardApiV1(request, { token: "operator" });
   if (guardError) return guardError;
-  const site = await requireSiteFromRequest(request);
+  const site = await resolveSiteFromHeaders(request.headers);
   if (!site) return NextResponse.json({ error: "site_not_found" }, { status: 404 });
 
   const folder = readPhisMediaImportFolderRequest(await request.json().catch(() => null));

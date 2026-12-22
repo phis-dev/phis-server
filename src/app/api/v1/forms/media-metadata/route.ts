@@ -38,12 +38,6 @@ export async function POST(request: NextRequest) {
   if (error) {
     return error;
   }
-  if (!context?.site) {
-    return NextResponse.json(
-      { ok: false, error: "Site Builder context is unavailable." },
-      { status: 500 },
-    );
-  }
   const site = context.site;
 
   const body = await readJsonObjectBody(request);
@@ -101,7 +95,7 @@ export async function POST(request: NextRequest) {
         ? updateError.message
         : "Media asset Form update failed.",
       siteKey: site.key,
-      userId: context.session?.userId ?? null,
+      userId: context.session.userId ?? null,
       method: request.method,
       path: request.nextUrl.pathname,
       error: updateError,

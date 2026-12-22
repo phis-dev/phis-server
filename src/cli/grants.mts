@@ -29,8 +29,7 @@ import { PHI_CORE_LADDER_LEVELS, PHI_CORE_LADDERS, holdsPhiLadderRequiredRole } 
 import { validatePhisAddonManifest } from "../lib/addons/manifest.ts";
 import { readAddonDesiredStateForChange } from "./addons.mts";
 import { withPoolTransaction } from "../lib/db-transaction.ts";
-
-type FlagMap = Map<string, string | boolean>;
+import { type FlagMap, readNonEmptyFlag as flag } from "./argv.mts";
 
 /**
  * `phis grant`: levels, duties and Team grants from the command line -- the operator's way to appoint the
@@ -50,11 +49,6 @@ export const PHIS_GRANT_USAGE = `Use:
                     [--remove-ladder <@scope/name>]`;
 
 const LEVELS: Readonly<Record<string, number>> = { member: 1, author: 3, editor: 7, manager: 15 };
-
-function flag(flags: FlagMap, name: string) {
-  const value = flags.get(name);
-  return typeof value === "string" && value.trim() ? value.trim() : undefined;
-}
 
 function required(flags: FlagMap, name: string) {
   const value = flag(flags, name);

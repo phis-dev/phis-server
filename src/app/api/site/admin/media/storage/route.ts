@@ -30,7 +30,7 @@ export const dynamic = "force-dynamic";
 export async function GET(request: NextRequest) {
   const { context, error } = await requireSiteMaintainerApiContext(request);
   if (error) return error;
-  return NextResponse.json({ storage: await readSiteMediaStorageSettings(context!.site!.id) });
+  return NextResponse.json({ storage: await readSiteMediaStorageSettings(context.site.id) });
 }
 
 /**
@@ -62,7 +62,7 @@ function readIds(value: unknown, field: string, issues: string[]) {
 export async function PATCH(request: NextRequest) {
   const { context, error } = await requireSiteMaintainerApiContext(request);
   if (error) return error;
-  const site = context!.site!;
+  const site = context.site!;
   const parsed = await requireJsonObjectBody(request, "Invalid Media storage settings payload.");
   if (!parsed.ok) return parsed.response;
   const { body } = parsed;
@@ -125,7 +125,7 @@ export async function PATCH(request: NextRequest) {
   const storage = await updateSiteMediaStorageSettings(site.id, update);
   logRuntimeEvent("info", "admin.media.storage.updated", {
     siteKey: site.key,
-    userId: context!.session!.userId,
+    userId: context.session.userId,
     method: request.method,
     path: request.nextUrl.pathname,
     meta: {

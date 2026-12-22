@@ -8,6 +8,7 @@ import {
   PhisCdnUploadStatusCode,
   type PhisCdnFileRow,
 } from "../lib/cdn-core.ts";
+import { phiLikePattern } from "../lib/helpers/sql-like.ts";
 
 /*
  * The CDN tables -- `phis.site_cdns`, `phis.site_cdn_files` with `phis.site_cdn_file_origins`, and
@@ -252,10 +253,6 @@ export type SiteCdnAdminListQuery = {
   pageSize: number;
 };
 
-function escapeLike(value: string) {
-  return value.replace(/[\\%_]/gu, (match) => `\\${match}`);
-}
-
 /** One page of the CDN page's listing and the number of files that match, in one statement. */
 export async function listSiteCdnFilesForAdmin(
   db: Queryable,
@@ -286,7 +283,7 @@ export async function listSiteCdnFilesForAdmin(
     [
       siteId,
       query.name,
-      query.q ? `%${escapeLike(query.q)}%` : null,
+      query.q ? phiLikePattern(query.q) : null,
       query.pageSize,
       (query.page - 1) * query.pageSize,
     ],

@@ -18,9 +18,9 @@ import {
   requireSiteReviewApiContext,
 } from "@/lib/guards/site-admin-api";
 import {
+  readSiteCmsPublishRevision,
   readSiteCmsRequestJson,
   readSiteCmsRequestSearchParam,
-  readSiteCmsRevisionId,
 } from "@/lib/helpers/site-cms-route";
 import {
   logSiteCmsKeyedAuditEvent,
@@ -152,9 +152,10 @@ export async function handleSiteCmsThemePublish(request: NextRequest) {
   const payload = (await readSiteCmsRequestJson(request)) as { key?: unknown; revisionId?: unknown } | null;
   const key = readSiteCmsRequestSearchParam(request, "key") ??
     (typeof payload?.key === "string" ? payload.key : null);
-  const revisionId =
-    readSiteCmsRevisionId(readSiteCmsRequestSearchParam(request, "revisionId")) ??
-    readSiteCmsRevisionId(payload?.revisionId);
+  const { revisionId, invalid } = readSiteCmsPublishRevision(request, payload);
+  if (invalid) {
+    return invalid;
+  }
 
   const log = { key, meta: { revisionId } };
   return runSiteCmsKeyedRouteAction(request, context!, ROUTE, "publish", log, async () => {

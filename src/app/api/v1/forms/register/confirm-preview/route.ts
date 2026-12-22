@@ -7,9 +7,8 @@ import {
   REGISTRATION_INTENT_STATUS_PENDING,
   REGISTRATION_INTENT_STATUS_VERIFIED,
 } from "@/db/registration-intents";
-import { guardApiV1 } from "@/lib/api-v1-guard";
+import { requirePhisSiteRequest } from "@/lib/api-v1-site-request";
 import { hasExpiryPassed } from "@/lib/helpers/expiry";
-import { requireSiteFromRequest } from "@/lib/site-context";
 
 function normalize(value: string | null) {
   return value?.trim() ?? "";
@@ -20,15 +19,8 @@ function buildFullName(firstName: string | null | undefined, lastName: string | 
 }
 
 export async function GET(request: Request) {
-  const guardError = await guardApiV1(request, { token: "site" });
-  if (guardError) {
-    return guardError;
-  }
-
-  const site = await requireSiteFromRequest(request);
-  if (!site) {
-    return NextResponse.json({ error: "Site not found." }, { status: 404 });
-  }
+  const { site, error } = await requirePhisSiteRequest(request);
+  if (error) return error;
 
   const url = new URL(request.url);
   const token = normalize(url.searchParams.get("token"));

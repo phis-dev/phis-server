@@ -132,7 +132,7 @@ beforeEach(() => {
 describe("canonical Auth endpoints", () => {
   it("returns the site-specific public manifest without bypassing the Site key guard", async () => {
     mocks.manifest.mockResolvedValue({ siteId: 7, methods: [{ key: "password" }] });
-    const request = new Request("https://server.test/api/v1/auth/manifest?site=example");
+    const request = new NextRequest("https://server.test/api/v1/auth/manifest?site=example");
     const response = await getManifest(request);
 
     expect(response.status).toBe(200);

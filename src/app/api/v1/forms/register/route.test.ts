@@ -14,7 +14,7 @@ const mocks = vi.hoisted(() => ({
 
 vi.mock("@/lib/api-v1-guard", () => ({ guardApiV1: () => null }));
 vi.mock("@/lib/site-context", () => ({
-  requireSiteFromRequest: async () => ({ id: 7, key: "site", defaultLocale: "en" }),
+  resolveSiteFromHeaders: async () => ({ id: 7, key: "site", defaultLocale: "en" }),
 }));
 vi.mock("@/lib/form-config", () => ({
   getFormGuardSecret: async () => "secret",

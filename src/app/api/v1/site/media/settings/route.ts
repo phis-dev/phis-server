@@ -1,11 +1,9 @@
-import { NextResponse } from "next/server";
 
 import { ensureSiteMediaConfig, listAddonMediaSpaces } from "@/db/media-spaces";
 import { readSiteMediaStorageSettings } from "@/db/media-storage-settings";
+import { requirePhisSiteRequest } from "@/lib/api-v1-site-request";
 import { PhiSiteMediaFlags } from "@/lib/constants/media";
 import { createJsonResponse } from "@/lib/api-response";
-import { guardApiV1 } from "@/lib/api-v1-guard";
-import { requireSiteFromRequest } from "@/lib/site-context";
 
 export const dynamic = "force-dynamic";
 
@@ -15,15 +13,8 @@ export const dynamic = "force-dynamic";
  * /api/site/admin/media route; this endpoint is internal-token read-only.
  */
 export async function GET(request: Request) {
-  const guardError = await guardApiV1(request, { token: "site" });
-  if (guardError) {
-    return guardError;
-  }
-
-  const site = await requireSiteFromRequest(request);
-  if (!site) {
-    return NextResponse.json({ error: "Site not found." }, { status: 404 });
-  }
+  const { site, error } = await requirePhisSiteRequest(request);
+  if (error) return error;
 
   const config = await ensureSiteMediaConfig(site.id);
   /*

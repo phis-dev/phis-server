@@ -138,7 +138,7 @@ export async function handleSiteEditorContentRead(request: NextRequest) {
     );
   }
   return NextResponse.json({
-    contents: await readSiteWidgetContentStates(context!.site!.id, instanceIds, "current", null),
+    contents: await readSiteWidgetContentStates(context.site.id, instanceIds, "current", null),
   });
 }
 
@@ -149,7 +149,7 @@ export async function handleSiteEditorContentRead(request: NextRequest) {
 export async function handleSiteEditorContentWrite(request: NextRequest) {
   const { context, error } = await requireSiteReviewApiContext(request);
   if (error) return error;
-  const site = context!.site!;
+  const site = context.site!;
   const body = await readRequestBody(request);
 
   const instanceId = normalizeString(body.instanceId);
@@ -196,7 +196,7 @@ export async function handleSiteEditorContentWrite(request: NextRequest) {
       referenceAreaId: resolvePhisCmsAreaMask(area),
       asset,
       place: readSiteWidgetContentPlace(body.place, area),
-      createdByUserId: context!.session?.userId ?? null,
+      createdByUserId: context.session.userId ?? null,
     });
     return NextResponse.json(result);
   } catch (writeError) {
@@ -255,7 +255,7 @@ function toOutcomeResponse(outcome: SiteWidgetContentPublishOutcome) {
 export async function handleSiteEditorContentSubmit(request: NextRequest) {
   const { context, error } = await requireSiteReviewApiContext(request);
   if (error) return error;
-  const site = context!.site!;
+  const site = context.site!;
   if (request.method === "DELETE") {
     const contentId = parseStrictPositiveInt(new URL(request.url).searchParams.get("contentId")) ?? 0;
     if (contentId <= 0) {
@@ -276,8 +276,8 @@ export async function handleSiteEditorContentSubmit(request: NextRequest) {
 export async function handleSiteEditorContentPublish(request: NextRequest) {
   const { context, error } = await requireSitePublisherApiContext(request);
   if (error) return error;
-  const site = context!.site!;
-  const userId = context!.session?.userId ?? null;
+  const site = context.site!;
+  const userId = context.session.userId ?? null;
   if (request.method === "DELETE") {
     const contentId = parseStrictPositiveInt(new URL(request.url).searchParams.get("contentId")) ?? 0;
     if (contentId <= 0) {

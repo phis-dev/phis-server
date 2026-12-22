@@ -6,7 +6,7 @@ vi.mock("@/lib/addons/installed", () => ({ getPhisAddonInstalledManifest: mocks.
 vi.mock("@/db/billing.mts", () => ({ readPhisBillingDocumentNumbers: vi.fn(), readPhisBillingSubjectNames: mocks.names }));
 vi.mock("@/lib/db", () => ({ getPool: vi.fn() }));
 
-import { phisBillingPayPath, phisBillingWithRecorderNames } from "./routes.ts";
+import { phisBillingPayPath, phisBillingWithRecorderNames, readPhisBillingYearParam } from "./routes.ts";
 
 /**
  * "Pay online" on the person's Billing page (`content.payment.payRoute`): Core links the issuer's route with
@@ -58,5 +58,13 @@ describe("the names of the people who recorded", () => {
     expect(named[0]!.settlements.map(entry => entry.recordedByName)).toEqual(["Ada Lovelace", null, null]);
     expect(named[0]).toMatchObject({ id: "1", writtenOff: null });
     expect(named[1]!.writtenOff).toEqual({ at: "2026-06-02T00:00:00.000Z", reason: "Insolvent", recordedBy: "subject-a", recordedByName: "Ada Lovelace" });
+  });
+});
+
+describe("the year a person filters by", () => {
+  it("begins and ends at midnight in the Site's time zone", () => {
+    expect(readPhisBillingYearParam("2026", "Europe/Zurich")).toEqual({ from: "2025-12-31T23:00:00.000Z", to: "2026-12-31T23:00:00.000Z" });
+    expect(readPhisBillingYearParam("2026", "UTC")).toEqual({ from: "2026-01-01T00:00:00.000Z", to: "2027-01-01T00:00:00.000Z" });
+    expect(readPhisBillingYearParam(null, "UTC")).toBeNull();
   });
 });

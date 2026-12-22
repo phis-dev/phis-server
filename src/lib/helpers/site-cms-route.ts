@@ -1,6 +1,6 @@
 import "server-only";
 
-import type { NextRequest } from "next/server";
+import { NextResponse, type NextRequest } from "next/server";
 
 export async function readSiteCmsRequestJson(request: NextRequest) {
   try {
@@ -57,4 +57,22 @@ export function readSiteCmsRevisionIds(value: unknown) {
   }
 
   return [];
+}
+
+/**
+ * The revision a publish names, in the query or the body. Naming none publishes the open Working Draft, so
+ * a value that is no revision id is refused rather than read as none.
+ */
+export function readSiteCmsPublishRevision(
+  request: NextRequest,
+  payload: { revisionId?: unknown } | null,
+): { revisionId: number | null; invalid: null } | { revisionId: null; invalid: NextResponse } {
+  const value = readSiteCmsRequestSearchParam(request, "revisionId") ?? payload?.revisionId ?? null;
+  if (value === null || (typeof value === "string" && !value.trim())) {
+    return { revisionId: null, invalid: null };
+  }
+  const revisionId = readSiteCmsRevisionId(value);
+  return revisionId === null
+    ? { revisionId: null, invalid: NextResponse.json({ error: "Invalid revisionId." }, { status: 400 }) }
+    : { revisionId, invalid: null };
 }

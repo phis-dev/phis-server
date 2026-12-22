@@ -5,18 +5,18 @@ import { getMediaAssetBySiteAndId } from "@/db/media";
 import { ensureImageAssetVariant } from "@/lib/image-variants";
 import { canDeliverMediaAsset, mediaDeliveryCacheControl, mediaDeliverySafetyHeaders } from "@/lib/media-delivery";
 import { PhisMediaStorageRefusedError } from "@/lib/media-storage-route";
-import { requireSiteFromRequest } from "@/lib/site-context";
-import { parseStrictPositiveInt } from "@/lib/helpers/request";
+import { resolveSiteFromHeaders } from "@/lib/site-context";
+import { normalizeNonNegativeInteger, parseStrictPositiveInt } from "@/lib/helpers/request";
 
 async function deliver(
   request: NextRequest,
   rawId: string,
   rawVariantKey: string,
 ) {
-  const site = await requireSiteFromRequest(request);
+  const site = await resolveSiteFromHeaders(request.headers);
   const id = parseStrictPositiveInt(rawId) ?? 0;
-  const variantKey = Number.parseInt(rawVariantKey, 10);
-  if (!site || !Number.isSafeInteger(id) || id <= 0 || !Number.isSafeInteger(variantKey) || variantKey < 0) {
+  const variantKey = normalizeNonNegativeInteger(rawVariantKey);
+  if (!site || id <= 0 || variantKey === null) {
     return new NextResponse(null, { status: 404 });
   }
   const asset = await getMediaAssetBySiteAndId(site.id, id);

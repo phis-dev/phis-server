@@ -1,6 +1,7 @@
 import type { Pool } from "pg";
 
 import { deleteSitePageOverrideWithDb } from "../db/site-page-override.mts";
+import { SITE_PAGE_SCOPE_COLUMNS, type SitePageScopeRow } from "../db/site-page-scope.mts";
 import { withPoolTransaction } from "../lib/db-transaction.ts";
 import { isPhisCmsAreaKey, PHIS_CMS_AREA_KEYS, resolvePhisCmsAreaKey, resolvePhisCmsAreaMask } from "../lib/constants/cms-areas.ts";
 import { normalizeSiteCmsPath } from "../lib/helpers/cms-path.ts";
@@ -26,21 +27,9 @@ export type PhiStoredPage = {
   updatedAt: string;
 };
 
-type ScopeRow = {
-  id: number;
-  area_id: number;
-  path: string | null;
-  draft_path: string | null;
-  owner_module_id: string | null;
-  preset_key: string | null;
-  tombstoned_at: Date | null;
-  published_revision_id: number | null;
-  working_draft_revision_id: number | null;
-  updated_at: Date;
-};
+type ScopeRow = SitePageScopeRow & { updated_at: Date };
 
-const SCOPE_COLUMNS = `id, area_id, path, draft_path, owner_module_id, preset_key, tombstoned_at,
-       published_revision_id, working_draft_revision_id, updated_at`;
+const SCOPE_COLUMNS = `${SITE_PAGE_SCOPE_COLUMNS}, updated_at`;
 
 function toStoredPage(row: ScopeRow): PhiStoredPage {
   return {
@@ -56,7 +45,9 @@ function toStoredPage(row: ScopeRow): PhiStoredPage {
   };
 }
 
-async function requireSiteId(pool: Pool, siteKey: string) {
+async function requireSiteId(pool: Pool, key: string) {
+  // Keys are stored lowercase, and every command reads `--site` that way.
+  const siteKey = key.trim().toLowerCase();
   const { rows } = await pool.query<{ id: number }>("SELECT id FROM phis.sites WHERE key = $1", [siteKey]);
   if (!rows[0]) throw new Error(`No Site has the key "${siteKey}".`);
   return rows[0].id;

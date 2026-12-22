@@ -7,21 +7,10 @@ import { listProductListenersOf, type PhisInstalledManifestEntries } from "../li
 import { isPhisProductId } from "../lib/addons/product-draft.ts";
 import { PHIS_ADDON_ID_PATTERN } from "../lib/addons/schema-name.ts";
 import { readAddonDesiredState } from "./addons.mts";
-
-type Flags = Map<string, string | boolean>;
+import { type FlagMap as Flags, requireFlag as flag, readNonEmptyFlag as optionalFlag } from "./argv.mts";
 
 const USAGE = "Use product list, show, release, lock, unlock, withdraw or deliverer release.";
 const STATES: readonly PhisProductState[] = ["draft", "active", "withdrawn", "locked"];
-
-function flag(flags: Flags, key: string) {
-  const value = flags.get(key);
-  if (typeof value !== "string" || !value.trim()) throw new Error(`Missing --${key}.`);
-  return value.trim();
-}
-function optionalFlag(flags: Flags, key: string) {
-  const value = flags.get(key);
-  return typeof value === "string" && value.trim() ? value.trim() : undefined;
-}
 
 async function site(pool: Pool, key: string) {
   const row = (await pool.query<{ id: number; key: string }>("SELECT id, key FROM phis.sites WHERE key = $1", [key])).rows[0];

@@ -1,33 +1,23 @@
 import { NextRequest, NextResponse } from "next/server";
 
 import { getSiteRuntimeConfig } from "@/db/sites";
-import { setAuthFlowCookie, verifyCsrfRequest } from "@/lib/auth";
-import { guardApiV1 } from "@/lib/api-v1-guard";
+import { setAuthFlowCookie } from "@/lib/auth";
+import { requirePhisAuthRequest } from "@/lib/site-auth/auth-request";
 import { normalizeProviderKey } from "@/lib/site-auth/contracts";
 import { startProviderAuthentication } from "@/lib/site-auth/provider-flow";
-import { requireSiteFromExplicitKeyRequest } from "@/lib/site-context";
 
 export const dynamic = "force-dynamic";
 
 type Context = { params: Promise<{ provider: string }> };
 
 export async function POST(request: NextRequest, context: Context) {
-  const guardError = await guardApiV1(request, { token: "site" });
-  if (guardError) {
-    return guardError;
-  }
-  const siteContext = await requireSiteFromExplicitKeyRequest(request);
-  if (siteContext.error || !siteContext.site) {
-    return siteContext.error;
-  }
-  if (!verifyCsrfRequest(request)) {
-    return NextResponse.json({ error: "Invalid CSRF token." }, { status: 403 });
-  }
+  const { site, error } = await requirePhisAuthRequest(request);
+  if (error) return error;
   const methodKey = normalizeProviderKey((await context.params).provider);
   if (!methodKey) {
     return NextResponse.json({ error: "Unknown authentication provider." }, { status: 404 });
   }
-  const runtime = await getSiteRuntimeConfig(siteContext.site.id);
+  const runtime = await getSiteRuntimeConfig(site.id);
   if (!runtime) {
     return NextResponse.json({ error: "Site not found." }, { status: 404 });
   }
@@ -42,7 +32,7 @@ export async function POST(request: NextRequest, context: Context) {
     (typeof payload.installation === "string" ? payload.installation.trim().toLowerCase() : "");
   try {
     const result = await startProviderAuthentication({
-      siteId: siteContext.site.id,
+      siteId: site.id,
       sitePublicUrl: runtime.publicUrl,
       methodKey,
       installationKey: requestedInstallation || null,

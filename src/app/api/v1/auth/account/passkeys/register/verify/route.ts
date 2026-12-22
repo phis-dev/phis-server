@@ -1,11 +1,10 @@
 import { NextRequest, NextResponse } from "next/server";
 
 import { getSessionFromRequest, revokeOtherPendingUserSessionsForSite } from "@/db/user-sessions";
-import { verifyCsrfRequest } from "@/lib/auth";
-import { guardApiV1 } from "@/lib/api-v1-guard";
 import { toPhiRecord } from "@/lib/helpers/record";
 import { logRuntimeEvent } from "@/lib/log";
 import { pendingSessionMayEnrollFactor, resolveWorkflowMethodKeys } from "@/lib/site-auth/assurance";
+import { requirePhisAuthRequest } from "@/lib/site-auth/auth-request";
 import { PHI_AUTH_SESSION_STATES, PHI_CORE_AUTH_METHODS } from "@/lib/site-auth/contracts";
 import {
   PASSKEY_METHOD_DISABLED_RESPONSE,
@@ -14,7 +13,6 @@ import {
 } from "@/lib/site-auth/passkey-responses";
 import { normalizePasskeyLabel, verifyPasskeyRegistration } from "@/lib/site-auth/passkeys";
 import { createCompletedAuthWorkflowResponse } from "@/lib/site-auth/workflow";
-import { requireSiteFromExplicitKeyRequest } from "@/lib/site-context";
 
 export const dynamic = "force-dynamic";
 
@@ -28,14 +26,8 @@ export const dynamic = "force-dynamic";
  * `code` (`invalid_response`, `challenge_invalid`, `credential_exists`, `verification_failed`).
  */
 export async function POST(request: NextRequest) {
-  const guardError = await guardApiV1(request, { token: "site" });
-  if (guardError) return guardError;
-  const siteContext = await requireSiteFromExplicitKeyRequest(request);
-  if (siteContext.error || !siteContext.site) return siteContext.error;
-  if (!verifyCsrfRequest(request)) {
-    return NextResponse.json({ error: "Invalid CSRF token." }, { status: 403 });
-  }
-  const site = siteContext.site;
+  const { site, error } = await requirePhisAuthRequest(request);
+  if (error) return error;
   const session = await getSessionFromRequest(request, site.id, { allowIncomplete: true });
   if (
     !session ||

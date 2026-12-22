@@ -14,7 +14,7 @@ vi.mock("next/server", () => ({
   NextResponse: { json: (body: unknown, init?: { status?: number }) => ({ body, status: init?.status ?? 200 }) },
 }));
 vi.mock("@/lib/api-v1-guard", () => ({ guardApiV1: async () => null }));
-vi.mock("@/lib/site-context", () => ({ requireSiteFromRequest: async () => ({ id: 1, key: "site" }) }));
+vi.mock("@/lib/site-context", () => ({ resolveSiteFromHeaders: async () => ({ id: 1, key: "site" }) }));
 vi.mock("@/lib/site-access-log", () => ({ loadPhisAccessSiteState: async () => state.site }));
 vi.mock("@/lib/db", () => ({ getPool: () => ({}) }));
 vi.mock("@/lib/rate-limit", () => ({ checkRateLimit: async () => null }));

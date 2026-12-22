@@ -9,12 +9,12 @@ import {
 import { requireSiteSupportApiContext } from "@/lib/guards/site-admin-api";
 import { PhiGroupMembershipFlags } from "@/lib/constants/site-groups";
 import { readSupportTicketReach } from "@/lib/support-reach";
-import { readRequestBody } from "@/lib/helpers/request";
+import { normalizeNullableInteger, readRequestBody } from "@/lib/helpers/request";
 import {
   readSupportAdministrationName,
   readSupportFlag,
-  readSupportInteger,
   refuseSupportAdministration,
+  refuseSupportIntegers,
 } from "@/lib/guards/site-support-administration";
 
 export const dynamic = "force-dynamic";
@@ -37,7 +37,7 @@ export async function PATCH(
   }
   const site = context.site;
 
-  const queueId = readSupportInteger((await params).queueId);
+  const queueId = normalizeNullableInteger((await params).queueId);
   const reach = readSupportTicketReach(context);
   // A queue a Supporter does not stand in is not there for them, as in the listing.
   const level = queueId == null || reach.all ? null : (await readSupportQueueLevels(site.id, reach.userId)).get(queueId);
@@ -63,15 +63,19 @@ export async function PATCH(
   if (name === null) {
     return NextResponse.json({ error: "A queue's name cannot be empty." }, { status: 400 });
   }
+  const refusal = refuseSupportIntegers(body, ["groupId", "flags", "sortOrder"]);
+  if (refusal) {
+    return refusal;
+  }
 
   try {
     await updateSupportQueue({
       siteId: site.id,
       queueId,
       name,
-      groupId: body.groupId === undefined ? undefined : readSupportInteger(body.groupId) ?? undefined,
-      flags: body.flags === undefined ? undefined : readSupportInteger(body.flags) ?? undefined,
-      sortOrder: body.sortOrder === undefined ? undefined : readSupportInteger(body.sortOrder) ?? undefined,
+      groupId: body.groupId === undefined ? undefined : normalizeNullableInteger(body.groupId) ?? undefined,
+      flags: body.flags === undefined ? undefined : normalizeNullableInteger(body.flags) ?? undefined,
+      sortOrder: body.sortOrder === undefined ? undefined : normalizeNullableInteger(body.sortOrder) ?? undefined,
       retired: readSupportFlag(body.retired),
     });
     return NextResponse.json({ ok: true });

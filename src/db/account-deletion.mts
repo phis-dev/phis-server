@@ -7,7 +7,7 @@ import { PhisSiteAddressFlags } from "@phis/contracts/users";
 
 import { withPoolTransaction } from "../lib/db-transaction.ts";
 import { PhisMediaSpaceKind } from "../lib/constants/media-space-kinds.ts";
-import { PHI_SITE_SERVER_ADDON_FLAG_REQUESTED_ENABLED } from "../lib/constants/server-addons.ts";
+import { phisAddonReadyOnSiteSql } from "../lib/constants/server-addons.ts";
 import { SUPPORT_TICKET_EVENT_CLOSED } from "../lib/constants/support.ts";
 import { PHIS_SITE_ADDRESS_DEFAULT_FLAGS } from "../lib/constants/users.ts";
 
@@ -310,8 +310,7 @@ export async function deletePhisAccount(pool: Pool, input: {
          JOIN phis.site_server_addons installed
            ON installed.site_id = s.site_id
           AND installed.addon_id = ANY($4::text[])
-          AND (installed.flags & ${PHI_SITE_SERVER_ADDON_FLAG_REQUESTED_ENABLED}) <> 0
-          AND installed.configuration_status = 'ready'
+          AND ${phisAddonReadyOnSiteSql("installed")}
         WHERE s.user_id = $1 AND s.site_id = ANY($2::smallint[])
         ORDER BY s.site_id, installed.addon_id
        ON CONFLICT (site_id, addon_id, event, dedupe_key) WHERE dedupe_key IS NOT NULL DO NOTHING

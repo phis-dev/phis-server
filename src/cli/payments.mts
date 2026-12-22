@@ -18,15 +18,9 @@ import {
   setPhisPaymentProfileEnabled,
 } from "../db/payments.mts";
 import type { PhisPaymentProfile } from "../lib/payments/types.ts";
+import { type FlagMap as Flags, requireFlag as flag } from "./argv.mts";
 
-type Flags = Map<string, string | boolean>;
 type SecretReader = (reference: string) => Promise<string | null>;
-function flag(flags: Flags, key: string) {
-  const value = flags.get(key);
-  if (typeof value !== "string" || !value.trim()) throw new Error(`Missing --${key}.`);
-  return value.trim();
-}
-
 /**
  * The currencies `--currency` names, comma-separated (`CHF,EUR`): at least one, each once. There is no
  * default: a profile is recorded in the currencies it is asked in, and which those are is the operator's.

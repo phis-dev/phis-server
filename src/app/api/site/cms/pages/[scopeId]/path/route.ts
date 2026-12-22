@@ -23,16 +23,16 @@ export async function POST(
   }
   try {
     const result = await changeSitePagePath(
-      guarded.context!.site!.id,
+      guarded.context.site.id,
       resolvePhisCmsAreaMask(area),
       scopeId,
       body.path,
     );
     logSiteCmsAuditEvent(PhiCmsAuditEvent.PagePathChanged, {
       request,
-      siteKey: guarded.context!.site!.key,
+      siteKey: guarded.context.site.key,
       area,
-      userId: guarded.context!.session!.userId,
+      userId: guarded.context.session.userId,
       targetType: "page_scope",
       targetId: scopeId,
       meta: {

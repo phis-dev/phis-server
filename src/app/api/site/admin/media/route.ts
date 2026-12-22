@@ -63,7 +63,7 @@ function readObjectSize(value: unknown, issues: string[]) {
 export async function GET(request: NextRequest) {
   const { context, error } = await requireSiteMaintainerApiContext(request);
   if (error) return error;
-  const site = context!.site!;
+  const site = context.site!;
   const config = await ensureSiteMediaConfig(site.id);
   const addonSpaces = await listAddonMediaSpaces(site.id);
   return NextResponse.json({
@@ -86,7 +86,7 @@ export async function GET(request: NextRequest) {
 export async function PATCH(request: NextRequest) {
   const { context, error } = await requireSiteMaintainerApiContext(request);
   if (error) return error;
-  const site = context!.site!;
+  const site = context.site!;
 
   const parsedBody = await requireJsonObjectBody(request, "Invalid Media settings payload.");
   if (!parsedBody.ok) {
@@ -124,7 +124,7 @@ export async function PATCH(request: NextRequest) {
   const media = await updateSiteMediaConfig(site.id, update);
   logRuntimeEvent("info", "admin.media.settings.updated", {
     siteKey: site.key,
-    userId: context!.session!.userId,
+    userId: context.session.userId,
     method: request.method,
     path: request.nextUrl.pathname,
     meta: serializeMediaConfig(media),

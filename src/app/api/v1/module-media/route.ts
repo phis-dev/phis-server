@@ -3,7 +3,7 @@ import { NextResponse } from "next/server";
 import { getPool } from "@/lib/db";
 import { listSiteModuleMediaFiles, listSiteModuleMediaFolders, isSiteModuleMediaBound } from "@/db/site-module-media";
 import { guardApiV1 } from "@/lib/api-v1-guard";
-import { requireSiteFromRequest } from "@/lib/site-context";
+import { resolveSiteFromHeaders } from "@/lib/site-context";
 import type { PhisModuleMediaMapping } from "@/lib/module-media";
 
 export const dynamic = "force-dynamic";
@@ -18,7 +18,7 @@ export const dynamic = "force-dynamic";
 export async function GET(request: Request) {
   const guardError = await guardApiV1(request, { token: "site" });
   if (guardError) return guardError;
-  const site = await requireSiteFromRequest(request);
+  const site = await resolveSiteFromHeaders(request.headers);
   if (!site) return NextResponse.json({ error: "site_not_found" }, { status: 404 });
 
   const [files, folders] = await Promise.all([

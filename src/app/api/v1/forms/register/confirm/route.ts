@@ -13,15 +13,14 @@ import {
 import { readPhisCustomerNumber } from "@/db/customer-numbers.mts";
 import { ensureUserAccountWithDb, getUserAccountById, getUserAccountByEmail, updateUserAccountProfileFields } from "@/db/user-accounts";
 import { getUserProfileByUserId, upsertUserProfile } from "@/db/user-profiles";
-import { guardApiV1 } from "@/lib/api-v1-guard";
 import { schedulePhisUserEventDelivery } from "@/lib/addons/user-events";
+import { requirePhisSiteRequest } from "@/lib/api-v1-site-request";
 import { getPool, withTransaction } from "@/lib/db";
 import { notifyPhiPerson } from "@/lib/notifications/enqueue";
 import { getSiteMailConfig } from "@/lib/form-config";
 import { logRuntimeEvent } from "@/lib/log";
 import { hashPassword } from "@/lib/password";
 import { decryptRegistrationPassword } from "@/lib/registration-secret";
-import { requireSiteFromRequest } from "@/lib/site-context";
 
 import { PhiUserEmailSource } from "@phis/contracts/access";
 import { hasExpiryPassed } from "@/lib/helpers/expiry";
@@ -36,15 +35,8 @@ function buildRecipientName(firstName: string, lastName: string) {
 }
 
 export async function POST(request: Request) {
-  const guardError = await guardApiV1(request, { token: "site" });
-  if (guardError) {
-    return guardError;
-  }
-
-  const site = await requireSiteFromRequest(request);
-  if (!site) {
-    return NextResponse.json({ error: "Site not found." }, { status: 404 });
-  }
+  const { site, error } = await requirePhisSiteRequest(request);
+  if (error) return error;
 
   let payload: ConfirmPayload = {};
   try {

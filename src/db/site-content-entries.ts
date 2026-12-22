@@ -28,6 +28,7 @@ import { userDisplayNameSql } from "@/db/user-profiles";
 import { USER_SITE_FLAG_DISABLED } from "@/lib/user-site-flags";
 import { phiEffectiveCoreRoleFlagsSql } from "@/db/ladder-grants.mts";
 import { PhiBaseRole } from "@phis/contracts/access";
+import { escapePhiLike } from "@/lib/helpers/sql-like";
 
 /*
  * Content types: entries that are content only, written by Authors and published by Publishers
@@ -967,7 +968,7 @@ export async function listSiteContentEntriesForEditor(input: {
       input.locale,
       SITE_CONTENT_ENTRY_KINDS[input.kind].type,
       status,
-      search,
+      escapePhiLike(search),
       pageSize,
       (page - 1) * pageSize,
     ],

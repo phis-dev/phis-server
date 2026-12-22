@@ -7,7 +7,7 @@ import { getPool } from "@/lib/db";
 import { getSiteRequestActorFromRequest } from "@/db/site-request-actor";
 import { touchSession } from "@/db/user-sessions";
 import { resolveSignedInLocale } from "@/lib/auth";
-import { requireSiteFromRequest } from "@/lib/site-context";
+import { resolveSiteFromHeaders } from "@/lib/site-context";
 import { resolvePhiUserArea } from "@/lib/user-area";
 import { resolveUserThemeModeName, USER_ACCOUNT_FLAG_MUST_CHANGE_PASSWORD } from "@/lib/user-flags";
 
@@ -24,7 +24,7 @@ function buildDisplayName(input: {
 }
 
 export async function GET(request: NextRequest) {
-  const site = await requireSiteFromRequest(request);
+  const site = await resolveSiteFromHeaders(request.headers);
   if (!site) {
     return NextResponse.json({ error: "Missing site context." }, { status: 400 });
   }

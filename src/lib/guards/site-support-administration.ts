@@ -2,7 +2,7 @@ import "server-only";
 
 import { NextResponse } from "next/server";
 
-import { normalizeString } from "@/lib/helpers/request";
+import { normalizeNullableInteger, normalizeString } from "@/lib/helpers/request";
 
 /**
  * What the queue and ticket-type administration routes read out of a body, and how they refuse.
@@ -29,12 +29,19 @@ export function readSupportAdministrationName(value: unknown) {
   return name.length > 0 && name.length <= 128 ? name : null;
 }
 
-export function readSupportInteger(value: unknown) {
-  if (typeof value === "number" && Number.isInteger(value)) {
-    return value;
-  }
-  const parsed = Number.parseInt(normalizeString(value), 10);
-  return Number.isInteger(parsed) ? parsed : null;
+/**
+ * The 400 for a number field that was sent and is not a whole number, or null where there is none.
+ *
+ * Absent, null and blank are "not given", which a route reads as "leave it", "clear it" or a default;
+ * `"30 days"` must not be read as any of those.
+ */
+export function refuseSupportIntegers(body: Record<string, unknown>, fields: readonly string[]) {
+  const invalid = fields.find((field) => {
+    const value = body[field];
+    const given = value !== undefined && value !== null && !(typeof value === "string" && !value.trim());
+    return given && normalizeNullableInteger(value) === null;
+  });
+  return invalid ? NextResponse.json({ error: `Invalid ${invalid} value.` }, { status: 400 }) : null;
 }
 
 /** `true`, `false`, or absent -- which for a retirement means "leave it as it is". */
@@ -70,8 +77,8 @@ export function readSupportAllowanceInput(value: unknown) {
     return false as const;
   }
   const pair = value as { limit?: unknown; period?: unknown };
-  const limit = readSupportInteger(pair.limit);
-  const period = readSupportInteger(pair.period);
+  const limit = normalizeNullableInteger(pair.limit);
+  const period = normalizeNullableInteger(pair.period);
   if (limit == null || limit < 0 || (period !== 1 && period !== 2)) {
     return false as const;
   }

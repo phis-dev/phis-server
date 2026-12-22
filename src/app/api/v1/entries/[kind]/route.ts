@@ -7,7 +7,7 @@ import {
   type SiteContentEntryCategoryFilter,
 } from "@/db/site-content-entries";
 import { resolveSiteLocale } from "@/lib/locale";
-import { requireSiteFromRequest } from "@/lib/site-context";
+import { resolveSiteFromHeaders } from "@/lib/site-context";
 import {
   serializePublishedSiteContentEntry,
   SITE_CONTENT_ENTRY_CACHE_CONTROL,
@@ -44,7 +44,7 @@ export async function GET(request: Request, { params }: { params: Promise<{ kind
     return NextResponse.json({ error: "No such content type." }, { status: 404 });
   }
 
-  const site = await requireSiteFromRequest(request);
+  const site = await resolveSiteFromHeaders(request.headers);
   if (!site) {
     return NextResponse.json({ error: "Site not found." }, { status: 404 });
   }

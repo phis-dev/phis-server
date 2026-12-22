@@ -211,10 +211,8 @@ async function requireOperatorActionSession() {
   return session;
 }
 
-export async function createOperatorSite(formData: FormData) {
-  await requireOperatorActionSession();
-
-  const key = slugifyPhiSiteKey(String(formData.get("siteKey") ?? ""));
+/** The fields of the Site form that creating and saving share. */
+function readOperatorSiteForm(formData: FormData) {
   const name = String(formData.get("siteName") ?? "").trim();
   const hostname = String(formData.get("siteHostname") ?? "").trim().toLowerCase();
   const publicBaseUrl = String(formData.get("siteBaseUrl") ?? "").trim();
@@ -225,16 +223,19 @@ export async function createOperatorSite(formData: FormData) {
     .trim()
     .toLowerCase();
   const availableLocales = resolveSiteAvailableLocales(formData, defaultLocale);
+  return { name, hostname, publicBaseUrl, defaultLocale, availableLocales, supportEmail };
+}
+
+export async function createOperatorSite(formData: FormData) {
+  await requireOperatorActionSession();
+
+  const key = slugifyPhiSiteKey(String(formData.get("siteKey") ?? ""));
+  const fields = readOperatorSiteForm(formData);
 
   try {
     await createSite({
       key,
-      name,
-      hostname,
-      publicBaseUrl,
-      defaultLocale,
-      availableLocales,
-      supportEmail,
+      ...fields,
     });
   } catch (error) {
     const message =
@@ -268,26 +269,12 @@ export async function updateOperatorSite(formData: FormData) {
   await requireOperatorActionSession();
 
   const siteId = Number(formData.get("siteId") ?? 0);
-  const name = String(formData.get("siteName") ?? "").trim();
-  const hostname = String(formData.get("siteHostname") ?? "").trim().toLowerCase();
-  const publicBaseUrl = String(formData.get("siteBaseUrl") ?? "").trim();
-  const defaultLocale = String(formData.get("siteDefaultLocale") ?? "en")
-    .trim()
-    .toLowerCase();
-  const supportEmail = String(formData.get("siteSupportEmail") ?? "")
-    .trim()
-    .toLowerCase();
-  const availableLocales = resolveSiteAvailableLocales(formData, defaultLocale);
+  const fields = readOperatorSiteForm(formData);
 
   try {
     await updateSiteSettings({
       id: siteId,
-      name,
-      hostname,
-      publicBaseUrl,
-      defaultLocale,
-      availableLocales,
-      supportEmail,
+      ...fields,
     });
   } catch (error) {
     const message =

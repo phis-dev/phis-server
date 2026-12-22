@@ -16,6 +16,7 @@ import {
 } from "@/lib/auth";
 import { guardApiV1 } from "@/lib/api-v1-guard";
 import { logRuntimeEvent } from "@/lib/log";
+import { requirePhisAuthRequest } from "@/lib/site-auth/auth-request";
 import { normalizeProviderKey } from "@/lib/site-auth/contracts";
 import { findAuthProviderCatalogEntry } from "@/lib/site-auth/installation-catalog";
 import { PHI_AUTH_SESSION_STATES } from "@/lib/site-auth/contracts";
@@ -27,7 +28,6 @@ import { resolveExternalLogin } from "@/lib/site-auth/external-login";
 import { createExternalIdentityLinkChallenge } from "@/lib/site-auth/identity-link-flow";
 import { completeProviderAuthentication } from "@/lib/site-auth/provider-flow";
 import { setSignInCookies } from "@/lib/site-auth/sign-in-cookies";
-import { requireSiteFromExplicitKeyRequest } from "@/lib/site-context";
 import { resolvePhiUserArea } from "@/lib/user-area";
 
 export const dynamic = "force-dynamic";
@@ -100,15 +100,9 @@ export async function POST(request: NextRequest, context: Context) {
 }
 
 export async function GET(request: NextRequest, context: Context) {
-  const guardError = await guardApiV1(request, { token: "site" });
-  if (guardError) {
-    return guardError;
-  }
-  const siteContext = await requireSiteFromExplicitKeyRequest(request);
-  if (siteContext.error || !siteContext.site) {
-    return siteContext.error;
-  }
-  const runtime = await getSiteRuntimeConfig(siteContext.site.id);
+  const { site, error } = await requirePhisAuthRequest(request);
+  if (error) return error;
+  const runtime = await getSiteRuntimeConfig(site.id);
   if (!runtime) {
     return NextResponse.json({ error: "Site not found." }, { status: 404 });
   }
@@ -127,7 +121,7 @@ export async function GET(request: NextRequest, context: Context) {
   if (!startedState || !callbackState || startedState !== callbackState) {
     logRuntimeEvent("warn", "auth.provider.state_unbound", {
       message: "Provider callback refused because this browser did not start the flow.",
-      siteKey: siteContext.site.key,
+      siteKey: site.key,
       method: request.method,
       path: request.nextUrl.pathname,
       meta: { provider: methodKey },
@@ -137,7 +131,7 @@ export async function GET(request: NextRequest, context: Context) {
 
   try {
     const completed = await completeProviderAuthentication({
-      siteId: siteContext.site.id,
+      siteId: site.id,
       sitePublicUrl: runtime.publicUrl,
       methodKey,
       requestUrl: request.url,
@@ -146,14 +140,14 @@ export async function GET(request: NextRequest, context: Context) {
         : null,
     });
     const resolution = await resolveExternalLogin({
-      siteId: siteContext.site.id,
+      siteId: site.id,
       identity: completed.identity,
       trustedForAutoLink: completed.trustedForAutoLink,
     });
     if (!resolution.ok) {
       if (resolution.code === "link_required") {
         const challenge = await createExternalIdentityLinkChallenge({
-          siteId: siteContext.site.id,
+          siteId: site.id,
           userId: resolution.userId,
           methodKey,
           providerInstallationKey: completed.providerInstallationKey,
@@ -170,14 +164,14 @@ export async function GET(request: NextRequest, context: Context) {
       }
       return failureRedirect(runtime.publicUrl, resolution.code);
     }
-    const authorization = await getEffectiveUserSiteAuthorization(resolution.userId, siteContext.site.id);
+    const authorization = await getEffectiveUserSiteAuthorization(resolution.userId, site.id);
     if (!authorization.enabled) {
       return failureRedirect(runtime.publicUrl, "account_disabled");
     }
     const session = await beginSiteAuthenticationSession({
       request,
       userId: resolution.userId,
-      siteId: siteContext.site.id,
+      siteId: site.id,
       coreRoleFlags: authorization.coreRoleFlags,
       authMethodKeys: [methodKey],
       nextPath: completed.nextPath,
@@ -187,7 +181,7 @@ export async function GET(request: NextRequest, context: Context) {
     });
     const complete = session.authState === PHI_AUTH_SESSION_STATES.complete;
     if (complete) {
-      await recordUserSiteLogin(resolution.userId, siteContext.site.id);
+      await recordUserSiteLogin(resolution.userId, site.id);
     }
     const user = await getUserAccountById(resolution.userId);
     const area = resolvePhiUserArea({
@@ -218,7 +212,7 @@ export async function GET(request: NextRequest, context: Context) {
     // failure there is logged and never reaches the person signing in.
     if (resolution.created) {
       const adopted = {
-        site: { id: siteContext.site.id, key: siteContext.site.key },
+        site: { id: site.id, key: site.key },
         userId: resolution.userId,
         providerKey: methodKey,
         profile: completed.identity.profile,
@@ -227,7 +221,7 @@ export async function GET(request: NextRequest, context: Context) {
     }
     logRuntimeEvent("info", complete ? "auth.provider.success" : "auth.provider.factor_required", {
       message: complete ? "Provider login succeeded." : "Provider login requires another factor.",
-      siteKey: siteContext.site.key,
+      siteKey: site.key,
       userId: resolution.userId,
       method: request.method,
       path: request.nextUrl.pathname,
@@ -238,7 +232,7 @@ export async function GET(request: NextRequest, context: Context) {
     const code = error instanceof Error ? error.message : "AUTH_PROVIDER_CALLBACK_FAILED";
     logRuntimeEvent("warn", "auth.provider.failed", {
       message: "Provider login failed.",
-      siteKey: siteContext.site.key,
+      siteKey: site.key,
       method: request.method,
       path: request.nextUrl.pathname,
       meta: { provider: methodKey, reason: code },

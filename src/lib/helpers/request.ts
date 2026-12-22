@@ -18,6 +18,12 @@ export function normalizeNullableString(value: unknown) {
   return normalizeString(value) || null;
 }
 
+/** What a Form field or a Table action sends for one value, as text: a number as its digits, else null. */
+export function readTextOrNumber(value: unknown) {
+  if (typeof value === "number") return String(value);
+  return typeof value === "string" ? value : null;
+}
+
 /**
  * A whole number as a JSON body or a query string carries it, or null for anything else.
  *

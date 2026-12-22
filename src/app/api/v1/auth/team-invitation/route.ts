@@ -2,7 +2,7 @@ import { NextRequest, NextResponse } from "next/server";
 
 import { findPhiTeamInvitationByTokenHash, PhiTeamInvitationState } from "@/db/team-invitations";
 import { guardApiV1 } from "@/lib/api-v1-guard";
-import { requireSiteFromRequest } from "@/lib/site-context";
+import { resolveSiteFromHeaders } from "@/lib/site-context";
 import { hashPhiTeamInvitationToken, readPhiTeamInvitationToken } from "@/lib/team-invitations";
 
 export const dynamic = "force-dynamic";
@@ -17,7 +17,7 @@ export const dynamic = "force-dynamic";
 export async function GET(request: NextRequest) {
   const guardError = await guardApiV1(request, { token: "site" });
   if (guardError) return guardError;
-  const site = await requireSiteFromRequest(request);
+  const site = await resolveSiteFromHeaders(request.headers);
   if (!site) return NextResponse.json({ error: "Missing site context." }, { status: 400 });
   const refuse = (code: string, status: number, error: string) => NextResponse.json({ ok: false, code, error }, { status });
   const token = readPhiTeamInvitationToken(request.nextUrl.searchParams.get("token"));

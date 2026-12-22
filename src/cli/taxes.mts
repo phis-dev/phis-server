@@ -34,8 +34,8 @@ import {
 } from "../lib/taxes/validation.ts";
 import type { PhisTaxActor, PhisTaxProfile, PhisTaxRateSourceRecord } from "../lib/taxes/types.ts";
 import { readAddonDesiredState, loadInstalledAddonRuntime } from "./addons.mts";
+import { type FlagMap as Flags, readTrimmedFlag as optional } from "./argv.mts";
 
-type Flags = Map<string, string | boolean>;
 type SecretReader = (reference: string) => Promise<string | null>;
 const OPERATOR: PhisTaxActor = { kind: "operator" };
 
@@ -81,10 +81,6 @@ function flag(flags: Flags, key: string) {
   const value = flags.get(key);
   if (typeof value !== "string" || !value.trim()) throw new Error(`Missing --${key}.\n${PHIS_TAX_USAGE}`);
   return value.trim();
-}
-function optional(flags: Flags, key: string) {
-  const value = flags.get(key);
-  return typeof value === "string" ? value.trim() : undefined;
 }
 const list = (value: string | undefined) => (value === undefined ? [] : [...new Set(value.split(",").map(entry => entry.trim()).filter(Boolean))]);
 

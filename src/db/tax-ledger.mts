@@ -5,6 +5,7 @@ import { phisTaxLineRateMilli } from "../lib/taxes/calculation.ts";
 import { PhisTaxError } from "../lib/taxes/validation.ts";
 import type { PhisStoredTaxCalculation, PhisStoredTaxOperation, PhisStoredTaxTransaction, PhisTaxScope } from "../lib/taxes/types.ts";
 import { phisUuidParam } from "./uuid-param.mts";
+import { isPhiPgError } from "../lib/helpers/pg-error.ts";
 
 /**
  * The ledger of `taxes:v1` (TAXES.md section 10): tax id checks, calculations, the recorded transactions with
@@ -201,7 +202,7 @@ export async function insertPhisTaxOperation(db: Db, operation: PhisStoredTaxOpe
       operation.errorCode, operation.binding ? JSON.stringify(operation.binding) : null]);
   } catch (error) {
     // A concurrent request under the same key or for the same calculation won the reservation.
-    if ((error as { code?: string }).code === "23505") throw new PhisTaxError("idempotency_conflict", "Another operation holds this key or this calculation.");
+    if (isPhiPgError(error, "23505")) throw new PhisTaxError("idempotency_conflict", "Another operation holds this key or this calculation.");
     throw error;
   }
 }

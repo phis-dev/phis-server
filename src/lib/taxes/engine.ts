@@ -34,6 +34,7 @@ import {
   type PhisTaxNormalizedCalculateInput,
 } from "./validation.ts";
 import type { PhisStoredTaxOperation, PhisStoredTaxTransaction, PhisTaxPaymentLink, PhisTaxProfile, PhisTaxScope } from "./types.ts";
+import { phiCanonicalJson } from "../helpers/canonical-json.ts";
 
 export type PhisTaxProviderFailure = {
   call: "probe" | "calculate" | "record" | "reverse" | "recover";
@@ -56,14 +57,6 @@ type Options = {
 };
 
 /** JSON with its object keys sorted, so equal inputs give equal fingerprints. */
-function canonical(value: unknown): string {
-  if (Array.isArray(value)) return `[${value.map(canonical).join(",")}]`;
-  if (value && typeof value === "object") {
-    return `{${Object.keys(value).sort().map(key => `${JSON.stringify(key)}:${canonical((value as Record<string, unknown>)[key])}`).join(",")}}`;
-  }
-  return JSON.stringify(value ?? null);
-}
-
 const money = (currency: string, minor: bigint) => ({ currency, minor: minor.toString() });
 /** Written in the transaction that writes the transaction: what a payment learns of the tax Core recorded for it. */
 type Linked = (db: PoolClient, transaction: PhisTaxTransaction) => Promise<void>;
@@ -214,7 +207,7 @@ export class PhisTaxEngine implements PhisTaxesCapabilityV1 {
     // The consumer's reference is no part of what is taxed: the Review step's calculation, made before the order has its
     // number, serves the order placed after it (TAXES.md section 4).
     const { reference: _reference, ...taxed } = request;
-    const fingerprint = createHash("sha256").update(canonical(taxed)).digest("hex");
+    const fingerprint = createHash("sha256").update(phiCanonicalJson(taxed)).digest("hex");
     // The rates engine's table as read below: every confirmed change and registration change records the profile's
     // features again, so a calculation made before one is never taken again -- the next one is at the new rate.
     const tableAt = profile.providerAddonId === null ? profile.probedAt : null;

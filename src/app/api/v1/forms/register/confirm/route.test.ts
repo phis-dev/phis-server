@@ -11,7 +11,7 @@ const mocks = vi.hoisted(() => ({
 
 vi.mock("server-only", () => ({}));
 vi.mock("@/lib/api-v1-guard", () => ({ guardApiV1: () => null }));
-vi.mock("@/lib/site-context", () => ({ requireSiteFromRequest: async () => ({ id: 7, key: "site" }) }));
+vi.mock("@/lib/site-context", () => ({ resolveSiteFromHeaders: async () => ({ id: 7, key: "site" }) }));
 vi.mock("@/db/registration-intents", () => ({
   claimRegistrationIntent: async () => true,
   consumeRegistrationIntent: mocks.consume,

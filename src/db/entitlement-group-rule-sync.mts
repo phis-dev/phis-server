@@ -3,10 +3,11 @@ import type { Pool, PoolClient } from "pg";
 import { PHIS_ENTITLEMENT_CORE_SOURCE, PhisEntitlementFlag } from "@phis/contracts/entitlements";
 
 import { PHIS_PRODUCT_FLAG } from "../lib/constants/products.ts";
-import { PHI_SITE_SERVER_ADDON_FLAG_REQUESTED_ENABLED, PHIS_ADDON_FLAG_GLOBALLY_ENABLED } from "../lib/constants/server-addons.ts";
+import { PHIS_ADDON_FLAG_GLOBALLY_ENABLED, phisAddonReadyOnSiteSql } from "../lib/constants/server-addons.ts";
 import { PHI_CORE_GROUP_PROVIDER_ID } from "../lib/constants/site-groups.ts";
 import { newEntitlementSubjectReference } from "./entitlement-subject-reference.mts";
 import { lockPhiGroupNesting } from "./site-group-nesting-lock.mts";
+import { PRODUCT_ID_MATCH_SQL } from "./products.mts";
 
 /*
  * The write-path half of group rules (`entitlement-group-rules.mts`): what the membership recompute
@@ -101,8 +102,7 @@ function availableProvidersSql(installedRef: string, siteCondition: string) {
        AND (a.flags & ${PHIS_ADDON_FLAG_GLOBALLY_ENABLED}) <> 0
        AND a.package_name = c.package_name AND a.package_version = c.package_version AND a.server_abi = c.server_abi
        AND a.manifest_digest::text = c.manifest_digest AND a.migration_version >= c.migration_version
-       AND (s.flags & ${PHI_SITE_SERVER_ADDON_FLAG_REQUESTED_ENABLED}) <> 0
-       AND s.configuration_status = 'ready'`;
+       AND ${phisAddonReadyOnSiteSql("s")}`;
 }
 
 /** Whether a provider expression names Core or a provider `available` (rows of `availableProvidersSql`) has on `site`. */
@@ -129,7 +129,7 @@ const dueSql = (where: string) =>
 /** The product a row `row` names by its `product` column, in `phis.products` as `p`. */
 const PRODUCT_OF = (row: string) =>
   `p.site_id = ${row}.site_id
-   AND p.supplier_addon_id = regexp_replace(${row}.product, ':[^:]+$', '') AND p.key = substring(${row}.product from '[^:]+$')`;
+   AND ${PRODUCT_ID_MATCH_SQL(`${row}.product`, "p")}`;
 
 /**
  * Brings the entries group rules give in line with the memberships as they stand, for some people

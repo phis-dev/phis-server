@@ -11,7 +11,7 @@ import { logRuntimeEvent } from "@/lib/log";
 import { isPhisModuleMediaPackageName } from "@/lib/module-media";
 import { applyModuleProductProposal, recordModuleProductProposals } from "@/lib/module-products-apply";
 import type { PhisModuleProductMapping } from "@/lib/module-products";
-import { requireSiteFromRequest } from "@/lib/site-context";
+import { resolveSiteFromHeaders } from "@/lib/site-context";
 
 export const dynamic = "force-dynamic";
 
@@ -37,7 +37,7 @@ function readKnownProposal(packageName: string, value: unknown) {
 export async function GET(request: Request) {
   const guardError = await guardApiV1(request, { token: "site" });
   if (guardError) return guardError;
-  const site = await requireSiteFromRequest(request);
+  const site = await resolveSiteFromHeaders(request.headers);
   if (!site) return NextResponse.json({ error: "site_not_found" }, { status: 404 });
   const [rows, stored] = await Promise.all([listSiteModuleProducts(getPool(), site.id), listSiteModuleProductProposals(getPool(), site.id)]);
   const mapping: PhisModuleProductMapping = {
@@ -73,7 +73,7 @@ export async function POST(request: Request) {
    */
   const guardError = await guardApiV1(request, { token: body?.as === undefined ? "site" : "operator" });
   if (guardError) return guardError;
-  const site = await requireSiteFromRequest(request);
+  const site = await resolveSiteFromHeaders(request.headers);
   if (!site) return NextResponse.json({ error: "site_not_found" }, { status: 404 });
 
   if (isPhisModuleMediaPackageName(body?.package) && body.as === undefined && body.proposal === undefined && Array.isArray(body.proposals)) {

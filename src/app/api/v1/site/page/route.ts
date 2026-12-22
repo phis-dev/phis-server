@@ -7,11 +7,10 @@ import {
   type SitePageScopeAddress,
 } from "@/db/site-pages";
 import { createJsonResponse } from "@/lib/api-response";
-import { guardApiV1 } from "@/lib/api-v1-guard";
+import { requirePhisSiteRequest } from "@/lib/api-v1-site-request";
 import { resolveCmsPath } from "@/lib/helpers/access";
 import { requireSiteCmsPreviewApiContext } from "@/lib/guards/site-admin-api";
 import { resolveSiteReadLocale } from "@/lib/locale";
-import { requireSiteFromRequest } from "@/lib/site-context";
 import { readSiteCmsRevisionId } from "@/lib/helpers/site-cms-route";
 
 function resolvePageScopeAddress(url: URL, path: string): SitePageScopeAddress | null {
@@ -26,15 +25,8 @@ function resolvePageScopeAddress(url: URL, path: string): SitePageScopeAddress |
 }
 
 export async function GET(request: NextRequest) {
-  const guardError = await guardApiV1(request, { token: "site" });
-  if (guardError) {
-    return guardError;
-  }
-
-  const site = await requireSiteFromRequest(request);
-  if (!site) {
-    return NextResponse.json({ error: "Site not found." }, { status: 404 });
-  }
+  const { site, error } = await requirePhisSiteRequest(request);
+  if (error) return error;
 
   const url = new URL(request.url);
   const rawPath = url.searchParams.get("path") ?? "/";
@@ -61,7 +53,7 @@ export async function GET(request: NextRequest) {
       return error;
     }
 
-    const review = await getSitePageRevisionReview(context!.site!.id, revisionId, {
+    const review = await getSitePageRevisionReview(context.site.id, revisionId, {
       areaMask: resolvedPath.areaMask,
       address,
       locale,
@@ -90,7 +82,7 @@ export async function GET(request: NextRequest) {
       return error;
     }
 
-    const preview = await getSitePageDraftRevisionPreview(context!.site!.id, revisionId, {
+    const preview = await getSitePageDraftRevisionPreview(context.site.id, revisionId, {
       areaMask: resolvedPath.areaMask,
       address,
       locale,

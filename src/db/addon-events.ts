@@ -10,7 +10,7 @@ import {
 } from "@phis/contracts/addon";
 
 import { getPool } from "@/lib/db";
-import { PHI_SITE_SERVER_ADDON_FLAG_REQUESTED_ENABLED } from "@/lib/constants/server-addons";
+import { phisAddonReadyOnSiteSql } from "@/lib/constants/server-addons";
 import { PHIS_RESOURCE_LINK_THREAD_JOINS_SQL } from "@/db/resource-link-sql";
 
 type DbQueryable = Pick<PoolClient, "query">;
@@ -137,8 +137,7 @@ export async function enqueuePhisAddonThreadEventWithDb(
      JOIN phis.site_server_addons installed
        ON installed.addon_id = candidate.provider_id
       AND installed.site_id = $1
-     WHERE (installed.flags & ${PHI_SITE_SERVER_ADDON_FLAG_REQUESTED_ENABLED}) <> 0
-       AND installed.configuration_status = 'ready'
+     WHERE ${phisAddonReadyOnSiteSql("installed")}
        AND ($5::varchar IS NULL OR candidate.provider_id <> $5::varchar)`,
     [
       input.siteId,
@@ -205,8 +204,7 @@ export async function enqueuePhisAddonEmittedEvent(
      FROM phis.site_server_addons installed
      WHERE installed.site_id = $1
        AND installed.addon_id = ANY($4::text[])
-       AND (installed.flags & ${PHI_SITE_SERVER_ADDON_FLAG_REQUESTED_ENABLED}) <> 0
-       AND installed.configuration_status = 'ready'
+       AND ${phisAddonReadyOnSiteSql("installed")}
      ON CONFLICT DO NOTHING`,
     [
       input.siteId,
@@ -255,8 +253,7 @@ export async function enqueuePhisAddonThreadEventForProviderWithDb(
      FROM phis.site_server_addons installed
      WHERE installed.addon_id = $3
        AND installed.site_id = $1
-       AND (installed.flags & ${PHI_SITE_SERVER_ADDON_FLAG_REQUESTED_ENABLED}) <> 0
-       AND installed.configuration_status = 'ready'`,
+       AND ${phisAddonReadyOnSiteSql("installed")}`,
     [
       input.siteId,
       input.threadId,

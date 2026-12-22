@@ -25,8 +25,6 @@ import {
   SitePagePathChangeError,
   type SitePageScopeAddress,
 } from "@/db/site-pages";
-import { SiteCmsDraftConflictError } from "@/db/site-revision-scopes";
-import { SiteContentConflictError, SiteContentPrivateAssetError } from "@/db/site-widget-content";
 import { isPhisCmsAreaKey, resolvePhisCmsAreaMask } from "@/lib/constants/cms-areas";
 import { PhiCmsAuditEvent } from "@/lib/constants/phi-cms";
 import {
@@ -44,8 +42,7 @@ import {
   requireSiteReviewApiContext,
 } from "@/lib/guards/site-admin-api";
 import {
-  readSiteCmsErrorDetail,
-  readSiteCmsErrorMessage,
+  readSiteCmsPublishRevision,
   readSiteCmsRequestJson,
   readSiteCmsRequestSearchParam,
 } from "@/lib/helpers/site-cms-route";
@@ -55,6 +52,7 @@ import { createPhiPageReference } from "@/lib/internal-references";
 import { resolveSiteReadLocale } from "@/lib/locale";
 import { logRuntimeEvent, normalizeLogThrowable } from "@/lib/log";
 import { logSiteCmsAuditEvent } from "@/lib/site-cms-audit";
+import { runSiteCmsRouteAction } from "@/lib/site-cms-revision-route";
 import { takeModuleProductProposalsOnActivation } from "@/lib/module-products-apply";
 
 /** The mask of a named Area, or null for an unknown key, which the mask lookup would answer as Public. */
@@ -106,6 +104,15 @@ function resolveCmsPresetIdentity(input: {
   const ownerModuleId = input.ownerModuleId?.trim() ?? "";
   const presetKey = input.presetKey?.trim() ?? "";
   return ownerModuleId && presetKey ? { ownerModuleId, presetKey } : null;
+}
+
+/** The Area and the Page or preset address a request names, each in the query or else the body. */
+function readSiteCmsTargetParams(request: NextRequest, payload: Record<string, unknown> | null) {
+  const read = (name: "area" | "path" | "ownerModuleId" | "presetKey") => {
+    const value = payload?.[name];
+    return readSiteCmsRequestSearchParam(request, name) ?? (typeof value === "string" ? value : null);
+  };
+  return { area: read("area"), path: read("path"), ownerModuleId: read("ownerModuleId"), presetKey: read("presetKey") };
 }
 
 type CmsPageMetaPatch = NonNullable<CmsPageWriteInput["pageMeta"]>;
@@ -204,14 +211,6 @@ export async function applySitePageMetaPatch(input: {
 }
 
 
-/**
- * A write that did not build on what is stored now: another Working Draft, or a Widget's content somebody
- * saved since it was read (CONTENT.md, Concurrent writers). The writer reloads; nothing was written.
- */
-function isSiteCmsWriteConflict(error: unknown) {
-  return error instanceof SiteCmsDraftConflictError || error instanceof SiteContentConflictError;
-}
-
 export async function handleSiteCmsPageWrite(request: NextRequest) {
   return writeSiteCmsPage(request, "save");
 }
@@ -271,16 +270,35 @@ async function writeSiteCmsPage(request: NextRequest, mode: "save" | "create") {
     );
   }
 
-  try {
+  return runSiteCmsRouteAction(request, context!, {
+    event: "cms.page_write.failed",
+    message: "CMS page write failed.",
+    targetType: "cms-page-draft",
+    answer: "CMS page save failed.",
+    withDetails: true,
+    meta: {
+      areaMask: validated.value.areaMask,
+      cmsPath: validated.value.path,
+    },
+  }, async () => {
     const pageWriteInput = await applySitePageMetaPatch({
       siteId: context!.site!.id,
       sourceLocale: context!.site!.sourceLocale,
       pageInput: validated.value satisfies CmsPageWriteInput,
     });
-    const draft = await saveSitePageDraftRevision(context!.site!.id, pageWriteInput.value, {
-      createdByUserId: context!.session?.userId ?? null,
-      createOnly: mode === "create",
-    });
+    let draft: Awaited<ReturnType<typeof saveSitePageDraftRevision>>;
+    try {
+      draft = await saveSitePageDraftRevision(context!.site!.id, pageWriteInput.value, {
+        createdByUserId: context!.session?.userId ?? null,
+        createOnly: mode === "create",
+      });
+    } catch (saveError) {
+      const addressResponse = toSitePageAddressErrorResponse(saveError);
+      if (addressResponse) {
+        return addressResponse;
+      }
+      throw saveError;
+    }
 
     logSiteCmsAuditEvent(PhiCmsAuditEvent.PageDraftSaved, {
       request,
@@ -305,34 +323,7 @@ async function writeSiteCmsPage(request: NextRequest, mode: "save" | "create") {
       nextNodeSequence: draft.draft.nextNodeSequence,
       sourcePreset: draft.sourcePreset,
     });
-  } catch (error) {
-    const addressResponse = toSitePageAddressErrorResponse(error);
-    if (addressResponse) {
-      return addressResponse;
-    }
-    const detail = readSiteCmsErrorDetail(error);
-    const message = readSiteCmsErrorMessage(error, "CMS page save failed.");
-    logRuntimeEvent("error", "cms.page_write.failed", {
-      message: "CMS page write failed.",
-      siteKey: context!.site!.key,
-      userId: context!.session?.userId ?? null,
-      method: request.method,
-      path: request.nextUrl.pathname,
-      targetType: "cms-page-draft",
-      error: normalizeLogThrowable(error),
-      meta: {
-        areaMask: validated.value.areaMask,
-        cmsPath: validated.value.path,
-      },
-    });
-    return NextResponse.json(
-      {
-        error: message,
-        details: detail ? [detail] : [],
-      },
-      { status: isSiteCmsWriteConflict(error) ? 409 : error instanceof SiteContentPrivateAssetError ? 400 : 500 },
-    );
-  }
+  });
 }
 
 export async function handleSiteEditorPageMetaWrite(request: NextRequest) {
@@ -364,7 +355,18 @@ export async function handleSiteEditorPageMetaWrite(request: NextRequest) {
     return NextResponse.json({ error: "Invalid area." }, { status: 400 });
   }
 
-  try {
+  return runSiteCmsRouteAction(request, context!, {
+    event: "cms.page_meta_write.failed",
+    pathChangeConflicts: true,
+    message: "CMS page meta write failed.",
+    targetType: "cms-page-meta",
+    answer: "CMS page meta save failed.",
+    withDetails: true,
+    meta: {
+      areaMask,
+      cmsPath: path,
+    },
+  }, async () => {
     const locale = context!.site!.sourceLocale;
     const currentDraft = await getSiteCurrentPageDraft(context!.site!.id, {
       areaMask,
@@ -450,30 +452,7 @@ export async function handleSiteEditorPageMetaWrite(request: NextRequest) {
       titleMsgId: pageWriteInput.value.page?.titleMsgId ?? null,
       descriptionMsgId: pageWriteInput.value.page?.descriptionMsgId ?? null,
     });
-  } catch (error) {
-    const detail = readSiteCmsErrorDetail(error);
-    const message = readSiteCmsErrorMessage(error, "CMS page meta save failed.");
-    logRuntimeEvent("error", "cms.page_meta_write.failed", {
-      message: "CMS page meta write failed.",
-      siteKey: context!.site!.key,
-      userId: context!.session?.userId ?? null,
-      method: request.method,
-      path: request.nextUrl.pathname,
-      targetType: "cms-page-meta",
-      error: normalizeLogThrowable(error),
-      meta: {
-        areaMask,
-        cmsPath: path,
-      },
-    });
-    return NextResponse.json(
-      {
-        error: message,
-        details: detail ? [detail] : [],
-      },
-      { status: isSiteCmsWriteConflict(error) ? 409 : 500 },
-    );
-  }
+  });
 }
 
 export async function handleSiteCmsAreaWrite(request: NextRequest) {
@@ -498,7 +477,16 @@ export async function handleSiteCmsAreaWrite(request: NextRequest) {
     );
   }
 
-  try {
+  return runSiteCmsRouteAction(request, context!, {
+    event: "cms.area_write.failed",
+    message: "CMS area write failed.",
+    targetType: "cms-area-draft",
+    answer: "CMS area save failed.",
+    withDetails: true,
+    meta: {
+      areaMask: validated.value.areaMask,
+    },
+  }, async () => {
     const draft = await saveSiteAreaDraftRevision(context!.site!.id, validated.value satisfies CmsAreaPresetWriteInput, {
       createdByUserId: context!.session?.userId ?? null,
     });
@@ -524,29 +512,7 @@ export async function handleSiteCmsAreaWrite(request: NextRequest) {
       nextNodeSequence: draft.draft.nextNodeSequence,
       sourcePreset: draft.sourcePreset,
     });
-  } catch (error) {
-    const detail = readSiteCmsErrorDetail(error);
-    const message = readSiteCmsErrorMessage(error, "CMS area save failed.");
-    logRuntimeEvent("error", "cms.area_write.failed", {
-      message: "CMS area write failed.",
-      siteKey: context!.site!.key,
-      userId: context!.session?.userId ?? null,
-      method: request.method,
-      path: request.nextUrl.pathname,
-      targetType: "cms-area-draft",
-      error: normalizeLogThrowable(error),
-      meta: {
-        areaMask: validated.value.areaMask,
-      },
-    });
-    return NextResponse.json(
-      {
-        error: message,
-        details: detail ? [detail] : [],
-      },
-      { status: isSiteCmsWriteConflict(error) ? 409 : 500 },
-    );
-  }
+  });
 }
 
 /**
@@ -581,7 +547,16 @@ export async function handleSiteCmsAreaModulesWrite(request: NextRequest) {
     );
   }
 
-  try {
+  return runSiteCmsRouteAction(request, context!, {
+    event: "cms.area_modules_write.failed",
+    message: "CMS area Module write failed.",
+    targetType: "cms-area-modules-draft",
+    answer: "CMS area Module save failed.",
+    withDetails: true,
+    meta: {
+      areaMask: validated.value.areaMask,
+    },
+  }, async () => {
     const draft = await saveSiteAreaModulesDraftRevision(
       context!.site!.id,
       validated.value satisfies CmsAreaModulesWriteInput,
@@ -608,29 +583,7 @@ export async function handleSiteCmsAreaModulesWrite(request: NextRequest) {
       version: draft.draft.version,
       nextNodeSequence: draft.draft.nextNodeSequence,
     });
-  } catch (error) {
-    const detail = readSiteCmsErrorDetail(error);
-    const message = readSiteCmsErrorMessage(error, "CMS area Module save failed.");
-    logRuntimeEvent("error", "cms.area_modules_write.failed", {
-      message: "CMS area Module write failed.",
-      siteKey: context!.site!.key,
-      userId: context!.session?.userId ?? null,
-      method: request.method,
-      path: request.nextUrl.pathname,
-      targetType: "cms-area-modules-draft",
-      error: normalizeLogThrowable(error),
-      meta: {
-        areaMask: validated.value.areaMask,
-      },
-    });
-    return NextResponse.json(
-      {
-        error: message,
-        details: detail ? [detail] : [],
-      },
-      { status: isSiteCmsWriteConflict(error) ? 409 : 500 },
-    );
-  }
+  });
 }
 
 /** The Area a Module route names, by its key in the query or the body. */
@@ -660,7 +613,16 @@ export async function handleSiteCmsAreaModulesDelete(request: NextRequest) {
   }
   const { area, areaMask } = target;
 
-  try {
+  return runSiteCmsRouteAction(request, context!, {
+    event: "cms.area_modules_delete.failed",
+    pathChangeConflicts: true,
+    message: "CMS area Module draft delete failed.",
+    targetType: "cms-area-modules-draft",
+    answer: "CMS area Module draft delete failed.",
+    meta: {
+      areaMask,
+    },
+  }, async () => {
     const result = await deleteSiteAreaModulesDraftRevision(context!.site!.id, { areaMask });
 
     if (result.deleted) {
@@ -679,26 +641,7 @@ export async function handleSiteCmsAreaModulesDelete(request: NextRequest) {
       areaMask,
       deleted: result.deleted,
     });
-  } catch (error) {
-    logRuntimeEvent("error", "cms.area_modules_delete.failed", {
-      message: "CMS area Module draft delete failed.",
-      siteKey: context!.site!.key,
-      userId: context!.session?.userId ?? null,
-      method: request.method,
-      path: request.nextUrl.pathname,
-      targetType: "cms-area-modules-draft",
-      error: normalizeLogThrowable(error),
-      meta: {
-        areaMask,
-      },
-    });
-    return NextResponse.json(
-      {
-        error: readSiteCmsErrorMessage(error, "CMS area Module draft delete failed."),
-      },
-      { status: 500 },
-    );
-  }
+  });
 }
 
 /**
@@ -718,7 +661,16 @@ export async function handleSiteCmsAreaModulesDraftRead(request: NextRequest) {
   }
   const { areaMask } = target;
 
-  try {
+  return runSiteCmsRouteAction(request, context!, {
+    event: "cms.area_modules_draft_read.failed",
+    message: "CMS area Module draft read failed.",
+    targetType: "cms-area-modules-draft-read",
+    answer: "CMS area Module draft read failed.",
+    withDetails: true,
+    meta: {
+      areaMask,
+    },
+  }, async () => {
     const draft = await getSiteCurrentAreaModulesDraft(context!.site!.id, { areaMask });
 
     if (!draft) {
@@ -732,29 +684,7 @@ export async function handleSiteCmsAreaModulesDraftRead(request: NextRequest) {
       nextNodeSequence: draft.draft.nextNodeSequence,
       config: draft.config,
     });
-  } catch (error) {
-    const detail = readSiteCmsErrorDetail(error);
-    const message = readSiteCmsErrorMessage(error, "CMS area Module draft read failed.");
-    logRuntimeEvent("error", "cms.area_modules_draft_read.failed", {
-      message: "CMS area Module draft read failed.",
-      siteKey: context!.site!.key,
-      userId: context!.session?.userId ?? null,
-      method: request.method,
-      path: request.nextUrl.pathname,
-      targetType: "cms-area-modules-draft-read",
-      error: normalizeLogThrowable(error),
-      meta: {
-        areaMask,
-      },
-    });
-    return NextResponse.json(
-      {
-        error: message,
-        details: detail ? [detail] : [],
-      },
-      { status: 500 },
-    );
-  }
+  });
 }
 
 /**
@@ -774,20 +704,27 @@ export async function handleSiteCmsAreaModulesPublish(request: NextRequest) {
     revisionId?: unknown;
   } | null;
   const target = readSiteCmsAreaModulesTarget(request, payload);
-  const revisionIdValue =
-    readSiteCmsRequestSearchParam(request, "revisionId") ??
-    (typeof payload?.revisionId === "number" || typeof payload?.revisionId === "string"
-      ? String(payload.revisionId)
-      : null);
   if (!target) {
     return NextResponse.json({ error: "A known area must be provided." }, { status: 400 });
   }
   const { area, areaMask } = target;
 
-  const revisionId =
-    revisionIdValue && Number.isInteger(Number(revisionIdValue)) ? Number(revisionIdValue) : null;
+  const { revisionId, invalid } = readSiteCmsPublishRevision(request, payload);
+  if (invalid) {
+    return invalid;
+  }
 
-  try {
+  return runSiteCmsRouteAction(request, context!, {
+    event: "cms.area_modules_publish.failed",
+    message: "CMS area Module publish failed.",
+    targetType: "cms-area-modules-publish",
+    answer: "CMS area Module publish failed.",
+    withDetails: true,
+    meta: {
+      areaMask,
+      revisionId,
+    },
+  }, async () => {
     const result = await publishSiteAreaModulesRevision(context!.site!.id, { areaMask, revisionId });
 
     logSiteCmsAuditEvent(PhiCmsAuditEvent.AreaModulesPublished, {
@@ -828,30 +765,7 @@ export async function handleSiteCmsAreaModulesPublish(request: NextRequest) {
       revisionId: result.revisionId,
       config: result.config,
     });
-  } catch (error) {
-    const detail = readSiteCmsErrorDetail(error);
-    const message = readSiteCmsErrorMessage(error, "CMS area Module publish failed.");
-    logRuntimeEvent("error", "cms.area_modules_publish.failed", {
-      message: "CMS area Module publish failed.",
-      siteKey: context!.site!.key,
-      userId: context!.session?.userId ?? null,
-      method: request.method,
-      path: request.nextUrl.pathname,
-      targetType: "cms-area-modules-publish",
-      error: normalizeLogThrowable(error),
-      meta: {
-        areaMask,
-        revisionId,
-      },
-    });
-    return NextResponse.json(
-      {
-        error: message,
-        details: detail ? [detail] : [],
-      },
-      { status: isSiteCmsWriteConflict(error) ? 409 : 500 },
-    );
-  }
+  });
 }
 
 export async function handleSiteCmsPageDelete(request: NextRequest) {
@@ -860,18 +774,8 @@ export async function handleSiteCmsPageDelete(request: NextRequest) {
     return error;
   }
 
-  const payload = (await readSiteCmsRequestJson(request)) as {
-    area?: unknown;
-    path?: unknown;
-    ownerModuleId?: unknown;
-    presetKey?: unknown;
-  } | null;
-  const area = readSiteCmsRequestSearchParam(request, "area") ?? (typeof payload?.area === "string" ? payload.area : null);
-  const path = readSiteCmsRequestSearchParam(request, "path") ?? (typeof payload?.path === "string" ? payload.path : null);
-  const ownerModuleId = readSiteCmsRequestSearchParam(request, "ownerModuleId") ??
-    (typeof payload?.ownerModuleId === "string" ? payload.ownerModuleId : null);
-  const presetKey = readSiteCmsRequestSearchParam(request, "presetKey") ??
-    (typeof payload?.presetKey === "string" ? payload.presetKey : null);
+  const payload = (await readSiteCmsRequestJson(request)) as Record<string, unknown> | null;
+  const { area, path, ownerModuleId, presetKey } = readSiteCmsTargetParams(request, payload);
   const address = resolveCmsPageScopeAddress({ path, ownerModuleId, presetKey });
   if (!area || !address) {
     return NextResponse.json({ error: "area and either path or ownerModuleId plus presetKey must be provided." }, { status: 400 });
@@ -882,7 +786,17 @@ export async function handleSiteCmsPageDelete(request: NextRequest) {
     return NextResponse.json({ error: "Invalid area." }, { status: 400 });
   }
 
-  try {
+  return runSiteCmsRouteAction(request, context!, {
+    event: "cms.page_delete.failed",
+    pathChangeConflicts: true,
+    message: "CMS page delete failed.",
+    targetType: "cms-page",
+    answer: "CMS page delete failed.",
+    meta: {
+      areaMask,
+      cmsPath: path,
+    },
+  }, async () => {
     const result = await deleteSitePageDraftRevision(context!.site!.id, {
       areaMask,
       address,
@@ -908,27 +822,7 @@ export async function handleSiteCmsPageDelete(request: NextRequest) {
       path,
       deleted: result.deleted,
     });
-  } catch (error) {
-    logRuntimeEvent("error", "cms.page_delete.failed", {
-      message: "CMS page delete failed.",
-      siteKey: context!.site!.key,
-      userId: context!.session?.userId ?? null,
-      method: request.method,
-      path: request.nextUrl.pathname,
-      targetType: "cms-page",
-      error: normalizeLogThrowable(error),
-      meta: {
-        areaMask,
-        cmsPath: path,
-      },
-    });
-    return NextResponse.json(
-      {
-        error: readSiteCmsErrorMessage(error, "CMS page delete failed."),
-      },
-      { status: 500 },
-    );
-  }
+  });
 }
 
 export async function handleSiteCmsPageDraftRead(request: NextRequest) {
@@ -937,10 +831,7 @@ export async function handleSiteCmsPageDraftRead(request: NextRequest) {
     return error;
   }
 
-  const area = readSiteCmsRequestSearchParam(request, "area");
-  const path = readSiteCmsRequestSearchParam(request, "path");
-  const ownerModuleId = readSiteCmsRequestSearchParam(request, "ownerModuleId");
-  const presetKey = readSiteCmsRequestSearchParam(request, "presetKey");
+  const { area, path, ownerModuleId, presetKey } = readSiteCmsTargetParams(request, null);
   const address = resolveCmsPageScopeAddress({ path, ownerModuleId, presetKey });
   if (!area || !address) {
     return NextResponse.json({ error: "area and either path or ownerModuleId plus presetKey must be provided." }, { status: 400 });
@@ -951,7 +842,17 @@ export async function handleSiteCmsPageDraftRead(request: NextRequest) {
     return NextResponse.json({ error: "Invalid area." }, { status: 400 });
   }
 
-  try {
+  return runSiteCmsRouteAction(request, context!, {
+    event: "cms.page_draft_read.failed",
+    message: "CMS page draft read failed.",
+    targetType: "cms-page-draft-read",
+    answer: "CMS page draft read failed.",
+    withDetails: true,
+    meta: {
+      areaMask,
+      cmsPath: path,
+    },
+  }, async () => {
     const draft = await getSiteCurrentPageDraft(context!.site!.id, {
       areaMask,
       address,
@@ -970,30 +871,7 @@ export async function handleSiteCmsPageDraftRead(request: NextRequest) {
       sourcePreset: draft.tree.sourcePreset,
       page: draft.tree,
     });
-  } catch (error) {
-    const detail = readSiteCmsErrorDetail(error);
-    const message = readSiteCmsErrorMessage(error, "CMS page draft read failed.");
-    logRuntimeEvent("error", "cms.page_draft_read.failed", {
-      message: "CMS page draft read failed.",
-      siteKey: context!.site!.key,
-      userId: context!.session?.userId ?? null,
-      method: request.method,
-      path: request.nextUrl.pathname,
-      targetType: "cms-page-draft-read",
-      error: normalizeLogThrowable(error),
-      meta: {
-        areaMask,
-        cmsPath: path,
-      },
-    });
-    return NextResponse.json(
-      {
-        error: message,
-        details: detail ? [detail] : [],
-      },
-      { status: 500 },
-    );
-  }
+  });
 }
 
 export async function handleSiteCmsAreaDelete(request: NextRequest) {
@@ -1002,18 +880,9 @@ export async function handleSiteCmsAreaDelete(request: NextRequest) {
     return error;
   }
 
-  const payload = (await readSiteCmsRequestJson(request)) as {
-    area?: unknown;
-    ownerModuleId?: unknown;
-    presetKey?: unknown;
-  } | null;
-  const area = readSiteCmsRequestSearchParam(request, "area") ?? (typeof payload?.area === "string" ? payload.area : null);
-  const sourcePreset = resolveCmsPresetIdentity({
-    ownerModuleId: readSiteCmsRequestSearchParam(request, "ownerModuleId") ??
-      (typeof payload?.ownerModuleId === "string" ? payload.ownerModuleId : null),
-    presetKey: readSiteCmsRequestSearchParam(request, "presetKey") ??
-      (typeof payload?.presetKey === "string" ? payload.presetKey : null),
-  });
+  const payload = (await readSiteCmsRequestJson(request)) as Record<string, unknown> | null;
+  const { area, ownerModuleId, presetKey } = readSiteCmsTargetParams(request, payload);
+  const sourcePreset = resolveCmsPresetIdentity({ ownerModuleId, presetKey });
   if (!area || !sourcePreset) {
     return NextResponse.json({ error: "area, ownerModuleId, and presetKey must be provided." }, { status: 400 });
   }
@@ -1023,7 +892,16 @@ export async function handleSiteCmsAreaDelete(request: NextRequest) {
     return NextResponse.json({ error: "Invalid area." }, { status: 400 });
   }
 
-  try {
+  return runSiteCmsRouteAction(request, context!, {
+    event: "cms.area_delete.failed",
+    pathChangeConflicts: true,
+    message: "CMS area delete failed.",
+    targetType: "cms-area",
+    answer: "CMS area delete failed.",
+    meta: {
+      areaMask,
+    },
+  }, async () => {
     const result = await deleteSiteAreaDraftRevision(context!.site!.id, {
       areaMask,
       sourcePreset,
@@ -1045,26 +923,7 @@ export async function handleSiteCmsAreaDelete(request: NextRequest) {
       areaMask,
       deleted: result.deleted,
     });
-  } catch (error) {
-    logRuntimeEvent("error", "cms.area_delete.failed", {
-      message: "CMS area delete failed.",
-      siteKey: context!.site!.key,
-      userId: context!.session?.userId ?? null,
-      method: request.method,
-      path: request.nextUrl.pathname,
-      targetType: "cms-area",
-      error: normalizeLogThrowable(error),
-      meta: {
-        areaMask,
-      },
-    });
-    return NextResponse.json(
-      {
-        error: readSiteCmsErrorMessage(error, "CMS area delete failed."),
-      },
-      { status: 500 },
-    );
-  }
+  });
 }
 
 /**
@@ -1083,18 +942,9 @@ export async function handleSiteCmsAreaOverrideDelete(request: NextRequest) {
     return error;
   }
 
-  const payload = (await readSiteCmsRequestJson(request)) as {
-    area?: unknown;
-    ownerModuleId?: unknown;
-    presetKey?: unknown;
-  } | null;
-  const area = readSiteCmsRequestSearchParam(request, "area") ?? (typeof payload?.area === "string" ? payload.area : null);
-  const sourcePreset = resolveCmsPresetIdentity({
-    ownerModuleId: readSiteCmsRequestSearchParam(request, "ownerModuleId") ??
-      (typeof payload?.ownerModuleId === "string" ? payload.ownerModuleId : null),
-    presetKey: readSiteCmsRequestSearchParam(request, "presetKey") ??
-      (typeof payload?.presetKey === "string" ? payload.presetKey : null),
-  });
+  const payload = (await readSiteCmsRequestJson(request)) as Record<string, unknown> | null;
+  const { area, ownerModuleId, presetKey } = readSiteCmsTargetParams(request, payload);
+  const sourcePreset = resolveCmsPresetIdentity({ ownerModuleId, presetKey });
   if (!area || !sourcePreset) {
     return NextResponse.json({ error: "area, ownerModuleId, and presetKey must be provided." }, { status: 400 });
   }
@@ -1104,7 +954,16 @@ export async function handleSiteCmsAreaOverrideDelete(request: NextRequest) {
     return NextResponse.json({ error: "Invalid area." }, { status: 400 });
   }
 
-  try {
+  return runSiteCmsRouteAction(request, context!, {
+    event: "cms.area_override_delete.failed",
+    pathChangeConflicts: true,
+    message: "CMS area override delete failed.",
+    targetType: "cms-area-override",
+    answer: "CMS area override delete failed.",
+    meta: {
+      areaMask,
+    },
+  }, async () => {
     const result = await deleteSiteAreaOverride(context!.site!.id, {
       areaMask,
       sourcePreset,
@@ -1126,26 +985,7 @@ export async function handleSiteCmsAreaOverrideDelete(request: NextRequest) {
       areaMask,
       deleted: result.deleted,
     });
-  } catch (error) {
-    logRuntimeEvent("error", "cms.area_override_delete.failed", {
-      message: "CMS area override delete failed.",
-      siteKey: context!.site!.key,
-      userId: context!.session?.userId ?? null,
-      method: request.method,
-      path: request.nextUrl.pathname,
-      targetType: "cms-area-override",
-      error: normalizeLogThrowable(error),
-      meta: {
-        areaMask,
-      },
-    });
-    return NextResponse.json(
-      {
-        error: readSiteCmsErrorMessage(error, "CMS area override delete failed."),
-      },
-      { status: 500 },
-    );
-  }
+  });
 }
 
 /**
@@ -1161,18 +1001,9 @@ export async function handleSiteCmsPageOverrideDelete(request: NextRequest) {
     return error;
   }
 
-  const payload = (await readSiteCmsRequestJson(request)) as {
-    area?: unknown;
-    ownerModuleId?: unknown;
-    presetKey?: unknown;
-  } | null;
-  const area = readSiteCmsRequestSearchParam(request, "area") ?? (typeof payload?.area === "string" ? payload.area : null);
-  const sourcePreset = resolveCmsPresetIdentity({
-    ownerModuleId: readSiteCmsRequestSearchParam(request, "ownerModuleId") ??
-      (typeof payload?.ownerModuleId === "string" ? payload.ownerModuleId : null),
-    presetKey: readSiteCmsRequestSearchParam(request, "presetKey") ??
-      (typeof payload?.presetKey === "string" ? payload.presetKey : null),
-  });
+  const payload = (await readSiteCmsRequestJson(request)) as Record<string, unknown> | null;
+  const { area, ownerModuleId, presetKey } = readSiteCmsTargetParams(request, payload);
+  const sourcePreset = resolveCmsPresetIdentity({ ownerModuleId, presetKey });
   if (!area || !sourcePreset) {
     return NextResponse.json(
       { error: "area, ownerModuleId, and presetKey must be provided: only a Module's Page has a preset." },
@@ -1185,7 +1016,14 @@ export async function handleSiteCmsPageOverrideDelete(request: NextRequest) {
     return NextResponse.json({ error: "Invalid area." }, { status: 400 });
   }
 
-  try {
+  return runSiteCmsRouteAction(request, context!, {
+    event: "cms.page_override_delete.failed",
+    pathChangeConflicts: true,
+    message: "CMS page override delete failed.",
+    targetType: "cms-page-override",
+    answer: "CMS page override delete failed.",
+    meta: { areaMask },
+  }, async () => {
     const result = await deleteSitePageOverride(context!.site!.id, { areaMask, sourcePreset });
     if (result.deleted) {
       logSiteCmsAuditEvent(PhiCmsAuditEvent.PageOverrideDeleted, {
@@ -1199,22 +1037,7 @@ export async function handleSiteCmsPageOverrideDelete(request: NextRequest) {
       });
     }
     return NextResponse.json({ areaMask, deleted: result.deleted });
-  } catch (error) {
-    logRuntimeEvent("error", "cms.page_override_delete.failed", {
-      message: "CMS page override delete failed.",
-      siteKey: context!.site!.key,
-      userId: context!.session?.userId ?? null,
-      method: request.method,
-      path: request.nextUrl.pathname,
-      targetType: "cms-page-override",
-      error: normalizeLogThrowable(error),
-      meta: { areaMask },
-    });
-    return NextResponse.json(
-      { error: readSiteCmsErrorMessage(error, "CMS page override delete failed.") },
-      { status: 500 },
-    );
-  }
+  });
 }
 
 export async function handleSiteCmsAreaDraftRead(request: NextRequest) {
@@ -1223,11 +1046,8 @@ export async function handleSiteCmsAreaDraftRead(request: NextRequest) {
     return error;
   }
 
-  const area = readSiteCmsRequestSearchParam(request, "area");
-  const sourcePreset = resolveCmsPresetIdentity({
-    ownerModuleId: readSiteCmsRequestSearchParam(request, "ownerModuleId"),
-    presetKey: readSiteCmsRequestSearchParam(request, "presetKey"),
-  });
+  const { area, ownerModuleId, presetKey } = readSiteCmsTargetParams(request, null);
+  const sourcePreset = resolveCmsPresetIdentity({ ownerModuleId, presetKey });
   if (!area || !sourcePreset) {
     return NextResponse.json({ error: "area, ownerModuleId, and presetKey must be provided." }, { status: 400 });
   }
@@ -1237,7 +1057,16 @@ export async function handleSiteCmsAreaDraftRead(request: NextRequest) {
     return NextResponse.json({ error: "Invalid area." }, { status: 400 });
   }
 
-  try {
+  return runSiteCmsRouteAction(request, context!, {
+    event: "cms.area_draft_read.failed",
+    message: "CMS area draft read failed.",
+    targetType: "cms-area-draft-read",
+    answer: "CMS area draft read failed.",
+    withDetails: true,
+    meta: {
+      areaMask,
+    },
+  }, async () => {
     const draft = await getSiteCurrentAreaDraft(context!.site!.id, {
       areaMask,
       sourcePreset,
@@ -1255,29 +1084,7 @@ export async function handleSiteCmsAreaDraftRead(request: NextRequest) {
       sourcePreset: draft.preset.sourcePreset,
       preset: draft.preset,
     });
-  } catch (error) {
-    const detail = readSiteCmsErrorDetail(error);
-    const message = readSiteCmsErrorMessage(error, "CMS area draft read failed.");
-    logRuntimeEvent("error", "cms.area_draft_read.failed", {
-      message: "CMS area draft read failed.",
-      siteKey: context!.site!.key,
-      userId: context!.session?.userId ?? null,
-      method: request.method,
-      path: request.nextUrl.pathname,
-      targetType: "cms-area-draft-read",
-      error: normalizeLogThrowable(error),
-      meta: {
-        areaMask,
-      },
-    });
-    return NextResponse.json(
-      {
-        error: message,
-        details: detail ? [detail] : [],
-      },
-      { status: 500 },
-    );
-  }
+  });
 }
 
 /** More Areas than a Site has would be a request nobody needs answered in one go. */
@@ -1335,7 +1142,16 @@ export async function handleSiteCmsAreaStructuresRead(request: NextRequest) {
 
   const siteId = context!.site!.id;
   const locale = resolveSiteReadLocale(request);
-  try {
+  return runSiteCmsRouteAction(request, context!, {
+    event: "cms.area_structures_read.failed",
+    message: "CMS area structures read failed.",
+    targetType: "cms-area-structures-read",
+    answer: "CMS area structures read failed.",
+    withDetails: true,
+    meta: {
+      areas: requests.map((entry) => entry.area),
+    },
+  }, async () => {
     const stored = await readSiteStoredAreas(siteId, requests, locale);
     const areas = requests.map(({ area, areaMask }, index) => {
       const { structure, modules } = stored[index]!;
@@ -1369,29 +1185,7 @@ export async function handleSiteCmsAreaStructuresRead(request: NextRequest) {
       };
     });
     return NextResponse.json({ areas });
-  } catch (error) {
-    const detail = readSiteCmsErrorDetail(error);
-    const message = readSiteCmsErrorMessage(error, "CMS area structures read failed.");
-    logRuntimeEvent("error", "cms.area_structures_read.failed", {
-      message: "CMS area structures read failed.",
-      siteKey: context!.site!.key,
-      userId: context!.session?.userId ?? null,
-      method: request.method,
-      path: request.nextUrl.pathname,
-      targetType: "cms-area-structures-read",
-      error: normalizeLogThrowable(error),
-      meta: {
-        areas: requests.map((entry) => entry.area),
-      },
-    });
-    return NextResponse.json(
-      {
-        error: message,
-        details: detail ? [detail] : [],
-      },
-      { status: 500 },
-    );
-  }
+  });
 }
 
 export async function handleSiteCmsPagePublish(request: NextRequest) {
@@ -1400,31 +1194,17 @@ export async function handleSiteCmsPagePublish(request: NextRequest) {
     return error;
   }
 
-  const payload = (await readSiteCmsRequestJson(request)) as {
-    area?: unknown;
-    path?: unknown;
-    ownerModuleId?: unknown;
-    presetKey?: unknown;
-    revisionId?: unknown;
-  } | null;
-  const area = readSiteCmsRequestSearchParam(request, "area") ?? (typeof payload?.area === "string" ? payload.area : null);
-  const path = readSiteCmsRequestSearchParam(request, "path") ?? (typeof payload?.path === "string" ? payload.path : null);
-  const ownerModuleId = readSiteCmsRequestSearchParam(request, "ownerModuleId") ??
-    (typeof payload?.ownerModuleId === "string" ? payload.ownerModuleId : null);
-  const presetKey = readSiteCmsRequestSearchParam(request, "presetKey") ??
-    (typeof payload?.presetKey === "string" ? payload.presetKey : null);
+  const payload = (await readSiteCmsRequestJson(request)) as Record<string, unknown> | null;
+  const { area, path, ownerModuleId, presetKey } = readSiteCmsTargetParams(request, payload);
   const address = resolveCmsPageScopeAddress({ path, ownerModuleId, presetKey });
-  const revisionIdValue =
-    readSiteCmsRequestSearchParam(request, "revisionId") ??
-    (typeof payload?.revisionId === "number" || typeof payload?.revisionId === "string"
-      ? String(payload.revisionId)
-      : null);
   if (!area || !address) {
     return NextResponse.json({ error: "area and either path or ownerModuleId plus presetKey must be provided." }, { status: 400 });
   }
 
-  const revisionId =
-    revisionIdValue && Number.isInteger(Number(revisionIdValue)) ? Number(revisionIdValue) : null;
+  const { revisionId, invalid } = readSiteCmsPublishRevision(request, payload);
+  if (invalid) {
+    return invalid;
+  }
   const areaMask = resolveAreaMask(area);
   if (!areaMask) {
     return NextResponse.json({ error: "Invalid area." }, { status: 400 });
@@ -1432,7 +1212,20 @@ export async function handleSiteCmsPagePublish(request: NextRequest) {
 
   const locale = resolveSiteReadLocale(request);
 
-  try {
+  return runSiteCmsRouteAction(request, context!, {
+    event: "cms.page_publish.failed",
+    pathChangeConflicts: true,
+    message: "CMS page publish failed.",
+    targetType: "cms-page-publish",
+    answer: "CMS page publish failed.",
+    withDetails: true,
+    meta: {
+      areaMask,
+      cmsPath: path,
+      locale,
+      revisionId,
+    },
+  }, async () => {
     const result = await publishSitePageRevision(
       context!.site!.id,
       {
@@ -1475,38 +1268,7 @@ export async function handleSiteCmsPagePublish(request: NextRequest) {
       page: result.page,
       ...(result.moved ? { movedFrom: result.moved.movedFrom, movedTo: result.moved.movedTo } : {}),
     });
-  } catch (error) {
-    const detail = readSiteCmsErrorDetail(error);
-    const message = readSiteCmsErrorMessage(error, "CMS page publish failed.");
-    logRuntimeEvent("error", "cms.page_publish.failed", {
-      message: "CMS page publish failed.",
-      siteKey: context!.site!.key,
-      userId: context!.session?.userId ?? null,
-      method: request.method,
-      path: request.nextUrl.pathname,
-      targetType: "cms-page-publish",
-      error: normalizeLogThrowable(error),
-      meta: {
-        areaMask,
-        cmsPath: path,
-        locale,
-        revisionId,
-      },
-    });
-    return NextResponse.json(
-      {
-        error: message,
-        details: detail ? [detail] : [],
-      },
-      // A pending path another Page took, or settled beneath, since it was proposed is a conflict the
-      // Builder can resolve, not a fault of the server.
-      {
-        status: error instanceof SitePagePathChangeError || isSiteCmsWriteConflict(error)
-          ? 409
-          : 500,
-      },
-    );
-  }
+  });
 }
 
 export async function handleSiteCmsAreaPublish(request: NextRequest) {
@@ -1515,30 +1277,17 @@ export async function handleSiteCmsAreaPublish(request: NextRequest) {
     return error;
   }
 
-  const payload = (await readSiteCmsRequestJson(request)) as {
-    area?: unknown;
-    ownerModuleId?: unknown;
-    presetKey?: unknown;
-    revisionId?: unknown;
-  } | null;
-  const area = readSiteCmsRequestSearchParam(request, "area") ?? (typeof payload?.area === "string" ? payload.area : null);
-  const revisionIdValue =
-    readSiteCmsRequestSearchParam(request, "revisionId") ??
-    (typeof payload?.revisionId === "number" || typeof payload?.revisionId === "string"
-      ? String(payload.revisionId)
-      : null);
-  const sourcePreset = resolveCmsPresetIdentity({
-    ownerModuleId: readSiteCmsRequestSearchParam(request, "ownerModuleId") ??
-      (typeof payload?.ownerModuleId === "string" ? payload.ownerModuleId : null),
-    presetKey: readSiteCmsRequestSearchParam(request, "presetKey") ??
-      (typeof payload?.presetKey === "string" ? payload.presetKey : null),
-  });
+  const payload = (await readSiteCmsRequestJson(request)) as Record<string, unknown> | null;
+  const { area, ownerModuleId, presetKey } = readSiteCmsTargetParams(request, payload);
+  const sourcePreset = resolveCmsPresetIdentity({ ownerModuleId, presetKey });
   if (!area || !sourcePreset) {
     return NextResponse.json({ error: "area, ownerModuleId, and presetKey must be provided." }, { status: 400 });
   }
 
-  const revisionId =
-    revisionIdValue && Number.isInteger(Number(revisionIdValue)) ? Number(revisionIdValue) : null;
+  const { revisionId, invalid } = readSiteCmsPublishRevision(request, payload);
+  if (invalid) {
+    return invalid;
+  }
   const areaMask = resolveAreaMask(area);
   if (!areaMask) {
     return NextResponse.json({ error: "Invalid area." }, { status: 400 });
@@ -1546,7 +1295,18 @@ export async function handleSiteCmsAreaPublish(request: NextRequest) {
 
   const locale = resolveSiteReadLocale(request);
 
-  try {
+  return runSiteCmsRouteAction(request, context!, {
+    event: "cms.area_publish.failed",
+    message: "CMS area publish failed.",
+    targetType: "cms-area-publish",
+    answer: "CMS area publish failed.",
+    withDetails: true,
+    meta: {
+      areaMask,
+      locale,
+      revisionId,
+    },
+  }, async () => {
     const result = await publishSiteAreaRevision(
       context!.site!.id,
       {
@@ -1580,29 +1340,5 @@ export async function handleSiteCmsAreaPublish(request: NextRequest) {
       revisionId: result.revisionId,
       preset: result.preset,
     });
-  } catch (error) {
-    const detail = readSiteCmsErrorDetail(error);
-    const message = readSiteCmsErrorMessage(error, "CMS area publish failed.");
-    logRuntimeEvent("error", "cms.area_publish.failed", {
-      message: "CMS area publish failed.",
-      siteKey: context!.site!.key,
-      userId: context!.session?.userId ?? null,
-      method: request.method,
-      path: request.nextUrl.pathname,
-      targetType: "cms-area-publish",
-      error: normalizeLogThrowable(error),
-      meta: {
-        areaMask,
-        locale,
-        revisionId,
-      },
-    });
-    return NextResponse.json(
-      {
-        error: message,
-        details: detail ? [detail] : [],
-      },
-      { status: isSiteCmsWriteConflict(error) ? 409 : 500 },
-    );
-  }
+  });
 }

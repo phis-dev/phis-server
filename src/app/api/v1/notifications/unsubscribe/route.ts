@@ -12,7 +12,7 @@ import {
   readPhiUnsubscribeTokenSubject,
   verifyPhiUnsubscribeToken,
 } from "@/lib/notifications/links";
-import { requireSiteFromRequest } from "@/lib/site-context";
+import { resolveSiteFromHeaders } from "@/lib/site-context";
 
 export const dynamic = "force-dynamic";
 
@@ -44,7 +44,7 @@ const INVALID = {
 } as const;
 
 async function resolveOutcome(request: NextRequest, token: string, act: boolean) {
-  const site = await requireSiteFromRequest(request);
+  const site = await resolveSiteFromHeaders(request.headers);
   if (!site) {
     return { status: 404 as const, body: { error: "Site not found." } };
   }

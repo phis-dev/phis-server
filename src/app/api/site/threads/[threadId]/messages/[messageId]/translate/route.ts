@@ -40,11 +40,8 @@ export async function POST(
     return error;
   }
 
-  const site = context?.site;
-  const userId = context?.session?.userId ?? null;
-  if (!site || !userId) {
-    return NextResponse.json({ error: "Authentication required." }, { status: 401 });
-  }
+  const { site } = context;
+  const { userId } = context.session;
 
   const { threadId: rawThreadId, messageId: rawMessageId } = await params;
   const threadId = parseStrictPositiveInt(rawThreadId);

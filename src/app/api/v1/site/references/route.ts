@@ -3,11 +3,10 @@ import { NextResponse } from "next/server";
 
 import { listPublicSiteSpaceMediaAssetsByIds } from "@/db/media";
 import { readSitePageScopeTargets } from "@/db/site-pages";
-import { guardApiV1 } from "@/lib/api-v1-guard";
+import { requirePhisSiteRequest } from "@/lib/api-v1-site-request";
 import { isPhisCmsAreaKey, resolvePhisCmsAreaMask } from "@/lib/constants/cms-areas";
 import { readPhiPageReference } from "@/lib/internal-references";
 import { serializeMediaAssetForPublicReference } from "@/lib/media-response";
-import { requireSiteFromRequest } from "@/lib/site-context";
 
 const MAX_REFERENCES_PER_REQUEST = 256;
 
@@ -24,10 +23,8 @@ const MAX_REFERENCES_PER_REQUEST = 256;
  * authorized as a preview; the token is the caller's, so the flag says what the render is, not who may.
  */
 export async function POST(request: NextRequest) {
-  const guardError = await guardApiV1(request, { token: "site" });
-  if (guardError) return guardError;
-  const site = await requireSiteFromRequest(request);
-  if (!site) return NextResponse.json({ error: "Site not found." }, { status: 404 });
+  const { site, error } = await requirePhisSiteRequest(request);
+  if (error) return error;
 
   const body = (await request.json().catch(() => null)) as {
     area?: unknown;

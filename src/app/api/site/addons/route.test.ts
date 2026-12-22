@@ -8,7 +8,7 @@ vi.mock("server-only", () => ({}));
 const mocks = vi.hoisted(() => ({ actor: vi.fn(), installed: {} as Record<string, unknown> }));
 
 vi.mock("@/lib/api-v1-guard", () => ({ guardApiV1: async () => null, readApiV1TokenMode: async () => "site" }));
-vi.mock("@/lib/site-context", () => ({ requireSiteFromRequest: async () => ({ id: 4, key: "example" }) }));
+vi.mock("@/lib/site-context", () => ({ resolveSiteFromHeaders: async () => ({ id: 4, key: "example" }) }));
 vi.mock("@/db/site-request-actor", () => ({ getSiteRequestActorFromRequest: mocks.actor }));
 vi.mock("@/db/user-sessions", () => ({ touchSession: async () => undefined }));
 vi.mock("@/lib/addons/installed", () => ({ getPhisAddonInstalledManifest: () => mocks.installed }));

@@ -62,6 +62,9 @@ import {
 import { commandExists, obtainPhiCertificate, runPhiSystemCommand, type PhiCommandStep } from "./proxy.mts";
 import { describePhiLinuxOnly, reloadPhiWebServer } from "./service.mts";
 import { resolvePhiStorageAdapter, type StorageSecretReader } from "./storage.mts";
+import type { FlagMap } from "./argv.mts";
+
+export type { FlagMap };
 
 /**
  * `phis cdn`: a Site's CDN, as the operator runs it.
@@ -78,8 +81,6 @@ import { resolvePhiStorageAdapter, type StorageSecretReader } from "./storage.mt
  *
  * See GROUPS_AND_STORAGE.md, "A Site's CDN".
  */
-
-export type FlagMap = Map<string, string | boolean>;
 
 export type PhisCdnCommandDeps = {
   root: string;

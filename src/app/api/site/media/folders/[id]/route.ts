@@ -14,9 +14,8 @@ import {
   requireMediaManagementSiteContext,
   requireMediaSpaceReadContext,
 } from "@/lib/guards/site-media-api";
-import { logRuntimeEvent, normalizeLogThrowable } from "@/lib/log";
 import { resolveAuthorizedMediaSpace } from "@/db/media-spaces";
-import { nextMediaSpaceError } from "@/lib/media-response";
+import { nextMediaRouteFailure, nextMediaSpaceError } from "@/lib/media-response";
 import { collectInstalledModuleMediaFolderReferences } from "@/lib/site-module-media-delete-guard";
 import {
   normalizeNonNegativeInteger,
@@ -83,17 +82,12 @@ export async function GET(
       folder,
     });
   } catch (error) {
-    logRuntimeEvent("error", "media.folder.read_failed", {
-      message: error instanceof Error ? error.message : "Media Folder read failed.",
+    return nextMediaRouteFailure(request, error, {
       siteKey,
-      method: request.method,
-      path: request.nextUrl.pathname,
-      error: normalizeLogThrowable(error),
+      event: "media.folder.read_failed",
+      code: "media_folder_read_failed",
+      message: "Media Folder read failed.",
     });
-    return NextResponse.json(
-      { error: "media_folder_read_failed", message: "Media Folder read failed." },
-      { status: 500 },
-    );
   }
 }
 
@@ -184,17 +178,12 @@ export async function PATCH(
       folder: updated,
     });
   } catch (error) {
-    logRuntimeEvent("error", "media.folder.update_failed", {
-      message: error instanceof Error ? error.message : "Media Folder update failed.",
+    return nextMediaRouteFailure(request, error, {
       siteKey,
-      method: request.method,
-      path: request.nextUrl.pathname,
-      error: normalizeLogThrowable(error),
+      event: "media.folder.update_failed",
+      code: "media_folder_update_failed",
+      message: "Media Folder update failed.",
     });
-    return NextResponse.json(
-      { error: "media_folder_update_failed", message: "Media Folder update failed." },
-      { status: 500 },
-    );
   }
 }
 
@@ -248,16 +237,11 @@ export async function DELETE(
       ok: deleted,
     });
   } catch (error) {
-    logRuntimeEvent("error", "media.folder.delete_failed", {
-      message: error instanceof Error ? error.message : "Media Folder delete failed.",
+    return nextMediaRouteFailure(request, error, {
       siteKey,
-      method: request.method,
-      path: request.nextUrl.pathname,
-      error: normalizeLogThrowable(error),
+      event: "media.folder.delete_failed",
+      code: "media_folder_delete_failed",
+      message: "Media Folder delete failed.",
     });
-    return NextResponse.json(
-      { error: "media_folder_delete_failed", message: "Media Folder delete failed." },
-      { status: 500 },
-    );
   }
 }

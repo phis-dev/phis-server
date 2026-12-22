@@ -13,7 +13,7 @@ const mocks = vi.hoisted(() => ({
 
 vi.mock("@/lib/site-auth/authenticated-site-user", () => ({ requireAuthenticatedSiteUser: mocks.guard }));
 vi.mock("@/db/user-profiles", () => ({ setUserProfilePhones: mocks.setPhones, getUserProfileByUserId: mocks.profile }));
-vi.mock("@/lib/site-context", () => ({ requireSiteFromRequest: async () => ({ id: 4, key: "example", defaultLocale: "en" }) }));
+vi.mock("@/lib/site-context", () => ({ resolveSiteFromHeaders: async () => ({ id: 4, key: "example", defaultLocale: "en" }) }));
 vi.mock("@/db/site-request-actor", () => ({ getSiteRequestActorFromRequest: mocks.actor }));
 vi.mock("@/db/user-sessions", () => ({ touchSession: async () => undefined }));
 vi.mock("@/db/sites", () => ({ readSiteLocaleCodes: async () => ["en"] }));

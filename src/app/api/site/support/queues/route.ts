@@ -12,12 +12,12 @@ import {
   requireSiteMaintainerApiContext,
   requireSiteSupportApiContext,
 } from "@/lib/guards/site-admin-api";
-import { readRequestBody } from "@/lib/helpers/request";
+import { normalizeNullableInteger, readRequestBody } from "@/lib/helpers/request";
 import {
   readSupportAdministrationKey,
   readSupportAdministrationName,
-  readSupportInteger,
   refuseSupportAdministration,
+  refuseSupportIntegers,
 } from "@/lib/guards/site-support-administration";
 
 export const dynamic = "force-dynamic";
@@ -70,12 +70,17 @@ export async function POST(request: NextRequest) {
   const body = await readRequestBody(request);
   const key = readSupportAdministrationKey(body.key);
   const name = readSupportAdministrationName(body.name);
-  const groupId = readSupportInteger(body.groupId);
+  const groupId = normalizeNullableInteger(body.groupId);
   if (!key || !name || groupId == null) {
     return NextResponse.json(
       { error: "A queue needs a key, a name, and the group it routes to." },
       { status: 400 },
     );
+  }
+
+  const refusal = refuseSupportIntegers(body, ["flags", "sortOrder"]);
+  if (refusal) {
+    return refusal;
   }
 
   try {
@@ -84,8 +89,8 @@ export async function POST(request: NextRequest) {
       groupId,
       key,
       name,
-      flags: readSupportInteger(body.flags) ?? 0,
-      sortOrder: readSupportInteger(body.sortOrder) ?? 0,
+      flags: normalizeNullableInteger(body.flags) ?? 0,
+      sortOrder: normalizeNullableInteger(body.sortOrder) ?? 0,
     });
     return NextResponse.json({ id }, { status: 201 });
   } catch (cause) {

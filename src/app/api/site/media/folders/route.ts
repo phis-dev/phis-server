@@ -7,9 +7,8 @@ import {
   requireMediaManagementSiteContext,
   requireMediaSpaceReadContext,
 } from "@/lib/guards/site-media-api";
-import { logRuntimeEvent, normalizeLogThrowable } from "@/lib/log";
 import { resolveAuthorizedMediaSpace } from "@/db/media-spaces";
-import { nextMediaSpaceError, serializeMediaSpace } from "@/lib/media-response";
+import { nextMediaRouteFailure, nextMediaSpaceError, serializeMediaSpace } from "@/lib/media-response";
 import {
   normalizeNonNegativeInteger,
   normalizeString,
@@ -47,17 +46,12 @@ export async function GET(request: NextRequest) {
       folders,
     });
   } catch (error) {
-    logRuntimeEvent("error", "media.folders.list_failed", {
-      message: error instanceof Error ? error.message : "Media Folder list failed.",
+    return nextMediaRouteFailure(request, error, {
       siteKey,
-      method: request.method,
-      path: request.nextUrl.pathname,
-      error: normalizeLogThrowable(error),
+      event: "media.folders.list_failed",
+      code: "media_folders_list_failed",
+      message: "Media Folder list failed.",
     });
-    return NextResponse.json(
-      { error: "media_folders_list_failed", message: "Media Folder list failed." },
-      { status: 500 },
-    );
   }
 }
 
@@ -119,19 +113,14 @@ export async function POST(request: NextRequest) {
       folder,
     });
   } catch (error) {
-    logRuntimeEvent("error", "media.folders.create_failed", {
-      message: error instanceof Error ? error.message : "Media Folder create failed.",
+    return nextMediaRouteFailure(request, error, {
       siteKey,
-      method: request.method,
-      path: request.nextUrl.pathname,
-      error: normalizeLogThrowable(error),
+      event: "media.folders.create_failed",
+      code: "media_folders_create_failed",
+      message: "Media Folder create failed.",
       meta: {
         name,
       },
     });
-    return NextResponse.json(
-      { error: "media_folders_create_failed", message: "Media Folder create failed." },
-      { status: 500 },
-    );
   }
 }

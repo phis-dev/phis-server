@@ -1,4 +1,4 @@
-import { NextResponse } from "next/server";
+import { NextResponse, type NextRequest } from "next/server";
 
 import type { MediaAssetRecord } from "@/db/media";
 import {
@@ -10,6 +10,7 @@ import {
   type SiteMediaConfigRecord,
 } from "@/db/media-spaces";
 import { PhiImageAssetVariantKey, resolvePhiMediaKindFromContentType } from "@/lib/constants/media";
+import { logRuntimeEvent } from "@/lib/log";
 import { isPhiFontSubsetKey, type PhiFontCoverage, type PhiFontMetrics, type PhiMediaSpaceKind } from "@phis/contracts/media";
 
 /**
@@ -374,4 +375,21 @@ export function nextMediaSpaceError(reason: MediaSpaceResolutionError) {
     { error: reason, message: MEDIA_SPACE_ERROR_MESSAGE[reason] },
     { status: MEDIA_SPACE_ERROR_STATUS[reason] },
   );
+}
+
+/** Logs a Media route's fault and answers it 500 under the route's error code. */
+export function nextMediaRouteFailure(
+  request: NextRequest,
+  error: unknown,
+  failure: { siteKey: string | null; event: string; code: string; message: string; meta?: Record<string, unknown> },
+) {
+  logRuntimeEvent("error", failure.event, {
+    message: error instanceof Error ? error.message : failure.message,
+    siteKey: failure.siteKey,
+    method: request.method,
+    path: request.nextUrl.pathname,
+    error,
+    ...(failure.meta ? { meta: failure.meta } : {}),
+  });
+  return NextResponse.json({ error: failure.code, message: failure.message }, { status: 500 });
 }

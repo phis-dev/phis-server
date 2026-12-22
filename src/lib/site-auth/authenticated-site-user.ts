@@ -3,7 +3,7 @@ import { NextResponse } from "next/server";
 
 import { getSiteRequestActorFromRequest } from "@/db/site-request-actor";
 import { verifyCsrfRequest } from "@/lib/auth";
-import { requireSiteFromRequest } from "@/lib/site-context";
+import { resolveSiteFromHeaders } from "@/lib/site-context";
 
 /**
  * The first two links on their own, for the writes that come before any session exists: sign-in and
@@ -14,7 +14,7 @@ import { requireSiteFromRequest } from "@/lib/site-context";
  * it; a missing Site carries nothing to name.
  */
 export async function requireCsrfCheckedSite(request: NextRequest) {
-  const site = await requireSiteFromRequest(request);
+  const site = await resolveSiteFromHeaders(request.headers);
   if (!site) {
     return refuse(NextResponse.json({ error: "Missing site context." }, { status: 400 }));
   }

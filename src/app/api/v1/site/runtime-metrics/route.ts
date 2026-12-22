@@ -1,8 +1,7 @@
 import { NextRequest, NextResponse } from "next/server";
 
-import { guardApiV1 } from "@/lib/api-v1-guard";
+import { requirePhisSiteRequest } from "@/lib/api-v1-site-request";
 import { PHIS_SITE_INSTANCE_ID_PATTERN, recordPhisSiteMemorySample } from "@/lib/runtime-metrics";
-import { requireSiteFromRequest } from "@/lib/site-context";
 
 /**
  * `POST /api/v1/site/runtime-metrics` `{ instanceId, rssBytes }` -- a Site process reporting its resident
@@ -12,11 +11,8 @@ import { requireSiteFromRequest } from "@/lib/site-context";
  * instances (`single`, or the number in `PHIS_SITE_INSTANCE`), and a second report for the same boundary is ignored.
  */
 export async function POST(request: NextRequest) {
-  const guardError = await guardApiV1(request, { token: "site" });
-  if (guardError) return guardError;
-
-  const site = await requireSiteFromRequest(request);
-  if (!site) return NextResponse.json({ error: "Site not found." }, { status: 404 });
+  const { site, error } = await requirePhisSiteRequest(request);
+  if (error) return error;
 
   const body: unknown = await request.json().catch(() => null);
   const record = typeof body === "object" && body !== null && !Array.isArray(body) ? (body as Record<string, unknown>) : null;

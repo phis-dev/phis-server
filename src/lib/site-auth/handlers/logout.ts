@@ -2,10 +2,10 @@ import { NextRequest, NextResponse } from "next/server";
 
 import { getSessionFromRequest, revokeSession } from "@/db/user-sessions";
 import { clearAreaCookie, clearCsrfCookie, clearSessionCookie, verifyCsrfRequest } from "@/lib/auth";
-import { requireSiteFromRequest } from "@/lib/site-context";
+import { resolveSiteFromHeaders } from "@/lib/site-context";
 
 export async function POST(request: NextRequest) {
-  const site = await requireSiteFromRequest(request);
+  const site = await resolveSiteFromHeaders(request.headers);
   if (!site) {
     return NextResponse.json({ error: "Missing site context." }, { status: 400 });
   }

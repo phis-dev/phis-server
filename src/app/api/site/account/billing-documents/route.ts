@@ -23,7 +23,7 @@ export async function GET(request: NextRequest) {
   if (error) return error;
   try {
     const query = request.nextUrl.searchParams;
-    const year = readPhisBillingYearParam(query.get("year"));
+    const year = readPhisBillingYearParam(query.get("year"), context.site.timeZone);
     const subjectId = await findPhisBillingSubjectOfUser(getPool(), context.site.id, context.session.userId);
     if (subjectId === null) return NextResponse.json({ documents: [], cursor: null });
     const page = await listPhisBillingDocuments(getPool(), {

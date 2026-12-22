@@ -5,7 +5,7 @@ import { createJsonResponse } from "@/lib/api-response";
 import { guardApiV1, readApiV1TokenMode } from "@/lib/api-v1-guard";
 import { getPhisConfig } from "@/lib/config";
 import { PHI_CANONICAL_SOURCE_LOCALE } from "@/lib/locale";
-import { requireSiteFromRequest } from "@/lib/site-context";
+import { resolveSiteFromHeaders } from "@/lib/site-context";
 import { getConfiguredTranslationSupportedLocalesSync } from "@/lib/translation-locale-options";
 
 const CACHE_CONTROL = "public, max-age=300, stale-while-revalidate=3600";
@@ -51,7 +51,7 @@ export async function GET(request: Request) {
     );
   }
 
-  const site = await requireSiteFromRequest(request);
+  const site = await resolveSiteFromHeaders(request.headers);
   if (!site) {
     return NextResponse.json({ error: "Site not found." }, { status: 404 });
   }

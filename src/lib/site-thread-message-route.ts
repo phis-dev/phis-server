@@ -35,11 +35,8 @@ export async function writePhisSiteThreadMessage(
     return error;
   }
 
-  const site = context?.site;
-  const userId = context?.session?.userId ?? null;
-  if (!site || !userId) {
-    return NextResponse.json({ error: "Authentication required." }, { status: 401 });
-  }
+  const { site } = context;
+  const { userId } = context.session;
 
   if (!threadId) {
     return NextResponse.json({ error: "Invalid thread id." }, { status: 400 });

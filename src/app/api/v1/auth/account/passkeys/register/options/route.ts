@@ -1,17 +1,14 @@
 import { NextRequest, NextResponse } from "next/server";
 
 import { getUserAccountById } from "@/db/user-accounts";
-import { getSessionFromRequest } from "@/db/user-sessions";
-import { verifyCsrfRequest } from "@/lib/auth";
-import { guardApiV1 } from "@/lib/api-v1-guard";
 import { resolveWorkflowMethodKeys } from "@/lib/site-auth/assurance";
+import { requirePhisAuthSession } from "@/lib/site-auth/auth-request";
 import { PHI_AUTH_SESSION_STATES } from "@/lib/site-auth/contracts";
 import {
   PASSKEY_METHOD_DISABLED_RESPONSE,
   readSitePasskeyAvailability,
 } from "@/lib/site-auth/passkey-responses";
 import { createPasskeyRegistrationOptions } from "@/lib/site-auth/passkeys";
-import { requireSiteFromExplicitKeyRequest } from "@/lib/site-context";
 
 export const dynamic = "force-dynamic";
 
@@ -22,18 +19,8 @@ export const dynamic = "force-dynamic";
  * for one `register/verify` within five minutes.
  */
 export async function POST(request: NextRequest) {
-  const guardError = await guardApiV1(request, { token: "site" });
-  if (guardError) return guardError;
-  const siteContext = await requireSiteFromExplicitKeyRequest(request);
-  if (siteContext.error || !siteContext.site) return siteContext.error;
-  if (!verifyCsrfRequest(request)) {
-    return NextResponse.json({ error: "Invalid CSRF token." }, { status: 403 });
-  }
-  const site = siteContext.site;
-  const session = await getSessionFromRequest(request, site.id, { allowIncomplete: true });
-  if (!session) {
-    return NextResponse.json({ error: "Authentication required." }, { status: 401 });
-  }
+  const { site, session, error } = await requirePhisAuthSession(request, { allowIncomplete: true });
+  if (error) return error;
   if (session.authState === PHI_AUTH_SESSION_STATES.factorEnrollmentRequired) {
     const methodKeys = await resolveWorkflowMethodKeys(session);
     if (!methodKeys.includes("passkey")) {

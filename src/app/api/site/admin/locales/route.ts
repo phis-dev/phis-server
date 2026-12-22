@@ -168,6 +168,9 @@ export async function PATCH(request: NextRequest) {
     if (!locale || !availableCodes.has(locale)) {
       return NextResponse.json({ error: "Unsupported locale." }, { status: 400 });
     }
+    if (!translation) {
+      return NextResponse.json({ error: "A valid message id and translation are required." }, { status: 400 });
+    }
 
     const updated = await updateSiteTranslation({
       siteId: site.id,

@@ -337,7 +337,7 @@ import {
   type PhiSiteScaffoldRuntime,
 } from "../lib/site-scaffold.mts";
 import { flattenPhiSiteVersions, resolvePhiSiteScaffoldVersions } from "../lib/site-versions.mts";
-import { parsePhisArgv, type FlagMap } from "./argv.mts";
+import { readTrimmedFlag as getOptionalFlag, requireFlag as getRequiredFlag, parsePhisArgv, type FlagMap } from "./argv.mts";
 import { ensurePhisAddonGeneratedSecrets, findPhisAddonMissingSecrets } from "../lib/addons/secrets-declared.ts";
 import { normalizePhiEmail, normalizePhiSiteKey } from "../lib/helpers/normalize.ts";
 import { normalizePhiTimeZone } from "../lib/helpers/time-zone.ts";
@@ -864,15 +864,6 @@ function printVersion(json: boolean) {
   console.log(packageJson.version);
 }
 
-function getRequiredFlag(flags: FlagMap, key: string) {
-  const value = flags.get(key);
-  if (typeof value !== "string" || !value.trim()) {
-    throw new Error(`Missing --${key}.`);
-  }
-
-  return value.trim();
-}
-
 function printConfigPaths(json: boolean) {
   const configPaths = getConfigPaths();
   if (json) {
@@ -904,11 +895,6 @@ function readSecondsFlag(flags: FlagMap, key: string, fallback: number) {
     throw new Error(`--${key} takes a positive number of seconds, not "${String(raw)}".`);
   }
   return seconds;
-}
-
-function getOptionalFlag(flags: FlagMap, key: string) {
-  const value = flags.get(key);
-  return typeof value === "string" ? value.trim() : undefined;
 }
 
 /** A ceiling is a count, and a count that is not one is a typo worth stopping on. */
@@ -1765,6 +1751,26 @@ function readCoreAccess(flags: FlagMap, command: string): PhisCoreAccess {
     throw new Error(`Missing api.internalToken; phis ${command} is carried out by the serving instance.`);
   }
   return { apiBaseUrl, internalToken };
+}
+
+/**
+ * An operator's write the serving instance carries out, posted with `api.internalToken`; `missing` ends the
+ * refusal where the configuration has no token.
+ */
+async function postToServingInstance(flags: FlagMap, command: string, missing: string, path: string, body: unknown) {
+  const mergedConfig = readCliMergedConfig();
+  const apiBaseUrl = readApiBaseUrlFlag(flags, command);
+  const internalToken = mergedConfig.api?.internalToken?.trim() ?? "";
+  if (!internalToken) {
+    throw new Error(`Missing api.internalToken; ${missing}`);
+  }
+  const response = await fetch(`${apiBaseUrl}${path}`, {
+    method: "POST",
+    headers: { "content-type": "application/json", [PHIS_TOKEN_HEADER]: internalToken },
+    body: JSON.stringify(body),
+  });
+  const outcome = await response.json().catch(() => ({ error: "The server answered unreadably." }));
+  return { response, outcome };
 }
 
 /** `--add` and `--remove` of `area modules`: one Module id per flag, a comma list inside one is split. */
@@ -5771,18 +5777,7 @@ async function main() {
      * Posted to the serving instance, for the reason `addon job` is: the Add-on is loaded there. The
      * person named with --as is who acts, with their roles, as in the browser (SERVER_ADDONS.md, Commands).
      */
-    const mergedConfig = readCliMergedConfig();
-    const apiBaseUrl = readApiBaseUrlFlag(flags, "addon command");
-    const internalToken = mergedConfig.api?.internalToken?.trim() ?? "";
-    if (!internalToken) {
-      throw new Error("Missing api.internalToken; a command is run through the serving instance.");
-    }
-    const response = await fetch(`${apiBaseUrl}/api/v1/addons/commands`, {
-      method: "POST",
-      headers: { "content-type": "application/json", [PHIS_TOKEN_HEADER]: internalToken },
-      body: JSON.stringify({ addonId, commandId, siteKey: site.key, as, input }),
-    });
-    const outcome = await response.json().catch(() => ({ error: "The server answered unreadably." }));
+    const { response, outcome } = await postToServingInstance(flags, "addon command", "a command is run through the serving instance.", "/api/v1/addons/commands", { addonId, commandId, siteKey: site.key, as, input });
     if (json) {
       printJson(outcome);
     } else if (response.ok) {
@@ -5874,18 +5869,7 @@ async function main() {
      * runtime that would have to reproduce the loader, the pool, and the capability bindings. The run
      * goes through the scheduler's ledger, so `phis addon jobs` shows it.
      */
-    const mergedConfig = readCliMergedConfig();
-    const apiBaseUrl = readApiBaseUrlFlag(flags, "addon job");
-    const internalToken = mergedConfig.api?.internalToken?.trim() ?? "";
-    if (!internalToken) {
-      throw new Error("Missing api.internalToken; a job is started through the serving instance.");
-    }
-    const response = await fetch(`${apiBaseUrl}/api/v1/addons/jobs`, {
-      method: "POST",
-      headers: { "content-type": "application/json", [PHIS_TOKEN_HEADER]: internalToken },
-      body: JSON.stringify({ addonId, jobId, ...(site ? { siteKey: site.key } : {}) }),
-    });
-    const outcome = await response.json().catch(() => ({ error: "The server answered unreadably." }));
+    const { response, outcome } = await postToServingInstance(flags, "addon job", "a job is started through the serving instance.", "/api/v1/addons/jobs", { addonId, jobId, ...(site ? { siteKey: site.key } : {}) });
     const where = site ? ` for ${site.key}` : "";
     if (json) {
       printJson(outcome);
@@ -5938,18 +5922,7 @@ async function main() {
     if (limitFlag !== undefined && (!Number.isInteger(limitFlag) || limitFlag <= 0)) {
       throw new Error("--limit must be a positive whole number of rows.");
     }
-    const mergedConfig = readCliMergedConfig();
-    const apiBaseUrl = readApiBaseUrlFlag(flags, "mail drain");
-    const internalToken = mergedConfig.api?.internalToken?.trim() ?? "";
-    if (!internalToken) {
-      throw new Error("Missing api.internalToken; the outbox is drained through the serving instance.");
-    }
-    const response = await fetch(`${apiBaseUrl}/api/v1/notifications/drain`, {
-      method: "POST",
-      headers: { "content-type": "application/json", [PHIS_TOKEN_HEADER]: internalToken },
-      body: JSON.stringify(limitFlag === undefined ? {} : { limit: limitFlag }),
-    });
-    const outcome = await response.json().catch(() => ({ error: "The server answered unreadably." }));
+    const { response, outcome } = await postToServingInstance(flags, "mail drain", "the outbox is drained through the serving instance.", "/api/v1/notifications/drain", limitFlag === undefined ? {} : { limit: limitFlag });
     if (json) {
       printJson(outcome);
     } else if (response.ok) {

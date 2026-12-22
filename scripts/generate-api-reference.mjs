@@ -112,7 +112,31 @@ const OWN_CHECKS = [
   [/\bdispatchPhisAddonRequest\(/, "decided per route by the Add-on dispatcher (SERVER_ADDONS.md)"],
 ];
 
-function accessOf(code, guardPolicies) {
+/**
+ * The shared openings of a handler. Each call is read as the checks it makes, written here the way a handler
+ * would make them itself. The `Auth` openings check the CSRF token for a write only.
+ */
+const SHARED_OPENINGS = {
+  requirePhisSiteRequest: { checks: 'guardApiV1(request, { token: "site" })' },
+  requirePhisAuthRequest: { checks: 'guardApiV1(request, { token: "site" })', writeChecks: "verifyCsrfRequest(" },
+  requirePhisAuthSession: {
+    checks: 'guardApiV1(request, { token: "site" }) getSessionFromRequest(',
+    writeChecks: "verifyCsrfRequest(",
+  },
+};
+
+function withSharedOpenings(code, method) {
+  const write = method !== "GET" && method !== "HEAD";
+  let expanded = code;
+  for (const [name, { checks, writeChecks }] of Object.entries(SHARED_OPENINGS)) {
+    if (!new RegExp(`\\b${name}\\(`).test(code)) continue;
+    expanded += `\n${checks}${write && writeChecks ? ` ${writeChecks}` : ""}`;
+  }
+  return expanded;
+}
+
+function accessOf(handlerCode, method, guardPolicies) {
+  const code = withSharedOpenings(handlerCode, method);
   const access = [];
   for (const [pattern, label] of OWN_CHECKS) {
     if (pattern.test(code)) access.push(label);
@@ -194,20 +218,23 @@ async function render() {
     const source = await readFile(file, "utf8");
     const handlers = handlersOf(source);
     if (handlers.length === 0) continue;
-    const fileAccess = accessOf(source, guardPolicies);
     const fileDescription = /^\s*\/\*\*/.test(source) ? docCommentBefore(`${source.slice(0, source.indexOf("*/") + 2)}`, source.indexOf("*/") + 2) : null;
     routes.push({
       address: addressOf(file),
       source: path.relative(repositoryRoot, file).split(path.sep).join("/"),
       description: fileDescription,
       handlers: await Promise.all(handlers.map(async (handler) => {
-        const own = accessOf(handler.body, guardPolicies);
-        const delegated = own.length > 0 ? [] : accessOf(await delegatedCode(handler.body, source), guardPolicies);
+        const own = accessOf(handler.body, handler.method, guardPolicies);
+        const delegated = own.length > 0
+          ? []
+          : accessOf(await delegatedCode(handler.body, source), handler.method, guardPolicies);
         return {
           method: handler.method,
           description: handler.description,
           // A handler that delegates to a helper in the same file carries no guard call of its own.
-          access: own.length > 0 ? own : delegated.length > 0 ? delegated : fileAccess,
+          access: own.length > 0 ? own : delegated.length > 0
+            ? delegated
+            : accessOf(source, handler.method, guardPolicies),
         };
       })),
     });

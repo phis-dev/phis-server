@@ -6,6 +6,8 @@ import {
   collectRevisionWidgetInstanceIds,
   deleteOrphanedSiteWidgetContentWithDb,
 } from "@/db/site-widget-content";
+import { getSiteAreaScopeWithDb } from "@/db/site-area-scope";
+import { getSitePageScopeWithDb } from "@/db/site-page-scope.mts";
 import { userDisplayNameSql } from "@/db/user-profiles";
 import { getPool, withTransaction } from "@/lib/db";
 import { hasPhiFlag } from "@/lib/helpers/flags";
@@ -30,7 +32,6 @@ import {
   type SiteRevisionKind,
   type SiteRevisionTable,
 } from "@/db/site-revision-scopes";
-import { phiPrepared } from "@/lib/db-prepared";
 import { validateCmsAreaModulesRevisionTree } from "@/lib/cms/write-validation";
 
 type DbQueryable = Pick<PoolClient, "query">;
@@ -308,86 +309,6 @@ async function listRevisionRowsWithDb(
   return rows;
 }
 
-async function getAreaScopeWithDb(
-  db: DbQueryable,
-  siteId: number,
-  areaMask: number,
-  forUpdate = false,
-): Promise<{
-  id: number;
-  publishedRevisionId: number | null;
-  workingDraftRevisionId: number | null;
-  workingModuleDraftRevisionId: number | null;
-  publishedModulesRevisionId: number | null;
-} | null> {
-  const { rows } = await db.query<{
-    id: number;
-    published_revision_id: number | null;
-    working_draft_revision_id: number | null;
-    working_module_draft_revision_id: number | null;
-    published_modules_revision_id: number | null;
-  }>(phiPrepared(
-    `SELECT id, published_revision_id, working_draft_revision_id, working_module_draft_revision_id,
-            published_modules_revision_id
-     FROM phis.site_area_scopes
-     WHERE site_id = $1
-       AND area_id = $2
-     LIMIT 1${forUpdate ? " FOR UPDATE" : ""}`,
-    [siteId, areaMask],
-  ));
-
-  const row = rows[0];
-  return row
-    ? {
-        id: row.id,
-        publishedRevisionId: row.published_revision_id,
-        workingDraftRevisionId: row.working_draft_revision_id,
-        workingModuleDraftRevisionId: row.working_module_draft_revision_id,
-        publishedModulesRevisionId: row.published_modules_revision_id,
-      }
-    : null;
-}
-
-async function getPageScopeWithDb(
-  db: DbQueryable,
-  siteId: number,
-  areaMask: number,
-  address: SiteRevisionPageAddress,
-  forUpdate = false,
-): Promise<{
-  id: number;
-  publishedRevisionId: number | null;
-  workingDraftRevisionId: number | null;
-} | null> {
-  const normalizedPath = address.kind === "path" ? normalizeSiteCmsPath(address.path) : null;
-  const { rows } = await db.query<{
-    id: number;
-    published_revision_id: number | null;
-    working_draft_revision_id: number | null;
-  }>(phiPrepared(
-    `SELECT id, published_revision_id, working_draft_revision_id
-     FROM phis.site_page_scopes
-     WHERE site_id = $1
-       AND area_id = $2
-       AND ${address.kind === "path"
-         ? "path = $3 AND owner_module_id IS NULL AND preset_key IS NULL"
-         : "path IS NULL AND owner_module_id = $3 AND preset_key = $4"}
-     LIMIT 1${forUpdate ? " FOR UPDATE" : ""}`,
-    address.kind === "path"
-      ? [siteId, areaMask, normalizedPath]
-      : [siteId, areaMask, address.ownerModuleId, address.presetKey],
-  ));
-
-  const row = rows[0];
-  return row
-    ? {
-        id: row.id,
-        publishedRevisionId: row.published_revision_id,
-        workingDraftRevisionId: row.working_draft_revision_id,
-      }
-    : null;
-}
-
 export type ResolvedRevisionScope =
   | {
       kind: "area";
@@ -437,7 +358,7 @@ async function resolveRevisionScopeWithDb(
 ): Promise<ResolvedRevisionScope> {
   const forUpdate = options?.forUpdate ?? false;
   if (input.kind === "area" || input.kind === "modules") {
-    const scope = await getAreaScopeWithDb(db, siteId, input.areaMask, forUpdate);
+    const scope = await getSiteAreaScopeWithDb(db, siteId, input.areaMask, { forUpdate });
     const structure = [scope?.publishedRevisionId ?? null, scope?.workingDraftRevisionId ?? null] as const;
     const modules = [scope?.publishedModulesRevisionId ?? null, scope?.workingModuleDraftRevisionId ?? null] as const;
     const own = input.kind === "modules" ? modules : structure;
@@ -457,7 +378,7 @@ async function resolveRevisionScopeWithDb(
     const address = input.address.kind === "path"
       ? { kind: "path" as const, path: normalizeSiteCmsPath(input.address.path) }
       : input.address;
-    const scope = await getPageScopeWithDb(db, siteId, input.areaMask, address, forUpdate);
+    const scope = await getSitePageScopeWithDb(db, siteId, input.areaMask, address, { forUpdate });
     return {
       kind: "page",
       areaMask: input.areaMask,

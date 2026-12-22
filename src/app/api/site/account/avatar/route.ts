@@ -41,8 +41,8 @@ function readAssetId(body: Record<string, unknown>) {
 export async function GET(request: NextRequest) {
   try {
     const { context, error } = await requireSiteAuthenticatedApiContext(request);
-    if (error || !context?.site || !context.session) {
-      return error ?? NextResponse.json({ error: "Authentication required." }, { status: 401 });
+    if (error) {
+      return error;
     }
     const { site, session } = context;
 
@@ -73,8 +73,8 @@ export async function GET(request: NextRequest) {
 export async function PUT(request: NextRequest) {
   try {
     const { context, error } = await requireSiteAuthenticatedApiContext(request);
-    if (error || !context?.site || !context.session) {
-      return error ?? NextResponse.json({ error: "Authentication required." }, { status: 401 });
+    if (error) {
+      return error;
     }
     const { site, session } = context;
 
@@ -151,8 +151,8 @@ export async function PUT(request: NextRequest) {
 export async function DELETE(request: NextRequest) {
   try {
     const { context, error } = await requireSiteAuthenticatedApiContext(request);
-    if (error || !context?.site || !context.session) {
-      return error ?? NextResponse.json({ error: "Authentication required." }, { status: 401 });
+    if (error) {
+      return error;
     }
     const { site, session } = context;
 

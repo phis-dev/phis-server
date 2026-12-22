@@ -1,24 +1,16 @@
 import { NextResponse } from "next/server";
 
-import { guardApiV1 } from "@/lib/api-v1-guard";
+import { requirePhisSiteRequest } from "@/lib/api-v1-site-request";
 import { getFormGuardSecret, getFormTimingWindow } from "@/lib/form-config";
 import { issueFormGuard } from "@/lib/form-guard";
 import {
   FORM_DEFINITION_FLAG_REQUIRES_GUARD,
   getPublishedFormDefinitionBySiteIdAndFormId,
 } from "@/db/form-definitions";
-import { requireSiteFromRequest } from "@/lib/site-context";
 
 export async function GET(request: Request) {
-  const guardError = await guardApiV1(request, { token: "site" });
-  if (guardError) {
-    return guardError;
-  }
-
-  const site = await requireSiteFromRequest(request);
-  if (!site) {
-    return NextResponse.json({ error: "Site not found." }, { status: 404 });
-  }
+  const { site, error } = await requirePhisSiteRequest(request);
+  if (error) return error;
 
   const { searchParams } = new URL(request.url);
   const form = searchParams.get("form")?.trim().toLowerCase() ?? "";

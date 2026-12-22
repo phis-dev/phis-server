@@ -39,11 +39,8 @@ export async function POST(request: NextRequest) {
   if (error) {
     return error;
   }
-  const site = context?.site;
-  const userId = context?.session?.userId ?? null;
-  if (!site || !userId) {
-    return NextResponse.json({ error: "Authentication required." }, { status: 401 });
-  }
+  const { site } = context;
+  const { userId } = context.session;
 
   const body = await readRequestBody(request);
   // A number from a REST caller, a string from a Form's hidden field: the same ticket either way.

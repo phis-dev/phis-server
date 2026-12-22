@@ -4,15 +4,14 @@ import { createRegistrationIntent } from "@/db/registration-intents";
 import { ensureUserAccount, getUserAccountByEmail } from "@/db/user-accounts";
 import { getSiteAuthPolicy } from "@/db/site-auth";
 import { getUserProfileByUserId, upsertUserProfile } from "@/db/user-profiles";
-import { guardApiV1 } from "@/lib/api-v1-guard";
+import { requirePhisSiteRequest } from "@/lib/api-v1-site-request";
 import { buildVerificationUrlForLocale } from "@/lib/email";
 import { notifyPhiPerson } from "@/lib/notifications/enqueue";
 import { normalizeLocale } from "@/lib/locale";
 import { logRuntimeEvent } from "@/lib/log";
-import { requireSiteFromRequest } from "@/lib/site-context";
-import { getFormGuardSecret, getFormTimingWindow, getSiteMailConfig } from "@/lib/form-config";
-import { logFormAbuse } from "@/lib/form-abuse-log";
-import { verifyFormGuard } from "@/lib/form-guard";
+import { resolveSiteFromHeaders } from "@/lib/site-context";
+import { getSiteMailConfig } from "@/lib/form-config";
+import { checkPhisFormGuard } from "@/lib/form-guard-request";
 import { verifyPasswordHash } from "@/lib/password";
 import { checkFormSubmissionLimit } from "@/lib/form-submission-limit";
 import { checkAuthAttemptLimit, tooManyAttemptsResponse } from "@/lib/site-auth/attempt-limit";
@@ -53,7 +52,7 @@ function REGISTRATION_ACCEPTED() {
  * form cannot be turned into a way of filling somebody's inbox; the form answers the same either way.
  */
 async function notifyExistingAccountOwner(
-  site: NonNullable<Awaited<ReturnType<typeof requireSiteFromRequest>>>,
+  site: NonNullable<Awaited<ReturnType<typeof resolveSiteFromHeaders>>>,
   email: string,
   locale: string,
 ) {
@@ -78,15 +77,8 @@ async function notifyExistingAccountOwner(
 }
 
 export async function POST(request: Request) {
-  const guardError = await guardApiV1(request, { token: "site" });
-  if (guardError) {
-    return guardError;
-  }
-
-  const site = await requireSiteFromRequest(request);
-  if (!site) {
-    return NextResponse.json({ error: "Site not found." }, { status: 404 });
-  }
+  const { site, error } = await requirePhisSiteRequest(request);
+  if (error) return error;
 
   let payload: RegistrationPayload = {};
   try {
@@ -102,36 +94,11 @@ export async function POST(request: Request) {
   const password = normalizeString(payload.password);
   const confirmPassword = normalizeString(payload.confirmPassword);
   const locale = normalizeLocale(normalizeString(payload.locale) || site.defaultLocale);
-  const website = normalizeString(payload.website);
-  const issuedAt = normalizeString(payload.issuedAt);
-  const formToken = normalizeString(payload.formToken);
   const termsAccepted = payload.termsAccepted === true;
 
-  const guardResult = verifyFormGuard({
-    form: "@phis/ui/modules/auth/forms/registration",
-    siteKey: site.key,
-    secret: await getFormGuardSecret(site.id),
-    honeypotValue: website,
-    issuedAt,
-    formToken,
-    ...getFormTimingWindow(),
-  });
-
-  if (!guardResult.ok) {
-    logFormAbuse(request, "@phis/ui/modules/auth/forms/registration", guardResult.reason, {
-      ageMs: guardResult.ageMs ?? null,
-      field: guardResult.reason === "honeypot" ? "website" : null,
-      siteKey: site.key,
-    });
-
-    if (guardResult.reason === "expired") {
-      return NextResponse.json(
-        { error: "The form expired. Please reload the page and try again.", code: "form_expired" },
-        { status: 409 },
-      );
-    }
-
-    return NextResponse.json({ ok: true });
+  const refused = await checkPhisFormGuard(request, site, "@phis/ui/modules/auth/forms/registration", payload);
+  if (refused) {
+    return refused;
   }
 
   if (!firstName || !lastName || !email || !password || !confirmPassword) {

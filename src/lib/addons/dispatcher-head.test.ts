@@ -48,7 +48,7 @@ vi.mock("@/lib/addons/core-capabilities", () => ({ isPhisAddonCapabilityDelivera
 vi.mock("@/lib/api-v1-guard", () => ({ guardApiV1: async () => null }));
 vi.mock("@/lib/rate-limit", () => ({ checkRateLimit: async () => null, getClientIp: () => "127.0.0.1" }));
 vi.mock("@/lib/site-context", () => ({
-  requireSiteFromRequest: async () => ({
+  resolveSiteFromHeaders: async () => ({
     id: 3, key: "files", name: "Files", sourceLocale: "en", defaultLocale: "en", flags: 1,
     publicBaseUrl: "https://files.example", timeZone: "UTC",
   }),

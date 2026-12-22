@@ -114,7 +114,7 @@ vi.mock("@/db/addon-hook-deliveries", () => ({
 vi.mock("@/lib/api-v1-guard", () => ({ guardApiV1: async () => null }));
 vi.mock("@/lib/rate-limit", () => ({ checkRateLimit: async () => null, getClientIp: () => "127.0.0.1" }));
 vi.mock("@/lib/site-context", () => ({
-  requireSiteFromRequest: async () => ({
+  resolveSiteFromHeaders: async () => ({
     id: state.requestSite, key: "demo", publicBaseUrl: "https://demo.example", timeZone: "UTC", defaultLocale: "en",
   }),
 }));

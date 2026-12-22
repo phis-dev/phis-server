@@ -22,8 +22,7 @@ import { digestPhisAddonManifest } from "../lib/addons/manifest.ts";
 import { PHIS_ADDON_FLAG_GLOBALLY_ENABLED, PHI_SITE_SERVER_ADDON_FLAG_REQUESTED_ENABLED } from "../lib/constants/server-addons.ts";
 import { PhisMediaSpaceKind } from "../lib/constants/media-space-kinds.ts";
 import { loadInstalledAddonRuntime, readAddonDesiredState } from "./addons.mts";
-
-type Flags = Map<string, string | boolean>;
+import { type FlagMap as Flags, readTrimmedFlag as optional } from "./argv.mts";
 
 export const PHIS_BILLING_USAGE = `Use:
   phis billing source list  --site <site key>
@@ -47,11 +46,6 @@ function flag(flags: Flags, key: string) {
   const value = flags.get(key);
   if (typeof value !== "string" || !value.trim()) throw new Error(`Missing --${key}.\n${PHIS_BILLING_USAGE}`);
   return value.trim();
-}
-
-function optional(flags: Flags, key: string) {
-  const value = flags.get(key);
-  return typeof value === "string" ? value.trim() : undefined;
 }
 
 const list = (value: string) => [...new Set(value.split(",").map(entry => entry.trim()).filter(Boolean))];

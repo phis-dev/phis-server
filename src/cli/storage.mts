@@ -18,6 +18,7 @@ import {
 import { readMergedPhiConfigSync } from "../lib/config-files-cli.ts";
 import { buildPhiSecretReference } from "../lib/secrets/reference.ts";
 import { readPhiMediaStoragePolicyProfilesWithDb } from "../db/media-storage-policy-profiles.mts";
+import { type FlagMap, readTrimmedFlag as getOptionalFlag, requireFlag as getRequiredFlag } from "./argv.mts";
 
 /**
  * Storage Profiles, as an operator writes them.
@@ -32,8 +33,6 @@ import { readPhiMediaStoragePolicyProfilesWithDb } from "../db/media-storage-pol
  * to the very factory Core would call, and a Profile that the Provider refuses is never written.
  */
 
-type FlagMap = Map<string, string | boolean>;
-
 export type StorageProfileRecord = {
   id: number;
   siteId: number;
@@ -46,19 +45,6 @@ export type StorageProfileRecord = {
   /** `PhiMediaStorageProfileFlags.Cdn`: a Site's CDN bucket, never a Space's. */
   cdn: boolean;
 };
-
-function getOptionalFlag(flags: FlagMap, key: string) {
-  const value = flags.get(key);
-  return typeof value === "string" ? value.trim() : undefined;
-}
-
-function getRequiredFlag(flags: FlagMap, key: string) {
-  const value = getOptionalFlag(flags, key);
-  if (!value) {
-    throw new Error(`Missing --${key}.`);
-  }
-  return value;
-}
 
 async function requireSite(pool: Pool, siteKeyInput: string) {
   // Keys are stored lowercase, and every other command reads `--site` that way.

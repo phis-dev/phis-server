@@ -17,7 +17,6 @@ import {
   type PhisMediaSourceKind,
   type PhisMediaSourcePage,
   type PhisMediaSourceProbe,
-  type PhisMediaSourceServiceContext,
 } from "@phis/contracts/media-source";
 
 import {
@@ -121,52 +120,22 @@ export type MediaSourceTargetSource = (site: Site, providerKey?: string) => Prom
 const installedTargets: MediaSourceTargetSource = async (site, providerKey) => {
   // Imported here rather than at the top, as the other service kinds do: the resolver reaches the
   // installed manifest, the registry and the database, and most requests never ask for a source.
-  const { listPhisServiceProviders, resolvePhisServiceProvider } = await import("@/lib/addons/services");
+  const { resolvePhisSiteServiceAdapters } = await import("@/lib/addons/service-adapters");
   const { PHIS_SERVICE_KINDS } = await import("@/lib/addons/core-services");
-  const { getPhisAddonInstalledManifest } = await import("@/lib/addons/installed");
-  const { buildPhisInstalledAddonSecretsCapability } = await import("@/lib/addons/secrets-capability");
-  const { buildPhisAddonSettingsCapability } = await import("@/lib/addons/settings-capability");
 
-  const targets: MediaSourceTarget[] = [];
-  for (const provider of listPhisServiceProviders(PHIS_SERVICE_KINDS.mediaSource)) {
-    if (!provider.enabled || !provider.interfaceCurrent) continue;
-    // A request that names its source builds that implementation only.
-    if (providerKey !== undefined && provider.providerKey !== providerKey) continue;
-    try {
-      const resolved = await resolvePhisServiceProvider(
-        PHIS_SERVICE_KINDS.mediaSource,
-        provider.providerKey,
-        { siteId: site.id },
-      );
-      // The implementation's own configuration on this Site, read the way its hooks and jobs read it.
-      const context: PhisMediaSourceServiceContext = {
-        providerId: resolved.addonId,
-        siteKey: site.key,
-        secrets: buildPhisInstalledAddonSecretsCapability({ addonId: resolved.addonId, siteId: site.id, siteKey: site.key }),
-        settings: buildPhisAddonSettingsCapability({
-          addonId: resolved.addonId,
-          siteId: site.id,
-          declared: getPhisAddonInstalledManifest()[resolved.addonId]?.manifest.settings ?? [],
-        }),
-      };
-      const adapter = resolved.factory(null, context) as PhisMediaSourceAdapterV1;
-      if (
-        typeof adapter?.probe !== "function"
-        || typeof adapter?.list !== "function"
-        || typeof adapter?.take !== "function"
-      ) {
-        throw new Error(`${resolved.addonId} built something that is not a media source adapter.`);
-      }
-      targets.push({ providerKey: provider.providerKey, providerId: resolved.addonId, adapter });
-    } catch (error) {
-      // Not offered, and said where an operator looks: whoever has the picker open can do nothing about it.
-      logRuntimeEvent("warn", "media.source.unavailable", {
-        message: "A media source add-on could not be used on this Site.",
-        siteKey: site.key,
-        error: normalizeLogThrowable(error),
-        meta: { providerKey: provider.providerKey },
-      });
-    }
+  const { targets, unavailable } = await resolvePhisSiteServiceAdapters<PhisMediaSourceAdapterV1>(PHIS_SERVICE_KINDS.mediaSource, site, {
+    methods: ["probe", "list", "take"],
+    label: "a media source adapter",
+    providerKey,
+  });
+  for (const { providerKey: failedKey, error } of unavailable) {
+    // Not offered, and said where an operator looks: whoever has the picker open can do nothing about it.
+    logRuntimeEvent("warn", "media.source.unavailable", {
+      message: "A media source add-on could not be used on this Site.",
+      siteKey: site.key,
+      error: normalizeLogThrowable(error),
+      meta: { providerKey: failedKey },
+    });
   }
   return targets;
 };

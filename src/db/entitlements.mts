@@ -21,11 +21,11 @@ import { PhisPaymentSubscriptionFlag } from "@phis/contracts/payments";
 
 import { withPoolTransaction } from "../lib/db-transaction.ts";
 import { PHIS_ENTITLEMENT_LIST_MAX, PHIS_ENTITLEMENT_SOURCE_FLAG_ALL_PRODUCTS, PHIS_PRODUCT_FLAG } from "../lib/constants/products.ts";
-import { PHI_SITE_SERVER_ADDON_FLAG_REQUESTED_ENABLED } from "../lib/constants/server-addons.ts";
+import { phisAddonReadyOnSiteSql } from "../lib/constants/server-addons.ts";
 import { splitPhisProductId } from "../lib/addons/product-draft.ts";
 import { PhisEntitlementError } from "../lib/addons/entitlement-error.ts";
 import { phisUuidParam } from "./uuid-param.mts";
-import { ENTRY_PRODUCT_JOIN_SQL, claimProductDeliverer, readProductDeliverer } from "./products.mts";
+import { ENTRY_PRODUCT_JOIN_SQL, PRODUCT_ID_MATCH_SQL, claimProductDeliverer, readProductDeliverer } from "./products.mts";
 import { newEntitlementSubjectReference } from "./entitlement-subject-reference.mts";
 
 import { PHIS_GROUP_RULE_REFERENCE_PREFIX } from "./entitlement-group-rule-sync.mts";
@@ -152,7 +152,7 @@ const holdersSql = (site: string, products: string, passing: boolean) => {
   const start = passing
     ? `SELECT a.product, a.product FROM (SELECT DISTINCT unnest(${products}) AS product) a
        WHERE EXISTS (SELECT 1 FROM phis.products tp WHERE tp.site_id = ${site}
-         AND tp.supplier_addon_id = regexp_replace(a.product, ':[^:]+$', '') AND tp.key = substring(a.product from '[^:]+$')${unlocked("tp")})`
+         AND ${PRODUCT_ID_MATCH_SQL("a.product", "tp")}${unlocked("tp")})`
     : `SELECT a.product, a.product FROM (SELECT DISTINCT unnest(${products}) AS product) a`;
   return `holders(asked, product) AS (
        ${start}
@@ -384,8 +384,7 @@ export async function readEntitlementStates(pool: Pool, input: {
             COALESCE((cp.flags & ${PHIS_PRODUCT_FLAG.Counted}) <> 0, FALSE) AS counted
      FROM (SELECT DISTINCT unnest($3::text[]) AS product) a
      LEFT JOIN held ON held.asked = a.product
-     LEFT JOIN phis.products cp ON cp.site_id = $1 AND cp.supplier_addon_id = regexp_replace(a.product, ':[^:]+$', '')
-       AND cp.key = substring(a.product from '[^:]+$')`,
+     LEFT JOIN phis.products cp ON cp.site_id = $1 AND ${PRODUCT_ID_MATCH_SQL("a.product", "cp")}`,
     [input.siteId, input.subjectId, input.products],
   );
   const byProduct = new Map(rows.map((row) => [row.product, row]));
@@ -433,7 +432,7 @@ export async function enqueueEntitlementChanged(
        SELECT part.product
        FROM reach r
        JOIN phis.products b ON b.site_id = $1
-         AND b.supplier_addon_id = regexp_replace(r.product, ':[^:]+$', '') AND b.key = substring(r.product from '[^:]+$')
+         AND ${PRODUCT_ID_MATCH_SQL("r.product", "b")}
        CROSS JOIN LATERAL unnest(b.parts) AS part(product)
        WHERE $5::boolean
      )
@@ -443,8 +442,7 @@ export async function enqueueEntitlementChanged(
      CROSS JOIN phis.site_server_addons installed
      WHERE installed.site_id = $1
        AND installed.addon_id = ANY($2::text[])
-       AND (installed.flags & ${PHI_SITE_SERVER_ADDON_FLAG_REQUESTED_ENABLED}) <> 0
-       AND installed.configuration_status = 'ready'
+       AND ${phisAddonReadyOnSiteSql("installed")}
      ORDER BY reach.product = ANY($4::text[]) DESC, reach.product COLLATE "C", installed.addon_id`,
     [input.siteId, input.recipients, input.subject, input.products, input.parts !== false],
   );
@@ -483,8 +481,7 @@ export async function redeliverEntitlementChanged(pool: Pool, input: {
        FROM phis.entitlement_subjects s
        JOIN phis.site_server_addons installed
          ON installed.site_id = $1 AND installed.addon_id = $2
-        AND (installed.flags & ${PHI_SITE_SERVER_ADDON_FLAG_REQUESTED_ENABLED}) <> 0
-        AND installed.configuration_status = 'ready'
+        AND ${phisAddonReadyOnSiteSql("installed")}
        WHERE s.site_id = $1
          AND EXISTS (
            SELECT 1 FROM holders h
@@ -715,11 +712,11 @@ export async function reportEntitlementDelivery(pool: Pool, input: {
       const { rowCount } = await client.query(
         `WITH RECURSIVE parts(product) AS (
            SELECT part.product FROM phis.products b CROSS JOIN LATERAL unnest(b.parts) AS part(product)
-           WHERE b.site_id = $1 AND b.supplier_addon_id = regexp_replace($2::text, ':[^:]+$', '') AND b.key = substring($2::text from '[^:]+$')
+           WHERE b.site_id = $1 AND ${PRODUCT_ID_MATCH_SQL("$2::text", "b")}
            UNION
            SELECT part.product FROM parts p
            JOIN phis.products b ON b.site_id = $1
-             AND b.supplier_addon_id = regexp_replace(p.product, ':[^:]+$', '') AND b.key = substring(p.product from '[^:]+$')
+             AND ${PRODUCT_ID_MATCH_SQL("p.product", "b")}
            CROSS JOIN LATERAL unnest(b.parts) AS part(product)
          )
          SELECT 1 FROM parts WHERE product = $3 LIMIT 1`,
@@ -803,8 +800,7 @@ const STAFF_DELIVERY_SQL = `COALESCE((SELECT jsonb_agg(jsonb_build_object('produ
     'reportedAt', to_char(d.reported_at AT TIME ZONE 'UTC', 'YYYY-MM-DD"T"HH24:MI:SS.MS"Z"'), 'reporter', d.reporter,
     'userId', d.reported_by_user_id, 'name', ${memberNameSql("e.site_id", "d.reported_by_user_id")}) ORDER BY d.product COLLATE "C")
   FROM phis.entitlement_deliveries d
-  LEFT JOIN phis.products dp ON dp.site_id = e.site_id AND dp.supplier_addon_id = regexp_replace(d.product, ':[^:]+$', '')
-    AND dp.key = substring(d.product from '[^:]+$')
+  LEFT JOIN phis.products dp ON dp.site_id = e.site_id AND ${PRODUCT_ID_MATCH_SQL("d.product", "dp")}
   WHERE d.entitlement_id = e.id), '[]'::jsonb)`;
 
 /** Who made a delivery report, for staff: the Add-on or `@phis/server`, and for staff the person acting with their name. */
@@ -891,12 +887,12 @@ export async function listStaffEntitlementsOfSubject(db: DbQueryable, input: {
        UNION
        SELECT w.root, part.product FROM walk w
        JOIN phis.products b ON b.site_id = $1
-         AND b.supplier_addon_id = regexp_replace(w.product, ':[^:]+$', '') AND b.key = substring(w.product from '[^:]+$')
+         AND ${PRODUCT_ID_MATCH_SQL("w.product", "b")}
        CROSS JOIN LATERAL unnest(b.parts) AS part(product)
      )
      SELECT w.root, w.product, t.title FROM walk w
      LEFT JOIN phis.products t ON t.site_id = $1
-       AND t.supplier_addon_id = regexp_replace(w.product, ':[^:]+$', '') AND t.key = substring(w.product from '[^:]+$')
+       AND ${PRODUCT_ID_MATCH_SQL("w.product", "t")}
      WHERE w.product <> w.root`,
     [input.siteId, roots],
   );

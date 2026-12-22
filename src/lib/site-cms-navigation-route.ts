@@ -16,7 +16,11 @@ import {
   requireSitePublisherApiContext,
   requireSiteReviewApiContext,
 } from "@/lib/guards/site-admin-api";
-import { readSiteCmsRequestJson, readSiteCmsRequestSearchParam } from "@/lib/helpers/site-cms-route";
+import {
+  readSiteCmsPublishRevision,
+  readSiteCmsRequestJson,
+  readSiteCmsRequestSearchParam,
+} from "@/lib/helpers/site-cms-route";
 import {
   logSiteCmsKeyedAuditEvent,
   runSiteCmsKeyedRouteAction,
@@ -159,17 +163,14 @@ export async function handleSiteCmsNavigationPublish(request: NextRequest) {
   const payload = (await readSiteCmsRequestJson(request)) as { key?: unknown; revisionId?: unknown } | null;
   const key = readSiteCmsRequestSearchParam(request, "key") ??
     (typeof payload?.key === "string" ? payload.key : null);
-  const revisionIdValue =
-    readSiteCmsRequestSearchParam(request, "revisionId") ??
-    (typeof payload?.revisionId === "number" || typeof payload?.revisionId === "string"
-      ? String(payload.revisionId)
-      : null);
   if (!key) {
     return NextResponse.json({ error: "key must be provided." }, { status: 400 });
   }
 
-  const revisionId =
-    revisionIdValue && Number.isInteger(Number(revisionIdValue)) ? Number(revisionIdValue) : null;
+  const { revisionId, invalid } = readSiteCmsPublishRevision(request, payload);
+  if (invalid) {
+    return invalid;
+  }
 
   const log = { key, meta: { revisionId } };
   return runSiteCmsKeyedRouteAction(request, context!, ROUTE, "publish", log, async () => {

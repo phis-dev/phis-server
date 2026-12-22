@@ -11,8 +11,7 @@ import {
   requireMediaSpaceReadContext,
 } from "@/lib/guards/site-media-api";
 import { normalizePhiMediaKind, PHI_MEDIA_LIST_MAX_IDS } from "@/lib/constants/media";
-import { logRuntimeEvent } from "@/lib/log";
-import { serializeMediaAssetForTile } from "@/lib/media-response";
+import { nextMediaRouteFailure, serializeMediaAssetForTile } from "@/lib/media-response";
 import {
   ensureSiteMediaConfig,
   listSelectableMediaSpaces,
@@ -201,19 +200,14 @@ export async function GET(request: NextRequest) {
       },
     });
   } catch (error) {
-    logRuntimeEvent("error", "media.list.failed", {
-      message: error instanceof Error ? error.message : "Media list failed.",
+    return nextMediaRouteFailure(request, error, {
       siteKey,
-      method: request.method,
-      path: request.nextUrl.pathname,
-      error,
+      event: "media.list.failed",
+      code: "media_list_failed",
+      message: "Media list failed.",
       meta: {
         query: new URL(request.url).searchParams.get("q"),
       },
     });
-    return NextResponse.json(
-      { error: "media_list_failed", message: "Media list failed." },
-      { status: 500 },
-    );
   }
 }

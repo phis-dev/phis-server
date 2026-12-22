@@ -12,9 +12,8 @@ import {
   replaceSiteSearchDocuments,
 } from "@/db/site-search";
 import { createJsonResponse } from "@/lib/api-response";
-import { guardApiV1 } from "@/lib/api-v1-guard";
+import { requirePhisSiteRequest } from "@/lib/api-v1-site-request";
 import { isPhisCmsAreaKey, resolvePhisCmsAreaMask } from "@/lib/constants/cms-areas";
-import { requireSiteFromRequest } from "@/lib/site-context";
 
 /**
  * `GET /api/v1/site/search/index` -- the sets phis holds of this Site, with the fingerprint each was
@@ -22,11 +21,8 @@ import { requireSiteFromRequest } from "@/lib/site-context";
  * sets that differ.
  */
 export async function GET(request: NextRequest) {
-  const guardError = await guardApiV1(request, { token: "site" });
-  if (guardError) return guardError;
-
-  const site = await requireSiteFromRequest(request);
-  if (!site) return NextResponse.json({ error: "Site not found." }, { status: 404 });
+  const { site, error } = await requirePhisSiteRequest(request);
+  if (error) return error;
 
   return createJsonResponse(request, { sets: await listSiteSearchIndexStates(site.id) }, { cacheControl: "no-store" });
 }
@@ -42,11 +38,8 @@ export async function GET(request: NextRequest) {
  * to leave the whole Site unsearchable, and the Site's log says which one.
  */
 export async function PUT(request: NextRequest) {
-  const guardError = await guardApiV1(request, { token: "site" });
-  if (guardError) return guardError;
-
-  const site = await requireSiteFromRequest(request);
-  if (!site) return NextResponse.json({ error: "Site not found." }, { status: 404 });
+  const { site, error } = await requirePhisSiteRequest(request);
+  if (error) return error;
 
   const body = (await request.json().catch(() => null)) as {
     area?: unknown;

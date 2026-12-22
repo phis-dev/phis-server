@@ -5,6 +5,7 @@ import { PHI_LOCAL_MEDIA_STORAGE_PROVIDER_ID } from "@phis/contracts/addon";
 import { getPool, withTransaction } from "@/lib/db";
 import { PhiMediaStorageProfileFlags } from "@/lib/constants/media";
 import { ensureSiteMediaConfig, ensureSiteMediaSpace } from "@/db/media-spaces";
+import { escapePhiLike } from "@/lib/helpers/sql-like";
 
 /**
  * Which Storage Profile a Site's Spaces write to, as a Site administrator sets it.
@@ -262,7 +263,7 @@ export async function listSiteMediaSpacesForAdmin(
             AND ($4::text IS NULL OR lower(g.name) LIKE '%' || $4 || '%')
           ORDER BY g.name, s.id
           LIMIT $2 OFFSET $3`,
-    [siteId, page.limit, page.offset, search],
+    [siteId, page.limit, page.offset, search === null ? null : escapePhiLike(search)],
   );
   return {
     total: Number(rows[0]?.total ?? 0),

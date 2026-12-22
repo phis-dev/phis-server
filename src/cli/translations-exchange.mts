@@ -70,9 +70,10 @@ function hasTranslationContextFlag(ctx: string, flag: TranslationContextFlag) {
 
 async function resolveStore(pool: Pool | PoolClient, siteKey: string | null | undefined): Promise<Store> {
   if (!siteKey) return { name: "global", siteId: null };
-  const { rows } = await pool.query<{ id: number }>("SELECT id FROM phis.sites WHERE key = $1", [siteKey]);
-  if (!rows[0]) throw new Error(`No Site has the key "${siteKey}".`);
-  return { name: siteKey, siteId: rows[0].id };
+  const key = siteKey.trim().toLowerCase();
+  const { rows } = await pool.query<{ id: number }>("SELECT id FROM phis.sites WHERE key = $1", [key]);
+  if (!rows[0]) throw new Error(`No Site has the key "${key}".`);
+  return { name: key, siteId: rows[0].id };
 }
 
 function tables(store: Store) {

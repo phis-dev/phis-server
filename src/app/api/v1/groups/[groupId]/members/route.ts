@@ -8,6 +8,7 @@ import {
 } from "@/db/site-groups";
 import { PhiGroupMembershipFlags } from "@/lib/constants/site-groups";
 import { requireSiteGroupMemberApiContext } from "@/lib/guards/site-group-api";
+import { parseStrictPositiveInt } from "@/lib/helpers/request";
 
 /*
  * Reading one group's members.
@@ -21,19 +22,19 @@ export async function GET(
   context: { params: Promise<{ groupId: string }> },
 ) {
   const { groupId: rawGroupId } = await context.params;
-  const groupId = Number.parseInt(rawGroupId, 10);
-  if (!Number.isSafeInteger(groupId) || groupId <= 0) {
+  const groupId = parseStrictPositiveInt(rawGroupId);
+  if (groupId === null) {
     return NextResponse.json({ error: "invalid_group" }, { status: 400 });
   }
 
   const guarded = await requireSiteGroupMemberApiContext(request, groupId);
   if (guarded.error) return guarded.error;
-  const siteId = guarded.context!.site!.id;
+  const siteId = guarded.context.site.id;
   const group = await getSiteGroupById(siteId, groupId);
   if (!group) return NextResponse.json({ error: "group_not_found" }, { status: 404 });
 
-  const administers = guarded.context!.authority.siteWide ||
-    (guarded.context!.authority.membershipFlags & PhiGroupMembershipFlags.Manager)
+  const administers = guarded.context.authority.siteWide ||
+    (guarded.context.authority.membershipFlags & PhiGroupMembershipFlags.Manager)
       === PhiGroupMembershipFlags.Manager;
   const members = await listSiteGroupMembers(siteId, groupId);
   return NextResponse.json({

@@ -4,7 +4,7 @@ import { NextRequest } from "next/server";
 const mocks = vi.hoisted(() => ({ guard: vi.fn(), site: vi.fn(), record: vi.fn() }));
 
 vi.mock("@/lib/api-v1-guard", () => ({ guardApiV1: mocks.guard }));
-vi.mock("@/lib/site-context", () => ({ requireSiteFromRequest: mocks.site }));
+vi.mock("@/lib/site-context", () => ({ resolveSiteFromHeaders: mocks.site }));
 vi.mock("@/lib/runtime-metrics", async (importOriginal) => ({
   ...(await importOriginal<typeof import("@/lib/runtime-metrics")>()),
   recordPhisSiteMemorySample: mocks.record,

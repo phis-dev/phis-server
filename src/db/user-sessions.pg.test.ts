@@ -344,6 +344,10 @@ describe("the live sessions against the login history", () => {
 
     const historyIds = (await listUserSessionsForSite(userId, site.id)).map((session) => session.id);
     expect(historyIds.sort()).toEqual([live, revoked, expired, lapsed, waiting].sort());
+
+    // The account's own list is whole, past the page the Admin's history is cut to.
+    for (let index = 0; index < 30; index += 1) await open();
+    expect(await listLiveUserSessionsForSite(userId, site.id)).toHaveLength(32);
   });
 });
 

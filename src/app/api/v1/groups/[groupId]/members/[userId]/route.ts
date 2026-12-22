@@ -11,11 +11,7 @@ import {
   requireSiteGroupManagerApiContext,
   requireSiteGroupRemovalApiContext,
 } from "@/lib/guards/site-group-api";
-
-function parseId(value: string) {
-  const id = Number.parseInt(value, 10);
-  return Number.isSafeInteger(id) && id > 0 ? id : null;
-}
+import { parseStrictPositiveInt } from "@/lib/helpers/request";
 
 /*
  * The same rules as `/api/site/groups` (`decideSiteGroupMembershipWrite`): by the group's kind, a Team's
@@ -27,8 +23,8 @@ export async function PUT(
   context: { params: Promise<{ groupId: string; userId: string }> },
 ) {
   const params = await context.params;
-  const groupId = parseId(params.groupId);
-  const userId = parseId(params.userId);
+  const groupId = parseStrictPositiveInt(params.groupId);
+  const userId = parseStrictPositiveInt(params.userId);
   const body = await request.json().catch(() => null) as { membershipFlags?: unknown } | null;
   const next = readPhiGroupMembershipFlags(body?.membershipFlags);
   if (!groupId || !userId || next === null) {
@@ -36,8 +32,8 @@ export async function PUT(
   }
   const guarded = await requireSiteGroupManagerApiContext(request, groupId);
   if (guarded.error) return guarded.error;
-  const siteId = guarded.context!.site!.id;
-  const { refusal } = await authorizeSiteGroupMembershipWrite(guarded.context!, { groupId, targetUserId: userId, next });
+  const siteId = guarded.context.site.id;
+  const { refusal } = await authorizeSiteGroupMembershipWrite(guarded.context, { groupId, targetUserId: userId, next });
   if (refusal) return refusal;
   try {
     const membership = await setLocalSiteGroupMembership({
@@ -45,7 +41,7 @@ export async function PUT(
       groupId,
       userId,
       membershipFlags: next,
-      providerId: guarded.context!.authority.providerId!,
+      providerId: guarded.context.authority.providerId!,
     });
     return NextResponse.json({ membership });
   } catch (error) {
@@ -61,19 +57,19 @@ export async function DELETE(
   context: { params: Promise<{ groupId: string; userId: string }> },
 ) {
   const params = await context.params;
-  const groupId = parseId(params.groupId);
-  const userId = parseId(params.userId);
+  const groupId = parseStrictPositiveInt(params.groupId);
+  const userId = parseStrictPositiveInt(params.userId);
   if (!groupId || !userId) {
     return NextResponse.json({ error: "invalid_membership" }, { status: 400 });
   }
   const guarded = await requireSiteGroupRemovalApiContext(request, groupId, userId);
   if (guarded.error) return guarded.error;
-  const siteId = guarded.context!.site!.id;
+  const siteId = guarded.context.site.id;
   // Removing a Manager is a demotion, so it is closed to a Manager for the same reason granting is.
-  const { refusal } = await authorizeSiteGroupMembershipWrite(guarded.context!, { groupId, targetUserId: userId });
+  const { refusal } = await authorizeSiteGroupMembershipWrite(guarded.context, { groupId, targetUserId: userId });
   if (refusal) return refusal;
   const membership = await removeLocalSiteGroupMembership({
-    siteId, groupId, userId, providerId: guarded.context!.authority.providerId!,
+    siteId, groupId, userId, providerId: guarded.context.authority.providerId!,
   });
   return NextResponse.json({ membership });
 }
