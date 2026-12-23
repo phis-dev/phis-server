@@ -4,6 +4,7 @@ import { randomBytes, randomUUID } from "node:crypto";
 
 import type { PoolClient } from "pg";
 
+import { getSiteAuthLimits } from "@/db/site-auth";
 import { getPool, withTransaction } from "@/lib/db";
 import { sha256Hex } from "@/lib/auth";
 import {
@@ -99,6 +100,18 @@ export async function listConfirmedSecondFactorMethodKeys(
   return PHI_AUTH_SECOND_FACTOR_METHOD_KEYS.filter((key) => keys.has(key));
 }
 
+/** Whether the account holds a passkey on any Site of this Core: the password is the account's, not one Site's. */
+export async function hasAccountPasskey(userId: number) {
+  const { rows } = await getPool().query<{ found: boolean }>(
+    `SELECT EXISTS (
+       SELECT 1 FROM phis.user_auth_factors
+       WHERE user_id = $1 AND factor_type = $2 AND confirmed_at IS NOT NULL
+     ) AS found`,
+    [userId, PHI_AUTH_FACTOR_TYPES.passkey],
+  );
+  return rows[0]?.found === true;
+}
+
 export async function createPendingTotpFactor(input: {
   userId: number;
   siteId: number;
@@ -137,6 +150,7 @@ export async function confirmPendingTotpFactor(input: {
   siteId: number;
   code: unknown;
 }) {
+  const { recoveryCodes: issuesCodes } = await getSiteAuthLimits(input.siteId);
   return withTransaction(async (client) => {
     const { rows } = await client.query<FactorRow>(
       `SELECT id, factor_type, label, secret_ciphertext, secret_iv, secret_auth_tag,
@@ -159,7 +173,7 @@ export async function confirmPendingTotpFactor(input: {
        WHERE id = $1`,
       [factor.id, step],
     );
-    const recoveryCodes = await replaceRecoveryCodes(client, input.userId, input.siteId);
+    const recoveryCodes = issuesCodes ? await replaceRecoveryCodes(client, input.userId, input.siteId) : null;
     return { factorId: factor.id, recoveryCodes };
   });
 }

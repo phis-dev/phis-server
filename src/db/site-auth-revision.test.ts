@@ -14,11 +14,10 @@ const policy = {
   registrationMode: "automatic" as const,
   existingAccountLinking: "verified-email-confirm" as const,
   allowPrivilegedAutoLink: false,
-  passwordPolicy: {},
-  passkeyPolicy: {},
+  passwordPolicy: { minLength: 10 },
   factorPolicy: { requirement: null, graceUntil: null, audienceFlags: 0 },
-  recoveryPolicy: {},
-  sessionPolicy: {},
+  recoveryPolicy: { recoveryCodes: true },
+  sessionPolicy: { lifetimeDays: 14 },
   allowedCallbackOrigins: [],
 };
 

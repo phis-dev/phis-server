@@ -201,6 +201,8 @@ export type PhiPublicAuthMethod = {
 export type PhiPublicAuthManifest = {
   version: 1;
   registrationMode: PhiAuthRegistrationMode;
+  /** The shortest password the Site accepts, for the forms that set one to check and say. */
+  passwordMinLength: number;
   methods: readonly PhiPublicAuthMethod[];
 };
 
@@ -259,8 +261,30 @@ export function normalizeProviderKey(value: unknown) {
   return /^[a-z0-9][a-z0-9-]{0,63}$/.test(normalized) ? normalized : null;
 }
 
-/** The shortest password Core stores, wherever a person sets one. */
-export const PHI_PASSWORD_MIN_LENGTH = 10;
+/**
+ * The three auth policies a Site sets: the shortest password it takes (10 is the floor Core holds), how
+ * many days a sign-in lasts, and whether recovery codes stand in for a lost second factor.
+ */
+export const PHI_AUTH_PASSWORD_MIN_LENGTH_RANGE = { min: 10, max: 64, default: 10 } as const;
+export const PHI_AUTH_SESSION_LIFETIME_DAYS_RANGE = { min: 1, max: 90, default: 14 } as const;
+
+export type PhiAuthPasswordPolicy = { minLength: number };
+export type PhiAuthSessionPolicy = { lifetimeDays: number };
+export type PhiAuthRecoveryPolicy = { recoveryCodes: boolean };
+
+export function isPhiIntegerInRange(value: unknown, range: { min: number; max: number }): value is number {
+  return typeof value === "number" && Number.isInteger(value) && value >= range.min && value <= range.max;
+}
+
+/** A password the Site refuses as too short, naming its length. */
+export function phiPasswordTooShortResponse(minLength: number) {
+  return { code: "password_too_short", error: `Use at least ${minLength} characters.` } as const;
+}
+
+export const RECOVERY_CODES_DISABLED_RESPONSE = {
+  code: "recovery_codes_disabled",
+  error: "Recovery codes are not available on this site.",
+} as const;
 
 export const TOTP_METHOD_DISABLED_RESPONSE = {
   code: "method_disabled",

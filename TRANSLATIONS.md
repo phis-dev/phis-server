@@ -566,6 +566,7 @@ Core notes the day it last answered a request for a message from a translation, 
   `tr_site_msg_usage`, and sort by `?sortKey=` (`source`, `sourceContext`, `translation`, `createdAt`,
   `updatedAt`, `lastUsedOn`; the editor list also `status`) with `?sortOrder=ascend|descend`, the users
   list's parameters. An unknown key keeps the default order; the message id breaks ties.
+  The editor list answers `contexts` (each context with its message count) only for `?contexts=1`.
 - A store tracked for fewer days than the question asks about reads as unread; the command says since when
   each store is tracked.
 

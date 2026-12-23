@@ -12,6 +12,10 @@ const mocks = vi.hoisted(() => ({
   putObject: vi.fn(),
   headObject: vi.fn(),
   deleteObject: vi.fn(),
+  Unavailable: class extends Error {
+    reason = "disabled";
+  },
+  createStorage: vi.fn(),
 }));
 
 vi.mock("@/db/media", async (importOriginal) => ({
@@ -23,16 +27,12 @@ vi.mock("@/db/media-spaces", () => ({
   getMediaStorageProfile: mocks.getMediaStorageProfile,
 }));
 vi.mock("@/lib/media-storage", () => ({
-  createPhisMediaStorageServiceForProfile: async () => ({
-    getObject: mocks.getObject,
-    putObject: mocks.putObject,
-    headObject: mocks.headObject,
-    deleteObject: mocks.deleteObject,
-  }),
+  createPhisMediaStorageServiceForProfile: mocks.createStorage,
 }));
-vi.mock("@/lib/addons/services", () => ({ PhiServiceProviderUnavailableError: class extends Error {} }));
+vi.mock("@/lib/log", () => ({ logRuntimeEvent: vi.fn() }));
+vi.mock("@/lib/addons/services", () => ({ PhiServiceProviderUnavailableError: mocks.Unavailable }));
 
-import { ensureImageAssetVariant } from "./image-variants";
+import { ensureImageAssetVariant, PHI_SHARED_VARIANT_RENDER_LIMIT_MS } from "./image-variants";
 
 function asset(overrides: Partial<MediaAssetRecord> = {}): MediaAssetRecord {
   return {
@@ -77,6 +77,12 @@ async function smallTransparentPng() {
 describe("ensureImageAssetVariant", () => {
   beforeEach(async () => {
     vi.clearAllMocks();
+    mocks.createStorage.mockResolvedValue({
+      getObject: mocks.getObject,
+      putObject: mocks.putObject,
+      headObject: mocks.headObject,
+      deleteObject: mocks.deleteObject,
+    });
     mocks.deleteObject.mockResolvedValue(true);
     mocks.getImageAssetVariantByAssetIdAndKey.mockResolvedValue(null);
     mocks.getMediaStorageProfile.mockResolvedValue({ id: 5 });
@@ -156,5 +162,67 @@ describe("ensureImageAssetVariant", () => {
     expect(put.storageKey).toMatch(/__variants\/11\.[0-9a-f]{12}\.jpg$/u);
     expect(mocks.headObject).not.toHaveBeenCalled();
     expect(mocks.deleteObject).toHaveBeenCalledWith("sites/example/picture.png.__variants/11.jpg");
+  });
+
+  it("renders once for requests that arrive together, and again after that render has ended", async () => {
+    const results = await Promise.all([1, 2, 3].map(() => ensureImageAssetVariant(asset(), PhiImageAssetVariantKey.Hero)));
+
+    expect(mocks.putObject).toHaveBeenCalledTimes(1);
+    expect(results[1]).toBe(results[0]);
+    expect(results[2]).toBe(results[0]);
+    await ensureImageAssetVariant(asset(), PhiImageAssetVariantKey.Hero);
+    expect(mocks.putObject).toHaveBeenCalledTimes(2);
+  });
+
+  it("does not join a render for another focal rectangle", async () => {
+    await Promise.all([
+      ensureImageAssetVariant(asset(), PhiImageAssetVariantKey.Share),
+      ensureImageAssetVariant(asset({ meta: { focalRect: { x: 0.1, y: 0.1, width: 0.2, height: 0.2 } } }), PhiImageAssetVariantKey.Share),
+    ]);
+
+    expect(mocks.putObject).toHaveBeenCalledTimes(2);
+  });
+
+  it("stops sharing a render that does not settle after the limit", async () => {
+    vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
+    try {
+      const started = new Promise<void>((reached) => {
+        mocks.getObject.mockImplementationOnce(() => {
+          reached();
+          return new Promise(() => {});
+        });
+      });
+      void ensureImageAssetVariant(asset(), PhiImageAssetVariantKey.Hero);
+      void ensureImageAssetVariant(asset(), PhiImageAssetVariantKey.Hero);
+      await started;
+      expect(mocks.getObject).toHaveBeenCalledTimes(1);
+      await vi.advanceTimersByTimeAsync(PHI_SHARED_VARIANT_RENDER_LIMIT_MS);
+      await expect(ensureImageAssetVariant(asset(), PhiImageAssetVariantKey.Hero)).resolves.toMatchObject({ width: 600 });
+      expect(mocks.getObject).toHaveBeenCalledTimes(2);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it("gives every joined request the failure and leaves the next one free to render", async () => {
+    const failure = new Error("write failed");
+    mocks.putObject.mockRejectedValueOnce(failure);
+    const results = await Promise.allSettled([1, 2].map(() => ensureImageAssetVariant(asset(), PhiImageAssetVariantKey.Hero)));
+
+    expect(results).toEqual([{ status: "rejected", reason: failure }, { status: "rejected", reason: failure }]);
+    expect(mocks.putObject).toHaveBeenCalledTimes(1);
+    await expect(ensureImageAssetVariant(asset(), PhiImageAssetVariantKey.Hero)).resolves.toMatchObject({ width: 600 });
+  });
+
+  it("gives every joined request a storage refusal it can send", async () => {
+    mocks.createStorage.mockRejectedValue(new mocks.Unavailable());
+    const results = await Promise.allSettled([1, 2].map(() => ensureImageAssetVariant(asset(), PhiImageAssetVariantKey.Hero)));
+
+    for (const result of results) {
+      const { refusal } = (result as PromiseRejectedResult).reason as { refusal: Response };
+      expect(refusal.status).toBe(503);
+      await expect(refusal.json()).resolves.toMatchObject({ error: "storage_provider_unavailable" });
+    }
+    expect(mocks.createStorage).toHaveBeenCalledTimes(1);
   });
 });

@@ -125,6 +125,7 @@ export const PHIS_COMMAND_FLAGS: Record<string, FlagSpec> = {
   "site admin": { site: S, email: S, password: S, "first-name": S, "last-name": S, list: B, revoke: B },
   "site user": { site: S, email: S, password: S, overwrite: B },
   "user delete": { user: S, site: S },
+  "user reset-second-factor": { user: S, site: S },
   "site check": { key: S, url: S, path: S },
   "site customer-numbers assign": { key: S, "dry-run": B },
   "site credential issue": { site: S, out: S, label: S },

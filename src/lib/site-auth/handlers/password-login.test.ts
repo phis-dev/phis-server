@@ -19,6 +19,7 @@ vi.mock("@/lib/site-auth/authenticated-site-user", () => ({
 }));
 vi.mock("@/db/site-auth", () => ({
   readSiteAuthSettings: mocks.settings,
+  getSiteAuthLimits: async () => ({ passwordMinLength: 10, recoveryCodes: false }),
   getSiteAuthMethod: vi.fn(),
   pickSiteAuthMethod: (methods: Array<{ methodKey: string }>, key: string) =>
     methods.find((method) => method.methodKey === key) ?? null,
@@ -69,6 +70,18 @@ describe("password login", () => {
       expect((await login(`${attempt}@acme.test`, "203.0.113.5")).status).toBe(401);
     }
     expect((await login("another@acme.test", "203.0.113.5")).status).toBe(429);
+  });
+
+  it("says in a factor step it starts whether recovery codes count", async () => {
+    mocks.getUser.mockResolvedValue({ id: 5, siteIds: [1], passwordHash: "h", flags: 0, emailNormalized: "a@acme.test" });
+    mocks.verify.mockResolvedValue(true);
+    mocks.authorization.mockResolvedValue({ enabled: true, coreRoleFlags: 0, roleClaims: [] });
+    mocks.begin.mockResolvedValue({
+      id: "s", secret: "s", deviceId: "d", expiresAt: new Date("2030-01-01T00:00:00Z"),
+      authState: 2, workflowMethodKeys: ["totp"],
+    });
+    const body = await (await login("a@acme.test")).json();
+    expect(body.workflow).toEqual({ state: "factor-challenge-required", methodKeys: ["totp"], recoveryCodes: false, next: "/" });
   });
 
   it("hands the settings it read to the session", async () => {

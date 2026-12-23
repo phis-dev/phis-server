@@ -21,6 +21,7 @@ import { resolvePasskeyRelyingParty } from "@/lib/site-auth/passkey-scope";
 import {
   consumeRecoveryCode,
   createPendingTotpFactor,
+  hasAccountPasskey,
   listConfirmedSecondFactorMethodKeys,
   PHI_AUTH_FACTOR_TYPES,
 } from "./user-auth-factors";
@@ -173,6 +174,17 @@ describe("passkeys and sessions against PostgreSQL", () => {
     expect(await listConfirmedSecondFactorMethodKeys(lonely, site.id)).toEqual([]);
     await stored({ userId: lonely });
     expect(await listConfirmedSecondFactorMethodKeys(lonely, site.id)).toEqual(["passkey"]);
+  });
+
+  it("finds a passkey of the account on whichever Site holds it", async () => {
+    const person = await createPhiTestUser(site);
+    expect(await hasAccountPasskey(person)).toBe(false);
+    await createPendingTotpFactor({ userId: person, siteId: site.id });
+    expect(await hasAccountPasskey(person)).toBe(false);
+    await stored({ userId: person });
+    const otherSite = await createPhiTestSite("passkeys-elsewhere");
+    expect(await hasAccountPasskey(person)).toBe(true);
+    expect(await listConfirmedSecondFactorMethodKeys(person, otherSite.id)).toEqual([]);
   });
 
   it("issues recovery codes with a person's first passkey only, and they answer for it", async () => {

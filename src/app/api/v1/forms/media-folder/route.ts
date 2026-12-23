@@ -66,6 +66,7 @@ export async function POST(request: NextRequest) {
       name,
       sortOrder: 0,
       flags: 0,
+      createdByUserId: context.session.userId ?? null,
     });
     if (!folder) {
       throw new Error("Media Folder creation returned no record.");

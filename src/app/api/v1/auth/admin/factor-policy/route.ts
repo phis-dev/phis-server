@@ -16,7 +16,8 @@ import { logRuntimeEvent } from "@/lib/log";
 export const dynamic = "force-dynamic";
 
 /**
- * Flat section endpoint for the second-factor policy: `{ required, audience, graceUntil }`. `audience`
+ * Flat section endpoint for the second-factor policy: `{ required, audience, graceUntil, recoveryCodes }`.
+ * `recoveryCodes` says whether recovery codes are issued and accepted. `audience`
  * names whom it asks, `"staff"` (an account with a Core role) and `"customers"` (one without); a
  * requirement needs at least one. Without `graceUntil` it binds from each person's next sign-in; with
  * one, a sign-in without the second factor stays possible until then, and from then on every sign-in and
@@ -41,6 +42,9 @@ export async function PATCH(request: NextRequest) {
     .reduce((flags, key) => flags | PHI_AUTH_FACTOR_AUDIENCE[key], 0);
   if (body.required && audienceFlags === 0) {
     return NextResponse.json({ error: "A required second factor needs an audience." }, { status: 400 });
+  }
+  if (typeof body.recoveryCodes !== "boolean") {
+    return NextResponse.json({ error: "recoveryCodes must be a boolean." }, { status: 400 });
   }
   if (body.graceUntil !== null && typeof body.graceUntil !== "string") {
     return NextResponse.json({ error: "graceUntil must be an instant or null." }, { status: 400 });
@@ -70,7 +74,10 @@ export async function PATCH(request: NextRequest) {
     sortOrder: currentTotp?.sortOrder ?? 10,
     presentation: currentTotp?.presentation ?? { label: "Authenticator app" },
   });
-  await updateSiteAuthPolicySections(context.siteId, { factorPolicy });
+  await updateSiteAuthPolicySections(context.siteId, {
+    factorPolicy,
+    recoveryPolicy: { recoveryCodes: body.recoveryCodes },
+  });
   logRuntimeEvent("info", "auth.admin.factor-policy.updated", {
     siteKey: context.siteKey,
     userId: context.userId,

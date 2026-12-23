@@ -17,7 +17,10 @@ const mocks = vi.hoisted(() => ({
 // Policy and methods come from one read; the fixtures keep stating them apart.
 vi.mock("@/db/site-auth", () => ({
   getSiteAuthPolicy: mocks.policy,
-  readSiteAuthSettings: async () => ({ policy: await mocks.policy(), methods: [] }),
+  readSiteAuthSettings: async () => {
+    const policy = await mocks.policy();
+    return { policy: policy && { sessionPolicy: { lifetimeDays: 30 }, ...policy }, methods: [] };
+  },
   pickSiteAuthMethod: (_methods: unknown, methodKey: string) => mocks.method(methodKey),
 }));
 vi.mock("@/db/user-auth-factors", () => ({
@@ -123,6 +126,13 @@ describe("Site authentication assurance", () => {
       authPolicyRevision: 4,
       nextPath: "/admin",
     }));
+  });
+
+  it("gives the session the Site's lifetime", async () => {
+    await beginSiteAuthenticationSession({
+      request: loginRequest(), userId: 1, siteId: 7, coreRoleFlags: 0, authMethodKeys: ["password"], nextPath: "/",
+    });
+    expect(mocks.createSession).toHaveBeenCalledWith(expect.objectContaining({ lifetimeDays: 30 }));
   });
 
   it("revokes the session the browser arrived with, once the new one exists", async () => {

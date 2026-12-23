@@ -104,6 +104,7 @@ describe("authentication provider secrets", () => {
 
     const offered = await buildPublicAuthManifest(site.id);
     expect(offered.methods.map((method) => method.methodKey)).toContain("google");
+    expect(offered.passwordMinLength).toBe(10);
 
     await deleteSiteAuthSecret(buildSiteAuthSecretReference(site.key, "google"));
     const withoutSecret = await buildPublicAuthManifest(site.id);

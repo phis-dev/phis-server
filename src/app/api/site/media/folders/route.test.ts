@@ -62,7 +62,7 @@ describe("creating a Folder without a Media role", () => {
     mocks.authorized.mockResolvedValue({ ok: true, space, config: {} });
     const response = await post(spaceId);
     expect(response.status).toBe(200);
-    expect(mocks.create).toHaveBeenCalledWith(expect.objectContaining({ spaceId: space.id }));
+    expect(mocks.create).toHaveBeenCalledWith(expect.objectContaining({ spaceId: space.id, createdByUserId: 42 }));
     expect(mocks.authorized).toHaveBeenCalledTimes(1);
     expect(mocks.authorized).toHaveBeenCalledWith(expect.objectContaining({ intent: "write" }));
   });

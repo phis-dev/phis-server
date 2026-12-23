@@ -140,7 +140,7 @@ Method and stage are separate. The allowed stages per method key are fixed by `P
 `second-factor` or `step-up`; recovery codes are `recovery` only. The reserved keys `email-otp` and
 `sms-otp` carry stage definitions but no adapter.
 
-The public Auth manifest exposes only currently usable method keys, stages, order, presentation metadata,
+The public Auth manifest exposes the Site's `passwordMinLength` and only currently usable method keys, stages, order, presentation metadata,
 and same-origin start actions. It exposes no client secret, secret reference, raw provider-installation id,
 TOTP seed, policy-internal trust decision, or account-existence signal.
 
@@ -149,8 +149,10 @@ Site policy also owns:
 - registration mode: `disabled`, `invite-only`, or `automatic`;
 - existing-account linking mode: `disabled`, `verified-email-confirm`, or `verified-email-auto`;
 - whether privileged-account automatic linking is explicitly allowed, defaulting to `false`;
-- password, passkey, MFA, step-up, recovery, and session policy (of these Core enforces the factor policy
-  only; the password, passkey, recovery and session sections are stored and not read);
+- the shortest password the Site takes (`passwordPolicy.minLength`, 10 to 64, default 10), how long a
+  sign-in lasts (`sessionPolicy.lifetimeDays`, 1 to 90, default 14) and whether recovery codes are issued and
+  accepted (`recoveryPolicy.recoveryCodes`, default on). A stored value of the wrong type or out of range is
+  an error. There is no passkey policy: user verification is always required;
 - the required factor's audience (staff, customers) and optional grace deadline;
 - provider restrictions such as Google hosted domains or GitHub organizations;
 - approved callback origins and relative post-authentication destinations.
@@ -301,9 +303,33 @@ conflict is re-resolved under the same rules; it must not create a second user.
 
 Password credentials are global user credentials whose availability is controlled per Site. Password
 hashing, verification, rehash policy, reset-token consumption, and session revocation are Core-only
-operations. Login and recovery responses must not disclose whether an email or account exists. A stored
-password is at least ten characters. While the Site has the password method off, the registration form is
-refused as well.
+operations. Login and recovery responses must not disclose whether an email or account exists. A password is
+at least as long as the Site's `passwordPolicy.minLength` when it is set (registration, reset, profile change;
+`400 password_too_short` otherwise; the operator's CLI is not bound by it); passwords already stored are not judged again. While the Site has the
+password method off, the registration form is refused as well.
+
+The password reset mail goes to any account of the Site, one without a password included: for an account
+that only has sign-in providers it is how it sets its first password. Where the account holds a passkey on any
+Site of this Core, the mailed link alone does not set a password on any Site: the password is the account's, so
+a Site without the passkey would otherwise open the one that has it. `password/reset/confirm` on the Site of the
+link then wants either `passkey`, the browser's response to the options of `POST password/reset/passkey-options`
+(`{ token }` answers `{ options }` for a passkey of this Site's current host, `null` where it holds none), or a
+session of the same account on this Site that signed in with a passkey or linked provider within the last ten
+minutes. The age counts from the sign-in itself (`user_sessions.created_at`); a session that a changed policy
+re-checks does not become recent again. Without a proof the answer is `403 proof_required`, or `403
+proof_unavailable` where this Site can take none from the account (no passkey of it here, no linked provider the
+Site offers); its text sends the person to the Site where the passkey is set up or to an administrator and names
+no Site. The link stays good either way. The request step answers the same for every address.
+
+Somebody who has lost the passkey and has no linked provider needs "Reset second factor" by an Admin of the
+Site that holds it, or by the operator (`phis user reset-second-factor`). A reset of the second factor on a Site
+that does not hold the passkey changes nothing about this.
+
+**Accepted risk: registration password.** A later registration of the same, still unconfirmed address
+replaces the pending one and its password. Somebody who registers an address after its owner, before the
+owner confirms, therefore sets the password of the account the owner then activates with the newest link.
+The owner notices at the next sign-in and recovers with a password reset; Core does not ask for the password
+again at confirmation.
 
 TOTP enrollment is Site-scoped. Core creates the secret and `otpauth` payload; the Auth UI may render its
 QR code and manual setup key. The `otpauth` payload names the account by the person's normalized email address
@@ -313,12 +339,16 @@ code. Recovery codes are generated once, displayed once, stored only as hashes, 
 A set holds ten codes, each with its position 1 to 10 (`factor_data.position`); every answer that carries
 codes lists them in that order, so the first is code 1, and a printed list and the status below name a
 code alike. `GET account/security` reports the set as `recoveryCodes: { total, remaining, used: [{
-position, usedAt }] }` -- the used ones by position, in that order -- or `null` where the person has none;
+position, usedAt }] }` -- the used ones by position, in that order -- or `null` where the person has none
+or the Site has recovery codes off;
 the codes themselves are never shown again. `POST account/recovery-codes/regenerate` answers `{
 recoveryCodes: string[] }`, ten new codes, and every earlier code, used or not, stops working in the same
 transaction. It takes a complete session of a person with a confirmed second factor (an authenticator app,
 or a passkey of the Site's current host; `409 second_factor_required` otherwise), CSRF, and at most five a
-minute per session and per account (`429 too_many_attempts` with `Retry-After`). Every replacement of a
+minute per session and per account (`429 too_many_attempts` with `Retry-After`). With recovery codes off no
+codes are issued, a recovery code answers no challenge (`403 recovery_codes_disabled`, regeneration alike)
+and `GET workflow` says `recoveryCodes: false`; stored codes count again once the Site switches them back on.
+Every replacement of a
 set -- this one, a confirmed TOTP, a first passkey -- locks the person's Site membership first, so two of
 them run one after the other.
 
@@ -365,12 +395,18 @@ enrollment always goes. Where the Site requires a second factor of this person, 
 (`409 last_required_factor`); the last passkey of an account that has neither a password the Site accepts
 nor a linked provider the Site offers stays as well (`409 last_sign_in_method`).
 
+For a person who has lost the device and the codes, the Site Admin (`DELETE
+/api/site/admin/users/second-factor?userId=`, never their own account) or the operator (`phis user
+reset-second-factor`) removes their authenticator apps, passkeys and recovery codes on the Site and ends
+their sessions there. They sign in again and enrol anew where the Site requires a second factor.
+
 Email or SMS one-time codes are not implemented; see
 [AUTHENTICATION_PLANNED.md](./design/AUTHENTICATION_PLANNED.md).
 
 The server chooses the next step. `GET /api/v1/auth/workflow` returns the session's workflow state
 (`factor-enrollment-required`, `factor-challenge-required`, or `complete`), the second-factor method keys
-the state may use (`methodKeys`: `totp`, `passkey`; empty once complete), and the preserved `next` path. The client renders that state; it must not reconstruct the authentication state
+the state may use (`methodKeys`: `totp`, `passkey`; empty once complete), whether a recovery code may stand in
+(`recoveryCodes`), and the preserved `next` path. The client renders that state; it must not reconstruct the authentication state
 machine from enabled buttons or decide that MFA can be skipped.
 
 ## 9. Assurance gate and mandatory factor enrollment
@@ -430,7 +466,8 @@ operator-recovery path remains available. Core fails closed if those capabilitie
 
 A successful workflow issues a session bound to exactly one `(user_id, site_id)` membership. The session
 records authentication time, authentication method references, achieved assurance, expiry, revocation,
-and a hashed secret. Role claims are resolved separately through `AUTHORIZATION.md`.
+and a hashed secret. It lasts the Site's `sessionPolicy.lifetimeDays` from the sign-in; a changed value holds
+for sign-ins from then on. Role claims are resolved separately through `AUTHORIZATION.md`.
 
 One browser holds one live session per user and Site. Core gives every browser that signs in a
 `phis_device` cookie (a random UUID, HttpOnly, `SameSite=Lax`, `Secure` in production, host-bound like the
@@ -477,7 +514,8 @@ header and the Site's transport key, and transports the host-bound session cooki
 The `/api/v1/auth/*` operations are:
 
 - `GET manifest`, `GET me`, `GET csrf`;
-- `POST password/login`, `POST password/reset/request`, `POST password/reset/confirm`;
+- `POST password/login`, `POST password/reset/request`, `POST password/reset/passkey-options`,
+  `POST password/reset/confirm`;
 - `POST providers/:provider/start`, `GET providers/:provider/callback`, `POST providers/:provider/callback`
   (form-post providers only, answered with a `303` to the GET), `POST providers/link/confirm`;
 - `POST passkey/login/options`, `POST passkey/login/verify`;
@@ -491,7 +529,7 @@ The `/api/v1/auth/*` operations are:
 - `PATCH profile/name`, `PATCH profile/locale`, `PATCH profile/theme`, `PATCH profile/password`,
   `POST profile/email/request`;
 - Site Admin operations: `PATCH admin/policy`, `PATCH admin/password-method`, `PATCH admin/passkey-method`,
-  `PATCH admin/factor-policy`,
+  `PATCH admin/factor-policy`, `PATCH admin/session-policy`,
   `GET|POST|PATCH admin/installations`, `PATCH|DELETE admin/installations/:installationKey`,
   `POST admin/installations/:installationKey/test`.
 

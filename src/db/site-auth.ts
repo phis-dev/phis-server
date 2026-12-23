@@ -9,6 +9,12 @@ import {
   isPhiAuthRegistrationMode,
   isPhiAuthStage,
   PHI_AUTH_FACTOR_AUDIENCE_MASK,
+  PHI_AUTH_PASSWORD_MIN_LENGTH_RANGE,
+  PHI_AUTH_SESSION_LIFETIME_DAYS_RANGE,
+  isPhiIntegerInRange,
+  type PhiAuthPasswordPolicy,
+  type PhiAuthRecoveryPolicy,
+  type PhiAuthSessionPolicy,
   type PhiAuthLinkingMode,
   type PhiAuthFactorPolicy,
   type PhiAuthMethodPresentation,
@@ -24,11 +30,10 @@ export type SiteAuthPolicy = {
   registrationMode: PhiAuthRegistrationMode;
   existingAccountLinking: PhiAuthLinkingMode;
   allowPrivilegedAutoLink: boolean;
-  passwordPolicy: Record<string, unknown>;
-  passkeyPolicy: Record<string, unknown>;
+  passwordPolicy: PhiAuthPasswordPolicy;
   factorPolicy: PhiAuthFactorPolicy;
-  recoveryPolicy: Record<string, unknown>;
-  sessionPolicy: Record<string, unknown>;
+  recoveryPolicy: PhiAuthRecoveryPolicy;
+  sessionPolicy: PhiAuthSessionPolicy;
   allowedCallbackOrigins: string[];
 };
 
@@ -82,15 +87,14 @@ function createDefaultSiteAuthConfiguration(): SiteAuthConfiguration {
       registrationMode: "automatic",
       existingAccountLinking: "verified-email-confirm",
       allowPrivilegedAutoLink: false,
-      passwordPolicy: {},
-      passkeyPolicy: {},
+      passwordPolicy: { minLength: PHI_AUTH_PASSWORD_MIN_LENGTH_RANGE.default },
       factorPolicy: {
         requirement: null,
         graceUntil: null,
         audienceFlags: 0,
       },
       recoveryPolicy: { recoveryCodes: true },
-      sessionPolicy: {},
+      sessionPolicy: { lifetimeDays: PHI_AUTH_SESSION_LIFETIME_DAYS_RANGE.default },
       allowedCallbackOrigins: [],
     },
     // Passkeys are on from the start, for sign-in and as a second factor (owner, 2026-12-09).
@@ -140,6 +144,42 @@ export function parseSiteAuthFactorPolicy(value: unknown): PhiAuthFactorPolicy {
     graceUntil: graceUntil as string | null,
     audienceFlags,
   };
+}
+
+/** A policy section: an absent one is empty, anything but an object is an error. */
+function readPolicySection(value: unknown, name: string): Record<string, unknown> {
+  if (value === undefined) {
+    return {};
+  }
+  if (typeof value !== "object" || value === null || Array.isArray(value)) {
+    throw new Error(`Invalid Site Auth ${name} policy.`);
+  }
+  return value as Record<string, unknown>;
+}
+
+/** The stored password, session and recovery policies, strictly: each value absent as its default, wrong as an error. */
+export function parseSiteAuthPasswordPolicy(value: unknown): PhiAuthPasswordPolicy {
+  const minLength = readPolicySection(value, "password").minLength ?? PHI_AUTH_PASSWORD_MIN_LENGTH_RANGE.default;
+  if (!isPhiIntegerInRange(minLength, PHI_AUTH_PASSWORD_MIN_LENGTH_RANGE)) {
+    throw new Error("Invalid Site Auth password policy.");
+  }
+  return { minLength };
+}
+
+export function parseSiteAuthSessionPolicy(value: unknown): PhiAuthSessionPolicy {
+  const lifetimeDays = readPolicySection(value, "session").lifetimeDays ?? PHI_AUTH_SESSION_LIFETIME_DAYS_RANGE.default;
+  if (!isPhiIntegerInRange(lifetimeDays, PHI_AUTH_SESSION_LIFETIME_DAYS_RANGE)) {
+    throw new Error("Invalid Site Auth session policy.");
+  }
+  return { lifetimeDays };
+}
+
+export function parseSiteAuthRecoveryPolicy(value: unknown): PhiAuthRecoveryPolicy {
+  const recoveryCodes = readPolicySection(value, "recovery").recoveryCodes ?? true;
+  if (typeof recoveryCodes !== "boolean") {
+    throw new Error("Invalid Site Auth recovery policy.");
+  }
+  return { recoveryCodes };
 }
 
 export function parseSiteAuthConfiguration(siteId: number, value: unknown): SiteAuthConfiguration {
@@ -231,11 +271,10 @@ export function parseSiteAuthConfiguration(siteId: number, value: unknown): Site
       registrationMode,
       existingAccountLinking,
       allowPrivilegedAutoLink: policyValue.allowPrivilegedAutoLink === true,
-      passwordPolicy: toPhiRecord(policyValue.passwordPolicy),
-      passkeyPolicy: toPhiRecord(policyValue.passkeyPolicy),
+      passwordPolicy: parseSiteAuthPasswordPolicy(policyValue.passwordPolicy),
       factorPolicy: parseSiteAuthFactorPolicy(policyValue.factorPolicy),
-      recoveryPolicy: toPhiRecord(policyValue.recoveryPolicy),
-      sessionPolicy: toPhiRecord(policyValue.sessionPolicy),
+      recoveryPolicy: parseSiteAuthRecoveryPolicy(policyValue.recoveryPolicy),
+      sessionPolicy: parseSiteAuthSessionPolicy(policyValue.sessionPolicy),
       allowedCallbackOrigins: policyValue.allowedCallbackOrigins as string[],
     },
     methods,
@@ -366,6 +405,15 @@ function projectSiteAuthMethods(
 export async function listSiteAuthMethods(siteId: number, stage?: PhiAuthStage) {
   const config = await getSiteAuthConfiguration(siteId);
   return config ? projectSiteAuthMethods(siteId, config, stage) : [];
+}
+
+/** The Site's password, session and recovery policies; a Site without a configuration has the defaults. */
+export async function getSiteAuthLimits(siteId: number) {
+  const config = await getSiteAuthConfiguration(siteId);
+  return {
+    passwordMinLength: config?.policy.passwordPolicy.minLength ?? PHI_AUTH_PASSWORD_MIN_LENGTH_RANGE.default,
+    recoveryCodes: config?.policy.recoveryPolicy.recoveryCodes ?? true,
+  };
 }
 
 /**

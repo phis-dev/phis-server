@@ -758,6 +758,8 @@ CREATE TABLE IF NOT EXISTS phis.media_folders (
   name VARCHAR(160) NOT NULL,
   sort_order SMALLINT NOT NULL DEFAULT 0,
   flags INT NOT NULL DEFAULT 0,
+  -- Who made it; NULL for a Folder Core made, or whose maker's account is gone.
+  created_by_user_id INT NULL REFERENCES phis.user_accounts(id) ON DELETE SET NULL,
   created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
   updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
   CONSTRAINT media_folders_space_site_fk
@@ -1134,15 +1136,14 @@ CREATE TABLE IF NOT EXISTS phis.site_auth_config (
       "registrationMode": "automatic",
       "existingAccountLinking": "verified-email-confirm",
       "allowPrivilegedAutoLink": false,
-      "passwordPolicy": {},
-      "passkeyPolicy": {},
+      "passwordPolicy": {"minLength": 10},
       "factorPolicy": {
         "requirement": null,
         "graceUntil": null,
         "audienceFlags": 0
       },
       "recoveryPolicy": {"recoveryCodes": true},
-      "sessionPolicy": {},
+      "sessionPolicy": {"lifetimeDays": 14},
       "allowedCallbackOrigins": []
     },
     "methods": [{

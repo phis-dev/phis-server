@@ -22,7 +22,7 @@ import {
 } from "@/lib/site-auth/passkey-responses";
 import { verifyPasskeyAuthentication } from "@/lib/site-auth/passkeys";
 import { setSignInCookies } from "@/lib/site-auth/sign-in-cookies";
-import { readAuthWorkflowStateName } from "@/lib/site-auth/workflow";
+import { buildAuthWorkflow } from "@/lib/site-auth/workflow";
 import { isUserAccountEnabled } from "@/lib/user-flags";
 import { resolvePhiUserArea } from "@/lib/user-area";
 
@@ -115,11 +115,12 @@ export async function POST(request: NextRequest) {
     complete,
     next: verified.nextPath,
     ...(complete ? { area } : {
-      workflow: {
-        state: readAuthWorkflowStateName(session.authState),
+      workflow: await buildAuthWorkflow({
+        siteId: site.id,
+        authState: session.authState,
         methodKeys: session.workflowMethodKeys,
         next: verified.nextPath,
-      },
+      }),
     }),
     user: { id: user.id, email: user.emailNormalized, name: user.emailNormalized },
   });

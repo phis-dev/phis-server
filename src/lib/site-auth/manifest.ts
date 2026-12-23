@@ -4,6 +4,7 @@ import { readSiteAuthSettings } from "@/db/site-auth";
 import {
   PHI_CORE_AUTH_METHODS,
   isPhiCoreAuthMethodStage,
+  PHI_AUTH_PASSWORD_MIN_LENGTH_RANGE,
   type PhiPublicAuthManifest,
 } from "@/lib/site-auth/contracts";
 import { hasSiteAuthSecrets } from "@/lib/site-auth/secret-store";
@@ -27,6 +28,7 @@ export async function buildPublicAuthManifest(siteId: number): Promise<PhiPublic
   return {
     version: 1,
     registrationMode: policy?.registrationMode ?? "disabled",
+    passwordMinLength: policy?.passwordPolicy.minLength ?? PHI_AUTH_PASSWORD_MIN_LENGTH_RANGE.default,
     methods: methods
       .filter((method) => {
         if (

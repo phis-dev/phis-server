@@ -21,6 +21,8 @@ import {
   regenerateRecoveryCodes,
 } from "./user-auth-factors";
 import { createUserPasskey } from "./user-passkeys";
+import { hasPhiAccount, resetPhiSecondFactor } from "./second-factor-reset.mts";
+import { createUserSession } from "./user-sessions";
 
 const BASE32 = "ABCDEFGHIJKLMNOPQRSTUVWXYZ234567";
 
@@ -83,12 +85,39 @@ describe("recovery codes against PostgreSQL", () => {
     expect(await readRecoveryCodeStatus(person, site.id)).toEqual({ total: 10, remaining: 10, used: [] });
 
     // The third code answered is code 3: used, it is reported by that number, with the time.
-    expect(await consumeRecoveryCode({ userId: person, siteId: site.id, code: confirmed!.recoveryCodes[2] })).toBe(true);
-    expect(await consumeRecoveryCode({ userId: person, siteId: site.id, code: confirmed!.recoveryCodes[6] })).toBe(true);
+    expect(await consumeRecoveryCode({ userId: person, siteId: site.id, code: confirmed!.recoveryCodes![2] })).toBe(true);
+    expect(await consumeRecoveryCode({ userId: person, siteId: site.id, code: confirmed!.recoveryCodes![6] })).toBe(true);
     const status = await readRecoveryCodeStatus(person, site.id);
     expect(status).toMatchObject({ total: 10, remaining: 8 });
     expect(status!.used.map((entry) => entry.position)).toEqual([3, 7]);
     expect(Number.isNaN(Date.parse(status!.used[0]!.usedAt))).toBe(false);
+  });
+
+  it("issues no codes while the Site has them off, and takes every factor and session on a reset", async () => {
+    const pool = await requirePhiTestDatabase();
+    const person = await createPhiTestUser(site);
+    await pool.query(
+      `INSERT INTO phis.site_auth_config (site_id) VALUES ($1) ON CONFLICT (site_id) DO NOTHING`, [site.id],
+    );
+    await pool.query(
+      `UPDATE phis.site_auth_config SET config = jsonb_set(config, '{policy,recoveryPolicy}', '{"recoveryCodes": false}')
+       WHERE site_id = $1`,
+      [site.id],
+    );
+    expect((await addPasskey(person))!.recoveryCodes).toBeNull();
+    await pool.query(
+      `UPDATE phis.site_auth_config SET config = jsonb_set(config, '{policy,recoveryPolicy}', '{"recoveryCodes": true}')
+       WHERE site_id = $1`,
+      [site.id],
+    );
+    expect(await regenerateRecoveryCodes({ userId: person, siteId: site.id })).toHaveLength(10);
+    await createUserSession({ userId: person, siteId: site.id, authMethodKeys: ["password"], lifetimeDays: 1 });
+
+    expect(await hasPhiAccount(pool, { userId: person, siteId: site.id })).toBe(true);
+    expect(await resetPhiSecondFactor(pool, { userId: person, siteId: site.id }))
+      .toEqual({ removedFactors: 11, endedSessions: 1 });
+    expect(await resetPhiSecondFactor(pool, { userId: person, siteId: null }))
+      .toEqual({ removedFactors: 0, endedSessions: 0 });
   });
 
   it("replaces every earlier code, used and unused, and only for a person with a second factor", async () => {

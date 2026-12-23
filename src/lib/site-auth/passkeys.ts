@@ -38,7 +38,7 @@ const PASSKEY_LABEL_MAX_LENGTH = 128;
  * What a challenge was issued for. A challenge answers only the ceremony it was issued for: a sign-in
  * challenge cannot finish a registration, nor a second-factor challenge somebody else's sign-in.
  */
-export type PasskeyCeremony = "register" | "second-factor" | "sign-in";
+export type PasskeyCeremony = "password-reset" | "register" | "second-factor" | "sign-in";
 
 export type PasskeyErrorCode =
   | "invalid_response"
@@ -109,7 +109,9 @@ async function issueChallenge(input: {
     providerInstallationKey: null,
     userId: input.userId,
     methodKey: "passkey",
-    stage: input.ceremony === "second-factor" ? "second-factor" : "primary",
+    stage: input.ceremony === "second-factor"
+      ? "second-factor"
+      : input.ceremony === "password-reset" ? "recovery" : "primary",
     stateHash: sha256Bytes(input.challenge),
     nonceHash: null,
     payloadCiphertext: encrypted.ciphertext,
@@ -305,23 +307,26 @@ export async function verifyPasskeyRegistration(input: {
 }
 
 /**
- * Options for `navigator.credentials.get()` with user verification required. For a second factor they
- * name the person's passkeys for this host; for a sign-in they name none, so the browser offers every
- * passkey it holds for the host -- the request a Conditional UI (autofill) sign-in is made with.
+ * Options for `navigator.credentials.get()` with user verification required. For a second factor and for a
+ * password reset (`userId`: whose reset link it is) they name the person's passkeys for this host; for a
+ * sign-in they name none, so the browser offers every passkey it holds for the host -- the request a
+ * Conditional UI (autofill) sign-in is made with.
  */
 export async function createPasskeyAuthenticationOptions(input: {
   site: PasskeySite;
-  ceremony: "second-factor" | "sign-in";
+  ceremony: "password-reset" | "second-factor" | "sign-in";
   session?: { id: string; userId: number };
+  userId?: number;
   nextPath?: string;
 }) {
   const relyingParty = resolvePasskeyRelyingParty(input.site.publicBaseUrl);
   let allowCredentials: { id: string; transports: string[] }[] | undefined;
-  if (input.ceremony === "second-factor") {
-    if (!input.session) {
+  if (input.ceremony !== "sign-in") {
+    const userId = input.ceremony === "second-factor" ? input.session?.userId : input.userId;
+    if (!userId) {
       throw new PasskeyError("challenge_invalid");
     }
-    allowCredentials = (await listUserPasskeys(input.session.userId, input.site.id))
+    allowCredentials = (await listUserPasskeys(userId, input.site.id))
       .filter((passkey) => passkey.rpId === relyingParty.rpId)
       .map((passkey) => ({ id: passkey.credentialId, transports: passkey.transports }));
     if (allowCredentials.length === 0) {
@@ -339,7 +344,7 @@ export async function createPasskeyAuthenticationOptions(input: {
     siteId: input.site.id,
     ceremony: input.ceremony,
     challenge: options.challenge,
-    userId: input.session?.userId ?? null,
+    userId: input.session?.userId ?? input.userId ?? null,
     sessionId: input.session?.id ?? null,
     userHandle: null,
     nextPath: input.nextPath ?? "/",
@@ -349,16 +354,17 @@ export async function createPasskeyAuthenticationOptions(input: {
 
 /**
  * Checks an assertion and records it. For a second factor the passkey has to be the session's own
- * person's; for a sign-in it names the person, through the credential id and the user handle the
+ * person's, for a password reset the reset link's (`userId`); for a sign-in it names the person, through the credential id and the user handle the
  * authenticator returned with it. Either way the passkey has to belong to the host the Site answers on
  * now, the signature has to verify over the spent challenge with user verification, and the signature
  * counter may not go backwards -- except that a counter that stays at 0 is what synced passkeys report.
  */
 export async function verifyPasskeyAuthentication(input: {
   site: PasskeySite;
-  ceremony: "second-factor" | "sign-in";
+  ceremony: "password-reset" | "second-factor" | "sign-in";
   response: unknown;
   session?: { id: string; userId: number };
+  userId?: number;
 }) {
   const relyingParty = resolvePasskeyRelyingParty(input.site.publicBaseUrl);
   const { response, id } = readCredentialResponse(
@@ -377,6 +383,9 @@ export async function verifyPasskeyAuthentication(input: {
     throw new PasskeyError("credential_unknown");
   }
   if (input.ceremony === "second-factor" && passkey.userId !== input.session?.userId) {
+    throw new PasskeyError("credential_unknown");
+  }
+  if (input.ceremony === "password-reset" && (redeemed.userId !== input.userId || passkey.userId !== input.userId)) {
     throw new PasskeyError("credential_unknown");
   }
   if (input.ceremony === "sign-in") {

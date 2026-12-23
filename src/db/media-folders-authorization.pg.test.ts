@@ -16,6 +16,7 @@ import {
   createMediaAsset,
   createMediaFolder,
   deleteMediaFolderBySite,
+  hasMediaFolderOfOtherCreator,
   getMediaAssetBySiteAndId,
   getMediaFolderBySiteAndId,
   listMediaFolders,
@@ -66,6 +67,21 @@ describe("Media Folders and authorization claims against PostgreSQL", () => {
       expect(await getMediaFolderBySiteAndId(site.id, spaceId, folder!.id)).not.toBeNull();
       expect(await getMediaFolderBySiteAndId(site.id, site.siteSpaceId, folder!.id)).toBeNull();
       expect(await getMediaFolderBySiteAndId(other.id, spaceId, folder!.id)).toBeNull();
+    });
+
+    it("tells a Folder's maker from somebody else, and names nobody once the account is gone", async () => {
+      const spaceId = await createPhiTestGroupSpace(site, 1_000);
+      const maker = await createPhiTestUser(site);
+      const other = await createPhiTestUser(site);
+      const folder = await createMediaFolder({ siteId: site.id, spaceId, name: "pgtest-made", createdByUserId: maker });
+      const unnamed = await createMediaFolder({ siteId: site.id, spaceId, name: "pgtest-unnamed" });
+      const ask = (folderIds: number[], userId: number) => hasMediaFolderOfOtherCreator(site.id, spaceId, folderIds, userId);
+
+      expect(await ask([folder!.id], maker)).toBe(false);
+      expect(await ask([folder!.id], other)).toBe(true);
+      expect(await ask([folder!.id, unnamed!.id], maker)).toBe(true);
+      await (await requirePhiTestDatabase()).query("DELETE FROM phis.user_accounts WHERE id = $1", [maker]);
+      expect(await ask([folder!.id], maker)).toBe(true);
     });
 
     it("refuses a parent from a different Space", async () => {

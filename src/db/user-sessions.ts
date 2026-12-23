@@ -8,6 +8,7 @@ import { getPool } from "@/lib/db";
 import { USER_ACCOUNT_FLAG_DISABLED, USER_ACCOUNT_FLAG_MUST_CHANGE_PASSWORD } from "@/lib/user-flags";
 import { USER_SITE_FLAG_DISABLED } from "@/lib/user-site-flags";
 import {
+  PHI_AUTH_SESSION_LIFETIME_DAYS_RANGE,
   PHI_AUTH_SESSION_STATES,
   isPhiAuthSessionState,
   type PhiAuthSessionState,
@@ -93,6 +94,8 @@ export async function createUserSession(input: {
   authState?: PhiAuthSessionState;
   authPolicyRevision?: number;
   authMethodKeys: string[];
+  /** The Site's session lifetime (`sessionPolicy.lifetimeDays`); a new Site's where not named. */
+  lifetimeDays?: number;
   nextPath?: string;
   ipAddress?: string | null;
   userAgent?: string | null;
@@ -101,7 +104,7 @@ export async function createUserSession(input: {
 }) {
   const sessionId = createSessionId();
   const sessionSecret = createSessionSecret();
-  const expiresAt = buildSessionExpiresAt();
+  const expiresAt = buildSessionExpiresAt(input.lifetimeDays ?? PHI_AUTH_SESSION_LIFETIME_DAYS_RANGE.default);
   const pool = getPool();
 
   await pool.query(

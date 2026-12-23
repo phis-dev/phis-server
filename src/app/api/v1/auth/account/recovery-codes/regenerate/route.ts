@@ -1,5 +1,6 @@
 import { NextRequest, NextResponse } from "next/server";
 
+import { getSiteAuthLimits } from "@/db/site-auth";
 import { regenerateRecoveryCodes } from "@/db/user-auth-factors";
 import { logRuntimeEvent } from "@/lib/log";
 import {
@@ -8,6 +9,7 @@ import {
   tooManyAttemptsResponse,
 } from "@/lib/site-auth/attempt-limit";
 import { requirePhisAuthSession } from "@/lib/site-auth/auth-request";
+import { RECOVERY_CODES_DISABLED_RESPONSE } from "@/lib/site-auth/contracts";
 
 export const dynamic = "force-dynamic";
 
@@ -16,7 +18,7 @@ export const dynamic = "force-dynamic";
  * `{ recoveryCodes: string[] }` in position order (the first is code 1), shown once and never again;
  * every earlier code, used or not, stops working in the same transaction. Only for a complete session of a
  * person with a confirmed second factor (an authenticator app, or a passkey of the Site's host):
- * `409` with `code` `second_factor_required` otherwise. `429 too_many_attempts` (with `Retry-After`) past
+ * `409` with `code` `second_factor_required` otherwise, `403` `recovery_codes_disabled` where the Site has them off. `429 too_many_attempts` (with `Retry-After`) past
  * five a minute per session and per account.
  */
 export async function POST(request: NextRequest) {
@@ -28,6 +30,9 @@ export async function POST(request: NextRequest) {
   );
   if (retryAfter !== null) {
     return tooManyAttemptsResponse(retryAfter);
+  }
+  if (!(await getSiteAuthLimits(site.id)).recoveryCodes) {
+    return NextResponse.json(RECOVERY_CODES_DISABLED_RESPONSE, { status: 403 });
   }
   const recoveryCodes = await regenerateRecoveryCodes({ userId: session.userId, siteId: session.siteId });
   if (!recoveryCodes) {

@@ -2,14 +2,18 @@ import { describe, expect, it, vi } from "vitest";
 
 vi.mock("server-only", () => ({}));
 
-import { parseSiteAuthConfiguration } from "@/db/site-auth";
+import {
+  parseSiteAuthConfiguration,
+  parseSiteAuthPasswordPolicy,
+  parseSiteAuthRecoveryPolicy,
+  parseSiteAuthSessionPolicy,
+} from "@/db/site-auth";
 
 const policy = {
   registrationMode: "automatic",
   existingAccountLinking: "verified-email-confirm",
   allowPrivilegedAutoLink: false,
   passwordPolicy: {},
-  passkeyPolicy: {},
   factorPolicy: {},
   recoveryPolicy: {},
   sessionPolicy: {},
@@ -133,5 +137,29 @@ describe("Site Auth JSON configuration", () => {
         methods: [],
       })).toThrow("Invalid Site Auth factor policy.");
     }
+  });
+});
+
+describe("password, session and recovery policies", () => {
+  it("reads an absent value as its default and takes the range's ends", () => {
+    expect(parseSiteAuthPasswordPolicy({})).toEqual({ minLength: 10 });
+    expect(parseSiteAuthPasswordPolicy({ minLength: 64 })).toEqual({ minLength: 64 });
+    expect(parseSiteAuthSessionPolicy(undefined)).toEqual({ lifetimeDays: 14 });
+    expect(parseSiteAuthSessionPolicy({ lifetimeDays: 90 })).toEqual({ lifetimeDays: 90 });
+    expect(parseSiteAuthRecoveryPolicy({})).toEqual({ recoveryCodes: true });
+    expect(parseSiteAuthRecoveryPolicy({ recoveryCodes: false })).toEqual({ recoveryCodes: false });
+  });
+
+  it.each([9, 65, 12.5, "12", true])("refuses a password length of %s", (minLength) => {
+    expect(() => parseSiteAuthPasswordPolicy({ minLength })).toThrow();
+  });
+
+  it.each([0, 91, "14"])("refuses a session lifetime of %s", (lifetimeDays) => {
+    expect(() => parseSiteAuthSessionPolicy({ lifetimeDays })).toThrow();
+  });
+
+  it("refuses a recovery switch that is no boolean, and a section that is no object", () => {
+    expect(() => parseSiteAuthRecoveryPolicy({ recoveryCodes: 1 })).toThrow();
+    expect(() => parseSiteAuthSessionPolicy([])).toThrow();
   });
 });

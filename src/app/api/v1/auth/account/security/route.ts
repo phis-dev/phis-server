@@ -28,6 +28,7 @@ export async function GET(request: NextRequest) {
     identities,
     sessions,
     currentSessionId: session.id,
-    recoveryCodes,
+    // Codes kept from before the Site switched them off count for nothing while they are off.
+    recoveryCodes: policy?.recoveryPolicy.recoveryCodes === false ? null : recoveryCodes,
   });
 }

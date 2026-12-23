@@ -313,14 +313,15 @@ async function assertFolderParent(db: DbQueryable, spaceId: number, parentId: nu
 
 export async function createMediaFolder(input: {
   siteId: number; spaceId: number; parentId?: number | null; name: string; sortOrder?: number; flags?: number;
+  createdByUserId?: number | null;
 }) {
   return withTransaction(async (client) => {
     await assertFolderParent(client, input.spaceId, input.parentId ?? null);
     const { rows } = await client.query<FolderRow>(
-      `INSERT INTO phis.media_folders (site_id, space_id, parent_id, name, sort_order, flags)
-       SELECT $1, s.id, $3, $4, $5, $6 FROM phis.media_spaces s WHERE s.id = $2 AND s.site_id = $1
+      `INSERT INTO phis.media_folders (site_id, space_id, parent_id, name, sort_order, flags, created_by_user_id)
+       SELECT $1, s.id, $3, $4, $5, $6, $7 FROM phis.media_spaces s WHERE s.id = $2 AND s.site_id = $1
        RETURNING id, site_id, space_id, parent_id, name, sort_order, flags, created_at, updated_at`,
-      [input.siteId, input.spaceId, input.parentId ?? null, normalizeFolderPathSegment(input.name), input.sortOrder ?? 0, input.flags ?? 0],
+      [input.siteId, input.spaceId, input.parentId ?? null, normalizeFolderPathSegment(input.name), input.sortOrder ?? 0, input.flags ?? 0, input.createdByUserId ?? null],
     );
     if (!rows[0]) throw new Error("Active Media Space was not found.");
     return mapFolder(rows[0]);
@@ -401,6 +402,17 @@ export async function hasLockedMediaFolder(
 /** The same question for a Folder and everything below it: deleting a branch deletes all of it. */
 export async function hasLockedMediaFolderInBranch(siteId: number, spaceId: number, folderId: number) {
   return hasLockedMediaFolder(siteId, spaceId, await listMediaFolderDescendantIds(siteId, spaceId, folderId));
+}
+
+/** Whether one of these Folders was made by somebody else; one that names no maker counts as such. */
+export async function hasMediaFolderOfOtherCreator(siteId: number, spaceId: number, folderIds: number[], userId: number) {
+  const { rowCount } = await getPool().query(
+    `SELECT 1 FROM phis.media_folders
+     WHERE site_id = $1 AND space_id = $2 AND id = ANY($3::int[]) AND created_by_user_id IS DISTINCT FROM $4
+     LIMIT 1`,
+    [siteId, spaceId, folderIds, userId],
+  );
+  return (rowCount ?? 0) > 0;
 }
 
 export async function listMediaFolderDescendantIds(siteId: number, spaceId: number, folderId: number) {

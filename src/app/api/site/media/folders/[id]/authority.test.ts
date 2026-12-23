@@ -9,6 +9,8 @@ const mocks = vi.hoisted(() => ({
   folder: vi.fn(),
   update: vi.fn(),
   remove: vi.fn(),
+  otherCreator: vi.fn(),
+  membership: vi.fn(),
 }));
 
 vi.mock("server-only", () => ({}));
@@ -23,13 +25,15 @@ vi.mock("@/db/media", () => ({
   updateMediaFolder: mocks.update,
   deleteMediaFolderBySite: mocks.remove,
   getMediaAssetBySiteAndId: vi.fn(),
+  hasMediaFolderOfOtherCreator: mocks.otherCreator,
+  listMediaFolderDescendantIds: async () => [5, 6],
 }));
 vi.mock("@/db/media-spaces", () => ({
   getMediaSpaceById: vi.fn(),
   resolveAuthorizedMediaSpace: mocks.authorized,
   PhisMediaSpaceKind: { Site: 1, User: 2, Group: 3, Addon: 4 },
 }));
-vi.mock("@/db/site-groups", () => ({ readEffectiveGroupMembershipFlags: vi.fn() }));
+vi.mock("@/db/site-groups", () => ({ readEffectiveGroupMembershipFlags: mocks.membership }));
 vi.mock("@/db/site-config", () => ({ clearSiteConfigCache: vi.fn() }));
 vi.mock("@/lib/site-module-media-delete-guard", () => ({
   collectInstalledModuleMediaFolderReferences: async () => [],
@@ -38,6 +42,8 @@ vi.mock("@/lib/media-response", () => ({
   nextMediaRouteFailure: vi.fn(),
   nextMediaSpaceError: () => NextResponse.json({ error: "space_forbidden" }, { status: 403 }),
 }));
+
+import { PhiGroupMembershipFlags } from "@/lib/constants/site-groups";
 
 import { DELETE, PATCH } from "./route";
 
@@ -58,7 +64,9 @@ beforeEach(() => {
     error: NextResponse.json({ error: "forbidden" }, { status: 403 }),
     refusedByPolicy: true,
   });
-  mocks.authorized.mockResolvedValue({ ok: true, space: { id: 3, kind: 3 }, config: {} });
+  mocks.authorized.mockResolvedValue({ ok: true, space: { id: 3, kind: 3, groupId: 7 }, config: {} });
+  mocks.otherCreator.mockResolvedValue(false);
+  mocks.membership.mockResolvedValue(PhiGroupMembershipFlags.Member | PhiGroupMembershipFlags.Author);
   mocks.folder.mockResolvedValue({ id: 5, parentId: null, flags: 0 });
   mocks.update.mockResolvedValue({ id: 5 });
   mocks.remove.mockResolvedValue(true);
@@ -90,5 +98,30 @@ describe("Folder rename and delete without a Media role", () => {
     mocks.folder.mockResolvedValue({ id: 5, parentId: null, flags: held });
     expect((await PATCH(request({ flags: asked }), context)).status).toBe(403);
     expect(mocks.update).not.toHaveBeenCalled();
+  });
+});
+
+describe("a group Folder somebody else made", () => {
+  beforeEach(() => mocks.otherCreator.mockResolvedValue(true));
+
+  it("is refused to an Author, and the whole branch is asked about before a delete", async () => {
+    expect((await PATCH(request({ name: "Invoices" }), context)).status).toBe(403);
+    expect((await DELETE(request(), context)).status).toBe(403);
+    expect(mocks.otherCreator).toHaveBeenNthCalledWith(1, 1, 3, [5], 42);
+    expect(mocks.otherCreator).toHaveBeenNthCalledWith(2, 1, 3, [5, 6], 42);
+    expect(mocks.update).not.toHaveBeenCalled();
+    expect(mocks.remove).not.toHaveBeenCalled();
+  });
+
+  it("is renamed and deleted by an Editor", async () => {
+    mocks.membership.mockResolvedValue(PhiGroupMembershipFlags.Member | PhiGroupMembershipFlags.Editor);
+    expect((await PATCH(request({ name: "Invoices" }), context)).status).toBe(200);
+    expect((await DELETE(request(), context)).status).toBe(200);
+  });
+
+  it("is not asked about in the person's own User Space", async () => {
+    mocks.authorized.mockResolvedValue({ ok: true, space: { id: 3, kind: 2, groupId: null }, config: {} });
+    expect((await DELETE(request(), context)).status).toBe(200);
+    expect(mocks.otherCreator).not.toHaveBeenCalled();
   });
 });

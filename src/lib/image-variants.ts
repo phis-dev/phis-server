@@ -2,6 +2,7 @@ import "server-only";
 
 import { createHash } from "node:crypto";
 
+import { NextResponse } from "next/server";
 import sharp, { type Sharp } from "sharp";
 
 import { getImageAssetVariantByAssetIdAndKey, upsertImageAssetVariant, type MediaAssetRecord } from "@/db/media";
@@ -16,7 +17,7 @@ import {
 import { normalizeMediaFocalRect } from "@/db/media";
 import type { PhisMediaObjectHead } from "@phis/contracts/addon";
 import type { PhisMediaStorageService } from "@/lib/media-storage";
-import { requirePhisMediaStorage } from "@/lib/media-storage-route";
+import { PhisMediaStorageRefusedError, requirePhisMediaStorage } from "@/lib/media-storage-route";
 import { getMediaStorageProfile } from "@/db/media-spaces";
 
 export type EnsureImageAssetVariantResult = {
@@ -141,6 +142,18 @@ function isImageAsset(asset: MediaAssetRecord) {
   return resolvePhiMediaKindFromContentType(asset.contentType) === PhiMediaKind.Image;
 }
 
+/**
+ * How long one render is shared. A storage call has no time limit of its own (the S3 client sets none), so
+ * past this a later request renders for itself instead of joining one that may never settle.
+ */
+export const PHI_SHARED_VARIANT_RENDER_LIMIT_MS = 60_000;
+
+/**
+ * The renditions this process is making right now, so that requests arriving together for a missing one
+ * decode and encode it once. An entry lives only while its render runs, and at most the limit above.
+ */
+const pendingImageAssetVariants = new Map<string, Promise<EnsureImageAssetVariantResult | null>>();
+
 export async function ensureImageAssetVariant(
   asset: MediaAssetRecord,
   variantKey: number,
@@ -155,12 +168,47 @@ export async function ensureImageAssetVariant(
     return null;
   }
 
-  const existing = await getImageAssetVariantByAssetIdAndKey(asset.id, variantKey);
   // Only a cover crop depends on the focal rectangle.
   const focalRect = spec.fit === "cover"
     ? normalizeMediaFocalRect(asset.meta && typeof asset.meta === "object" ? asset.meta.focalRect : null)
     : null;
   const variantStorageKey = buildVariantStorageKey(asset.storageKey, variantKey, spec.format, focalRect);
+
+  // Everything that decides which object is made and where. Nothing awaits between lookup and entry.
+  const renderKey = JSON.stringify([asset.siteId, asset.id, asset.storageProfileId, asset.variantVersion, variantStorageKey]);
+  let pending = pendingImageAssetVariants.get(renderKey);
+  if (!pending) {
+    const render = loadOrRenderImageAssetVariant(asset, variantKey, spec, focalRect, variantStorageKey, siteKey);
+    // Only its own entry: after the limit the key may hold a later render.
+    const release = () => {
+      clearTimeout(timer);
+      if (pendingImageAssetVariants.get(renderKey) === shared) pendingImageAssetVariants.delete(renderKey);
+    };
+    const shared = render.finally(release);
+    const timer = setTimeout(release, PHI_SHARED_VARIANT_RENDER_LIMIT_MS);
+    pendingImageAssetVariants.set(renderKey, shared);
+    pending = shared;
+  }
+
+  try {
+    return await pending;
+  } catch (error) {
+    if (!(error instanceof PhisMediaStorageRefusedError)) throw error;
+    // The refusal is a response and its body is read once: every waiting request answers with its own copy.
+    const copy = error.refusal.clone();
+    throw new PhisMediaStorageRefusedError(new NextResponse(copy.body, copy));
+  }
+}
+
+async function loadOrRenderImageAssetVariant(
+  asset: MediaAssetRecord,
+  variantKey: number,
+  spec: PhiImageAssetVariantSpec,
+  focalRect: ReturnType<typeof normalizeMediaFocalRect>,
+  variantStorageKey: string,
+  siteKey?: string | null,
+): Promise<EnsureImageAssetVariantResult | null> {
+  const existing = await getImageAssetVariantByAssetIdAndKey(asset.id, variantKey);
 
   const createStorageService = async (storageProfileId: number) => {
     const profile = await getMediaStorageProfile(asset.siteId, storageProfileId);

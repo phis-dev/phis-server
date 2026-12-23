@@ -5,11 +5,13 @@ import {
   getMediaFolderBySiteAndId,
   hasLockedMediaFolder,
   hasLockedMediaFolderInBranch,
+  listMediaFolderDescendantIds,
   updateMediaFolder,
 } from "@/db/media";
 import { PhiMediaFolderFlags } from "@phis/contracts/media";
 import { clearSiteConfigCache } from "@/db/site-config";
 import {
+  canChangeMediaFolders,
   readRequestedMediaSpaceId,
   requireMediaSpaceReadContext,
   requireMediaSpaceWriteContext,
@@ -48,7 +50,10 @@ async function loadMediaFolderForWrite(
   return { response: null, space: resolution.space, folder };
 }
 
-/** Whoever may write into the named Space may rename and delete its Folders, with or without a Media role. */
+/**
+ * Whoever may write into the named Space may rename and delete its Folders, with or without a Media role;
+ * `canChangeMediaFolders` then asks who made the ones named.
+ */
 function requireMediaFolderWriteContext(request: NextRequest) {
   return requireMediaSpaceWriteContext(request, async ({ site, session }) => {
     const requested = await resolveAuthorizedMediaSpace({
@@ -156,6 +161,10 @@ export async function PATCH(
     if (loaded.response) return loaded.response;
     const { space, folder } = loaded;
 
+    if (!await canChangeMediaFolders({ siteId: site.id, siteWide, actorId: session!.userId, space, folderIds: [folderId] })) {
+      return nextMediaSpaceError("space_forbidden");
+    }
+
     // The lock is set and cleared by Media authority; a write into the Space alone does not reach it.
     if (authorized && flags != null && ((flags ^ folder.flags) & PhiMediaFolderFlags.Locked) !== 0) {
       return nextMediaSpaceError("space_forbidden");
@@ -228,6 +237,11 @@ export async function DELETE(
     const loaded = await loadMediaFolderForWrite(request, { siteId: site.id, siteWide, userId: session!.userId }, folderId, authorized);
     if (loaded.response) return loaded.response;
     const { space, folder } = loaded;
+
+    const branch = await listMediaFolderDescendantIds(site.id, space.id, folderId);
+    if (!await canChangeMediaFolders({ siteId: site.id, siteWide, actorId: session!.userId, space, folderIds: branch })) {
+      return nextMediaSpaceError("space_forbidden");
+    }
 
     // Deleting a Folder deletes its branch, and takes it out of its parent.
     if (

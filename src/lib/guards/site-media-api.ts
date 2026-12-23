@@ -17,7 +17,7 @@ import {
   type MediaSpaceRecord,
   type MediaSpaceResolution,
 } from "@/db/media-spaces";
-import { getMediaAssetBySiteAndId } from "@/db/media";
+import { getMediaAssetBySiteAndId, hasMediaFolderOfOtherCreator } from "@/db/media";
 import { readEffectiveGroupMembershipFlags } from "@/db/site-groups";
 import { PhiGroupMembershipFlags } from "@/lib/constants/site-groups";
 
@@ -373,6 +373,25 @@ async function isGroupAssetActionAllowed(input: {
   return input.intent === "update"
     ? holds(PhiGroupMembershipFlags.Editor)
     : holds(PhiGroupMembershipFlags.Manager);
+}
+
+/**
+ * Whether the actor may rename, move or delete these Folders of a Space they may already write into. In a
+ * group's Space one that somebody else made takes an Editor. Maintainer and Admin pass.
+ */
+export async function canChangeMediaFolders(input: {
+  siteId: number;
+  siteWide: boolean;
+  actorId: number;
+  space: Pick<MediaSpaceRecord, "id" | "kind" | "groupId">;
+  folderIds: number[];
+}) {
+  const { siteId, actorId, space } = input;
+  if (input.siteWide || space.kind !== PhisMediaSpaceKind.Group) return true;
+  if (!await hasMediaFolderOfOtherCreator(siteId, space.id, input.folderIds, actorId)) return true;
+  if (space.groupId == null) return false;
+  const flags = await readEffectiveGroupMembershipFlags(siteId, space.groupId, actorId);
+  return (flags & PhiGroupMembershipFlags.Editor) === PhiGroupMembershipFlags.Editor;
 }
 
 /**

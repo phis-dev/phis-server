@@ -15,7 +15,9 @@ const desired = vi.hoisted(() => ({
   site: { id: 0, key: "" },
 }));
 vi.mock("@/lib/site-module-desired-state.mts", () => ({ readSiteModuleDesiredState: () => ({ formatVersion: 1, sites: desired.sites }) }));
-vi.mock("@/lib/guards/site-media-api", () => ({
+vi.mock("@/lib/guards/site-media-api", async (importOriginal) => ({
+  // The rules about what a context may do stay the real ones; only who is asking is stood in.
+  ...(await importOriginal<typeof import("@/lib/guards/site-media-api")>()),
   requireMediaAssetContext: async () => ({ site: desired.site, session: { userId: null }, error: null }),
   requireMediaManagementSiteContext: async () => ({ site: desired.site, session: { userId: null }, siteWide: true, error: null }),
   requireMediaSpaceWriteContext: async () => ({ site: desired.site, session: { userId: null }, siteWide: true, error: null }),

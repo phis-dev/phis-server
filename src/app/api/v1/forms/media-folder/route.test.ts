@@ -73,6 +73,7 @@ describe("POST /api/v1/forms/media-folder", () => {
       name: "Campaign",
       sortOrder: 0,
       flags: 0,
+      createdByUserId: 3,
     });
     expect(mocks.clearCache).toHaveBeenCalledWith(7);
   });

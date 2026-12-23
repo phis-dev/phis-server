@@ -52,6 +52,7 @@ export const PHIS_COMMAND_HOSTS: Record<string, { host: PhisCommandHost; role: P
   "site admin": { host: "core", role: "site" },
   "site user": { host: "core", role: "operator" },
   "user delete": { host: "core", role: "site" },
+  "user reset-second-factor": { host: "core", role: "site" },
   "site check": { host: "site", role: "site" },
   "site customer-numbers assign": { host: "core", role: "operator" },
   "site credential issue": { host: "core", role: "operator" },

@@ -162,10 +162,10 @@ export async function createRegistrationIntent(
     }
 
     /*
-     * The newest request for an address wins, whoever sent the older one. That is deliberate: an intent
-     * proves nothing until its link is opened from the mailbox, so the only person who can finish any of
-     * them is the one who reads that mail -- and for them the latest link is the one that should work.
-     * Somebody else entering the same address can only restart the wait, never take the account.
+     * The newest request for an address wins, whoever sent the older one: only the latest link works. It
+     * also carries the latest sender's password, so somebody who registers the same unconfirmed address
+     * after its owner sets the password of the account the owner then confirms. An accepted risk
+     * (AUTHENTICATION.md); the owner can set another password through the password reset.
      */
     await client.query(
       `UPDATE phis.registration_intents

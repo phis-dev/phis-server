@@ -2,8 +2,11 @@ import { NextRequest } from "next/server";
 import { describe, expect, it, vi } from "vitest";
 
 const deleteSiteTranslations = vi.fn(async () => [{ msgId: 1, locale: "de" }]);
+const listSiteTranslationContexts = vi.fn(async () => [{ context: "web:ui", count: 2 }]);
 vi.mock("@/db/translations", () => ({
   PHI_SITE_TRANSLATION_BULK_LIMIT: 200,
+  listSiteTranslationContexts: (...args: unknown[]) => listSiteTranslationContexts(...(args as [])),
+  listSiteTranslationEditorRows: async () => ({ rows: [], total: 0, page: 1, pageSize: 1 }),
   deleteSiteTranslations: (...args: unknown[]) => deleteSiteTranslations(...(args as [])),
 }));
 vi.mock("@/db/sites", () => ({ getSiteRuntimeConfig: async () => ({ availableLocales: [{ code: "en" }, { code: "de" }] }) }));
@@ -17,9 +20,21 @@ vi.mock("@/lib/guards/site-admin-api", () => {
 });
 vi.mock("@/lib/log", () => ({ logRuntimeEvent: () => undefined }));
 
-import { DELETE } from "./route";
+import { DELETE, GET } from "./route";
 
 const call = (query: string) => DELETE(new NextRequest(`https://core.test/api/site/editor/translations?${query}`, { method: "DELETE" }));
+
+describe("reading editor translations", () => {
+  const read = async (query: string) =>
+    (await GET(new NextRequest(`https://core.test/api/site/editor/translations?${query}`))).json();
+
+  it("counts the contexts only when asked for them", async () => {
+    expect(await read("page=1")).not.toHaveProperty("contexts");
+    expect(listSiteTranslationContexts).not.toHaveBeenCalled();
+    await expect(read("page=1&contexts=1")).resolves.toMatchObject({ contexts: [{ context: "web:ui", count: 2 }] });
+    expect(listSiteTranslationContexts).toHaveBeenCalledWith(7);
+  });
+});
 
 describe("deleting several editor translations", () => {
   it("deletes the variants named in one call and answers those it did not", async () => {

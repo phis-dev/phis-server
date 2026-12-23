@@ -16,6 +16,7 @@ const mocks = vi.hoisted(() => ({
   policy: vi.fn(),
   sessions: vi.fn(),
   attemptLimit: vi.fn(),
+  issuesCodes: vi.fn(),
 }));
 
 vi.mock("server-only", () => ({}));
@@ -31,6 +32,7 @@ vi.mock("@/lib/log", () => ({ logRuntimeEvent: mocks.log }));
 vi.mock("@/db/site-auth", () => ({
   readSiteAuthSettings: mocks.settings,
   getSiteAuthPolicy: mocks.policy,
+  getSiteAuthLimits: async () => ({ passwordMinLength: 10, recoveryCodes: mocks.issuesCodes() }),
   listUserAuthIdentities: mocks.identities,
   pickSiteAuthMethod: (
     methods: Array<{ methodKey: string; stage: string; enabled: boolean }>,
@@ -71,7 +73,7 @@ import { POST as regenerateCodes } from "./recovery-codes/regenerate/route";
 import { GET as readSecurity } from "./security/route";
 
 const requiredPolicy = { factorPolicy: { requirement: "second-factor", audienceFlags: 3 } };
-const noPolicy = { factorPolicy: { requirement: null, audienceFlags: 3 } };
+const noPolicy = { recoveryPolicy: { recoveryCodes: true }, factorPolicy: { requirement: null, audienceFlags: 3 } };
 const passwordMethod = { methodKey: "password", stage: "primary", enabled: true };
 const githubMethod = { methodKey: "github", stage: "primary", enabled: true };
 
@@ -104,6 +106,7 @@ beforeEach(() => {
   mocks.sessions.mockResolvedValue([]);
   mocks.recoveryStatus.mockResolvedValue(null);
   mocks.attemptLimit.mockResolvedValue(null);
+  mocks.issuesCodes.mockReturnValue(true);
 });
 
 describe("DELETE account/factors/:id", () => {
@@ -216,6 +219,14 @@ describe("POST account/recovery-codes/regenerate", () => {
   const regenerate = () => regenerateCodes(
     new NextRequest("https://server.test/api/v1/auth/account/recovery-codes/regenerate", { method: "POST" }),
   );
+
+  it("is refused while the Site has recovery codes off", async () => {
+    mocks.issuesCodes.mockReturnValue(false);
+    const response = await regenerate();
+    expect(response.status).toBe(403);
+    expect(await response.json()).toMatchObject({ code: "recovery_codes_disabled" });
+    expect(mocks.regenerate).not.toHaveBeenCalled();
+  });
 
   it("answers ten new codes in position order", async () => {
     const codes = Array.from({ length: 10 }, (_, index) => `AAAAA-0000${index}`);

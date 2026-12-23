@@ -40,7 +40,7 @@ vi.mock("@/db/user-site-memberships", () => ({
   recordUserSiteLogin: vi.fn(),
 }));
 vi.mock("@/lib/site-auth/assurance", () => ({ beginSiteAuthenticationSession: vi.fn() }));
-vi.mock("@/lib/site-auth/workflow", () => ({ readAuthWorkflowStateName: () => "complete" }));
+vi.mock("@/lib/site-auth/workflow", () => ({ buildAuthWorkflow: vi.fn() }));
 
 import { PASSKEY_SIGN_IN_OPTIONS_PER_MINUTE } from "@/lib/site-auth/attempt-limit";
 import { PasskeyError } from "@/lib/site-auth/passkey-responses";

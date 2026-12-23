@@ -2,7 +2,7 @@ import { NextResponse } from "next/server";
 
 import { createRegistrationIntent } from "@/db/registration-intents";
 import { ensureUserAccount, getUserAccountByEmail } from "@/db/user-accounts";
-import { getSiteAuthPolicy } from "@/db/site-auth";
+import { getSiteAuthLimits, getSiteAuthPolicy } from "@/db/site-auth";
 import { getUserProfileByUserId, upsertUserProfile } from "@/db/user-profiles";
 import { requirePhisSiteRequest } from "@/lib/api-v1-site-request";
 import { buildVerificationUrlForLocale } from "@/lib/email";
@@ -21,7 +21,7 @@ import { isUserAccountEnabled } from "@/lib/user-flags";
 import { PhiUserEmailSource } from "@phis/contracts/access";
 import { normalizeString } from "@/lib/helpers/request";
 import { isPhiEmailAddress } from "@/lib/helpers/normalize";
-import { normalizeAuthNextPath, PHI_PASSWORD_MIN_LENGTH } from "@/lib/site-auth/contracts";
+import { normalizeAuthNextPath, phiPasswordTooShortResponse } from "@/lib/site-auth/contracts";
 
 type RegistrationPayload = {
   firstName?: unknown;
@@ -123,8 +123,9 @@ export async function POST(request: Request) {
     );
   }
 
-  if (password.length < PHI_PASSWORD_MIN_LENGTH) {
-    return NextResponse.json({ error: "Password is too short." }, { status: 400 });
+  const { passwordMinLength } = await getSiteAuthLimits(site.id);
+  if (password.length < passwordMinLength) {
+    return NextResponse.json(phiPasswordTooShortResponse(passwordMinLength), { status: 400 });
   }
 
   if (password !== confirmPassword) {

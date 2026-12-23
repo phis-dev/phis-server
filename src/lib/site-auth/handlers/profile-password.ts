@@ -6,7 +6,8 @@ import { hashPassword, verifyPasswordHash } from "@/lib/password";
 import { revokeUserSessions } from "@/db/user-sessions";
 import { checkAuthAttemptLimit, tooManyAttemptsResponse } from "@/lib/site-auth/attempt-limit";
 import { requireAuthenticatedSiteUser } from "@/lib/site-auth/authenticated-site-user";
-import { PHI_PASSWORD_MIN_LENGTH } from "@/lib/site-auth/contracts";
+import { getSiteAuthLimits } from "@/db/site-auth";
+import { phiPasswordTooShortResponse } from "@/lib/site-auth/contracts";
 import { normalizeString } from "@/lib/helpers/request";
 
 type ProfilePasswordPayload = {
@@ -55,8 +56,9 @@ export async function PATCH(request: NextRequest) {
     return NextResponse.json({ error: "Invalid credentials." }, { status: 401 });
   }
 
-  if (newPassword.length < PHI_PASSWORD_MIN_LENGTH) {
-    return NextResponse.json({ error: "Password is too short." }, { status: 400 });
+  const { passwordMinLength } = await getSiteAuthLimits(guarded.site.id);
+  if (newPassword.length < passwordMinLength) {
+    return NextResponse.json(phiPasswordTooShortResponse(passwordMinLength), { status: 400 });
   }
 
   if (newPassword !== confirmPassword) {

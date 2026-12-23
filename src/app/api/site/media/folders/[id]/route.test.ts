@@ -8,10 +8,12 @@ vi.mock("@/db/media", () => ({
   hasLockedMediaFolderInBranch: mocks.locked,
   deleteMediaFolderBySite: mocks.remove,
   updateMediaFolder: vi.fn(),
+  listMediaFolderDescendantIds: async () => [5, 6],
 }));
 vi.mock("@/lib/guards/site-media-api", () => ({
   requireMediaSpaceWriteContext: async () => ({ site: { id: 7, key: "example" }, session: { userId: 1 }, siteWide: true }),
   readRequestedMediaSpaceId: () => null,
+  canChangeMediaFolders: async () => true,
 }));
 vi.mock("@/db/media-spaces", async (importOriginal) => ({
   ...(await importOriginal<typeof import("@/db/media-spaces")>()),

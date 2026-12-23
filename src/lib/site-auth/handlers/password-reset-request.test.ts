@@ -73,6 +73,14 @@ describe("password reset request", () => {
     expect(mocks.notify).toHaveBeenCalledOnce();
   });
 
+  it("sends the mail to an account without a password too", async () => {
+    mocks.getUser.mockResolvedValue({ id: 7, siteIds: [1], passwordHash: null, flags: 0 });
+    await request("provider@acme.test");
+    await mocks.scheduled[0]!();
+    expect(mocks.createToken).toHaveBeenCalledWith({ userId: 7, siteId: 1 });
+    expect(mocks.notify).toHaveBeenCalledOnce();
+  });
+
   it("does nothing afterwards for an address without an account", async () => {
     mocks.getUser.mockResolvedValue(null);
     const response = await request("nobody@acme.test");

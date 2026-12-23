@@ -9,7 +9,12 @@ import {
 import { verifyCsrfRequest } from "@/lib/auth";
 import { requireSiteAdminOnlyApiContext } from "@/lib/guards/site-admin-api";
 import { requireJsonObjectBody } from "@/lib/helpers/request";
-import { PHI_AUTH_FACTOR_AUDIENCE, PHI_AUTH_FACTOR_AUDIENCE_KEYS } from "@/lib/site-auth/contracts";
+import {
+  PHI_AUTH_FACTOR_AUDIENCE,
+  PHI_AUTH_FACTOR_AUDIENCE_KEYS,
+  PHI_AUTH_PASSWORD_MIN_LENGTH_RANGE,
+  PHI_AUTH_SESSION_LIFETIME_DAYS_RANGE,
+} from "@/lib/site-auth/contracts";
 
 export type AuthAdminSectionContext = {
   siteId: number;
@@ -100,15 +105,16 @@ export async function updateSiteAuthPolicySections(
       change.existingAccountLinking ?? current?.existingAccountLinking ?? "verified-email-confirm",
     allowPrivilegedAutoLink:
       change.allowPrivilegedAutoLink ?? current?.allowPrivilegedAutoLink ?? false,
-    passwordPolicy: change.passwordPolicy ?? current?.passwordPolicy ?? {},
-    passkeyPolicy: change.passkeyPolicy ?? current?.passkeyPolicy ?? {},
+    passwordPolicy: change.passwordPolicy ?? current?.passwordPolicy ??
+      { minLength: PHI_AUTH_PASSWORD_MIN_LENGTH_RANGE.default },
     factorPolicy: change.factorPolicy ?? current?.factorPolicy ?? {
       requirement: null,
       graceUntil: null,
       audienceFlags: 0,
     },
-    recoveryPolicy: change.recoveryPolicy ?? current?.recoveryPolicy ?? {},
-    sessionPolicy: change.sessionPolicy ?? current?.sessionPolicy ?? {},
+    recoveryPolicy: change.recoveryPolicy ?? current?.recoveryPolicy ?? { recoveryCodes: true },
+    sessionPolicy: change.sessionPolicy ?? current?.sessionPolicy ??
+      { lifetimeDays: PHI_AUTH_SESSION_LIFETIME_DAYS_RANGE.default },
     allowedCallbackOrigins: change.allowedCallbackOrigins ?? current?.allowedCallbackOrigins ?? [],
   });
 }
@@ -130,6 +136,7 @@ export async function buildAuthAdminSectionSettings(siteId: number) {
     passwordMethod: {
       enabled: passwordMethod?.enabled ?? false,
       sortOrder: passwordMethod?.sortOrder ?? 0,
+      minLength: policy?.passwordPolicy.minLength ?? PHI_AUTH_PASSWORD_MIN_LENGTH_RANGE.default,
     },
     passkeyMethod: {
       signIn: passkeyEnabled("primary"),
@@ -141,6 +148,10 @@ export async function buildAuthAdminSectionSettings(siteId: number) {
         (key) => ((factorPolicy?.audienceFlags ?? 0) & PHI_AUTH_FACTOR_AUDIENCE[key]) !== 0,
       ),
       graceUntil: factorPolicy?.graceUntil ?? null,
+      recoveryCodes: policy?.recoveryPolicy.recoveryCodes ?? true,
+    },
+    sessionPolicy: {
+      lifetimeDays: policy?.sessionPolicy.lifetimeDays ?? PHI_AUTH_SESSION_LIFETIME_DAYS_RANGE.default,
     },
   };
 }

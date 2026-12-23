@@ -2,6 +2,7 @@ import "server-only";
 
 import { randomUUID } from "node:crypto";
 
+import { getSiteAuthLimits } from "@/db/site-auth";
 import { getPool, withTransaction } from "@/lib/db";
 import { toPhiIsoString } from "@/lib/helpers/timestamp";
 import { PHI_PASSKEY_FLAGS } from "@/lib/site-auth/contracts";
@@ -117,6 +118,7 @@ export async function findSitePasskeyByCredentialId(siteId: number, credentialId
  * A person's first passkey on the Site also brings recovery codes where they have none left to use,
  * as a confirmed TOTP does: a passkey can be lost, and under a required second factor a recovery code
  * is what answers the challenge then. `recoveryCodes` holds them, to be shown once, and is `null`
+ * where the Site has recovery codes off and
  * otherwise. Both writes are one transaction, so a registration never stands without its codes.
  */
 export async function createUserPasskey(input: {
@@ -132,6 +134,7 @@ export async function createUserPasskey(input: {
   flags: number;
   aaguid: string | null;
 }) {
+  const { recoveryCodes: issuesCodes } = await getSiteAuthLimits(input.siteId);
   return withTransaction(async (client) => {
     const { rows } = await client.query<PasskeyRow>(
       `INSERT INTO phis.user_auth_factors (
@@ -175,7 +178,7 @@ export async function createUserPasskey(input: {
       [input.userId, input.siteId, PHI_AUTH_FACTOR_TYPES.passkey, PHI_AUTH_FACTOR_TYPES.recoveryCode],
     );
     const firstWithoutCodes = counts[0]?.passkeys === 1 && counts[0]?.recovery_codes === 0;
-    const recoveryCodes = firstWithoutCodes
+    const recoveryCodes = firstWithoutCodes && issuesCodes
       ? await replaceRecoveryCodes(client, input.userId, input.siteId)
       : null;
     return { passkey, recoveryCodes };

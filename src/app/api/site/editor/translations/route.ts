@@ -82,9 +82,11 @@ export async function GET(request: NextRequest) {
   const contextFilter = searchParams.get("ctx")?.trim() ?? searchParams.get("context")?.trim() ?? "";
   const search = searchParams.get("search")?.trim() ?? "";
   const status = normalizeStatus(searchParams.get("status"));
+  // Counting the contexts reads every message of the Site, so it is done for the caller that shows them.
+  const withContexts = searchParams.get("contexts") === "1";
 
   const [contexts, translations] = await Promise.all([
-    listSiteTranslationContexts(site.id),
+    withContexts ? listSiteTranslationContexts(site.id) : undefined,
     resolvedLocale
       ? listSiteTranslationEditorRows({
           siteId: site.id,
@@ -104,7 +106,7 @@ export async function GET(request: NextRequest) {
       availableLocales: targetLocales,
     },
     selectedLocale: resolvedLocale?.locale ?? null,
-    contexts,
+    ...(contexts ? { contexts } : {}),
     translations,
   });
 }

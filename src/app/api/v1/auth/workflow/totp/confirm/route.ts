@@ -41,8 +41,11 @@ export async function POST(request: NextRequest) {
     return createCompletedAuthWorkflowResponse({
       session,
       methodKey: "totp",
-      recoveryCodes: confirmed.recoveryCodes,
+      ...(confirmed.recoveryCodes ? { recoveryCodes: confirmed.recoveryCodes } : {}),
     });
   }
-  return NextResponse.json({ complete: false, recoveryCodes: confirmed.recoveryCodes });
+  return NextResponse.json({
+    complete: false,
+    ...(confirmed.recoveryCodes ? { recoveryCodes: confirmed.recoveryCodes } : {}),
+  });
 }

@@ -16,6 +16,7 @@ import { requirePhisAuthRequest } from "@/lib/site-auth/auth-request";
 import { PHI_AUTH_SESSION_STATES } from "@/lib/site-auth/contracts";
 import { confirmExternalIdentityLink } from "@/lib/site-auth/identity-link-flow";
 import { setSignInCookies } from "@/lib/site-auth/sign-in-cookies";
+import { buildAuthWorkflow } from "@/lib/site-auth/workflow";
 import { resolvePhiUserArea } from "@/lib/user-area";
 
 export const dynamic = "force-dynamic";
@@ -77,13 +78,12 @@ export async function POST(request: NextRequest) {
       complete,
       next: confirmed.nextPath,
       ...(complete ? { area } : {
-        workflow: {
-          state: session.authState === PHI_AUTH_SESSION_STATES.factorEnrollmentRequired
-            ? "factor-enrollment-required"
-            : "factor-challenge-required",
+        workflow: await buildAuthWorkflow({
+          siteId: site.id,
+          authState: session.authState,
           methodKeys: session.workflowMethodKeys,
           next: confirmed.nextPath,
-        },
+        }),
       }),
     });
     setSignInCookies(response, { session, complete, area, locale, accountFlags: confirmed.user.flags });

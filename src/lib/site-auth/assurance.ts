@@ -22,6 +22,7 @@ import {
   PHI_AUTH_FACTOR_AUDIENCE,
   PHI_AUTH_SECOND_FACTOR_METHOD_KEYS,
   PHI_AUTH_SECOND_FACTOR_SESSION_METHOD_KEYS,
+  PHI_AUTH_SESSION_LIFETIME_DAYS_RANGE,
   PHI_AUTH_SESSION_STATES,
   type PhiAuthFactorPolicy,
   type PhiAuthSecondFactorMethodKey,
@@ -239,8 +240,9 @@ export async function beginSiteAuthenticationSession(input: {
   /** The Site's auth settings where the caller has just read them, so the row is not read again. */
   settings?: Awaited<ReturnType<typeof readSiteAuthSettings>>;
 }) {
+  const settings = input.settings ?? await readSiteAuthSettings(input.siteId);
   const required = await resolveRequiredSessionState({
-    settings: input.settings,
+    settings,
     siteId: input.siteId,
     userId: input.userId,
     coreRoleFlags: input.coreRoleFlags,
@@ -258,6 +260,7 @@ export async function beginSiteAuthenticationSession(input: {
     authState: required.state,
     authPolicyRevision: required.policyRevision,
     authMethodKeys: input.authMethodKeys,
+    lifetimeDays: settings.policy?.sessionPolicy.lifetimeDays ?? PHI_AUTH_SESSION_LIFETIME_DAYS_RANGE.default,
     nextPath: input.nextPath,
     ipAddress: input.ipAddress,
     userAgent: input.userAgent,

@@ -85,7 +85,9 @@ async function issuePasswordReset({
   locale: string;
 }) {
   const user = await getUserAccountByEmail(email);
-  if (!user || !user.siteIds.includes(site.id) || !user.passwordHash) {
+  // An account without a password gets the mail too: for one that only has sign-in providers it is the way to
+  // its first password. One with a passkey on any Site has to prove itself before it is taken (`password-reset-proof`).
+  if (!user || !user.siteIds.includes(site.id)) {
     return;
   }
   const siteRole = await getEffectiveUserSiteAuthorization(user.id, site.id);

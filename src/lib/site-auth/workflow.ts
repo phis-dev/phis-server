@@ -2,6 +2,7 @@ import "server-only";
 
 import { NextResponse } from "next/server";
 
+import { getSiteAuthLimits } from "@/db/site-auth";
 import { getEffectiveUserSiteAuthorization, recordUserSiteLogin } from "@/db/user-site-memberships";
 import type { getSessionFromRequest } from "@/db/user-sessions";
 import { setAreaCookie } from "@/lib/auth";
@@ -11,7 +12,7 @@ import { resolvePhiUserArea } from "@/lib/user-area";
 
 export type AuthWorkflowSession = NonNullable<Awaited<ReturnType<typeof getSessionFromRequest>>>;
 
-export function readAuthWorkflowStateName(authState: number) {
+function readAuthWorkflowStateName(authState: number) {
   return authState === PHI_AUTH_SESSION_STATES.factorEnrollmentRequired
     ? "factor-enrollment-required"
     : authState === PHI_AUTH_SESSION_STATES.factorChallengeRequired
@@ -21,18 +22,35 @@ export function readAuthWorkflowStateName(authState: number) {
 
 /**
  * The workflow as the client renders it: the state, the second-factor methods it may use in that state
- * (`[]` once complete), and the preserved destination.
+ * (`[]` once complete), whether a recovery code may stand in, and the preserved destination. Every answer
+ * that carries a `workflow` builds it here, so none can leave a field out.
  */
-export async function serializeAuthWorkflow(session: AuthWorkflowSession) {
+export async function buildAuthWorkflow(input: {
+  siteId: number;
+  authState: number;
+  methodKeys: readonly PhiAuthSecondFactorMethodKey[];
+  next: string;
+}) {
   return {
-    state: readAuthWorkflowStateName(session.authState),
+    state: readAuthWorkflowStateName(input.authState),
+    methodKeys: input.methodKeys,
+    recoveryCodes: (await getSiteAuthLimits(input.siteId)).recoveryCodes,
+    next: input.next,
+  } as const;
+}
+
+/** The workflow of a session that already exists, its methods asked afresh. */
+export async function serializeAuthWorkflow(session: AuthWorkflowSession) {
+  return buildAuthWorkflow({
+    siteId: session.siteId,
+    authState: session.authState,
     methodKeys: await resolveWorkflowMethodKeys({
       siteId: session.siteId,
       userId: session.userId,
       authState: session.authState,
     }),
     next: session.nextPath,
-  } as const;
+  });
 }
 
 export async function createCompletedAuthWorkflowResponse(input: {

@@ -495,7 +495,9 @@ delivery never grants mutation authority.
 
 User Space operations require the authenticated user to own that Space. Group Space reads require
 Member and writes require Author; creating, renaming, moving, and deleting a Folder are such writes and
-need no Media role in one's own User Space or a group's. Setting and clearing a Folder's lock takes Media
+need no Media role in one's own User Space or a group's. In a group's Space, renaming, moving, or deleting a
+Folder somebody else created (or one that names no creator) requires Editor; a delete counts every Folder of
+the branch, and Maintainer and Admin pass. Setting and clearing a Folder's lock takes Media
 authority. Every protected read and mutation is enforced server-side from the
 trusted Site session and current authorization revision. Client visibility is presentation only.
 

@@ -29,6 +29,7 @@ import {
   PASSWORD_METHOD_DISABLED_RESPONSE,
 } from "@/lib/site-auth/password-method";
 import { setSignInCookies } from "@/lib/site-auth/sign-in-cookies";
+import { buildAuthWorkflow } from "@/lib/site-auth/workflow";
 import { normalizeString } from "@/lib/helpers/request";
 
 type LoginPayload = {
@@ -223,13 +224,12 @@ export async function POST(request: NextRequest) {
       complete,
       ...(complete ? { area } : {}),
       ...(!complete ? {
-        workflow: {
-          state: session.authState === PHI_AUTH_SESSION_STATES.factorEnrollmentRequired
-            ? "factor-enrollment-required"
-            : "factor-challenge-required",
+        workflow: await buildAuthWorkflow({
+          siteId: site.id,
+          authState: session.authState,
           methodKeys: session.workflowMethodKeys,
           next: normalizeAuthNextPath(payload.next),
-        },
+        }),
       } : {}),
       user: {
         id: user.id,

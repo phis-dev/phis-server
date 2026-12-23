@@ -44,8 +44,6 @@ export const DEVICE_COOKIE_NAME = "phis_device";
 /** 400 days: the longest lifetime a browser grants a cookie. Renewed at every sign-in. */
 const DEVICE_COOKIE_TTL_SECONDS = 60 * 60 * 24 * 400;
 
-const SESSION_TTL_SECONDS = 60 * 60 * 24 * 14;
-
 /**
  * How long a session may wait for its second factor.
  *
@@ -148,8 +146,8 @@ export function verifySecretHash(secret: string, expectedHash: Buffer) {
   return timingSafeEqual(actual, expectedHash);
 }
 
-export function buildSessionExpiresAt() {
-  return new Date(Date.now() + SESSION_TTL_SECONDS * 1000);
+export function buildSessionExpiresAt(lifetimeDays: number) {
+  return new Date(Date.now() + lifetimeDays * 24 * 60 * 60 * 1000);
 }
 
 /**

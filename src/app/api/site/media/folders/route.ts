@@ -124,6 +124,7 @@ export async function POST(request: NextRequest) {
       name,
       sortOrder: parsePositiveInt(formData.get("sortOrder")?.toString()) ?? 0,
       flags,
+      createdByUserId: session!.userId,
     });
 
     clearSiteConfigCache(site.id);

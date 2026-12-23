@@ -199,6 +199,7 @@ import { listBillingListenersOf, listEntitlementListenersOf, listUserListenersOf
 import { announcePhisGroupRuleEntitlements } from "../db/entitlement-group-rules.mts";
 import { cliInstalledProviders } from "./group-rule-providers.mts";
 import { PhisAccountDeletionRefused, deletePhisAccount } from "../db/account-deletion.mts";
+import { hasPhiAccount, resetPhiSecondFactor } from "../db/second-factor-reset.mts";
 import { PHIS_USERS_ACCESS_LOG_MAX_DAYS } from "../lib/constants/users.ts";
 import { runPhisProductCommand } from "./products.mts";
 import { reconcileProductSupplyAfterChange, syncAddonProductsAtSite } from "./product-sync.mts";
@@ -655,6 +656,7 @@ Usage:
   phis site admin --site <site key> --email <email> --revoke
   phis site user --site <site key> --email <email> --password <pw> [--overwrite]
   phis user delete --user <user id> [--site <site key>]   deletes the account on every Site, or removes the person from one
+  phis user reset-second-factor --user <user id> [--site <site key>]   removes authenticators, passkeys and recovery codes, ends sessions
   phis site check --key|-k <site key> [--url <base url>] [--path <site source path>]
                          Asks the running Site with its own key, read from <path>/config/phis-site-credential.
   phis site credential issue --site <site key> --out <file> [--label <text>]
@@ -3888,7 +3890,11 @@ async function deleteUser(flags: FlagMap, json: boolean) {
     throw new Error("--user is a user id.");
   }
   const siteKey = getOptionalFlag(flags, "site");
-  const site = typeof siteKey === "string" && siteKey ? await getSiteByKey(siteKey) : null;
+  // An empty value (an unset variable) must not widen "remove from one Site" to deleting the account.
+  if (siteKey === "") {
+    throw new Error("--site is empty. Name a Site, or leave --site out to delete the account on every Site.");
+  }
+  const site = siteKey === undefined ? null : await getSiteByKey(siteKey);
   const entries = Object.fromEntries(readAddonDesiredState(configRoot).addons
     .map((entry) => [entry.addonId, { flags: entry.flags, manifest: entry.manifest }]));
   let result: Awaited<ReturnType<typeof deletePhisAccount>>;
@@ -3920,6 +3926,36 @@ async function deleteUser(flags: FlagMap, json: boolean) {
   if (result.objects.length > 0) {
     console.log(`  ${result.objects.length} Media object(s) noted for removal; the serving instance clears them as it deletes.`);
   }
+}
+
+/**
+ * `phis user reset-second-factor`: what the Site Admin's users page does for one Site, for the operator too,
+ * who is the only one left when the last Admin lost their device. Without `--site` on every Site.
+ */
+async function resetUserSecondFactor(flags: FlagMap, json: boolean) {
+  const userId = Number(getRequiredFlag(flags, "user"));
+  if (!Number.isSafeInteger(userId) || userId < 1) {
+    throw new Error("--user is a user id.");
+  }
+  const siteKey = getOptionalFlag(flags, "site");
+  // An empty value (an unset variable) must not widen the reset to every Site.
+  if (siteKey === "") {
+    throw new Error("--site is empty. Name a Site, or leave --site out to reset on every Site.");
+  }
+  const site = siteKey === undefined ? null : await getSiteByKey(siteKey);
+  const target = { userId, siteId: site?.id ?? null };
+  if (!(await hasPhiAccount(getPool(), target))) {
+    throw new Error(site ? `User #${userId} is no member of ${site.key}.` : `No user #${userId}.`);
+  }
+  const result = await resetPhiSecondFactor(getPool(), target);
+  if (json) {
+    printJson({ ok: true, action: "user.reset-second-factor", userId, site: site?.key ?? null, ...result });
+    return;
+  }
+  console.log(
+    `Reset the second factor of user #${userId} ${site ? `on ${site.key}` : "on every site"}: ` +
+    `${result.removedFactors} factor(s) and recovery code(s) removed, ${result.endedSessions} session(s) ended.`,
+  );
 }
 
 async function grantSiteAdmin(flags: FlagMap, json: boolean) {
@@ -4457,6 +4493,11 @@ async function main() {
 
   if (group === "user" && command === "delete") {
     await deleteUser(flags, json);
+    return;
+  }
+
+  if (group === "user" && command === "reset-second-factor") {
+    await resetUserSecondFactor(flags, json);
     return;
   }
 

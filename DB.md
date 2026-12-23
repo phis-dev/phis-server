@@ -449,6 +449,7 @@ Contract:
 - `name VARCHAR(160) NOT NULL`
 - `sort_order SMALLINT NOT NULL DEFAULT 0`
 - `flags INT NOT NULL DEFAULT 0`
+- `created_by_user_id INT NULL REFERENCES phis.user_accounts(id) ON DELETE SET NULL`
 - `created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()`
 - `updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()`
 - `UNIQUE (id, space_id)`
@@ -456,6 +457,9 @@ Contract:
 Contract:
 - A Folder is a presentation-level bucket inside exactly one Space. It never crosses Spaces and never carries authorization.
 - Folder names are unique per Space and per parent, case-insensitively.
+- `created_by_user_id` is who made the Folder, `NULL` for one Core made or whose maker's account is gone. In a
+  Group Space, renaming, moving or deleting a Folder somebody else made (`NULL` included; a delete counts the
+  whole branch) takes an Editor; Maintainer and Admin pass.
 - `flags` follows `PhiMediaFolderFlags`. `collapsed` and `hidden` are display state. `locked` is a rule Core
   enforces: a locked Folder is not renamed, moved or deleted, nothing is created in it, uploaded into it,
   moved into or out of it or deleted from it, and the tidy-up after a deleted file leaves it and its

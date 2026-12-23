@@ -3,6 +3,7 @@ import { beforeEach, describe, expect, it, vi } from "vitest";
 vi.mock("server-only", () => ({}));
 
 const mocks = vi.hoisted(() => ({
+  minLength: vi.fn(),
   getByEmail: vi.fn(),
   ensureAccount: vi.fn(),
   verifyPassword: vi.fn(),
@@ -24,6 +25,7 @@ vi.mock("@/lib/form-config", () => ({
 vi.mock("@/lib/form-guard", () => ({ verifyFormGuard: () => ({ ok: true }) }));
 vi.mock("@/lib/form-abuse-log", () => ({ logFormAbuse: vi.fn() }));
 vi.mock("@/db/site-auth", () => ({
+  getSiteAuthLimits: async () => ({ passwordMinLength: mocks.minLength(), recoveryCodes: true }),
   getSiteAuthPolicy: async () => ({ registrationMode: "automatic", existingAccountLinking: "password" }),
 }));
 vi.mock("@/db/user-accounts", () => ({
@@ -81,6 +83,7 @@ function noticeSent() {
 describe("registration and existing addresses", () => {
   beforeEach(() => {
     vi.clearAllMocks();
+    mocks.minLength.mockReturnValue(10);
     mocks.passwordEnabled.mockResolvedValue(true);
     mocks.submissionLimit.mockResolvedValue(null);
     mocks.verifyPassword.mockResolvedValue(true);
@@ -104,6 +107,14 @@ describe("registration and existing addresses", () => {
     expect(mocks.getByEmail).not.toHaveBeenCalled();
     expect(mocks.createIntent).not.toHaveBeenCalled();
     expect(mocks.notify).not.toHaveBeenCalled();
+  });
+
+  it("refuses a password shorter than the Site asks, naming the length", async () => {
+    mocks.minLength.mockReturnValue(64);
+    const response = await POST(request());
+    expect(response.status).toBe(400);
+    expect(await response.json()).toEqual({ code: "password_too_short", error: "Use at least 64 characters." });
+    expect(mocks.createIntent).not.toHaveBeenCalled();
   });
 
   it("is refused while the password method is off", async () => {
