@@ -5,6 +5,8 @@ const publish = vi.hoisted(() => vi.fn());
 const saveArea = vi.hoisted(() => vi.fn());
 const draftHead = vi.hoisted(() => vi.fn());
 const draftTree = vi.hoisted(() => vi.fn());
+const navigationDraft = vi.hoisted(() => vi.fn());
+const themeDraft = vi.hoisted(() => vi.fn());
 
 vi.mock("server-only", () => ({}));
 vi.mock("@/db/site-pages", async (importOriginal) => ({
@@ -14,6 +16,14 @@ vi.mock("@/db/site-pages", async (importOriginal) => ({
   saveSiteAreaDraftRevision: saveArea,
   getSiteCurrentPageDraftHead: draftHead,
   getSiteCurrentPageDraft: draftTree,
+}));
+vi.mock("@/db/site-navigation", async (importOriginal) => ({
+  ...(await importOriginal<typeof import("@/db/site-navigation")>()),
+  getSiteCurrentNavigationDraft: navigationDraft,
+}));
+vi.mock("@/db/site-theme", async (importOriginal) => ({
+  ...(await importOriginal<typeof import("@/db/site-theme")>()),
+  getSiteCurrentThemeDraft: themeDraft,
 }));
 vi.mock("@/lib/cms/write-validation", async (importOriginal) => ({
   ...(await importOriginal<typeof import("@/lib/cms/write-validation")>()),
@@ -32,8 +42,12 @@ import { SitePagePathChangeError } from "@/db/site-pages";
 import { SiteCmsDeadReferenceError } from "@/db/site-cms-references";
 import { SiteContentPrivateAssetError, SiteWidgetContentMissingError } from "@/db/site-widget-content";
 
-import { handleSiteCmsNavigationPublish, handleSiteCmsNavigationWrite } from "./site-cms-navigation-route";
-import { handleSiteCmsThemeWrite } from "./site-cms-theme-route";
+import {
+  handleSiteCmsNavigationDraftRead,
+  handleSiteCmsNavigationPublish,
+  handleSiteCmsNavigationWrite,
+} from "./site-cms-navigation-route";
+import { handleSiteCmsThemeDraftRead, handleSiteCmsThemeWrite } from "./site-cms-theme-route";
 import {
   handleSiteCmsAreaWrite,
   handleSiteCmsPageDelete,
@@ -167,8 +181,29 @@ describe("a draft read", () => {
     expect(draftTree).not.toHaveBeenCalled();
   });
 
+  it.each(["&fields=head", ""])("answers revisionId null where no draft is open (%j)", async (fields) => {
+    draftHead.mockResolvedValue(null);
+    draftTree.mockResolvedValue(null);
+    const response = await read(fields);
+
+    expect(response.status).toBe(200);
+    expect(await response.json()).toEqual({ revisionId: null });
+  });
+
   it("refuses another value of fields", async () => {
     expect((await read("&fields=tree")).status).toBe(400);
+  });
+
+  it.each([
+    ["navigation", handleSiteCmsNavigationDraftRead, "public:header"],
+    ["theme", handleSiteCmsThemeDraftRead, "default"],
+  ])("answers revisionId null where the %s has no draft", async (noun, handle, key) => {
+    navigationDraft.mockResolvedValue(null);
+    themeDraft.mockResolvedValue(null);
+    const response = await handle(new NextRequest(`http://localhost/api/site/cms/${noun}/draft?key=${key}`));
+
+    expect(response.status).toBe(200);
+    expect(await response.json()).toEqual({ revisionId: null });
   });
 });
 

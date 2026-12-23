@@ -54,7 +54,7 @@ import { createPhiPageReference } from "@/lib/internal-references";
 import { resolveSiteReadLocale } from "@/lib/locale";
 import { logRuntimeEvent, normalizeLogThrowable } from "@/lib/log";
 import { logSiteCmsAuditEvent } from "@/lib/site-cms-audit";
-import { runSiteCmsRouteAction } from "@/lib/site-cms-revision-route";
+import { noSiteCmsDraft, runSiteCmsRouteAction } from "@/lib/site-cms-revision-route";
 import { takeModuleProductProposalsOnActivation } from "@/lib/module-products-apply";
 
 /** The mask of a named Area, or null for an unknown key, which the mask lookup would answer as Public. */
@@ -649,9 +649,10 @@ export async function handleSiteCmsAreaModulesDelete(request: NextRequest) {
 }
 
 /**
- * Reads the Area's open Module draft. Absence is a 404: it is a question with an answer either way.
+ * Reads the Area's open Module draft.
  *
- * `?area=`. Answer: `{ areaMask, revisionId, version, nextNodeSequence, config: { modules } }`.
+ * `?area=`. Answer: `{ areaMask, revisionId, version, nextNodeSequence, config: { modules } }`, or
+ * `{ revisionId: null }` where no draft is open.
  */
 export async function handleSiteCmsAreaModulesDraftRead(request: NextRequest) {
   const { context, error } = await requireSiteReviewApiContext(request);
@@ -678,7 +679,7 @@ export async function handleSiteCmsAreaModulesDraftRead(request: NextRequest) {
     const draft = await getSiteCurrentAreaModulesDraft(context!.site!.id, { areaMask });
 
     if (!draft) {
-      return NextResponse.json({ error: "CMS area Module draft not found." }, { status: 404 });
+      return noSiteCmsDraft();
     }
 
     return NextResponse.json({
@@ -877,7 +878,7 @@ export async function handleSiteCmsPageDraftRead(request: NextRequest) {
       const draftHead = await getSiteCurrentPageDraftHead(context!.site!.id, { areaMask, address });
       return draftHead
         ? NextResponse.json(draftHead)
-        : NextResponse.json({ error: "CMS page draft not found." }, { status: 404 });
+        : noSiteCmsDraft();
     }
 
     const draft = await getSiteCurrentPageDraft(context!.site!.id, {
@@ -886,7 +887,7 @@ export async function handleSiteCmsPageDraftRead(request: NextRequest) {
     });
 
     if (!draft) {
-      return NextResponse.json({ error: "CMS page draft not found." }, { status: 404 });
+      return noSiteCmsDraft();
     }
 
     return NextResponse.json({
@@ -1103,7 +1104,7 @@ export async function handleSiteCmsAreaDraftRead(request: NextRequest) {
       const draftHead = await getSiteCurrentAreaDraftHead(context!.site!.id, { areaMask, sourcePreset });
       return draftHead
         ? NextResponse.json(draftHead)
-        : NextResponse.json({ error: "CMS area draft not found." }, { status: 404 });
+        : noSiteCmsDraft();
     }
 
     const draft = await getSiteCurrentAreaDraft(context!.site!.id, {
@@ -1112,7 +1113,7 @@ export async function handleSiteCmsAreaDraftRead(request: NextRequest) {
     });
 
     if (!draft) {
-      return NextResponse.json({ error: "CMS area draft not found." }, { status: 404 });
+      return noSiteCmsDraft();
     }
 
     return NextResponse.json({

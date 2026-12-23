@@ -84,6 +84,14 @@ function siteCmsErrorCode(error: unknown) {
   return error instanceof SiteCmsDeadReferenceError ? { code: error.code } : null;
 }
 
+/**
+ * What a draft read answers where no draft is open. That is the normal state of most targets, so it is
+ * not a 404: a 404 here would be a route or a proxy that is not there.
+ */
+export function noSiteCmsDraft() {
+  return NextResponse.json({ revisionId: null });
+}
+
 /** Runs one CMS route action and turns what it throws into the logged error answer. */
 export async function runSiteCmsRouteAction(
   request: NextRequest,

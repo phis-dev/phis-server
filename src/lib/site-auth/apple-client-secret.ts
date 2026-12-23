@@ -1,8 +1,6 @@
-import "server-only";
-
 import { createPrivateKey, sign, type KeyObject } from "node:crypto";
 
-import { PHI_OIDC_PROVIDER_ISSUERS } from "@/lib/site-auth/contracts";
+import { PHI_OIDC_PROVIDER_ISSUERS } from "./contracts.ts";
 
 /*
  * Sign in with Apple has no client secret to copy. What Apple hands out is a signing key -- the `.p8`

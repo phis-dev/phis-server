@@ -25,6 +25,7 @@ import {
 } from "@/lib/helpers/site-cms-route";
 import {
   logSiteCmsKeyedAuditEvent,
+  noSiteCmsDraft,
   runSiteCmsKeyedRouteAction,
   SITE_CMS_KEYED_ROUTES,
 } from "@/lib/site-cms-revision-route";
@@ -67,7 +68,7 @@ export async function handleSiteCmsThemeDraftRead(request: NextRequest) {
   return runSiteCmsKeyedRouteAction(request, context!, ROUTE, "draft_read", { key }, async () => {
     const draft = await getSiteCurrentThemeDraft(context!.site!.id, { key });
     if (!draft) {
-      return NextResponse.json({ error: "CMS theme draft not found." }, { status: 404 });
+      return noSiteCmsDraft();
     }
 
     return NextResponse.json({

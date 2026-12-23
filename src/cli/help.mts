@@ -217,6 +217,8 @@ export const PHIS_COMMAND_HOSTS: Record<string, { host: PhisCommandHost; role: P
   "secret instance revoke": { host: "core", role: "operator" },
   "auth restore-preset": { host: "core", role: "site" },
   "auth import-secrets": { host: "core", role: "operator" },
+  "auth provider add": { host: "core", role: "site" },
+  "auth provider set": { host: "core", role: "site" },
   "operator list": { host: "core", role: "operator" },
   "operator add": { host: "core", role: "operator" },
   "operator passwd": { host: "core", role: "operator" },

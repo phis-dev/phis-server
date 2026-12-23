@@ -314,6 +314,8 @@ export const PHIS_COMMAND_FLAGS: Record<string, FlagSpec> = {
 
   "auth restore-preset": { site: S },
   "auth import-secrets": {},
+  "auth provider add": { site: S, provider: S, key: S, "client-id": S, "secret-file": S, enabled: S, login: S, "sort-order": S, tenant: S, "team-id": S, "key-id": S, scopes: S, restrictions: S, prompt: S, "trusted-email-link": S, "callback-origin": S },
+  "auth provider set": { site: S, key: S, "client-id": S, "secret-file": S, enabled: S, login: S, "sort-order": S, tenant: S, "team-id": S, "key-id": S, scopes: S, restrictions: S, prompt: S, "trusted-email-link": S, "callback-origin": S },
 
   "operator list": { email: S },
   "operator add": { email: S, password: S, name: S, disabled: B },

@@ -63,6 +63,19 @@ function issuers(root: string) {
     .map(addon => addon.addonId);
 }
 
+/** Why an Add-on the command names cannot be a series' source; the Server's own refusal cannot tell these apart. */
+function assertIssuers(root: string, sources: readonly string[]) {
+  const installed = new Map(readAddonDesiredState(root).addons.map(addon => [addon.addonId, addon]));
+  for (const source of sources) {
+    const addon = installed.get(source);
+    if (!addon) throw new Error(`${source} is not an installed Add-on.`);
+    if ((addon.manifest.billing?.issues?.length ?? 0) === 0) throw new Error(`${source} does not declare billing.issues, so no series can name it.`);
+    if ((addon.flags & PhisAddonInstallationFlag.Enabled) === 0) {
+      throw new Error(`${source} is installed but not enabled (phis addon enable --addon ${source}).`);
+    }
+  }
+}
+
 const RENDERER_KIND = PHIS_SERVICE_KINDS.billingRenderer;
 
 /** The installed Add-ons that declare a billing renderer, with their provider keys: what `set` may select. */
@@ -222,6 +235,7 @@ async function run(root: string, pool: Pool, words: readonly string[], flags: Fl
       return { data: { site: selected.key, ...preview }, lines: [`next ${preview.next}`] };
     }
     if (command === "add") {
+      assertIssuers(root, list(optional(flags, "sources") ?? ""));
       const series = await createPhisBillingSeriesOf(pool, selected.id, timeZone, {
         key: flag(flags, "key"), label: flag(flags, "label"), template: flag(flags, "template"), reset: flag(flags, "reset"),
         kinds: optional(flags, "kinds") === undefined ? undefined : list(optional(flags, "kinds")!),
@@ -230,6 +244,7 @@ async function run(root: string, pool: Pool, words: readonly string[], flags: Fl
       return { data: { site: selected.key, series }, lines: [`Added: ${describe(series)}`] };
     }
     if (command === "edit") {
+      assertIssuers(root, list(optional(flags, "sources") ?? ""));
       const series = await editPhisBillingSeriesOf(pool, selected.id, timeZone, flag(flags, "id"), {
         label: optional(flags, "label"), kinds: optional(flags, "kinds") === undefined ? undefined : list(optional(flags, "kinds")!),
         sources: optional(flags, "sources") === undefined ? undefined : list(optional(flags, "sources")!),

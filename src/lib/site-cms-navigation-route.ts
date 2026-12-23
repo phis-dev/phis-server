@@ -24,6 +24,7 @@ import {
 } from "@/lib/helpers/site-cms-route";
 import {
   logSiteCmsKeyedAuditEvent,
+  noSiteCmsDraft,
   runSiteCmsKeyedRouteAction,
   SITE_CMS_KEYED_ROUTES,
 } from "@/lib/site-cms-revision-route";
@@ -70,7 +71,7 @@ export async function handleSiteCmsNavigationDraftRead(request: NextRequest) {
   return runSiteCmsKeyedRouteAction(request, context!, ROUTE, "draft_read", { key }, async () => {
     const draft = await getSiteCurrentNavigationDraft(context!.site!.id, { key });
     if (!draft) {
-      return NextResponse.json({ error: "CMS navigation draft not found." }, { status: 404 });
+      return noSiteCmsDraft();
     }
 
     return NextResponse.json({

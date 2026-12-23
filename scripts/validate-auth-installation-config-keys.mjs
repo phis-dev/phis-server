@@ -15,14 +15,14 @@ import process from "node:process";
  * Both directions, because both fail quietly. A key nobody writes is a setting that does not exist; a
  * key nobody reads is a setting that does nothing, and the operator who typed it believes otherwise.
  *
- * The writer is `buildAuthInstallationConfig` (src/lib/site-auth/installation-catalog.ts), which both
+ * The writer is `buildAuthInstallationConfig` (src/lib/site-auth/installation-config.ts), which both
  * routes go through. A restriction is written under the name its provider is narrowed by, so the names
  * come out of the catalog's own `restrictionKey` entries rather than out of the assignment.
  */
 const repositoryRoot = process.cwd();
 
 const readDirectories = ["src/lib/site-auth", "src/app/api/v1/auth"];
-const catalogFile = "src/lib/site-auth/installation-catalog.ts";
+const catalogFile = "src/lib/site-auth/installation-config.ts";
 const writerName = "buildAuthInstallationConfig";
 
 /**

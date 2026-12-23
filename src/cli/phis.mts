@@ -189,6 +189,7 @@ import {
   type PhisPaymentReprobe,
 } from "./payments.mts";
 import { runPhisEntitlementCommand } from "./entitlements.mts";
+import { PHIS_AUTH_PROVIDER_USAGE, runPhisAuthProviderCommand } from "./auth-providers.mts";
 import { PHIS_BILLING_USAGE, runPhisBillingCommand } from "./billing.mts";
 import { PHIS_TAX_USAGE, runPhisTaxCommand } from "./taxes.mts";
 import { PHIS_GRANT_USAGE, runPhisGrantCommand } from "./grants.mts";
@@ -832,6 +833,7 @@ ${PHIS_SECRET_KEY_USAGE}
 
   phis auth restore-preset --site <site key>
   phis auth import-secrets
+${PHIS_AUTH_PROVIDER_USAGE}
 
   phis operator list [--email|-e <email>]
   phis operator add --email|-e <email> --password|-p <password> [--name|-n <display name>] [--disabled|-d]
@@ -1757,6 +1759,18 @@ function secretRuntimeIo() {
     write: (config: Parameters<typeof writePhiRuntimeConfigSync>[0]) => writePhiRuntimeConfigSync(config, configRoot),
     path: getConfigPaths().runtime,
   };
+}
+
+/** `--secret-file -`; a terminal is refused rather than waited on. */
+async function readAuthProviderSecretStdin() {
+  if (process.stdin.isTTY) {
+    throw new Error("Provide the secret on standard input, or with --secret-file <path>.");
+  }
+  const chunks: Buffer[] = [];
+  for await (const chunk of process.stdin) {
+    chunks.push(Buffer.from(chunk));
+  }
+  return Buffer.concat(chunks).toString("utf8");
 }
 
 /** The fields of a secret instance from standard input; a terminal is refused rather than waited on. */
@@ -4685,6 +4699,24 @@ async function main() {
       }
       console.log(`Rewrote ${result.rewritten} stored reference(s).`);
     }
+    return;
+  }
+
+  if (group === "auth" && command === "provider") {
+    const subcommand = remaining[0];
+    const siteKey = getRequiredFlag(flags, "site").toLowerCase();
+    const site = await getPhiCliSiteByKey(getPool(), siteKey);
+    if (!site) throw new Error(`Site ${siteKey} does not exist.`);
+    const result = await runPhisAuthProviderCommand({
+      pool: getPool(),
+      site,
+      subcommand,
+      flags,
+      keyring: requireSecretKeyring,
+      stdin: readAuthProviderSecretStdin,
+    });
+    if (json) printJson({ ok: true, action: `auth.provider.${subcommand}`, ...result.data });
+    else for (const line of result.lines) console.log(line);
     return;
   }
 

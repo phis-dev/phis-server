@@ -1,30 +1,20 @@
 import { NextRequest, NextResponse } from "next/server";
 
-import {
-  listAuthProviderInstallations,
-  upsertAuthProviderInstallation,
-  upsertSiteAuthMethod,
-} from "@/db/site-auth";
 import { getSiteRuntimeConfig } from "@/db/sites";
 import {
   PHI_AUTH_PROVIDER_CATALOG,
-  buildAuthInstallationConfig,
-  deriveAuthInstallationIssuer,
-  findAuthProviderCatalogEntry,
   listSerializedAuthInstallations,
   normalizeAuthInstallationKey,
-  normalizeAuthInstallationSecret,
 } from "@/lib/site-auth/installation-catalog";
-import { applyAuthInstallationPatch } from "@/lib/site-auth/admin-installations";
+import { applyAuthInstallationPatch, siteAuthInstallationStore } from "@/lib/site-auth/admin-installations";
+import { createPhiAuthInstallation } from "@/lib/site-auth/installation-write";
 import {
   requireAuthAdminSectionContext,
   requireAuthAdminSectionReadContext,
   requireAuthAdminSectionWrite,
 } from "@/lib/site-auth/admin-sections";
-import { buildSiteAuthSecretReference, writeSiteAuthSecret } from "@/lib/site-auth/secret-store";
 import { logRuntimeEvent } from "@/lib/log";
-import { normalizeString, requireJsonObjectBody } from "@/lib/helpers/request";
-import { getSiteAuthPolicy } from "@/db/site-auth";
+import { requireJsonObjectBody } from "@/lib/helpers/request";
 
 export const dynamic = "force-dynamic";
 
@@ -62,87 +52,17 @@ export async function POST(request: NextRequest) {
     return parsedBody.response;
   }
   const { body } = parsedBody;
-  const installationKey = normalizeAuthInstallationKey(body.installationKey);
-  if (!installationKey) {
-    return NextResponse.json({ error: "installationKey must be a lowercase slug." }, { status: 400 });
+  const result = await createPhiAuthInstallation(siteAuthInstallationStore(context.siteId), context, body);
+  if (!result.ok) {
+    return NextResponse.json({ error: result.error }, { status: result.status });
   }
-  const catalogEntry = findAuthProviderCatalogEntry(normalizeString(body.providerKey));
-  if (!catalogEntry) {
-    return NextResponse.json({ error: "Unknown provider." }, { status: 400 });
-  }
-  const clientId = normalizeString(body.clientId);
-  if (!clientId) {
-    return NextResponse.json({ error: "clientId is required." }, { status: 400 });
-  }
-  if (typeof body.enabled !== "boolean") {
-    return NextResponse.json({ error: "enabled must be a boolean." }, { status: 400 });
-  }
-  const existing = await listAuthProviderInstallations(context.siteId);
-  if (existing.some((entry) => entry.installationKey === installationKey)) {
-    return NextResponse.json({ error: "installationKey is already in use." }, { status: 409 });
-  }
-
-  const configResult = buildAuthInstallationConfig(catalogEntry, {}, body);
-  if ("error" in configResult) {
-    return NextResponse.json({ error: configResult.error }, { status: 400 });
-  }
-  const { config } = configResult;
-  const issuer = deriveAuthInstallationIssuer(catalogEntry.providerKey, config);
-  if (!issuer) {
-    return NextResponse.json({ error: "Invalid provider tenant." }, { status: 400 });
-  }
-
-  let callbackOrigin: string | null = null;
-  if (body.callbackOrigin != null && normalizeString(body.callbackOrigin)) {
-    const requestedOrigin = normalizeString(body.callbackOrigin);
-    const policy = await getSiteAuthPolicy(context.siteId);
-    if (!policy?.allowedCallbackOrigins.includes(requestedOrigin)) {
-      return NextResponse.json(
-        { error: "callbackOrigin must be listed in the Site's allowedCallbackOrigins policy." },
-        { status: 400 },
-      );
-    }
-    callbackOrigin = requestedOrigin;
-  }
-
-  let secretReference: string | null = null;
-  const clientSecret = normalizeString(body.clientSecret);
-  if (clientSecret) {
-    const secret = normalizeAuthInstallationSecret(catalogEntry, clientSecret);
-    if ("error" in secret) {
-      return NextResponse.json({ error: secret.error }, { status: 400 });
-    }
-    secretReference = buildSiteAuthSecretReference(context.siteKey, installationKey);
-    await writeSiteAuthSecret(secretReference, secret.secret, context.siteId);
-  }
-
-  await upsertAuthProviderInstallation({
-    siteId: context.siteId,
-    installationKey,
-    providerKey: catalogEntry.providerKey,
-    issuer,
-    clientId,
-    secretReference,
-    config,
-    enabled: body.enabled,
-    callbackOrigin,
-    validation: null,
-  });
-  await upsertSiteAuthMethod({
-    siteId: context.siteId,
-    methodKey: catalogEntry.providerKey,
-    stage: "primary",
-    providerInstallationKey: installationKey,
-    enabled: false,
-    sortOrder: 10,
-    presentation: { label: catalogEntry.label },
-  });
+  const { installationKey, providerKey } = result;
   logRuntimeEvent("info", "auth.admin.installation.created", {
     siteKey: context.siteKey,
     userId: context.userId,
     method: request.method,
     path: request.nextUrl.pathname,
-    meta: { installationKey, providerKey: catalogEntry.providerKey },
+    meta: { installationKey, providerKey },
   });
 
   const installations = await listSerializedAuthInstallations(context.siteId, sitePublicUrl);
