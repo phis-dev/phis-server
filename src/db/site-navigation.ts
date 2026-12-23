@@ -71,6 +71,8 @@ export type SiteNavigationFolder = {
 
 export type SiteNavigationFolderCarry = {
   key: string;
+  /** The revision the new one was built on, so an editor holding an older tree does not take it over. */
+  baseRevisionId: number;
   revisionId: number;
   nextNodeSequence: number;
   folders: { address: string; target: SiteNavigationFolderTarget | null }[];
@@ -697,6 +699,7 @@ async function carrySiteNavigationFolderTargetsWithDb(
     });
     carried.push({
       key,
+      baseRevisionId: source.id,
       revisionId: revision.id,
       nextNodeSequence: revision.nextNodeSequence,
       folders: [...next.changed].map((address) => ({ address, target: changed.get(address) ?? null })),
@@ -789,11 +792,8 @@ export async function saveSiteNavigationDraftRevision(
     key: string;
     overlay: unknown;
     nextNodeSequence: unknown;
-    /**
-     * The revision the saving editor's state came from. Folder targets are compared against it, so a
-     * target another Navigation carried in after the editor loaded is not mistaken for this save's change.
-     */
-    baseRevisionId?: unknown;
+    /** The revision the writer's state came from (see the keyed Draft save). */
+    baseRevisionId?: number | null;
   },
   options?: { createdByUserId?: number | null },
 ) {
@@ -812,7 +812,7 @@ export async function saveSiteNavigationDraftRevision(
     await client.query("SELECT pg_advisory_xact_lock(hashtextextended($1, 0))", [
       `phis.site_navigation:${siteId}:${areaKey}`,
     ]);
-    const { scope, sourceRevision, revision } = await saveSiteKeyedDraftRevisionWithDb(
+    const { sourceRevision, revision } = await saveSiteKeyedDraftRevisionWithDb(
       client,
       NAVIGATION,
       siteId,
@@ -821,6 +821,7 @@ export async function saveSiteNavigationDraftRevision(
         label: overlay.label ?? normalizedKey.slice(normalizedKey.indexOf(":") + 1),
         treeJson: overlay,
         nextNodeSequence,
+        baseRevisionId: input.baseRevisionId,
         references: collectSiteCmsReferences(overlay, {
           targetAreaId: resolvePhisCmsAreaMask(areaKey),
         }),
@@ -851,15 +852,10 @@ export async function saveSiteNavigationDraftRevision(
         },
       },
     );
-    const baseRevision = Number.isInteger(input.baseRevisionId) && (input.baseRevisionId as number) > 0
-      ? await getSiteRevisionByIdWithDb(client, NAVIGATION, input.baseRevisionId as number)
-      : null;
     const carriedOver = await carrySiteNavigationFolderTargetsWithDb(client, siteId, {
       key: normalizedKey,
       overlay,
-      previousTreeJson: baseRevision?.scopeId === scope.id
-        ? baseRevision.treeJson
-        : sourceRevision?.treeJson ?? null,
+      previousTreeJson: sourceRevision?.treeJson ?? null,
       createdByUserId: options?.createdByUserId ?? null,
     });
     return { revisionId: revision.id, nextNodeSequence: revision.nextNodeSequence, overlay, carriedOver };

@@ -158,23 +158,34 @@ export async function resolveRequiredSessionState(input: {
   if (!policy) {
     return complete(1, false);
   }
-  if (
-    !siteFactorPolicyRequiresSecondFactor(policy.factorPolicy, input.coreRoleFlags) ||
-    sessionHasSecondFactor(input.authMethodKeys)
-  ) {
+  if (sessionHasSecondFactor(input.authMethodKeys)) {
     return complete(policy.revision, false);
   }
   // Without a deadline the requirement binds from the next sign-in, and a session that is already
   // complete stays so. A deadline ahead binds nobody yet; one passed -- or set in the past -- binds every
   // sign-in and every running session.
-  if (graceIsRunning(policy.factorPolicy.graceUntil)) {
-    // `0` is older than every revision: a session begun or kept under the deadline is asked again.
-    return complete(0, true);
-  }
-  if (policy.factorPolicy.graceUntil === null && !input.login) {
-    return complete(policy.revision, false);
-  }
+  const required = siteFactorPolicyRequiresSecondFactor(policy.factorPolicy, input.coreRoleFlags);
+  const deferred = required && graceIsRunning(policy.factorPolicy.graceUntil);
+  const binds = required && !deferred && (policy.factorPolicy.graceUntil !== null || input.login);
   const available = enabledSecondFactorMethodKeys(settings.methods);
+  if (!binds) {
+    // A sign-in asks whoever has a factor the Site can check, whether the policy demands one or not:
+    // somebody who set one up counts on it.
+    if (input.login && available.length > 0) {
+      const enrolled = await listConfirmedSecondFactorMethodKeys(input.userId, input.siteId);
+      const usable = available.filter((key) => enrolled.includes(key));
+      if (usable.length > 0) {
+        return {
+          state: PHI_AUTH_SESSION_STATES.factorChallengeRequired as PhiAuthSessionState,
+          policyRevision: policy.revision,
+          deferred: false,
+          methodKeys: usable,
+        };
+      }
+    }
+    // `0` is older than every revision: a session begun or kept under the deadline is asked again.
+    return complete(deferred ? 0 : policy.revision, deferred);
+  }
   if (available.length === 0) {
     throw new Error("AUTH_REQUIRED_FACTOR_UNAVAILABLE");
   }

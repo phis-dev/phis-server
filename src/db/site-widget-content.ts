@@ -70,6 +70,20 @@ export function isSiteWidgetContentStorage(value: unknown): value is SiteWidgetC
  * shows must never depend on one person's account, which is deleted whole with its files. Nothing was
  * written; the writer picks a file of the Site's library instead.
  */
+/** A Widget saved without the value its content binding stores. */
+export class SiteWidgetContentMissingError extends Error {
+  readonly code = "cms_widget_content_missing";
+
+  constructor(
+    /** The missing value, as `config.<key>`. */
+    readonly field: string,
+    message: string,
+  ) {
+    super(message);
+    this.name = "SiteWidgetContentMissingError";
+  }
+}
+
 export class SiteContentPrivateAssetError extends Error {
   readonly assetId: number;
 
@@ -229,6 +243,11 @@ export type SiteWidgetContentWriteResult = {
   /** The row's current version after the write -- the new one, or the one an unchanged write left. */
   versionId: number;
   written: boolean;
+  /**
+   * The version the writer's value stands on. It is `versionId`, except where nothing was written because
+   * the value is still the one read and somebody else has saved since: then it is the version read.
+   */
+  valueVersionId: number;
   /** The value as stored: HTML sanitised, Markdown and text trimmed. */
   value: string | number;
 };
@@ -280,12 +299,18 @@ export async function writeSiteWidgetContentWithClient(
     if (currentVersionId != null) {
       const currentValue = await readSiteWidgetContentVersionValueWithDb(client, currentVersionId, input.storage);
       if (currentValue === value) {
-        return { contentId, versionId: currentVersionId, written: false, value };
+        return { contentId, versionId: currentVersionId, written: false, valueVersionId: currentVersionId, value };
       }
       if (input.baseVersionId != null && input.baseVersionId !== currentVersionId) {
         const baseValue = await readSiteWidgetContentVersionValueWithDb(client, input.baseVersionId, input.storage);
         if (baseValue === value) {
-          return { contentId, versionId: currentVersionId, written: false, value };
+          return {
+            contentId,
+            versionId: currentVersionId,
+            written: false,
+            valueVersionId: input.baseVersionId,
+            value,
+          };
         }
       }
     }
@@ -350,7 +375,7 @@ export async function writeSiteWidgetContentWithClient(
   }
   await setSiteContentCurrentVersion(client, { contentId, versionId });
 
-  return { contentId, versionId, written: true, value };
+  return { contentId, versionId, written: true, valueVersionId: versionId, value };
 }
 
 /**
@@ -482,5 +507,9 @@ async function siteWidgetContentExists(siteId: number, contentId: number) {
 
 /** A content write through the editor: one Widget, its own transaction. */
 export async function saveSiteWidgetContent(input: SiteWidgetContentWriteInput) {
-  return withTransaction((client) => writeSiteWidgetContentWithClient(client, input));
+  return withTransaction(async (client) => {
+    // The content route answers this as it is; `valueVersionId` is the structure save's alone.
+    const { valueVersionId: _valueVersionId, ...result } = await writeSiteWidgetContentWithClient(client, input);
+    return result;
+  });
 }

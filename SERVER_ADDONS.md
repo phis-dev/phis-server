@@ -321,10 +321,13 @@ because a hook has no authentication policy to fall back on and Core will not gu
 
 `auth` takes one of three values (`PhisAddonAuthPolicy`):
 
-- `internal` -- the caller holds the transport key of the Site `x-phis-site-key` names, which is what that
-  Site's server presents (route class `site`; the operator's `api.internalToken` is refused, as is another
-  Site's key). No user is resolved; the handler sees an internal actor. `siteScoped` must be `true`: the
-  key speaks for that one Site, and a handler without a Site would act beyond it.
+- `internal` -- the request carries the transport key of the Site `x-phis-site-key` names (route class
+  `site`; the operator's `api.internalToken` is refused, as is another Site's key). The key authenticates
+  the Site, not the caller: the Site relays browser requests under `/api/addons` to `/api/v1/addons/*` with
+  its own key, so any visitor, signed in or not, reaches such a route (a guest checkout, a download or
+  update feed), and the route must authorize the caller itself. No user is resolved; the handler sees an
+  internal actor. `siteScoped` must be `true`: the key speaks for that one Site, and a handler without a
+  Site would act beyond it.
 - `site-user` -- the Site's transport key and a signed-in user of the Site. `siteScoped` must be `true`, and
   the route names its `area` and, in a staff Area, `requires`, which Core checks before the handler
   ([Areas and levels](#areas-and-levels)); refused with `403` otherwise. (`site-admin` is gone since 0.12.)
@@ -1591,7 +1594,8 @@ usage()                             -> what the Space holds, reserves, and is al
 
 **Signed downloads.** `signedDownloadUrl` is `storage:v1`'s (above) for a file of the Add-on's slots, by
 `{ table, id }` (`PhisAddonAssetView.id`): for a slot whose `delivery` keeps it from the public, the
-Add-on's route checks who may have it and redirects. Reading the file is reading the row -- the slot's
+Add-on's route checks who may have it and redirects. The `contentPath` of an `internal` slot answers
+nobody: no delivery address serves an `Internal` Asset. Reading the file is reading the row -- the slot's
 roles and the row's read authority apply as for `list`, and a job's system authority passes them as the
 Add-on's own. `null` for a file that is not there and where the file's storage cannot presign; the default
 file name is the one it was uploaded with.

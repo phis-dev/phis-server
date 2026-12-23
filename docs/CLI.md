@@ -513,13 +513,30 @@ phis-contracts 0.9: every subscription carries its own grace. Also rewrites the 
 
 Sets the Site's active flag.
 
-### `phis site del --key <site key>`
+### `phis site del --key <site key> [--force]`
 
 Destructive. Deletes the `phis.sites` row (and whatever cascades from it in the database) and removes
 `sites.overrides.<key>` from `phis-runtime.json`. It does not touch the Site's source directory,
 release artifacts, secrets stored under `site:<key>:...`, or web server and service configuration.
-Stored media and CDN objects stay in their storage, and no row names them afterwards.
-There is no confirmation.
+
+The cascade takes the only rows that name the Site's stored objects. Without `--force` the command
+deletes a Site only where nothing would stay behind; otherwise it lists what would, counted per kind
+(media files, image variants, font subsets, objects still waiting for removal, unfinished uploads, CDN
+files, unfinished CDN uploads, objects in an Add-on's `storage:v1` store), deletes nothing and exits 1.
+With `--force` it disables the Site, so that nothing is uploaded meanwhile, removes those objects from their storages and then the Site. Where an object cannot be removed, the Site is kept, stays disabled and
+the command names what is left; it can be run again (`site enable` puts the Site back). A linked CDN file has no bytes in the bucket and
+is not counted. Files of the billing store are kept on purpose: they are listed, hold nothing up and are
+never removed. There is no further confirmation. `--json`: `{ ok, action: "site.del", key, hostname,
+objects, kept }`, and `{ ok: false, action: "site.del", key, objects, kept }` where nothing was deleted for
+want of `--force`; `kept` is `{ billingDocuments }`.
+
+Some rows are kept by the database and hold the Site (payments, payment and tax profiles, tax records).
+Before anything is touched the command tries the deletion in a transaction it rolls back; where that is
+refused, with or without `--force`, it lists those rows, deletes nothing and exits 1. `--json` then also
+carries `blockedBy`, a list of `{ table, rows }` (`rows` is null where only the refusing table is known).
+
+Removing a Site in the operator console is refused under the same condition and names this command; it
+removes no stored object itself.
 
 ### `phis site locale add --key <site key> --locale <locale>`
 
@@ -690,7 +707,9 @@ A Site's transport keys (`phis.site_credentials`, [DB.md](../DB.md#phissite_cred
 runtime calls Core with. A key opens the routes of class `site` -- `/api/v1/auth/*`, `/api/v1/site/*`,
 `/api/v1/forms/*`, Module media and products, `/api/site/*`, Add-on routes with `auth: "internal"` -- for its
 own Site only: the Site `x-phis-site-key` names must be the key's. It opens none of the operator's routes,
-and the operator's `api.internalToken` opens none of a Site's ([API.md](./API.md)).
+and the operator's `api.internalToken` opens none of a Site's ([API.md](./API.md)). The Site relays browser
+requests under `/api/addons` with its key, so an `internal` Add-on route is reachable by any visitor and
+authorizes the caller itself.
 
 - `issue` makes a key and writes it into `--out`, a file that must not exist yet, mode `0600`, the key alone
   without a newline. Never standard output; `--json` prints `{ ok, action, site, credential, file, revoked }`

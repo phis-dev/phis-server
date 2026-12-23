@@ -15,6 +15,8 @@ const mocks = vi.hoisted(() => ({
   methods: [] as Array<{ methodKey: string; stage: string; enabled: boolean }>,
 }));
 
+// The limit notice is queued after the answer, which needs a request scope this test has none of.
+vi.mock("next/server", async (actual) => ({ ...(await actual<typeof import("next/server")>()), after: vi.fn() }));
 vi.mock("@/lib/config", () => ({ getPhisConfigSync: () => ({}) }));
 vi.mock("@/lib/api-v1-guard", () => ({ guardApiV1: () => null }));
 vi.mock("@/lib/site-context", () => ({

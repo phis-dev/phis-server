@@ -1125,6 +1125,7 @@ export async function deleteSiteTranslation(input: {
   return (rowCount ?? 0) > 0;
 }
 
+/** Deletes the translated variants named and answers those it deleted. */
 export async function deleteSiteTranslations(input: {
   siteId: number;
   rows: readonly { msgId: number; locale: string }[];
@@ -1144,7 +1145,7 @@ export async function deleteSiteTranslations(input: {
   }
 
   const pool = getPool();
-  const { rowCount } = await pool.query(
+  const { rows: deleted } = await pool.query<{ msg_id: number; locale: string }>(
     `DELETE FROM phis.tr_site_lang lang
      USING phis.tr_site_msg msg,
            UNNEST($2::INT[], $3::TEXT[]) AS selected(msg_id, locale)
@@ -1152,11 +1153,12 @@ export async function deleteSiteTranslations(input: {
        AND msg.site_id = $1
        AND lang.msg_id = selected.msg_id
        AND lang.locale = selected.locale
-       AND lang.source_hash IS NULL`,
+       AND lang.source_hash IS NULL
+     RETURNING lang.msg_id, lang.locale`,
     [siteId, rows.map((row) => row.msgId), rows.map((row) => row.locale)],
   );
 
-  return rowCount ?? 0;
+  return deleted.map((row) => ({ msgId: row.msg_id, locale: row.locale }));
 }
 
 export async function deleteSiteTranslatedVariantsForLocale(

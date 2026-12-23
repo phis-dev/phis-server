@@ -9,8 +9,8 @@ const mocks = vi.hoisted(() => ({
   update: vi.fn(),
 }));
 
-vi.mock("@/lib/guards/site-admin-api", () => ({
-  requireSiteMediaApiContext: mocks.guard,
+vi.mock("@/lib/guards/site-media-api", () => ({
+  requireMediaAssetContext: mocks.guard,
 }));
 vi.mock("@/lib/log", () => ({
   logRuntimeEvent: mocks.log,
@@ -66,27 +66,27 @@ function request(body: unknown) {
 beforeEach(() => {
   vi.clearAllMocks();
   mocks.guard.mockResolvedValue({
-    context: {
-      site: { id: 7, key: "example" },
-      session: { userId: 3 },
-      siteRole: { enabled: true },
-      tokenMode: "internal",
-    },
+    site: { id: 7, key: "example" },
+    session: { userId: 3 },
+    siteWide: false,
     error: null,
   });
   mocks.update.mockResolvedValue(asset());
 });
 
 describe("POST /api/v1/forms/media-metadata", () => {
-  it("requires the canonical Site Builder API context", async () => {
+  it("asks for the authority to change the named Asset and writes nothing without it", async () => {
     mocks.guard.mockResolvedValueOnce({
-      context: null,
-      error: NextResponse.json({ error: "forbidden" }, { status: 403 }),
+      site: null,
+      session: null,
+      siteWide: false,
+      error: NextResponse.json({ error: "space_forbidden" }, { status: 403 }),
     });
 
-    const response = await POST(request({}));
+    const response = await POST(request({ assetId: 17, folderId: null, presentationFlags: [] }));
 
     expect(response.status).toBe(403);
+    expect(mocks.guard).toHaveBeenCalledWith(expect.anything(), 17, "update");
     expect(mocks.update).not.toHaveBeenCalled();
   });
 

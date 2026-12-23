@@ -18,6 +18,7 @@ import {
   requireSiteReviewApiContext,
 } from "@/lib/guards/site-admin-api";
 import {
+  readSiteCmsBaseRevision,
   readSiteCmsPublishRevision,
   readSiteCmsRequestJson,
   readSiteCmsRequestSearchParam,
@@ -84,13 +85,18 @@ export async function handleSiteCmsThemeWrite(request: NextRequest) {
   }
 
   const payload = (await readSiteCmsRequestJson(request)) as
-    | { key?: unknown; label?: unknown; theme?: unknown; message?: unknown }
+    | { key?: unknown; label?: unknown; theme?: unknown; message?: unknown; baseRevisionId?: unknown }
     | null;
   const key = typeof payload?.key === "string" ? payload.key : null;
   const label = typeof payload?.label === "string" ? payload.label : null;
   const message = typeof payload?.message === "string" ? payload.message : null;
   if (!payload || !payload.theme || typeof payload.theme !== "object" || Array.isArray(payload.theme)) {
     return NextResponse.json({ error: "theme must be provided as an object." }, { status: 400 });
+  }
+
+  const { baseRevisionId, invalid } = readSiteCmsBaseRevision(payload);
+  if (invalid) {
+    return invalid;
   }
 
   return runSiteCmsKeyedRouteAction(request, context!, ROUTE, "write", { key }, async () => {
@@ -101,6 +107,7 @@ export async function handleSiteCmsThemeWrite(request: NextRequest) {
         label,
         message,
         theme: payload.theme,
+        baseRevisionId,
       },
       {
         createdByUserId: context!.session?.userId ?? null,

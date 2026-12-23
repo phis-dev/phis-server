@@ -33,8 +33,8 @@ export async function POST(request: NextRequest) {
   if (!session || session.authState !== PHI_AUTH_SESSION_STATES.factorChallengeRequired) {
     return NextResponse.json({ error: "Factor challenge required." }, { status: 409 });
   }
-  // The same budget as a code, whichever method is tried.
-  const retryAfter = await checkSecondFactorAttemptLimit(session);
+  // The same budget as an authenticator code.
+  const retryAfter = await checkSecondFactorAttemptLimit(session, "passkey");
   if (retryAfter !== null) {
     return tooManyAttemptsResponse(retryAfter);
   }

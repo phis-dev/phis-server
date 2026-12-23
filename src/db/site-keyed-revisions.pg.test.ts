@@ -84,6 +84,35 @@ describe("Theme revisions against PostgreSQL", () => {
     await publishSiteThemeRevision(site.id, { key, revisionId: draft.revisionId });
   });
 
+  it("refuses a save that builds on another revision than the stored one", async () => {
+    const key = "pgtest-base";
+    const first = await saveSiteThemeDraftRevision(site.id, { key, theme: { preset: "first" }, baseRevisionId: null });
+    const second = await saveSiteThemeDraftRevision(site.id, {
+      key,
+      theme: { preset: "second" },
+      baseRevisionId: first.revisionId,
+    });
+
+    for (const baseRevisionId of [first.revisionId, null]) {
+      await expect(saveSiteThemeDraftRevision(site.id, { key, theme: { preset: "late" }, baseRevisionId }))
+        .rejects.toBeInstanceOf(SiteCmsDraftConflictError);
+    }
+    expect(await themeScopeOf(key)).toMatchObject({ working_draft_revision_id: second.revisionId });
+  });
+
+  it("pages the history newest first", async () => {
+    const key = "pgtest-history-pages";
+    const ids: number[] = [];
+    for (const preset of ["one", "two", "three"]) {
+      ids.push((await saveSiteThemeDraftRevision(site.id, { key, theme: { preset } })).revisionId);
+    }
+    const read = async (page: { limit?: number; before?: number }) =>
+      (await listSiteRevisionHistory(site.id, { kind: "theme", key }, page)).rows.map((row) => row.revisionId);
+
+    expect(await read({ limit: 2 })).toEqual([ids[2], ids[1]]);
+    expect(await read({ limit: 2, before: ids[1] })).toEqual([ids[0]]);
+  });
+
   it("drops a never-published scope with its only Draft, and the Draft's references", async () => {
     const key = "pgtest-discard-new";
     const logo = await createPhiTestAsset(site, `pgtest/theme-logo-${Math.random()}`);

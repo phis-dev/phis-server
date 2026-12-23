@@ -201,13 +201,37 @@ describe("Site Media authority and another person's Space", () => {
 
   it.each([
     ["the Site Space", { id: 5, kind: 1, userId: null, groupId: null }, true],
-    ["a Group Space", GROUP_SPACE, true],
     ["their own User Space", { id: 5, kind: 2, userId: ACTOR, groupId: null }, true],
     ["another person's User Space", { id: 5, kind: 2, userId: OTHER, groupId: null }, false],
     ["an Add-on Space", { id: 5, kind: 4, userId: null, groupId: null }, false],
   ] as const)("acting in %s", async (_name, space, expected) => {
     mocks.space.mockResolvedValue(space);
     const result = await requireMediaAssetContext(request, 3, "delete");
+    expect(result.error === null).toBe(expected);
+    if (result.error) expect(result.error.status).toBe(403);
+  });
+
+  it.each([
+    ["an Author changing someone else's", PhiGroupMembershipFlags.Author, "update", false],
+    ["an Editor changing someone else's", PhiGroupMembershipFlags.Editor, "update", true],
+    ["an Editor deleting someone else's", PhiGroupMembershipFlags.Editor, "delete", false],
+    ["a Manager deleting someone else's", PhiGroupMembershipFlags.Manager, "delete", true],
+    ["someone outside the group deleting", 0, "delete", false],
+  ] as const)("follows the group's ladder for %s", async (_name, level, intent, expected) => {
+    mocks.space.mockResolvedValue(GROUP_SPACE);
+    mocks.flags.mockResolvedValue(level);
+    const result = await requireMediaAssetContext(request, 3, intent);
+    expect(result.error === null).toBe(expected);
+    if (result.error) expect(result.error.status).toBe(403);
+  });
+
+  it.each([
+    ["a member of the group", PhiGroupMembershipFlags.Member, true],
+    ["someone outside the group", 0, false],
+  ] as const)("reading a Group Space as %s", async (_name, level, expected) => {
+    mocks.space.mockResolvedValue(GROUP_SPACE);
+    mocks.flags.mockResolvedValue(level);
+    const result = await requireMediaAssetContext(request, 3, "read");
     expect(result.error === null).toBe(expected);
     if (result.error) expect(result.error.status).toBe(403);
   });

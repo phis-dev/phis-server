@@ -23,10 +23,8 @@ function config(overrides: Partial<SiteMediaConfigRecord> = {}): SiteMediaConfig
     defaultGroupQuotaBytes: null,
     userSpaceContentKinds: [],
     groupSpaceContentKinds: [],
-    maxUserQuotaBytes: null,
     maxGroupQuotaBytes: null,
     defaultAddonQuotaBytes: null,
-    maxAddonQuotaBytes: null,
     maxObjectBytes: 134_217_728,
     ...overrides,
   };
@@ -230,14 +228,11 @@ describe("Media Space addresses", () => {
 });
 
 describe("Media quota ceiling", () => {
-  it("applies per Space kind and never to the Site Space", () => {
-    const limited = config({ maxUserQuotaBytes: 100, maxGroupQuotaBytes: 200, maxAddonQuotaBytes: 300 });
-    expect(resolveMediaQuotaCeilingBytes(PhisMediaSpaceKind.User, limited)).toBe(100);
+  it("binds a Group Space and no other kind", () => {
+    const limited = config({ maxGroupQuotaBytes: 200 });
     expect(resolveMediaQuotaCeilingBytes(PhisMediaSpaceKind.Group, limited)).toBe(200);
-    // An Add-on's Space is delegated capacity like the other two: the Space's quota is the Add-on's
-    // quota, so a ceiling on it is a ceiling on the Add-on.
-    expect(resolveMediaQuotaCeilingBytes(PhisMediaSpaceKind.Addon, limited)).toBe(300);
-    // The Site Space is not delegated capacity, so no ceiling is measured against it.
+    expect(resolveMediaQuotaCeilingBytes(PhisMediaSpaceKind.User, limited)).toBeNull();
+    expect(resolveMediaQuotaCeilingBytes(PhisMediaSpaceKind.Addon, limited)).toBeNull();
     expect(resolveMediaQuotaCeilingBytes(PhisMediaSpaceKind.Site, limited)).toBeNull();
   });
 

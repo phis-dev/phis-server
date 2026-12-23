@@ -30,13 +30,14 @@ export async function POST(request: NextRequest) {
     return refused;
   }
 
-  const expiresAt = buildOperatorSessionExpiresAt();
+  const expiresAt = buildOperatorSessionExpiresAt(session.maxExpiresAt);
   const response = NextResponse.json({});
 
   setOperatorSessionCookie(response, {
     email: session.email,
     displayName: session.displayName,
     expiresAt,
+    maxExpiresAt: session.maxExpiresAt,
     // Reading the session already held it to the operator's current generation.
     generation: session.generation,
   });

@@ -17,7 +17,7 @@ import { requireJsonObjectBody } from "@/lib/helpers/request";
 /**
  * Administrative surface for the effective per-Site Media policy.
  *
- * Media availability, default quotas, and the per-Space quota ceiling are Site settings, so this route
+ * Media availability, default quotas, and the Group Space quota ceiling are Site settings, so this route
  * uses the Maintainer policy -- which the Core Admin override widens to Maintainer and Admin -- rather
  * than the wider Media management policy: Builder, Author, and Publisher manage Assets, not what the
  * Site enables.
@@ -28,10 +28,8 @@ function serializeMediaConfig(config: SiteMediaConfigRecord) {
     groupSpacesEnabled: (config.flags & PhiSiteMediaFlags.GroupSpacesEnabled) !== 0,
     defaultUserQuotaBytes: config.defaultUserQuotaBytes,
     defaultGroupQuotaBytes: config.defaultGroupQuotaBytes,
-    maxUserQuotaBytes: config.maxUserQuotaBytes,
     maxGroupQuotaBytes: config.maxGroupQuotaBytes,
     defaultAddonQuotaBytes: config.defaultAddonQuotaBytes,
-    maxAddonQuotaBytes: config.maxAddonQuotaBytes,
     maxObjectBytes: config.maxObjectBytes,
     // Read-only, like availability beside it: what a delegated Space accepts follows the active
     // Modules, because only a Module knows what its Space is for.
@@ -106,13 +104,11 @@ export async function PATCH(request: NextRequest) {
   const update: SiteMediaConfigUpdate = {
     defaultUserQuotaBytes: readOptionalQuota(body.defaultUserQuotaBytes, "defaultUserQuotaBytes", issues),
     defaultGroupQuotaBytes: readOptionalQuota(body.defaultGroupQuotaBytes, "defaultGroupQuotaBytes", issues),
-    // The ceiling a Space-level override may not exceed; `null` clears it back to no ceiling.
-    maxUserQuotaBytes: readOptionalQuota(body.maxUserQuotaBytes, "maxUserQuotaBytes", issues),
+    // The ceiling a group's Manager may not exceed; `null` clears it back to no ceiling.
     maxGroupQuotaBytes: readOptionalQuota(body.maxGroupQuotaBytes, "maxGroupQuotaBytes", issues),
-    // The fourth kind on the same two rails. An Add-on's Space is not browsable and has no owner to
+    // The fourth kind. An Add-on's Space is not browsable and has no owner to
     // administer it, so without a Site default it would be the one delegated Space born unlimited.
     defaultAddonQuotaBytes: readOptionalQuota(body.defaultAddonQuotaBytes, "defaultAddonQuotaBytes", issues),
-    maxAddonQuotaBytes: readOptionalQuota(body.maxAddonQuotaBytes, "maxAddonQuotaBytes", issues),
     // How much of it fits, which is capacity and therefore the operator's. What a Space accepts is not
     // here: it follows the Modules, because only a Module knows what its Space is for.
     maxObjectBytes: readObjectSize(body.maxObjectBytes, issues),

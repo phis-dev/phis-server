@@ -40,7 +40,8 @@ import { resolvePhiJobSlot } from "./slots";
  *
  * A running job holds a lease on its row and renews it while it works. A lease that ran out with the
  * row unfinished belonged to an instance that died, and the next tick of any instance takes the row
- * over and runs the job again -- which is why a job must be repeatable. A job still going when its
+ * over and runs the job again -- which is why a job must be repeatable. A run that was taken over three
+ * times is closed as failed instead. A job still going when its
  * next moment comes has that moment recorded as skipped, never run beside itself.
  *
  * A tick claims one moment after another and lets the runs go side by side. Run one after another, a
@@ -175,7 +176,16 @@ async function tick() {
     for (const run of await takeOverPhiJobRuns(getPool(), {
       instanceId: instanceId(), leaseMs: PHI_JOB_LEASE_MS, runningIds: [...runningIds],
     })) {
-      launch(run, resolveWork({ owner: run.owner, jobId: run.jobId, siteId: run.siteId }));
+      if (run.finishedAt === null) {
+        launch(run, resolveWork({ owner: run.owner, jobId: run.jobId, siteId: run.siteId }));
+      } else {
+        // Closed by the takeover itself: it used up its takeovers.
+        logRuntimeEvent("error", "job.failed", {
+          message: run.error ?? undefined,
+          pluginKey: run.owner,
+          meta: { jobId: run.jobId, siteId: run.siteId, runId: run.id, slotAt: run.slotAt },
+        });
+      }
     }
     const moments: Array<PhiJobKey & { slotAt: Date; work: JobWork }> = [];
     const due = (key: PhiJobKey, schedule: PhisAddonJobSchedule, work: JobWork) =>

@@ -117,17 +117,14 @@ export async function revertPhisSiteArea(
     targetId: area,
     meta: { restoredFromRevisionId: revisionId, revisionId: restored.revisionId, published: publish },
   });
-  if (publish && !modules) {
-    // Logged once committed: the read of the published structure after it can still fail.
-    await publishSiteAreaRevision(
-      site.id,
-      { areaMask, sourcePreset: sourcePreset!, revisionId: restored.revisionId },
-      { onCommitted: logReverted },
-    );
-  } else {
-    if (publish) await publishSiteAreaModulesRevision(site.id, { areaMask, revisionId: restored.revisionId });
-    logReverted();
+  if (publish) {
+    if (modules) {
+      await publishSiteAreaModulesRevision(site.id, { areaMask, revisionId: restored.revisionId });
+    } else {
+      await publishSiteAreaRevision(site.id, { areaMask, sourcePreset: sourcePreset!, revisionId: restored.revisionId });
+    }
   }
+  logReverted();
   return {
     site: site.key,
     area,

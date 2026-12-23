@@ -22,4 +22,15 @@ describe("checkFormSubmissionLimit", () => {
     }
     expect(await checkFormSubmissionLimit(from("203.0.113.9"), "contact", 1, "z@example.test")).toBeGreaterThan(0);
   });
+
+  it("takes twenty registrations an hour from one address, and five contact messages", async () => {
+    for (let count = 0; count < 20; count += 1) {
+      expect(await checkFormSubmissionLimit(from("203.0.113.20"), "register", 1, `r${count}@example.test`)).toBeNull();
+    }
+    expect(await checkFormSubmissionLimit(from("203.0.113.20"), "register", 1, "r20@example.test")).toBeGreaterThan(0);
+    for (let count = 0; count < 5; count += 1) {
+      expect(await checkFormSubmissionLimit(from("203.0.113.21"), "contact", 1, `c${count}@example.test`)).toBeNull();
+    }
+    expect(await checkFormSubmissionLimit(from("203.0.113.21"), "contact", 1, "c5@example.test")).toBeGreaterThan(0);
+  });
 });

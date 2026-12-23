@@ -2,10 +2,8 @@ import type { NextRequest } from "next/server";
 import { NextResponse } from "next/server";
 
 import {
-  ensureSiteMediaConfig,
   getMediaSpaceById,
   PhisMediaSpaceKind,
-  resolveMediaQuotaCeilingBytes,
   setMediaSpaceQuotaBytes,
 } from "@/db/media-spaces";
 import {
@@ -24,8 +22,8 @@ import { checkPhisStorageProviderReadiness } from "@/lib/media-storage-readiness
  *
  * Under the rules of the settings above it. The Profile is one the Site offers and not a paused one where
  * it changes, and every serving Instance must hold its Provider; pointing elsewhere moves no files. The
- * quota is the Space's own figure -- `null` hands it back to the Site default -- and may not pass the
- * ceiling the Site set for the kind.
+ * quota is the Space's own figure -- `null` hands it back to the Site default. The Site's ceiling for
+ * the kind does not bind it: the route is Maintainer and Admin only, and they set that ceiling.
  */
 
 export const dynamic = "force-dynamic";
@@ -80,10 +78,6 @@ export async function PATCH(request: NextRequest, context: { params: Promise<{ i
       return refuse("quotaBytes must be null or a non-negative integer.");
     }
     quotaBytes = raw as number | null;
-    const ceiling = resolveMediaQuotaCeilingBytes(space.kind, await ensureSiteMediaConfig(site.id));
-    if (quotaBytes != null && ceiling != null && quotaBytes > ceiling) {
-      return refuse(`The quota may not exceed the Site's ceiling of ${ceiling} bytes for this kind of Space.`);
-    }
   }
 
   if (profileId !== undefined) await setSiteMediaSpaceStorageProfile(site.id, space.id, profileId);

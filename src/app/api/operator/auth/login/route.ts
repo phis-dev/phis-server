@@ -10,6 +10,7 @@ import { isBootstrapEnabled } from "@/lib/config";
 import { readPhiRuntimeConfigSync } from "@/lib/config-files";
 import {
   buildOperatorSessionExpiresAt,
+  buildOperatorSessionMaxExpiresAt,
   readOperatorSessionGeneration,
   setOperatorSessionCookie,
 } from "@/lib/operator-auth";
@@ -143,13 +144,15 @@ export async function POST(request: NextRequest) {
         displayName: operator.displayName?.trim() || operator.email,
       },
     });
-    const expiresAt = buildOperatorSessionExpiresAt();
+    const maxExpiresAt = buildOperatorSessionMaxExpiresAt();
+    const expiresAt = buildOperatorSessionExpiresAt(maxExpiresAt);
     const csrfToken = createCsrfToken();
 
     setOperatorSessionCookie(response, {
       email: operator.email,
       displayName: operator.displayName?.trim() || operator.email,
       expiresAt,
+      maxExpiresAt,
       generation: readOperatorSessionGeneration(operator),
     });
     setCsrfCookie(response, csrfToken);

@@ -6,10 +6,10 @@ import { NextRequest } from "next/server";
 import type { MediaAssetRecord } from "@/db/media";
 
 const mocks = vi.hoisted(() => ({
-  tokenMode: vi.fn(),
   session: vi.fn(),
   space: vi.fn(),
   groupMember: vi.fn(),
+  actor: vi.fn(),
 }));
 
 // The three constant tables stay real -- the policy numbers are the contract this decides on.
@@ -19,7 +19,7 @@ vi.mock("@/db/media-spaces", async (importOriginal) => ({
   isEffectiveMediaGroupMember: mocks.groupMember,
 }));
 vi.mock("@/db/user-sessions", () => ({ getSessionFromRequest: mocks.session }));
-vi.mock("@/lib/api-v1-guard", () => ({ readApiV1TokenMode: async (request: Request) => mocks.tokenMode(request) }));
+vi.mock("@/db/site-request-actor", () => ({ getSiteRequestActorFromRequest: mocks.actor }));
 
 import {
   PhiMediaDeliveryPolicy,
@@ -29,9 +29,11 @@ import {
 import {
   canDeliverMediaAsset,
   mediaDeliveryCacheControl,
+  mediaDeliveryNotModified,
   mediaDeliverySafetyHeaders,
   parsePhiMediaRangeRequest,
 } from "./media-delivery";
+import { PHI_CORE_ROLE_PROVIDER_ID, PhiBaseRole } from "@/lib/authorization";
 
 function asset(
   deliveryPolicy: number,
@@ -51,15 +53,23 @@ function protectedAsset(overrides: Partial<MediaAssetRecord> = {}): MediaAssetRe
   } as MediaAssetRecord;
 }
 
-const delivery = () => new NextRequest("https://site.test/api/site/media/9/content");
+const delivery = (headers: Record<string, string> = {}) =>
+  new NextRequest("https://site.test/api/site/media/9/content", { headers });
 
 function visitor(options: {
-  token?: "site" | "operator" | "public" | null;
   userId?: number | null;
   space?: { kind: number; userId?: number | null; groupId?: number | null } | null;
   member?: boolean;
+  roleFlags?: number;
+  enabled?: boolean;
 } = {}) {
-  mocks.tokenMode.mockReturnValue(options.token ?? null);
+  mocks.actor.mockResolvedValue({
+    siteRole: {
+      enabled: options.enabled ?? true,
+      roleClaims: options.roleFlags ? [{ providerId: PHI_CORE_ROLE_PROVIDER_ID, flags: options.roleFlags }] : [],
+      groupClaims: [],
+    },
+  });
   mocks.session.mockResolvedValue(options.userId == null ? null : { userId: options.userId });
   mocks.space.mockResolvedValue(options.space === undefined ? null : options.space);
   mocks.groupMember.mockResolvedValue(options.member ?? false);
@@ -113,7 +123,7 @@ describe("Who may be delivered a Media Asset", () => {
       PhiMediaLifecycleStatus.Failed,
     ]) {
       for (const deliveryPolicy of Object.values(PhiMediaDeliveryPolicy)) {
-        visitor({ token: "site", userId: 7, space: { kind: PhisMediaSpaceKind.Site } });
+        visitor({ userId: 7, space: { kind: PhisMediaSpaceKind.Site } });
         await expect(
           canDeliverMediaAsset(delivery(), protectedAsset({ lifecycleStatus, deliveryPolicy })),
           `${lifecycleStatus}/${deliveryPolicy}`,
@@ -122,18 +132,14 @@ describe("Who may be delivered a Media Asset", () => {
     }
   });
 
-  it("delivers an internal Asset to the Site's key alone", async () => {
+  it("never delivers an internal Asset by its id, also with the Site's key", async () => {
     const internal = protectedAsset({ deliveryPolicy: PhiMediaDeliveryPolicy.Internal });
-    visitor({ token: "site" });
-    await expect(canDeliverMediaAsset(delivery(), internal)).resolves.toBe(true);
-    // The operator's token is not the Site's.
-    visitor({ token: "operator" });
-    await expect(canDeliverMediaAsset(delivery(), internal)).resolves.toBe(false);
-    // A signed-in person is not an internal caller: the session does not stand in for the token.
-    visitor({ token: "public", userId: 7 });
-    await expect(canDeliverMediaAsset(delivery(), internal)).resolves.toBe(false);
-    visitor({ userId: 7 });
-    await expect(canDeliverMediaAsset(delivery(), internal)).resolves.toBe(false);
+    // What a browser request looks like after the Site's proxy relayed it, signed out and signed in.
+    const relayed = () => delivery({ authorization: "Bearer site-key", "x-phis-site-key": "site", "user-agent": "Mozilla/5.0" });
+    visitor();
+    await expect(canDeliverMediaAsset(relayed(), internal)).resolves.toBe(false);
+    visitor({ userId: 7, space: { kind: PhisMediaSpaceKind.User, userId: 7 } });
+    await expect(canDeliverMediaAsset(relayed(), internal)).resolves.toBe(false);
   });
 
   it("delivers an authenticated Asset to any session and to no one without one", async () => {
@@ -170,6 +176,20 @@ describe("Who may be delivered a Media Asset", () => {
     await expect(canDeliverMediaAsset(delivery(), shared)).resolves.toBe(false);
   });
 
+  it("delivers a Group Asset to Maintainer and Admin who are no members, and to no other role", async () => {
+    const shared = protectedAsset({ deliveryPolicy: PhiMediaDeliveryPolicy.Group });
+    const space = { kind: PhisMediaSpaceKind.Group, groupId: 2 };
+    for (const [roleFlags, enabled, expected] of [
+      [PhiBaseRole.Maintainer, true, true],
+      [PhiBaseRole.Admin, true, true],
+      [PhiBaseRole.Author | PhiBaseRole.Publisher | PhiBaseRole.Builder, true, false],
+      [PhiBaseRole.Maintainer, false, false],
+    ] as const) {
+      visitor({ userId: 7, space, member: false, roleFlags, enabled });
+      await expect(canDeliverMediaAsset(delivery(), shared), `${roleFlags}/${enabled}`).resolves.toBe(expected);
+    }
+  });
+
   it("refuses when the Space behind a protected Asset cannot be read", async () => {
     for (const deliveryPolicy of [PhiMediaDeliveryPolicy.User, PhiMediaDeliveryPolicy.Group]) {
       visitor({ userId: 7, space: null });
@@ -178,7 +198,7 @@ describe("Who may be delivered a Media Asset", () => {
   });
 
   it("refuses a delivery policy it does not know", async () => {
-    visitor({ token: "site", userId: 7, space: { kind: PhisMediaSpaceKind.Site } });
+    visitor({ userId: 7, space: { kind: PhisMediaSpaceKind.Site } });
     await expect(canDeliverMediaAsset(delivery(), protectedAsset({ deliveryPolicy: 99 }))).resolves.toBe(false);
   });
 
@@ -298,5 +318,30 @@ describe("parsePhiMediaRangeRequest", () => {
 
   it("ignores a reversed range instead of inventing one", () => {
     expect(parsePhiMediaRangeRequest("bytes=500-100", SIZE)).toEqual({ kind: "full" });
+  });
+});
+
+describe("A revalidation of bytes the browser already holds", () => {
+  const headers = () => new Headers({
+    etag: '"abc"',
+    "cache-control": "public, max-age=0, must-revalidate",
+    "content-type": "video/mp4",
+    "content-length": "40000000",
+  });
+  const asking = (value?: string) => new NextRequest("https://site.test/api/site/media/9/content", {
+    headers: value ? { "if-none-match": value } : {},
+  });
+
+  it.each(['"abc"', 'W/"abc"', '"old", "abc"', "*"])("answers 304 to If-None-Match: %s", (value) => {
+    const response = mediaDeliveryNotModified(asking(value), headers());
+    expect(response?.status).toBe(304);
+    expect(response?.body).toBeNull();
+    expect(response?.headers.get("etag")).toBe('"abc"');
+    expect(response?.headers.get("cache-control")).toBe("public, max-age=0, must-revalidate");
+    expect(response?.headers.get("content-length")).toBeNull();
+  });
+
+  it.each([undefined, '"old"', "abc"])("sends the bytes for If-None-Match: %s", (value) => {
+    expect(mediaDeliveryNotModified(asking(value), headers())).toBeNull();
   });
 });

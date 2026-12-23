@@ -9,6 +9,7 @@ export type SupportedEmailTemplate =
   | "registration_welcome"
   | "registration_account_exists"
   | "password_reset"
+  | "second_factor_limit"
   | "team_invitation"
   | "team_join_requested";
 
@@ -79,6 +80,15 @@ const TEMPLATE_DEFAULTS: Record<
       { text: "If you did not request this, you can ignore this email." },
     ],
     ctaLabel: "Reset password",
+  },
+  second_factor_limit: {
+    subject: { text: "Too many sign-in confirmation attempts at %1", params: ["siteName"] },
+    lines: [
+      { text: "Hello %1,", params: ["recipientName"] },
+      { text: "The second step of a sign-in to your account at %1 was tried too many times, so further attempts are refused for up to an hour.",
+        params: ["siteName"] },
+      { text: "If this was not you, somebody else can pass the first sign-in step of your account. Change your password now." },
+    ],
   },
   // To an address a Team's Manager invited (AUTHORIZATION.md, "Team invitations"); the same words whether or
   // not the address has an account, so the mail tells nobody but its reader which it is.

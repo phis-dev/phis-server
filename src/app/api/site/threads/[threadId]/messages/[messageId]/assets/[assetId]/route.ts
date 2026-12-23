@@ -27,8 +27,7 @@ export const dynamic = "force-dynamic";
  *
  * `?variant=<key>` asks for a rendition of an image instead of the original: the numeric
  * `PhiImageAssetVariantKey`, the same key the media variants route takes in its path. It is made only
- * after the reader has been admitted, because the variants route refuses an `Internal` Asset to any
- * browser. An unknown key is a 400; a file that is no image, or a rendition that cannot be made, is
+ * after the reader has been admitted, because the variants route refuses every `Internal` Asset. An unknown key is a 400; a file that is no image, or a rendition that cannot be made, is
  * answered with the original, as without the parameter.
  *
  * Streamed rather than read: delivery only moves bytes, and holding the object would make the largest

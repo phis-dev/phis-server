@@ -11,6 +11,7 @@ import {
 import { createPhiPresetCmsInstanceId } from "@/lib/cms/instance-id";
 import { createPhiPageReference } from "@/lib/internal-references";
 import { saveSiteNavigationDraftRevision } from "./site-navigation";
+import { SiteCmsDraftConflictError } from "./site-revision-scopes";
 
 const docsContainer = createPhiPresetCmsInstanceId({
   domain: "navigation",
@@ -73,7 +74,7 @@ describe("Carrying a folder target across Navigations against PostgreSQL", () =>
 
   it("carries a changed target to the same folder in the Area, and nowhere else", async () => {
     await save(site, "public:header", { address: "/docs", target: null });
-    await save(site, "public:quicklinks", { address: "/docs", target: null });
+    const quicklinks = await save(site, "public:quicklinks", { address: "/docs", target: null });
     await save(site, "public:footer");
     await save(site, "admin:sidebar", { address: "/docs", target: null });
 
@@ -81,6 +82,7 @@ describe("Carrying a folder target across Navigations against PostgreSQL", () =>
 
     expect(result.carriedOver.map((entry) => entry.key)).toEqual(["public:quicklinks"]);
     expect(result.carriedOver[0]?.folders).toEqual([{ address: "/docs", target: { kind: "page", reference: start } }]);
+    expect(result.carriedOver[0]?.baseRevisionId).toBe(quicklinks.revisionId);
     expect(await workingFolder(site, "public:quicklinks")).toEqual({ address: "/docs", target: { kind: "page", reference: start } });
     expect(await workingFolder(site, "public:footer")).toBeNull();
     expect(await workingFolder(site, "admin:sidebar")).toEqual({ address: "/docs", target: null });
@@ -92,16 +94,17 @@ describe("Carrying a folder target across Navigations against PostgreSQL", () =>
     expect(result.carriedOver).toEqual([]);
   });
 
-  it("does not carry back a target an editor loaded before another Navigation changed it", async () => {
+  it("refuses a save from a state another Navigation's carried target has moved past", async () => {
     // The quicklinks editor loaded its Draft while the folder still led to `start`.
     const loaded = await save(site, "public:quicklinks", { address: "/docs", target: { kind: "page", reference: start } });
     await save(site, "public:header", { address: "/docs", target: { kind: "page", reference: faq } });
     expect(await workingFolder(site, "public:quicklinks")).toEqual({ address: "/docs", target: { kind: "page", reference: faq } });
 
     // It saves an unrelated change from that older state.
-    const stale = await save(site, "public:quicklinks", { address: "/docs", target: { kind: "page", reference: start } }, loaded.revisionId);
+    await expect(
+      save(site, "public:quicklinks", { address: "/docs", target: { kind: "page", reference: start } }, loaded.revisionId),
+    ).rejects.toBeInstanceOf(SiteCmsDraftConflictError);
 
-    expect(stale.carriedOver).toEqual([]);
     expect(await workingFolder(site, "public:header")).toEqual({ address: "/docs", target: { kind: "page", reference: faq } });
   });
 

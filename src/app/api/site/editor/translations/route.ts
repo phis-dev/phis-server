@@ -4,6 +4,7 @@ import { getSiteRuntimeConfig } from "@/db/sites";
 import {
   deleteSiteExternalTranslationUnit,
   deleteSiteTranslation,
+  deleteSiteTranslations,
   listSiteTranslationContexts,
   listSiteTranslationEditorRows,
   type SiteTranslationEditorStatus,
@@ -246,6 +247,41 @@ export async function DELETE(request: NextRequest) {
     filterSiteTranslationTargetLocales(site.sourceLocale, config.availableLocales)
       .map((option) => option.code),
   );
+  // Several variants in one call, each named `msgId:locale`; one that cannot be deleted does not hold back the rest.
+  const identities = searchParams.getAll("id");
+  if (identities.length > 0) {
+    if (identities.length > PHI_SITE_TRANSLATION_BULK_LIMIT) {
+      return NextResponse.json(
+        { error: `id names at most ${PHI_SITE_TRANSLATION_BULK_LIMIT} translations per call.` },
+        { status: 400 },
+      );
+    }
+    const selected = identities.map((identity) => {
+      const [msgIdValue = "", requestedLocale = ""] = identity.split(":", 2);
+      return {
+        identity,
+        msgId: normalizePositiveInt(msgIdValue),
+        locale: resolveWritableLocale(requestedLocale, availableCodes),
+      };
+    });
+    const rows = selected.filter((row) => row.msgId && row.locale);
+    const deleted = rows.length > 0 ? await deleteSiteTranslations({ siteId: site.id, rows }) : [];
+    const deletedKeys = new Set(deleted.map((row) => `${row.msgId}:${row.locale}`));
+    const failedIds = selected
+      .filter((row) => !deletedKeys.has(`${row.msgId}:${row.locale}`))
+      .map((row) => row.identity);
+
+    logRuntimeEvent("info", "site.editor.translations.selected.deleted", {
+      area: "editor",
+      message: "Selected site translations deleted.",
+      siteKey: site.key,
+      userId: context.session?.userId ?? null,
+      meta: { deletedCount: deleted.length, selectedCount: identities.length },
+    });
+
+    return NextResponse.json({ deletedCount: deleted.length, failedIds });
+  }
+
   const locale = resolveWritableLocale(searchParams.get("locale"), availableCodes);
 
   if (!locale) {

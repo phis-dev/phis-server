@@ -47,9 +47,11 @@ import {
   addPhiCliSiteLocale,
   createPhiCliSite,
   deletePhiCliSiteByKey,
+  formatPhisSiteDeletionBlockers,
   getPhiCliSiteByKey,
   getPhiCliSiteMailSender,
   listPhiCliSites,
+  readPhisSiteDeletionBlockers,
   setPhiCliSiteEnabled,
   updatePhiCliSite,
   writePhiSiteLocalesWithDb,
@@ -137,6 +139,7 @@ import {
   describePhiConfiguredDirectoryProblems,
   listPhiConfiguredDirectories,
 } from "../lib/configured-directories.ts";
+import { PHIS_DEFAULT_MEDIA_ROOT } from "../lib/host-layout.ts";
 import {
   inspectSiteModulePackage,
   type PhiSiteModulePackageReport,
@@ -238,12 +241,21 @@ import {
   removeStorageProfile,
   probeStorageProfiles,
   resolvePhiStorageObjectAdapter,
+  resolvePhiStorageAdapter,
   setStorageProfile,
   useStorageProfile,
   setStorageProfileEnabled,
 } from "./storage.mts";
 import { runPhisApiCommand } from "./api-host.mts";
-import { prunePhisCdnUploadsForCli, runPhisCdnCommand } from "./cdn.mts";
+import { openPhisCdnTargetForCli, prunePhisCdnUploadsForCli, runPhisCdnCommand } from "./cdn.mts";
+import { removePhisSiteStoredObjects } from "./site-objects.mts";
+import {
+  countPhisSiteStoredObjects,
+  formatPhisSiteKeptObjects,
+  formatPhisSiteStoredObjectCounts,
+  hasPhisSiteStoredObjects,
+  readPhisSiteStoredObjects,
+} from "../db/cli-site-objects.mts";
 import { ensurePhisSiteIdentityWithDb, rotatePhisSiteIdentityWithDb } from "../db/site-identity.mts";
 import { assignPhisCustomerNumbersToMembers } from "../lib/customer-number.ts";
 import {
@@ -607,7 +619,11 @@ Usage:
                  [--billing-retention-years <1-30>]
   phis site enable --key|-k <site key>
   phis site disable --key|-k <site key>
-  phis site del --key|-k <site key>
+  phis site del --key|-k <site key> [--force]
+                         Without --force deletes a Site only where no stored media, CDN or Add-on store
+                         object would stay behind, and otherwise only lists them. Billing document
+                         files are listed and always stay. Where rows the database keeps (payments, tax records)
+                         refer to the Site, both forms list them and delete nothing. --force disables the Site first.
   phis site locale add --key|-k <site key> --locale|-l <locale>
   phis site locale del --key|-k <site key> --locale|-l <locale>   deletes no translation; not the default locale
   phis site member add --site <site key> --email <email> [--first-name <n> --last-name <n>] --api-base-url <url>
@@ -1482,6 +1498,73 @@ function printDirectoryProblems(problems: readonly string[]) {
 
 async function deleteSiteByKey(flags: FlagMap, json: boolean) {
   const siteKey = normalizePhiSiteKey(getRequiredFlag(flags, "key"));
+  const existing = await getPhiCliSiteByKey(getPool(), siteKey);
+  if (!existing) {
+    throw new Error(`Site ${siteKey} does not exist.`);
+  }
+
+  // The Site's cascade takes the only rows that name its stored objects, so they go first or not at all.
+  const stored = await readPhisSiteStoredObjects(getPool(), existing.id);
+  const counts = countPhisSiteStoredObjects(stored);
+  const kept = { billingDocuments: stored.billingDocuments };
+  const force = flags.get("force") === true;
+  // Asked before anything is touched: rows the database keeps would leave a live Site without its files.
+  const blockedBy = await readPhisSiteDeletionBlockers(getPool(), existing.id);
+  if (blockedBy.length > 0) {
+    process.exitCode = 1;
+    if (json) {
+      printJson({ ok: false, action: "site.del", key: existing.key, objects: counts, kept, blockedBy });
+      return;
+    }
+    console.log(`Site ${existing.key} cannot be deleted; these rows are kept and refer to it:`);
+    for (const line of formatPhisSiteDeletionBlockers(blockedBy)) console.log(`  ${line}`);
+    if (hasPhisSiteStoredObjects(counts)) {
+      console.log("It also has stored objects:");
+      for (const line of [...formatPhisSiteStoredObjectCounts(counts), ...formatPhisSiteKeptObjects(kept)]) {
+        console.log(`  ${line}`);
+      }
+    }
+    console.log("Nothing was deleted.");
+    return;
+  }
+  if (!force && hasPhisSiteStoredObjects(counts)) {
+    process.exitCode = 1;
+    if (json) {
+      printJson({ ok: false, action: "site.del", key: existing.key, objects: counts, kept });
+      return;
+    }
+    console.log(`Site ${existing.key} has stored objects that would stay behind:`);
+    for (const line of [...formatPhisSiteStoredObjectCounts(counts), ...formatPhisSiteKeptObjects(kept)]) {
+      console.log(`  ${line}`);
+    }
+    console.log("Nothing was deleted. Pass --force to delete them with the Site.");
+    return;
+  }
+  // Also where nothing is counted: an Add-on's booked figure can have drifted from what its store holds.
+  if (force) {
+    // A disabled Site takes no request, so nothing is uploaded while its objects are being removed.
+    await setPhiCliSiteEnabled(getPool(), siteKey, false);
+    const readSecret = (reference: string) => readPhisSecretWithDb(getPool(), reference, requireSecretKeyring());
+    // Read again: what arrived before the Site was disabled is removed too.
+    const current = await readPhisSiteStoredObjects(getPool(), existing.id);
+    const failures = await removePhisSiteStoredObjects({
+      pool: getPool(),
+      siteId: existing.id,
+      siteKey: existing.key,
+      localRootDir: readCliMergedConfig().media?.local?.rootDir?.trim() || PHIS_DEFAULT_MEDIA_ROOT,
+      openAdapter: (providerId, config, secretReference) =>
+        resolvePhiStorageAdapter(configRoot, providerId, config, secretReference, readSecret),
+      openCdnTarget: () => openPhisCdnTargetForCli({ root: configRoot, pool: getPool(), readSecret }, existing.id),
+    }, current);
+    if (failures.length > 0) {
+      throw new Error(
+        `Site ${existing.key} was not deleted and stays disabled; ${failures.length} stored object(s) could not be removed:\n`
+        + failures.slice(0, 20).map((line) => `  ${line}`).join("\n")
+        + `\nRun the command again, or enable the Site with: phis site enable --key ${existing.key}`,
+      );
+    }
+  }
+
   const site = await deletePhiCliSiteByKey(getPool(), siteKey);
   if (!site) {
     throw new Error(`Site ${siteKey} does not exist.`);
@@ -1504,11 +1587,17 @@ async function deleteSiteByKey(flags: FlagMap, json: boolean) {
       action: "site.del",
       key: site.key,
       hostname: site.hostname,
+      objects: counts,
+      kept,
     });
     return;
   }
 
   console.log(`Deleted site ${site.key}.`);
+  if (kept.billingDocuments > 0) {
+    console.log("Left in storage:");
+    for (const line of formatPhisSiteKeptObjects(kept)) console.log(`  ${line}`);
+  }
 }
 
 async function listSites() {

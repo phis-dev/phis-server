@@ -7,7 +7,7 @@ import {
   MediaAssetUpdateError,
   updateSiteMediaAssetMetadataFromForm,
 } from "@/lib/media-asset-update";
-import { requireSiteMediaApiContext } from "@/lib/guards/site-admin-api";
+import { requireMediaAssetContext } from "@/lib/guards/site-media-api";
 import { normalizeNullableString, readJsonObjectBody } from "@/lib/helpers/request";
 
 const MEDIA_ASSET_FLAG_VALUES = new Set<number>(Object.values(PhiMediaAssetFlags));
@@ -34,12 +34,7 @@ function normalizeFlags(value: unknown) {
 }
 
 export async function POST(request: NextRequest) {
-  const { context, error } = await requireSiteMediaApiContext(request);
-  if (error) {
-    return error;
-  }
-  const site = context.site;
-
+  // The Asset is named in the body and the authority is read against it, so the body comes first.
   const body = await readJsonObjectBody(request);
   const assetId = Number(body?.assetId);
   if (!body || !Number.isInteger(assetId) || assetId <= 0) {
@@ -63,6 +58,13 @@ export async function POST(request: NextRequest) {
       { ok: false, error: "Invalid media flags." },
       { status: 400 },
     );
+  }
+
+  // Who may change this Asset. The target Folder is held to the Asset's own Space by the update, so
+  // whoever may change the Asset may write there.
+  const { site, session, error } = await requireMediaAssetContext(request, assetId, "update");
+  if (error) {
+    return error;
   }
 
   try {
@@ -95,7 +97,7 @@ export async function POST(request: NextRequest) {
         ? updateError.message
         : "Media asset Form update failed.",
       siteKey: site.key,
-      userId: context.session.userId ?? null,
+      userId: session?.userId ?? null,
       method: request.method,
       path: request.nextUrl.pathname,
       error: updateError,

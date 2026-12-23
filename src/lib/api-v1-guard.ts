@@ -106,7 +106,9 @@ function isCrossOriginBrowserWrite(request: Request) {
  * `site`: a Site runtime's own calls -- `auth/*`, `site/*`, `forms/*`, `/api/site/*`, Module media and
  * products, Add-on routes with `auth: "internal"`. Only a transport key of exactly the Site
  * `x-phis-site-key` names opens it (`phis.site_credentials`); the operator's token does not, and neither
- * does a Site's key on a request that names no Site.
+ * does a Site's key on a request that names no Site. The key says which Site, not who is asking: the Site
+ * relays browser requests under `/api/addons` with it, so an `internal` Add-on route is open to any
+ * visitor and authorizes the caller itself.
  *
  * `operator`: what the operator's `phis` CLI carries out through the serving instance -- Add-on commands
  * and jobs, the mail outbox, Media imports and repairs, `/api/v1/operator/sites/*`. Only

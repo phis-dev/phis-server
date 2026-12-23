@@ -18,6 +18,8 @@ import {
   publishSiteAreaModulesRevision,
   publishSiteAreaRevision,
   publishSitePageRevision,
+  getSiteCurrentPageDraftHead,
+  getSiteCurrentAreaDraftHead,
   saveSiteAreaDraftRevision,
   saveSiteAreaModulesDraftRevision,
   saveSitePageDraftRevision,
@@ -322,6 +324,7 @@ async function writeSiteCmsPage(request: NextRequest, mode: "save" | "create") {
       version: draft.draft.version,
       nextNodeSequence: draft.draft.nextNodeSequence,
       sourcePreset: draft.sourcePreset,
+      contentVersions: draft.contentVersions,
     });
   });
 }
@@ -511,6 +514,7 @@ export async function handleSiteCmsAreaWrite(request: NextRequest) {
       version: draft.draft.version,
       nextNodeSequence: draft.draft.nextNodeSequence,
       sourcePreset: draft.sourcePreset,
+      contentVersions: draft.contentVersions,
     });
   });
 }
@@ -825,6 +829,17 @@ export async function handleSiteCmsPageDelete(request: NextRequest) {
   });
 }
 
+/**
+ * `fields=head` asks a draft read for what the Draft stands on only: `{ revisionId, version,
+ * nextNodeSequence, sourcePreset }`, without the tree. Any other value is refused.
+ */
+function readSiteCmsDraftFields(request: NextRequest) {
+  const fields = readSiteCmsRequestSearchParam(request, "fields");
+  return fields === null || fields === "head"
+    ? { head: fields === "head", invalid: null }
+    : { head: false, invalid: NextResponse.json({ error: "fields must be head." }, { status: 400 }) };
+}
+
 export async function handleSiteCmsPageDraftRead(request: NextRequest) {
   const { context, error } = await requireSiteReviewApiContext(request);
   if (error) {
@@ -842,6 +857,11 @@ export async function handleSiteCmsPageDraftRead(request: NextRequest) {
     return NextResponse.json({ error: "Invalid area." }, { status: 400 });
   }
 
+  const { head, invalid } = readSiteCmsDraftFields(request);
+  if (invalid) {
+    return invalid;
+  }
+
   return runSiteCmsRouteAction(request, context!, {
     event: "cms.page_draft_read.failed",
     message: "CMS page draft read failed.",
@@ -853,6 +873,13 @@ export async function handleSiteCmsPageDraftRead(request: NextRequest) {
       cmsPath: path,
     },
   }, async () => {
+    if (head) {
+      const draftHead = await getSiteCurrentPageDraftHead(context!.site!.id, { areaMask, address });
+      return draftHead
+        ? NextResponse.json(draftHead)
+        : NextResponse.json({ error: "CMS page draft not found." }, { status: 404 });
+    }
+
     const draft = await getSiteCurrentPageDraft(context!.site!.id, {
       areaMask,
       address,
@@ -1057,6 +1084,11 @@ export async function handleSiteCmsAreaDraftRead(request: NextRequest) {
     return NextResponse.json({ error: "Invalid area." }, { status: 400 });
   }
 
+  const { head, invalid } = readSiteCmsDraftFields(request);
+  if (invalid) {
+    return invalid;
+  }
+
   return runSiteCmsRouteAction(request, context!, {
     event: "cms.area_draft_read.failed",
     message: "CMS area draft read failed.",
@@ -1067,6 +1099,13 @@ export async function handleSiteCmsAreaDraftRead(request: NextRequest) {
       areaMask,
     },
   }, async () => {
+    if (head) {
+      const draftHead = await getSiteCurrentAreaDraftHead(context!.site!.id, { areaMask, sourcePreset });
+      return draftHead
+        ? NextResponse.json(draftHead)
+        : NextResponse.json({ error: "CMS area draft not found." }, { status: 404 });
+    }
+
     const draft = await getSiteCurrentAreaDraft(context!.site!.id, {
       areaMask,
       sourcePreset,
@@ -1226,48 +1265,34 @@ export async function handleSiteCmsPagePublish(request: NextRequest) {
       revisionId,
     },
   }, async () => {
-    const result = await publishSitePageRevision(
-      context!.site!.id,
-      {
-        areaMask,
-        address,
-        revisionId,
-        checkReferences: true,
-      },
-      {
-        createdByUserId: context!.session?.userId ?? null,
-        locale,
-        onCommitted: (committed) => {
-          logSiteCmsAuditEvent(PhiCmsAuditEvent.PagePublished, {
-            request,
-            siteKey: context!.site!.key,
-            area,
-            userId: context!.session?.userId ?? null,
-            targetType: "cms-page",
-            targetId: path,
-            meta: {
-              areaMask,
-              cmsPath: path,
-              locale,
-              revisionId: committed.revisionId,
-              /*
-               * The rename is audited here rather than where it was requested, because this is where the
-               * address actually changes: a pending path that is never published never moved anything.
-               */
-              ...(committed.moved ? { movedFrom: committed.moved.movedFrom, movedTo: committed.moved.movedTo } : {}),
-            },
-          });
-        },
-      },
-    );
-
-    return NextResponse.json({
+    const result = await publishSitePageRevision(context!.site!.id, {
       areaMask,
-      path,
-      revisionId: result.revisionId,
-      page: result.page,
-      ...(result.moved ? { movedFrom: result.moved.movedFrom, movedTo: result.moved.movedTo } : {}),
+      address,
+      revisionId,
+      checkReferences: true,
     });
+
+    logSiteCmsAuditEvent(PhiCmsAuditEvent.PagePublished, {
+      request,
+      siteKey: context!.site!.key,
+      area,
+      userId: context!.session?.userId ?? null,
+      targetType: "cms-page",
+      targetId: path,
+      meta: {
+        areaMask,
+        cmsPath: path,
+        locale,
+        revisionId: result.revisionId,
+        /*
+         * The rename is audited here rather than where it was requested, because this is where the
+         * address actually changes: a pending path that is never published never moved anything.
+         */
+        ...(result.moved ? { movedFrom: result.moved.movedFrom, movedTo: result.moved.movedTo } : {}),
+      },
+    });
+
+    return NextResponse.json({ revisionId: result.revisionId });
   });
 }
 
@@ -1307,38 +1332,22 @@ export async function handleSiteCmsAreaPublish(request: NextRequest) {
       revisionId,
     },
   }, async () => {
-    const result = await publishSiteAreaRevision(
-      context!.site!.id,
-      {
-        areaMask,
-        sourcePreset,
-        revisionId,
-      },
-      {
-        createdByUserId: context!.session?.userId ?? null,
-        locale,
-        onCommitted: (committed) => {
-          logSiteCmsAuditEvent(PhiCmsAuditEvent.AreaPublished, {
-            request,
-            siteKey: context!.site!.key,
-            area,
-            userId: context!.session?.userId ?? null,
-            targetType: "cms-area",
-            targetId: area,
-            meta: {
-              areaMask,
-              locale,
-              revisionId: committed.revisionId,
-            },
-          });
-        },
-      },
-    );
+    const result = await publishSiteAreaRevision(context!.site!.id, { areaMask, sourcePreset, revisionId });
 
-    return NextResponse.json({
-      areaMask,
-      revisionId: result.revisionId,
-      preset: result.preset,
+    logSiteCmsAuditEvent(PhiCmsAuditEvent.AreaPublished, {
+      request,
+      siteKey: context!.site!.key,
+      area,
+      userId: context!.session?.userId ?? null,
+      targetType: "cms-area",
+      targetId: area,
+      meta: {
+        areaMask,
+        locale,
+        revisionId: result.revisionId,
+      },
     });
+
+    return NextResponse.json({ revisionId: result.revisionId });
   });
 }

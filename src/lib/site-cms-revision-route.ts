@@ -3,9 +3,14 @@ import "server-only";
 import type { NextRequest } from "next/server";
 import { NextResponse } from "next/server";
 
+import { SiteCmsDeadReferenceError } from "@/db/site-cms-references";
 import { SitePagePathChangeError } from "@/db/site-pages";
 import { SiteCmsDraftConflictError } from "@/db/site-revision-scopes";
-import { SiteContentConflictError, SiteContentPrivateAssetError } from "@/db/site-widget-content";
+import {
+  SiteContentConflictError,
+  SiteContentPrivateAssetError,
+  SiteWidgetContentMissingError,
+} from "@/db/site-widget-content";
 import { PhiCmsAuditEvent } from "@/lib/constants/phi-cms";
 import type { SiteAdminApiContext } from "@/lib/guards/site-admin-api";
 import { readSiteCmsErrorDetail, readSiteCmsErrorMessage } from "@/lib/helpers/site-cms-route";
@@ -55,18 +60,28 @@ export const SITE_CMS_KEYED_ROUTES = {
  * The status of a failed CMS route call. A write that did not build on what is stored now (another Working
  * Draft, or a Widget's content somebody saved since it was read, CONTENT.md, Concurrent writers) is a
  * conflict the writer resolves by reloading. So is a pending path another Page took or settled beneath, on
- * the routes that say `pathChangeConflicts`. A file of a private Space in a Widget is the request's fault;
- * anything else is the server's.
+ * the routes that say `pathChangeConflicts`, and a reference to something gone, which the writer replaces.
+ * A file of a private Space in a Widget and a Widget without its content are the request's fault; anything
+ * else is the server's.
  */
 function siteCmsErrorStatus(error: unknown, pathChangeConflicts: boolean) {
   if (
     error instanceof SiteCmsDraftConflictError ||
     error instanceof SiteContentConflictError ||
+    error instanceof SiteCmsDeadReferenceError ||
     (pathChangeConflicts && error instanceof SitePagePathChangeError)
   ) {
     return 409;
   }
-  return error instanceof SiteContentPrivateAssetError ? 400 : 500;
+  return error instanceof SiteContentPrivateAssetError || error instanceof SiteWidgetContentMissingError ? 400 : 500;
+}
+
+/** What tells a client the two refusals it words itself apart, beside the sentence. */
+function siteCmsErrorCode(error: unknown) {
+  if (error instanceof SiteWidgetContentMissingError) {
+    return { code: error.code, field: error.field };
+  }
+  return error instanceof SiteCmsDeadReferenceError ? { code: error.code } : null;
 }
 
 /** Runs one CMS route action and turns what it throws into the logged error answer. */
@@ -104,6 +119,7 @@ export async function runSiteCmsRouteAction(
     return NextResponse.json(
       {
         error: readSiteCmsErrorMessage(error, failure.answer),
+        ...siteCmsErrorCode(error),
         ...(failure.withDetails ? { details: detail ? [detail] : [] } : {}),
       },
       { status: siteCmsErrorStatus(error, failure.pathChangeConflicts === true) },

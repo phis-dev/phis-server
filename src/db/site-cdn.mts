@@ -597,6 +597,17 @@ export async function insertSiteCdnUpload(db: Queryable, input: {
   return rows[0] ? mapUpload(rows[0]) : null;
 }
 
+/** Every upload of the Site that has not ended: what still holds an object or an assembly in a bucket. */
+export async function listOpenSiteCdnUploads(db: Queryable, siteId: number): Promise<SiteCdnUploadRecord[]> {
+  const { rows } = await db.query<UploadRow>(
+    `SELECT ${UPLOAD_COLUMNS} FROM phis.site_cdn_uploads
+      WHERE site_id = $1 AND status < ${PhisCdnUploadStatusCode.Published}
+      ORDER BY created_at, token`,
+    [siteId],
+  );
+  return rows.map(mapUpload);
+}
+
 /** Sets the Provider's name for the assembly once the plan exists. */
 export async function setSiteCdnUploadProviderId(db: Queryable, token: string, providerUploadId: string) {
   await db.query(

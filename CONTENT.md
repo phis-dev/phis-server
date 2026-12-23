@@ -46,7 +46,9 @@ released with the entry.
   Reads put the stage's value back, as `resolvedContent` and, in the current stage, into the field
   itself so that an editor shows and diffs it.
 - A Widget the Site created (a draft-origin instance) gets its content row with the first structure
-  save that places it. That first version is the Builder's placeholder and is not published.
+  save that carries a value for it. That first version is the Builder's placeholder and is not published.
+  Until then, as just inserted and still empty, the tree keeps the binding, nothing is written, and the
+  live Site draws nothing for it.
 - A preset node is the Module's until somebody writes content for it. Without a row its field stays in
   the tree -- the preset's shipped value, or a Site override's copy of it -- and follows structure. A
   row for a preset node is created by a content write only, never by a structure save; from then on the
@@ -72,6 +74,12 @@ Widget content write as `baseVersionId`, a content type's save as `versionId` --
 rows answer the draft's version under, so a Form bound to a row sends it back unasked. A write whose base is not the row's `current_version_id` is refused with `409` and writes
 nothing; the writer reloads and decides. Structure reads hand the current version id out with each
 bound Widget (`contentVersionId`) so that a structure save carries its base too.
+
+A structure save (`POST /api/site/cms/page`, `/api/site/cms/page/create`, `/api/site/cms/area`) answers
+`contentVersions`, an object from Widget id to content version id for every bound Widget of the saved tree
+that has content, written or not; it is empty when there is none. The writer states these on its next save
+without reading the draft again. Each is the row's current version, except for a value left as read while
+somebody else saved: that Widget keeps the version read, so a later change to it is refused with `409`.
 
 ## Submission
 

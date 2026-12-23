@@ -11,7 +11,11 @@ import {
   type PhiTestSite,
 } from "../../test/pg/harness";
 import { createPhiPageReference, createPhiPageUri } from "../lib/internal-references";
-import { collectSiteCmsReferences, replaceSiteCmsReferencesWithDb } from "./site-cms-references";
+import {
+  collectSiteCmsReferences,
+  replaceSiteCmsReferencesWithDb,
+  SiteCmsDeadReferenceError,
+} from "./site-cms-references";
 import { restoreSiteRevision } from "./site-revisions";
 
 /**
@@ -130,7 +134,7 @@ describe("restoring a revision against PostgreSQL", () => {
       sourceRevisionId: restored.revisionId,
       references: collectSiteCmsReferences(body, { targetAreaId: 1 }),
     }));
-    await expect(save(gonePage)).rejects.toThrow(/foreign key/u);
+    await expect(save(gonePage)).rejects.toBeInstanceOf(SiteCmsDeadReferenceError);
     await expect(save(goneAsset)).rejects.toThrow("is not owned by this Site Media Space");
   });
 });

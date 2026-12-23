@@ -19,6 +19,7 @@ import {
   publishSitePageRevision,
   saveSitePageDraftRevision,
 } from "./site-pages";
+import { restoreSiteRevision } from "./site-revisions";
 import {
   deleteOrphanedSiteWidgetContentWithDb,
   publishSiteWidgetContent,
@@ -44,7 +45,7 @@ function pageInput(
   text: string | undefined,
   base: number | null,
   sourcePreset: { ownerModuleId: string; presetKey: string; sourcePresetVersion: number } | null = null,
-  extraWidgets: { id: string; text: string }[] = [],
+  extraWidgets: { id: string; text: string; base?: number }[] = [],
 ) {
   const validated = validateCmsPageWriteInput({
     area: "public",
@@ -90,7 +91,7 @@ function pageInput(
       status: 1,
       visibilityMask: 1,
       config: { text: widget.text },
-      contentVersionId: null,
+      contentVersionId: widget.base ?? null,
       contentBinding: { storage: "text" as const, sourceField: "text" },
     }))],
     controllerSettings: [],
@@ -215,6 +216,28 @@ describe("Widget content published apart from structure, against PostgreSQL", ()
     expect((await liveWidget(path, ids.text)).resolvedContent?.textFields.text?.source).toBe("Lorem ipsum");
   });
 
+  it("saves a Widget that never had a value with its binding, and writes its content once it has one", async () => {
+    const path = `/pgtest-content-${Math.random().toString(36).slice(2)}`;
+    const ids = { root: draftId(), text: draftId() };
+    const created = await saveSitePageDraftRevision(site.id, pageInput(path, ids, undefined, null), { createOnly: true });
+    await save(path, ids, "  ", null);
+    expect(await contentRow(ids.text)).toBeNull();
+    expect((await draftWidget(path, ids.text)).contentBinding).toEqual({ storage: "text", sourceField: "text" });
+
+    await save(path, ids, "Getippt", null);
+    const typed = await contentRow(ids.text);
+    expect(typed!.versions).toBe(1);
+
+    // Back to the revision in which it was still empty: the content stays, and its version comes with it.
+    const address = { kind: "path" as const, path };
+    await restoreSiteRevision(site.id, { kind: "page", areaMask: 1, address, revisionId: created.revisionId });
+    const restored = await draftWidget(path, ids.text);
+    expect(restored.config.text).toBe("Getippt");
+    expect(restored.contentVersionId).toBe(typed!.current_version_id);
+    await save(path, ids, "Neu", restored.contentVersionId!);
+    expect((await contentRow(ids.text))!.versions).toBe(2);
+  });
+
   it("publishes structure without the text a draft changed, and the text without the structure", async () => {
     const { path, ids } = await createPage("Eins");
     const first = await contentRow(ids.text);
@@ -231,6 +254,57 @@ describe("Widget content published apart from structure, against PostgreSQL", ()
 
     await withdrawSiteWidgetContent({ siteId: site.id, contentId: second!.id });
     expect((await liveWidget(path, ids.text)).resolvedContent).toBeNull();
+  });
+
+  it("answers each save with the versions the next one builds on, unchanged Widgets included", async () => {
+    const path = `/pgtest-content-${Math.random().toString(36).slice(2)}`;
+    const ids = { root: draftId(), text: draftId() };
+    const other = draftId();
+    const created = await saveSitePageDraftRevision(
+      site.id,
+      pageInput(path, ids, "Eins", null, null, [{ id: other, text: "Daneben" }]),
+      { createOnly: true },
+    );
+    expect(created.contentVersions).toEqual({
+      [ids.text]: (await contentRow(ids.text))!.current_version_id,
+      [other]: (await contentRow(other))!.current_version_id,
+    });
+
+    const change = (text: string, versions: Record<string, number>, draft: typeof created.draft) =>
+      saveSitePageDraftRevision(site.id, {
+        ...pageInput(path, ids, text, versions[ids.text]!, null, [{ id: other, text: "Daneben", base: versions[other]! }]),
+        draft,
+      });
+    const second = await change("Zwei", created.contentVersions, created.draft);
+    expect(second.contentVersions[ids.text]).toBe((await contentRow(ids.text))!.current_version_id);
+    expect(second.contentVersions[ids.text]).not.toBe(created.contentVersions[ids.text]);
+    expect(second.contentVersions[other]).toBe(created.contentVersions[other]);
+
+    const third = await change("Drei", second.contentVersions, second.draft);
+    expect((await contentRow(ids.text))!.versions).toBe(3);
+    expect(third.contentVersions[ids.text]).toBe((await contentRow(ids.text))!.current_version_id);
+  });
+
+  it("keeps a writer who left a value as read on the version they read", async () => {
+    const { path, ids } = await createPage("Gelesen");
+    const read = (await contentRow(ids.text))!.current_version_id!;
+    await withPhiTestClient(async (client) => {
+      await client.query("BEGIN");
+      await writeSiteWidgetContentWithClient(client, {
+        siteId: site.id,
+        instanceId: ids.text,
+        storage: "text",
+        value: "Von jemand anderem",
+        baseVersionId: read,
+        slug: `pgtest-${ids.text}`,
+        referenceAreaId: 1,
+      });
+      await client.query("COMMIT");
+    });
+
+    const unchanged = await save(path, ids, "Gelesen", read);
+    expect(unchanged.contentVersions).toEqual({ [ids.text]: read });
+    await expect(save(path, ids, "Meins", read)).rejects.toBeInstanceOf(SiteContentConflictError);
   });
 
   it("writes no version for a save that did not change the text", async () => {

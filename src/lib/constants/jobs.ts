@@ -30,6 +30,9 @@ export const PHI_JOB_TICK_MS = 60_000;
 /** How long a runner's claim holds before another instance may assume it died mid-run. */
 export const PHI_JOB_LEASE_MS = 2 * 60_000;
 
+/** How often one run is taken over before it is closed as failed instead. */
+export const PHI_JOB_MAX_TAKEOVERS = 3;
+
 /** How often a runner renews its lease while the job is still going. */
 export const PHI_JOB_LEASE_RENEWAL_MS = 30_000;
 

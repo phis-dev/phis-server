@@ -9,7 +9,9 @@ import { checkRateLimit } from "@/lib/rate-limit";
  * the honeypot and the timing window still sends at most this many an hour from one place or under one
  * name.
  */
-const SUBMISSIONS_PER_HOUR = 5;
+const SUBMISSIONS_PER_HOUR_PER_EMAIL = 5;
+/** Registration allows more from one place: a whole office or school class may sit behind one address. */
+const SUBMISSIONS_PER_HOUR_PER_ADDRESS = { contact: 5, register: 20 } as const;
 const WINDOW_MS = 3_600_000;
 
 /** Seconds until the form takes another submission, or null when this one is within the limit. */
@@ -20,13 +22,15 @@ export async function checkFormSubmissionLimit(
   email: string,
 ) {
   const address = readPhiClientIp(request);
-  const keys = [
-    `${form}:${siteId}:email:${email.toLowerCase()}`,
-    ...(address ? [`${form}:${siteId}:address:${address}`] : []),
+  const budgets = [
+    { key: `${form}:${siteId}:email:${email.toLowerCase()}`, limit: SUBMISSIONS_PER_HOUR_PER_EMAIL },
+    ...(address
+      ? [{ key: `${form}:${siteId}:address:${address}`, limit: SUBMISSIONS_PER_HOUR_PER_ADDRESS[form] }]
+      : []),
   ];
   let retryAfter: number | null = null;
-  for (const key of keys) {
-    const answer = await checkRateLimit(key, SUBMISSIONS_PER_HOUR, WINDOW_MS);
+  for (const { key, limit } of budgets) {
+    const answer = await checkRateLimit(key, limit, WINDOW_MS);
     if (answer !== null && (retryAfter === null || answer > retryAfter)) {
       retryAfter = answer;
     }

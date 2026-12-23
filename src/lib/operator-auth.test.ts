@@ -1,7 +1,7 @@
 import { createHmac } from "node:crypto";
 
 import { NextRequest, NextResponse } from "next/server";
-import { beforeEach, describe, expect, it, vi } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
 const mocks = vi.hoisted(() => ({
   config: vi.fn(),
@@ -20,11 +20,17 @@ vi.mock("next/headers", () => ({ cookies: vi.fn() }));
 
 import {
   buildOperatorSessionExpiresAt,
+  buildOperatorSessionMaxExpiresAt,
   endOperatorSessions,
   getOperatorSessionFromRequest,
   OPERATOR_SESSION_COOKIE_NAME,
   setOperatorSessionCookie,
 } from "./operator-auth";
+
+function lifetime() {
+  const maxExpiresAt = buildOperatorSessionMaxExpiresAt();
+  return { expiresAt: buildOperatorSessionExpiresAt(maxExpiresAt), maxExpiresAt };
+}
 
 /**
  * Operator sessions are signed cookies, so the signing key is the whole of their security. It used to
@@ -47,6 +53,7 @@ describe("operator session signing", () => {
       email: "someone@example.invalid",
       displayName: "Someone",
       expiresAt: Date.now() + 60_000,
+      maxExpiresAt: Date.now() + 60_000,
       generation: 0,
     }), "utf8").toString("base64url");
     return `${payload}.${createHmac("sha256", secret).update(payload).digest("base64url")}`;
@@ -68,7 +75,7 @@ describe("operator session signing", () => {
     setOperatorSessionCookie(response, {
       email: "Op@Example.invalid",
       displayName: "Op",
-      expiresAt: buildOperatorSessionExpiresAt(),
+      ...lifetime(),
       generation: 0,
     });
     const value = response.cookies.get(OPERATOR_SESSION_COOKIE_NAME)!.value;
@@ -91,7 +98,7 @@ describe("operator session signing", () => {
       registration: { intentEncryptionKey: "0".repeat(64) },
     });
     expect(() => setOperatorSessionCookie(NextResponse.json({}), {
-      email: "op@example.invalid", displayName: "Op", expiresAt: buildOperatorSessionExpiresAt(), generation: 0,
+      email: "op@example.invalid", displayName: "Op", ...lifetime(), generation: 0,
     })).toThrow(/operator\.sessionSecret/u);
     expect(() => getOperatorSessionFromRequest(requestWithCookie(forge(internalToken))))
       .toThrow(/operator\.sessionSecret/u);
@@ -110,7 +117,7 @@ describe("ending operator sessions", () => {
     setOperatorSessionCookie(response, {
       email: "op@example.invalid",
       displayName: "Op",
-      expiresAt: buildOperatorSessionExpiresAt(),
+      ...lifetime(),
       generation,
     });
     const value = response.cookies.get(OPERATOR_SESSION_COOKIE_NAME)!.value;
@@ -153,5 +160,36 @@ describe("ending operator sessions", () => {
     expect(getOperatorSessionFromRequest(new NextRequest("https://server.test/x", {
       headers: { cookie: `${OPERATOR_SESSION_COOKIE_NAME}=${value}` },
     }))).toBeNull();
+  });
+});
+
+describe("an operator session's maximum lifetime", () => {
+  beforeEach(() => {
+    mocks.config.mockReturnValue({ operator: { sessionSecret: "operator-only-secret" } });
+    mocks.runtime = { platformSuperUsers: [{ email: "op@example.invalid", passwordHash: "x" }] };
+  });
+  afterEach(() => vi.useRealTimers());
+
+  it("ends eight hours after sign-in, however often it was refreshed", () => {
+    vi.useFakeTimers();
+    vi.setSystemTime(new Date("2030-01-01T00:00:00Z"));
+    const maxExpiresAt = buildOperatorSessionMaxExpiresAt();
+    expect(maxExpiresAt - Date.now()).toBe(8 * 3_600_000);
+
+    vi.setSystemTime(maxExpiresAt - 60_000);
+    // A refresh close to the end is cut off there instead of adding another half hour.
+    const expiresAt = buildOperatorSessionExpiresAt(maxExpiresAt);
+    expect(expiresAt.getTime()).toBe(maxExpiresAt);
+
+    const response = NextResponse.json({});
+    setOperatorSessionCookie(response, {
+      email: "op@example.invalid", displayName: "Op", expiresAt: new Date(maxExpiresAt + 3_600_000), maxExpiresAt, generation: 0,
+    });
+    const request = new NextRequest("https://server.test/x", {
+      headers: { cookie: `${OPERATOR_SESSION_COOKIE_NAME}=${response.cookies.get(OPERATOR_SESSION_COOKIE_NAME)!.value}` },
+    });
+    expect(getOperatorSessionFromRequest(request)).toMatchObject({ maxExpiresAt });
+    vi.setSystemTime(maxExpiresAt);
+    expect(getOperatorSessionFromRequest(request)).toBeNull();
   });
 });

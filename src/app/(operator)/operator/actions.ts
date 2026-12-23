@@ -7,6 +7,7 @@ import { listPhisServiceProviders } from "@/lib/addons/services";
 import { revalidatePath } from "next/cache";
 import { redirect } from "next/navigation";
 
+import { formatPhisSiteKeptObjects } from "@/db/cli-site-objects.mts";
 import { createSite, deleteSite, listSites, updateSiteSettings } from "@/db/sites";
 import { deleteSiteTranslatedVariantsForLocale } from "@/db/translations";
 import { isBootstrapEnabled } from "@/lib/config";
@@ -296,15 +297,18 @@ export async function deleteOperatorSite(formData: FormData) {
 
   const siteId = Number(formData.get("siteId") ?? 0);
 
+  let kept: string[] = [];
   try {
-    await deleteSite(siteId);
+    kept = formatPhisSiteKeptObjects(await deleteSite(siteId));
   } catch (error) {
     const message =
       error instanceof Error && error.message ? error.message : "Site deletion failed.";
     redirect(buildSitesHref({ error: message }));
   }
 
-  redirect(buildSitesHref());
+  redirect(buildSitesHref(kept.length > 0
+    ? { notice: `Site removed. Left in storage: ${kept.join(", ")}.`, noticeMode: "warning", noticeId: String(Date.now()) }
+    : undefined));
 }
 
 export async function deleteOperatorSiteTranslations(formData: FormData) {

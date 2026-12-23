@@ -1,16 +1,19 @@
 import "server-only";
 
-import type { NextRequest } from "next/server";
+import { NextResponse, type NextRequest } from "next/server";
 
 import type { MediaAssetRecord } from "@/db/media";
 import { getMediaSpaceById, isEffectiveMediaGroupMember, PhiMediaDeliveryPolicy, PhiMediaLifecycleStatus, PhisMediaSpaceKind } from "@/db/media-spaces";
+import { getSiteRequestActorFromRequest } from "@/db/site-request-actor";
 import { getSessionFromRequest } from "@/db/user-sessions";
-import { readApiV1TokenMode } from "@/lib/api-v1-guard";
+import { canPhiViewerAccess, PHI_ACCESS_SITE_MAINTENANCE } from "@/lib/authorization";
 
 export async function canDeliverMediaAsset(request: NextRequest, asset: MediaAssetRecord) {
   if (asset.lifecycleStatus !== PhiMediaLifecycleStatus.Ready) return false;
-  // Internal: the Site's own server-side reads, by its key (the key is of the Site the request names).
-  if (asset.deliveryPolicy === PhiMediaDeliveryPolicy.Internal) return (await readApiV1TokenMode(request)) === "site";
+  // Internal has no address by id, whatever the request carries: the Site's proxy adds the Site key to
+  // every browser request it relays, so the key says nothing about who is reading. Such bytes are read
+  // from storage by the route that decides who may have them (a message's attachment route).
+  if (asset.deliveryPolicy === PhiMediaDeliveryPolicy.Internal) return false;
   if (asset.deliveryPolicy === PhiMediaDeliveryPolicy.Public) return true;
   const session = await getSessionFromRequest(request, asset.siteId);
   if (!session) return false;
@@ -20,9 +23,19 @@ export async function canDeliverMediaAsset(request: NextRequest, asset: MediaAss
   if (asset.deliveryPolicy === PhiMediaDeliveryPolicy.User) {
     return space.kind === PhisMediaSpaceKind.User && space.userId === session.userId;
   }
-  return asset.deliveryPolicy === PhiMediaDeliveryPolicy.Group &&
-    space.kind === PhisMediaSpaceKind.Group && space.groupId != null &&
-    await isEffectiveMediaGroupMember(asset.siteId, space.groupId, session.userId);
+  if (asset.deliveryPolicy !== PhiMediaDeliveryPolicy.Group || space.kind !== PhisMediaSpaceKind.Group) return false;
+  if (space.groupId != null && await isEffectiveMediaGroupMember(asset.siteId, space.groupId, session.userId)) return true;
+  return isSiteMaintenanceActor(request, asset.siteId);
+}
+
+/** Maintainer and Admin reach a Group Space they are no member of; read only where membership did not pass. */
+async function isSiteMaintenanceActor(request: NextRequest, siteId: number) {
+  const actor = await getSiteRequestActorFromRequest(request, siteId);
+  return actor != null && actor.siteRole.enabled && canPhiViewerAccess({
+    authenticated: true,
+    roleClaims: actor.siteRole.roleClaims,
+    groupClaims: actor.siteRole.groupClaims,
+  }, PHI_ACCESS_SITE_MAINTENANCE);
 }
 
 export function mediaDeliveryCacheControl(request: NextRequest, asset: MediaAssetRecord) {
@@ -34,6 +47,24 @@ export function mediaDeliveryCacheControl(request: NextRequest, asset: MediaAsse
   return requestedRevision === asset.deliveryRevision
     ? "public, max-age=31536000, immutable"
     : "public, max-age=0, must-revalidate";
+}
+
+/**
+ * The `304` a delivery answers with where `If-None-Match` names the ETag it is about to send, or null
+ * where the bytes have to be sent. Asked before a stream is opened, so a revalidation costs no read at
+ * the Provider. `headers` are those of the full answer; the cache rules they carry stay in force.
+ */
+export function mediaDeliveryNotModified(request: NextRequest, headers: Headers) {
+  const etag = headers.get("etag");
+  const asked = request.headers.get("if-none-match");
+  if (!etag || !asked) return null;
+  // Weak comparison, as RFC 9110 requires for this header: a `W/` a proxy added does not matter.
+  const opaque = (tag: string) => tag.trim().replace(/^W\//u, "");
+  if (!asked.split(",").some((tag) => tag.trim() === "*" || opaque(tag) === opaque(etag))) return null;
+  const kept = new Headers(headers);
+  kept.delete("content-length");
+  kept.delete("content-type");
+  return new NextResponse(null, { status: 304, headers: kept });
 }
 
 /**

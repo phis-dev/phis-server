@@ -137,6 +137,31 @@ describe("one run of a job at a time", () => {
   });
 });
 
+describe("a run whose runner keeps dying", () => {
+  it("is taken over three times and then closed as failed", async () => {
+    const pool = await requirePhiTestDatabase();
+    const key = { owner: OWNER, jobId: "crashing", siteId: null };
+    const claim = await claimPhiJobSlot(pool, { ...key, slotAt: new Date("2026-11-09T14:00:00.000Z"), instanceId: "a", leaseMs: 1 });
+    if (claim.outcome !== "claimed") throw new Error("unreachable");
+    const takeOver = async () => {
+      await new Promise((resolve) => setTimeout(resolve, 20));
+      const rows = await takeOverPhiJobRuns(pool, { instanceId: "b", leaseMs: 1 });
+      return rows.find((run) => run.id === claim.run.id);
+    };
+    for (let attempt = 0; attempt < 3; attempt += 1) {
+      expect((await takeOver())?.finishedAt).toBeNull();
+    }
+    const closed = await takeOver();
+    expect(closed?.finishedAt).not.toBeNull();
+    expect(closed?.error).toBe("The run was taken over 3 times and never finished.");
+    expect((closed?.flags ?? 0) & PhiJobRunFlag.Succeeded).toBe(0);
+    expect(await takeOver()).toBeUndefined();
+    const state = (await listPhiJobStates(pool, { owner: OWNER })).find((row) => row.jobId === "crashing");
+    expect(state?.lastError).toBe(closed?.error);
+    expect(state?.lastSuccessAt).toBeNull();
+  });
+});
+
 describe("retention", () => {
   it("drops a short step's old successes after a day and everything after thirty, keeping the state", async () => {
     const pool = await requirePhiTestDatabase();

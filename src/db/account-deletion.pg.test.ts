@@ -265,6 +265,23 @@ describe.skipIf(process.env.PHIS_PG_TEST !== "1")("account deletion", () => {
     expect(result!.eventSiteIds).toEqual([site.id]);
   });
 
+  it("announces no document to an Add-on the Site has disabled", async () => {
+    const ada = await createPhiTestUser(site);
+    const { id: subjectId } = await subjectIdOf(site, ada);
+    const sold = await document(site, { subjectId });
+    const setFlags = (flags: number) => pool.query(`UPDATE phis.site_server_addons SET flags = $3 WHERE site_id = $1 AND addon_id = $2`, [site.id, SELLER, flags]);
+    await setFlags(0);
+    try {
+      expect(await remove(ada, null)).toMatchObject({ documentsDetached: 1 });
+    } finally {
+      await setFlags(1);
+    }
+    const { rows } = await pool.query(
+      `SELECT 1 FROM phis.addon_event_outbox WHERE site_id = $1 AND event = 'billing-document.changed' AND payload->>'documentId' = $2`,
+      [site.id, sold]);
+    expect(rows).toEqual([]);
+  });
+
   it("marks the messages and ticket events of a deleted account, and only those: the system's stay the system's", async () => {
     const ada = await createPhiTestUser(site);
     const bob = await createPhiTestUser(site);

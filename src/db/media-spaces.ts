@@ -422,11 +422,9 @@ export type SiteMediaConfigRecord = {
   flags: number;
   defaultUserQuotaBytes: number | null;
   defaultGroupQuotaBytes: number | null;
-  /** The ceiling a Space-level override may not exceed; `null` is no ceiling. */
-  maxUserQuotaBytes: number | null;
+  /** The ceiling a group's Manager may not exceed; `null` is no ceiling. */
   maxGroupQuotaBytes: number | null;
   defaultAddonQuotaBytes: number | null;
-  maxAddonQuotaBytes: number | null;
   maxObjectBytes: number;
   /**
    * What each delegated Space accepts, derived from the active Modules rather than administered.
@@ -440,9 +438,9 @@ export type SiteMediaConfigRecord = {
 
 function mapSiteMediaConfig(row: {
   site_id: number; flags: number; default_user_quota_bytes: number | string | null;
-  default_group_quota_bytes: number | string | null; max_user_quota_bytes?: number | string | null;
+  default_group_quota_bytes: number | string | null; 
   max_group_quota_bytes?: number | string | null; default_addon_quota_bytes?: number | string | null;
-  max_addon_quota_bytes?: number | string | null; max_object_bytes: number | string;
+  max_object_bytes: number | string;
   user_space_content_kinds?: readonly string[] | null;
   group_space_content_kinds?: readonly string[] | null;
 }): SiteMediaConfigRecord {
@@ -451,10 +449,8 @@ function mapSiteMediaConfig(row: {
     flags: row.flags,
     defaultUserQuotaBytes: asNumber(row.default_user_quota_bytes),
     defaultGroupQuotaBytes: asNumber(row.default_group_quota_bytes),
-    maxUserQuotaBytes: asNumber(row.max_user_quota_bytes ?? null),
     maxGroupQuotaBytes: asNumber(row.max_group_quota_bytes ?? null),
     defaultAddonQuotaBytes: asNumber(row.default_addon_quota_bytes ?? null),
-    maxAddonQuotaBytes: asNumber(row.max_addon_quota_bytes ?? null),
     maxObjectBytes: asNumber(row.max_object_bytes) ?? 0,
     userSpaceContentKinds: row.user_space_content_kinds ?? [],
     groupSpaceContentKinds: row.group_space_content_kinds ?? [],
@@ -462,25 +458,22 @@ function mapSiteMediaConfig(row: {
 }
 
 /**
- * The ceiling that applies to one Space kind. The Site Space has none: it is not delegated capacity.
+ * The ceiling that applies to one Space kind. Only a Group Space has one: its Manager, who is neither
+ * Maintainer nor Admin, may set its quota.
  */
 export function resolveMediaQuotaCeilingBytes(kind: number, config: SiteMediaConfigRecord) {
-  if (kind === PhisMediaSpaceKind.User) return config.maxUserQuotaBytes;
-  if (kind === PhisMediaSpaceKind.Group) return config.maxGroupQuotaBytes;
-  if (kind === PhisMediaSpaceKind.Addon) return config.maxAddonQuotaBytes;
-  return null;
+  return kind === PhisMediaSpaceKind.Group ? config.maxGroupQuotaBytes : null;
 }
 
 const SITE_MEDIA_CONFIG_COLUMNS = `site_id, flags, default_user_quota_bytes, default_group_quota_bytes,
-            max_user_quota_bytes, max_group_quota_bytes,
-            default_addon_quota_bytes, max_addon_quota_bytes, max_object_bytes,
+            max_group_quota_bytes, default_addon_quota_bytes, max_object_bytes,
             user_space_content_kinds, group_space_content_kinds`;
 
 type SiteMediaConfigRow = {
   site_id: number; flags: number; default_user_quota_bytes: number | string | null;
-  default_group_quota_bytes: number | string | null; max_user_quota_bytes: number | string | null;
+  default_group_quota_bytes: number | string | null; 
   max_group_quota_bytes: number | string | null; default_addon_quota_bytes: number | string | null;
-  max_addon_quota_bytes: number | string | null; max_object_bytes: number | string;
+  max_object_bytes: number | string;
   user_space_content_kinds: string[] | null;
   group_space_content_kinds: string[] | null;
 };
@@ -923,10 +916,8 @@ export async function setMediaSpaceQuotaBytes(
 export type SiteMediaConfigUpdate = {
   defaultUserQuotaBytes?: number | null;
   defaultGroupQuotaBytes?: number | null;
-  maxUserQuotaBytes?: number | null;
   maxGroupQuotaBytes?: number | null;
   defaultAddonQuotaBytes?: number | null;
-  maxAddonQuotaBytes?: number | null;
   /** Always positive: the schema does not allow a Site to accept an object of any size. */
   maxObjectBytes?: number;
 };
@@ -950,19 +941,16 @@ export async function updateSiteMediaConfig(
   const { rows } = await getPool().query<SiteMediaConfigRow>(
     `UPDATE phis.site_media_config
      SET default_user_quota_bytes = $2, default_group_quota_bytes = $3,
-         max_user_quota_bytes = $4, max_group_quota_bytes = $5,
-         default_addon_quota_bytes = $6, max_addon_quota_bytes = $7,
-         max_object_bytes = $8, updated_at = NOW()
+         max_group_quota_bytes = $4, default_addon_quota_bytes = $5,
+         max_object_bytes = $6, updated_at = NOW()
      WHERE site_id = $1
      RETURNING ${SITE_MEDIA_CONFIG_COLUMNS}`,
     [
       siteId,
       update.defaultUserQuotaBytes !== undefined ? update.defaultUserQuotaBytes : current.defaultUserQuotaBytes,
       update.defaultGroupQuotaBytes !== undefined ? update.defaultGroupQuotaBytes : current.defaultGroupQuotaBytes,
-      update.maxUserQuotaBytes !== undefined ? update.maxUserQuotaBytes : current.maxUserQuotaBytes,
       update.maxGroupQuotaBytes !== undefined ? update.maxGroupQuotaBytes : current.maxGroupQuotaBytes,
       update.defaultAddonQuotaBytes !== undefined ? update.defaultAddonQuotaBytes : current.defaultAddonQuotaBytes,
-      update.maxAddonQuotaBytes !== undefined ? update.maxAddonQuotaBytes : current.maxAddonQuotaBytes,
       update.maxObjectBytes !== undefined ? update.maxObjectBytes : current.maxObjectBytes,
     ],
   );

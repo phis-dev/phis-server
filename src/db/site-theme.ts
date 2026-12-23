@@ -174,6 +174,8 @@ export async function saveSiteThemeDraftRevision(
     label?: string | null;
     theme: unknown;
     message?: string | null;
+    /** The revision the writer's state came from (see the keyed Draft save). */
+    baseRevisionId?: number | null;
   },
   options?: {
     createdByUserId?: number | null;
@@ -196,6 +198,7 @@ export async function saveSiteThemeDraftRevision(
       key: normalizedKey,
       label: tree.label ?? normalizedKey,
       treeJson: tree,
+      baseRevisionId: input.baseRevisionId,
       /*
        * A Theme carries pictures like any other authored tree: a ground somebody edited was uploaded on
        * the way here and is an Asset of this Site from that moment, and the brand logo names one too.

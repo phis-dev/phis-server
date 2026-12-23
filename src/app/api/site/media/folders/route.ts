@@ -4,8 +4,8 @@ import { createMediaFolder, hasLockedMediaFolder, listMediaFolders } from "@/db/
 import { clearSiteConfigCache } from "@/db/site-config";
 import {
   readRequestedMediaSpaceId,
-  requireMediaManagementSiteContext,
   requireMediaSpaceReadContext,
+  requireMediaSpaceWriteContext,
 } from "@/lib/guards/site-media-api";
 import { resolveAuthorizedMediaSpace } from "@/db/media-spaces";
 import { nextMediaRouteFailure, nextMediaSpaceError, serializeMediaSpace } from "@/lib/media-response";
@@ -15,6 +15,7 @@ import {
   parsePositiveInt,
   parseStrictPositiveInt,
 } from "@/lib/helpers/request";
+import { PhiMediaFolderFlags } from "@phis/contracts/media";
 
 export const dynamic = "force-dynamic";
 
@@ -57,7 +58,19 @@ export async function GET(request: NextRequest) {
 
 export async function POST(request: NextRequest) {
   let siteKey: string | null = null;
-  const { site, session, siteWide, error } = await requireMediaManagementSiteContext(request);
+  // Whoever may write into the named Space may add a Folder to it, with or without a Media role.
+  const { site, session, siteWide, resolution: authorized, error } = await requireMediaSpaceWriteContext(
+    request,
+    async ({ site: ownSite, session: ownSession }) => {
+      const requested = await resolveAuthorizedMediaSpace({
+        siteId: ownSite.id,
+        userId: ownSession.userId,
+        requestedSpaceId: readRequestedMediaSpaceId(request),
+        intent: "write",
+      });
+      return requested.ok ? requested : null;
+    },
+  );
   if (error) {
     return error;
   }
@@ -81,8 +94,14 @@ export async function POST(request: NextRequest) {
     return NextResponse.json({ error: "Invalid parentId value." }, { status: 400 });
   }
 
+  const flags = normalizeFlags(formData.get("flags")) ?? 0;
+  // The lock is set and cleared by Media authority; a write into the Space alone does not reach it.
+  if (authorized && (flags & PhiMediaFolderFlags.Locked) !== 0) {
+    return nextMediaSpaceError("space_forbidden");
+  }
+
   try {
-    const resolution = await resolveAuthorizedMediaSpace({
+    const resolution = authorized ?? await resolveAuthorizedMediaSpace({
       // A write is what brings a Group Space into existence.
       intent: "write",
       siteId: site.id,
@@ -104,7 +123,7 @@ export async function POST(request: NextRequest) {
       parentId,
       name,
       sortOrder: parsePositiveInt(formData.get("sortOrder")?.toString()) ?? 0,
-      flags: normalizeFlags(formData.get("flags")) ?? 0,
+      flags,
     });
 
     clearSiteConfigCache(site.id);

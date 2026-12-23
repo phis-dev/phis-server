@@ -8,6 +8,7 @@ import type {
 } from "@phis/contracts/billing";
 import { phisUuidParam } from "./uuid-param.mts";
 import { escapePhiLike } from "../lib/helpers/sql-like.ts";
+import { phisAddonReadyOnSiteSql } from "../lib/constants/server-addons.ts";
 
 type Db = Pick<PoolClient, "query">;
 
@@ -469,7 +470,7 @@ export async function readPhisBillingSubjectNames(db: Db, siteId: number, subjec
 
 /**
  * Owes `billing-document.changed` to its source Add-on and, where different, its consumer Add-on, among
- * `listeners` (the enabled Add-ons that declare the handler) configured on the Site. No state travels.
+ * `listeners` (the enabled Add-ons that declare the handler) ready on the Site. No state travels.
  */
 export async function enqueuePhisBillingDocumentChanged(db: Db, document: PhisStoredBillingDocument, listeners: readonly string[]) {
   const recipients = [...new Set([document.record.source.addonId, document.record.consumerAddonId])].filter(addonId => listeners.includes(addonId));
@@ -477,7 +478,7 @@ export async function enqueuePhisBillingDocumentChanged(db: Db, document: PhisSt
   await db.query(`INSERT INTO phis.addon_event_outbox (site_id, addon_id, event, subject_kind, payload)
     SELECT $1::smallint, installed.addon_id, 'billing-document.changed', 'billing-document', $3::jsonb
     FROM phis.site_server_addons installed
-    WHERE installed.site_id = $1 AND installed.addon_id = ANY($2::text[]) AND installed.configuration_status = 'ready'
+    WHERE installed.site_id = $1 AND installed.addon_id = ANY($2::text[]) AND ${phisAddonReadyOnSiteSql("installed")}
     ORDER BY installed.addon_id`,
   [document.siteId, recipients, JSON.stringify({ documentId: document.record.id, reference: document.record.reference, version: document.record.version })]);
 }

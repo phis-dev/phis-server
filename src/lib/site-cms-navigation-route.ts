@@ -17,6 +17,7 @@ import {
   requireSiteReviewApiContext,
 } from "@/lib/guards/site-admin-api";
 import {
+  readSiteCmsBaseRevision,
   readSiteCmsPublishRevision,
   readSiteCmsRequestJson,
   readSiteCmsRequestSearchParam,
@@ -99,6 +100,11 @@ export async function handleSiteCmsNavigationWrite(request: NextRequest) {
     );
   }
 
+  const { baseRevisionId, invalid } = readSiteCmsBaseRevision(payload);
+  if (invalid) {
+    return invalid;
+  }
+
   return runSiteCmsKeyedRouteAction(request, context!, ROUTE, "write", { key }, async () => {
     const draft = await saveSiteNavigationDraftRevision(
       context!.site!.id,
@@ -106,7 +112,7 @@ export async function handleSiteCmsNavigationWrite(request: NextRequest) {
         key,
         overlay,
         nextNodeSequence: payload.nextNodeSequence,
-        baseRevisionId: payload.baseRevisionId,
+        baseRevisionId,
       },
       {
         createdByUserId: context!.session?.userId ?? null,

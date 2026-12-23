@@ -252,10 +252,10 @@ Site administration, CMS, media and support API. A Site's `/api/site` proxy forw
 | GET | [`/api/site/media/{id}/variants/{variantKey}`](../src/app/api/site/media/[id]/variants/[variantKey]/route.ts) | Asset delivery policy (public Assets need no session) |  |
 | HEAD | [`/api/site/media/{id}/variants/{variantKey}`](../src/app/api/site/media/[id]/variants/[variantKey]/route.ts) | Asset delivery policy (public Assets need no session) |  |
 | GET | [`/api/site/media/folders`](../src/app/api/site/media/folders/route.ts) | session (requireMediaSpaceReadContext) |  |
-| POST | [`/api/site/media/folders`](../src/app/api/site/media/folders/route.ts) | session (requireMediaManagementSiteContext) |  |
+| POST | [`/api/site/media/folders`](../src/app/api/site/media/folders/route.ts) | session (requireMediaSpaceWriteContext) |  |
 | GET | [`/api/site/media/folders/{id}`](../src/app/api/site/media/folders/[id]/route.ts) | session (requireMediaSpaceReadContext) |  |
-| PATCH | [`/api/site/media/folders/{id}`](../src/app/api/site/media/folders/[id]/route.ts) | session (requireMediaManagementSiteContext) |  |
-| DELETE | [`/api/site/media/folders/{id}`](../src/app/api/site/media/folders/[id]/route.ts) | session (requireMediaManagementSiteContext) |  |
+| PATCH | [`/api/site/media/folders/{id}`](../src/app/api/site/media/folders/[id]/route.ts) | session (requireMediaFolderWriteContext) |  |
+| DELETE | [`/api/site/media/folders/{id}`](../src/app/api/site/media/folders/[id]/route.ts) | session (requireMediaFolderWriteContext) |  |
 | GET | [`/api/site/media/sources`](../src/app/api/site/media/sources/route.ts) | session (requireMediaManagementSiteContext) | The media sources this Site is offered right now (design/MEDIA_SOURCES.md, section 4). |
 | POST | [`/api/site/media/sources/import`](../src/app/api/site/media/sources/import/route.ts) | session (requireMediaSpaceWriteContext) | Takes one item of a media source into the Site Space: `{ source, itemId, folderId? }`. |
 | GET | [`/api/site/media/sources/items`](../src/app/api/site/media/sources/items/route.ts) | session (requireMediaManagementSiteContext) | One page of one media source: `?source=&q=&kind=&cursor=&limit=&locale=`. |
@@ -422,7 +422,7 @@ Versioned API a Site calls server-to-server with its token (`x-phis-token`), and
 | POST | [`/api/v1/forms/contact`](../src/app/api/v1/forms/contact/route.ts) | Site key |  |
 | GET | [`/api/v1/forms/guard`](../src/app/api/v1/forms/guard/route.ts) | Site key |  |
 | POST | [`/api/v1/forms/media-folder`](../src/app/api/v1/forms/media-folder/route.ts) | session (requireSiteMediaApiContext) |  |
-| POST | [`/api/v1/forms/media-metadata`](../src/app/api/v1/forms/media-metadata/route.ts) | session (requireSiteMediaApiContext) |  |
+| POST | [`/api/v1/forms/media-metadata`](../src/app/api/v1/forms/media-metadata/route.ts) | session (requireMediaAssetContext) |  |
 | POST | [`/api/v1/forms/register`](../src/app/api/v1/forms/register/route.ts) | Site key |  |
 | POST | [`/api/v1/forms/register/confirm`](../src/app/api/v1/forms/register/confirm/route.ts) | Site key |  |
 | GET | [`/api/v1/forms/register/confirm-preview`](../src/app/api/v1/forms/register/confirm-preview/route.ts) | Site key |  |

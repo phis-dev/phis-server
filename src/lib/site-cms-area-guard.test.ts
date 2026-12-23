@@ -3,6 +3,8 @@ import { describe, expect, it, vi } from "vitest";
 const discard = vi.hoisted(() => vi.fn());
 const publish = vi.hoisted(() => vi.fn());
 const saveArea = vi.hoisted(() => vi.fn());
+const draftHead = vi.hoisted(() => vi.fn());
+const draftTree = vi.hoisted(() => vi.fn());
 
 vi.mock("server-only", () => ({}));
 vi.mock("@/db/site-pages", async (importOriginal) => ({
@@ -10,6 +12,8 @@ vi.mock("@/db/site-pages", async (importOriginal) => ({
   deleteSitePageDraftRevision: discard,
   publishSitePageRevision: publish,
   saveSiteAreaDraftRevision: saveArea,
+  getSiteCurrentPageDraftHead: draftHead,
+  getSiteCurrentPageDraft: draftTree,
 }));
 vi.mock("@/lib/cms/write-validation", async (importOriginal) => ({
   ...(await importOriginal<typeof import("@/lib/cms/write-validation")>()),
@@ -19,15 +23,23 @@ vi.mock("@/lib/guards/site-admin-api", async (importOriginal) => ({
   ...(await importOriginal<typeof import("@/lib/guards/site-admin-api")>()),
   requireSiteBuilderApiContext: async () => ({ context: { site: { id: 1, key: "site" } }, error: null }),
   requireSitePublisherApiContext: async () => ({ context: { site: { id: 1, key: "site" } }, error: null }),
+  requireSiteReviewApiContext: async () => ({ context: { site: { id: 1, key: "site" } }, error: null }),
 }));
 
 import { NextRequest } from "next/server";
 
 import { SitePagePathChangeError } from "@/db/site-pages";
-import { SiteContentPrivateAssetError } from "@/db/site-widget-content";
+import { SiteCmsDeadReferenceError } from "@/db/site-cms-references";
+import { SiteContentPrivateAssetError, SiteWidgetContentMissingError } from "@/db/site-widget-content";
 
-import { handleSiteCmsNavigationPublish } from "./site-cms-navigation-route";
-import { handleSiteCmsAreaWrite, handleSiteCmsPageDelete, handleSiteCmsPagePublish } from "./site-cms-write-route";
+import { handleSiteCmsNavigationPublish, handleSiteCmsNavigationWrite } from "./site-cms-navigation-route";
+import { handleSiteCmsThemeWrite } from "./site-cms-theme-route";
+import {
+  handleSiteCmsAreaWrite,
+  handleSiteCmsPageDelete,
+  handleSiteCmsPageDraftRead,
+  handleSiteCmsPagePublish,
+} from "./site-cms-write-route";
 
 describe("a Page route refuses an Area it does not know", () => {
   it("instead of discarding the Public draft of that path", async () => {
@@ -105,5 +117,71 @@ describe("a Navigation publish with a revisionId it cannot read", () => {
     );
 
     expect(response.status).toBe(400);
+  });
+});
+
+describe("a write the writer can put right", () => {
+  const write = () => handleSiteCmsAreaWrite(
+    new NextRequest("http://localhost/api/site/cms/area", { method: "POST", body: "{}" }),
+  );
+
+  it("answers a reference to something gone with 409 and its code", async () => {
+    saveArea.mockRejectedValue(new SiteCmsDeadReferenceError("CMS Page reference #3 does not exist in this Site."));
+    const response = await write();
+
+    expect(response.status).toBe(409);
+    expect(await response.json()).toMatchObject({ code: "cms_reference_missing" });
+  });
+
+  it("answers a Widget without its content with 400, naming the field", async () => {
+    saveArea.mockRejectedValue(new SiteWidgetContentMissingError("config.text", "Widget 1 requires a non-empty config.text."));
+    const response = await write();
+
+    expect(response.status).toBe(400);
+    expect(await response.json()).toMatchObject({ code: "cms_widget_content_missing", field: "config.text" });
+  });
+});
+
+describe("a Page publish", () => {
+  it("answers the revision only", async () => {
+    publish.mockResolvedValue({ revisionId: 5, moved: null });
+    const response = await handleSiteCmsPagePublish(
+      new NextRequest("http://localhost/api/site/cms/page/publish?area=public&path=/x", { method: "POST" }),
+    );
+
+    expect(await response.json()).toEqual({ revisionId: 5 });
+  });
+});
+
+describe("a draft read", () => {
+  const read = (fields: string) => handleSiteCmsPageDraftRead(
+    new NextRequest(`http://localhost/api/site/cms/page/draft?area=public&path=/x${fields}`),
+  );
+
+  it("answers the head alone for fields=head, without resolving the tree", async () => {
+    const head = { revisionId: 5, version: 2, nextNodeSequence: 9, sourcePreset: null };
+    draftHead.mockResolvedValue(head);
+    const response = await read("&fields=head");
+
+    expect(await response.json()).toEqual(head);
+    expect(draftTree).not.toHaveBeenCalled();
+  });
+
+  it("refuses another value of fields", async () => {
+    expect((await read("&fields=tree")).status).toBe(400);
+  });
+});
+
+describe("a Navigation or Theme save that states no base revision", () => {
+  it.each([
+    ["navigation", handleSiteCmsNavigationWrite, { key: "public:header", overlay: {}, nextNodeSequence: 1 }],
+    ["theme", handleSiteCmsThemeWrite, { key: "default", theme: {} }],
+  ])("is refused (%s)", async (noun, handle, body) => {
+    const response = await handle(
+      new NextRequest(`http://localhost/api/site/cms/${noun}`, { method: "POST", body: JSON.stringify(body) }),
+    );
+
+    expect(response.status).toBe(400);
+    expect(await response.json()).toMatchObject({ error: "baseRevisionId must be a revision id or null." });
   });
 });

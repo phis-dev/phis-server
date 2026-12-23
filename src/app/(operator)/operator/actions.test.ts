@@ -1,6 +1,8 @@
 import { beforeEach, describe, expect, it, vi } from "vitest";
 
-const mocks = vi.hoisted(() => ({ merged: vi.fn(), runtime: vi.fn(), write: vi.fn() }));
+const mocks = vi.hoisted(() => ({
+  merged: vi.fn(), runtime: vi.fn(), write: vi.fn(), deleteSite: vi.fn(), redirect: vi.fn(),
+}));
 
 vi.mock("@/lib/config-files", () => ({
   getPhiRuntimeConfigPath: () => "/nowhere/phis-runtime.json",
@@ -11,12 +13,12 @@ vi.mock("@/lib/config-files", () => ({
 vi.mock("@/lib/config", () => ({ isBootstrapEnabled: () => false, resetPhisConfigCache: vi.fn() }));
 vi.mock("@/lib/operator-auth", () => ({ getOperatorSession: async () => ({ user: "operator" }) }));
 vi.mock("next/cache", () => ({ revalidatePath: vi.fn() }));
-vi.mock("next/navigation", () => ({ redirect: vi.fn() }));
-vi.mock("@/db/sites", () => ({ createSite: vi.fn(), deleteSite: vi.fn(), listSites: vi.fn(), updateSiteSettings: vi.fn() }));
+vi.mock("next/navigation", () => ({ redirect: mocks.redirect }));
+vi.mock("@/db/sites", () => ({ createSite: vi.fn(), deleteSite: mocks.deleteSite, listSites: vi.fn(), updateSiteSettings: vi.fn() }));
 vi.mock("@/db/translations", () => ({ deleteSiteTranslatedVariantsForLocale: vi.fn() }));
 vi.mock("@/lib/addons/services", () => ({ listPhisServiceProviders: () => [] }));
 
-import { closeOperatorTranslationWriteWindow, openOperatorTranslationWriteWindow } from "./actions";
+import { closeOperatorTranslationWriteWindow, deleteOperatorSite, openOperatorTranslationWriteWindow } from "./actions";
 
 /** What only the merged configuration holds: a default and a value of phis-config.json. */
 const merged = { api: { publicToken: "static" }, translation: { mode: "none", allowPublicWrites: true } };
@@ -39,5 +41,26 @@ describe("the translation write window", () => {
       database: { uri: "postgres://x" },
       translation: { allowPublicWritesUntil: "" },
     });
+  });
+});
+
+describe("removing a Site", () => {
+  const remove = async () => {
+    const form = new FormData();
+    form.set("siteId", "4");
+    await deleteOperatorSite(form);
+    return new URL(mocks.redirect.mock.lastCall![0], "http://operator.test").searchParams;
+  };
+
+  it("says which billing document files stay in storage", async () => {
+    mocks.deleteSite.mockResolvedValue({ billingDocuments: 2 });
+    const answer = await remove();
+    expect(mocks.deleteSite).toHaveBeenCalledWith(4);
+    expect(answer.get("siteNotice")).toContain("2  billing document files");
+  });
+
+  it("says nothing where nothing stays", async () => {
+    mocks.deleteSite.mockResolvedValue({ billingDocuments: 0 });
+    expect((await remove()).get("siteNotice")).toBeNull();
   });
 });

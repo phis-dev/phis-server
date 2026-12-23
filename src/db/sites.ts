@@ -14,7 +14,14 @@ import {
 } from "@/db/site-cache-signal";
 import { getMediaAssetsByIds } from "@/db/media";
 import { getConfiguredTranslationSupportedLocalesSync } from "@/lib/translation-locale-options";
-import { deletePhiSiteCdnFileRequirements, insertPhiSite, writePhiSiteLocalesWithDb } from "@/db/cli-sites.mts";
+import {
+  countPhisSiteStoredObjects,
+  formatPhisSiteKeptObjects,
+  formatPhisSiteStoredObjectCounts,
+  hasPhisSiteStoredObjects,
+  readPhisSiteStoredObjects,
+} from "@/db/cli-site-objects.mts";
+import { deletePhiSiteRowsAheadOfCascade, insertPhiSite, writePhiSiteLocalesWithDb } from "@/db/cli-sites.mts";
 import { normalizePhiEmail, normalizePhiSiteKey } from "@/lib/helpers/normalize";
 import { phiPrepared } from "@/lib/db-prepared";
 import { buildMailHost, normalizeHostname } from "@/lib/mail-host.mts";
@@ -579,14 +586,27 @@ export async function deleteSite(siteIdInput: number) {
     throw new Error("Site not found.");
   }
 
+  // The same guard `phis site del` has; removing the objects themselves is that command's `--force`.
+  const stored = await readPhisSiteStoredObjects(pool, siteId);
+  const counts = countPhisSiteStoredObjects(stored);
+  const kept = { billingDocuments: stored.billingDocuments };
+  if (hasPhisSiteStoredObjects(counts)) {
+    throw new Error(
+      `Site ${site.key} was not deleted; it has stored objects that would stay behind: `
+      + `${[...formatPhisSiteStoredObjectCounts(counts), ...formatPhisSiteKeptObjects(kept)].join(", ")}. `
+      + `Delete it with: phis site del --key ${site.key} --force`,
+    );
+  }
+
   await withTransaction(async (client) => {
-    await deletePhiSiteCdnFileRequirements(client, { siteId });
+    await deletePhiSiteRowsAheadOfCascade(client, { siteId });
     await client.query(`DELETE FROM phis.sites WHERE id = $1`, [siteId]);
   });
 
   siteByKeyCache.delete(site.key);
   siteIdentityCache.delete(siteId);
   clearSiteConfigCache(siteId);
+  return kept;
 }
 
 function mapSiteRuntimeConfigRow(

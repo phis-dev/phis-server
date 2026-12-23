@@ -529,6 +529,11 @@ export async function saveSiteKeyedDraftRevisionWithDb<TTable extends SiteKeyedR
     ) => Promise<SiteKeyedDraftSummary> | SiteKeyedDraftSummary;
     /** Required by a sequenced table, as for `insertSiteRevisionWithDb`. */
     nextNodeSequence?: number;
+    /**
+     * The revision the writer's state came from, `null` where nothing was stored. Another one standing now
+     * refuses the save. Absent only where no editor's state is involved (a Site transfer).
+     */
+    baseRevisionId?: number | null;
   },
 ) {
   const scope = await upsertSiteKeyedScopeWithDb(db, table, siteId, {
@@ -536,6 +541,12 @@ export async function saveSiteKeyedDraftRevisionWithDb<TTable extends SiteKeyedR
     label: input.label,
   });
   const sourceRevisionId = scope.workingDraftRevisionId ?? scope.publishedRevisionId ?? null;
+  // The upsert holds the scope row, so a concurrent save has committed or waits behind this one.
+  if (input.baseRevisionId !== undefined && input.baseRevisionId !== sourceRevisionId) {
+    throw new SiteCmsDraftConflictError(
+      `The ${table.label.toLowerCase()} changed since it was loaded. Reload the page and apply your change again.`,
+    );
+  }
   const sourceRevision = sourceRevisionId == null
     ? null
     : await getSiteRevisionByIdWithDb(db, table, sourceRevisionId);

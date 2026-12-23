@@ -1,8 +1,9 @@
 import "server-only";
 
-import { NextResponse } from "next/server";
+import { after, NextResponse } from "next/server";
 
 import { readPhiClientIp } from "@/lib/helpers/request";
+import { logRuntimeEvent } from "@/lib/log";
 import { checkRateLimit } from "@/lib/rate-limit";
 
 /**
@@ -38,13 +39,45 @@ export const SECOND_FACTOR_ATTEMPTS_PER_HOUR = 30;
  * The second-factor challenge. Counted per account, because whoever has the password gets a fresh
  * session with every sign-in; a minute's window alone still adds up to thousands of codes a day, so an
  * hour's window stands beside it.
+ *
+ * Recovery codes are counted apart, so that whoever fills the budget of the other factors does not lock
+ * the account holder out as well. An account at its hourly limit is told by mail, once an hour.
  */
 export async function checkSecondFactorAttemptLimit(
   session: { id: string; siteId: number; userId: number },
+  methodKey: "totp" | "passkey" | "recovery-code",
 ) {
-  const account = `verify:${session.siteId}:${session.userId}`;
-  const retryAfter = await checkAuthAttemptLimit([account, `verify:${session.id}`]);
-  return retryAfter ?? checkRateLimit(`auth-attempt:hour:${account}`, SECOND_FACTOR_ATTEMPTS_PER_HOUR, 3_600_000);
+  const budget = methodKey === "recovery-code" ? "verify-recovery" : "verify";
+  const account = `${budget}:${session.siteId}:${session.userId}`;
+  const retryAfter = await checkAuthAttemptLimit([account, `${budget}:${session.id}`]);
+  if (retryAfter !== null) {
+    return retryAfter;
+  }
+  const hourly = await checkRateLimit(`auth-attempt:hour:${account}`, SECOND_FACTOR_ATTEMPTS_PER_HOUR, 3_600_000);
+  if (hourly !== null) {
+    await noticeSecondFactorLimit(session);
+  }
+  return hourly;
+}
+
+async function noticeSecondFactorLimit({ siteId, userId }: { siteId: number; userId: number }) {
+  if (await checkRateLimit(`second-factor-limit-mail:${siteId}:${userId}`, 1, 3_600_000) !== null) {
+    return;
+  }
+  // After the answer: the refusal does not wait for a mail server.
+  after(async () => {
+    try {
+      const { notifyPhiPerson } = await import("@/lib/notifications/enqueue");
+      await notifyPhiPerson({ siteId, occasion: "second_factor_limit", recipient: { userId } });
+    } catch (error) {
+      logRuntimeEvent("error", "auth.second_factor.limit_notice_failed", {
+        message: "The second-factor limit notice could not be queued.",
+        userId,
+        meta: { siteId },
+        error,
+      });
+    }
+  });
 }
 
 export function tooManyAttemptsResponse(retryAfter: number) {

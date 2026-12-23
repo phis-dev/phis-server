@@ -1,6 +1,6 @@
 import type { Pool, PoolClient } from "pg";
 
-import { PhiJobRunFlag, PhiJobStateFlag } from "../lib/constants/jobs.ts";
+import { PHI_JOB_MAX_TAKEOVERS, PhiJobRunFlag, PhiJobStateFlag } from "../lib/constants/jobs.ts";
 
 type Queryable = Pick<Pool | PoolClient, "query">;
 
@@ -230,6 +230,10 @@ export async function finishPhiJobRun(
  * instance under a fresh lease in the same statement that selects it, so two instances taking over at
  * once divide the rows rather than both getting them.
  *
+ * A run that was taken over `PHI_JOB_MAX_TAKEOVERS` times already is closed as failed instead, in the
+ * same statement, with the failure written to the job's state. It comes back finished (`finishedAt`
+ * set) and is not to be run.
+ *
  * `runningIds` are the runs the caller is executing itself: after a stall longer than the lease its own
  * rows look dead, and taking one over would start the job a second time beside itself.
  */
@@ -238,19 +242,48 @@ export async function takeOverPhiJobRuns(
   input: { instanceId: string; leaseMs: number; limit?: number; runningIds?: readonly string[] },
 ): Promise<PhiJobRunRecord[]> {
   const { rows } = await db.query<RunRow>(
-    `UPDATE phis.job_runs
-     SET instance_id = $1,
-         locked_until = NOW() + ($2::int * INTERVAL '1 millisecond'),
-         flags = flags | $3::int
-     WHERE id IN (
-       SELECT id FROM phis.job_runs
+    `WITH due AS (
+       SELECT id, takeovers FROM phis.job_runs
        WHERE finished_at IS NULL AND locked_until < NOW() AND NOT (id = ANY($5::bigint[]))
        ORDER BY locked_until ASC
        LIMIT $4::int
        FOR UPDATE SKIP LOCKED
+     ),
+     taken AS (
+       UPDATE phis.job_runs
+       SET instance_id = $1,
+           locked_until = NOW() + ($2::int * INTERVAL '1 millisecond'),
+           flags = flags | $3::int,
+           takeovers = takeovers + 1
+       WHERE id IN (SELECT id FROM due WHERE takeovers < $6::int)
+       RETURNING ${RUN_COLUMNS}
+     ),
+     closed AS (
+       UPDATE phis.job_runs
+       SET finished_at = NOW(), error = $7
+       WHERE id IN (SELECT id FROM due WHERE takeovers >= $6::int)
+       RETURNING ${RUN_COLUMNS}
+     ),
+     state AS (
+       INSERT INTO phis.job_states (owner, job_id, site_id, last_slot_at, last_error, updated_at)
+       SELECT owner, job_id, site_id, slot_at, error, NOW() FROM closed
+       ON CONFLICT (owner, job_id, COALESCE(site_id, 0)) DO UPDATE
+       SET last_slot_at = EXCLUDED.last_slot_at,
+           last_error = EXCLUDED.last_error,
+           updated_at = NOW()
      )
-     RETURNING ${RUN_COLUMNS}`,
-    [input.instanceId, input.leaseMs, PhiJobRunFlag.TakenOver, Math.max(1, Math.min(input.limit ?? 20, 200)), input.runningIds ?? []],
+     SELECT ${RUN_COLUMNS} FROM taken
+     UNION ALL
+     SELECT ${RUN_COLUMNS} FROM closed`,
+    [
+      input.instanceId,
+      input.leaseMs,
+      PhiJobRunFlag.TakenOver,
+      Math.max(1, Math.min(input.limit ?? 20, 200)),
+      input.runningIds ?? [],
+      PHI_JOB_MAX_TAKEOVERS,
+      `The run was taken over ${PHI_JOB_MAX_TAKEOVERS} times and never finished.`,
+    ],
   );
   return rows.map(mapRun);
 }

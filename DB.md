@@ -468,10 +468,8 @@ Contract:
 - `site_id SMALLINT PRIMARY KEY REFERENCES phis.sites(id) ON DELETE CASCADE`
 - `default_user_quota_bytes BIGINT NULL`
 - `default_group_quota_bytes BIGINT NULL`
-- `max_user_quota_bytes BIGINT NULL`
 - `max_group_quota_bytes BIGINT NULL`
 - `default_addon_quota_bytes BIGINT NULL`
-- `max_addon_quota_bytes BIGINT NULL`
 - `flags INT NOT NULL DEFAULT 0`
 - `max_object_bytes BIGINT NOT NULL DEFAULT 134217728`
 - `user_space_content_kinds VARCHAR(32)[] NOT NULL DEFAULT ARRAY[]::VARCHAR(32)[]`
@@ -486,7 +484,7 @@ Contract:
 - `flags`, `user_space_content_kinds`, and `group_space_content_kinds` are materialized, not administered. `materializeSiteMediaAvailabilityWithDb` (`src/db/media-spaces.ts`) recomputes them when an Area is published, from `tree_json #> '{preset,config,modules,mediaSpaces}'` of every published Area revision of the Site. A `user` or `group` entry in that object makes the kind available; its `kinds` array contributes content kinds. The result is the union across Areas, deduplicated and sorted. Neither the administration route nor the installation configuration writes these columns. See [GROUPS_AND_STORAGE.md](./GROUPS_AND_STORAGE.md) section 7.
 - `user_space_content_kinds` and `group_space_content_kinds` list the `PhiMediaKind` values a User or Group Space accepts; upload init refuses any other kind with `415 content_type_not_allowed`. An empty list accepts nothing. The Site Space and Add-on Spaces are not restricted by these columns.
 - `default_user_quota_bytes`, `default_group_quota_bytes`, and `default_addon_quota_bytes` are inherited live by every Space of that kind whose own `quota_bytes` is `NULL`, so changing a default moves all non-overridden Spaces. A Space-level `0` is an explicit revocation, and lowering a limit below current usage blocks new reservations without deleting or hiding an Asset.
-- `max_user_quota_bytes`, `max_group_quota_bytes`, and `max_addon_quota_bytes` are the ceilings a Space-level override may not exceed; `NULL` is no ceiling.
+- `max_group_quota_bytes` is the ceiling of a Group Space's override set by its Manager; a Maintainer or Admin is not bound by it, and `NULL` is no ceiling.
 - `max_object_bytes` is the largest single object a Site accepts, in Media and in an Add-on's `storage:v1` store alike. The default is 128 MiB: what a conversation carries -- a log, a recording of a fault, an archive of both -- rather than what a transport imposes, since the proxied path carries 2 GB and a single S3 PUT 5 GB. It is not a per-path limit and does not know which Storage Profile will serve the object; `uploads/init` checks it before it resolves the Space. Nothing reads it from configuration, so it is the one column here a Site starts with rather than inherits.
 - The row is materialized once, seeding `default_user_quota_bytes` and `default_group_quota_bytes` from `media.defaults.userQuotaBytes` and `media.defaults.groupQuotaBytes` in `config/phis-config.json`. After that the row is authoritative and there is no request-time fallback to configuration, so raising an installation default never widens an existing Site.
 - `allowed_storage_profile_ids` is not evaluated by any read path.
@@ -532,9 +530,9 @@ Contract:
   - `public` is unauthenticated and immutably cacheable
   - `authenticated` requires any valid Site session
   - `user` requires the requesting session to own the User Space
-  - `group` requires effective membership in the owning group of a Group Space
+  - `group` requires effective membership in the owning group of a Group Space, or Maintainer or Admin
   - `internal` requires the internal API token and is never browser-reachable
-- `delivery_revision` invalidates previously granted delivery. A request carrying the current revision receives an immutable cache header; any other revision receives `max-age=0, must-revalidate`. Non-public policies are always `private, no-store`.
+- `delivery_revision` invalidates previously granted delivery. A request carrying the current revision receives an immutable cache header; any other revision receives `max-age=0, must-revalidate`. Non-public policies are always `private, no-store`. Content, variant and subset delivery answer `304` to an `If-None-Match` naming the current ETag, before the object is read.
 - `presentation_flags` carries non-security display properties only, per `PhiMediaAssetFlags`: `1 << 0` background, `1 << 3` featured, `1 << 4` locked, `1 << 5` mask. It never influences delivery or authorization. Bits `1` and `2` are free; they carried `archived` and `restricted` before lifecycle and delivery became columns of their own.
 - A flag names what an Asset is offered for, never where it came from. Provenance lives in `meta.source` (`preset` for an Asset a Preset installed, `iconify` for a mask fetched from the icon catalogue, absent for an ordinary upload), because the list filter is an OR over the bit field (`presentation_flags & mask <> 0`) and could not ask for a purpose and an origin at once.
 - Image variants inherit the lifecycle and delivery policy of their original; `variant_key` selects the rendition shape and `variant_version` is only the technical cache-buster.
@@ -1321,6 +1319,17 @@ Contract:
   Module selections (rows with the flag, marked against the Module pointers). Every row names its `kind`.
   Restore and delete take the same `kind` and refuse a row of the other half as not found; a restored
   Modules revision becomes the Module draft, a restored structure revision the structure draft.
+- The history is read in pages, newest first: `limit` (default 50, at most 200) and `before`, a revision id
+  below which the page starts.
+- A Navigation or Theme save states `baseRevisionId`, the revision its state came from (`null` where nothing
+  was stored), and is refused with `409` when the Working Draft, else the published revision, is another.
+- A save or publish that names a picture or Page the Site no longer has answers `409` with
+  `code: "cms_reference_missing"`; a Widget whose content the save cannot store answers `400` with
+  `code: "cms_widget_content_missing"` and `field` (a Widget that never had content and states no value saves).
+- The Page and Area saves answer `contentVersions` beside the draft state: the content version each bound
+  Widget's next save builds on (CONTENT.md, Concurrent writers).
+- The Page and Area draft reads answer only `revisionId`, `version`, `nextNodeSequence` and `sourcePreset`
+  for `fields=head`; the Page and Area publish routes answer `revisionId` alone.
 - Saving or publishing Modules never creates, changes or freezes a structure revision: an Area that never
   stored a structure keeps resolving to its code-owned shell however often its Modules are published.
 - The pointers carry no foreign key, like every other scope pointer: a revision row belongs to its scope
@@ -3409,6 +3418,7 @@ Thread contract:
 - `locked_until TIMESTAMPTZ NOT NULL`
 - `finished_at TIMESTAMPTZ NULL`
 - `flags INT NOT NULL DEFAULT 0`
+- `takeovers SMALLINT NOT NULL DEFAULT 0`
 - `error TEXT NULL`
 - unique index `job_runs_slot_unique` on `(owner, job_id, COALESCE(site_id, 0), slot_at)`
 - partial index `(locked_until) WHERE finished_at IS NULL`; partial index `(finished_at) WHERE finished_at IS NOT NULL`
@@ -3422,7 +3432,9 @@ Contract (SERVER_ADDONS.md, Jobs; `src/db/job-runs.mts`, `src/lib/jobs/scheduler
 - `locked_until` is the runner's lease, renewed every 30 seconds while the job runs. A row unfinished
   past its lease belonged to an instance that died mid-run; the next tick of any instance takes it over
   (`flags & 2`) under a fresh lease and runs the job again, which is why a job must be repeatable. An
-  instance never takes over a run it is executing itself.
+  instance never takes over a run it is executing itself. `takeovers` counts these; a run taken over
+  three times that loses its lease again is closed as failed (`finished_at` and `error` set, the job's
+  state updated), so a job that kills its process is not started for ever.
 - A moment whose predecessor's run still holds a live lease is inserted finished with `flags & 4`
   (skipped) and an `error` saying so: a slow job never runs beside itself, and the ledger shows the
   moment it missed.

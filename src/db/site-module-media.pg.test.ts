@@ -18,6 +18,7 @@ vi.mock("@/lib/site-module-desired-state.mts", () => ({ readSiteModuleDesiredSta
 vi.mock("@/lib/guards/site-media-api", () => ({
   requireMediaAssetContext: async () => ({ site: desired.site, session: { userId: null }, error: null }),
   requireMediaManagementSiteContext: async () => ({ site: desired.site, session: { userId: null }, siteWide: true, error: null }),
+  requireMediaSpaceWriteContext: async () => ({ site: desired.site, session: { userId: null }, siteWide: true, error: null }),
   readRequestedMediaSpaceId: () => null,
 }));
 

@@ -83,7 +83,7 @@ describe("billing:v1 documents and number series", () => {
     for (const addon of [ISSUER, SELLER, OTHER, PROVIDER]) {
       await pool.query(`INSERT INTO phis.server_addons (addon_id, package_name, package_version, server_abi, manifest_digest, release_build_id)
         VALUES ($1, $1, '0.1.0', '^1', repeat('0', 64), 'pgtest') ON CONFLICT (addon_id) DO NOTHING`, [addon]);
-      await pool.query(`INSERT INTO phis.site_server_addons (site_id, addon_id, configuration_status) VALUES ($1, $2, 'ready')`, [site.id, addon]);
+      await pool.query(`INSERT INTO phis.site_server_addons (site_id, addon_id, flags, configuration_status) VALUES ($1, $2, 1, 'ready')`, [site.id, addon]);
     }
     await allowPhisBillingSource(pool, site.id, ISSUER, ALL_KINDS);
     owner = await createPhiTestUser(site); stranger = await createPhiTestUser(site); leaving = await createPhiTestUser(site);
@@ -569,6 +569,21 @@ describe("billing:v1 documents and number series", () => {
       expect(rows.map(row => row.addon_id)).toEqual([ISSUER, SELLER]);
       expect(rows[0]).toMatchObject({ subject_kind: "billing-document", payload: { documentId: document.id, reference: "S-EVENT", version: 1 } });
     });
+
+    it("owes it nothing to an Add-on the Site has disabled", async () => {
+      const pool = await requirePhiTestDatabase();
+      const setFlags = (flags: number) => pool.query("UPDATE phis.site_server_addons SET flags = $3 WHERE site_id = $1 AND addon_id = $2", [site.id, SELLER, flags]);
+      await setFlags(0);
+      try {
+        const document = await issue({ kind: "confirmation", series: undefined, file: "none", reference: "S-EVENT-OFF" });
+        const { rows } = await pool.query<{ addon_id: string }>(
+          "SELECT addon_id FROM phis.addon_event_outbox WHERE site_id = $1 AND event = 'billing-document.changed' AND payload->>'documentId' = $2",
+          [site.id, document.id]);
+        expect(rows.map(row => row.addon_id)).toEqual([ISSUER]);
+      } finally {
+        await setFlags(1);
+      }
+    });
   });
 
   describe("detaching and retention", () => {
@@ -620,7 +635,7 @@ describe("billing:v1 documents and number series", () => {
     it("removes a Site's documents with it, credit notes and the invoices they correct alike", async () => {
       const pool = await requirePhiTestDatabase();
       const purged = await createPhiTestSite("billing-purge");
-      await pool.query(`INSERT INTO phis.site_server_addons (site_id, addon_id, configuration_status) VALUES ($1, $2, 'ready')`, [purged.id, ISSUER]);
+      await pool.query(`INSERT INTO phis.site_server_addons (site_id, addon_id, flags, configuration_status) VALUES ($1, $2, 1, 'ready')`, [purged.id, ISSUER]);
       await allowPhisBillingSource(pool, purged.id, ISSUER, ALL_KINDS);
       await createPhisBillingSeries(purged.id, { key: "invoice", label: "Invoices", template: "P-{x}", reset: "none", kinds: ["invoice", "credit-note"], sources: [ISSUER] }, [ISSUER]);
       const actor: PhisBillingActor = { siteId: purged.id, addonId: ISSUER, actorUserId: null, billingStaff: async () => false, listeners };

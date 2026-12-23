@@ -219,8 +219,9 @@ export async function requireMediaSpaceReadContext(request: NextRequest): Promis
 }
 
 /**
- * Whether Site Media authority alone reaches an existing Asset of this Space. A User Space is private
- * to its owner and an Add-on Space is the Add-on's; only Maintainer and Admin pass into either.
+ * Whether Site Media authority alone reaches an existing Asset of a Space that is not a group's. A User
+ * Space is private to its owner and an Add-on Space is the Add-on's; only Maintainer and Admin pass
+ * into either.
  */
 function isWithinMediaAuthority(
   space: MediaSpaceRecord | null,
@@ -276,7 +277,10 @@ export type MediaAssetIntent = "read" | "update" | "delete";
  * starts being the new owner's -- which is the whole reason the two columns are separate.
  *
  * A null owner belongs to nobody: it is what a deleted account leaves behind, and no level reaches it
- * through ownership. Site Media authority still does, as it does everywhere here.
+ * through ownership.
+ *
+ * Site Media authority does not replace a level in a group's Space: its holder is read against the same
+ * row as any member. Only Maintainer and Admin pass without one.
  */
 export async function requireMediaAssetContext(
   request: NextRequest,
@@ -294,7 +298,18 @@ export async function requireMediaAssetContext(
       return media;
     }
     const heldSpace = await getMediaSpaceById(media.site.id, held.spaceId);
-    return isWithinMediaAuthority(heldSpace, media.session?.userId)
+    const within = heldSpace?.kind === PhisMediaSpaceKind.Group
+      // A Group Space is its group's, and its ladder says what a member may do there.
+      ? media.session != null && await isGroupAssetActionAllowed({
+        siteId: media.site.id,
+        groupId: heldSpace.groupId,
+        actorId: media.session.userId,
+        ownerUserId: held.ownerUserId,
+        intent,
+        actorClaims: resolution.context?.siteRole?.groupClaims,
+      })
+      : isWithinMediaAuthority(heldSpace, media.session?.userId);
+    return within
       ? media
       : { site: null, session: null, siteWide: false, error: nextMediaSpaceError("space_forbidden") };
   }

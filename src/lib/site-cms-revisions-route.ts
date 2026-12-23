@@ -11,6 +11,8 @@ import {
   isSiteRevisionNotFoundError,
   listSiteRevisionHistory,
   restoreSiteRevision,
+  SITE_REVISION_HISTORY_DEFAULT_LIMIT,
+  SITE_REVISION_HISTORY_MAX_LIMIT,
   type SiteRevisionListKind,
   type SiteRevisionScopeInput,
 } from "@/db/site-revisions";
@@ -120,6 +122,20 @@ function resolveRevisionScopeInput(
   };
 }
 
+function readRevisionPage(request: NextRequest) {
+  const limitValue = readSiteCmsRequestSearchParam(request, "limit");
+  const limit = limitValue === null ? SITE_REVISION_HISTORY_DEFAULT_LIMIT : Number(limitValue);
+  if (!Number.isInteger(limit) || limit < 1 || limit > SITE_REVISION_HISTORY_MAX_LIMIT) {
+    throw new Error(`limit is 1 to ${SITE_REVISION_HISTORY_MAX_LIMIT}.`);
+  }
+  const beforeValue = readSiteCmsRequestSearchParam(request, "before");
+  const before = readSiteCmsRevisionId(beforeValue);
+  if (beforeValue !== null && before === null) {
+    throw new Error("before must be a revision id.");
+  }
+  return { limit, before };
+}
+
 export async function handleSiteCmsRevisionsRead(request: NextRequest) {
   const { context, error } = await requireSiteReviewApiContext(request);
   if (error) {
@@ -138,7 +154,7 @@ export async function handleSiteCmsRevisionsRead(request: NextRequest) {
       key: readSiteCmsRequestSearchParam(request, "key"),
     });
 
-    const result = await listSiteRevisionHistory(context!.site!.id, scope);
+    const result = await listSiteRevisionHistory(context!.site!.id, scope, readRevisionPage(request));
     return NextResponse.json({
       kind: result.scope.kind,
       scope: {

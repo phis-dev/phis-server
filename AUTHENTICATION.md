@@ -11,7 +11,8 @@ authentication decisions are not identity or session paths. The schema is define
 described in [DB.md](./DB.md).
 
 Platform-operator authentication under `/api/operator/*` is a separate infrastructure boundary and is
-not covered by this Site-viewer contract.
+not covered by this Site-viewer contract. An operator session is a signed cookie that lives 30 minutes, can be
+refreshed, and ends eight hours after the sign-in at the latest.
 
 ## 1. Ownership and trust boundaries
 
@@ -342,6 +343,11 @@ report), and the stored counter is advanced only where it is still the one the a
 against. A passwordless sign-in names no account up front (no `allowCredentials`, so Conditional UI
 works); the authenticator's user handle has to match the credential's.
 
+A second-factor challenge takes at most ten attempts a minute and thirty an hour per account (`429
+too_many_attempts` with `Retry-After`); authenticator codes and passkeys share that budget, recovery codes
+have one of their own. An account that reaches the hourly limit is told by mail (occasion
+`second_factor_limit`), at most once an hour.
+
 A passkey verified with user verification is a second factor on its own: a passkey sign-in completes
 under any factor policy, and a passkey after a password answers the second-factor challenge.
 
@@ -379,7 +385,8 @@ anonymous
 ```
 
 Successful primary authentication does not by itself create a fully authorized Site session when the
-current Site policy requires greater assurance. Core retains the intermediate state as a restricted session
+current Site policy requires greater assurance, or when the person has a confirmed second factor of a method
+the Site has enabled: a sign-in challenges it whether the policy asks for one or not. Core retains the intermediate state as a restricted session
 whose `auth_state` is not complete. That state authorizes the current Auth workflow,
 approved recovery/support escape paths, and Core logout only. It never authorizes App, Admin, Builder,
 Editor, Accounting, their APIs, or another protected resource.
@@ -404,9 +411,10 @@ under which they were accepted. The factor policy names its audience in `audienc
 (`PHI_AUTH_FACTOR_AUDIENCE`): staff (`1`), an account with at least one effective Core role, and customers
 (`2`), an account with none; `0` asks nobody. Its `graceUntil` decides when the requirement binds. Without
 one it binds from each person's next sign-in, and a session that is already complete stays so. With one
-ahead, a sign-in without the second factor still completes and so does a running session, and both are
-asked again on each request until the deadline. Once it has passed -- or where it was set in the past --
-every sign-in and every running session needs the factor. A change of a person's Core roles makes their
+ahead, a sign-in without a second factor to challenge still completes and so does a running session, and
+both are asked again on each request until the deadline. Once it has passed -- or where it was set in the past --
+every sign-in and every running session needs the factor. None of this spares a person with a confirmed
+factor the challenge at sign-in. A change of a person's Core roles makes their
 sessions look at the policy again, since it may move them from one audience to the other. An insufficient
 session becomes restricted to the required Auth workflow until policy is satisfied.
 

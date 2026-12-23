@@ -34,6 +34,9 @@ function referenceIndex(seed: IndexRow[] = [], options: { siteSpaceAssetIds?: nu
         const owned = options.siteSpaceAssetIds;
         return { rows: asked.filter((id) => !owned || owned.includes(id)).map((id) => ({ id })) };
       }
+      if (text.includes("SELECT id FROM phis.site_page_scopes")) {
+        return { rows: (values[1] as number[]).map((id) => ({ id })) };
+      }
       if (text.includes("DELETE FROM phis.site_cms_references ref")) {
         // The prune asks the scope tables which revisions are live; this index has none, so it is
         // exercised against PostgreSQL (site-cms-references.pg.test.ts) and a no-op here.

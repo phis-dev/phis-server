@@ -3,7 +3,7 @@ import { NextResponse } from "next/server";
 
 import { getMediaAssetBySiteAndId } from "@/db/media";
 import { ensureFontAssetSubset } from "@/lib/font-subsets";
-import { canDeliverMediaAsset, mediaDeliveryCacheControl, mediaDeliverySafetyHeaders } from "@/lib/media-delivery";
+import { canDeliverMediaAsset, mediaDeliveryCacheControl, mediaDeliveryNotModified, mediaDeliverySafetyHeaders } from "@/lib/media-delivery";
 import { PhisMediaStorageRefusedError } from "@/lib/media-storage-route";
 import { resolveSiteFromHeaders } from "@/lib/site-context";
 import { normalizeNonNegativeInteger, parseStrictPositiveInt } from "@/lib/helpers/request";
@@ -45,6 +45,8 @@ async function deliver(request: NextRequest, rawId: string, rawSubsetKey: string
     "last-modified": new Date(head.lastModifiedAt).toUTCString(),
     ...mediaDeliverySafetyHeaders(contentType, asset.originalName),
   });
+  const notModified = mediaDeliveryNotModified(request, headers);
+  if (notModified) return notModified;
   if (request.method === "HEAD") return new NextResponse(null, { status: 200, headers });
   const body = await storage.getObjectStream(subset.storageKey);
   return body

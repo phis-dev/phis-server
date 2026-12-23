@@ -14,6 +14,7 @@ import { getMediaStorageProfile } from "@/db/media-spaces";
 import {
   canDeliverMediaAsset,
   mediaDeliveryCacheControl,
+  mediaDeliveryNotModified,
   mediaDeliverySafetyHeaders,
   parsePhiMediaRangeRequest,
 } from "@/lib/media-delivery";
@@ -51,6 +52,8 @@ async function deliver(request: NextRequest, rawId: string) {
     "accept-ranges": "bytes",
     ...mediaDeliverySafetyHeaders(contentType, asset.originalName),
   });
+  const notModified = mediaDeliveryNotModified(request, headers);
+  if (notModified) return notModified;
   if (request.method === "HEAD") return new NextResponse(null, { status: 200, headers });
 
   const requested = parsePhiMediaRangeRequest(request.headers.get("range"), head.byteSize);

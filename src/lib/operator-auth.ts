@@ -13,11 +13,15 @@ import { buildPhiClearedCookieOptions, buildPhiCookieOptions } from "@/lib/cooki
 export const OPERATOR_SESSION_COOKIE_NAME = "phis_operator_session";
 
 const OPERATOR_SESSION_TTL_SECONDS = 60 * 30;
+/** How long after a sign-in refreshing keeps a session alive; then the password is asked again. */
+const OPERATOR_SESSION_MAX_LIFETIME_SECONDS = 60 * 60 * 8;
 
 type OperatorSessionPayload = {
   email: string;
   displayName: string;
   expiresAt: number;
+  /** Set at sign-in and carried over by every refresh; `expiresAt` never passes it. */
+  maxExpiresAt: number;
   /** The operator's `sessionGeneration` when the cookie was signed. */
   generation: number;
 };
@@ -124,6 +128,9 @@ function parseOperatorSessionValue(rawValue?: string | null) {
     if (!payload.email?.trim() || !payload.displayName?.trim() || !payload.expiresAt) {
       return null;
     }
+    if (!Number.isSafeInteger(payload.maxExpiresAt) || payload.maxExpiresAt <= Date.now()) {
+      return null;
+    }
     if (payload.expiresAt <= Date.now() || !Number.isSafeInteger(payload.generation)) {
       return null;
     }
@@ -133,13 +140,18 @@ function parseOperatorSessionValue(rawValue?: string | null) {
   }
 }
 
-export function buildOperatorSessionExpiresAt() {
-  return new Date(Date.now() + OPERATOR_SESSION_TTL_SECONDS * 1000);
+/** The end of a session that starts now, whatever is refreshed until then. */
+export function buildOperatorSessionMaxExpiresAt() {
+  return Date.now() + OPERATOR_SESSION_MAX_LIFETIME_SECONDS * 1000;
+}
+
+export function buildOperatorSessionExpiresAt(maxExpiresAt: number) {
+  return new Date(Math.min(Date.now() + OPERATOR_SESSION_TTL_SECONDS * 1000, maxExpiresAt));
 }
 
 export function setOperatorSessionCookie(
   response: NextResponse,
-  input: { email: string; displayName: string; expiresAt: Date; generation: number },
+  input: { email: string; displayName: string; expiresAt: Date; maxExpiresAt: number; generation: number },
 ) {
   response.cookies.set(
     OPERATOR_SESSION_COOKIE_NAME,
@@ -147,6 +159,7 @@ export function setOperatorSessionCookie(
       email: input.email.trim().toLowerCase(),
       displayName: input.displayName.trim(),
       expiresAt: input.expiresAt.getTime(),
+      maxExpiresAt: input.maxExpiresAt,
       generation: input.generation,
     }),
     buildPhiCookieOptions({ httpOnly: true, expires: input.expiresAt }),

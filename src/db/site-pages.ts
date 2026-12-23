@@ -15,6 +15,8 @@ import {
   readSiteWidgetContentRowsWithDb,
   readSiteWidgetContentVersionsWithDb,
   writeSiteWidgetContentWithClient,
+  type SiteWidgetContentWriteResult,
+  SiteWidgetContentMissingError,
   type SiteWidgetContentPlace,
   type SiteWidgetContentStage,
 } from "@/db/site-widget-content";
@@ -27,6 +29,7 @@ import {
   countSiteCmsReferencesToPageWithDb,
   PhiCmsReferenceSourceKind,
   replaceSiteCmsReferencesWithDb,
+  SiteCmsDeadReferenceError,
 } from "@/db/site-cms-references";
 import {
   assertPublishesWorkingDraft,
@@ -111,13 +114,15 @@ function readWidgetContentBindingSourceValue(
 ) {
   const rawValue = config?.[binding.sourceField];
   if (typeof rawValue !== "string") {
-    throw new Error(
+    throw new SiteWidgetContentMissingError(
+      `config.${binding.sourceField}`,
       `Widget ${widgetId} requires config.${binding.sourceField} for ${binding.storage} content persistence.`,
     );
   }
 
   if (binding.storage === "text" && !rawValue.trim()) {
-    throw new Error(
+    throw new SiteWidgetContentMissingError(
+      `config.${binding.sourceField}`,
       `Widget ${widgetId} requires a non-empty config.${binding.sourceField} for text content persistence.`,
     );
   }
@@ -142,7 +147,8 @@ function readWidgetAssetContentBindingSourceValue(
     }
   }
 
-  throw new Error(
+  throw new SiteWidgetContentMissingError(
+    `config.${binding.sourceField}`,
     `Widget ${widgetId} requires config.${binding.sourceField} for asset content persistence.`,
   );
 }
@@ -1295,6 +1301,10 @@ async function getResolvedSitePageTreeWithDb(
  * content write binds it, its text is the Module's and follows structure. Once a row exists the field is
  * compared with the version the writer read (`contentVersionId`): an unchanged value writes nothing, a
  * changed one is a content write that must build on the current version.
+ *
+ * `contentVersions` names, for every bound Widget with content, the version its writer builds the next
+ * save on: the current one, except for a value left as read while somebody else saved -- that keeps the
+ * version read, so that changing it later is refused rather than written over theirs.
  */
 async function normalizeRevisionContentWidgetsWithDb(
   db: PoolClient,
@@ -1340,6 +1350,7 @@ async function normalizeRevisionContentWidgetsWithDb(
     [siteId, assetIds],
   )).rows.map((row) => [row.id, { title: row.title, altText: row.alt_text }]));
   const normalizedWidgets: typeof widgets = [];
+  const contentVersions: Record<string, number> = {};
 
   for (const widget of widgets) {
     const { contentBinding, contentVersionId: baseVersionId, ...stableWidget } = widget;
@@ -1356,7 +1367,19 @@ async function normalizeRevisionContentWidgetsWithDb(
     const config = { ...(stableWidget.config ?? {}) };
     const rawValue = config[contentBinding.sourceField];
     delete config[contentBinding.sourceField];
-    if (rawValue !== undefined || !row) {
+    /*
+     * With content, a stated value is a write of it -- emptying it too. Without content, a Widget that
+     * states no value, as one just inserted, keeps its binding and nothing is written, so that its
+     * content version reaches the editor as soon as it has one.
+     */
+    const stated = row
+      ? rawValue !== undefined
+      : !(rawValue === undefined || rawValue === null || (typeof rawValue === "string" && !rawValue.trim()));
+    if (!stated && row?.currentVersionId != null) {
+      contentVersions[widget.id] = row.currentVersionId;
+    }
+    if (stated) {
+      let written: SiteWidgetContentWriteResult;
       const { typeKey } = parseWidgetNamespacedTypeKey(stableWidget.widgetType);
       const slug = buildWidgetContentSlug(
         { scopeKind: scope.scopeKind, areaMask: scope.areaMask, path: scope.path ?? null },
@@ -1367,9 +1390,9 @@ async function normalizeRevisionContentWidgetsWithDb(
         const assetId = readWidgetAssetContentBindingSourceValue(stableWidget.config, contentBinding, stableWidget.id);
         const asset = assets.get(assetId);
         if (!asset) {
-          throw new Error(`Widget ${stableWidget.id} references unknown media asset ${assetId}.`);
+          throw new SiteCmsDeadReferenceError(`Widget ${stableWidget.id} references unknown media asset ${assetId}.`);
         }
-        await writeSiteWidgetContentWithClient(db, {
+        written = await writeSiteWidgetContentWithClient(db, {
           siteId,
           instanceId: stableWidget.id,
           storage: "asset",
@@ -1382,7 +1405,7 @@ async function normalizeRevisionContentWidgetsWithDb(
           createdByUserId: scope.createdByUserId ?? null,
         });
       } else {
-        await writeSiteWidgetContentWithClient(db, {
+        written = await writeSiteWidgetContentWithClient(db, {
           siteId,
           instanceId: stableWidget.id,
           storage: contentBinding.storage,
@@ -1394,12 +1417,13 @@ async function normalizeRevisionContentWidgetsWithDb(
           createdByUserId: scope.createdByUserId ?? null,
         });
       }
+      contentVersions[widget.id] = written.valueVersionId;
     }
 
     normalizedWidgets.push({ ...stableWidget, config, contentBinding });
   }
 
-  return normalizedWidgets;
+  return { widgets: normalizedWidgets, contentVersions };
 }
 
 export async function saveSitePageDraftRevision(
@@ -1417,6 +1441,7 @@ export async function saveSitePageDraftRevision(
   areaMask: number;
   draft: SiteCmsDraftState;
   sourcePreset: CmsPageWriteInput["sourcePreset"];
+  contentVersions: Record<string, number>;
 }> {
   const { areaMask, draft: requestedDraft, ...revisionInput } = input;
 
@@ -1459,7 +1484,7 @@ export async function saveSitePageDraftRevision(
     }
     const sourceTree = sourceRevision ? readValidatedPageRevisionTree(sourceRevision.treeJson) : null;
     const sourcePreset = resolveSnapshotPresetSource(sourceTree?.sourcePreset, revisionInput.sourcePreset);
-    const normalizedWidgets = await normalizeRevisionContentWidgetsWithDb(client, siteId, input.contentWidgets, {
+    const content = await normalizeRevisionContentWidgetsWithDb(client, siteId, input.contentWidgets, {
       scopeKind: "page",
       areaMask,
       path: scope.path ?? input.path,
@@ -1470,7 +1495,7 @@ export async function saveSitePageDraftRevision(
       ...revisionInput,
       path: scope.path ?? revisionInput.path,
       sourcePreset,
-      contentWidgets: normalizedWidgets,
+      contentWidgets: content.widgets,
     } satisfies Omit<CmsPageWriteInput, "areaMask">;
     const summary = buildPageRevisionSummary(
       {
@@ -1534,6 +1559,7 @@ export async function saveSitePageDraftRevision(
       areaMask,
       draft: readSiteCmsDraftState(revision),
       sourcePreset: nextRevisionInput.sourcePreset,
+      contentVersions: content.contentVersions,
     };
   });
 }
@@ -1550,6 +1576,7 @@ export async function saveSiteAreaDraftRevision(
   areaMask: number;
   draft: SiteCmsDraftState;
   sourcePreset: CmsAreaPresetWriteInput["sourcePreset"];
+  contentVersions: Record<string, number>;
 }> {
   const { areaMask, draft: requestedDraft, ...revisionInput } = input;
 
@@ -1574,7 +1601,7 @@ export async function saveSiteAreaDraftRevision(
     }
     const sourceTree = sourceRevision ? readValidatedAreaRevision(sourceRevision) : null;
     const sourcePreset = resolveSnapshotPresetSource(sourceTree?.sourcePreset, revisionInput.sourcePreset);
-    const normalizedWidgets = await normalizeRevisionContentWidgetsWithDb(client, siteId, input.contentWidgets, {
+    const content = await normalizeRevisionContentWidgetsWithDb(client, siteId, input.contentWidgets, {
       scopeKind: "area",
       areaMask,
       sourcePreset: sourcePreset ?? null,
@@ -1583,7 +1610,7 @@ export async function saveSiteAreaDraftRevision(
     const nextRevisionInput = {
       ...revisionInput,
       sourcePreset,
-      contentWidgets: normalizedWidgets,
+      contentWidgets: content.widgets,
     } satisfies Omit<CmsAreaPresetWriteInput, "areaMask">;
     const summary = buildAreaRevisionSummary(
       {
@@ -1636,6 +1663,7 @@ export async function saveSiteAreaDraftRevision(
       areaMask,
       draft: readSiteCmsDraftState(revision),
       sourcePreset: nextRevisionInput.sourcePreset,
+      contentVersions: content.contentVersions,
     };
   });
 }
@@ -1706,24 +1734,12 @@ export async function publishSitePageRevision(
     /** Set by the publish route: refuses a Draft that names a target that is gone, as a save does. */
     checkReferences?: boolean;
   },
-  options?: {
-    createdByUserId?: number | null;
-    locale?: string | null;
-    /**
-     * Runs once the publish is committed, before the answer is read: what has to happen for every publish
-     * (the audit entry) belongs here, since that read can still fail.
-     */
-    onCommitted?: (published: { revisionId: number; moved: { movedFrom: string; movedTo: string } | null }) => void;
-  },
 ): Promise<{
   revisionId: number;
-  page: SiteResolvedWidgetTree;
   /** The address this publish actually moved, so the audit trail names it where it happened. */
   moved: { movedFrom: string; movedTo: string } | null;
 }> {
-  // The answer is resolved after the commit: its reads take their own pool connections, and asked for
-  // while this transaction holds one, concurrent publishes could wait on each other for good.
-  const published = await withTransaction(async (client) => {
+  return withTransaction(async (client) => {
     const scope = await getSitePageScopeWithDb(client, siteId, input.areaMask, input.address, {
       forUpdate: true,
     });
@@ -1751,12 +1767,7 @@ export async function publishSitePageRevision(
         if (!publishedRevision || publishedRevision.scopeId !== scope.id) {
           throw new Error("Published page revision pointer belongs to a different scope.");
         }
-        return {
-          revisionId: publishedRevision.id,
-          scope: { ...scope, path: movedOnly.movedTo, draftPath: null },
-          tree: readValidatedPageRevisionTree(publishedRevision.treeJson),
-          moved: movedOnly,
-        };
+        return { revisionId: publishedRevision.id, moved: movedOnly };
       }
       throw new Error("No page draft revision available to publish.");
     }
@@ -1801,18 +1812,8 @@ export async function publishSitePageRevision(
     });
     await setSitePageScopeTombstoneWithDb(client, scope.id, deleted);
     const moved = await promoteSitePageDraftPathWithDb(client, scope);
-    return { revisionId: revision.id, scope, tree: materializedTree, moved };
+    return { revisionId: revision.id, moved };
   });
-  options?.onCommitted?.({ revisionId: published.revisionId, moved: published.moved });
-  const page = await buildResolvedPageTreeFromRevisionWithDb(
-    getPool(),
-    siteId,
-    published.scope,
-    published.tree,
-    options?.locale ?? null,
-    "published",
-  );
-  return { revisionId: published.revisionId, page, moved: published.moved };
 }
 
 /** The Module ids a stored Area preset config carries, in the shape a diff can compare. */
@@ -1953,19 +1954,8 @@ export async function publishSiteAreaRevision(
     sourcePreset: SitePresetIdentity;
     revisionId?: number | null;
   },
-  options?: {
-    createdByUserId?: number | null;
-    locale?: string | null;
-    /**
-     * Runs once the publish is committed, before the answer is read: what has to happen for every publish
-     * (the audit entry) belongs here, since that read can still fail.
-     */
-    onCommitted?: (published: { revisionId: number }) => void;
-  },
-): Promise<{ revisionId: number; preset: SiteResolvedAreaPresetTree }> {
-
-  // As for a Page publish, the answer is resolved after the commit.
-  const published = await withTransaction(async (client) => {
+): Promise<{ revisionId: number }> {
+  return withTransaction(async (client) => {
     const scope = await getSiteAreaScopeWithDb(client, siteId, input.areaMask, {
       forUpdate: true,
     });
@@ -2009,18 +1999,8 @@ export async function publishSiteAreaRevision(
       workingDraftRevisionId: null,
     });
 
-    return { revisionId: revision.id, scope, tree: materializedTree };
+    return { revisionId: revision.id };
   });
-  options?.onCommitted?.({ revisionId: published.revisionId });
-  const preset = await buildResolvedAreaTreeFromRevisionWithDb(
-    getPool(),
-    siteId,
-    published.scope,
-    published.tree,
-    options?.locale ?? null,
-    "published",
-  );
-  return { revisionId: published.revisionId, preset };
 }
 
 /**
@@ -2147,6 +2127,44 @@ export async function getSitePageRevisionReview(
   };
 }
 
+/** The Page's scope and its open Working Draft revision, or null where none is open. */
+async function readSitePageDraftRevisionWithDb(
+  db: DbQueryable,
+  siteId: number,
+  input: { areaMask: number; address: SitePageScopeAddress },
+) {
+  const scope = await getSitePageScopeWithDb(db, siteId, input.areaMask, input.address);
+  if (!scope || scope.workingDraftRevisionId == null) {
+    return null;
+  }
+
+  const revision = await getSiteRevisionByIdWithDb(db, PAGE, scope.workingDraftRevisionId);
+  if (
+    !revision ||
+    !hasPhiFlag(revision.flags, PhiCmsRevisionFlags.Draft) ||
+    revision.scopeId !== scope.id
+  ) {
+    return null;
+  }
+
+  return { scope, revision };
+}
+
+/** What a Page's Working Draft stands on, without resolving its tree. */
+export async function getSiteCurrentPageDraftHead(
+  siteId: number,
+  input: { areaMask: number; address: SitePageScopeAddress },
+) {
+  const current = await readSitePageDraftRevisionWithDb(getPool(), siteId, input);
+  if (!current) {
+    return null;
+  }
+  return {
+    ...readSiteCmsDraftState(current.revision),
+    sourcePreset: readValidatedPageRevisionTree(current.revision.treeJson).sourcePreset ?? null,
+  };
+}
+
 export async function getSiteCurrentPageDraft(
   siteId: number,
   input: {
@@ -2155,19 +2173,11 @@ export async function getSiteCurrentPageDraft(
     locale?: string | null;
   },
 ): Promise<{ revisionId: number; draft: SiteCmsDraftState; tree: SiteResolvedWidgetTree } | null> {
-  const scope = await getSitePageScopeWithDb(getPool(), siteId, input.areaMask, input.address);
-  if (!scope || scope.workingDraftRevisionId == null) {
+  const current = await readSitePageDraftRevisionWithDb(getPool(), siteId, input);
+  if (!current) {
     return null;
   }
-
-  const revision = await getSiteRevisionByIdWithDb(getPool(), PAGE, scope.workingDraftRevisionId);
-  if (
-    !revision ||
-    !hasPhiFlag(revision.flags, PhiCmsRevisionFlags.Draft) ||
-    revision.scopeId !== scope.id
-  ) {
-    return null;
-  }
+  const { scope, revision } = current;
 
   return {
     revisionId: revision.id,
@@ -2294,13 +2304,11 @@ export async function getSiteAreaRevisionReview(
   return readSiteAreaRevisionInPlaceWithDb(getPool(), siteId, revisionId, { ...input, draftOnly: false });
 }
 
-export async function getSiteCurrentAreaDraft(
+/** The Area's scope and its open structure Draft under the named shell, or null. */
+async function readSiteAreaDraftRevision(
   siteId: number,
-  input: {
-    areaMask: number;
-    sourcePreset?: SitePresetIdentity | null;
-  },
-): Promise<{ revisionId: number; draft: SiteCmsDraftState; preset: SiteResolvedAreaPresetTree } | null> {
+  input: { areaMask: number; sourcePreset?: SitePresetIdentity | null },
+) {
   const scope = await getSiteAreaScopeWithDb(getPool(), siteId, input.areaMask);
   if (!scope || scope.workingDraftRevisionId == null) {
     return null;
@@ -2315,19 +2323,45 @@ export async function getSiteCurrentAreaDraft(
     return null;
   }
 
-  const revisionTree = readValidatedAreaRevision(revision);
-  if (input.sourcePreset && !hasSamePresetIdentity(revisionTree.sourcePreset, input.sourcePreset)) {
+  const tree = readValidatedAreaRevision(revision);
+  if (input.sourcePreset && !hasSamePresetIdentity(tree.sourcePreset, input.sourcePreset)) {
+    return null;
+  }
+
+  return { scope, revision, tree };
+}
+
+/** What an Area's structure Draft stands on, without resolving its tree. */
+export async function getSiteCurrentAreaDraftHead(
+  siteId: number,
+  input: { areaMask: number; sourcePreset?: SitePresetIdentity | null },
+) {
+  const current = await readSiteAreaDraftRevision(siteId, input);
+  return current
+    ? { ...readSiteCmsDraftState(current.revision), sourcePreset: current.tree.sourcePreset }
+    : null;
+}
+
+export async function getSiteCurrentAreaDraft(
+  siteId: number,
+  input: {
+    areaMask: number;
+    sourcePreset?: SitePresetIdentity | null;
+  },
+): Promise<{ revisionId: number; draft: SiteCmsDraftState; preset: SiteResolvedAreaPresetTree } | null> {
+  const current = await readSiteAreaDraftRevision(siteId, input);
+  if (!current) {
     return null;
   }
 
   return {
-    revisionId: revision.id,
-    draft: readSiteCmsDraftState(revision),
+    revisionId: current.revision.id,
+    draft: readSiteCmsDraftState(current.revision),
     preset: await buildResolvedAreaTreeFromRevisionWithDb(
       getPool(),
       siteId,
-      scope,
-      revisionTree,
+      current.scope,
+      current.tree,
       null,
       "current",
     ),

@@ -494,7 +494,9 @@ Supporter and Accountant do not receive Site Media management authority. Public 
 delivery never grants mutation authority.
 
 User Space operations require the authenticated user to own that Space. Group Space reads require
-Member and writes require Author. Every protected read and mutation is enforced server-side from the
+Member and writes require Author; creating, renaming, moving, and deleting a Folder are such writes and
+need no Media role in one's own User Space or a group's. Setting and clearing a Folder's lock takes Media
+authority. Every protected read and mutation is enforced server-side from the
 trusted Site session and current authorization revision. Client visibility is presentation only.
 
 Two gates, not one. The Space answers whether an actor may put something here at all; the Asset answers
@@ -537,8 +539,10 @@ What follows from that shape:
 - an Editor may set themselves as owner, and that is a *signal* -- "I am working on this" -- not a
   permission they needed. They could already edit it. Nothing breaks if they never bother.
 
-Site Media authority passes all of this, as it does everywhere here. It does not open another person's
-User Space or an Add-on Space: by id too, those answer only to their owner and to Maintainer or Admin.
+Maintainer and Admin pass all of this, as they do everywhere here. Site Media authority passes none of
+it: by id too, a Group Space answers to its members and to Maintainer or Admin, as its listing does, and
+a member holding a Media role updates and deletes by their level in the group like any other. A User Space and an Add-on Space answer only to their owner and to Maintainer or
+Admin.
 
 Folders remain Space-scoped: they organize a Space rather than belonging to anyone inside it.
 
@@ -577,7 +581,7 @@ invite by e-mail address                  Admin, the Team's Manager     --
 give a Team Core roles                    Admin                         --
 give a Team a ladder's level or duties    Admin, or that ladder's       --
                                           Manager (up to Editor)
-set the Site quota ceiling per Space kind = Maintainer | Admin
+set the Site's Group Space quota ceiling  = Maintainer | Admin
 set that group's Space quota, up to the Site ceiling
                                           = that group's Manager, or Maintainer | Admin
 point that group's Space at another Storage Profile
@@ -646,15 +650,16 @@ transfer operation.
 ## 7. Quotas and upload reservations
 
 The Site Media configuration (`site_media_config`) owns the default User-, Group-, and Add-on-Space
-quotas, their ceilings, the maximum object size, and the allowed Storage Profiles. What a User or Group
+quotas, the Group Space quota ceiling, the maximum object size, and the allowed Storage Profiles. What a User or Group
 Space accepts is derived from the active Modules (below). A Space-level `quota_bytes` value is an explicit
 override; `NULL` inherits the Site default. Per-user administration writes the User Space override and
 does not alter global account identity.
 
-The Site configuration additionally owns a maximum per-Space override for each Space kind. A group's
-Manager may set that group's `quota_bytes` up to that ceiling; only Maintainer or Admin may move the
-ceiling itself. Without it, delegating capacity would delegate the Site budget: an actor who can raise
-their own allowance has no allowance.
+The Site configuration additionally owns a maximum override for Group Spaces. A group's Manager may set
+that group's `quota_bytes` up to that ceiling; only Maintainer or Admin may move the ceiling itself, and
+the ceiling does not bind the overrides they set. Without it, delegating capacity would delegate the Site
+budget: an actor who can raise their own allowance has no allowance. No other Space kind has a ceiling,
+because nobody but Maintainer and Admin sets their override.
 
 Both go through `PATCH /api/site/media/spaces/<address>`, `{ quotaBytes?, storageProfile? }` with at
 least one of them. `quotaBytes` is the override (`null` hands the Space back to the Site default); a
@@ -768,9 +773,7 @@ site_media_config                     the effective per-Site Media policy
 └── default_user_quota_bytes
     default_group_quota_bytes
     default_addon_quota_bytes
-    max_user_quota_bytes
     max_group_quota_bytes
-    max_addon_quota_bytes
     max_object_bytes
     allowed_storage_profile_ids
     flags, user_space_content_kinds, group_space_content_kinds   (derived, see above)
@@ -828,12 +831,10 @@ what they are for rather than by this column.
 Lowering a default or an override below current usage never deletes or hides an Asset. The Space simply
 accepts no new reservation until usage falls below the effective quota.
 
-All four kinds ride the same two rails, and the fourth needs them most. An Add-on Space has no owner: no
-user whose page shows the figure, no group Manager to notice it filling. If it did not inherit
+All four kinds resolve this way, and the fourth needs it most. An Add-on Space has no owner: no user
+whose page shows the figure, no group Manager to notice it filling. If it did not inherit
 `default_addon_quota_bytes` it would be the one delegated Space born unlimited, and nothing would say so
-until the disk did. The ceiling `max_addon_quota_bytes` is there for the same reason as the other two --
-capacity delegated without one is not delegated capacity -- and applies wherever the override is set by
-authority short of Maintainer and Admin.
+until the disk did.
 
 Setting one is the ordinary Space route, `PATCH /api/site/media/spaces/<id>`, because an Add-on Space is
 a Space. What it needs beyond the others is a way to be found: it is deliberately absent from every Space
@@ -1301,11 +1302,11 @@ delivery policy says who may read its bytes, and it is enforced per Asset regard
 sits in:
 
 ```text
-Internal        server-to-server only, internal token
+Internal        nobody by id: only a route that decides for itself reads the bytes (a message attachment)
 Public          anyone, no session
 Authenticated   any signed-in user of this Site
 User            the owner of that User Space
-Group           effective members of that group
+Group           effective members of that group, and Maintainer or Admin
 ```
 
 That is what makes an avatar and a payment receipt the same mechanism with different values. An avatar

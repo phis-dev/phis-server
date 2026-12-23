@@ -148,24 +148,81 @@ export async function createPhiCliSite(pool: Pool, input: PhiSiteInsertInput) {
 }
 
 /**
- * What a Site's Private CDN files require goes first, in the transaction that removes the Site. The rows
- * hold their products with an immediate NO ACTION key, so that a product a gated file requires is never
- * removed from under it; the Site's own cascade reaches the products in a statement of its own, before the
- * one that reaches these rows through the catalogue, and would be refused by them.
+ * The rows that go ahead of a Site's own removal, in the same transaction: each holds another of the Site's
+ * rows by a key the cascade would be refused by, since it reaches the held row in a statement of its own
+ * first. What a Private CDN file requires holds its product (an immediate NO ACTION key, so that a required
+ * product is never removed from under a gated file), a content version holds its Asset and a reference of
+ * the CMS index its Asset or Page (both `ON DELETE RESTRICT`).
  */
-export async function deletePhiSiteCdnFileRequirements(db: Pick<PoolClient, "query">, where: { siteId: number } | { siteKey: string }) {
+export async function deletePhiSiteRowsAheadOfCascade(db: Pick<PoolClient, "query">, where: { siteId: number } | { siteKey: string }) {
+  const site = "siteId" in where ? "s.id = $1" : "s.key = $1";
+  const values = ["siteId" in where ? where.siteId : where.siteKey];
   await db.query(
     `DELETE FROM phis.site_cdn_file_requirements r
       USING phis.site_cdn_files f
       JOIN phis.sites s ON s.id = f.site_id
-      WHERE r.file_id = f.id AND ${"siteId" in where ? "s.id = $1" : "s.key = $1"}`,
-    ["siteId" in where ? where.siteId : where.siteKey],
+      WHERE r.file_id = f.id AND ${site}`,
+    values,
   );
+  for (const table of ["site_cms_references", "site_content"]) {
+    await db.query(`DELETE FROM phis.${table} t USING phis.sites s WHERE t.site_id = s.id AND ${site}`, values);
+  }
+}
+
+/** Rows that keep a Site from being removed; `rows` is null where only the database's refusal names the table. */
+export type PhisSiteDeletionBlocker = { table: string; rows: number | null };
+
+/**
+ * Whether removing the Site's row would go through, found out by removing it in a transaction that is rolled
+ * back: nothing outside the database may be given up for a Site the database then keeps. Answers nothing
+ * where it would, and otherwise what holds it, from the keys that refer to the Site and keep their rows.
+ */
+export async function readPhisSiteDeletionBlockers(pool: Pool, siteId: number): Promise<PhisSiteDeletionBlocker[]> {
+  const client = await pool.connect();
+  let refusal: { schema?: string; table?: string } | null = null;
+  try {
+    await client.query("BEGIN");
+    await deletePhiSiteRowsAheadOfCascade(client, { siteId });
+    await client.query(`DELETE FROM phis.sites WHERE id = $1`, [siteId]);
+    await client.query("SET CONSTRAINTS ALL IMMEDIATE");
+  } catch (error) {
+    // Class 23: a constraint refused it. Anything else is a fault and not an answer.
+    if (!(error as { code?: string }).code?.startsWith("23")) throw error;
+    refusal = error as { schema?: string; table?: string };
+  } finally {
+    await client.query("ROLLBACK").catch(() => {});
+    client.release();
+  }
+  if (!refusal) return [];
+
+  const keys = await pool.query<{ table_name: string; column_name: string }>(
+    `SELECT format('%I.%I', n.nspname, c.relname) AS table_name, quote_ident(a.attname) AS column_name
+       FROM pg_constraint k
+       JOIN pg_class c ON c.oid = k.conrelid
+       JOIN pg_namespace n ON n.oid = c.relnamespace
+       JOIN pg_attribute a ON a.attrelid = k.conrelid AND a.attnum = k.conkey[1]
+      WHERE k.contype = 'f' AND k.confrelid = 'phis.sites'::regclass
+        AND k.confdeltype IN ('a', 'r') AND cardinality(k.conkey) = 1
+      ORDER BY 1`,
+  );
+  const blockers: PhisSiteDeletionBlocker[] = [];
+  for (const key of keys.rows) {
+    const { rows } = await pool.query<{ total: number }>(
+      `SELECT COUNT(*)::int AS total FROM ${key.table_name} WHERE ${key.column_name} = $1`,
+      [siteId],
+    );
+    if (rows[0]!.total > 0) blockers.push({ table: key.table_name, rows: rows[0]!.total });
+  }
+  return blockers.length > 0 ? blockers : [{ table: `${refusal.schema}.${refusal.table}`, rows: null }];
+}
+
+export function formatPhisSiteDeletionBlockers(blockers: readonly PhisSiteDeletionBlocker[]) {
+  return blockers.map(({ table, rows }) => (rows === null ? `rows in ${table}` : `${rows}  rows in ${table}`));
 }
 
 export async function deletePhiCliSiteByKey(pool: Pool, siteKey: string) {
   return withPoolTransaction(pool, async (client) => {
-    await deletePhiSiteCdnFileRequirements(client, { siteKey });
+    await deletePhiSiteRowsAheadOfCascade(client, { siteKey });
     const { rows } = await client.query<{ key: string; hostname: string }>(
       `DELETE FROM phis.sites
        WHERE key = $1

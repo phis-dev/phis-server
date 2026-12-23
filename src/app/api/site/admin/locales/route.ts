@@ -232,10 +232,10 @@ export async function DELETE(request: NextRequest) {
       return NextResponse.json({ error: "Invalid translation selection." }, { status: 400 });
     }
 
-    const deletedCount = await deleteSiteTranslations({
+    const deletedCount = (await deleteSiteTranslations({
       siteId: site.id,
       rows: selectedRows,
-    });
+    })).length;
 
     logRuntimeEvent("info", "site.translations.selected.deleted", {
       area: "admin",

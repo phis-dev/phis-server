@@ -449,3 +449,48 @@ describe("one session per browser", () => {
       .toBeLessThan(mocks.revokeDevice.mock.invocationCallOrder[0]!);
   });
 });
+
+describe("a factor set up without the Site requiring one", () => {
+  const resolve = (login: boolean, authMethodKeys = ["password"]) => resolveRequiredSessionState({
+    siteId: 7,
+    userId: 42,
+    coreRoleFlags: 0,
+    authMethodKeys,
+    login,
+  });
+
+  beforeEach(() => {
+    mocks.policy.mockResolvedValue({
+      ...requiredPolicy,
+      factorPolicy: { ...requiredPolicy.factorPolicy, requirement: null },
+    });
+    mocks.enrolled.mockResolvedValue(["totp"]);
+  });
+
+  it("is challenged at sign-in", async () => {
+    expect(await resolve(true)).toEqual({
+      state: PHI_AUTH_SESSION_STATES.factorChallengeRequired,
+      policyRevision: 4,
+      deferred: false,
+      methodKeys: ["totp"],
+    });
+  });
+
+  it("is challenged under a running deadline too", async () => {
+    mocks.policy.mockResolvedValue({
+      ...requiredPolicy,
+      factorPolicy: { ...requiredPolicy.factorPolicy, graceUntil: new Date(Date.now() + 86_400_000).toISOString() },
+    });
+    expect((await resolve(true)).state).toBe(PHI_AUTH_SESSION_STATES.factorChallengeRequired);
+  });
+
+  it("leaves a running session and a sign-in that carried a factor alone", async () => {
+    expect((await resolve(false)).state).toBe(PHI_AUTH_SESSION_STATES.complete);
+    expect((await resolve(true, ["passkey"])).state).toBe(PHI_AUTH_SESSION_STATES.complete);
+  });
+
+  it("asks nothing where the person has no factor of an enabled method", async () => {
+    mocks.enrolled.mockResolvedValue(["passkey"]);
+    expect((await resolve(true)).state).toBe(PHI_AUTH_SESSION_STATES.complete);
+  });
+});

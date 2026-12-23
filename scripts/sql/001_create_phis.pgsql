@@ -659,15 +659,13 @@ CREATE TABLE IF NOT EXISTS phis.site_media_config (
   site_id SMALLINT PRIMARY KEY REFERENCES phis.sites(id) ON DELETE CASCADE,
   default_user_quota_bytes BIGINT NULL,
   default_group_quota_bytes BIGINT NULL,
-  -- The ceiling a Space-level override may not exceed; NULL is no ceiling. Capacity delegated without
-  -- one is not delegated capacity: an actor who can raise their own allowance has no allowance.
-  max_user_quota_bytes BIGINT NULL,
+  -- The ceiling a group's Manager may not exceed for their own Group Space; NULL is no ceiling. Capacity
+  -- delegated without one is not delegated capacity: an actor who can raise their own allowance has none.
   max_group_quota_bytes BIGINT NULL,
-  -- The fourth kind, on the same two rails as the others. An Add-on's files live in a Space of their
+  -- The fourth kind. An Add-on's files live in a Space of their
   -- own precisely so that the Space's quota IS the Add-on's quota, which only works if that Space
   -- inherits a Site default like every other delegated Space rather than being born unlimited.
   default_addon_quota_bytes BIGINT NULL,
-  max_addon_quota_bytes BIGINT NULL,
   flags INT NOT NULL DEFAULT 0,
   -- 128 MiB. Large enough for what a conversation carries -- a log, a recording of a fault, an
   -- archive of both -- and two orders of magnitude under what either delivery path can carry.
@@ -688,10 +686,8 @@ CREATE TABLE IF NOT EXISTS phis.site_media_config (
   CONSTRAINT site_media_config_quota_check CHECK (
     (default_user_quota_bytes IS NULL OR default_user_quota_bytes >= 0) AND
     (default_group_quota_bytes IS NULL OR default_group_quota_bytes >= 0) AND
-    (max_user_quota_bytes IS NULL OR max_user_quota_bytes >= 0) AND
     (max_group_quota_bytes IS NULL OR max_group_quota_bytes >= 0) AND
     (default_addon_quota_bytes IS NULL OR default_addon_quota_bytes >= 0) AND
-    (max_addon_quota_bytes IS NULL OR max_addon_quota_bytes >= 0) AND
     max_object_bytes > 0
   )
 );
@@ -4268,6 +4264,9 @@ CREATE TABLE IF NOT EXISTS phis.job_runs (
   locked_until TIMESTAMPTZ NOT NULL,
   finished_at TIMESTAMPTZ NULL,
   flags INT NOT NULL DEFAULT 0,
+  -- How often the run was taken over after a lost lease. A job that kills its process would otherwise be
+  -- started again for ever; past the ceiling the run is closed as failed.
+  takeovers SMALLINT NOT NULL DEFAULT 0,
   error TEXT NULL,
   CONSTRAINT job_runs_owner_check CHECK (owner ~ '^@[^/]+/[^/]+(?:/[^/]+)*$'),
   CONSTRAINT job_runs_job_id_check CHECK (job_id <> '')

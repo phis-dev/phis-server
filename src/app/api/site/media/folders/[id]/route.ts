@@ -11,8 +11,9 @@ import { PhiMediaFolderFlags } from "@phis/contracts/media";
 import { clearSiteConfigCache } from "@/db/site-config";
 import {
   readRequestedMediaSpaceId,
-  requireMediaManagementSiteContext,
   requireMediaSpaceReadContext,
+  requireMediaSpaceWriteContext,
+  type AuthorizedMediaSpaceResolution,
 } from "@/lib/guards/site-media-api";
 import { resolveAuthorizedMediaSpace } from "@/db/media-spaces";
 import { nextMediaRouteFailure, nextMediaSpaceError } from "@/lib/media-response";
@@ -31,8 +32,9 @@ async function loadMediaFolderForWrite(
   request: NextRequest,
   actor: { siteId: number; siteWide: boolean; userId: number },
   folderId: number,
+  authorized?: AuthorizedMediaSpaceResolution,
 ) {
-  const resolution = await resolveAuthorizedMediaSpace({
+  const resolution = authorized ?? await resolveAuthorizedMediaSpace({
     ...actor,
     // A write is what brings a Group Space into existence.
     intent: "write",
@@ -44,6 +46,19 @@ async function loadMediaFolderForWrite(
     return { response: NextResponse.json({ error: "Media Folder not found." }, { status: 404 }) };
   }
   return { response: null, space: resolution.space, folder };
+}
+
+/** Whoever may write into the named Space may rename and delete its Folders, with or without a Media role. */
+function requireMediaFolderWriteContext(request: NextRequest) {
+  return requireMediaSpaceWriteContext(request, async ({ site, session }) => {
+    const requested = await resolveAuthorizedMediaSpace({
+      siteId: site.id,
+      userId: session.userId,
+      requestedSpaceId: readRequestedMediaSpaceId(request),
+      intent: "write",
+    });
+    return requested.ok ? requested : null;
+  });
 }
 
 export async function GET(
@@ -96,7 +111,7 @@ export async function PATCH(
   { params }: { params: Promise<{ id: string }> | { id: string } },
 ) {
   let siteKey: string | null = null;
-  const { site, session, siteWide, error } = await requireMediaManagementSiteContext(request);
+  const { site, session, siteWide, resolution: authorized, error } = await requireMediaFolderWriteContext(request);
   if (error) {
     return error;
   }
@@ -137,9 +152,14 @@ export async function PATCH(
       return NextResponse.json({ error: "Invalid flags value." }, { status: 400 });
     }
 
-    const loaded = await loadMediaFolderForWrite(request, { siteId: site.id, siteWide, userId: session!.userId }, folderId);
+    const loaded = await loadMediaFolderForWrite(request, { siteId: site.id, siteWide, userId: session!.userId }, folderId, authorized);
     if (loaded.response) return loaded.response;
     const { space, folder } = loaded;
+
+    // The lock is set and cleared by Media authority; a write into the Space alone does not reach it.
+    if (authorized && flags != null && ((flags ^ folder.flags) & PhiMediaFolderFlags.Locked) !== 0) {
+      return nextMediaSpaceError("space_forbidden");
+    }
 
     /*
      * A locked Folder takes one change: its flags, which is how it is unlocked again. A Folder also
@@ -192,7 +212,7 @@ export async function DELETE(
   { params }: { params: Promise<{ id: string }> | { id: string } },
 ) {
   let siteKey: string | null = null;
-  const { site, session, siteWide, error } = await requireMediaManagementSiteContext(request);
+  const { site, session, siteWide, resolution: authorized, error } = await requireMediaFolderWriteContext(request);
   if (error) {
     return error;
   }
@@ -205,7 +225,7 @@ export async function DELETE(
       return NextResponse.json({ error: "Missing Folder id." }, { status: 400 });
     }
 
-    const loaded = await loadMediaFolderForWrite(request, { siteId: site.id, siteWide, userId: session!.userId }, folderId);
+    const loaded = await loadMediaFolderForWrite(request, { siteId: site.id, siteWide, userId: session!.userId }, folderId, authorized);
     if (loaded.response) return loaded.response;
     const { space, folder } = loaded;
 

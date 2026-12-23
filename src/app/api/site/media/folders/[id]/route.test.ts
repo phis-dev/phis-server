@@ -10,7 +10,7 @@ vi.mock("@/db/media", () => ({
   updateMediaFolder: vi.fn(),
 }));
 vi.mock("@/lib/guards/site-media-api", () => ({
-  requireMediaManagementSiteContext: async () => ({ site: { id: 7, key: "example" }, session: { userId: 1 }, siteWide: true }),
+  requireMediaSpaceWriteContext: async () => ({ site: { id: 7, key: "example" }, session: { userId: 1 }, siteWide: true }),
   readRequestedMediaSpaceId: () => null,
 }));
 vi.mock("@/db/media-spaces", async (importOriginal) => ({

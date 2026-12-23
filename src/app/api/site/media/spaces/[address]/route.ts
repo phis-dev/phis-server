@@ -34,8 +34,8 @@ import { checkPhisStorageProviderReadiness } from "@/lib/media-storage-readiness
 /**
  * The capacity override of one Media Space, and the Storage Profile a Group or User Space writes to.
  *
- * Two authorities reach this route. Maintainer and Admin set any Space's override and own the ceiling
- * it is measured against; a group's Manager sets their own group's, up to that ceiling. Delegated
+ * Two authorities reach this route. Maintainer and Admin set any Space's override and own the Group
+ * ceiling; a group's Manager sets their own group's, up to that ceiling. Delegated
  * capacity without a ceiling would not be delegated capacity at all -- an actor who can raise their own
  * allowance has none -- so the ceiling is checked here, on the server, and never in an interface.
  *

@@ -21,14 +21,14 @@ export async function POST(request: NextRequest) {
   if (!session || session.authState !== PHI_AUTH_SESSION_STATES.factorChallengeRequired) {
     return NextResponse.json({ error: "Factor challenge required." }, { status: 409 });
   }
-  // Six digits at the speed of the wire is an hour's work; a few a minute and an hour is not.
-  const retryAfter = await checkSecondFactorAttemptLimit(session);
-  if (retryAfter !== null) {
-    return tooManyAttemptsResponse(retryAfter);
-  }
   let body: Record<string, unknown>;
   try { body = toPhiRecord(await request.json()); } catch { body = {}; }
   const methodKey = body.methodKey === "recovery-code" ? "recovery-code" : "totp";
+  // Six digits at the speed of the wire is an hour's work; a few a minute and an hour is not.
+  const retryAfter = await checkSecondFactorAttemptLimit(session, methodKey);
+  if (retryAfter !== null) {
+    return tooManyAttemptsResponse(retryAfter);
+  }
   // A recovery code stands in for whichever factor was lost; a TOTP code counts only where the Site has it on.
   if (methodKey === "totp" && !(await isSecondFactorMethodEnabled(session.siteId, "totp"))) {
     return NextResponse.json(TOTP_METHOD_DISABLED_RESPONSE, { status: 403 });

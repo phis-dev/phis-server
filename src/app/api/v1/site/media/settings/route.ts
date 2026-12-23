@@ -44,11 +44,8 @@ export async function GET(request: Request) {
       defaultUserQuotaBytes: config.defaultUserQuotaBytes,
       defaultGroupQuotaBytes: config.defaultGroupQuotaBytes,
       defaultAddonQuotaBytes: config.defaultAddonQuotaBytes,
-      // The ceilings belong beside the defaults they bound. Without them the page can offer a default
-      // it cannot show a limit for, and the limit is the half that refuses.
-      maxUserQuotaBytes: config.maxUserQuotaBytes,
+      // The Group ceiling is administered beside the defaults, so the page reads it with them.
       maxGroupQuotaBytes: config.maxGroupQuotaBytes,
-      maxAddonQuotaBytes: config.maxAddonQuotaBytes,
       maxObjectBytes: config.maxObjectBytes,
       userSpaceContentKinds: config.userSpaceContentKinds,
       groupSpaceContentKinds: config.groupSpaceContentKinds,

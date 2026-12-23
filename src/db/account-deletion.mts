@@ -275,7 +275,7 @@ export async function deletePhisAccount(pool: Pool, input: {
              ON installed.site_id = d.site_id
             AND installed.addon_id IN (d.source_addon_id, d.consumer_addon_id)
             AND installed.addon_id = ANY($3::text[])
-            AND installed.configuration_status = 'ready'
+            AND ${phisAddonReadyOnSiteSql("installed")}
           ORDER BY d.site_id, d.id, installed.addon_id
          RETURNING site_id
        )

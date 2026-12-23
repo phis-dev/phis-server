@@ -1,4 +1,4 @@
-import { afterAll, beforeAll, describe, expect, it, vi } from "vitest";
+import { afterAll, beforeAll, describe, expect, it } from "vitest";
 
 import {
   closePhiTestPool,
@@ -10,7 +10,12 @@ import {
 import { PhiCmsStatus } from "@phis/contracts/cms";
 import { validateCmsPageWriteInput } from "@/lib/cms/write-validation";
 import { SiteCmsDraftConflictError } from "./site-revision-scopes";
-import { publishSitePageRevision, saveSitePageDraftRevision } from "./site-pages";
+import {
+  getSiteCurrentPageDraft,
+  getSiteCurrentPageDraftHead,
+  publishSitePageRevision,
+  saveSitePageDraftRevision,
+} from "./site-pages";
 
 /**
  * A publish clears the Working Draft it publishes from. Naming another revision of the scope used to go
@@ -69,6 +74,18 @@ describe("publishing a Site Page against PostgreSQL", () => {
     return rows[0]!;
   }
 
+  it("reads a Draft's head as the full read states it", async () => {
+    const path = `/pgtest-head-${Math.random().toString(36).slice(2)}`;
+    const address = { kind: "path" as const, path };
+    await saveSitePageDraftRevision(site.id, pageInput(path), { createOnly: true });
+    const full = await getSiteCurrentPageDraft(site.id, { areaMask: 1, address });
+
+    expect(await getSiteCurrentPageDraftHead(site.id, { areaMask: 1, address })).toEqual({
+      ...full!.draft,
+      sourcePreset: full!.tree.sourcePreset ?? null,
+    });
+  });
+
   it("publishes the Working Draft and refuses any other revision of the scope", async () => {
     const path = `/pgtest-publish-${Math.random().toString(36).slice(2)}`;
     const address = { kind: "path" as const, path };
@@ -91,19 +108,4 @@ describe("publishing a Site Page against PostgreSQL", () => {
     });
   });
 
-  it("reports a committed publish even where reading the answer fails", async () => {
-    const path = `/pgtest-publish-${Math.random().toString(36).slice(2)}`;
-    const address = { kind: "path" as const, path };
-    const draft = await saveSitePageDraftRevision(site.id, pageInput(path), { createOnly: true });
-    const onCommitted = vi.fn();
-    // `locale` is read only when the answer is resolved, so this fails there.
-    const options = { onCommitted, get locale(): string { throw new Error("pool timeout"); } };
-
-    await expect(
-      publishSitePageRevision(site.id, { areaMask: 1, address, revisionId: draft.revisionId }, options),
-    ).rejects.toThrow("pool timeout");
-
-    expect(onCommitted).toHaveBeenCalledWith({ revisionId: draft.revisionId, moved: null });
-    expect((await pointersOf(path)).published_revision_id).toBe(draft.revisionId);
-  });
 });

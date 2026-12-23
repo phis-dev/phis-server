@@ -134,7 +134,7 @@ describe("billing:v1 documents Core renders through the Site's billing renderer"
     for (const addon of [ISSUER, RENDERER]) {
       await pool.query(`INSERT INTO phis.server_addons (addon_id, package_name, package_version, server_abi, manifest_digest, release_build_id)
         VALUES ($1, $1, '0.1.0', '^1', repeat('0', 64), 'pgtest') ON CONFLICT (addon_id) DO NOTHING`, [addon]);
-      await pool.query(`INSERT INTO phis.site_server_addons (site_id, addon_id, configuration_status) VALUES ($1, $2, 'ready')`, [site.id, addon]);
+      await pool.query(`INSERT INTO phis.site_server_addons (site_id, addon_id, flags, configuration_status) VALUES ($1, $2, 1, 'ready')`, [site.id, addon]);
     }
     await allowPhisBillingSource(pool, site.id, ISSUER, ALL_KINDS);
     buyer = await createPhiTestUser(site);

@@ -76,3 +76,22 @@ export function readSiteCmsPublishRevision(
     ? { revisionId: null, invalid: NextResponse.json({ error: "Invalid revisionId." }, { status: 400 }) }
     : { revisionId, invalid: null };
 }
+
+/**
+ * The revision a Navigation or Theme save builds on. It has to be stated: `null` says nothing was stored,
+ * an absent or unreadable value is refused.
+ */
+export function readSiteCmsBaseRevision(
+  payload: { baseRevisionId?: unknown } | null,
+): { baseRevisionId: number | null; invalid: null } | { baseRevisionId: null; invalid: NextResponse } {
+  if (payload?.baseRevisionId === null) {
+    return { baseRevisionId: null, invalid: null };
+  }
+  const baseRevisionId = readSiteCmsRevisionId(payload?.baseRevisionId);
+  return baseRevisionId === null
+    ? {
+        baseRevisionId: null,
+        invalid: NextResponse.json({ error: "baseRevisionId must be a revision id or null." }, { status: 400 }),
+      }
+    : { baseRevisionId, invalid: null };
+}

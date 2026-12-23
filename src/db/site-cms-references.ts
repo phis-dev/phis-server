@@ -88,6 +88,19 @@ function readPhiCmsLinkTargetField(
   };
 }
 
+/**
+ * A save or publish that names a picture or Page this Site does not have (any more). The writer resolves it
+ * by replacing the reference, so routes answer it with 409 and the code.
+ */
+export class SiteCmsDeadReferenceError extends Error {
+  readonly code = "cms_reference_missing";
+
+  constructor(message: string) {
+    super(message);
+    this.name = "SiteCmsDeadReferenceError";
+  }
+}
+
 export function collectSiteCmsReferences(
   value: unknown,
   options?: { targetAreaId?: number },
@@ -247,7 +260,26 @@ export async function replaceSiteCmsReferencesWithDb(
     const validIds = await selectSiteLibraryAssetIdsWithDb(db, input.siteId, assetIds);
     const invalidId = assetIds.find((assetId) => !validIds.has(assetId));
     if (invalidId != null) {
-      throw new Error(`CMS Asset reference #${invalidId} is not owned by this Site Media Space.`);
+      throw new SiteCmsDeadReferenceError(
+        `CMS Asset reference #${invalidId} is not owned by this Site Media Space.`,
+      );
+    }
+  }
+  const pageScopeIds = [...new Set(input.references.flatMap((entry) =>
+    entry.reference.kind === "page" && entry.reference.target.kind === "site"
+      ? [entry.reference.target.pageScopeId]
+      : [],
+  ))];
+  if (pageScopeIds.length > 0) {
+    // Asked here because the foreign key would refuse the insert below as a server error.
+    const { rows } = await db.query<{ id: number }>(
+      `SELECT id FROM phis.site_page_scopes WHERE site_id = $1 AND id = ANY($2::int[])`,
+      [input.siteId, pageScopeIds],
+    );
+    const existing = new Set(rows.map((row) => row.id));
+    const missingId = pageScopeIds.find((pageScopeId) => !existing.has(pageScopeId));
+    if (missingId != null) {
+      throw new SiteCmsDeadReferenceError(`CMS Page reference #${missingId} does not exist in this Site.`);
     }
   }
   if (LIVE_REVISION_POINTERS[input.sourceKind] && input.sourceRevisionId != null) {

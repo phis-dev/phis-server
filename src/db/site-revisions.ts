@@ -244,6 +244,7 @@ async function listRevisionRowsWithDb(
   table: SiteRevisionTable,
   scopeId: number,
   part: AreaRevisionPart | null,
+  page: SiteRevisionHistoryPage,
 ) {
   const { rows } = await db.query<{
     id: number;
@@ -302,8 +303,10 @@ async function listRevisionRowsWithDb(
      LEFT JOIN phis.user_profiles saved_profile
        ON saved_profile.user_id = saved.user_id
      WHERE revision.${table.scopeColumn} = $1${part ? ` AND ${areaPartSql("revision", part)}` : ""}
-     ORDER BY revision.created_at DESC, revision.id DESC`,
-    [scopeId],
+       AND ($2::int IS NULL OR revision.id < $2)
+     ORDER BY revision.id DESC
+     LIMIT $3`,
+    [scopeId, page.before ?? null, page.limit ?? SITE_REVISION_HISTORY_DEFAULT_LIMIT],
   );
 
   return rows;
@@ -525,9 +528,19 @@ async function assertRevisionsOfAreaPartWithDb(
   }
 }
 
+export const SITE_REVISION_HISTORY_DEFAULT_LIMIT = 50;
+export const SITE_REVISION_HISTORY_MAX_LIMIT = 200;
+
+/**
+ * A page of history, newest first: at most `limit` revisions older than the revision `before`. Ids come
+ * from a sequence, so they order as the revisions were made, and a `before` that was deleted still works.
+ */
+export type SiteRevisionHistoryPage = { limit?: number; before?: number | null };
+
 export async function listSiteRevisionHistory(
   siteId: number,
   input: SiteRevisionScopeInput,
+  page: SiteRevisionHistoryPage = {},
 ): Promise<SiteRevisionHistoryResult> {
   if (!Number.isInteger(siteId) || siteId <= 0) {
     throw new Error("siteId must be a positive integer.");
@@ -552,6 +565,7 @@ export async function listSiteRevisionHistory(
     SITE_REVISION_TABLES[scope.kind],
     scope.scopeId,
     scope.kind === "area" ? scope.part : null,
+    page,
   );
   return {
     scope: scopeSummary,
