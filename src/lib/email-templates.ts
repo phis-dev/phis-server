@@ -1,7 +1,8 @@
 import "server-only";
 
+import { phisMailLineReadsAsLink } from "@phis/contracts/email-proof";
+
 import { sendEmail } from "@/lib/email";
-import { phiMailLineReadsAsLink } from "@/lib/email-proofs/mail-line";
 import { PHI_CANONICAL_SOURCE_LOCALE, normalizeLocale } from "@/lib/locale";
 import { translateWithCache } from "@/lib/translations";
 
@@ -300,7 +301,7 @@ export async function resolveEmailTemplate(
     const { text, ctx } = context.afterCodeLine;
     const translated = await translateTemplateText({ text }, normalizedLocale, ctx, safeContext, (value) => value);
     // A translation is held to what the source was: no link. Else the source, else nothing.
-    const line = [translated, text].find((candidate) => !phiMailLineReadsAsLink(candidate));
+    const line = [translated, text].find((candidate) => !phisMailLineReadsAsLink(candidate));
     // Somebody else's words, so escaped; the code is drawn between the second line and this one.
     if (line !== undefined) translatedLines.splice(2, 0, escapeHtml(line));
   }

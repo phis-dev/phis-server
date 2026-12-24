@@ -100,7 +100,8 @@ export async function answerSiteProductDirectory(request: NextRequest, context: 
   }
 
   const search = searchParams.get("q")?.trim() ?? "";
-  if (search.length > SEARCH_MAX_LENGTH) return refuse(400, `q has at most ${SEARCH_MAX_LENGTH} characters.`);
+  // Characters are code points, not UTF-16 units.
+  if ([...search].length > SEARCH_MAX_LENGTH) return refuse(400, `q has at most ${SEARCH_MAX_LENGTH} characters.`);
 
   const { page, pageSize } = parsePhiPagination(searchParams);
   const result = await listProductDirectory(getPool(), {

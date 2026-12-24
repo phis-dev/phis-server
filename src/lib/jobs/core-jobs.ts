@@ -48,6 +48,7 @@ import {
   settlePhiEmailProofsLimitNotices,
   settlePhiMediaSiteLimitNotices,
   settlePhiNotificationsUndeliverableNotices,
+  settlePhiSiteMemoryKilledNotices,
 } from "@/lib/notices/core-conditions";
 import { collectDuePhisPaymentRecords, reconcileUnresolvedPhisPayments, runDuePhisPaymentSubscriptions } from "@/lib/payments/runtime";
 import { failPhisProviderDocuments, phisProviderDocumentCollector, removeExpiredPhisBillingDocuments, voidIncompletePhisBillingDocuments } from "@/lib/billing/documents";
@@ -230,10 +231,11 @@ export const PHI_CORE_JOBS: readonly PhiCoreJob[] = Object.freeze([
   {
     id: "upload-sessions.prune",
     schedule: { every: "hourly" },
-    summary: "Releases the reservations of upload sessions that ran out and judges the Sites' media limits.",
+    summary: "Releases the reservations of upload sessions that ran out and judges the Sites' media limits and memory kill notices.",
     async run(signal: AbortSignal) {
       await releaseExpiredPhisUploadSessions(getPool(), { signal });
       if (!signal.aborted) await settlePhiMediaSiteLimitNotices();
+      if (!signal.aborted) await settlePhiSiteMemoryKilledNotices();
     },
   },
   {

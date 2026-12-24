@@ -1,4 +1,4 @@
-import { afterAll, beforeAll, describe, expect, it } from "vitest";
+import { afterAll, beforeAll, describe, expect, it, vi } from "vitest";
 
 import {
   closePhiTestPool,
@@ -402,6 +402,39 @@ describe("Widget content published apart from structure, against PostgreSQL", ()
     });
     expect(await contentRow(presetId)).not.toBeNull();
     expect(await contentRow(orphanId)).toBeNull();
+  });
+
+  it("locks the Widgets a save drops with those it writes, so a content publish naming one cannot deadlock", async () => {
+    const path = `/pgtest-lock-${Math.random().toString(36).slice(2)}`;
+    const root = draftId();
+    const dropped = draftId();
+    const kept = draftId();
+    // The dropped Widget's row is made first, so it has the lower id and a batch takes it first.
+    const created = await saveSitePageDraftRevision(
+      site.id,
+      pageInput(path, { root, text: dropped }, "One", null, null, [{ id: kept, text: "One" }]),
+      { createOnly: true },
+    );
+    const first = (await contentRow(dropped))!;
+    const second = (await contentRow(kept))!;
+    expect(first.id).toBeLessThan(second.id);
+    const pool = await requirePhiTestDatabase();
+
+    await withPhiTestClient(async (client) => {
+      await client.query("BEGIN");
+      const lock = (id: number) => client.query("SELECT 1 FROM phis.site_content WHERE id = $1 FOR UPDATE", [id]);
+      await lock(first.id);
+      const saving = saveSitePageDraftRevision(site.id, {
+        ...pageInput(path, { root, text: kept }, "Two", created.contentVersions[kept]!),
+        draft: created.draft,
+      });
+      await vi.waitFor(async () => expect((await pool.query(
+        `SELECT 1 FROM pg_stat_activity WHERE datname = current_database() AND wait_event_type = 'Lock'
+           AND query LIKE '%site_content%'`)).rowCount).toBeGreaterThan(0));
+      await lock(second.id);
+      await client.query("COMMIT");
+      await expect(saving).resolves.toMatchObject({ contentVersions: { [kept]: expect.any(Number) } });
+    });
   });
 
   it("takes a Module's Page back to its preset, keeping the content of the preset's nodes", async () => {

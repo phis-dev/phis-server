@@ -2,7 +2,7 @@ import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "nod
 import { tmpdir } from "node:os";
 import path from "node:path";
 
-import { afterEach, describe, expect, it } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
 import { resolvePhisHostLayout } from "../lib/host-layout.ts";
 import { resolvePhiStageUnit } from "./proxy.mts";
@@ -19,6 +19,8 @@ import {
   resolvePhiWinswExecutable,
   type PhiProcessResult,
   type PhiProcessRunner,
+  resolvePhiWindowsSystemCommand,
+  commandExists,
 } from "./service.mts";
 import { planPhiWindowsStageAcls, planPhiWindowsStageClosing, resolvePhiWindowsServiceSid } from "./windows-acl.mts";
 
@@ -119,7 +121,27 @@ describe("systemd", () => {
   });
 });
 
+describe("the programs of the Windows system", () => {
+  it("are looked for on the PATH alone, never in the current folder", () => {
+    vi.stubEnv("SystemRoot", "C:\\Windows");
+    const { calls, runner } = fakeRunner();
+    expect(commandExists("caddy", "win32", runner)).toBe(true);
+    expect(calls).toEqual(["C:\\Windows\\System32\\where.exe /q $PATH:caddy"]);
+    vi.unstubAllEnvs();
+  });
+
+  it("are named by their full path in the system directory, and by no bare name without one", () => {
+    expect(resolvePhiWindowsSystemCommand("icacls.exe", { SystemRoot: "D:\\Windows" })).toBe("D:\\Windows\\System32\\icacls.exe");
+    expect(() => resolvePhiWindowsSystemCommand("sc.exe", {})).toThrow(/SystemRoot is not set/u);
+  });
+});
+
 describe("WinSW", () => {
+  // The system's programs are called by their full path, never by a bare name.
+  beforeEach(() => void vi.stubEnv("SystemRoot", "C:\\Windows"));
+  afterEach(() => void vi.unstubAllEnvs());
+  const system32 = "C:\\Windows\\System32";
+
   const stageRoot = "C:\\ProgramData\\phis\\stages\\prod";
   const target = { stage: "prod", root: stageRoot, name: "phis-prod" };
   const serviceExe = "C:\\ProgramData\\phis\\stages\\prod\\service\\phis-prod.exe";
@@ -157,19 +179,19 @@ describe("WinSW", () => {
   }
 
   // What every enable runs before it writes the stage's .env: no service yet, so no account.
-  const closing = `icacls ${stageRoot} /inheritance:r /grant:r *S-1-5-18:(OI)(CI)F /grant:r *S-1-5-32-544:(OI)(CI)F`;
+  const closing = `${system32}\\icacls.exe ${stageRoot} /inheritance:r /grant:r *S-1-5-18:(OI)(CI)F /grant:r *S-1-5-32-544:(OI)(CI)F`;
   const envWrite = `write ${stageRoot}\\.env`;
   // What every enable runs between installing (or re-pointing) the service and starting it.
   const sid = "*S-1-5-80-1716864358-3299740524-1969328918-2459088120-4048888724";
   const icacls = [
-    `icacls ${stageRoot} /inheritance:r /grant:r *S-1-5-18:(OI)(CI)F /grant:r *S-1-5-32-544:(OI)(CI)F /grant:r ${sid}:(OI)(CI)M`,
-    `icacls ${stageRoot}\\config /reset /T /C /L /Q`,
-    `icacls ${stageRoot}\\config /grant:r ${sid}:(OI)(CI)M`,
-    `icacls ${stageRoot}\\.env /reset`,
-    `icacls C:\\ProgramData\\phis\\logs\\prod /inheritance:r /grant:r *S-1-5-18:(OI)(CI)F /grant:r *S-1-5-32-544:(OI)(CI)F /grant:r ${sid}:(OI)(CI)M`,
-    `icacls C:\\ProgramData\\phis\\media /inheritance:r /grant:r *S-1-5-18:(OI)(CI)F /grant:r *S-1-5-32-544:(OI)(CI)F /grant:r ${sid}:(OI)(CI)M`,
-    `icacls C:\\ProgramData\\phis\\sites /grant:r ${sid}:(OI)(CI)M`,
-    `icacls C:\\ProgramData\\phis\\npm-cache /grant:r ${sid}:(OI)(CI)M`,
+    `${system32}\\icacls.exe ${stageRoot} /inheritance:r /grant:r *S-1-5-18:(OI)(CI)F /grant:r *S-1-5-32-544:(OI)(CI)F /grant:r ${sid}:(OI)(CI)M`,
+    `${system32}\\icacls.exe ${stageRoot}\\config /reset /T /C /L /Q`,
+    `${system32}\\icacls.exe ${stageRoot}\\config /grant:r ${sid}:(OI)(CI)M`,
+    `${system32}\\icacls.exe ${stageRoot}\\.env /reset`,
+    `${system32}\\icacls.exe C:\\ProgramData\\phis\\logs\\prod /inheritance:r /grant:r *S-1-5-18:(OI)(CI)F /grant:r *S-1-5-32-544:(OI)(CI)F /grant:r ${sid}:(OI)(CI)M`,
+    `${system32}\\icacls.exe C:\\ProgramData\\phis\\media /inheritance:r /grant:r *S-1-5-18:(OI)(CI)F /grant:r *S-1-5-32-544:(OI)(CI)F /grant:r ${sid}:(OI)(CI)M`,
+    `${system32}\\icacls.exe C:\\ProgramData\\phis\\sites /grant:r ${sid}:(OI)(CI)M`,
+    `${system32}\\icacls.exe C:\\ProgramData\\phis\\npm-cache /grant:r ${sid}:(OI)(CI)M`,
   ];
 
   it("is unavailable until the WinSW executable is there", () => {
@@ -210,7 +232,7 @@ describe("WinSW", () => {
       closing,
       envWrite,
       `${serviceExe} status`,
-      "sc.exe config phis-prod obj= NT SERVICE\\phis-prod start= auto",
+      `${system32}\\sc.exe config phis-prod obj= NT SERVICE\\phis-prod start= auto`,
       ...icacls,
       `${serviceExe} restart`,
     ]);

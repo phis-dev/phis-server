@@ -22,6 +22,9 @@ const DEFAULT_INSTANCE_PORT_BASE = 52000;
 export const PHIS_STATIC_POOL_RELEASES_DEFAULT = 3;
 export const PHIS_STATIC_POOL_RELEASES_MIN = 1;
 export const PHIS_STATIC_POOL_RELEASES_MAX = 50;
+/** Where a Site's units record their kills for lack of memory, in its source directory. */
+const PHIS_SITE_MEMORY_KILLS_FILE = ".phis/memory-kills";
+
 /** The static pool's directory in the Site's source directory, unless `sites.staticPoolPathRoot` is set. */
 export const PHIS_SITE_STATIC_POOL_DIRECTORY = "static-pool";
 
@@ -770,7 +773,7 @@ Environment=NODE_ENV=production
 Environment=HOSTNAME=127.0.0.1
 Environment=PORT=${port}
 ${renderSystemdServiceCommon(site, settings, options)}${runtimeDirectory}ExecStart=/usr/bin/node server.js
-${renderSystemdStopLines()}
+${renderSystemdMemoryKillLines(site, settings, "single")}${renderSystemdStopLines()}
 [Install]
 WantedBy=multi-user.target`;
 }
@@ -782,11 +785,48 @@ StartLimitBurst=10
 `;
 }
 
-/** The Site's slice, and one instance's own memory limit where it has one. */
+/**
+ * The Site's slice, and one instance's own memory limit where it has one: the hard limit, and a soft one at
+ * `SITE_MEMORY_HIGH_PERCENT` of it, where the kernel reclaims and slows the processes and kills nothing.
+ */
 function renderSystemdSliceLines(site: SiteDeploymentRecord, settings?: SiteDeploymentSettings) {
   const { instanceMemoryMaxMb } = resolveSiteLimits(site, settings);
   return `Slice=${resolveSiteSliceName(site.key)}
-${instanceMemoryMaxMb === undefined ? "" : `MemoryMax=${instanceMemoryMaxMb}M\n`}`;
+${instanceMemoryMaxMb === undefined ? "" : `MemoryHigh=${Math.floor((instanceMemoryMaxMb * SITE_MEMORY_HIGH_PERCENT) / 100)}M\n${renderSystemdMemoryMaxLines(instanceMemoryMaxMb)}`}`;
+}
+
+/**
+ * Close to the hard limit on purpose: the brake above the soft limit grows with the distance, and at 90 % a
+ * process that only grows crawls for minutes instead of being ended and restarted. At the soft limit the
+ * kernel first reclaims what can be reclaimed.
+ */
+const SITE_MEMORY_HIGH_PERCENT = 97;
+
+/** A memory limit that holds on a host with swap too: `MemoryMax` alone bounds RAM, and swap is unlimited. */
+function renderSystemdMemoryMaxLines(megabytes: number) {
+  return `MemoryMax=${megabytes}M\nMemorySwapMax=0\n`;
+}
+
+/**
+ * What a unit does when one of its processes is killed for lack of memory -- by its own limit, the slice's
+ * or the host's, which systemd does not tell apart: the unit stops (and an instance is started again), and
+ * the hook prints a line for the journal and appends `<UTC time> <unit> <host>` to the file the Site reports
+ * to Core. Shell only, as systemd restarts the unit once the hook has ended. `unit` is `single`, `%i` or
+ * `build`; `$$` and `%%` are `$` and `%` to systemd.
+ */
+function renderSystemdMemoryKillLines(site: SiteDeploymentRecord, settings: SiteDeploymentSettings | undefined, unit: string) {
+  const script = [
+    'test "$$SERVICE_RESULT" = oom-kill || exit 0',
+    "t=$$(date -u +%%Y-%%m-%%dT%%H:%%M:%%SZ)",
+    "h=$$(uname -n)",
+    `echo "phis: unit ${unit} was ended for lack of memory on $$h at $$t."`,
+    `echo "$$t ${unit} $$h" >> "$$PHIS_SITE_MEMORY_KILLS_FILE"`,
+  ].join("; ");
+  return `# A kill for lack of memory is written to the journal and kept for Core.
+Environment=PHIS_SITE_MEMORY_KILLS_FILE=${requireUnitSourcePath(site, settings)}/${PHIS_SITE_MEMORY_KILLS_FILE}
+OOMPolicy=stop
+ExecStopPost=-/bin/sh -c '${script}'
+`;
 }
 
 /**
@@ -806,7 +846,7 @@ export function resolveSiteBuildUnitName(siteKey: string) {
 export function buildSystemdSlice(site: SiteDeploymentRecord, settings?: SiteDeploymentSettings) {
   const limits = resolveSiteLimits(site, settings);
   const lines = [
-    limits.memoryMaxMb === undefined ? null : `MemoryMax=${limits.memoryMaxMb}M`,
+    limits.memoryMaxMb === undefined ? null : renderSystemdMemoryMaxLines(limits.memoryMaxMb).trimEnd(),
     limits.cpuQuotaPercent === undefined ? null : `CPUQuota=${limits.cpuQuotaPercent}%`,
     limits.tasksMax === undefined ? null : `TasksMax=${limits.tasksMax}`,
   ].filter((line): line is string => line !== null);
@@ -837,10 +877,10 @@ Description=${unitDescriptionName(site)} site build
 Type=oneshot
 ${renderSystemdAccountLines(site, settings)}WorkingDirectory=${source}
 Slice=${resolveSiteSliceName(site.key)}
-${buildMemoryMaxMb === undefined ? "" : `MemoryMax=${buildMemoryMaxMb}M\n`}OOMScoreAdjust=500
+${buildMemoryMaxMb === undefined ? "" : renderSystemdMemoryMaxLines(buildMemoryMaxMb)}OOMScoreAdjust=500
 ${renderSystemdHardeningLines(options)}Environment=npm_config_cache=${source}/.phis/npm-cache
 ExecStart=${resolveSiteCliPath(site, settings)} build-run ${site.key}
-# Up to ${SITE_BUILD_LOCK_WAIT_SECONDS} s waiting for a free build slot of the host, plus ${SITE_BUILD_RUN_SECONDS} s for the build.
+${renderSystemdMemoryKillLines(site, settings, "build")}# Up to ${SITE_BUILD_LOCK_WAIT_SECONDS} s waiting for a free build slot of the host, plus ${SITE_BUILD_RUN_SECONDS} s for the build.
 TimeoutStartSec=${SITE_BUILD_TIMEOUT_SECONDS}
 `;
 }
@@ -983,7 +1023,7 @@ ${renderSystemdServiceCommon(site, settings, options)}# phis-site drain --site $
 RuntimeDirectory=${resolveSiteRuntimeDirectoryName(site.key)}@%i
 ExecStartPre=/usr/bin/test -n "\${PHIS_SITE_PORT_%i}"
 ExecStart=/usr/bin/env PORT=\${PHIS_SITE_PORT_%i} /usr/bin/node server.js
-${renderSystemdStopLines()}
+${renderSystemdMemoryKillLines(site, settings, "%i")}${renderSystemdStopLines()}
 [Install]
 WantedBy=multi-user.target`;
 }

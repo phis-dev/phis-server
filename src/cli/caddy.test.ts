@@ -6,6 +6,7 @@ import {
   PHIS_CADDY_SERVICE,
   renderPhiCaddyImport,
   renderPhiCaddyWinswXml,
+  resolvePhiCaddyExecutable,
   resolvePhiCaddyLayout,
   type PhiCaddyFileSystem,
 } from "./caddy.mts";
@@ -42,7 +43,8 @@ function fakeFileSystem(existing: Record<string, string> = {}) {
   return { fileSystem, files, directories, copies };
 }
 
-const windowsEnv = { ProgramData: String.raw`C:\ProgramData` };
+const windowsEnv = { ProgramData: String.raw`C:\ProgramData`, SystemRoot: String.raw`C:\Windows` };
+const system32 = (name: string) => String.raw`C:\Windows\System32` + `\\${name}.exe`;
 const windows = resolvePhiCaddyLayout("win32", windowsEnv);
 
 describe("Caddy's site file", () => {
@@ -129,15 +131,22 @@ describe("Caddy on Windows", () => {
     expect(copies).toEqual([`${winsw} -> ${service}`]);
     expect(calls).toEqual([
       `${caddy} validate --config ${windows.main} --adapter caddyfile`,
-      "netstat -ano -p TCP",
-      "netstat -ano -p TCPv6",
+      `${system32("netstat")} -ano -p TCP`,
+      `${system32("netstat")} -ano -p TCPv6`,
       `${service} install`,
-      `icacls ${windows.windows!.root} /inheritance:r /grant:r *S-1-5-18:(OI)(CI)F /grant:r *S-1-5-32-544:(OI)(CI)F /grant:r ${sid}:(OI)(CI)M`,
-      `icacls ${windows.windows!.logDirectory} /inheritance:r /grant:r *S-1-5-18:(OI)(CI)F /grant:r *S-1-5-32-544:(OI)(CI)F /grant:r ${sid}:(OI)(CI)M`,
-      "netsh advfirewall firewall delete rule name=phis Caddy (HTTP, HTTPS)",
-      `netsh advfirewall firewall add rule name=phis Caddy (HTTP, HTTPS) dir=in action=allow protocol=TCP localport=80,443 program=${caddy}`,
+      `${system32("icacls")} ${windows.windows!.root} /inheritance:r /grant:r *S-1-5-18:(OI)(CI)F /grant:r *S-1-5-32-544:(OI)(CI)F /grant:r ${sid}:(OI)(CI)M`,
+      `${system32("icacls")} ${windows.windows!.logDirectory} /inheritance:r /grant:r *S-1-5-18:(OI)(CI)F /grant:r *S-1-5-32-544:(OI)(CI)F /grant:r ${sid}:(OI)(CI)M`,
+      `${system32("netsh")} advfirewall firewall delete rule name=phis Caddy (HTTP, HTTPS)`,
+      `${system32("netsh")} advfirewall firewall add rule name=phis Caddy (HTTP, HTTPS) dir=in action=allow protocol=TCP localport=80,443 program=${caddy}`,
       `${service} start`,
     ]);
+  });
+
+  it("looks for caddy.exe on the PATH alone, not in the current folder", () => {
+    const where = `${system32("where")} $PATH:caddy.exe`;
+    const { calls, runner } = fakeRunner({ [where]: { stdout: `${caddy}\r\n` } });
+    expect(resolvePhiCaddyExecutable(windowsEnv, runner)).toBe(caddy);
+    expect(calls).toEqual([where]);
   });
 
   it("refuses to install Caddy where another program listens on 80 or 443, and names it", () => {
@@ -150,8 +159,8 @@ describe("Caddy on Windows", () => {
       "  TCP    10.0.0.5:52100         93.184.216.34:80       ESTABLISHED     900",
     ].join("\r\n");
     const { calls, runner } = fakeRunner({
-      "netstat -ano -p TCP": { stdout: netstat },
-      "tasklist": { stdout: '"System","4","Services","0","144 K"\r\n' },
+      [`${system32("netstat")} -ano -p TCP`]: { stdout: netstat },
+      [system32("tasklist")]: { stdout: '"System","4","Services","0","144 K"\r\n' },
     });
     const { fileSystem } = fakeFileSystem();
     expect(() => applyPhiCaddyConfig("site\n", { platform: "win32", env: windowsEnv, runner, fileSystem, caddyExecutable: caddy, winswExecutable: winsw }))

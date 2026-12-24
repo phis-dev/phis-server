@@ -5,11 +5,13 @@ import path from "node:path";
 import type { Pool } from "pg";
 
 import type { PhisMediaStorageAdapter } from "@phis/contracts/addon";
-import { PhisCdnCheckObjectFlags, PhisCdnCheckReportFlags } from "@phis/contracts/addon";
+import { PhisCdnCheckObjectFlags, PhisCdnCheckReportFlags, PhisCdnFileOrigin } from "@phis/contracts/addon";
 
 import { changeMediaSpaceUsedBytesWithDb, readSiteMediaSpaceIdWithDb } from "../db/media-space-quota.mts";
 import {
+  claimSiteCdnImport,
   hasOpenSiteCdnUploads,
+  listOpenSiteCdnUploads,
   listSiteCdnFiles,
   listSiteCdnGrants,
   readSiteCdn,
@@ -21,6 +23,7 @@ import {
   changeSiteCdnImportHost,
   type SiteCdnProfileRecord,
   type SiteCdnRecord,
+  type SiteCdnUploadRecord,
 } from "../db/site-cdn.mts";
 import { adoptPhisCdnObjects, checkPhisCdnBucket, withdrawPhisCdnFile } from "../lib/cdn-catalogue.mts";
 import {
@@ -30,6 +33,7 @@ import {
   namePhisCdnPlatform,
   newPhisCdnSigningSecret,
   PHIS_CDN_SIGNING_SECRET_PATTERN,
+  PhisCdnUploadStatusCode,
   phisCdnPublicUrl,
   phisCdnSigningSecretName,
   presentPhisCdnAdminFile,
@@ -39,6 +43,9 @@ import {
   readPhisCdnPublicBaseUrl,
 } from "../lib/cdn-core.ts";
 import {
+  abortPhisCdnUpload,
+  PHIS_CDN_IMPORT_LAPSE_MS,
+  PHIS_CDN_IMPORT_TTL_MS,
   prunePhisCdnUploads,
   publishPhisCdnFileFromDisk,
   PhisCdnPublishRefusal,
@@ -275,12 +282,40 @@ export async function attachCdn(deps: PhisCdnCommandDeps, flags: FlagMap) {
   };
 }
 
+/**
+ * Ends the imports nobody works on, parked or abandoned, which would otherwise hold a detach for as long
+ * as they may be carried on. Only where nothing else is open, so a detach that is refused destroys nothing.
+ * Claimed first, so a call that carries one on at the same moment keeps it.
+ */
+async function abortStoppedCdnImports(deps: PhisCdnCommandDeps, siteId: number) {
+  const imports = await listOpenSiteCdnUploads(deps.pool, siteId);
+  const stopped = (upload: SiteCdnUploadRecord) => upload.origin === PhisCdnFileOrigin.Addon && upload.sourceUrl !== null
+    && upload.status !== PhisCdnUploadStatusCode.Hashing
+    && (upload.heartbeatAt === null || Date.now() - Date.parse(upload.heartbeatAt) > PHIS_CDN_IMPORT_LAPSE_MS);
+  if (imports.length === 0 || !imports.every(stopped)) return;
+  const target = await openPhisCdnTargetForCli(deps, siteId);
+  for (const upload of imports) {
+    const claimed = await claimSiteCdnImport(deps.pool, {
+      token: upload.token,
+      newToken: randomBytes(32).toString("hex"),
+      lapseMs: PHIS_CDN_IMPORT_LAPSE_MS,
+      sourceUrl: upload.sourceUrl!,
+      ttlMs: PHIS_CDN_IMPORT_TTL_MS,
+    });
+    if (!claimed) continue;
+    await abortPhisCdnUpload(deps.pool, target, claimed, PhisCdnUploadStatusCode.Aborted, {
+      code: "detached", message: "Ended by phis cdn detach.",
+    });
+  }
+}
+
 export async function detachCdn(deps: PhisCdnCommandDeps, flags: FlagMap) {
   const site = await requireSite(deps.pool, flags);
   const cdn = await readSiteCdn(deps.pool, site.id);
   if (!cdn) throw new Error(`Site ${site.key} has no CDN.`);
   const offered = await listSiteCdnFiles(deps.pool, site.id, { limit: 1 });
   if (offered.length > 0) throw new Error(`The CDN of ${site.key} still offers files. Withdraw them first.`);
+  await abortStoppedCdnImports(deps, site.id);
   if (await hasOpenSiteCdnUploads(deps.pool, site.id)) {
     throw new Error(`The CDN of ${site.key} has uploads open. Abort them on the CDN page, or wait for cdn-uploads.prune.`);
   }

@@ -385,10 +385,12 @@ Contract:
 - Unique index `site_cdn_uploads_open_key_idx (site_id, object_key) WHERE status < 4`; index `(status, expires_at)`
 
 Contract:
-- An upload into the CDN that is not finished: a Maintainer's from the CDN page and an Add-on's import alike. The CLI keeps its own resume state beside the stage and never writes here.
+- An upload into the CDN that is not finished: a Maintainer's from the CDN page, an Add-on's import or put, and `phis cdn publish` alike. The CLI keeps the storage's name for its assembly beside the stage, not here.
 - The partial unique index is the lock: one open upload per key, a second is `busy`.
 - An open row (`status < 4`) holds a reservation of `size_bytes` in the Site Space's `reserved_bytes`. Whoever ends the row (`UPDATE ... WHERE status IN (open)`) gives it back, or -- for `published` -- moves it to `used_bytes` in the transaction that writes the catalogue row.
-- `expires_at` slides: a page's heartbeat or part pushes it a day ahead, an import's part 15 minutes. The Core job `cdn-uploads.prune` (hourly; by hand `phis maintain --task cdn-uploads`) aborts open rows past it, takes over `hashing` rows whose `heartbeat_at` is older than 10 minutes and finishes them, and deletes ended rows (`status >= 4`) 30 days after `updated_at`.
+- `expires_at` slides: a page's heartbeat or part pushes it a day ahead; an import's heartbeat (every 20 s, and each part) 36 hours where it can be resumed (a stated SHA-256 and more than one part), 15 minutes otherwise.
+- An import that can be resumed and stopped for a temporary cause is parked: `status` 2, `heartbeat_at` NULL, the reason in `error_code`/`error_message`, `expires_at` 36 hours ahead. A parked import, or one whose `heartbeat_at` is older than 60 seconds (abandoned), is claimed by one `UPDATE` that replaces `token`; renewing, parking and ending go by token. An import is never `hashing`.
+- The Core job `cdn-uploads.prune` (hourly; by hand `phis maintain --task cdn-uploads`) aborts open rows past it, takes over `hashing` rows whose `heartbeat_at` is older than 10 minutes and finishes them, and deletes ended rows (`status >= 4`) 30 days after `updated_at`.
 
 Added before v1 in place, without a schema version raised (2026-11-25). An existing database receives the two
 tables by hand, as the serving role (`database.uri`), in one transaction -- the `CREATE TABLE IF NOT EXISTS

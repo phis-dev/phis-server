@@ -18,6 +18,7 @@ const mocks = vi.hoisted(() => ({
   attemptLimit: vi.fn(),
   issuesCodes: vi.fn(),
   lock: vi.fn(),
+  ownPassword: vi.fn(),
   unproven: vi.fn(),
   enrolled: vi.fn(),
 }));
@@ -47,7 +48,10 @@ vi.mock("@/db/site-auth", () => ({
 }));
 vi.mock("@/db/user-accounts", () => ({ getUserAccountById: mocks.user }));
 vi.mock("@/lib/db", () => ({ withTransaction: async (body: (client: object) => unknown) => body({}) }));
-vi.mock("@/db/user-auth-identities", () => ({ lockPhiAccountForSignInRemoval: mocks.lock }));
+vi.mock("@/db/user-auth-identities", () => ({
+  lockPhiAccountForSignInRemoval: mocks.lock,
+  hasPhiOwnPasswordWithDb: mocks.ownPassword,
+}));
 vi.mock("@/db/user-auth-factors", () => ({
   PHI_AUTH_FACTOR_TYPES: { passkey: 1, totp: 2, recoveryCode: 3, emailCode: 4 },
   listConfirmedSecondFactorMethodKeys: mocks.enrolled,
@@ -81,7 +85,8 @@ const requiredPolicy = ruled("second-factor");
 const noPolicy = { recoveryPolicy: { recoveryCodes: true }, factorPolicy: { rules: [] } };
 const emailMethod = { methodKey: "email-otp", stage: "second-factor", enabled: true };
 const passwordMethod = { methodKey: "password", stage: "primary", enabled: true };
-const githubMethod = { methodKey: "github", stage: "primary", enabled: true };
+const githubProvider = { enabled: true, secretReference: "github", issuer: "https://github.com" };
+const githubMethod = { methodKey: "github", stage: "primary", enabled: true, provider: githubProvider };
 
 const factor = (id: string, type: number, confirmed = true) => ({
   id,
@@ -104,6 +109,7 @@ beforeEach(() => {
   mocks.session.mockResolvedValue({ id: "current-session", userId: 42, siteId: 7, coreRoleFlags: 0 });
   mocks.settings.mockResolvedValue({ policy: noPolicy, methods: [passwordMethod] });
   mocks.identities.mockResolvedValue([]);
+  mocks.ownPassword.mockResolvedValue(true);
   mocks.user.mockResolvedValue({ id: 42, passwordHash: "hash" });
   mocks.factors.mockResolvedValue([]);
   mocks.passkeys.mockResolvedValue([]);
@@ -147,17 +153,29 @@ describe("DELETE account/factors/:id", () => {
   });
 
   it("refuses the last passkey of an account without a password or a provider the Site offers", async () => {
-    mocks.user.mockResolvedValue({ id: 42, passwordHash: null });
-    mocks.identities.mockResolvedValue([{ providerKey: "google" }]);
+    mocks.ownPassword.mockResolvedValue(false);
+    mocks.identities.mockResolvedValue([{ providerKey: "google", issuer: "https://accounts.google.com" }]);
     mocks.factors.mockResolvedValue([factor("passkey", 1)]);
     mocks.passkeys.mockResolvedValue([{ id: "passkey", rpId: "example.test" }]);
     const response = await remove("passkey");
     expect(response.status).toBe(409);
     expect(await response.json()).toMatchObject({ code: "last_sign_in_method" });
 
-    mocks.identities.mockResolvedValue([{ providerKey: "github" }]);
+    mocks.identities.mockResolvedValue([{ providerKey: "github", issuer: "https://github.com" }]);
     mocks.settings.mockResolvedValue({ policy: noPolicy, methods: [githubMethod] });
     expect((await remove("passkey")).status).toBe(200);
+  });
+
+  it("does not count a password still to be changed, or an identity of an issuer the Site does not ask for", async () => {
+    mocks.factors.mockResolvedValue([factor("passkey", 1)]);
+    mocks.passkeys.mockResolvedValue([{ id: "passkey", rpId: "example.test" }]);
+    // The stored hash is there; the account may not sign in by it until it has set one of its own.
+    mocks.ownPassword.mockResolvedValue(false);
+    expect((await remove("passkey")).status).toBe(409);
+
+    mocks.identities.mockResolvedValue([{ providerKey: "github", issuer: "https://github.example" }]);
+    mocks.settings.mockResolvedValue({ policy: noPolicy, methods: [githubMethod] });
+    expect((await remove("passkey")).status).toBe(409);
   });
 
   it("does not count a password the Site does not accept", async () => {

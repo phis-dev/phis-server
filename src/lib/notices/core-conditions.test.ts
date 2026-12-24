@@ -2,6 +2,14 @@ import { describe, expect, it, vi } from "vitest";
 
 vi.mock("server-only", () => ({}));
 
+const memory = vi.hoisted(() => ({ open: vi.fn(), resolve: vi.fn() }));
+vi.mock("@/db/thread-notices", async (importOriginal) => ({
+  ...(await importOriginal<typeof import("@/db/thread-notices")>()),
+  listOpenPhisNoticesOfTopic: memory.open,
+}));
+vi.mock("./raise", () => ({ raisePhiCoreNotice: vi.fn(), resolvePhiCoreNotice: memory.resolve }));
+vi.mock("@/lib/db", async (importOriginal) => ({ ...(await importOriginal<typeof import("@/lib/db")>()), getPool: () => ({}) }));
+
 import type { PhisStoredNotice } from "@/db/thread-notices";
 
 import { PHIS_ADDON_EVENTS_STALL_MINUTES_DEFAULT } from "@phis/contracts/addon";
@@ -14,8 +22,10 @@ import {
   judgePhiEmailProofsLimit,
   judgePhiMediaSiteLimit,
   judgePhiNotificationsUndeliverable,
+  judgePhiSiteMemoryKilled,
   phiAddonNoticeKey,
   resolvePhiAddonEventsStallMinutes,
+  settlePhiSiteMemoryKilledNotices,
 } from "./core-conditions";
 
 /** The judgements of Core's condition notices, without a database: when each raises, follows, keeps and resolves. */
@@ -217,5 +227,23 @@ describe("email-proofs-limit-near", () => {
     expect(judge(3, false, 0)).toEqual([]);
     expect(judge(3, true, 0)).toEqual([{ siteId: 1, key: null, resolve: {} }]);
     expect(judgePhiEmailProofsLimit({ sites: [], open: [open(2)] })).toEqual([{ siteId: 2, key: null, resolve: {} }]);
+  });
+});
+
+describe("site-memory-killed", () => {
+  const raised = (siteId: number, key: string, minutes: number) =>
+    ({ siteId, key, params: {}, lastRaisedAt: minutesAgo(minutes).toISOString() }) as unknown as PhisStoredNotice;
+
+  it("resolves a notice 24 hours after its last raise, not before", () => {
+    expect(judgePhiSiteMemoryKilled({
+      open: [raised(1, "instance", 24 * 60), raised(1, "build", 24 * 60 - 1), raised(2, "instance", 3000)], now,
+    })).toEqual([{ siteId: 1, key: "instance", resolve: {} }, { siteId: 2, key: "instance", resolve: {} }]);
+  });
+
+  it("is settled from the open notices of its topic", async () => {
+    memory.open.mockResolvedValue([raised(1, "instance", 25 * 60), raised(1, "build", 5)]);
+    expect(await settlePhiSiteMemoryKilledNotices(now)).toEqual({ raised: 0, resolved: 1 });
+    expect(memory.open).toHaveBeenCalledWith({}, "@phis/server/core", "site-memory-killed");
+    expect(memory.resolve.mock.calls).toEqual([[{ siteId: 1, topic: "site-memory-killed", key: "instance", params: {} }]]);
   });
 });

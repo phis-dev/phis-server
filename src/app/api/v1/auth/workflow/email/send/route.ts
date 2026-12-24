@@ -29,7 +29,8 @@ function readBody(value: unknown): { purpose: Purpose; resend: boolean } | null 
 
 /**
  * Sends the session an e-mail code: `{ purpose: "sign-in" | "enrolment" | "proof", resend }`, nothing else.
- * `resend: false` answers a live code without a second mail. Answers `{ sentTo, expiresAt, resendAfter }`
+ * `resend: false` answers a live code, one whose mail went out, without a second mail; while a mail is still
+ * being sent every request is `429` with the wait. Answers `{ sentTo, expiresAt, resendAfter }`
  * (`sentTo` masked, `resendAfter` in seconds). `sign-in` for a challenge that asks for `email-otp`;
  * `enrolment` for a session `workflow/email/enroll` started one for; `proof` is refused.
  * `400 invalid_email_code_request`, `403 method_disabled`, `409 email_code_not_available`,

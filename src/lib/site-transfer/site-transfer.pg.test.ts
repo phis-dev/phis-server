@@ -634,6 +634,234 @@ describe("site export and import against PostgreSQL", () => {
   });
 
   /*
+   * A file holds what a Site shows, not what an Author is still working on. Only a value the file changes is
+   * written, so the unpublished edits of every other Widget stay the current version.
+   */
+  describe("unpublished edits of Widgets the file does not change", () => {
+    async function versionsOf(site: PhiTestSite) {
+      const { rows } = await getPool().query<{ instance_id: string; current: number; published: number | null; versions: number }>(
+        `SELECT c.instance_id, c.current_version_id AS current, c.published_version_id AS published,
+                (SELECT COUNT(*)::int FROM phis.site_content_versions v WHERE v.content_id = c.id) AS versions
+           FROM phis.site_content c WHERE c.site_id = $1`,
+        [site.id],
+      );
+      return new Map(rows.map((row) => [row.instance_id, row]));
+    }
+
+    /** Two texts and a picture, live; then an unpublished edit of the first text and of the picture. */
+    async function edited(kind: "page" | "area") {
+      const site = await createPhiTestSite(`transfer-edits-${kind}`);
+      const brand = await folder(site, "Brand");
+      const [shown, picked, other] = [
+        await assetIn(site, brand, "shown"), await assetIn(site, brand, "picked"), await assetIn(site, brand, "other"),
+      ];
+      const preset = { ownerModuleId: "@phis/ui/modules/app", presetKey: "app-area-preset", sourcePresetVersion: 1 };
+      const save = async (extra: Record<string, unknown>) => {
+        if (kind === "page") return savePage(site.id, page("/edits", extra));
+        const validated = validateCmsAreaPresetWriteInput({
+          area: "app", sourcePreset: preset, preset: { config: {} }, regions: [], overlays: [], layoutNodes: [], contentWidgets: [], controllerSettings: [], ...extra,
+        });
+        if (!validated.ok) throw new Error(`${validated.error} ${(validated.details ?? []).join(" ")}`);
+        return saveSiteAreaDraftRevision(site.id, validated.value, { createdByUserId: null });
+      };
+      const first = await save({});
+      const id = (sequence: number) => createPhiDraftCmsInstanceId({ domain: kind, draftRevisionId: first.revisionId, sequence });
+      const [root, a, b, picture] = [id(1), id(2), id(3), id(4)];
+      const widget = (widgetId: string, slotIndex: number, type: string, storage: string, field: string, value: unknown) => ({
+        id: widgetId, parentLayoutNodeId: root, widgetType: `@phis/ui/modules/core/widgets/${type}`, slotIndex,
+        config: { [field]: value }, contentBinding: { storage, sourceField: field },
+      });
+      const saved = await save({
+        draft: { revisionId: first.revisionId, version: first.draft.version, nextNodeSequence: 5 },
+        ...(kind === "page"
+          ? { page: { status: PhiCmsStatus.Published, flags: 0, visibilityMask: 1, contentRootLayoutNodeId: root, layoutConfig: {} } }
+          : { regions: [{ regionType: 1, rootLayoutNodeId: root }] }),
+        layoutNodes: [{ id: root, parentLayoutNodeId: null, widgetType: "@phis/ui/modules/core/layouts/flex-vertical", slotIndex: 0, config: { gap: 8 } }],
+        contentWidgets: [
+          widget(a, 0, "markdown", "markdown", "markdown", "A live"),
+          widget(b, 1, "markdown", "markdown", "markdown", "B live"),
+          widget(picture, 2, "image", "asset", "assetId", shown),
+        ],
+      });
+      if (kind === "page") {
+        await publishSitePageRevision(site.id, { texts: { mode: "none" }, areaMask: 1, address: { kind: "path", path: "/edits" } });
+      } else {
+        const sourcePreset = (saved as Awaited<ReturnType<typeof saveSiteAreaDraftRevision>>).sourcePreset!;
+        await publishSiteAreaRevision(site.id, { texts: { mode: "none" }, areaMask: 2, sourcePreset, revisionId: saved.revisionId });
+      }
+      const made = await versionsOf(site);
+      const rows = await readSiteWidgetContentRowsWithDb(getPool(), site.id, [a, b, picture]);
+      await publishSiteWidgetContents({
+        siteId: site.id, items: [...rows.values()].map((row) => ({ contentId: row.id, versionId: row.currentVersionId! })),
+      });
+      const edit = (instanceId: string, storage: "markdown" | "asset", value: string | number) => saveSiteWidgetContent({
+        siteId: site.id, instanceId, storage, value, baseVersionId: made.get(instanceId)!.current, slug: "unused", referenceAreaId: 1,
+      });
+      await edit(a, "markdown", "A edited");
+      await edit(picture, "asset", picked);
+
+      const parts: PhisSiteTransferPart[] = [kind === "page" ? "pages" : "structure"];
+      const exported = () => readPhisSiteSnapshot(getPool(), siteOf(site), parts, packages);
+      /** The export with the root's gap changed, as `area set` of another node does. */
+      const patched = async (change: (content: Record<string, { value: unknown }>) => void = () => {}) => {
+        const file = structuredClone(await exported());
+        const scope = kind === "page" ? file.parts.pages!.pages[0]! : file.parts.structure!.areas.app!;
+        scope.tree = patchPhisAreaNode(scope.tree, root, { gap: 16 });
+        change(scope.content);
+        // As an export names it, so that a value the test puts in resolves.
+        file.references.assets[String(other)] = { space: "site", folder: "Brand", name: "other.png", checksum: null };
+        return file;
+      };
+      const run = async (file: Awaited<ReturnType<typeof exported>>, publish: boolean) => {
+        const plan = await planOn(site, file, parts, { publish, force: true });
+        expect(plan.report.blockers).toEqual([]);
+        await applyPhisSiteImport(siteOf(site), file, plan, { kind: "operator" });
+        return plan.report.scopes.map((scope) => scope.action);
+      };
+      return { site, a, b, picture, shown, picked, other, exported, patched, run };
+    }
+
+    for (const kind of ["page", "area"] as const) {
+      it(`stay the current version of a ${kind}, and are not published with it`, async () => {
+        const { site, a, b, picture, other, exported, patched, run } = await edited(kind);
+        const before = await versionsOf(site);
+        expect(before.get(a)!.current).not.toBe(before.get(a)!.published);
+        expect(before.get(picture)!.current).not.toBe(before.get(picture)!.published);
+
+        // The export as it is: nothing to write at all.
+        expect(await run(await exported(), true)).toEqual(["unchanged"]);
+        // Values that only look different are the same values.
+        const spaced = await exported();
+        const spacedScope = kind === "page" ? spaced.parts.pages!.pages[0]! : spaced.parts.structure!.areas.app!;
+        spacedScope.content[b]!.value = "  B live\n";
+        expect(await run(spaced, true)).toEqual(["unchanged"]);
+        // A bound field in the config is not the Widget's value: nothing would be written, and the plan says so.
+        const inConfig = await exported();
+        const inConfigScope = kind === "page" ? inConfig.parts.pages!.pages[0]! : inConfig.parts.structure!.areas.app!;
+        inConfigScope.tree = patchPhisAreaNode(inConfigScope.tree, b, { markdown: "from a patch" });
+        expect(await run(inConfig, true)).toEqual(["unchanged"]);
+        // Another node changes: the tree is written, no content.
+        expect(await run(await patched(), false)).toEqual(["update"]);
+        expect(await versionsOf(site)).toEqual(before);
+        expect(await run(await patched(), true)).toEqual(["update"]);
+        expect(await versionsOf(site)).toEqual(before);
+
+        // Another Widget changes: it alone is written and published.
+        await run(await patched((content) => { content[b]!.value = "B from the file"; }), true);
+        const second = await versionsOf(site);
+        expect(second.get(a)).toEqual(before.get(a));
+        expect(second.get(picture)).toEqual(before.get(picture));
+        expect(second.get(b)!.versions).toBe(before.get(b)!.versions + 1);
+        expect(second.get(b)!.published).toBe(second.get(b)!.current);
+
+        // The file changes the very Widgets with an edit: the file wins.
+        await run(await patched((content) => {
+          content[a]!.value = "A from the file";
+          content[picture]!.value = other;
+        }), true);
+        const third = await versionsOf(site);
+        expect(third.get(a)!.versions).toBe(before.get(a)!.versions + 1);
+        expect(third.get(picture)!.versions).toBe(before.get(picture)!.versions + 1);
+        expect(third.get(a)!.published).toBe(third.get(a)!.current);
+        const now = await exported();
+        const nowScope = kind === "page" ? now.parts.pages!.pages[0]! : now.parts.structure!.areas.app!;
+        expect(nowScope.content[a]!.value).toBe("A from the file");
+        expect(nowScope.content[picture]!.value).toBe(other);
+      });
+    }
+  });
+
+  /*
+   * Preset nodes have one id on every Site, so content can be written for them with no stored tree around it --
+   * on the target while the file carries the same Widget inside a tree, or on both without one.
+   */
+  describe("unpublished edits of content the target holds without a tree", () => {
+    const owner = "@phis/pgtest-transfer/modules/x";
+    const identity = { domain: "page" as const, ownerModuleId: owner, presetKey: "held" };
+    const onPage = { scope: "page" as const, area: "public", path: null, ownerModuleId: owner, presetKey: "held" };
+    const write = (site: PhiTestSite, instanceId: string, value: string, baseVersionId: number | null = null) =>
+      saveSiteWidgetContent({
+        siteId: site.id, instanceId, storage: "text", value, baseVersionId, slug: `cms-widget-${instanceId}`,
+        referenceAreaId: 1, place: onPage,
+      });
+    const rowsOf = async (site: PhiTestSite, ids: string[]) => {
+      const rows = await readSiteWidgetContentRowsWithDb(getPool(), site.id, ids);
+      return ids.map((id) => {
+        const row = rows.get(id)!;
+        return { current: row.currentVersionId, published: row.publishedVersionId };
+      });
+    };
+    const run = async (site: PhiTestSite, file: Awaited<ReturnType<typeof readPhisSiteSnapshot>>, publish: boolean) => {
+      const plan = await planOn(site, file, ["pages"], { publish, force: true });
+      expect(plan.report.blockers).toEqual([]);
+      await applyPhisSiteImport(siteOf(site), file, plan, { kind: "operator" });
+      return plan.report;
+    };
+
+    it("stay where the file carries the live value inside a tree, and give way to a different one", async () => {
+      const node = createPhiPresetCmsInstanceId({ ...identity, nodeKey: "heading" });
+      const root = createPhiPresetCmsInstanceId({ ...identity, nodeKey: "root" });
+      // The source stored the Module Page, so its file carries the Widget in that tree's content.
+      const from = await createPhiTestSite("transfer-held-from");
+      await publishSiteWidgetContents({ siteId: from.id, items: [await write(from, node, "Shared")] });
+      await savePage(from.id, page("/held", {
+        sourcePreset: { ownerModuleId: owner, presetKey: "held", sourcePresetVersion: 1 },
+        page: { status: PhiCmsStatus.Published, flags: 0, visibilityMask: 1, contentRootLayoutNodeId: root, layoutConfig: {} },
+        layoutNodes: [{ id: root, parentLayoutNodeId: null, widgetType: "@phis/ui/modules/core/layouts/flex-vertical", slotIndex: 0, config: {} }],
+        contentWidgets: [{
+          id: node, parentLayoutNodeId: root, widgetType: "@phis/ui/modules/core/widgets/markdown", slotIndex: 0,
+          config: { text: "Shared" }, contentBinding: { storage: "text", sourceField: "text" },
+        }],
+      }));
+      await publishSitePageRevision(from.id, {
+        texts: { mode: "none" }, areaMask: 1, address: { kind: "preset", ownerModuleId: owner, presetKey: "held" },
+      });
+      const file = await readPhisSiteSnapshot(getPool(), siteOf(from), ["pages"], packages);
+      expect(file.parts.pages!.pages.map((entry) => entry.content[node]?.value)).toEqual(["Shared"]);
+
+      const to = await createPhiTestSite("transfer-held-to");
+      const live = await write(to, node, "Shared");
+      await publishSiteWidgetContents({ siteId: to.id, items: [live] });
+      const edit = await write(to, node, "Edited", live.versionId);
+      await run(to, file, true);
+      expect(await rowsOf(to, [node])).toEqual([{ current: edit.versionId, published: live.versionId }]);
+
+      const other = structuredClone(file);
+      other.parts.pages!.pages[0]!.content[node]!.value = "From the file";
+      await run(to, other, true);
+      const [after] = await rowsOf(to, [node]);
+      expect(after!.current).not.toBe(edit.versionId);
+      expect(after!.published).toBe(after!.current);
+      expect((await readPhisSiteSnapshot(getPool(), siteOf(to), ["pages"], packages)).parts.pages!.pages[0]!.content[node]!.value)
+        .toBe("From the file");
+    });
+
+    it("stay where the file carries it without a tree too, while what differs or was never live is written or published", async () => {
+      const [edited, changed, unpublished] = ["a", "b", "c"].map((key) => createPhiPresetCmsInstanceId({ ...identity, nodeKey: key }));
+      const site = await createPhiTestSite("transfer-held-loose");
+      const items = [await write(site, edited!, "A"), await write(site, changed!, "B")];
+      await publishSiteWidgetContents({ siteId: site.id, items });
+      const draft = await write(site, unpublished!, "C");
+      const edit = await write(site, edited!, "A edited", items[0]!.versionId);
+      const file = await readPhisSiteSnapshot(getPool(), siteOf(site), ["pages"], packages);
+
+      expect((await run(site, file, false)).contents.map((entry) => entry.action)).toEqual(["unchanged", "unchanged", "unchanged"]);
+      const contents = file.parts.pages!.contents!;
+      contents.find((entry) => entry.instanceId === changed)!.value = "B from the file";
+      // Live in the file, never published here: publishing is what there is to do, not a new version.
+      contents.find((entry) => entry.instanceId === unpublished)!.published = true;
+      const report = await run(site, file, true);
+      expect(Object.fromEntries(report.contents.map((entry) => [entry.instanceId, entry.action])))
+        .toEqual({ [edited!]: "unchanged", [changed!]: "update", [unpublished!]: "update" });
+      const [a, b, c] = await rowsOf(site, [edited!, changed!, unpublished!]);
+      expect(a).toEqual({ current: edit.versionId, published: items[0]!.versionId });
+      expect(b!.current).not.toBe(items[1]!.versionId);
+      expect(b!.published).toBe(b!.current);
+      expect(c).toEqual({ current: draft.versionId, published: draft.versionId });
+    });
+  });
+
+  /*
    * What an Author wrote on a Module's Page and a header nobody ever saved: content rows on preset nodes, with
    * no stored tree anywhere.
    */

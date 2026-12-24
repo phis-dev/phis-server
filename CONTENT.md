@@ -169,7 +169,8 @@ edits and are not queued.
 The queue (`GET /api/site/editor/releases`) lists one item per submitted `page`, `area`, `navigation` and
 `theme`, with `revisionId`, `submittedAt`, `submittedBy` and `draftAhead`; a `page` or `area` carries its
 `texts` (the submitted versions of its tree and the never-published ones that go live with it) and
-`emptyTexts`, the Site-created Widgets with no words at all. A Page adds `pendingPath` and `change` (`new`,
+`emptyTexts`, the Widgets that would show nothing after
+the release: a Site-created one with no words at all, or one whose image is cleared. A Page adds `pendingPath` and `change` (`new`,
 `update`, `delete`, `address`). `content` items are the submitted texts in no listed tree, `entry` items
 the submitted entries.
 

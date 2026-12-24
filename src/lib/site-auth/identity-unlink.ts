@@ -1,6 +1,6 @@
 import "server-only";
 
-import { pickSiteAuthMethod } from "@/db/site-auth";
+import { pickSiteAuthMethod, type SiteAuthMethod } from "@/db/site-auth";
 import { projectSiteAuthMethods } from "@/db/site-auth-config.mts";
 import { listUserAuthIdentities } from "@/db/site-auth";
 import {
@@ -34,11 +34,22 @@ export function phiSiteKeepsSignIn(
 ) {
   if (!site.config) return false;
   const methods = projectSiteAuthMethods(site.siteId, site.config);
-  if (kept.hasOwnPassword && isPasswordMethodEnabledIn(methods)) return true;
   if (pickSiteAuthMethod(methods, "passkey", "primary")?.enabled === true) {
     const { rpId } = resolvePasskeyRelyingParty(site.publicBaseUrl);
     if (kept.passkeys.some((passkey) => passkey.siteId === site.siteId && passkey.rpId === rpId)) return true;
   }
+  return phiSiteTakesPasswordOrIdentity(methods, kept);
+}
+
+/**
+ * The part of `phiSiteKeepsSignIn` a passkey is not needed for: a password the account set itself where the
+ * Site takes passwords, or a linked identity the Site's installation of that provider accepts.
+ */
+export function phiSiteTakesPasswordOrIdentity(
+  methods: readonly SiteAuthMethod[],
+  kept: { hasOwnPassword: boolean; identities: readonly LinkedIdentity[] },
+) {
+  if (kept.hasOwnPassword && isPasswordMethodEnabledIn(methods)) return true;
   return kept.identities.some((identity) => {
     const method = pickSiteAuthMethod(methods, identity.providerKey, "primary");
     return method?.enabled === true && method.provider?.enabled === true &&

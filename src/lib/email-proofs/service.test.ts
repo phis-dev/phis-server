@@ -12,7 +12,6 @@ import { readAccessBurstAddressKey } from "@/lib/access-records/normalize";
 import { createPhiEmailCode, isSamePhiEmailCode, PHI_EMAIL_CODE_DIGITS } from "@/lib/email-code-digits";
 
 import { normalizePhiEmailProofAddress } from "./address";
-import { phiMailLineReadsAsLink } from "./mail-line";
 import { digestPhiEmailProof, judgePhiEmailProofLimits, phiEmailProofCountingAddress } from "./service";
 import { readPhiEmailProofVisitorAddress } from "./visitor";
 
@@ -179,18 +178,5 @@ describe("the visitor of a route", () => {
     expect(readPhiEmailProofVisitorAddress(request("203.0.113.9:5123"), true)).toBeNull();
     expect(readPhiEmailProofVisitorAddress(request("unknown"), true)).toBeNull();
     expect(readPhiEmailProofVisitorAddress(request("2001:db8::1"), true)).toBe("2001:db8::1");
-  });
-});
-
-describe("a mail line that reads as a link", () => {
-  it("is known by a domain, an address or a scheme", () => {
-    for (const line of ["Pay at evil.example/x", "Write to help@evil.example", "See WWW.x", "https://x", "Call tel:123",
-      "Go to 203.0.113.9 now", "Visit ｅvil．example", "See bücher.example"]) {
-      expect(phiMailLineReadsAsLink(line), line).toBe(true);
-    }
-    for (const line of ["You need it to finish your order.", "You'll need it, e.g. for the order no. 5.",
-      "Sie brauchen ihn z.B. für die Bestellung.", "注文を完了するために必要です。次へ"]) {
-      expect(phiMailLineReadsAsLink(line), line).toBe(false);
-    }
   });
 });

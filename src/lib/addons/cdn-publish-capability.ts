@@ -74,6 +74,22 @@ export function buildPhisAddonCdnPublishCapability(input: {
           meta: { addonId, key, storage: "link", previousSourceUrl: from, sourceUrl: to },
         });
       },
+      onInterrupted: ({ key, reason, message, partsHeld, partsTotal }) => {
+        logRuntimeEvent("warn", "cdn.import.interrupted", {
+          message: `The import of ${key} was interrupted and is kept to be carried on: ${message}`,
+          siteKey,
+          pluginKey: addonId,
+          meta: { addonId, key, reason, partsHeld, partsTotal },
+        });
+      },
+      onResumed: ({ key, partsReused }) => {
+        logRuntimeEvent("info", "cdn.import.resumed", {
+          message: `${addonId} carries on the import of ${key}.`,
+          siteKey,
+          pluginKey: addonId,
+          meta: { addonId, key, partsReused },
+        });
+      },
     };
   }
 

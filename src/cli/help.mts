@@ -278,6 +278,16 @@ export function renderPhisCommandHelp(command: string, usageText: string) {
   ].filter((line, index, all) => line !== "" || all[index - 1] !== "").join("\n");
 }
 
+/**
+ * The help of the commands that begin with these words (`phis auth provider --help`), each as it prints its
+ * own; `null` where no command does.
+ */
+export function renderPhisGroupHelp(words: readonly string[], usageText: string) {
+  const prefix = `${words.join(" ")} `;
+  const commands = Object.keys(PHIS_COMMAND_FLAGS).filter((command) => command.startsWith(prefix));
+  return commands.length > 0 ? commands.map((command) => renderPhisCommandHelp(command, usageText)).join("\n\n") : null;
+}
+
 /** The commands by host, as docs/CLI.md lists them under "Commands by host". */
 export function renderPhisCommandsByHost() {
   const hosts: PhisCommandHost[] = ["core", "edge"];

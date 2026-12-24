@@ -1176,8 +1176,23 @@ origin row and the Site Space's bytes in one transaction:
   resolves to public (no private, loopback, link-local, ULA, multicast or reserved network), and the
   connection pinned to the address that was checked, so a second DNS answer -- rebinding -- never decides
   where the bytes come from. An HTML answer is refused. The body is read once in 16 MiB parts, two in
-  flight, hashed as it is read and compared before the upload is completed; a different length or hash, or
-  the caller's signal, aborts the assembly and leaves nothing behind. A link (`cdn-publish:v1.link`) takes
+  flight, hashed as it is read and compared before the upload is completed; a different length or hash
+  aborts the assembly and leaves nothing behind. A part address the storage no longer takes -- the Provider
+  signs them for a while only -- is signed again through `resumeUploadPlan`, 16 parts at a time.
+  **Resuming.** An import with a stated SHA-256 and more than one part is parked, not ended, where it stops
+  for a temporary cause (the caller's signal, network, DNS, timeout, source 408/429/5xx, storage or database
+  unreachable, busy or failing, a lapsed address or assembly): status `uploading`, no heartbeat, the reason in `error_code`/`error_message`, parts and
+  reservation kept for 36 h. A working import renews its heartbeat every 20 s; one silent for 60 s is
+  abandoned. The next import of the key claims a parked or abandoned row in one statement that replaces its
+  token, so a worker that wakes up can change nothing. It carries on where size, SHA-256, content type and
+  file flags are the same (the address may differ): the source is asked with `Range` from the first missing
+  part, and since a SHA-256 cannot be saved half way, the assembled object is read back from the bucket and
+  compared before it is recorded. While that runs the unchecked bytes lie at the file's key, as with an
+  upload from the CDN page; a mismatch deletes them, and so does a run that is parked before the hash is
+  verified (the next one then starts from zero). They stay until the next call or the row's expiry only where
+  Core dies during the read-back or the storage does not delete. A refusal the storage would repeat (another
+  4xx), a certificate error, a programming error or any unrecognised one ends the row. Anything else starts
+  again. A link (`cdn-publish:v1.link`) takes
   the same checks without fetching anything. A put (`cdn-publish:v1.put`) takes bytes the Add-on generated
   -- at most 16 MiB, one body -- with the same checks but the host list, Core hashing them; its origin row
   has no `source_url`.
@@ -1198,7 +1213,8 @@ what the catalogue's copies still hold.
 **Open uploads** live in `site_cdn_uploads`, one open row per key (`status < 4` is the lock), for the CDN
 page, imports, puts and `phis cdn publish` alike; row and reservation are opened and ended together. An object
 whose upload is open is not adopted. The Core job `cdn-uploads.prune` (hourly, and `phis maintain --task cdn-uploads`)
-aborts the open ones whose expiry passed, giving the reservation back and the assembly up, takes over a
+aborts the open ones whose expiry passed, giving the reservation back and the assembly up (a resumable import
+expires 36 h after its last sign of life, any other import or put 15 minutes), takes over a
 `hashing` one whose instance died and finishes it, and forgets ended rows after 30 days.
 
 **Content types.** The type is the one stated, else the extension's, else `application/octet-stream`.

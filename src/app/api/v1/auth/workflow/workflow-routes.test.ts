@@ -12,6 +12,7 @@ const mocks = vi.hoisted(() => ({
   confirmPending: vi.fn(),
   verifyRegistration: vi.fn(),
   revokePending: vi.fn(),
+  lapsed: vi.fn(),
   methods: [] as Array<{ methodKey: string; stage: string; enabled: boolean }>,
 }));
 
@@ -41,6 +42,7 @@ vi.mock("@/db/site-auth", () => ({
 }));
 vi.mock("@/db/user-sessions", () => ({
   getSessionFromRequest: mocks.session,
+  hasLapsedSignInFromRequest: mocks.lapsed,
   revokeOtherPendingUserSessionsForSite: mocks.revokePending,
 }));
 vi.mock("@/db/user-accounts", () => ({ getUserAccountById: async () => ({ emailNormalized: "a@example.test" }) }));
@@ -68,6 +70,7 @@ import { POST as registerPasskey } from "../account/passkeys/register/verify/rou
 import { POST as confirmTotp } from "./totp/confirm/route";
 import { POST as enrollTotp } from "./totp/enroll/route";
 import { POST as verify } from "./verify/route";
+import { GET as readWorkflow } from "./route";
 
 const request = () =>
   new NextRequest("https://server.test/api", { method: "POST", body: JSON.stringify({ methodKey: "totp", code: "000000" }) });
@@ -206,5 +209,22 @@ describe("the method a code answers", () => {
     const beside = await answer();
     expect(beside.status).toBe(409);
     expect(await beside.json()).toMatchObject({ code: "email_code_not_available" });
+  });
+});
+
+describe("GET workflow without a session", () => {
+  const read = () => readWorkflow(new NextRequest("https://server.test/api/v1/auth/workflow"));
+
+  it("says a sign-in lapsed only where the request carries that sign-in", async () => {
+    mocks.session.mockResolvedValue(null);
+    mocks.lapsed.mockResolvedValue(false);
+    const visitor = await read();
+    expect(visitor.status).toBe(401);
+    expect(await visitor.json()).toEqual({ authenticated: false });
+
+    mocks.lapsed.mockResolvedValue(true);
+    const lapsed = await read();
+    expect(lapsed.status).toBe(401);
+    expect(await lapsed.json()).toEqual({ authenticated: false, code: "sign_in_lapsed" });
   });
 });

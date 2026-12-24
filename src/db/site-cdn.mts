@@ -671,6 +671,49 @@ export async function renewSiteCdnUpload(db: Queryable, token: string, ttlMs: nu
   return rowCount === 1;
 }
 
+/**
+ * Takes an Add-on's import over, whose row is parked (no heartbeat) or abandoned (a heartbeat older than
+ * `lapseMs`), and gives it the source asked for now. One statement, so of two callers one wins. The new
+ * token is the fence: renew, park and end all go by token, so a worker that wakes up changes nothing. Null
+ * where the row is being worked on, has ended, or is not an import (`source_url` excludes a put).
+ */
+export async function claimSiteCdnImport(db: Queryable, input: {
+  token: string;
+  newToken: string;
+  lapseMs: number;
+  sourceUrl: string;
+  ttlMs: number;
+}): Promise<SiteCdnUploadRecord | null> {
+  const { rows } = await db.query<UploadRow>(
+    `UPDATE phis.site_cdn_uploads
+        SET token = $2, heartbeat_at = NOW(), expires_at = NOW() + MAKE_INTERVAL(secs => $3::float8 / 1000),
+            source_url = $4, error_code = NULL, error_message = NULL, updated_at = NOW()
+      WHERE token = $1 AND origin = $5::smallint AND source_url IS NOT NULL AND status IN ($6::smallint, $7::smallint)
+        AND (heartbeat_at IS NULL OR heartbeat_at < NOW() - MAKE_INTERVAL(secs => $8::float8 / 1000))
+      RETURNING ${UPLOAD_COLUMNS}`,
+    [
+      input.token, input.newToken, input.ttlMs, input.sourceUrl, PhisCdnFileOrigin.Addon,
+      PhisCdnUploadStatusCode.Pending, PhisCdnUploadStatusCode.Uploading, input.lapseMs,
+    ],
+  );
+  return rows[0] ? mapUpload(rows[0]) : null;
+}
+
+/**
+ * Leaves an interrupted import for a later call: `uploading` without a heartbeat, why it stopped, its
+ * reservation and its parts kept for `ttlMs`. False where the row is not this worker's any more.
+ */
+export async function parkSiteCdnImport(db: Queryable, token: string, error: { code: string; message: string }, ttlMs: number) {
+  const { rowCount } = await db.query(
+    `UPDATE phis.site_cdn_uploads
+        SET status = $2::smallint, heartbeat_at = NULL, error_code = $3, error_message = $4,
+            expires_at = NOW() + MAKE_INTERVAL(secs => $5::float8 / 1000), updated_at = NOW()
+      WHERE token = $1 AND status IN ($6::smallint, $2::smallint)`,
+    [token, PhisCdnUploadStatusCode.Uploading, error.code, error.message.slice(0, 1000), ttlMs, PhisCdnUploadStatusCode.Pending],
+  );
+  return rowCount === 1;
+}
+
 /** Moves a pending or uploading upload to `hashing`. False where it was not in either. */
 export async function startSiteCdnUploadHashing(db: Queryable, token: string) {
   const { rowCount } = await db.query(

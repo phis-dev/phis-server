@@ -1,8 +1,7 @@
 import { NextRequest, NextResponse } from "next/server";
 
-import { listUserAuthIdentities, pickSiteAuthMethod, readSiteAuthSettings } from "@/db/site-auth";
-import { getUserAccountById } from "@/db/user-accounts";
-import { lockPhiAccountForSignInRemoval } from "@/db/user-auth-identities";
+import { listUserAuthIdentities, readSiteAuthSettings } from "@/db/site-auth";
+import { hasPhiOwnPasswordWithDb, lockPhiAccountForSignInRemoval } from "@/db/user-auth-identities";
 import { deleteUserAuthFactor, listUserAuthFactors, PHI_AUTH_FACTOR_TYPES } from "@/db/user-auth-factors";
 import { listUserPasskeys } from "@/db/user-passkeys";
 import { withTransaction } from "@/lib/db";
@@ -10,6 +9,7 @@ import { enabledSecondFactorMethodKeys } from "@/lib/site-auth/assurance";
 import { requirePhisAuthSession } from "@/lib/site-auth/auth-request";
 import { readPhiFactorDemand } from "@/lib/site-auth/contracts";
 import { decideFactorRemoval, type RemovableFactor } from "@/lib/site-auth/factor-removal";
+import { phiSiteTakesPasswordOrIdentity } from "@/lib/site-auth/identity-unlink";
 import { resolvePasskeyRelyingParty } from "@/lib/site-auth/passkey-scope";
 
 export const dynamic = "force-dynamic";
@@ -24,17 +24,14 @@ const REFUSALS = {
 /**
  * Removes one of the account's own factors: authenticator app, passkey or e-mail code. `409` with `code`
  * `last_required_factor` where the Site asks this person for a second factor and no other usable one
- * that meets the level is left, and `last_sign_in_method` for the last passkey of an account with no password the Site accepts
- * and no linked provider it offers. An unfinished TOTP enrollment always goes. Answers `{ ok }`.
+ * that meets the level is left, and `last_sign_in_method` for the last passkey of an account with no password of its own that the Site
+ * accepts (one still to be changed is none) and no linked identity the Site's provider accepts. An unfinished TOTP enrollment always goes. Answers `{ ok }`.
  */
 export async function DELETE(request: NextRequest, context: Context) {
   const { site, session, error } = await requirePhisAuthSession(request);
   if (error) return error;
   const factorId = (await context.params).factorId;
-  const [settings, user] = await Promise.all([
-    readSiteAuthSettings(session.siteId),
-    getUserAccountById(session.userId),
-  ]);
+  const settings = await readSiteAuthSettings(session.siteId);
   const relyingParty = resolvePasskeyRelyingParty(site.publicBaseUrl);
   // Under the account's row lock, shared with unlinking a provider: two removals cannot both pass.
   return withTransaction(async (client) => {
@@ -60,16 +57,16 @@ export async function DELETE(request: NextRequest, context: Context) {
     if (!factor) {
       return NextResponse.json({ error: "Authentication factor not found." }, { status: 404 });
     }
-    const primaryEnabled = (methodKey: string) =>
-      pickSiteAuthMethod(settings.methods, methodKey, "primary")?.enabled === true;
     const refusal = decideFactorRemoval({
       factor,
       factors: removable,
       requirement: settings.policy
         ? readPhiFactorDemand(settings.policy.factorPolicy, session.coreRoleFlags).requirement
         : null,
-      otherSignInMethod: Boolean(user?.passwordHash && primaryEnabled("password")) ||
-        identities.some((identity) => primaryEnabled(identity.providerKey)),
+      otherSignInMethod: phiSiteTakesPasswordOrIdentity(settings.methods, {
+        hasOwnPassword: await hasPhiOwnPasswordWithDb(client, session.userId),
+        identities,
+      }),
     });
     if (refusal) {
       return NextResponse.json({ code: refusal, error: REFUSALS[refusal] }, { status: 409 });

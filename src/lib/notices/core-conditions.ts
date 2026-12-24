@@ -18,12 +18,14 @@ import { getPhisConfigSync } from "@/lib/config";
 import { readPhiAddonEventsStallOverride, type PhisConfig } from "@/lib/config-core";
 import { getPool } from "@/lib/db";
 import { logRuntimeEvent, normalizeLogThrowable } from "@/lib/log";
+import { resolveSiteBuildUnitName } from "@/lib/site-deployment-config";
 
 import { raisePhiCoreNotice, resolvePhiCoreNotice } from "./raise";
 
 /*
  * Core's notices about conditions its own jobs see across Sites (`core-topics.ts`): event deliveries that
- * stopped, mails given up, dunning that could not remind, a Site's media library close to its limit. Each is judged by a job that already runs -- one
+ * stopped, mails given up, dunning that could not remind, a Site's media library close to its limit, and a Site's units ended for lack of memory (raised as the Site reports them).
+ * Each is judged by a job that already runs -- one
  * grouped query over the condition and one over the topic's open notices, never a query per request -- and
  * only what changed is written: a raise where a cause appeared or its values moved, a resolve where it
  * cleared. A repeat with the same values is not written, so a condition that holds for hours costs no
@@ -419,6 +421,72 @@ export async function settlePhiBillingDunningFailedNotices(failed: ReadonlyMap<n
       message: "The notices of failed dunning could not be judged.",
       error: normalizeLogThrowable(error),
       meta: { topic: PHI_BILLING_DUNNING_FAILED_NOTICE },
+    });
+    return { raised: 0, resolved: 0 };
+  }
+}
+
+/* ------------------------------------------------------------------------------------------------ */
+/* site-memory-killed                                                                                */
+/* ------------------------------------------------------------------------------------------------ */
+
+export const PHI_SITE_MEMORY_KILLED_NOTICE = "site-memory-killed";
+/** An open notice is resolved once nothing was raised for this long. */
+const PHI_SITE_MEMORY_KILLED_QUIET_MS = 24 * 60 * 60 * 1000;
+
+/** One kill for lack of memory as a Site reports it: `single`, an instance number or `build`, the host, the UTC time. */
+export type PhiSiteMemoryKill = { unit: string; host: string; at: string };
+
+function phiSiteUnitName(siteKey: string, unit: string) {
+  if (unit === "build") return resolveSiteBuildUnitName(siteKey);
+  return unit === "single" ? `phis-site-${siteKey}.service` : `phis-site-${siteKey}@${unit}.service`;
+}
+
+/**
+ * The kills a Site reported: each is logged (`site.memory.killed`) and raised, oldest first, so a repeat
+ * counts up. A notice that cannot be written is logged (`notice.core_failed`): the report is answered ok
+ * either way, as the Site would otherwise send it again for ever. Never throws.
+ */
+export async function raisePhiSiteMemoryKilledNotices(site: { id: number; key: string }, kills: readonly PhiSiteMemoryKill[]) {
+  for (const { unit, host, at } of [...kills].sort((a, b) => a.at.localeCompare(b.at))) {
+    logRuntimeEvent("error", "site.memory.killed", {
+      message: "A process of a Site was ended for lack of memory.",
+      siteKey: site.key,
+      meta: { siteId: site.id, unit, host, at },
+    });
+    const key = unit === "build" ? "build" : "instance";
+    try {
+      await raisePhiCoreNotice({
+        siteId: site.id, topic: PHI_SITE_MEMORY_KILLED_NOTICE, key, params: { unit: phiSiteUnitName(site.key, unit), host, at },
+      });
+    } catch (error) {
+      logRuntimeEvent("error", "notice.core_failed", {
+        message: `Core's notice "${PHI_SITE_MEMORY_KILLED_NOTICE}" could not be written.`,
+        siteKey: site.key,
+        error: normalizeLogThrowable(error),
+        meta: { siteId: site.id, topic: PHI_SITE_MEMORY_KILLED_NOTICE, key },
+      });
+    }
+  }
+}
+
+/** The decisions for `site-memory-killed`, pure: an open notice without a raise for 24 hours is resolved. */
+export function judgePhiSiteMemoryKilled(input: { open: Iterable<PhisStoredNotice>; now: Date }): PhiCoreNoticeCellDecision[] {
+  return [...input.open]
+    .filter((notice) => input.now.getTime() - Date.parse(notice.lastRaisedAt) >= PHI_SITE_MEMORY_KILLED_QUIET_MS)
+    .map((notice) => ({ ...cellKeyOf(notice), resolve: {} }));
+}
+
+/** After `upload-sessions.prune`: resolves the `site-memory-killed` notices that stayed quiet. Never throws. */
+export async function settlePhiSiteMemoryKilledNotices(now = new Date()) {
+  try {
+    const open = await readOpenPhiCoreNoticeCells(PHI_SITE_MEMORY_KILLED_NOTICE);
+    return await applyPhiCoreNoticeDecisions(PHI_SITE_MEMORY_KILLED_NOTICE, open, judgePhiSiteMemoryKilled({ open: open.values(), now }));
+  } catch (error) {
+    logRuntimeEvent("error", "notice.core_failed", {
+      message: "The notices of processes ended for lack of memory could not be judged.",
+      error: normalizeLogThrowable(error),
+      meta: { topic: PHI_SITE_MEMORY_KILLED_NOTICE },
     });
     return { raised: 0, resolved: 0 };
   }

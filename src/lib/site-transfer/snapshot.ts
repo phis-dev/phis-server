@@ -93,7 +93,7 @@ async function readContent(db: DbQueryable, siteId: number, tree: Record<string,
  * The content of these instances as a transfer carries it (`null`: every one filed under a Module's Page or an
  * Area), each with where it is shown. A row without a value for its storage is left out.
  */
-async function readPlacedContent(db: DbQueryable, siteId: number, instanceIds: readonly string[] | null) {
+export async function readPhisPlacedContent(db: DbQueryable, siteId: number, instanceIds: readonly string[] | null) {
   const rows = await readSiteTransferPlacedContentWithDb(db, siteId, SITE_WIDGET_CONTENT_TYPES, instanceIds);
   return rows.flatMap((row) => {
     const storage = getSiteWidgetContentStorage(row.type);
@@ -122,7 +122,7 @@ async function readStandaloneContent(
 ) {
   const pages: PhisSiteTransferPageContent[] = [];
   const areas: PhisSiteTransferAreaContent[] = [];
-  for (const { instanceId, place, entry } of await readPlacedContent(db, siteId, null)) {
+  for (const { instanceId, place, entry } of await readPhisPlacedContent(db, siteId, null)) {
     if (!place || bound.has(instanceId) || !isPresetWidgetInstance(instanceId) || !isPhisCmsAreaKey(place.area)) continue;
     if (place.scope === "area") {
       areas.push({ instanceId, area: place.area, ...entry });
@@ -443,7 +443,7 @@ export async function readPhisSiteImportTarget(
     ...(parts.includes("structure") ? file.parts.structure?.contents ?? [] : []),
     ...(parts.includes("pages") ? file.parts.pages?.contents ?? [] : []),
   ].map((entry) => entry.instanceId);
-  const heldContents = new Map((await readPlacedContent(db, site.id, standaloneIds))
+  const heldContents = new Map((await readPhisPlacedContent(db, site.id, standaloneIds))
     .map((row) => [row.instanceId, row.entry]));
 
   return {

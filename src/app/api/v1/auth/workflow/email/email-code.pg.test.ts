@@ -46,14 +46,14 @@ vi.mock("server-only", () => ({}));
 vi.mock("next/server", async (actual) => ({ ...(await actual<typeof import("next/server")>()), after: vi.fn() }));
 // No mail leaves the machine: what would be sent is kept here.
 const mail = vi.hoisted(() => ({
-  sent: [] as Array<{ to: string; subject: string; text: string }>,
+  sent: [] as Array<{ to: string; subject: string; text: string; html?: string }>,
   down: false,
   /** While set, a send waits for it: a mail server that takes its time. */
   hold: null as Promise<void> | null,
 }));
 vi.mock("@/lib/email", async (actual) => ({
   ...(await actual<typeof import("@/lib/email")>()),
-  sendEmail: async (input: { to: string; subject: string; text: string }) => {
+  sendEmail: async (input: { to: string; subject: string; text: string; html?: string }) => {
     if (mail.hold) await mail.hold;
     if (mail.down) throw new Error("relay down");
     mail.sent.push(input);
@@ -166,7 +166,8 @@ describe.skipIf(!configured)("e-mail codes and factor levels against PostgreSQL"
     return { status: response.status, body: await response.json() };
   }
 
-  const lastCode = () => /\b\d{6}\b/.exec(mail.sent.at(-1)!.text)![0];
+  // The paragraph that holds nothing else: the Site's name carries a process id, which can be six digits too.
+  const lastCode = () => />(\d{6})<\/p>/.exec(mail.sent.at(-1)!.html!)![1]!;
   const wrong = (code: string) => String((Number(code) + 1) % 1_000_000).padStart(6, "0");
   const ask = (session: Session, resend = false, purpose = "sign-in") => call(send, session, { purpose, resend });
   const answer = (session: Session, code: string, methodKey = "email-otp") => call(verify, session, { methodKey, code });
@@ -238,8 +239,11 @@ describe.skipIf(!configured)("e-mail codes and factor levels against PostgreSQL"
     const userId = await account();
     await turnOn(userId);
     const session = await waiting(userId);
-    const [first, second] = await Promise.all([ask(session), ask(session)]);
-    expect([first.status, second.status]).toEqual([200, 200]);
+    // One sends; the other is told to wait, not that a mail went out which may still fail.
+    const together = await Promise.all([ask(session), ask(session)]);
+    expect(together.map((entry) => entry.status).sort()).toEqual([200, 429]);
+    // Once it is out, the live code is answered without a second mail.
+    expect(await ask(session)).toMatchObject({ status: 200, body: { sentTo: "p…@example.invalid" } });
     expect(mail.sent).toHaveLength(1);
     expect(await ask(session, true)).toMatchObject({ status: 429, body: { code: "too_many_attempts" } });
     const code = lastCode();
@@ -482,6 +486,36 @@ describe.skipIf(!configured)("e-mail codes and factor levels against PostgreSQL"
     expect(await token(factor)).toMatchObject({ status: 400, body: { code: "invalid_token_input" } });
   });
 
+  it("tells the holder of a lapsed sign-in that it lapsed, and nobody else", async () => {
+    const userId = await account();
+    await turnOn(userId);
+    const read = async (session: Session) => {
+      const { status, body } = await call(readWorkflow, session, undefined, { method: "GET" });
+      return { status, body };
+    };
+    const lapse = (session: Session) => pool.query(
+      `UPDATE phis.user_sessions SET authenticated_at = NOW() - INTERVAL '11 minutes' WHERE id = $1`, [session.id]);
+    const plain = { status: 401, body: { authenticated: false } };
+
+    const complete = await signIn(userId);
+    expect(await read(complete)).toMatchObject({ status: 200, body: { authenticated: true } });
+    const session = await waiting(userId);
+    expect(await read(session)).toMatchObject({ status: 200, body: { authenticated: false } });
+
+    await lapse(session);
+    mail.sent.length = 0;
+    expect(await read(session)).toEqual({ status: 401, body: { authenticated: false, code: "sign_in_lapsed" } });
+    expect(mail.sent).toHaveLength(0);
+    // No cookie, an unknown session, the right session with a wrong secret, a revoked one.
+    expect(await read({ id: session.id, cookie: "x=1" })).toEqual(plain);
+    const unknown = buildSessionCookieValue(randomUUID(), "s".repeat(43));
+    expect(await read({ id: session.id, cookie: `${SESSION_COOKIE_NAME}=${unknown}` })).toEqual(plain);
+    const forged = buildSessionCookieValue(session.id, "s".repeat(43));
+    expect(await read({ id: session.id, cookie: `${SESSION_COOKIE_NAME}=${forged}` })).toEqual(plain);
+    await pool.query(`UPDATE phis.user_sessions SET revoked_at = NOW() WHERE id = $1`, [session.id]);
+    expect(await read(session)).toEqual(plain);
+  });
+
   it("sends no second mail while the first is still on its way", async () => {
     const userId = await account();
     await turnOn(userId);
@@ -491,8 +525,10 @@ describe.skipIf(!configured)("e-mail codes and factor levels against PostgreSQL"
     const first = ask(session);
     await vi.waitFor(async () => expect((await pool.query(
       `SELECT 1 FROM phis.auth_email_codes WHERE session_id = $1`, [session.id])).rowCount).toBe(1));
-    for (const again of [await ask(session, true), await ask(session, true)]) {
+    // Nor is a reload told of a mail that may still fail.
+    for (const again of [await ask(session), await ask(session, true)]) {
       expect(again).toMatchObject({ status: 429, body: { code: "too_many_attempts" } });
+      expect(again.body).not.toHaveProperty("sentTo");
     }
     release();
     expect((await first).status).toBe(200);

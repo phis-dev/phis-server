@@ -7,6 +7,7 @@ import {
   commandExists,
   readPhiWinswStatus,
   reloadPhiWebServer,
+  resolvePhiWindowsSystemCommand,
   resolvePhiWinswExecutable,
   runPhiCheckedCommand,
   runPhiProcess,
@@ -94,7 +95,8 @@ export function resolvePhiCaddyExecutable(
 ) {
   const configured = env[PHIS_CADDY_EXE_ENV]?.trim();
   if (configured) return existsSync(configured) ? path.win32.resolve(configured) : null;
-  const found = runner("where.exe", ["caddy.exe"]);
+  // `$PATH:` searches the PATH alone; a bare name is looked for in the current folder first.
+  const found = runner(resolvePhiWindowsSystemCommand("where.exe", env), ["$PATH:caddy.exe"]);
   if (found.status !== 0) return null;
   return found.stdout.split(/\r?\n/u).map((line) => line.trim()).find(Boolean) ?? null;
 }
@@ -167,10 +169,14 @@ export function renderPhiCaddyWinswXml(input: { executable: string; layout: PhiC
  * port and process. On Windows port 80 is often HTTP.sys's (process 4, System) for IIS or another
  * URL reservation, and then no other program can listen there.
  */
-export function findPhiPortListeners(runner: PhiProcessRunner, ports: readonly number[]) {
+export function findPhiPortListeners(
+  runner: PhiProcessRunner,
+  ports: readonly number[],
+  env: Record<string, string | undefined> = process.env,
+) {
   const found = new Map<string, { port: number; pid: number }>();
   for (const protocol of ["TCP", "TCPv6"]) {
-    const result = runner("netstat", ["-ano", "-p", protocol]);
+    const result = runner(resolvePhiWindowsSystemCommand("netstat.exe", env), ["-ano", "-p", protocol]);
     for (const line of result.stdout.split(/\r?\n/u)) {
       // Recognised by the remote address no connection has (`0.0.0.0:0`, `[::]:0`), not by the state,
       // which netstat translates ("ABHÖREN" on a German Windows).
@@ -184,8 +190,8 @@ export function findPhiPortListeners(runner: PhiProcessRunner, ports: readonly n
   return [...found.values()];
 }
 
-function describePhiProcess(runner: PhiProcessRunner, pid: number) {
-  const result = runner("tasklist", ["/FI", `PID eq ${pid}`, "/FO", "CSV", "/NH"]);
+function describePhiProcess(runner: PhiProcessRunner, pid: number, env: Record<string, string | undefined>) {
+  const result = runner(resolvePhiWindowsSystemCommand("tasklist.exe", env), ["/FI", `PID eq ${pid}`, "/FO", "CSV", "/NH"]);
   const name = /^"([^"]+)"/u.exec(result.stdout.trim())?.[1];
   return name ? `${name}, process ${pid}` : `process ${pid}`;
 }
@@ -272,9 +278,9 @@ export function applyPhiCaddyConfig(content: string, options: PhiCaddyApplyOptio
   // A Caddy that cannot listen exits at once, and WinSW starts it again every few seconds: refused here,
   // naming who holds the port. A running phis.caddy holds them itself.
   if (!before.active) {
-    const held = findPhiPortListeners(runner, [80, 443]);
+    const held = findPhiPortListeners(runner, [80, 443], env);
     if (held.length > 0) {
-      const names = held.map(({ port, pid }) => `port ${port}: ${describePhiProcess(runner, pid)}`).join("; ");
+      const names = held.map(({ port, pid }) => `port ${port}: ${describePhiProcess(runner, pid, env)}`).join("; ");
       throw new Error(`Caddy needs ports 80 and 443, and another program listens there (${names}). `
         + "Process 4 (System) is HTTP.sys, for IIS (Stop-Service W3SVC) or another URL reservation "
         + "(netsh http show servicestate). Free the ports, then run this again.");
@@ -283,11 +289,12 @@ export function applyPhiCaddyConfig(content: string, options: PhiCaddyApplyOptio
   if (!before.active && !fileSystem.sameFile(winsw, service)) fileSystem.copy(winsw, service);
   if (!before.installed) steps.push(runPhiCheckedCommand(runner, service, ["install"]));
   // After the install: Windows maps the account's SID only once the service exists (windows-acl.mts).
-  steps.push(runPhiCheckedCommand(runner, "icacls", planPhiWindowsCaddyAcls(windows.root, PHIS_CADDY_SERVICE)));
-  steps.push(runPhiCheckedCommand(runner, "icacls", planPhiWindowsCaddyAcls(windows.logDirectory, PHIS_CADDY_SERVICE)));
+  steps.push(runPhiCheckedCommand(runner, resolvePhiWindowsSystemCommand("icacls.exe", env), planPhiWindowsCaddyAcls(windows.root, PHIS_CADDY_SERVICE)));
+  steps.push(runPhiCheckedCommand(runner, resolvePhiWindowsSystemCommand("icacls.exe", env), planPhiWindowsCaddyAcls(windows.logDirectory, PHIS_CADDY_SERVICE)));
   // Replaced rather than added, so a second run leaves one rule; deleting a rule that is not there fails, harmlessly.
-  runner("netsh", ["advfirewall", "firewall", "delete", "rule", `name=${PHIS_CADDY_FIREWALL_RULE}`]);
-  steps.push(runPhiCheckedCommand(runner, "netsh", [
+  const netsh = resolvePhiWindowsSystemCommand("netsh.exe", env);
+  runner(netsh, ["advfirewall", "firewall", "delete", "rule", `name=${PHIS_CADDY_FIREWALL_RULE}`]);
+  steps.push(runPhiCheckedCommand(runner, netsh, [
     "advfirewall", "firewall", "add", "rule", `name=${PHIS_CADDY_FIREWALL_RULE}`,
     "dir=in", "action=allow", "protocol=TCP", "localport=80,443", `program=${executable}`,
   ]));

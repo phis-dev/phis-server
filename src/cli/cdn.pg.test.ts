@@ -11,6 +11,7 @@ import {
   PHIS_MEDIA_UPLOAD_PART_SIZE_BYTES,
   PhisCdnCheckObjectFlags,
   PhisCdnFileArch,
+  PhisCdnFileOrigin,
   PhisCdnFileOs,
 } from "@phis/contracts/addon";
 
@@ -23,6 +24,7 @@ import {
   requirePhiTestDatabase,
   type PhiTestSite,
 } from "../../test/pg/harness";
+import { insertSiteCdnUpload, parkSiteCdnImport } from "../db/site-cdn.mts";
 import { buildPhisAddonCdnCapability } from "../lib/addons/cdn-capability";
 import { PhiMediaStorageProfileFlags } from "../lib/constants/media";
 import { readSiteMediaRoomWithDb, setSiteMediaLimitWithDb } from "../db/media-space-quota.mts";
@@ -77,6 +79,36 @@ describe.skipIf(!configured)("phis cdn", () => {
     writeFileSync(target, bytes);
     return target;
   }
+
+  it("detaches over a parked import, giving its parts and reservation up, and waits for a live one", async () => {
+    await cdn("attach", { profile: "cdn", "public-base-url": "https://cdn.example.invalid" });
+    const uploadId = randomUUID();
+    storage.uploads.set(uploadId, { key: "a/1/a.bin", contentType: "application/octet-stream", parts: new Map() });
+    await insertSiteCdnUpload(pool, {
+      token: `import-${site.id}`, siteId: site.id, key: "a/1/a.bin", name: "a", version: "1", fileName: "a.bin",
+      sizeBytes: 4, contentType: "application/octet-stream", partSizeBytes: 4, partSha256: null, expectedSha256: null,
+      fileFlags: 0, origin: PhisCdnFileOrigin.Addon, actorUserId: null, addonId: "@pgtest/releases",
+      sourceUrl: "https://files.example.com/a.bin", providerUploadId: uploadId, ttlMs: 60_000,
+    });
+    await pool.query(`UPDATE phis.media_spaces SET reserved_bytes = 4 WHERE id = $1`, [site.siteSpaceId]);
+    await expect(cdn("detach")).rejects.toThrow(/uploads open/u);
+
+    await parkSiteCdnImport(pool, `import-${site.id}`, { code: "source-failed", message: "cut" }, 60_000);
+    // Another open upload refuses the detach, and then the parked import is left as it is.
+    await insertSiteCdnUpload(pool, {
+      token: `page-${site.id}`, siteId: site.id, key: "b/1/b.bin", name: "b", version: "1", fileName: "b.bin",
+      sizeBytes: 4, contentType: "application/octet-stream", partSizeBytes: 4, partSha256: ["a".repeat(64)],
+      expectedSha256: null, fileFlags: 0, origin: PhisCdnFileOrigin.Upload, actorUserId: null, addonId: null,
+      sourceUrl: null, providerUploadId: null, ttlMs: 60_000,
+    });
+    await expect(cdn("detach")).rejects.toThrow(/uploads open/u);
+    expect(storage.aborted).toEqual([]);
+    expect(await readPhiTestSpaceBytes(site.siteSpaceId)).toEqual({ used: 0, reserved: 4 });
+    await pool.query(`DELETE FROM phis.site_cdn_uploads WHERE token = $1`, [`page-${site.id}`]);
+    expect(await cdn("detach")).toMatchObject({ action: "cdn.detach" });
+    expect(storage.aborted).toEqual([uploadId]);
+    expect(await readPhiTestSpaceBytes(site.siteSpaceId)).toEqual({ used: 0, reserved: 0 });
+  });
 
   it("attaches only a CDN Profile, and a Space cannot write to one", async () => {
     await pool.query(`INSERT INTO phis.media_storage_profiles (site_id, key, provider_id) VALUES ($1, 'plain', '@pgtest/storage/s3')`, [site.id]);

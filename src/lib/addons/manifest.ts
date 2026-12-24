@@ -23,7 +23,6 @@ import {
   type PhisProductDraft,
 } from "./contract.ts";
 import { isPhiRecord } from "../helpers/record.ts";
-import { phiMailLineReadsAsLink } from "../email-proofs/mail-line.ts";
 import { PhiMediaKind } from "@phis/contracts/media";
 import { PHIS_CLIENT_FIELDS } from "@phis/contracts/addon";
 import { PHIS_ACCESS_FIELDS } from "@phis/contracts/access-log";
@@ -792,14 +791,6 @@ export function validatePhisAddonManifest(
    * `requiresRole`, `site-admin`, `groupWriter.allowedBy`) is refused by name there.
    */
   issues.push(...validatePhisAddonManifestAccess(value));
-  // Stricter than the contract's reader: nothing a mail program would turn into a link (`email-proofs/mail-line.ts`).
-  if (Array.isArray(value.emailProofs)) {
-    value.emailProofs.forEach((entry: unknown, index: number) => {
-      if (isPhiRecord(entry) && typeof entry.mailLine === "string" && phiMailLineReadsAsLink(entry.mailLine)) {
-        issues.push(`emailProofs[${index}].mailLine: must hold nothing a mail program reads as a link (a domain, an address, a scheme).`);
-      }
-    });
-  }
 
   /*
    * The occasions an Add-on may write to a person about. Absent means none.

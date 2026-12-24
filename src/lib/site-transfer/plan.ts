@@ -1,4 +1,5 @@
 import { isPhiRecord } from "../helpers/record.ts";
+import { sanitizePhiPersistedHtml } from "../html.ts";
 import { normalizePhiTimeZone } from "../helpers/time-zone.ts";
 import { hasPhiControlCharacters } from "../helpers/control-characters.ts";
 import { PHI_SITE_NAME_CONTROL_CHARACTERS } from "../helpers/site-name.ts";
@@ -45,6 +46,9 @@ import {
  * - translations in a locale the target does not offer once the import is written;
  * - a tree the Builder's validation refuses (`invalid`, added by `validatePhisSiteImportTrees` in
  *   apply.ts, which the route runs on every plan, a dry run's included).
+ *
+ * A Widget's value is written only where the file's differs from what the target would export for it
+ * (`holdsPhisTransferValue`); where it is the same, the target's unpublished edit of that Widget stays.
  *
  * The two overrides are separate on purpose. `force` is about people: it writes over somebody's unfinished
  * edit. `ignoreModuleFingerprint` is about packages: it writes trees whose Widget configs no Module of the
@@ -139,6 +143,50 @@ function collectModuleIds(parts: PhisSiteTransferParts) {
 
 function sameJson(left: unknown, right: unknown) {
   return JSON.stringify(sortPhisJsonKeys(left)) === JSON.stringify(sortPhisJsonKeys(right));
+}
+
+/** A value as a content write stores it, which is the form an export carries. */
+function toStoredValue(entry: Pick<PhisSiteTransferContentValue, "storage" | "value">) {
+  const { storage, value } = entry;
+  if (typeof value !== "string") return value;
+  return storage === "html" ? sanitizePhiPersistedHtml(value, { allowInternalReferences: true }) : value.trim();
+}
+
+/**
+ * Whether the target already shows this value: what it would export for the Widget (published, else current)
+ * is what the file's value would be stored as. Then nothing is written for that Widget.
+ */
+export function holdsPhisTransferValue(
+  held: PhisSiteTransferContentValue | undefined,
+  entry: Pick<PhisSiteTransferContentValue, "storage" | "value">,
+) {
+  return held != null && held.storage === entry.storage && held.value === toStoredValue(entry);
+}
+
+/**
+ * A tree's scope as it would be written, so that only a real difference counts: its values in the stored form,
+ * and no bound field in a Widget's config where `content` holds the Widget's value -- the write takes it from
+ * there and never from the config.
+ */
+function withStoredValues<T extends { tree: Record<string, unknown>; content: Record<string, PhisSiteTransferContentValue> }>(
+  scope: T,
+): T {
+  const widgets = scope.tree.contentWidgets;
+  return {
+    ...scope,
+    tree: !Array.isArray(widgets) ? scope.tree : {
+      ...scope.tree,
+      contentWidgets: widgets.map((widget: unknown) => {
+        if (!isPhiRecord(widget) || typeof widget.id !== "string" || !scope.content[widget.id]) return widget;
+        const binding = widget.contentBinding;
+        if (!isPhiRecord(binding) || typeof binding.sourceField !== "string" || !isPhiRecord(widget.config)) return widget;
+        const { [binding.sourceField]: _value, ...config } = widget.config;
+        return { ...widget, config };
+      }),
+    },
+    content: Object.fromEntries(Object.entries(scope.content).map(([instanceId, entry]) =>
+      [instanceId, { ...entry, value: toStoredValue(entry) }])),
+  };
 }
 
 function resolveAsset(
@@ -307,7 +355,7 @@ export function planPhisSiteImport(
   for (const [area, entry] of Object.entries(parts.structure?.areas ?? {}).sort(([a], [b]) => a.localeCompare(b))) {
     const label = `structure:${area}` as const;
     const current = target.current.structure?.areas[area];
-    const same = !hasForeignIds(label, entry.tree, "area") && sameJson(mapForCompare(entry), current);
+    const same = !hasForeignIds(label, entry.tree, "area") && sameJson(withStoredValues(mapForCompare(entry)), current);
     scopes.push({ part: "structure", scope: label, action: decide(Boolean(current), same) });
   }
   for (const page of parts.pages?.pages ?? []) {
@@ -317,7 +365,7 @@ export function planPhisSiteImport(
     const held = current != null || target.pages.some((scope) => scope.area === page.area && (page.path != null
       ? scope.path === page.path && scope.presetKey == null
       : scope.ownerModuleId === page.ownerModuleId && scope.presetKey === page.presetKey));
-    const same = !hasForeignIds(label, page.tree, "page") && sameJson(mapForCompare(page), current);
+    const same = !hasForeignIds(label, page.tree, "page") && sameJson(withStoredValues(mapForCompare(page)), current);
     scopes.push({ part: "pages", scope: label, action: decide(held, same) });
   }
   for (const [key, entry] of Object.entries(parts.navigation?.menus ?? {}).sort(([a], [b]) => a.localeCompare(b))) {
@@ -343,10 +391,11 @@ export function planPhisSiteImport(
     const value = entry.storage === "asset" && entry.value !== null
       ? assetMap.get(entry.value as number) ?? entry.value
       : unmappable ? entry.value : mapForCompare(entry.value);
-    const same = held != null
-      && held.value === value
-      && held.published === entry.published
-      && held.withdrawn === entry.withdrawn;
+    // What would be written: the value, a publication (with publish), or a withdrawal -- which a Draft import
+    // marks only where nothing of it is live.
+    const same = holdsPhisTransferValue(held, { storage: entry.storage, value })
+      && !(options.publish && entry.published && !held!.published)
+      && !(entry.withdrawn && !held!.withdrawn && (options.publish || !held!.published));
     contents.push({ instanceId: entry.instanceId, scope, action: decide(held != null, same), published: entry.published });
   }
   contents.sort((left, right) => left.scope.localeCompare(right.scope) || left.instanceId.localeCompare(right.instanceId));

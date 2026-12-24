@@ -332,6 +332,27 @@ export async function getSessionFromRequest(
 }
 
 /**
+ * Whether this request's cookie is that of a sign-in that waited for its second factor longer than it is
+ * held. Asked where `getSessionFromRequest` found none, so that the holder of that sign-in -- the secret is
+ * checked -- can be told it lapsed. It is known for as long as the row is kept
+ * (`deleteExpiredUserSessions`); a revoked one is not.
+ */
+export async function hasLapsedSignInFromRequest(request: NextRequest, expectedSiteId: number) {
+  const parsed = readSessionCookie(request);
+  if (!parsed) {
+    return false;
+  }
+  const session = await getSessionById(parsed.sessionId);
+  return Boolean(
+    session &&
+    !session.revokedAt &&
+    session.siteId === expectedSiteId &&
+    hasFactorChallengeLapsed(session) &&
+    verifySecretHash(parsed.sessionSecret, session.sessionSecretHash),
+  );
+}
+
+/**
  * The language the signed-in account chose, or null: the session and the account it joins anyway, without
  * the authorization the request actor reads. Null too where the request carries no session that counts.
  */

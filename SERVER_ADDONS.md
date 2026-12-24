@@ -2892,8 +2892,21 @@ origin `addon`, with the address; none for a put). What bounds it is Core's, not
   (`quota-exceeded`, the message naming which); a link counts nothing.
 - **The bytes.** Read once in 16 MiB parts, two in flight, hashed as they are read and compared before the
   upload is completed: another length is `size-mismatch`, another hash `checksum-mismatch`, and nothing is
-  left behind. The signal -- a job's lease -- aborts the import the same way.
-- **One upload per key.** An upload of the key open elsewhere, an import, a put or a Maintainer's, is `busy`.
+  left behind.
+- **Interrupted imports.** An import with a stated SHA-256 and more than one part that stops for a temporary
+  cause -- the signal (a job's lease), the network, DNS, a timeout, a source answering 408, 429 or 5xx, a
+  storage or database that is unreachable, busy or failing -- keeps its parts and its reservation for 36 hours. It still answers `source-failed` or
+  `storage-failed` (or throws, as before). The next `import` of the same file -- key, size, SHA-256, content
+  type, `os`/`arch` and `flags`; the address may be another -- asks the source for the missing bytes with
+  `Range` (a source that ignores it is read from the start), and records the file only after reading the
+  assembled object back from the bucket and finding the stated SHA-256; otherwise the object is deleted
+  (`checksum-mismatch`) and the call after starts from zero. A request for other bytes under the key starts
+  from zero. Until that read-back the unchecked bytes lie at the file's key; a run that stops before the hash
+  is verified deletes them, unless Core dies meanwhile or the storage does not delete. Without a SHA-256, or
+  with one part, nothing is kept. An import Core died under is taken over
+  once it has shown no sign of life for 60 seconds.
+- **One upload per key.** An upload of the key open elsewhere, an import that is running, a put or a
+  Maintainer's, is `busy`.
 
 A job, a route and a command get it; an unverified hook gets a capability whose every call throws, because
 nobody stands behind such a request. Files of another origin are withdrawn on the Site's CDN page or with
@@ -3223,8 +3236,9 @@ never looks up whether the address has an account. Types: `@phis/contracts/email
 `{ purpose, description, mailLine? }`. `description` is what the operator reads at `addon install`, `upgrade`
 and `check`. `mailLine` is one sentence for the mail ("You need it to finish your order."): English, at most
 300 characters, no line break and no `%`, and nothing a mail program reads as a link: no `://`, `www.`, `@`,
-domain name, IP address or scheme (Core is stricter here than the contract's reader). Core translates it under
-`<addonId> email proof <purpose> line`.
+domain name, IPv4 address or `mailto:`, `tel:`, `sms:`, `data:` or `javascript:` scheme. The contract's reader
+refuses it, so an Add-on's build check says what `addon install` and `upgrade` say. Core translates it under
+`<addonId> email proof <purpose> line`; where the translation reads as a link, the mail takes the English line.
 
 **The calls.** Every call names `{ purpose, subject, address }`; the Site and the Add-on are Core's.
 `subject` is the one undertaking the address is confirmed for, 1 to 200 characters; make it something nobody

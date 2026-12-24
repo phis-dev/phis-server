@@ -1,3 +1,8 @@
+import { execFileSync } from "node:child_process";
+import { mkdtempSync, readFileSync, rmSync } from "node:fs";
+import { tmpdir } from "node:os";
+import path from "node:path";
+
 import { describe, expect, it } from "vitest";
 
 import {
@@ -88,7 +93,7 @@ describe("the generated systemd unit", () => {
     expect(second).toContain("Environment=PORT=52017");
     expect(first).toContain("#Environment=PHIS_RENDER_CACHE_MB=128");
     // A Site reports no readiness to drain; only Core's unit stops through `phis instance drain`.
-    expect(first).not.toContain("ExecStop");
+    expect(first).not.toContain("ExecStop=");
     expect(() => buildSystemdUnit(site, settings, { ...hidden, instanceIndex: 2 })).toThrow(/0 to 1/);
   });
 
@@ -427,7 +432,7 @@ describe("what root puts on a Site's host", () => {
 
   it("runs the Site's units from its own link, in its slice, with a start limit", () => {
     const unit = buildSystemdUnit(acme, limited, hidden);
-    expect(unit).toContain("WorkingDirectory=/srv/phis/sites/acme/current\nSlice=phis-site-acme.slice\nMemoryMax=1024M\n");
+    expect(unit).toContain("WorkingDirectory=/srv/phis/sites/acme/current\nSlice=phis-site-acme.slice\nMemoryHigh=993M\nMemoryMax=1024M\nMemorySwapMax=0\n");
     expect(unit).toContain("StartLimitIntervalSec=60\nStartLimitBurst=10\n");
     expect(unit).toContain("Restart=always\nRestartSec=2\n");
     expect(buildSystemdUnit(acme, { basePort: 52000 }, hidden)).not.toContain("MemoryMax");
@@ -442,6 +447,7 @@ Description=Acme site
 
 [Slice]
 MemoryMax=3072M
+MemorySwapMax=0
 CPUQuota=200%
 TasksMax=512
 `);
@@ -459,6 +465,7 @@ User=phis-acme
 WorkingDirectory=/srv/phis/sites/acme
 Slice=phis-site-acme.slice
 MemoryMax=2048M
+MemorySwapMax=0
 OOMScoreAdjust=500
 # The Site gains no privileges, has its own /tmp and sees none of the Core's directories.
 NoNewPrivileges=yes
@@ -466,10 +473,69 @@ PrivateTmp=yes
 InaccessiblePaths=-/srv/phis/stages/prod
 Environment=npm_config_cache=/srv/phis/sites/acme/.phis/npm-cache
 ExecStart=/usr/bin/phis-site build-run acme
+# A kill for lack of memory is written to the journal and kept for Core.
+Environment=PHIS_SITE_MEMORY_KILLS_FILE=/srv/phis/sites/acme/.phis/memory-kills
+OOMPolicy=stop
+ExecStopPost=-/bin/sh -c 'test "$$SERVICE_RESULT" = oom-kill || exit 0; t=$$(date -u +%%Y-%%m-%%dT%%H:%%M:%%SZ); h=$$(uname -n); echo "phis: unit build was ended for lack of memory on $$h at $$t."; echo "$$t build $$h" >> "$$PHIS_SITE_MEMORY_KILLS_FILE"'
 # Up to 5000 s waiting for a free build slot of the host, plus 5400 s for the build.
 TimeoutStartSec=10400
 `);
     expect(resolveSiteBuildUnitName("acme")).not.toBe("phis-site-acme-build.service");
+  });
+
+  it("sets the soft limit for instances only, forbids swap beside every hard limit, and writes no line without a limit", () => {
+    const single = buildSystemdUnit(acme, limited, hidden);
+    const template = buildSystemdUnit(acme, numbered(limited, "acme", 2), hidden);
+    const build = buildSystemdBuildUnit(acme, limited, hidden);
+    const slice = buildSystemdSlice(acme, limited);
+    for (const unit of [single, template]) expect(unit).toContain("MemoryHigh=993M\nMemoryMax=1024M\nMemorySwapMax=0\n");
+    for (const unit of [build, slice]) expect(unit).not.toContain("MemoryHigh");
+    for (const unit of [single, template, build, slice]) {
+      expect(unit.match(/^MemorySwapMax=0$/gmu)).toHaveLength(unit.match(/^MemoryMax=/gmu)!.length);
+    }
+    for (const unit of [
+      buildSystemdUnit(acme, { basePort: 52000 }, hidden),
+      buildSystemdUnit(acme, numbered({ basePort: 52000 }, "acme", 2), hidden),
+      buildSystemdBuildUnit(acme, { basePort: 52000 }, hidden),
+      buildSystemdSlice(acme, { basePort: 52000 }),
+    ]) {
+      expect(unit).not.toMatch(/Memory(High|Max|SwapMax)=/u);
+    }
+  });
+
+  it("records a kill for lack of memory in all three units, and nothing on any other end", () => {
+    const units = {
+      single: buildSystemdUnit(acme, { basePort: 52000 }, hidden),
+      "%i": buildSystemdUnit(acme, numbered({ basePort: 52000 }, "acme", 2), hidden),
+      build: buildSystemdBuildUnit(acme, { basePort: 52000 }, hidden),
+    };
+    const directory = mkdtempSync(path.join(tmpdir(), "phis-memory-kills-"));
+    try {
+      for (const [name, unit] of Object.entries(units)) {
+        expect(unit).toContain("Environment=PHIS_SITE_MEMORY_KILLS_FILE=/srv/phis/sites/acme/.phis/memory-kills\nOOMPolicy=stop\n");
+        const written = /^ExecStopPost=-\/bin\/sh -c '([^'\n]*)'$/mu.exec(unit)![1]!;
+        // Every `$` and `%` doubled, but for the instance specifier.
+        expect(written.replace(/\$\$|%%|%i/gu, "")).not.toMatch(/[$%]/u);
+        // As systemd hands it to the shell, for instance 2.
+        const script = written.replace(/\$\$/gu, "$").replace(/%%/gu, "%").replace(/%i/gu, "2");
+        const file = path.join(directory, `kills-${name}`);
+        const run = (result: string) => execFileSync("/bin/sh", ["-c", script], {
+          env: { NODE_ENV: "test", PATH: "/usr/bin:/bin", SERVICE_RESULT: result, PHIS_SITE_MEMORY_KILLS_FILE: file }, encoding: "utf8",
+        });
+        for (const result of ["success", "exit-code", "signal", "timeout"]) expect(run(result)).toBe("");
+        expect(() => readFileSync(file)).toThrow();
+        const printed = run("oom-kill");
+        run("oom-kill");
+        const id = name === "%i" ? "2" : name;
+        expect(printed.trim().split("\n")).toHaveLength(1);
+        expect(printed).toContain(`unit ${id} was ended for lack of memory`);
+        const lines = readFileSync(file, "utf8").trimEnd().split("\n");
+        expect(lines).toHaveLength(2);
+        expect(lines[0]).toMatch(new RegExp(`^\\d{4}-\\d\\d-\\d\\dT\\d\\d:\\d\\d:\\d\\dZ ${id} \\S+$`, "u"));
+      }
+    } finally {
+      rmSync(directory, { recursive: true, force: true });
+    }
   });
 
   it("lets the Site's account restart its own units and start its build, nothing else", () => {

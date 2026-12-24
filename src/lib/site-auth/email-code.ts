@@ -76,13 +76,14 @@ function answer(address: string, code: PhiAuthEmailCode, resendAfter: number) {
 function isLive(code: PhiAuthEmailCode, address: string) {
   return !code.expired &&
     code.attempts < PHI_AUTH_EMAIL_CODE_ATTEMPTS &&
-    (code.sent || code.ageSeconds < PHI_EMAIL_CODE_IN_FLIGHT_SECONDS) &&
+    code.sent &&
     openAuthEmailCode(code.payload).address === address;
 }
 
 /**
  * Makes sure the session has a live code for this purpose and answers `{ sentTo, expiresAt, resendAfter }`,
- * else the refusal. Without `resend` a live code is answered as it is, without a second mail. With
+ * else the refusal. Without `resend` a live code -- one whose mail went out -- is answered as it is, without a
+ * second mail. With
  * `onlyExisting` nothing is made where the session has no unexpired code of this purpose: that row is what
  * says an enrollment was started with proof.
  */
@@ -114,12 +115,10 @@ export async function sendPhiEmailCode(input: {
       return refused(NextResponse.json(EMAIL_CODE_NOT_AVAILABLE_RESPONSE, { status: 409 }));
     }
     if (current && !input.resend && isLive(current, address)) {
-      const wait = current.sentAgeSeconds === null
-        ? PHI_EMAIL_CODE_RESEND_SECONDS
-        : Math.max(0, Math.ceil(PHI_EMAIL_CODE_RESEND_SECONDS - current.sentAgeSeconds));
+      const wait = Math.max(0, Math.ceil(PHI_EMAIL_CODE_RESEND_SECONDS - current.sentAgeSeconds!));
       return refused(answer(address, current, wait));
     }
-    // A mail still being sent is waited for like one sent: no second one beside it.
+    // A mail still being sent is waited for, with no second one beside it; it is not answered as sent, since it may yet fail.
     if (current && !current.sent && current.ageSeconds < PHI_EMAIL_CODE_IN_FLIGHT_SECONDS) {
       return refused(tooManyAttemptsResponse(
         Math.ceil(PHI_EMAIL_CODE_IN_FLIGHT_SECONDS - Math.max(0, current.ageSeconds)),

@@ -46,6 +46,7 @@ import {
 } from "../db/media-space-quota.mts";
 import {
   beatSiteCdnUploadHashing,
+  claimSiteCdnImport,
   claimStaleSiteCdnUploadHashing,
   countSiteCdnUploadMaintenance,
   endSiteCdnUpload,
@@ -55,6 +56,7 @@ import {
   isSiteCdnNameHeldByOthers,
   listExpiredSiteCdnUploads,
   moveSiteCdnLinkSource,
+  parkSiteCdnImport,
   readOpenSiteCdnUpload,
   readSiteCdnFile,
   readSiteCdnRequiredProducts,
@@ -87,6 +89,7 @@ import {
   fetchPhisOutbound,
   isPhisOutboundHtml,
   PhisOutboundFetchError,
+  type PhisOutboundFailure,
   type PhisOutboundOptions,
 } from "./outbound-fetch.ts";
 
@@ -169,8 +172,12 @@ export class PhisCdnPublishRefusal extends Error {
 export const PHIS_CDN_UPLOAD_TTL_MS = 24 * 60 * 60 * 1000;
 /** How often the CDN page says it is still sending. */
 export const PHIS_CDN_UPLOAD_HEARTBEAT_INTERVAL_MS = 20_000;
-/** How long an import may go without a part before the prune job ends it: its instance died. */
+/** How long an import that cannot be resumed, or a put, may go without a heartbeat before the prune job ends it. */
 export const PHIS_CDN_IMPORT_TTL_MS = 15 * 60 * 1000;
+/** How long a resumable import keeps its parts and its reservation: its caller may be a daily job. */
+export const PHIS_CDN_IMPORT_RESUME_TTL_MS = 36 * 60 * 60 * 1000;
+/** How long an import may go without a heartbeat before another call takes it over. */
+export const PHIS_CDN_IMPORT_LAPSE_MS = 60 * 1000;
 /** How long a `hashing` upload may go without a heartbeat before the prune job takes it over. */
 export const PHIS_CDN_HASHING_LAPSE_MS = 10 * 60 * 1000;
 /** How long an ended upload's row is kept. */
@@ -180,6 +187,15 @@ export const PHIS_CDN_IMPORT_PART_CONCURRENCY = 2;
 
 const PRESIGN_TTL_MS = 15 * 60 * 1000;
 const PART_ATTEMPTS = 3;
+/** No byte in either direction on a part or body PUT, the S3 add-on's `idleMs`: not a limit on how long it takes. */
+const PUT_IDLE_TIMEOUT_MS = 60_000;
+/** Connections that did not come about or broke: the next attempt may find them working. */
+const NETWORK_ERROR_CODES: ReadonlySet<string> = new Set([
+  "ECONNRESET", "ECONNREFUSED", "ECONNABORTED", "EPIPE", "ETIMEDOUT", "EHOSTUNREACH", "ENETUNREACH", "ENETDOWN",
+  "EAI_AGAIN", "ENOTFOUND",
+]);
+/** How many part addresses an import signs afresh at once, where the storage no longer takes one. */
+const PHIS_CDN_IMPORT_SIGN_BATCH = 16;
 const CLI_PART_CONCURRENCY = 4;
 const SHA256_PATTERN = /^[0-9a-f]{64}$/u;
 
@@ -389,12 +405,30 @@ async function recordPhisCdnFile(pool: Pool, target: Pick<PhisCdnTarget, "siteId
 export class PhisCdnStorageRefusal extends Error {
   readonly status: number;
   readonly storageCode: string | null;
+  readonly storageMessage: string | null;
 
-  constructor(status: number, storageCode: string | null) {
+  constructor(status: number, storageCode: string | null, storageMessage: string | null = null) {
     super(`The storage refused the upload (${status}${storageCode ? ` ${storageCode}` : ""}).`);
     this.name = "PhisCdnStorageRefusal";
     this.status = status;
     this.storageCode = storageCode;
+    this.storageMessage = storageMessage;
+  }
+
+  /**
+   * A presigned address the storage no longer takes: 403 (AWS `AccessDenied`, `Request has expired`), or,
+   * as Garage answers a lapsed one, 400 `InvalidRequest` saying `Date is too old`.
+   */
+  get addressRefused() {
+    return this.status === 403
+      || (this.status === 400 && /too old|expired/iu.test(`${this.storageCode ?? ""} ${this.storageMessage ?? ""}`));
+  }
+
+  /** Whether the same upload may be taken later: the storage is busy or failing, or the address or assembly lapsed. */
+  get temporary() {
+    return this.status === 408 || this.status === 429 || this.status >= 500
+      || this.storageCode === "RequestTimeout" || this.storageCode === "NoSuchUpload"
+      || /too old|expired/iu.test(`${this.storageCode ?? ""} ${this.storageMessage ?? ""}`);
   }
 
   /** A part whose bytes did not match the digest signed into its request. */
@@ -436,6 +470,7 @@ export function putPhisCdnBody(input: {
   body: Readable | Buffer;
   length: number;
   signal?: AbortSignal;
+  idleTimeoutMs?: number;
 }) {
   const target = new URL(input.url);
   const client = target.protocol === "https:" ? https : http;
@@ -463,11 +498,18 @@ export function putPhisCdnBody(input: {
           return;
         }
         const body = Buffer.concat(chunks).toString("utf8");
-        reject(new PhisCdnStorageRefusal(status, /<Code>([^<]+)<\/Code>/u.exec(body)?.[1] ?? null));
+        reject(new PhisCdnStorageRefusal(
+          status, /<Code>([^<]+)<\/Code>/u.exec(body)?.[1] ?? null, /<Message>([^<]+)<\/Message>/u.exec(body)?.[1] ?? null,
+        ));
       });
       response.on("error", fail);
     });
     request.on("error", fail);
+    // Named as the S3 add-on names its own limits, so it reads as a storage that does not answer.
+    const idleMs = input.idleTimeoutMs ?? PUT_IDLE_TIMEOUT_MS;
+    request.setTimeout(idleMs, () => {
+      fail(Object.assign(new Error(`The storage sent nothing for ${idleMs} ms.`), { name: "TimeoutError" }));
+    });
     if (Buffer.isBuffer(input.body)) {
       if (input.body.length !== input.length) {
         fail(new PhisCdnBodyLengthError(input.length, input.body.length));
@@ -483,15 +525,21 @@ export function putPhisCdnBody(input: {
   });
 }
 
-async function withRetry<T>(work: () => Promise<T>, attempts = PART_ATTEMPTS): Promise<T> {
+async function withRetry<T>(
+  work: () => Promise<T>,
+  attempts = PART_ATTEMPTS,
+  isFinal: (error: unknown) => boolean = () => false,
+): Promise<T> {
   let lastError: unknown;
   for (let attempt = 1; attempt <= attempts; attempt++) {
     try {
       return await work();
     } catch (error) {
       lastError = error;
-      // A body that was the wrong length or bytes the storage refused by digest will be so again.
-      if (error instanceof PhisCdnBodyLengthError || (error instanceof PhisCdnStorageRefusal && error.digestMismatch)) break;
+      // A body of the wrong length, bytes refused by digest and an address no longer taken will be so again.
+      if (error instanceof PhisCdnBodyLengthError
+        || (error instanceof PhisCdnStorageRefusal && (error.digestMismatch || error.addressRefused))
+        || isFinal(error)) break;
     }
   }
   throw lastError;
@@ -1157,6 +1205,10 @@ export type PhisCdnAddonCaller = {
   onRefusal?: (refusal: { code: string; message: string; key: string | null }) => void;
   /** Told where a link now sends a visitor: the same bytes, linked again from another address. */
   onLinkMoved?: (move: { key: string; from: string | null; to: string }) => void;
+  /** Told where an import stopped and was kept for a later call. */
+  onInterrupted?: (interrupted: { key: string; reason: string; message: string; partsHeld: number; partsTotal: number }) => void;
+  /** Told where an import carried on an earlier one, with the parts it did not send again. */
+  onResumed?: (resumed: { key: string; partsReused: number }) => void;
   /** For tests: the resolver and the transport `fetchPhisOutbound` uses. */
   outbound?: Pick<PhisOutboundOptions, "resolve" | "transport">;
 };
@@ -1203,36 +1255,93 @@ const LINK_REFUSALS: readonly PhisCdnLinkRefusalV1[] = [
 
 type ImportFailure = { refusal: PhisCdnImportRefusalV1; message: string };
 
+/** What stopped an import, which decides whether its row is kept for a later call or ended. */
+export type PhisCdnImportCause =
+  | { kind: "aborted" | "source-reset" | "storage" | "unexpected" | "refused" }
+  | { kind: "outbound"; code: PhisOutboundFailure }
+  | { kind: "source-status"; status: number };
+
+/** Whether the same request may succeed later without anything having changed. */
+export function isPhisCdnImportCauseTemporary(cause: PhisCdnImportCause) {
+  if (cause.kind === "outbound") {
+    return cause.code === "network" || cause.code === "dns-failed" || cause.code === "timeout" || cause.code === "aborted";
+  }
+  if (cause.kind === "source-status") return cause.status === 408 || cause.status === 429 || cause.status >= 500;
+  return cause.kind !== "refused" && cause.kind !== "unexpected";
+}
+
+/**
+ * Whether a thrown error of the storage, its Provider or the database may not happen again: a connection
+ * that broke, a time limit, a 408, 429 or 5xx. Anything else -- a programming error, a certificate, a
+ * refusal -- will be so again.
+ */
+export function isPhisCdnImportErrorTemporary(error: unknown) {
+  if (!(error instanceof Error) || error instanceof TypeError || error instanceof RangeError
+    || error instanceof ReferenceError || error instanceof SyntaxError) return false;
+  const { code = "", $metadata } = error as Error & { code?: string; $metadata?: { httpStatusCode?: number } };
+  if (/certificate/iu.test(error.message) || /CERT|TLS/u.test(code)) return false;
+  const status = $metadata?.httpStatusCode;
+  if (status !== undefined) {
+    return status === 408 || status === 429 || status >= 500 || error.name === "NoSuchUpload" || error.name === "RequestTimeout";
+  }
+  // PostgreSQL's classes for a lost connection, a rolled back transaction, no resources and a shutdown.
+  return error.name === "TimeoutError" || NETWORK_ERROR_CODES.has(code) || /^(?:08|40|53|57)[0-9A-Z]{3}$/u.test(code)
+    || /Connection terminated/iu.test(error.message);
+}
+
+/** `Content-Range: bytes <start>-<end>/<total>`; null where it is anything else, `*` for the total included. */
+export function readPhisCdnContentRange(value: string | undefined) {
+  const match = /^bytes (\d+)-(\d+)\/(\d+)$/u.exec(value?.trim() ?? "");
+  return match ? { start: Number(match[1]), end: Number(match[2]), total: Number(match[3]) } : null;
+}
+
+/** The first of the parts `1..count` that is not held; null where all are. */
+export function findPhisCdnMissingPart(count: number, held: { has(partNumber: number): boolean }) {
+  for (let partNumber = 1; partNumber <= count; partNumber++) {
+    if (!held.has(partNumber)) return partNumber;
+  }
+  return null;
+}
+
 class ImportStop extends Error {
   readonly failure: ImportFailure;
+  readonly reason: PhisCdnImportCause;
 
-  constructor(failure: ImportFailure) {
+  constructor(failure: ImportFailure, reason: PhisCdnImportCause = { kind: "refused" }) {
     super(failure.message);
     this.failure = failure;
+    this.reason = reason;
   }
 }
 
-/** Reads the source into parts and sends them, at most `PHIS_CDN_IMPORT_PART_CONCURRENCY` at once, hashing as it reads. */
+/** The upload row is another worker's now, or has ended: nothing of it may be touched. */
+class ImportFenced extends Error {}
+
+/**
+ * Reads the source from the start of part `firstPart` into parts and sends those not held, at most
+ * `PHIS_CDN_IMPORT_PART_CONCURRENCY` at once; answers the SHA-256 of what it read, the whole file's only
+ * where `firstPart` is 1. No send is left running when it answers or throws.
+ */
 async function streamImportParts(input: {
   body: AsyncIterable<Buffer>;
   sizeBytes: number;
   partSizeBytes: number;
-  send: (partNumber: number, bytes: Buffer) => Promise<string>;
+  firstPart: number;
+  held: { has(partNumber: number): boolean };
+  send: (partNumber: number, bytes: Buffer) => Promise<void>;
 }) {
   const whole = createHash("sha256");
-  const sent: { partNumber: number; eTag: string }[] = [];
   const inFlight = new Set<Promise<void>>();
   let failure: unknown = null;
-  let received = 0;
+  let partNumber = input.firstPart - 1;
+  let received = partNumber * input.partSizeBytes;
   let pending: Buffer[] = [];
   let pendingBytes = 0;
-  let partNumber = 0;
 
   const dispatch = async (bytes: Buffer) => {
     partNumber += 1;
-    const number = partNumber;
-    const task: Promise<void> = input.send(number, bytes)
-      .then((eTag) => { sent.push({ partNumber: number, eTag }); })
+    if (input.held.has(partNumber)) return;
+    const task: Promise<void> = input.send(partNumber, bytes)
       .catch((error: unknown) => { failure ??= error; })
       .finally(() => { inFlight.delete(task); });
     inFlight.add(task);
@@ -1240,33 +1349,52 @@ async function streamImportParts(input: {
     if (failure) throw failure;
   };
 
-  for await (const chunk of input.body) {
-    received += chunk.length;
-    if (received > input.sizeBytes) {
-      throw new ImportStop({ refusal: "size-mismatch", message: `The source sent more than the ${input.sizeBytes} bytes it stated.` });
-    }
-    whole.update(chunk);
-    let offset = 0;
-    while (offset < chunk.length) {
-      const take = Math.min(input.partSizeBytes - pendingBytes, chunk.length - offset);
-      pending.push(chunk.subarray(offset, offset + take));
-      pendingBytes += take;
-      offset += take;
-      if (pendingBytes === input.partSizeBytes) {
-        const bytes = Buffer.concat(pending, pendingBytes);
-        pending = [];
-        pendingBytes = 0;
-        await dispatch(bytes);
+  try {
+    for await (const chunk of input.body) {
+      received += chunk.length;
+      if (received > input.sizeBytes) {
+        throw new ImportStop({ refusal: "size-mismatch", message: `The source sent more than the ${input.sizeBytes} bytes it stated.` });
+      }
+      whole.update(chunk);
+      let offset = 0;
+      while (offset < chunk.length) {
+        const take = Math.min(input.partSizeBytes - pendingBytes, chunk.length - offset);
+        pending.push(chunk.subarray(offset, offset + take));
+        pendingBytes += take;
+        offset += take;
+        if (pendingBytes === input.partSizeBytes) {
+          const bytes = Buffer.concat(pending, pendingBytes);
+          pending = [];
+          pendingBytes = 0;
+          await dispatch(bytes);
+        }
       }
     }
+    if (received !== input.sizeBytes) {
+      throw new ImportStop({ refusal: "size-mismatch", message: `The source sent ${received} bytes, not the ${input.sizeBytes} it stated.` });
+    }
+    if (pendingBytes > 0) await dispatch(Buffer.concat(pending, pendingBytes));
+  } finally {
+    await Promise.all(inFlight);
   }
-  if (received !== input.sizeBytes) {
-    throw new ImportStop({ refusal: "size-mismatch", message: `The source sent ${received} bytes, not the ${input.sizeBytes} it stated.` });
-  }
-  if (pendingBytes > 0) await dispatch(Buffer.concat(pending, pendingBytes));
-  await Promise.all(inFlight);
   if (failure) throw failure;
-  return { sha256: whole.digest("hex"), parts: sortParts(sent) };
+  return whole.digest("hex");
+}
+
+/** A source that ignores `Range` sends the whole file: the first `bytes` of it are read and dropped. */
+async function* dropLeadingBytes(body: AsyncIterable<Buffer>, bytes: number) {
+  let left = bytes;
+  for await (const chunk of body) {
+    if (left >= chunk.length) {
+      left -= chunk.length;
+      continue;
+    }
+    yield left > 0 ? chunk.subarray(left) : chunk;
+    left = 0;
+  }
+  if (left > 0) {
+    throw new ImportStop({ refusal: "size-mismatch", message: `The source ended ${left} bytes short of the ${bytes} to be skipped.` });
+  }
 }
 
 async function readWhole(body: AsyncIterable<Buffer>, sizeBytes: number) {
@@ -1290,6 +1418,10 @@ async function readWhole(body: AsyncIterable<Buffer>, sizeBytes: number) {
  * `<name>/<version>/<file>` and records it with origin `addon` -- or answers why not. Idempotent: the
  * key published by this Add-on with the same SHA-256 (or, where the source states none, the same size
  * and address) answers `Already` without fetching anything.
+ *
+ * An import with a stated SHA-256 and more than one part that stops for a temporary cause keeps its row,
+ * its reservation and its parts; the next call for the same file sends what is missing and records it only
+ * after the assembled object, read back from the bucket, has that SHA-256.
  */
 export async function importPhisCdnFile(
   pool: Pool,
@@ -1329,187 +1461,361 @@ export async function importPhisCdnFile(
     if (same) return { ok: true, file: presentPhisCdnFile(existing, cdn.cdn.publicBaseUrl), flags: PhisCdnPublishResultFlags.Already };
     return refuse("key-taken", `${parts.key} is published with other bytes, or was and has been withdrawn. A key is written once.`, parts.key);
   }
-  try {
-    await refuseObjectPresent(bucket, parts.key);
-  } catch (error) {
-    const refusal = asRefusal(error, IMPORT_REFUSALS, "storage-failed")!;
-    return refuse(refusal.code, refusal.message, parts.key);
-  }
 
   const partSizeBytes = resolvePhiMediaUploadPartSizeBytes(request.sizeBytes);
   const multipart = request.sizeBytes > partSizeBytes;
-  const token = randomUUID().replace(/-/gu, "") + randomUUID().replace(/-/gu, "");
-  let upload: SiteCdnUploadRecord | null;
-  try {
-    upload = await openReservedSiteCdnUpload(pool, {
-      token,
-      siteId: cdn.siteId,
-      key: parts.key,
-      name: parts.name,
-      version: parts.version,
-      fileName: parts.fileName,
-      sizeBytes: request.sizeBytes,
-      contentType,
-      partSizeBytes,
-      partSha256: null,
-      expectedSha256: request.sha256,
-      fileFlags: encodePhisCdnPlatformFlags(os, arch) | access.stateFlags,
-      origin: PhisCdnFileOrigin.Addon,
-      actorUserId: null,
-      addonId: caller.addonId,
-      sourceUrl: request.url,
-      providerUploadId: null,
-      ttlMs: PHIS_CDN_IMPORT_TTL_MS,
+  const partCount = multipart ? resolvePhiMediaUploadPartCount(request.sizeBytes) : 1;
+  // Without a stated hash a changed source would make a mixed file unnoticed; one part has nothing to carry on.
+  const resumable = request.sha256 !== null && multipart;
+  const ttlMs = resumable ? PHIS_CDN_IMPORT_RESUME_TTL_MS : PHIS_CDN_IMPORT_TTL_MS;
+  const fileFlags = encodePhisCdnPlatformFlags(os, arch) | access.stateFlags;
+  const newToken = () => randomUUID().replace(/-/gu, "") + randomUUID().replace(/-/gu, "");
+
+  // The open row is asked before the bucket: an object at the key may be what an interrupted import left.
+  let upload: SiteCdnUploadRecord | null = null;
+  let resumed = false;
+  const open = await readOpenSiteCdnUpload(pool, cdn.siteId, parts.key);
+  if (open) {
+    const claimed = await claimSiteCdnImport(pool, {
+      token: open.token, newToken: newToken(), lapseMs: PHIS_CDN_IMPORT_LAPSE_MS, sourceUrl: request.url, ttlMs,
     });
-  } catch (error) {
-    const refusal = asRefusal(error, IMPORT_REFUSALS, "storage-failed");
-    if (!refusal) throw error;
-    return refuse(refusal.code, refusal.message, parts.key);
+    if (!claimed) return refuse("busy", `An upload of ${parts.key} is open elsewhere.`, parts.key);
+    if (resumable && claimed.addonId === caller.addonId && claimed.sizeBytes === request.sizeBytes
+      && claimed.expectedSha256 === request.sha256 && claimed.contentType === contentType && claimed.fileFlags === fileFlags
+      && claimed.partSizeBytes === partSizeBytes) {
+      upload = claimed;
+      resumed = true;
+    } else {
+      await abortPhisCdnUpload(pool, cdn, claimed, PhisCdnUploadStatusCode.Aborted, {
+        code: "superseded", message: "An interrupted import that cannot be carried on was started again.",
+      });
+    }
+  }
+  if (!upload) {
+    try {
+      await refuseObjectPresent(bucket, parts.key);
+      upload = await openReservedSiteCdnUpload(pool, {
+        token: newToken(),
+        siteId: cdn.siteId,
+        key: parts.key,
+        name: parts.name,
+        version: parts.version,
+        fileName: parts.fileName,
+        sizeBytes: request.sizeBytes,
+        contentType,
+        partSizeBytes,
+        partSha256: null,
+        expectedSha256: request.sha256,
+        fileFlags,
+        origin: PhisCdnFileOrigin.Addon,
+        actorUserId: null,
+        addonId: caller.addonId,
+        sourceUrl: request.url,
+        providerUploadId: null,
+        ttlMs,
+      });
+    } catch (error) {
+      const refusal = asRefusal(error, IMPORT_REFUSALS, "storage-failed");
+      if (!refusal) throw error;
+      return refuse(refusal.code, refusal.message, parts.key);
+    }
   }
   if (!upload) return refuse("busy", `An upload of ${parts.key} is open elsewhere.`, parts.key);
+  const row = upload;
+  const token = row.token;
 
-  const stop = async (failure: ImportFailure, status: number = PhisCdnUploadStatusCode.Failed) => {
-    await abortPhisCdnUpload(pool, cdn, upload, status, { code: failure.refusal, message: failure.message });
-    return refuse(failure.refusal, failure.message, parts.key);
+  // The heartbeat: while it runs the row is this worker's; a refused renewal stops the worker.
+  const fence = new AbortController();
+  let fenced = false;
+  const signal = options.signal ? AbortSignal.any([options.signal, fence.signal]) : fence.signal;
+  const beat = async () => {
+    if (!fenced && !await renewSiteCdnUpload(pool, token, ttlMs)) {
+      fenced = true;
+      fence.abort();
+    }
+  };
+  let beating: Promise<void> = Promise.resolve();
+  const timer = setInterval(() => { beating = beat().catch(() => {}); }, PHIS_CDN_UPLOAD_HEARTBEAT_INTERVAL_MS);
+  /** No renewal may follow a park: it would read as a worker again. */
+  const stopBeating = async () => {
+    clearInterval(timer);
+    await beating;
+  };
+  const requireOwnership = async () => {
+    await beat();
+    if (fenced) throw new ImportFenced();
   };
 
+  /** The parts the assembly holds, those of an earlier worker and those sent now. */
+  const held = new Map<number, string>();
+  const busy = () => refuse("busy", `The import of ${parts.key} was taken over or ended elsewhere.`, parts.key);
+  /** An object may lie at the key that nobody has hashed: an assembly with another worker's parts was completed. */
+  let unverified = false;
+  /** Parks the row where the import can be carried on later, ends it otherwise; false where it is not ours to park. */
+  const settle = async (failure: ImportFailure, reason: PhisCdnImportCause) => {
+    await stopBeating();
+    if (fenced) return false;
+    const why = { code: failure.refusal, message: failure.message };
+    if (resumable && isPhisCdnImportCauseTemporary(reason)) {
+      // Unchecked bytes do not stay public until the next call; only the row's owner may delete at its key.
+      if (unverified) {
+        if (!await renewSiteCdnUpload(pool, token, ttlMs)) return false;
+        await bucket.storage.deleteObject(parts.key).catch(() => false);
+      }
+      if (!await parkSiteCdnImport(pool, token, why, PHIS_CDN_IMPORT_RESUME_TTL_MS)) return false;
+      caller.onInterrupted?.({
+        key: parts.key, reason: failure.refusal, message: failure.message, partsHeld: held.size, partsTotal: partCount,
+      });
+      return true;
+    }
+    const status = reason.kind === "aborted" ? PhisCdnUploadStatusCode.Aborted : PhisCdnUploadStatusCode.Failed;
+    // False where the row was ended elsewhere meanwhile; then nothing is given back or deleted here.
+    return await abortPhisCdnUpload(pool, cdn, row, status, why);
+  };
+  const stop = async (failure: ImportFailure, reason: PhisCdnImportCause = { kind: "refused" }) =>
+    await settle(failure, reason) ? refuse(failure.refusal, failure.message, parts.key) : busy();
+
   let response: Awaited<ReturnType<typeof fetchPhisOutbound>> | null = null;
-  try {
+  /** The source from byte `offset` on. */
+  const openSource = async (offset: number): Promise<AsyncIterable<Buffer>> => {
     response = await fetchPhisOutbound(request.url, buildPhisCdnImportPolicy(caller.importHosts), {
-      ...(options.signal ? { signal: options.signal } : {}),
-      headers: { accept: "*/*" },
+      signal,
+      headers: { accept: "*/*", ...(offset > 0 ? { range: `bytes=${offset}-` } : {}) },
       ...(caller.outbound ?? {}),
     });
-    if (response.status !== 200) {
-      response.discard();
-      return await stop({ refusal: "source-failed", message: `${response.url} answered ${response.status}.` });
+    const { status, url, headers } = response;
+    const sizeMismatch = (message: string) => new ImportStop({ refusal: "size-mismatch", message });
+    if (offset > 0 && status === 416) throw sizeMismatch(`${url} has no byte ${offset} of the ${request.sizeBytes} it stated.`);
+    if (status !== 200 && !(offset > 0 && status === 206)) {
+      throw new ImportStop({ refusal: "source-failed", message: `${url} answered ${status}.` }, { kind: "source-status", status });
     }
-    if (isPhisOutboundHtml(response.headers)) {
-      response.discard();
-      return await stop({ refusal: "content-type-refused", message: `${response.url} answered a page (text/html), not a file.` });
-    }
-    const declared = response.headers["content-length"];
-    if (declared !== undefined && Number(declared) !== request.sizeBytes) {
-      response.discard();
-      return await stop({ refusal: "size-mismatch", message: `${response.url} states ${declared} bytes, not ${request.sizeBytes}.` });
+    if (isPhisOutboundHtml(headers)) {
+      throw new ImportStop({ refusal: "content-type-refused", message: `${url} answered a page (text/html), not a file.` });
     }
     const body = response.body as AsyncIterable<Buffer>;
+    if (status === 206) {
+      const range = readPhisCdnContentRange(headers["content-range"]);
+      if (range && range.total !== request.sizeBytes) throw sizeMismatch(`${url} states ${range.total} bytes, not ${request.sizeBytes}.`);
+      if (!range || range.start !== offset || range.end !== request.sizeBytes - 1) {
+        throw new ImportStop({ refusal: "source-failed", message: `${url} did not answer the range from byte ${offset} it was asked for.` });
+      }
+      return body;
+    }
+    const declared = headers["content-length"];
+    if (declared !== undefined && Number(declared) !== request.sizeBytes) {
+      throw sizeMismatch(`${url} states ${declared} bytes, not ${request.sizeBytes}.`);
+    }
+    return offset > 0 ? dropLeadingBytes(body, offset) : body;
+  };
+  const checksumMismatch = (of: string, sha256: string) => new ImportStop({
+    refusal: "checksum-mismatch", message: `${of} hash to ${sha256}, not ${request.sha256}.`,
+  });
+  const notHeld = () => `The storage does not hold ${request.sizeBytes} bytes at ${parts.key}.`;
+
+  try {
     const verifies = phisCdnVerifiesSha256(bucket.profile);
+    const expiresAt = () => new Date(Date.now() + PRESIGN_TTL_MS).toISOString();
     let sha256: string;
     if (!multipart) {
-      const bytes = await readWhole(body, request.sizeBytes);
+      const bytes = await readWhole(await openSource(0), request.sizeBytes);
       sha256 = createHash("sha256").update(bytes).digest("hex");
-      if (request.sha256 !== null && sha256 !== request.sha256) {
-        return await stop({ refusal: "checksum-mismatch", message: `The source's bytes hash to ${sha256}, not ${request.sha256}.` });
-      }
+      if (request.sha256 !== null && sha256 !== request.sha256) throw checksumMismatch("The source's bytes", sha256);
       const plan = await bucket.storage.createUploadPlan({
         token,
         storageKey: parts.key,
         contentType,
         sizeBytes: request.sizeBytes,
-        expiresAt: new Date(Date.now() + PRESIGN_TTL_MS).toISOString(),
+        expiresAt: expiresAt(),
         proxyUploadUrl: "",
         ...(verifies ? { checksum: { algorithm: "sha256" as const, value: sha256 } } : {}),
       });
       if (plan.kind !== "presigned-put") {
         return await stop({ refusal: "storage-failed", message: `Storage Profile "${bucket.profile.key}" offers no direct upload.` });
       }
-      await withRetry(() => putPhisCdnBody({
-        url: plan.url, headers: plan.headers, body: bytes, length: bytes.length, ...(options.signal ? { signal: options.signal } : {}),
-      }));
+      await requireOwnership();
+      await withRetry(() => putPhisCdnBody({ url: plan.url, headers: plan.headers, body: bytes, length: bytes.length, signal }));
       const head = await bucket.storage.completeUpload({ storageKey: parts.key });
       if (!head || head.byteSize !== request.sizeBytes) {
-        await bucket.storage.deleteObject(parts.key).catch(() => false);
-        return await stop({ refusal: "storage-failed", message: `The storage does not hold ${request.sizeBytes} bytes at ${parts.key}.` });
+        return await stop({ refusal: "storage-failed", message: notHeld() });
       }
     } else {
-      const plan = await bucket.storage.createUploadPlan({
-        token,
-        storageKey: parts.key,
-        contentType,
-        sizeBytes: request.sizeBytes,
-        expiresAt: new Date(Date.now() + PRESIGN_TTL_MS).toISOString(),
-        proxyUploadUrl: "",
-        mayAssembleFromParts: true,
+      let uploadId = row.providerUploadId;
+      /** The assembly was completed by an earlier worker, whose record never came. */
+      let assembled = false;
+      const addresses = new Map<number, Extract<PhiMediaUploadPlan, { kind: "multipart-put" }>["parts"][number]>();
+      const resume = (assembly: string, partNumbers: number[]) => bucket.storage.resumeUploadPlan({
+        storageKey: parts.key, uploadId: assembly, contentType, sizeBytes: request.sizeBytes, expiresAt: expiresAt(), partNumbers,
       });
-      if (plan.kind !== "multipart-put") {
-        return await stop({ refusal: "storage-failed", message: `Storage Profile "${bucket.profile.key}" did not offer an upload in parts.` });
+      if (resumed && uploadId) {
+        const resumption = await resume(uploadId, []);
+        if (resumption) {
+          for (const part of resumption.uploaded) held.set(part.partNumber, part.eTag);
+          if (held.size > 0) caller.onResumed?.({ key: parts.key, partsReused: held.size });
+        } else if ((await bucket.storage.headObject(parts.key))?.byteSize === request.sizeBytes) {
+          assembled = unverified = true;
+          caller.onResumed?.({ key: parts.key, partsReused: partCount });
+        } else {
+          await abandonAssembly(bucket.storage, parts.key, uploadId);
+          uploadId = row.providerUploadId = null;
+        }
       }
-      await setSiteCdnUploadProviderId(pool, token, plan.uploadId);
-      upload.providerUploadId = plan.uploadId;
-      const addresses = new Map(plan.parts.map((part) => [part.partNumber, part]));
-      const streamed = await streamImportParts({
-        body,
-        sizeBytes: request.sizeBytes,
-        partSizeBytes: plan.partSizeBytes,
-        send: async (partNumber, bytes) => {
+      // Bytes of another worker are in it: only reading the object back says what they are.
+      const readBack = resumed && uploadId !== null;
+      if (!uploadId) {
+        const plan = await bucket.storage.createUploadPlan({
+          token,
+          storageKey: parts.key,
+          contentType,
+          sizeBytes: request.sizeBytes,
+          expiresAt: expiresAt(),
+          proxyUploadUrl: "",
+          mayAssembleFromParts: true,
+        });
+        if (plan.kind !== "multipart-put") {
+          return await stop({ refusal: "storage-failed", message: `Storage Profile "${bucket.profile.key}" did not offer an upload in parts.` });
+        }
+        uploadId = row.providerUploadId = plan.uploadId;
+        await setSiteCdnUploadProviderId(pool, token, uploadId);
+        await requireOwnership().catch(async (error: unknown) => {
+          // The row never learnt of this assembly, so whoever holds it cannot give it up.
+          if (error instanceof ImportFenced) await abandonAssembly(bucket.storage, parts.key, plan.uploadId);
+          throw error;
+        });
+        for (const part of plan.parts) addresses.set(part.partNumber, part);
+      }
+      const assembly = uploadId;
+      /*
+       * Signs the next parts from `from` unless its address is no longer the `stale` one -- somebody signed
+       * it meanwhile. One at a time, so the parts in flight share a batch.
+       */
+      let signing: Promise<unknown> = Promise.resolve();
+      const sign = (from: number, stale: unknown) => {
+        const signed = signing.then(async () => {
+          if (addresses.get(from) !== stale) return;
+          const numbers = Array.from({ length: partCount - from + 1 }, (_unused, index) => from + index)
+            .filter((partNumber) => !held.has(partNumber))
+            .slice(0, PHIS_CDN_IMPORT_SIGN_BATCH);
+          const resumption = await resume(assembly, numbers);
+          if (!resumption) throw new PhisCdnStorageRefusal(404, "NoSuchUpload");
+          for (const part of resumption.plan.parts) addresses.set(part.partNumber, part);
+        });
+        signing = signed.catch(() => {});
+        return signed;
+      };
+      const send = async (partNumber: number, bytes: Buffer) => {
+        if (!addresses.has(partNumber)) await sign(partNumber, undefined);
+        await requireOwnership();
+        const put = () => {
           const address = addresses.get(partNumber);
           if (!address) throw new Error(`The storage named no address for part ${partNumber}.`);
-          await renewSiteCdnUpload(pool, token, PHIS_CDN_IMPORT_TTL_MS);
-          const eTag = await withRetry(() => putPhisCdnBody({
-            url: address.url, headers: address.headers, body: bytes, length: bytes.length,
-            ...(options.signal ? { signal: options.signal } : {}),
-          }));
-          if (!eTag) throw new Error(`The storage answered part ${partNumber} without an entity tag.`);
-          return eTag;
-        },
-      });
-      sha256 = streamed.sha256;
-      if (request.sha256 !== null && sha256 !== request.sha256) {
-        return await stop({ refusal: "checksum-mismatch", message: `The source's bytes hash to ${sha256}, not ${request.sha256}.` });
+          return putPhisCdnBody({ url: address.url, headers: address.headers, body: bytes, length: bytes.length, signal });
+        };
+        // A storage that answers and hangs up before the body is through may show as a broken pipe instead
+        // of its refusal.
+        const brokenPipe = (error: unknown) => ["EPIPE", "ECONNRESET"].includes((error as NodeJS.ErrnoException).code ?? "");
+        const used = addresses.get(partNumber);
+        let eTag: string;
+        try {
+          try {
+            eTag = await withRetry(put, PART_ATTEMPTS, brokenPipe);
+          } catch (error) {
+            // Addresses are signed for a while only, and a slow import outlives it: signed again, sent once more.
+            if (signal.aborted || !(brokenPipe(error) || (error instanceof PhisCdnStorageRefusal && error.addressRefused))) throw error;
+            await sign(partNumber, used);
+            eTag = await put();
+          }
+        } catch (error) {
+          // A broken connection to the storage is not to be read as the source's.
+          if (signal.aborted || error instanceof PhisCdnStorageRefusal || !isPhisCdnImportErrorTemporary(error)) throw error;
+          throw new ImportStop({ refusal: "storage-failed", message: (error as Error).message }, { kind: "storage" });
+        }
+        if (!eTag) throw new Error(`The storage answered part ${partNumber} without an entity tag.`);
+        held.set(partNumber, eTag);
+      };
+
+      let streamed: string | null = null;
+      if (!assembled) {
+        const firstPart = findPhisCdnMissingPart(partCount, held);
+        if (firstPart !== null) {
+          streamed = await streamImportParts({
+            body: await openSource((firstPart - 1) * partSizeBytes),
+            sizeBytes: request.sizeBytes,
+            partSizeBytes,
+            firstPart,
+            held,
+            send,
+          });
+        }
+        if (!readBack && request.sha256 !== null && streamed !== request.sha256) throw checksumMismatch("The source's bytes", streamed!);
+        options.signal?.throwIfAborted();
+        await requireOwnership();
+        unverified = readBack;
+        const head = await bucket.storage.completeUpload({
+          storageKey: parts.key,
+          completion: { uploadId: assembly, parts: sortParts([...held].map(([partNumber, eTag]) => ({ partNumber, eTag }))) },
+        });
+        if (!head) return await stop({ refusal: "storage-failed", message: notHeld() }, { kind: "storage" });
+        if (head.byteSize !== request.sizeBytes) return await stop({ refusal: "storage-failed", message: notHeld() });
       }
-      if (options.signal?.aborted) {
-        return await stop({ refusal: "source-failed", message: "The import was aborted." }, PhisCdnUploadStatusCode.Aborted);
-      }
-      const head = await bucket.storage.completeUpload({
-        storageKey: parts.key,
-        completion: { uploadId: plan.uploadId, parts: streamed.parts },
-      });
-      if (!head || head.byteSize !== request.sizeBytes) {
-        await bucket.storage.deleteObject(parts.key).catch(() => false);
-        upload.providerUploadId = null;
-        return await stop({ refusal: "storage-failed", message: `The storage does not hold ${request.sizeBytes} bytes at ${parts.key}.` });
+      if (assembled || readBack) {
+        const digest = await hashPhisCdnObject(bucket.storage, parts.key, {
+          sizeBytes: request.sizeBytes,
+          onProgress: () => signal.throwIfAborted(),
+          progressEveryMs: 0,
+        });
+        if (!digest) return await stop({ refusal: "storage-failed", message: notHeld() }, { kind: "storage" });
+        if (digest.sha256 !== request.sha256) throw checksumMismatch("The bytes in the storage", digest.sha256);
+        sha256 = digest.sha256;
+        unverified = false;
+      } else {
+        sha256 = streamed!;
       }
     }
-    // The assembly is complete: nothing is left to abandon if recording fails, only the object to remove.
-    upload.providerUploadId = null;
-    const row = await recordPhisCdnFile(pool, cdn, {
+    const recorded = await recordPhisCdnFile(pool, cdn, {
       parts,
       sizeBytes: request.sizeBytes,
       sha256,
       contentType,
-      flags: upload.fileFlags,
+      flags: fileFlags,
       origin: { origin: PhisCdnFileOrigin.Addon, addonId: caller.addonId, actorUserId: null, sourceUrl: request.url },
       booking: "reserved",
       uploadToken: token,
       requiredProductIds: access.productIds,
     });
-    return { ok: true, file: presentPhisCdnFile(row, cdn.cdn.publicBaseUrl), flags: 0 };
+    return { ok: true, file: presentPhisCdnFile(recorded, cdn.cdn.publicBaseUrl), flags: 0 };
   } catch (error) {
-    response?.discard();
-    if (error instanceof ImportStop) return await stop(error.failure);
+    if (fenced || error instanceof ImportFenced) return busy();
+    if (error instanceof ImportStop) return await stop(error.failure, error.reason);
     if (options.signal?.aborted || (error instanceof PhisOutboundFetchError && error.code === "aborted")) {
-      return await stop({ refusal: "source-failed", message: "The import was aborted." }, PhisCdnUploadStatusCode.Aborted);
+      return await stop({ refusal: "source-failed", message: "The import was aborted." }, { kind: "aborted" });
     }
     if (error instanceof PhisOutboundFetchError) {
       return await stop({
         refusal: error.code === "host-not-allowed" || error.code === "address-refused" ? "host-not-allowed" : "source-failed",
         message: error.message,
-      });
+      }, /certificate/iu.test(error.message) ? { kind: "refused" } : { kind: "outbound", code: error.code });
     }
     if (error instanceof PhisCdnStorageRefusal || error instanceof PhisCdnBodyLengthError) {
-      return await stop({ refusal: "storage-failed", message: error.message });
+      return await stop(
+        { refusal: "storage-failed", message: error.message },
+        { kind: error instanceof PhisCdnStorageRefusal && error.temporary ? "storage" : "refused" },
+      );
     }
     const refusal = asRefusal(error, IMPORT_REFUSALS, "storage-failed");
     if (refusal) return await stop({ refusal: refusal.code, message: refusal.message });
     // The body ended in a way that is the source's: a reset connection, an idle timeout.
     if (error instanceof Error && /aborted|socket|ECONNRESET|timeout/iu.test(error.message)) {
-      return await stop({ refusal: "source-failed", message: error.message });
+      return await stop({ refusal: "source-failed", message: error.message }, { kind: "source-reset" });
     }
-    await abortPhisCdnUpload(pool, cdn, upload, PhisCdnUploadStatusCode.Failed, {
-      code: "storage-failed", message: error instanceof Error ? error.message : String(error),
-    });
+    // The error reaches the caller either way, also where ending the row fails for the same reason.
+    await settle(
+      { refusal: "storage-failed", message: error instanceof Error ? error.message : String(error) },
+      { kind: isPhisCdnImportErrorTemporary(error) ? "storage" : "unexpected" },
+    ).catch(() => false);
     throw error;
+  } finally {
+    await stopBeating();
+    (response as Awaited<ReturnType<typeof fetchPhisOutbound>> | null)?.discard();
   }
 }
 

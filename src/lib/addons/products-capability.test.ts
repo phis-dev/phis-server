@@ -414,6 +414,14 @@ describe("products capability", () => {
     });
   });
 
+  it("counts the characters of a search as code points, as the Shop does", async () => {
+    state.search.mockReset();
+    state.search.mockResolvedValue({ ids: [], limited: false, fill: [], fillCut: false });
+    // 100 characters outside the BMP are 200 UTF-16 units.
+    await expect(capability().search({ query: "\u{1D538}".repeat(100) })).resolves.toEqual({ ids: [], limited: false });
+    await expect(capability().search({ query: "\u{1D538}".repeat(101) })).rejects.toMatchObject({ code: "invalid_input" });
+  });
+
   it("says limited where the fill of missing texts was cut, and looks again after one", async () => {
     const products = capability();
     state.search.mockReset();

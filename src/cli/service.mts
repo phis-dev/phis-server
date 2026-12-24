@@ -33,6 +33,16 @@ export const runPhiProcess: PhiProcessRunner = (command, args) => {
 
 export type PhiCommandStep = { command: string; ok: boolean; output: string };
 
+/**
+ * A Windows program of the system, by its full path. These run from an elevated prompt, and Windows looks
+ * for a bare name in the current folder first.
+ */
+export function resolvePhiWindowsSystemCommand(name: string, env: Record<string, string | undefined> = process.env) {
+  const root = env.SystemRoot;
+  if (!root) throw new Error(`SystemRoot is not set, so ${name} cannot be found in the Windows system directory.`);
+  return path.win32.join(root, "System32", name);
+}
+
 /** Runs a command and throws with its output when it fails; the step says what ran. */
 export function runPhiCheckedCommand(runner: PhiProcessRunner, command: string, args: readonly string[]): PhiCommandStep {
   const result = runner(command, args);
@@ -49,9 +59,14 @@ export function runPhiSystemCommand(command: string, args: readonly string[]): P
 }
 
 /** Whether a command is on the PATH: `command -v` through `sh`, on Windows `where`, which has no `sh`. */
-export function commandExists(command: string, platform: NodeJS.Platform = process.platform) {
+export function commandExists(
+  command: string,
+  platform: NodeJS.Platform = process.platform,
+  runner: PhiProcessRunner = runPhiProcess,
+) {
   if (platform === "win32") {
-    return spawnSync("where.exe", ["/q", command], { stdio: "ignore", windowsHide: true }).status === 0;
+    // `$PATH:` as in `resolvePhiCaddyExecutable`: not the current folder.
+    return runner(resolvePhiWindowsSystemCommand("where.exe"), ["/q", `$PATH:${command}`]).status === 0;
   }
   return spawnSync("sh", ["-c", `command -v ${command}`], { stdio: "ignore" }).status === 0;
 }
@@ -370,13 +385,13 @@ export function createPhiWinswServiceManager(options: {
       : `WinSW is not at ${options.winswExecutable}; set ${PHIS_WINSW_EXE_ENV} to the WinSW executable`),
     prepareStage({ root }) {
       fileSystem.mkdir(path.win32.join(root, "config"));
-      return [runPhiCheckedCommand(runner, "icacls", planPhiWindowsStageClosing(root))];
+      return [runPhiCheckedCommand(runner, resolvePhiWindowsSystemCommand("icacls.exe"), planPhiWindowsStageClosing(root))];
     },
     enableAndRestart({ stage, root, name }) {
       const paths = resolvePhiWinswServicePaths(root, name);
       fileSystem.mkdir(path.win32.join(root, "config"));
       // Before the secrets are written; if it fails, no `.env` is.
-      const closing = runPhiCheckedCommand(runner, "icacls", planPhiWindowsStageClosing(root));
+      const closing = runPhiCheckedCommand(runner, resolvePhiWindowsSystemCommand("icacls.exe"), planPhiWindowsStageClosing(root));
       ensureEnvFile(root);
       ensureStaticConfig(root);
       fileSystem.mkdir(paths.directory);
@@ -399,7 +414,7 @@ export function createPhiWinswServiceManager(options: {
       }
       const account = resolvePhiWindowsServiceAccount(name);
       const steps = [closing, before.installed
-        ? runPhiCheckedCommand(runner, "sc.exe", ["config", name, "obj=", `${account.domain}\\${account.user}`, "start=", "auto"])
+        ? runPhiCheckedCommand(runner, resolvePhiWindowsSystemCommand("sc.exe"), ["config", name, "obj=", `${account.domain}\\${account.user}`, "start=", "auto"])
         : runPhiCheckedCommand(runner, paths.executable, ["install"])];
       for (const args of planPhiWindowsStageAcls({
         serviceName: name,
@@ -408,7 +423,7 @@ export function createPhiWinswServiceManager(options: {
         mediaDirectories: shared.media,
         sharedDirectories: shared.shared,
       })) {
-        steps.push(runPhiCheckedCommand(runner, "icacls", args));
+        steps.push(runPhiCheckedCommand(runner, resolvePhiWindowsSystemCommand("icacls.exe"), args));
       }
       steps.push(runPhiCheckedCommand(runner, paths.executable, [before.active ? "restart" : "start"]));
       return steps;

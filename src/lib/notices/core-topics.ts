@@ -95,6 +95,23 @@ export const PHI_CORE_NOTICE_TOPICS: readonly PhiCoreNoticeTopicDescriptor[] = [
     parameters: [{ name: "failed", type: "text" }],
   },
   /*
+   * A unit of the Site was ended for lack of memory (`memoryKills` of its runtime report), by its own limit,
+   * the slice's or the host's: systemd does not tell which. Keys `instance` and `build`; a repeat counts up.
+   * Resolved by `upload-sessions.prune` once none was raised for 24 hours. To the Admins.
+   */
+  {
+    name: "site-memory-killed",
+    severity: "error",
+    audience: "admins",
+    subject: { text: "A process of the site ran out of memory" },
+    lines: [
+      { text: "A process of %1 on %2 was ended for lack of memory at %3.", parameters: ["unit", "host", "at"] },
+      { text: "The journal of the unit %1 on that host shows what happened. Check how much memory the site needs and the memory limits of its units, or ask the operator.", parameters: ["unit"] },
+    ],
+    resolved: [{ text: "No process of the site was ended for lack of memory in the last 24 hours." }],
+    parameters: [{ name: "unit", type: "text" }, { name: "host", type: "text" }, { name: "at", type: "text" }],
+  },
+  /*
    * A Site's media library is close to the operator's limit (`phis site set --media-quota-bytes`): at 90 %
    * of it stored, resolved below 85 % or when the limit is lifted. Judged by `upload-sessions.prune`. To the
    * Admins, who can make room or ask the operator.

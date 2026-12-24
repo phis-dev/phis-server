@@ -1353,11 +1353,17 @@ async function normalizeRevisionContentWidgetsWithDb(
         presetKey: scope.sourcePreset?.presetKey ?? null,
       };
   // Locked here all at once, by ascending id: the writes below follow node order, and locking one by one
-  // in that order can deadlock a content publish, which takes its rows by ascending id.
+  // in that order can deadlock a content publish, which takes its rows by ascending id. The Widgets this
+  // save drops are locked with them, since it may delete their rows afterwards.
+  const placed = new Set<string>(widgets.map((widget) => widget.id));
   const rows = await readSiteWidgetContentRowsWithDb(
     db,
     siteId,
-    widgets.filter((widget) => widget.contentBinding).map((widget) => widget.id),
+    [
+      ...widgets.filter((widget) => widget.contentBinding).map((widget) => widget.id),
+      ...collectRevisionWidgetInstanceIds(scope.sourceTree)
+        .filter((id) => !placed.has(id) && !isPresetWidgetInstance(id)),
+    ],
     { forUpdate: true },
   );
   // Read on the transaction's client: a second pool checkout per Widget can exhaust the pool.

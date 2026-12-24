@@ -160,6 +160,14 @@ function normalizeSiteNavigationKey(value: string) {
   return value.trim().toLowerCase();
 }
 
+/** A Navigation key that is none; the CMS routes answer it as the caller's mistake. */
+export class SiteNavigationKeyError extends Error {
+  constructor() {
+    super("Navigation key must be formatted as area:key.");
+    this.name = "SiteNavigationKeyError";
+  }
+}
+
 /**
  * The one rule for a Navigation scope key, `area:key`: a known Area, a local key of lowercase letters,
  * digits and `/_-` that starts and ends on a letter or digit, and 64 characters at most, as the scope
@@ -178,7 +186,7 @@ export function requireSiteNavigationScopeKey(value: string) {
     !isPhisCmsAreaKey(normalized.slice(0, separatorIndex)) ||
     !/^[a-z0-9](?:[a-z0-9/_-]*[a-z0-9])?$/.test(localKey)
   ) {
-    throw new Error("Navigation key must be formatted as area:key.");
+    throw new SiteNavigationKeyError();
   }
   return normalized;
 }

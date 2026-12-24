@@ -601,6 +601,14 @@ file. The Site's Module packages are those of the releases it runs, as its hosts
 which `--ignore-module-fingerprint` lifts for an import. A member does the same through
 `/api/site/cms/export` and `/api/site/cms/import*` ([API.md](./API.md)).
 
+**Content over existing content.** A file holds one value per Widget, the one that was exported: the published
+one, else the current one. An import writes a Widget's text or picture only where the file's value differs from
+what the target would export for it. Where it is the same, nothing is written: a newer edit that is not published
+stays as it is, and `--publish` does not put it live. Where the file does carry a different value for a Widget,
+the file wins: it is written as a new current version, over an unpublished edit too. The earlier versions stay
+stored, but no command or page lists or restores them: to keep such an edit, publish it on the target and put it
+into the file (export again) before you import.
+
 **Parts.** `settings`, `theme`, `modules`, `structure`, `pages`, `navigation`, `translations`. Without
 `--parts` an export holds every part but `settings`; an import applies every part the file holds.
 `--parts` narrows either; an import naming a part the file lacks is refused.
@@ -920,6 +928,9 @@ already has a password unless `--overwrite` is given. The credential belongs to 
 the Site, so it opens every Site the account is a member of; the command prints how many. The operator's CLI
 is not bound by the Site's minimum password length.
 
+Where an administrator asked the account to change its password, that stays: the person signs in with the
+password set here and is asked for one of their own.
+
 ### `phis site member add --site <site key> --email <email> [--first-name <n> --last-name <n>] --api-base-url <url>`
 
 Makes a person a plain member of the Site, as the Admin's Users page does (`src/lib/site-members.ts`,
@@ -1006,6 +1017,26 @@ by field. What is given is set and what is left out removed. `memoryMaxMb`, `cpu
 bound the Site's slice (every instance and the build together), `instanceMemoryMaxMb` each instance,
 `buildMemoryMaxMb` the build. An instance past its own limit is killed alone and restarted. No limit is
 preset: a build's need depends on the host, and too small a figure ends builds.
+
+```bash
+# Example values only; what a Site needs depends on the Site and the host.
+phis site config set limits --key acme --instance-memory-max-mb 1024 --build-memory-max-mb 2048
+```
+
+The memory limits are written into the units as follows:
+
+- `instanceMemoryMaxMb` is `MemoryMax=` of each instance, the hard limit: the kernel kills past it. It also
+  gives each instance `MemoryHigh=` at 97 % of it (rounded down), a soft limit: past it the kernel first
+  reclaims what it can, then slows the Site down, and kills nothing. It sits close to the hard limit because
+  that brake grows with the distance above it: at 90 % a process that only grows crawls for minutes instead of
+  being ended and restarted. The Site writes a warning to its journal once its memory in use, not counting file
+  cache the kernel can free, reaches 90 % of the limit, and another when it has been held at the soft limit. The slice and the build have no soft limit.
+- Wherever `MemoryMax=` is written (slice, instance, build), `MemorySwapMax=0` is written beside it: a unit
+  with a limit uses no swap, so the figure means the same on every host.
+
+A unit ended for lack of memory -- by its own limit, the slice's or a host out of memory -- says so in its
+journal and records it in `<source>/.phis/memory-kills`; a running instance of the Site reports that to Core,
+which logs `site.memory.killed` and raises the notice `site-memory-killed` for the Site's Admins.
 
 `set instances` writes `sites.overrides.<key>.localInstances` (1 removes it) and refuses a port something else
 on that host takes. The number was `--instances <n>` on each render until 0.18; the flag is refused with this
@@ -1125,8 +1156,10 @@ The copies the web servers send are written by `phis-site update` ([INSTALL.md](
 - `systemd`: a unit for one instance, running `/usr/bin/node server.js` as `User=<account>` --
   `sites.overrides.<key>.user`, else `phis` -- with `Group=<group>` where `sites.overrides.<key>.group` is
   set ([`site config set user`](#phis-site-config-set-user---key-site-key---user-account---group-group)) in the
-  instance path, in the Site's slice (`Slice=`), with `MemoryMax=` where `instanceMemoryMaxMb` is set,
-  `StartLimitIntervalSec=60`, `StartLimitBurst=10`, `RestartSec=2`, with `NODE_ENV=production`, `HOSTNAME=127.0.0.1`, `PORT=<port>`, `Restart=always`,
+  instance path, in the Site's slice (`Slice=`), with `MemoryHigh=`, `MemoryMax=` and `MemorySwapMax=0` where
+  `instanceMemoryMaxMb` is set, `OOMPolicy=stop` and an `ExecStopPost=` that records a kill for lack of memory
+  (`PHIS_SITE_MEMORY_KILLS_FILE`; the build unit has both too, [limits](#phis-site-config-set-limits---key-site-key-and-set-instances---key-site-key---count-n)),
+   `StartLimitIntervalSec=60`, `StartLimitBurst=10`, `RestartSec=2`, with `NODE_ENV=production`, `HOSTNAME=127.0.0.1`, `PORT=<port>`, `Restart=always`,
   and a commented `Environment=PHIS_RENDER_CACHE_MB=128` (the per-process memory bound of the render
   cache), and `LoadCredential=phis-site-credential:<source path>/config/phis-site-credential`: the Site's
   key, which the Site reads from `$CREDENTIALS_DIRECTORY/phis-site-credential` and nowhere else
@@ -1311,6 +1344,11 @@ or a Region as `region:<id of its root Layout>`. `--config` is a JSON Merge Patc
 node's `config`: `null` removes a key, an object merges. Saved as a Draft, published with `--publish`.
 A patch that leaves the node as it is plans the Area as `unchanged` and writes nothing. `--force` writes
 over an open Working Draft of the structure.
+
+`area set` changes a node's config, not a Widget's content: a patch of the field that holds a Widget's text or
+picture is refused (change it in the Builder or the Editor, or in the value of an export that you import). The
+content of every Widget is left as it is, so a text or picture with a newer edit that is not published keeps that
+edit, and `--publish` does not put it live.
 
 ### `phis area revert --site <site key> --area <area> --revision <id> [--publish] --api-base-url <url>`
 
@@ -1725,7 +1763,9 @@ site, profile, publicBaseUrl, privateProfile, signsAddresses, secretCreated, del
 ### `phis cdn detach --site <site key>`
 
 Removes the binding, with the rows of withdrawn files. Refused while a file is offered or an upload is
-open. What the catalogue's copies still hold leaves the Site Space's `used_bytes` with it. The signing secret
+open. An Add-on's import that nobody is working on -- interrupted and kept to be carried on, or left by a
+process that died -- is ended first, its parts given up and its reservation returned; it does not hold the
+detach. What the catalogue's copies still hold leaves the Site Space's `used_bytes` with it. The signing secret
 of the private side is deleted with it (`secretRemoved` in `--json`).
 
 ### `phis cdn publish --site <site key> --name <name> --version <version> --file <path> [--as <file name>] [--content-type <type>] [--os <names>] [--arch <names>] [--private --requires <product id>[,<product id>]]`
@@ -1810,7 +1850,9 @@ The hosts an Add-on's `cdn-publish:v1` may import from or link to for this Site 
 `@phis/releases` sources); empty by default, which imports and links nothing. Written only here, on the Core
 host: neither the Site's administration nor the configuration files set it. A host is a lowercase name without
 scheme, port, path or wildcard, matched exactly (`github.com`); every redirect of an import is checked against
-the list again. The Site needs a CDN (`phis cdn attach`). `add` and `remove` are idempotent and answer with the
+the list again. An import that is interrupted by a temporary cause, has a stated SHA-256 and more than one
+part, is carried on by the next call for the same file and holds its bytes in the Site Space for up to 36
+hours ([SERVER_ADDONS.md](../SERVER_ADDONS.md#cdn-publishv1)). The Site needs a CDN (`phis cdn attach`). `add` and `remove` are idempotent and answer with the
 list afterwards. The server reads the list at each import, so a change applies at once. `--json`: `{ ok, action:
 "cdn.import-hosts.list|add|remove", site, [host, changed,] hosts }`. Example for a Site that publishes GitHub
 releases: `phis cdn import-hosts add --site acme github.com`, then `release-assets.githubusercontent.com` and

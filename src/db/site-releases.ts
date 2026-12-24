@@ -95,7 +95,7 @@ export type SiteReleaseItem =
       presetKey: string | null;
       change: "new" | "update" | "delete" | "address";
       texts: SiteReleaseText[];
-      /** Widgets the Site added that have no words at all and would show nothing. */
+      /** Widgets that would show nothing after the release: no words at all, or an image cleared. */
       emptyTexts: number;
     })
   | (SiteReleaseSubmitted & {
@@ -174,6 +174,8 @@ type ContentRow = SiteContentPersonColumns & {
   asset_id: number | null;
   written_at: Date | null;
   preview: string | null;
+  /** The image of the published version; null for none, and where nothing is published. */
+  published_asset_id: number | null;
 };
 
 /** Content rows with the version a release would publish: the submitted one, else the current one. */
@@ -183,7 +185,9 @@ function contentSql(where: string, tail = "") {
                  c.submitted_version_id, c.current_version_id, c.published_version_id, c.flags,
                  v.id AS version_id, v.asset_id, v.created_at AS written_at,
                  ${writer.columns},
-                 ${SITE_CONTENT_PREVIEW_SQL} AS preview
+                 ${SITE_CONTENT_PREVIEW_SQL} AS preview,
+                 (SELECT p.asset_id FROM phis.site_content_versions p
+                   WHERE p.id = c.published_version_id) AS published_asset_id
           FROM phis.site_content c
           LEFT JOIN phis.site_content_versions v
             ON v.id = COALESCE(c.submitted_version_id, c.current_version_id)
@@ -196,7 +200,7 @@ function contentPreview(row: ContentRow) {
   return row.asset_id != null ? String(row.asset_id) : clipSiteContentPreview(row.preview);
 }
 
-/** The texts a release of one tree would publish, and how many of its Widgets have none at all. */
+/** The texts a release of one tree would publish, and how many of its Widgets would show nothing after it. */
 function treeTexts(tree: unknown, deleted: boolean, rows: ReadonlyMap<string, ContentRow>) {
   const texts: SiteReleaseText[] = [];
   let emptyTexts = 0;
@@ -211,6 +215,11 @@ function treeTexts(tree: unknown, deleted: boolean, rows: ReadonlyMap<string, Co
     if (hasPhiFlag(row.flags, SITE_CONTENT_FLAG_WITHDRAWN)) continue;
     const storage = STORAGE_BY_TYPE.get(row.type);
     const submitted = row.submitted_version_id != null;
+    // An image cleared: what would be live after the release is a version without an asset.
+    if (storage === "asset" && row.version_id != null) {
+      const liveAsset = submitted || row.published_version_id == null ? row.asset_id : row.published_asset_id;
+      if (liveAsset == null) emptyTexts += 1;
+    }
     if (!storage || row.version_id == null || (!submitted && row.published_version_id != null)) continue;
     texts.push({
       contentId: row.id,

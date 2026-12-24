@@ -198,7 +198,9 @@ describe.skipIf(!configured)("email-proof:v1 against PostgreSQL", () => {
     }).emailProof!;
   }
 
-  const lastCode = () => /\b\d{6}\b/u.exec(mail.sent.at(-1)!.text)![0];
+  // The code stands alone; the Site's key in the same mail ends in the test process's id, which has six digits too at times.
+  const CODE = /(?<![\w-])\d{6}(?![\w-])/u;
+  const lastCode = () => CODE.exec(mail.sent.at(-1)!.text)![0];
   const wrong = (code: string) => String((Number(code) + 1) % 1_000_000).padStart(6, "0");
   const age = (seconds: number) => pool.query(
     `UPDATE phis.email_proofs SET created_at = created_at - make_interval(secs => $2),
@@ -435,7 +437,7 @@ describe.skipIf(!configured)("email-proof:v1 against PostgreSQL", () => {
       expect((await on.send({ ...target(address, randomUUID()), locale: "fr" })).status).toBe("sent");
     }
     expect((await outbox()).map((row) => row.locale)).toEqual(["en", "en"]);
-    const withoutCode = (text: string) => text.replace(/\b\d{6}\b/u, "");
+    const withoutCode = (text: string) => text.replace(CODE, "");
     expect(withoutCode(mail.sent[0]!.text)).toBe(withoutCode(mail.sent[1]!.text));
   });
 

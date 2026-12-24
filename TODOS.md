@@ -313,6 +313,38 @@ processed.
   stateless today); difficulty per form, optionally raised only once the rate limit trips. `phis-ui`
   places the widget, which only fills a hidden field.
 
+- **Request bodies without a size limit** (found before the 0.18 release (2026-12-24), reading the code). Older
+  routes call `request.json()` or `request.formData()` and so hold whatever is sent. The bounded reader exists in
+  `src/lib/helpers/request.ts`: `readPhiBoundedBody`, `readPhiBoundedJson` (8 MiB where a route names no limit,
+  `PHI_JSON_BODY_MAX_BYTES`), `readJsonObjectBody`, `requireJsonObjectBody`, `readRequestBody` and
+  `refusePhiBodyTooLarge` for the `413`. A search finds the unbounded calls in 56 route files under `src/app/api`
+  and 10 files under `src/lib`:
+  - sign-in and account, several before any session: `api/v1/auth/**` (password workflow, second factor, passkeys,
+    providers, team invitation, installations), the handlers in `src/lib/site-auth/handlers/` (login, password
+    reset, profile), `api/operator/auth/login`, `api/setup/runtime-check`;
+  - public and machine doors: `api/v1/forms/**`, `api/v1/email/send`, `api/v1/notifications/**`, `api/v1/tr`,
+    `api/v1/site/**`, `api/v1/addons/jobs`, `api/v1/module-media/**`, `api/v1/module-products`,
+    `api/v1/media/import`, `api/v1/groups/**`, `api/v1/operator/sites/**`;
+  - Site management: `api/site/groups/**` (and `src/lib/guards/site-group-api.ts`), `api/site/grants/**`,
+    `api/site/media/**`, `api/site/accounting/**`, `api/site/translation`, `api/site/cms/pages`.
+
+  `src/lib/site-entitlement-delivery.ts` and `src/lib/site-product-directory.ts` read `request.text()` without a
+  limit too. The hardening: every route reads through the bounded reader with a limit that fits its body (small
+  for sign-in), answers `413`, a `formData` route checks the length before it parses, and a lint rule or a test
+  refuses a new direct call.
+- **Member tokens and Team grants, to be looked at again** (found before the 0.18 release (2026-12-24), in review).
+  A token with `Members` is refused for an Admin's or Maintainer's own record (`member_token_role_reserved`,
+  `src/lib/member-token/reserved-roles.ts`), but `PUT` in `src/app/api/site/grants/teams/route.ts` does not ask that
+  rule: a token may change a Team's grants, and with them the Core roles and ladder levels every member of the Team
+  holds through it, a Maintainer among them. [AUTHENTICATION.md](./AUTHENTICATION.md) says so as it is. Open:
+  whether a token is refused there when the Team has an Admin or Maintainer among its members (the route already
+  reads the member ids).
+
+- **One code for three refusals of an e-mail code** (found before the 0.18 release (2026-12-24)). `sendPhiEmailCode`
+  (`src/lib/site-auth/email-code.ts`) answers `429 too_many_attempts` while a mail is still being sent, when a
+  code is asked again too soon and when a budget is spent, so a page cannot say "a code is already on its way".
+  Give the first its own code; `phis-ui` then words it.
+
 ## Site bootstrap and releases
 
 - **`@phis/server` on npm is deferred (20.10.2026).** A `v*` tag releases the Debian package only. The
@@ -361,6 +393,42 @@ processed.
   `phis site export|import`, CLI.md); a Page has `phis site export|import --parts pages` and `phis page
   reset`, but no `page set` of one node yet. Before code: how a Page override of a preset is told apart from
   the preset itself on the command line.
+
+## HTML and transfer
+
+Found before the 0.18 release (2026-12-24).
+
+- **A link whose address is refused is stored as an empty `<a>`.** `sanitizePhiPersistedHtml` (`src/lib/html.ts`)
+  drops the `href` and keeps the element. The editor in `phis-ui` now turns a link without an address into plain
+  text; what Core stores from another writer is unchanged. Unwrap such an `<a>` in the sanitiser.
+- **`contentsApplied` of an import also lists content that was not written.** For content that hangs on no tree,
+  `src/lib/site-transfer/apply.ts` leaves an entry the target already holds unchanged out of the write, but adds
+  every entry of the file to `contentsApplied`. So the list is "the file's standalone content that was dealt with",
+  not "what changed" (`published` says what is live after `--publish`). Filter it to the written entries, or say so
+  in the API and the CLI output.
+
+## Static Public pages and the 404 page
+
+- **A static cache miss also resolves the error page** (found before the 0.18 release (2026-12-24), reading the
+  code). `createPhiNextStaticPublicNotFound` (`phis-ui` `next/area-route.tsx`) renders `PhiCmsErrorPage` eagerly,
+  which costs two more Core requests per miss (`GET /site/area` and `GET /site/page` for `/error/404`) and puts
+  the error page's payload into every cached page. A deferred variant needs an additive parameter in `phis-ui`
+  (its TODOS, "a deferred static not-found") and one line in the scaffold, which `@phis/site-cli` writes
+  (`src/scaffold.mts`, the static `not-found.tsx`). Measure first: count the Core requests of one cache miss on a
+  production build.
+
+## Not yet exercised on a real host or provider
+
+Unit or PostgreSQL tests cover what has code of its own; none of the following has been run for real (state of the
+0.18 release, 2026-12-24):
+
+- The transport port and its refusal of the public name, behind nginx, Apache and Caddy and on a packaged Core
+  (the Apache template has never been loaded).
+- Unlinking a sign-in provider in a browser, one's own and by an Admin or Maintainer (no linked test account).
+- A Site import over existing content on a real Site (only a dry run and the import of new Pages).
+- The hand statements of the 0.18 upgrade on a database other than the development one.
+- `phis-site update` and `phis-site release use` on a stage with releases.
+- The per-Site media ceiling in a browser (`site_media_quota_exceeded` and the usage display).
 
 ## Infrastructure management belongs to phis-host
 

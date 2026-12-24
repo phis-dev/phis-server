@@ -318,7 +318,8 @@ export function buildPhisAddonProductsCapability(input: {
       if (typeof request?.query !== "string") throw new PhisProductError("invalid_input", "query is a string.");
       const query = request.query.trim();
       const words = query.split(/\s+/u);
-      if (query === "" || query.length > PHIS_PRODUCT_SEARCH_QUERY_MAX || words.length > PHIS_PRODUCT_SEARCH_WORDS_MAX) {
+      // Characters are code points, as a text column and the Shop count them, not UTF-16 units.
+      if (query === "" || [...query].length > PHIS_PRODUCT_SEARCH_QUERY_MAX || words.length > PHIS_PRODUCT_SEARCH_WORDS_MAX) {
         throw new PhisProductError("invalid_input",
           `query is 1 to ${PHIS_PRODUCT_SEARCH_QUERY_MAX} characters of at most ${PHIS_PRODUCT_SEARCH_WORDS_MAX} words.`);
       }

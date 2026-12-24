@@ -198,7 +198,7 @@ ownership check.
 Sites are not created, built or run by `phis`: that is `phis-site` (package `@phis/site-cli`) on each Site's
 host.
 
-`src/instrumentation.ts` starts the instance heartbeat into `phis.server_instances` and, in production,
+`src/instrumentation-node.ts` (called by `src/instrumentation.ts` in the Node runtime) starts the instance heartbeat into `phis.server_instances` and, in production,
 refuses to start without a valid `NEXT_SERVER_ACTIONS_ENCRYPTION_KEY`.
 
 ### Logs

@@ -397,8 +397,9 @@ passkey they have lost answers with a recovery code (`workflow/verify`, `methodK
 A person removes their own TOTP, passkey or e-mail code with `DELETE account/factors/:factorId`. An
 unfinished TOTP enrollment always goes. Where the Site requires a second factor of this person, the last
 usable one that meets the level stays (`409 last_required_factor`; an e-mail code the Site has switched off
-is not usable, and none meets `strong-second-factor`); the last passkey of an account that has neither a password the Site accepts
-nor a linked provider the Site offers stays as well (`409 last_sign_in_method`).
+is not usable, and none meets `strong-second-factor`); the last passkey of an account that has neither a password of its own that
+the Site accepts (one still to be changed is none) nor a linked identity of a provider the Site offers, with the
+issuer its installation asks for, stays as well (`409 last_sign_in_method`).
 
 ### Email codes
 
@@ -423,8 +424,8 @@ make the mailbox alone enough. Losing the app or passkey is answered by a recove
 | `workflow/email/enroll` | the proof below | as `send` |
 | `workflow/email/confirm` | `{ code }` | `{ complete: false, recoveryCodes? }` signed in; `{ complete: true, area, next, recoveryCodes? }` for a waiting sign-in |
 
-`resend: false` answers a live code without a second mail; while a mail is still being sent, a request that
-would send another is answered `429` with the wait. `sentTo` is masked (first character and domain).
+`resend: false` answers a live code, one whose mail went out, without a second mail. While a mail is still
+being sent, every request is answered `429` with the wait: nothing says it was sent before it was. `sentTo` is masked (first character and domain).
 `sign-in` is for a challenge that asks for `email-otp`, `enrolment` for a session `enroll` started one for;
 `proof` is not built and answers `409`. A sign-in is answered with `workflow/verify`, `methodKey: "email-otp"`.
 Refusals: `400 invalid_email_code_request`, `400 email_code_refused`, `400 email_code_expired`, `403
@@ -507,6 +508,12 @@ The server chooses the next step. `GET /api/v1/auth/workflow` returns the sessio
 the state may use (`methodKeys`: `totp`, `passkey`, `email-otp`; empty once complete), whether a recovery code may stand in
 (`recoveryCodes`), and the preserved `next` path. The client renders that state; it must not reconstruct the authentication state
 machine from enabled buttons or decide that MFA can be skipped.
+
+Without a session it answers `401 { authenticated: false }`. Where the request's cookie is that of a sign-in
+whose second-factor challenge has lapsed it answers `401 { authenticated: false, code: "sign_in_lapsed" }`, so
+the client can say that the sign-in took too long. Only the holder of that cookie is told so, for as long as
+Core keeps the session row (30 days past the session's own expiry) and it is not revoked; afterwards the plain
+`401`. The read sends no mail.
 
 ## 9. Assurance gate and mandatory factor enrollment
 
@@ -708,8 +715,11 @@ session: no cookie reader accepts it, and a session cookie is no token.
   and nobody is made one, whatever the scope or the holder (`403 member_token_role_reserved`); an Admin does it
   signed in, in the browser. Reads stay open. The token owner's own record follows the routes' own-account
   rules. Removing a person, their second factor, sign-in providers and tokens are closed to every token, as
-  are the group routes. A Team's grants are the Team's, not a member's, and carry neither role; a transfer
-  file carries no roles.
+  are the group routes. The rule covers the roles of a person, Admin and Maintainer: granting, revoking and
+  disabling. It does not cover a Team's grants: a token with `Members` may still change them
+  (`PUT /api/site/grants/teams`, under the route's own rules for the token's owner), and with them the Core
+  roles and ladder levels every member of that Team holds through it, a Maintainer among them. A Team can never
+  hold Admin, Maintainer or Staff. A transfer file carries no roles.
 - **How it ends:** expiry (`401 member_token_expired`); revocation by its owner, a Site Admin
   (`/api/site/admin/member-tokens`), the operator, or itself (`DELETE /api/site/token`); the account's
   password changed or reset, its sessions ended by an administrator, its second factors reset; the last

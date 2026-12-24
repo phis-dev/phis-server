@@ -189,8 +189,11 @@ sender raises once per run and cause, not once per record.
 **Core's topics** (`src/lib/notices/core-topics.ts`, English source words): `tax-rates-proposed` (Managers
 of `core:accounting`, TAXES.md), `billing-dunning-failed` (Managers of `core:accounting`, PAYMENTS.md),
 `addon-events-stalled` and `notifications-undeliverable` (Admins, SERVER_ADDONS.md Events and
-NOTIFICATIONS.md section 7). The last three are judged by the jobs that already run over their condition
-(`src/lib/notices/core-conditions.ts`): one grouped query over the condition and one over the topic's open
+NOTIFICATIONS.md section 7), `site-memory-killed` (Admins, keys `instance` and `build`: a unit of the Site
+was ended for lack of memory; raised as the Site reports it with `POST /api/v1/site/runtime-metrics`, a repeat
+counts up, resolved by `upload-sessions.prune` after 24 hours without a new one). `billing-dunning-failed`,
+`addon-events-stalled` and `notifications-undeliverable` are judged by the jobs that already run over their
+condition (`src/lib/notices/core-conditions.ts`): one grouped query over the condition and one over the topic's open
 notices, and only what changed is written -- a raise where a cause appeared or its values moved, a resolve
 where it cleared.
 

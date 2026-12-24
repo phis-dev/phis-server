@@ -153,6 +153,11 @@ describe("the product directory", () => {
     expect(mocks.list.mock.lastCall?.[1]).toMatchObject({ awaitingRelease: false });
   });
 
+  it("counts the characters of a search as code points", async () => {
+    expect((await list(`?q=${encodeURIComponent("\u{1D538}".repeat(200))}`)).status).toBe(200);
+    expect((await list(`?q=${encodeURIComponent("\u{1D538}".repeat(201))}`)).status).toBe(400);
+  });
+
   it("refuses a malformed filter rather than listing everything", async () => {
     for (const query of ["?supplier=acme", "?state=active,gone", "?pendingTerms=maybe", `?q=${"x".repeat(201)}`]) {
       expect((await list(query)).status).toBe(400);

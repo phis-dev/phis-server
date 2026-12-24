@@ -22,8 +22,8 @@ export type RemovableFactor = {
  *   level stays: any factor for `second-factor`, an authenticator app or a passkey for
  *   `strong-second-factor`.
  * - A passkey is a way in on its own. The last usable one stays unless the person has another: a
- *   password the Site accepts, or a linked provider identity the Site offers sign-in with
- *   (`otherSignInMethod`).
+ *   password of their own that the Site accepts, or a linked provider identity the Site signs in
+ *   (`otherSignInMethod`, `phiSiteTakesPasswordOrIdentity`).
  *
  * Answers `null` where the removal may go ahead, else why not.
  */

@@ -35,6 +35,7 @@ import {
   readSiteWidgetContentRowsWithDb,
   writeImportedSiteWidgetContents,
 } from "@/db/site-widget-content";
+import { isPresetWidgetInstance } from "@/db/site-widget-content-sweep.mts";
 import { importSiteTranslations } from "@/db/translations";
 import { updateSiteTransferSettings } from "@/db/sites";
 import {
@@ -50,6 +51,7 @@ import { normalizePhiTimeZone } from "@/lib/helpers/time-zone";
 import { logRuntimeEvent, normalizeLogThrowable } from "@/lib/log";
 import { applySitePageMetaPatch } from "@/lib/site-cms-write-route";
 import {
+  buildPhisModulePackages,
   formatPhisSiteTransferContentScope,
   formatPhisSiteTransferPageScope,
   isPhisSiteTransferScopeName,
@@ -60,12 +62,13 @@ import {
   type PhisSiteTransferAreaContent,
   type PhisSiteTransferPageContent,
   type PhisSiteTransferContent,
+  type PhisSiteTransferContentValue,
   type PhisSiteTransferFile,
   type PhisSiteTransferPage,
   type PhisSiteTransferPart,
   type PhisSiteTransferScopeName,
 } from "@phis/contracts/site-transfer";
-import type { PhisSiteImportPlan } from "@/lib/site-transfer/plan";
+import { holdsPhisTransferValue, type PhisSiteImportPlan } from "@/lib/site-transfer/plan";
 import {
   collectPhisTreeDraftInstanceIds,
   mintPhisDraftInstanceIds,
@@ -74,7 +77,12 @@ import {
   remapPhisTransferReferences,
   replacePhisInstanceIds,
 } from "@/lib/site-transfer/references";
-import { readPhisKeptDraftRevisions, readPhisTreeContentBindings } from "@/lib/site-transfer/snapshot";
+import {
+  readPhisKeptDraftRevisions,
+  readPhisPlacedContent,
+  readPhisSiteSnapshot,
+  readPhisTreeContentBindings,
+} from "@/lib/site-transfer/snapshot";
 import type { PhisSiteActor } from "@/lib/site-members";
 
 /**
@@ -170,12 +178,15 @@ function mapContent(
 
 /**
  * The tree's content Widgets as a Builder save sends them: each bound Widget's value in its source field,
- * and the content version the target holds for it as the base the write builds on (`versions`).
+ * and the content version the target holds for it as the base the write builds on (`versions`). A value the
+ * target already shows (`held`, what it exports) is left out, so the save writes nothing for that Widget and
+ * an unpublished edit of it stays the current version.
  */
 function inlineContent(
   tree: Record<string, unknown>,
   content: PhisSiteTransferContent,
   versions: ReadonlyMap<string, number | null>,
+  held: HeldContent = new Map(),
 ) {
   const byId = new Map(readPhisTreeContentBindings(tree).map((binding) => [binding.instanceId, binding]));
   const widgets = Array.isArray(tree.contentWidgets) ? tree.contentWidgets : [];
@@ -187,10 +198,42 @@ function inlineContent(
       if (!binding) return widget;
       const entry = content[widget.id];
       const config = { ...toPhiRecord(widget.config) };
-      if (entry) config[binding.sourceField] = entry.value;
+      if (entry) {
+        if (holdsPhisTransferValue(held.get(widget.id), entry)) delete config[binding.sourceField];
+        else config[binding.sourceField] = entry.value;
+      }
       return { ...widget, config, contentVersionId: versions.get(widget.id) ?? null };
     }),
   };
+}
+
+/** What the target exports for its Widgets before the import writes anything, by instance id. */
+type HeldContent = ReadonlyMap<string, PhisSiteTransferContentValue>;
+
+async function readHeldContent(site: Site, file: PhisSiteTransferFile, wanted: ReadonlySet<PhisSiteTransferPart>): Promise<HeldContent> {
+  const parts = (["structure", "pages"] as const).filter((part) => wanted.has(part));
+  if (parts.length === 0) return new Map();
+  const exported = (await readPhisSiteSnapshot(getPool(), site, parts, buildPhisModulePackages([]))).parts;
+  const held = new Map<string, PhisSiteTransferContentValue>([
+    ...Object.values(exported.structure?.areas ?? {}),
+    ...(exported.pages?.pages ?? []),
+  ].flatMap((scope) => Object.entries(scope.content)));
+  /*
+   * Content without a tree, wherever the target shows it: the file's own entries of that kind, and the preset
+   * nodes its trees bind, which the target may hold written with no published tree around them. Preset ids
+   * alone: a held value leaves the field out of the save, and a Site's own node that no published tree binds
+   * would then be saved as showing no image.
+   */
+  const standalone = parts.flatMap((part) => file.parts[part]?.contents ?? []).map((entry) => entry.instanceId);
+  const trees = [
+    ...(wanted.has("structure") ? Object.values(file.parts.structure?.areas ?? {}) : []),
+    ...(wanted.has("pages") ? file.parts.pages?.pages ?? [] : []),
+  ];
+  const preset = trees.flatMap((scope) => Object.keys(scope.content)).filter(isPresetWidgetInstance);
+  for (const row of await readPhisPlacedContent(getPool(), site.id, [...standalone, ...preset])) {
+    held.set(row.instanceId, row.entry);
+  }
+  return held;
 }
 
 async function readContentVersions(siteId: number, tree: Record<string, unknown>) {
@@ -408,9 +451,19 @@ export async function applyPhisSiteImport(
     else applied.push({ part, scope, revisionId, published: true });
     auditScope(site, actor, part, scope, { revisionId, published: true });
   };
+  let held: HeldContent = new Map();
+  /**
+   * Whether the file's live value of a Widget is to be published. Not where the target shows it live already:
+   * nothing was written for it, and publishing the current version would put an unpublished edit live.
+   */
+  const publishes = (instanceId: string, entry: PhisSiteTransferContentValue) => {
+    const shown = held.get(instanceId);
+    return entry.published && !(shown?.published && holdsPhisTransferValue(shown, entry));
+  };
   const collectPublishedContent = (tree: Record<string, unknown>, content: PhisSiteTransferContent) => {
     for (const binding of readPhisTreeContentBindings(tree)) {
-      if (content[binding.instanceId]?.published) publishedContent.push(binding.instanceId);
+      const entry = content[binding.instanceId];
+      if (entry && publishes(binding.instanceId, entry)) publishedContent.push(binding.instanceId);
     }
   };
   /** Refuses to write over a Working Draft the plan did not see, unless forced (`--force`). */
@@ -434,6 +487,8 @@ export async function applyPhisSiteImport(
   let translationsWritten = 0;
 
   try {
+    held = await readHeldContent(site, file, wanted);
+
     // Settings: the Site row itself, at once and in one transaction -- a Site has no Draft of its settings.
     if (wanted.has("settings") && parts.settings && writesPart("settings")) {
       current = "settings";
@@ -500,7 +555,7 @@ export async function applyPhisSiteImport(
       const scope = formatPhisSiteTransferPageScope(page);
       if (!writes.has(scope)) continue;
       current = scope;
-      const saved = await writePage(site, createdByUserId, plan.sameOrigin, page, mapRefs(page.tree), mapRefs(page.content), plan.assetMap, message, {
+      const saved = await writePage(site, createdByUserId, plan.sameOrigin, page, mapRefs(page.tree), mapRefs(page.content), plan.assetMap, held, message, {
         guard: (open) => guardDraft(scope, open),
         placeholder: (discard) => placeholder(scope, discard),
       });
@@ -575,7 +630,7 @@ export async function applyPhisSiteImport(
       }
       const finalTree = replacePhisInstanceIds(tree, ids.idMap);
       const finalContent = mapContent(content, plan.assetMap, ids.idMap);
-      const body = inlineContent(finalTree, finalContent, await readContentVersions(site.id, finalTree));
+      const body = inlineContent(finalTree, finalContent, await readContentVersions(site.id, finalTree), held);
       const saved = await save(body, draft ? { ...draft, nextNodeSequence: ids.nextNodeSequence ?? draft.nextNodeSequence } : null);
       placeholders.delete(scope);
       writtenAreas.push({ scope, areaMask, saved, tree: finalTree, content: finalContent });
@@ -639,15 +694,17 @@ export async function applyPhisSiteImport(
       await writeImportedSiteWidgetContents({
         siteId: site.id,
         createdByUserId,
-        items: standalone.map((entry) => {
+        items: standalone.flatMap((entry) => {
           const assetId = entry.storage === "asset" && entry.value !== null ? plan.assetMap.get(entry.value as number) : null;
           if (assetId === undefined) {
             throw new Error(`The content of Widget ${entry.instanceId} shows Asset ${String(entry.value)}, which the plan did not map.`);
           }
-          return {
+          const value = entry.storage === "asset" ? assetId : mapRefs(entry.value);
+          if (holdsPhisTransferValue(held.get(entry.instanceId), { storage: entry.storage, value })) return [];
+          return [{
             instanceId: entry.instanceId,
             storage: entry.storage,
-            value: entry.storage === "asset" ? assetId : mapRefs(entry.value),
+            value,
             referenceAreaId: resolvePhisCmsAreaMask(entry.area),
             place: "presetKey" in entry
               ? {
@@ -658,12 +715,15 @@ export async function applyPhisSiteImport(
                   presetKey: entry.presetKey,
                 }
               : { scope: "area" as const, area: entry.area },
-          };
+          }];
         }),
       });
       for (const entry of standalone) {
         contentsApplied.push({ instanceId: entry.instanceId, scope: formatPhisSiteTransferContentScope(entry), published: false });
-        if (entry.published) publishedContent.push(entry.instanceId);
+        const value = entry.storage === "asset" && entry.value !== null
+          ? plan.assetMap.get(entry.value as number)!
+          : entry.storage === "asset" ? null : mapRefs(entry.value);
+        if (publishes(entry.instanceId, { ...entry, value })) publishedContent.push(entry.instanceId);
         if (entry.withdrawn) withdrawnContent.push(entry.instanceId);
       }
       logRuntimeEvent("info", "site.import.contents_written", {
@@ -807,6 +867,7 @@ async function writePage(
   tree: Record<string, unknown>,
   content: PhisSiteTransferContent,
   assetMap: ReadonlyMap<number, number>,
+  held: HeldContent,
   message: string,
   hooks: { guard: (open: boolean) => void; placeholder: (discard: () => Promise<void>) => void },
 ) {
@@ -845,7 +906,7 @@ async function writePage(
   }
   const finalTree = replacePhisInstanceIds(tree, ids.idMap);
   const finalContent = mapContent(content, assetMap, ids.idMap);
-  const body = inlineContent(finalTree, finalContent, await readContentVersions(site.id, finalTree));
+  const body = inlineContent(finalTree, finalContent, await readContentVersions(site.id, finalTree), held);
   const saved = await save(body, draft ? { ...draft, nextNodeSequence: ids.nextNodeSequence ?? draft.nextNodeSequence } : null, true);
   return { revisionId: saved.revisionId, address, tree: finalTree, content: finalContent };
 }

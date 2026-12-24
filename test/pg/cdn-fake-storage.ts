@@ -15,13 +15,26 @@ import {
  * body to `/single/<key>`, a part to `/part/<upload>/<n>`. Enough of the Provider contract for what the
  * CDN pipeline calls. A digest signed into a plan travels as `?sha256=` and is checked like an endpoint
  * that verifies SHA-256 checks it (400 BadDigest); a part can be told to fail, so an interrupted upload
- * can be carried on; an empty completion aborts the assembly, as a Provider is told to.
+ * can be carried on; an empty completion aborts the assembly, as a Provider is told to. A plan's part
+ * addresses can be made to have lapsed, answered as AWS (403) or as Garage (400 `Date is too old`) answers.
  */
 export class PhiTestCdnStorage {
   objects = new Map<string, { body: Buffer; contentType: string }>();
   uploads = new Map<string, { key: string; contentType: string; parts: Map<number, Buffer> }>();
   refuseParts = new Set<number>();
   aborted: string[] = [];
+  /** Where set, the part addresses `createUploadPlan` signs have lapsed, and are answered with this status. */
+  lapsedPlans: 400 | 403 | null = null;
+  /** How often a part was refused for a lapsed address. */
+  lapsed = 0;
+  /** Where set, the addresses `resumeUploadPlan` signs have lapsed too. */
+  lapsedResumed: 400 | 403 | null = null;
+  /** Parts refused as a bucket policy refuses them, whatever the address. */
+  deniedParts = new Set<number>();
+  /** How often the connection is still to be dropped on a part, per part number. */
+  hangUps = new Map<number, number>();
+  /** The part number of every part PUT that arrived. */
+  puts: number[] = [];
   /** The part numbers each `resumeUploadPlan` signed an address for, one entry per call. */
   signed: number[][] = [];
   server = http.createServer((request, response) => {
@@ -42,6 +55,25 @@ export class PhiTestCdnStorage {
         return;
       }
       const partNumber = Number(second);
+      this.puts.push(partNumber);
+      const hangUps = this.hangUps.get(partNumber) ?? 0;
+      if (hangUps > 0) {
+        this.hangUps.set(partNumber, hangUps - 1);
+        request.socket.destroy();
+        return;
+      }
+      if (this.deniedParts.has(partNumber)) {
+        response.writeHead(403).end("<Error><Code>AccessDenied</Code><Message>Access Denied</Message></Error>");
+        return;
+      }
+      const lapsed = Number(url.searchParams.get("lapsed") ?? 0);
+      if (lapsed) {
+        this.lapsed += 1;
+        response.writeHead(lapsed).end(lapsed === 403
+          ? "<Error><Code>AccessDenied</Code><Message>Request has expired</Message></Error>"
+          : "<Error><Code>InvalidRequest</Code><Message>Bad request: Date is too old</Message></Error>");
+        return;
+      }
       if (this.refuseParts.has(partNumber)) {
         response.writeHead(500).end("<Error><Code>InternalError</Code></Error>");
         return;
@@ -73,6 +105,12 @@ export class PhiTestCdnStorage {
     this.refuseParts.clear();
     this.aborted = [];
     this.signed = [];
+    this.lapsedPlans = null;
+    this.lapsed = 0;
+    this.lapsedResumed = null;
+    this.deniedParts.clear();
+    this.hangUps.clear();
+    this.puts = [];
   }
 
   head(key: string): PhisMediaObjectHead | null {
@@ -120,7 +158,9 @@ export class PhiTestCdnStorage {
           const uploadId = randomUUID();
           this.uploads.set(uploadId, { key: input.storageKey, contentType: input.contentType, parts: new Map() });
           const count = resolvePhiMediaUploadPartCount(input.sizeBytes);
-          return this.partsPlan(uploadId, Array.from({ length: count }, (_unused, index) => index + 1), input.partChecksums);
+          const plan = this.partsPlan(uploadId, Array.from({ length: count }, (_unused, index) => index + 1), input.partChecksums);
+          if (this.lapsedPlans) for (const part of plan.parts) part.url += `?lapsed=${this.lapsedPlans}`;
+          return plan;
         }
         const signed = input.checksum ? `?sha256=${input.checksum.value}` : "";
         return {
@@ -138,8 +178,10 @@ export class PhiTestCdnStorage {
         const missing = Array.from({ length: count }, (_unused, index) => index + 1)
           .filter((n) => !upload.parts.has(n) && (input.partNumbers === undefined || input.partNumbers.includes(n)));
         this.signed.push(missing);
+        const plan = this.partsPlan(input.uploadId, missing, input.partChecksums);
+        if (this.lapsedResumed) for (const part of plan.parts) part.url += `?lapsed=${this.lapsedResumed}`;
         return {
-          plan: this.partsPlan(input.uploadId, missing, input.partChecksums),
+          plan,
           uploaded: [...upload.parts].map(([partNumber, body]) => ({ partNumber, eTag: `"part-${partNumber}"`, sizeBytes: body.length })),
         };
       },

@@ -505,6 +505,18 @@ The bundle is rendered on the Core host; for a Site on another host copy the dir
 root's, and run its `install.sh` there. It holds `/etc/phis/sites/acme.json`, from which `phis-site` takes the
 Site's paths, static pool, instances and build unit.
 
+An installed Site keeps its old units. What a later release changes in them (0.18: the soft memory limit, no
+swap under a limit, and the record of a kill for lack of memory) arrives only when the bundle is rendered again:
+
+```sh
+phis site config bundle --key acme --out "$out"      # a new, empty directory, as above
+sh "$out/install.sh" && systemctl daemon-reload
+sudo -u phis phis-site restart acme                  # the running instances take the new units
+```
+
+Check a tightly set memory limit first ([CLI.md](./CLI.md#phis-site-config-set-limits---key-site-key-and-set-instances---key-site-key---count-n)):
+a unit with a limit no longer swaps.
+
 Then the Site's key, and the scaffold, as the Site's account:
 
 ```sh

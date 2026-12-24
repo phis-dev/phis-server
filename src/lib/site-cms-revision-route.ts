@@ -4,6 +4,7 @@ import type { NextRequest } from "next/server";
 import { NextResponse } from "next/server";
 
 import { SiteCmsDeadReferenceError } from "@/db/site-cms-references";
+import { SiteNavigationKeyError } from "@/db/site-navigation";
 import { SitePagePathChangeError } from "@/db/site-pages";
 import { SiteCmsDraftConflictError } from "@/db/site-revision-scopes";
 import type { SiteSubmission } from "@/db/site-submissions";
@@ -79,7 +80,8 @@ function siteCmsErrorStatus(error: unknown, pathChangeConflicts: boolean) {
   }
   return error instanceof SiteContentPrivateAssetError ||
       error instanceof SiteWidgetContentMissingError ||
-      error instanceof SiteTextWithheldError
+      error instanceof SiteTextWithheldError ||
+      error instanceof SiteNavigationKeyError
     ? 400
     : 500;
 }

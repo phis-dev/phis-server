@@ -93,6 +93,47 @@ describe("the Publisher's queue against PostgreSQL", () => {
     expect((await listSiteReleases(site.id)).filter((item) => item.kind === "page")).toEqual([]);
   });
 
+  it("counts a Widget whose image is cleared among those that would show nothing", async () => {
+    const instanceId = createPhiDraftCmsInstanceId({ domain: "page", draftRevisionId: 11, sequence: 1 });
+    const scopeId = await createPhiTestPageScope(site, "/picture");
+    const root = createPhiDraftCmsInstanceId({ domain: "page", draftRevisionId: 11, sequence: 2 });
+    const validated = validateCmsPageWriteInput({
+      area: "public",
+      path: "/picture",
+      sourcePreset: null,
+      page: { status: 1, flags: 0, contentRootLayoutNodeId: root },
+      overlays: [],
+      layoutNodes: [{
+        id: root, parentLayoutNodeId: null, widgetType: "@phis/ui/modules/core/layouts/flex-vertical",
+        slotIndex: 0, status: 1, visibilityMask: 1, config: {}, params: {},
+      }],
+      contentWidgets: [{
+        id: instanceId, parentLayoutNodeId: root, widgetType: "@phis/ui/modules/core/widgets/image",
+        slotIndex: 0, status: 1, visibilityMask: 1, config: { assetId: null }, params: {},
+        contentBinding: { storage: "asset", sourceField: "assetId" },
+      }],
+      controllerSettings: [],
+    });
+    if (!validated.ok) throw new Error(validated.details?.join(" "));
+    await withPhiTestClient(async (client) => {
+      await client.query("BEGIN");
+      await writeSiteWidgetContentWithClient(client, {
+        siteId: site.id, instanceId, storage: "asset", value: null, baseVersionId: null,
+        slug: `pgtest-${instanceId}`, referenceAreaId: 1,
+        place: { scope: "page", area: "public", pageScopeId: scopeId, ownerModuleId: null, presetKey: null },
+      });
+      await client.query("COMMIT");
+    });
+    const address = { kind: "path" as const, path: "/picture" };
+    const saved = await saveSitePageDraftRevision(site.id, validated.value);
+    await submitSiteRevision(site.id, {
+      kind: "page", areaMask: 1, address, revisionId: saved.revisionId, userId: null,
+    });
+
+    const page = (await listSiteReleases(site.id)).find((item) => item.kind === "page" && item.path === "/picture");
+    expect(page).toMatchObject({ emptyTexts: 1 });
+  });
+
   it("lists submitted content with where it is shown, and leaves saved-only content out", async () => {
     const submitted = createPhiDraftCmsInstanceId({ domain: "page", draftRevisionId: 9, sequence: 1 });
     const saved = createPhiDraftCmsInstanceId({ domain: "page", draftRevisionId: 9, sequence: 2 });

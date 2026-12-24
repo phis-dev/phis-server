@@ -278,7 +278,8 @@ import {
 import { listPhisSecretInstanceListenersOf } from "../lib/secrets/instances.ts";
 import { buildPhiSecretReference, PHI_SECRET_SEGMENT_PATTERN } from "../lib/secrets/reference.ts";
 import { PHIS_TOKEN_HEADER } from "../lib/constants/http-headers.ts";
-import { renderPhisCommandHelp } from "./help.mts";
+import { renderPhisCommandHelp, renderPhisGroupHelp } from "./help.mts";
+import { findPhisAreaContentPatch } from "../lib/site-transfer/area-set.ts";
 import { editPhisAreaModules, narrowPhisSiteTransferFile, patchPhisAreaNode } from "@phis/contracts/site-transfer";
 import {
   exportPhisSite,
@@ -592,6 +593,7 @@ Usage:
   phis site admin --site <site key> --list
   phis site admin --site <site key> --email <email> --revoke
   phis site user --site <site key> --email <email> --password <pw> [--overwrite]
+                    a password change an administrator asked for stays asked for, at the next sign-in
   phis user delete --user <user id> [--site <site key>]   deletes the account on every Site, or removes the person from one
   phis user reset-second-factor --user <user id> [--site <site key>]   removes authenticators, passkeys, email code and recovery codes, ends sessions
   phis site credential issue --site <site key> --out <file> [--label <text>]
@@ -2029,6 +2031,13 @@ async function runSiteTransferCommand(
     const file = await exportPhisSite(core, { siteKey, parts: ["structure"] });
     const current = file.parts.structure?.areas[area];
     if (!current) throw new Error(`The ${area} Area of ${siteKey} has no published structure.`);
+    const contentField = findPhisAreaContentPatch(current, node, patch);
+    if (contentField) {
+      throw new Error(
+        `"${contentField}" of Widget ${node} is its content, which area set does not write. Change it in the Builder ` +
+        "or the Editor, or in the value of an export that you import.",
+      );
+    }
     await runImport({
       siteKey,
       file: narrowPhisSiteTransferFile(file, "structure", area, patchPhisAreaNode(current.tree, node, patch)),
@@ -3589,7 +3598,11 @@ async function main() {
 
   // `phis <command> --help`: that command's usage, where it runs and its flags, from one table (help.mts).
   if (flags.get("help") === true) {
-    console.log(parsed.command ? renderPhisCommandHelp(parsed.command, buildUsageText()) : buildUsageText());
+    // Words that only begin commands (`auth provider`) print those commands' help, not the whole text.
+    const usage = buildUsageText();
+    console.log(parsed.command
+      ? renderPhisCommandHelp(parsed.command, usage)
+      : renderPhisGroupHelp(parsed.positionals, usage) ?? usage);
     return;
   }
   const root = getOptionalFlag(flags, "root");

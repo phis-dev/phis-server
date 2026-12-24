@@ -41,6 +41,14 @@ describe("phis help", () => {
     expect(help).toMatch(/--replace-source/u);
   });
 
+  it("prints the help of the commands two words begin, and the whole text for words no command begins with", () => {
+    const help = runPhis(["auth", "provider", "--help"]);
+    expect(help).toMatch(/^\s*phis auth provider add /u);
+    expect(help).toMatch(/phis auth provider set /u);
+    expect(help).not.toMatch(/phis site add/u);
+    expect(runPhis(["nothing", "--help"])).toMatch(/phis site add/u);
+  });
+
   it("is what docs/CLI.md lists under Commands by host", () => {
     const doc = readFileSync(path.join(import.meta.dirname, "..", "..", "docs", "CLI.md"), "utf8");
     const start = doc.indexOf("<!-- commands-by-host:start -->");

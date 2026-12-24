@@ -10,11 +10,13 @@ import {
   PHIS_CDN_PUT_MAX_BYTES,
   PHIS_MEDIA_UPLOAD_PART_SIZE_BYTES,
   PhisCdnFileArch,
+  PhisCdnFileFlag,
   PhisCdnFileOrigin,
   PhisCdnFileOs,
   PhisCdnPublishResultFlags,
   type PhisCdnImportRequestV1,
 } from "@phis/contracts/addon";
+import { PhisProductFlag } from "@phis/contracts/products";
 
 import { PhiTestCdnStorage } from "../../test/pg/cdn-fake-storage";
 import {
@@ -26,7 +28,17 @@ import {
   setPhiTestMediaConfig,
   type PhiTestSite,
 } from "../../test/pg/harness";
-import { insertSiteCdnUpload, startSiteCdnUploadHashing, readSiteCdn, readSiteCdnProfile, withdrawSiteCdnFile } from "@/db/site-cdn.mts";
+import { registerProduct, setProductState } from "@/db/products.mts";
+import {
+  claimSiteCdnImport,
+  insertSiteCdnUpload,
+  readSiteCdn,
+  readSiteCdnProfile,
+  setSiteCdnPrivate,
+  startSiteCdnUploadHashing,
+  withdrawSiteCdnFile,
+} from "@/db/site-cdn.mts";
+import { normalizePhisProductDraft } from "@/lib/addons/product-draft";
 import { buildPhisAddonCdnCapability } from "@/lib/addons/cdn-capability";
 import { buildPhisAddonCdnPublishCapability } from "@/lib/addons/cdn-publish-capability";
 import { PhisCdnUploadStatusCode } from "@/lib/cdn-core";
@@ -49,11 +61,27 @@ const ADDON = "@pgtest/releases";
 const PUBLIC = "140.82.121.4";
 
 /** What the source answers per path: bytes, a type, and whether to lie about them. */
-type Source = { body: Buffer; type?: string; stall?: boolean };
+type Source = {
+  body: Buffer;
+  type?: string;
+  stall?: boolean;
+  /** Answers a `Range` request with this status and nothing. */
+  rangeStatus?: number;
+  /** The `Content-Range` of a 206 in place of the true one, given the file's size. */
+  contentRange?: (size: number) => string;
+  /** Answers the whole file whatever `Range` asks. */
+  ignoresRange?: boolean;
+  /** Sends this many bytes of the answer, then drops the connection. */
+  cutAfter?: number;
+  /** Sends this many bytes of the answer, and the rest once `until` resolves. */
+  pause?: { after: number; until: Promise<void> };
+};
 
 class FakeSource {
   files = new Map<string, Source>();
   requests: string[] = [];
+  /** The `Range` of each request, in order. */
+  ranges: (string | undefined)[] = [];
   server = http.createServer((request, response) => {
     const path = new URL(request.url ?? "/", "http://source.invalid").pathname;
     this.requests.push(path);
@@ -67,13 +95,36 @@ class FakeSource {
       response.writeHead(404).end("missing");
       return;
     }
-    response.writeHead(200, { "content-type": file.type ?? "application/octet-stream" });
+    this.ranges.push(request.headers.range);
+    const from = file.ignoresRange ? 0 : Number(/^bytes=(\d+)-$/u.exec(request.headers.range ?? "")?.[1] ?? 0);
+    if (from > 0 && file.rangeStatus) {
+      response.writeHead(file.rangeStatus).end();
+      return;
+    }
+    const answer = file.body.subarray(from);
+    response.writeHead(from > 0 ? 206 : 200, {
+      "content-type": file.type ?? "application/octet-stream",
+      ...(from > 0
+        ? { "content-range": file.contentRange?.(file.body.length) ?? `bytes ${from}-${file.body.length - 1}/${file.body.length}` }
+        : {}),
+      ...(file.cutAfter !== undefined ? { "content-length": String(answer.length) } : {}),
+    });
+    if (file.cutAfter !== undefined) {
+      response.write(answer.subarray(0, file.cutAfter), () => setTimeout(() => response.socket?.destroy(), 50));
+      return;
+    }
+    if (file.pause) {
+      const { after, until } = file.pause;
+      response.write(answer.subarray(0, after));
+      void until.then(() => response.end(answer.subarray(after)));
+      return;
+    }
     if (file.stall) {
       // Half the bytes, then nothing: what an import aborted by its signal sees.
       response.write(file.body.subarray(0, file.body.length >> 1));
       return;
     }
-    response.end(file.body);
+    response.end(answer);
   });
   port = 0;
 
@@ -149,6 +200,7 @@ describe.skipIf(!configured)("cdn-publish:v1 and the CDN pipeline", () => {
     storage.reset();
     source.files.clear();
     source.requests = [];
+    source.ranges = [];
     refusals.length = 0;
   });
 
@@ -268,7 +320,7 @@ describe.skipIf(!configured)("cdn-publish:v1 and the CDN pipeline", () => {
       .toMatchObject({ refusal: "name-not-yours" });
   });
 
-  it("aborts on its caller's signal, and an open import of the key is busy", async () => {
+  it("parks on its caller's signal, and an open import of the key is busy", async () => {
     const big = Buffer.alloc(PHIS_MEDIA_UPLOAD_PART_SIZE_BYTES * 2, 3);
     source.files.set("/stall.bin", { body: big, stall: true });
     const controller = new AbortController();
@@ -280,10 +332,405 @@ describe.skipIf(!configured)("cdn-publish:v1 and the CDN pipeline", () => {
     expect(await importPhisCdnFile(pool, target, request("/stall.bin", big), caller())).toMatchObject({ refusal: "busy" });
     controller.abort();
     expect(await pending).toMatchObject({ ok: false, refusal: "source-failed" });
-    const { rows } = await pool.query<{ status: number }>(`SELECT status FROM phis.site_cdn_uploads WHERE site_id = $1`, [site.id]);
-    expect(rows.map((row) => row.status)).toEqual([PhisCdnUploadStatusCode.Aborted]);
+    expect(await uploadRows()).toMatchObject([
+      { status: PhisCdnUploadStatusCode.Uploading, heartbeat_at: null, error_code: "source-failed" },
+    ]);
+    expect(storage.uploads.size).toBe(1);
+    expect(await readPhiTestSpaceBytes(site.siteSpaceId)).toEqual({ used: 0, reserved: big.length });
+  });
+
+  const PART = PHIS_MEDIA_UPLOAD_PART_SIZE_BYTES;
+  const KEY = "phis/0.8.1-1/r.bin";
+  /** Three parts, each with bytes of its own. */
+  const threeParts = () => {
+    const body = Buffer.alloc(PART * 2 + 100);
+    for (let index = 0; index < body.length; index += 997) body[index] = index % 251;
+    return body;
+  };
+  const uploadRows = async () => (await pool.query<{
+    token: string; status: number; heartbeat_at: Date | null; error_code: string | null; source_url: string; hours: number;
+  }>(
+    `SELECT token, status, heartbeat_at, error_code, source_url, EXTRACT(EPOCH FROM expires_at - NOW())::float8 / 3600 AS hours
+       FROM phis.site_cdn_uploads WHERE site_id = $1 ORDER BY created_at`, [site.id])).rows;
+  const setHeartbeatAge = async (seconds: number) => await pool.query(
+    `UPDATE phis.site_cdn_uploads SET heartbeat_at = NOW() - MAKE_INTERVAL(secs => $2) WHERE site_id = $1 AND status < 4`,
+    [site.id, seconds],
+  );
+  const heldParts = () => [...[...storage.uploads.values()][0]?.parts.keys() ?? []].sort();
+  /** An import of `/r.bin` whose source drops the connection after `bytes`. */
+  async function interrupt(body: Buffer, bytes: number, rest: Partial<PhisCdnImportRequestV1> = {}) {
+    source.files.set("/r.bin", { body, cutAfter: bytes });
+    const result = await importPhisCdnFile(pool, target, request("/r.bin", body, rest), caller());
+    source.files.set("/r.bin", { body });
+    source.ranges = [];
+    storage.signed = [];
+    return result;
+  }
+  const resume = (body: Buffer, rest: Partial<PhisCdnAddonCaller> = {}, on: PhisCdnTarget = target) =>
+    importPhisCdnFile(pool, on, request("/r.bin", body), caller(rest));
+  async function expectPublished(body: Buffer) {
+    expect(storage.objects.get(KEY)?.body.equals(body)).toBe(true);
+    expect(storage.uploads.size).toBe(0);
+    expect(await readPhiTestSpaceBytes(site.siteSpaceId)).toEqual({ used: body.length, reserved: 0 });
+    const { rows } = await pool.query(`SELECT sha256 FROM phis.site_cdn_files WHERE site_id = $1 AND object_key = $2`, [site.id, KEY]);
+    expect(rows).toEqual([{ sha256: sha(body) }]);
+  }
+
+  it("keeps an interrupted import and sends only the missing parts, from the address asked now", async () => {
+    const body = threeParts();
+    const interrupted: unknown[] = [];
+    source.files.set("/r.bin", { body, cutAfter: PART + 10 });
+    expect(await importPhisCdnFile(pool, target, request("/r.bin", body), caller({ onInterrupted: (event) => interrupted.push(event) })))
+      .toMatchObject({ ok: false, refusal: "source-failed" });
+    expect(interrupted).toMatchObject([{ key: KEY, reason: "source-failed", partsHeld: 1, partsTotal: 3 }]);
+    const [parked] = await uploadRows();
+    expect(parked).toMatchObject({ status: PhisCdnUploadStatusCode.Uploading, heartbeat_at: null, error_code: "source-failed" });
+    expect(parked!.hours).toBeGreaterThan(35.9);
+    expect(heldParts()).toEqual([1]);
+    expect(await readPhiTestSpaceBytes(site.siteSpaceId)).toEqual({ used: 0, reserved: body.length });
+
+    source.files.set("/moved/r.bin", { body });
+    source.ranges = [];
+    storage.signed = [];
+    const resumed: unknown[] = [];
+    const url = "https://files.example.com/moved/r.bin";
+    expect(await importPhisCdnFile(pool, target, { ...request("/r.bin", body), url }, caller({ onResumed: (event) => resumed.push(event) })))
+      .toMatchObject({ ok: true, file: { sha256: sha(body), sizeBytes: body.length } });
+    expect(resumed).toEqual([{ key: KEY, partsReused: 1 }]);
+    expect(source.ranges).toEqual([`bytes=${PART}-`]);
+    expect(storage.signed).toEqual([[], [2, 3]]);
+    expect(await uploadRows()).toMatchObject([{ status: PhisCdnUploadStatusCode.Published, source_url: url, error_code: null }]);
+    await expectPublished(body);
+  });
+
+  it("takes an abandoned import over, leaves a live one, and gives it to one of two claims", async () => {
+    const body = threeParts();
+    await interrupt(body, PART + 10);
+    await setHeartbeatAge(30);
+    expect(await resume(body)).toMatchObject({ ok: false, refusal: "busy" });
+    expect(source.ranges).toEqual([]);
+
+    await setHeartbeatAge(61);
+    const token = (await uploadRows())[0]!.token;
+    const claim = (newToken: string) => claimSiteCdnImport(pool, {
+      token, newToken, lapseMs: 60_000, sourceUrl: "https://files.example.com/r.bin", ttlMs: 60_000,
+    });
+    const claims = await Promise.all([claim(`first-${site.id}`), claim(`second-${site.id}`)]);
+    expect(claims.filter(Boolean)).toHaveLength(1);
+
+    await setHeartbeatAge(61);
+    expect(await resume(body)).toMatchObject({ ok: true });
+    expect(source.ranges).toEqual([`bytes=${PART}-`]);
+    await expectPublished(body);
+  });
+
+  it("leaves the old worker that wakes up nothing to change", async () => {
+    const body = threeParts();
+    const gate = () => {
+      let release = () => {};
+      const until = new Promise<void>((resolve) => { release = resolve; });
+      return { until, release };
+    };
+    const first = gate();
+    source.files.set("/r.bin", { body, pause: { after: PART + 10, until: first.until } });
+    const old = importPhisCdnFile(pool, target, request("/r.bin", body), caller());
+    await vi.waitFor(() => expect(heldParts()).toEqual([1]), { timeout: 10_000 });
+
+    // The new worker stops after part 2 too, so the assembly both share is still open when the old one wakes.
+    await setHeartbeatAge(61);
+    const second = gate();
+    source.files.set("/r.bin", { body, pause: { after: PART + 10, until: second.until } });
+    const current = resume(body);
+    await vi.waitFor(() => expect(heldParts()).toEqual([1, 2]), { timeout: 10_000 });
+    storage.puts = [];
+    first.release();
+    expect(await old).toMatchObject({ ok: false, refusal: "busy" });
+    expect(storage.puts).toEqual([]);
+    expect(heldParts()).toEqual([1, 2]);
+    second.release();
+    expect(await current).toMatchObject({ ok: true });
+    expect(await uploadRows()).toMatchObject([{ status: PhisCdnUploadStatusCode.Published }]);
+    await expectPublished(body);
+  });
+
+  it("fetches from the first missing part and skips the held ones after it", async () => {
+    const body = threeParts();
+    await interrupt(body, PART * 2 + 10);
+    expect(heldParts()).toEqual([1, 2]);
+    [...storage.uploads.values()][0]!.parts.delete(1);
+    expect(await resume(body)).toMatchObject({ ok: true });
+    expect(source.ranges).toEqual([undefined]);
+    expect(storage.signed).toEqual([[], [1, 3]]);
+    await expectPublished(body);
+  });
+
+  it("reads past what it holds where the source ignores Range", async () => {
+    const body = threeParts();
+    await interrupt(body, PART + 10);
+    source.files.set("/r.bin", { body, ignoresRange: true });
+    expect(await resume(body)).toMatchObject({ ok: true });
+    expect(source.ranges).toEqual([`bytes=${PART}-`]);
+    expect(storage.signed).toEqual([[], [2, 3]]);
+    await expectPublished(body);
+  });
+
+  it("records nothing where the source changed behind its address, and starts from zero the next time", async () => {
+    const body = threeParts();
+    await interrupt(body, PART + 10);
+    const changed = Buffer.from(body);
+    changed[PART + 5] = changed[PART + 5]! ^ 1;
+    source.files.set("/r.bin", { body: changed });
+    expect(await resume(body)).toMatchObject({ ok: false, refusal: "checksum-mismatch" });
+    expect(storage.objects.size).toBe(0);
+    expect(await uploadRows()).toMatchObject([{ status: PhisCdnUploadStatusCode.Failed, error_code: "checksum-mismatch" }]);
+    expect(await readPhiTestSpaceBytes(site.siteSpaceId)).toEqual({ used: 0, reserved: 0 });
+
+    source.files.set("/r.bin", { body });
+    source.ranges = [];
+    expect(await resume(body)).toMatchObject({ ok: true });
+    expect(source.ranges).toEqual([undefined]);
+    await expectPublished(body);
+  });
+
+  it("parks nothing without a stated hash, and starts an abandoned one again", async () => {
+    const body = threeParts();
+    expect(await interrupt(body, PART + 10, { sha256: null })).toMatchObject({ ok: false, refusal: "source-failed" });
+    expect(await uploadRows()).toMatchObject([{ status: PhisCdnUploadStatusCode.Failed }]);
     expect(storage.uploads.size).toBe(0);
     expect(await readPhiTestSpaceBytes(site.siteSpaceId)).toEqual({ used: 0, reserved: 0 });
+
+    let release = () => {};
+    const until = new Promise<void>((resolve) => { release = resolve; });
+    source.files.set("/r.bin", { body, pause: { after: PART + 10, until } });
+    const old = importPhisCdnFile(pool, target, request("/r.bin", body, { sha256: null }), caller());
+    await vi.waitFor(() => expect(heldParts()).toEqual([1]), { timeout: 10_000 });
+    await setHeartbeatAge(61);
+    source.files.set("/r.bin", { body });
+    source.ranges = [];
+    expect(await importPhisCdnFile(pool, target, request("/r.bin", body, { sha256: null }), caller())).toMatchObject({ ok: true });
+    expect(source.ranges).toEqual([undefined]);
+    release();
+    expect(await old).toMatchObject({ ok: false });
+    await expectPublished(body);
+  });
+
+  it("opens a new assembly where the storage forgot the upload", async () => {
+    const body = threeParts();
+    await interrupt(body, PART + 10);
+    storage.uploads.clear();
+    expect(await resume(body)).toMatchObject({ ok: true });
+    expect(source.ranges).toEqual([undefined]);
+    await expectPublished(body);
+  });
+
+  it("records an assembly completed before its import died, after reading it back and without fetching", async () => {
+    const body = threeParts();
+    source.files.set("/r.bin", { body });
+    const adapter = storage.adapter();
+    const dying: PhisCdnTarget = {
+      ...target,
+      storage: {
+        ...adapter,
+        completeUpload: async (input) => {
+          await adapter.completeUpload(input);
+          throw Object.assign(new Error("the answer never came"), { name: "TimeoutError" });
+        },
+      },
+    };
+    await expect(resume(body, {}, dying)).rejects.toThrow(/never came/u);
+    expect(storage.objects.has(KEY)).toBe(true);
+    expect(await uploadRows()).toMatchObject([{ status: PhisCdnUploadStatusCode.Uploading, heartbeat_at: null, error_code: "storage-failed" }]);
+    source.ranges = [];
+    expect(await resume(body)).toMatchObject({ ok: true });
+    expect(source.ranges).toEqual([]);
+    await expectPublished(body);
+  });
+
+  it("fetches nothing where every part is held", async () => {
+    const body = threeParts();
+    source.files.set("/r.bin", { body });
+    const failing: PhisCdnTarget = {
+      ...target, storage: { ...target.storage, completeUpload: async () => { throw Object.assign(new Error("storage down"), { code: "ECONNREFUSED" }); } },
+    };
+    await expect(resume(body, {}, failing)).rejects.toThrow(/storage down/u);
+    expect(heldParts()).toEqual([1, 2, 3]);
+    source.ranges = [];
+    expect(await resume(body)).toMatchObject({ ok: true });
+    expect(source.ranges).toEqual([]);
+    await expectPublished(body);
+  });
+
+  it("takes over a one-part import that left its object unrecorded, instead of answering key-taken", async () => {
+    const body = Buffer.from("small");
+    source.files.set("/r.bin", { body });
+    await insertSiteCdnUpload(pool, {
+      token: `dead-${site.id}`, siteId: site.id, key: KEY, name: "phis", version: "0.8.1-1", fileName: "r.bin",
+      sizeBytes: body.length, contentType: "application/octet-stream", partSizeBytes: PART, partSha256: null,
+      expectedSha256: sha(body), fileFlags: 0, origin: PhisCdnFileOrigin.Addon, actorUserId: null, addonId: ADDON,
+      sourceUrl: "https://files.example.com/r.bin", providerUploadId: null, ttlMs: 60_000,
+    });
+    await pool.query(`UPDATE phis.media_spaces SET reserved_bytes = $2 WHERE id = $1`, [site.siteSpaceId, body.length]);
+    storage.objects.set(KEY, { body, contentType: "application/octet-stream" });
+    await setHeartbeatAge(61);
+    expect(await resume(body)).toMatchObject({ ok: true });
+    await expectPublished(body);
+  });
+
+  it.each([403, 400] as const)("signs a part address again where the storage answers %i for a lapsed one", async (status) => {
+    const body = threeParts();
+    source.files.set("/r.bin", { body });
+    storage.lapsedPlans = status;
+    expect(await resume(body)).toMatchObject({ ok: true });
+    expect(storage.lapsed).toBeGreaterThan(0);
+    expect(storage.signed[0]).toEqual([1, 2, 3]);
+    await expectPublished(body);
+  });
+
+  it("starts other bytes under an open key from zero", async () => {
+    const body = threeParts();
+    await interrupt(body, PART + 10);
+    const [parkedAssembly] = [...storage.uploads.keys()];
+    const other = Buffer.from(body);
+    other[0] = other[0]! ^ 1;
+    source.files.set("/r.bin", { body: other });
+    expect(await resume(other)).toMatchObject({ ok: true });
+    expect(source.ranges).toEqual([undefined]);
+    expect(storage.aborted).toEqual([parkedAssembly]);
+    expect(await uploadRows()).toMatchObject([
+      { status: PhisCdnUploadStatusCode.Aborted, error_code: "superseded" },
+      { status: PhisCdnUploadStatusCode.Published },
+    ]);
+    await expectPublished(other);
+  });
+
+  it.each([
+    ["416", { rangeStatus: 416 }, "size-mismatch"],
+    ["another start", { contentRange: (size: number) => `bytes 0-${size - 1}/${size}` }, "source-failed"],
+    ["no total", { contentRange: (size: number) => `bytes ${PART}-${size - 1}/*` }, "source-failed"],
+  ] as const)("ends a resumed import whose source answers the range with %s", async (_name, answer, refusal) => {
+    const body = threeParts();
+    await interrupt(body, PART + 10);
+    source.files.set("/r.bin", { body, ...answer });
+    expect(await resume(body)).toMatchObject({ ok: false, refusal });
+    expect(await uploadRows()).toMatchObject([{ status: PhisCdnUploadStatusCode.Failed }]);
+    expect(storage.uploads.size).toBe(0);
+    expect(await readPhiTestSpaceBytes(site.siteSpaceId)).toEqual({ used: 0, reserved: 0 });
+  });
+
+  it("parks, after one more send, where a part address signed again is refused again", async () => {
+    const body = threeParts();
+    source.files.set("/r.bin", { body });
+    storage.lapsedPlans = storage.lapsedResumed = 403;
+    expect(await resume(body)).toMatchObject({ ok: false, refusal: "storage-failed" });
+    for (const part of [1, 2, 3]) expect(storage.puts.filter((sent) => sent === part).length).toBeLessThanOrEqual(2);
+    expect(await uploadRows()).toMatchObject([{ status: PhisCdnUploadStatusCode.Uploading, heartbeat_at: null }]);
+  });
+
+  it("ends an import the storage refuses for good", async () => {
+    const body = threeParts();
+    source.files.set("/r.bin", { body });
+    storage.deniedParts.add(1);
+    expect(await resume(body)).toMatchObject({ ok: false, refusal: "storage-failed" });
+    expect(await uploadRows()).toMatchObject([{ status: PhisCdnUploadStatusCode.Failed }]);
+    expect(storage.uploads.size).toBe(0);
+    expect(await readPhiTestSpaceBytes(site.siteSpaceId)).toEqual({ used: 0, reserved: 0 });
+  });
+
+  it("sends a part once more where the storage hangs up, and parks where it does so again", async () => {
+    const body = threeParts();
+    source.files.set("/r.bin", { body });
+    storage.hangUps.set(1, 1);
+    expect(await resume(body)).toMatchObject({ ok: true });
+    expect(storage.puts.filter((sent) => sent === 1)).toHaveLength(2);
+    await expectPublished(body);
+
+    storage.reset();
+    storage.hangUps.set(1, 10);
+    source.files.set("/other.bin", { body });
+    expect(await importPhisCdnFile(pool, target, request("/other.bin", body), caller()))
+      .toMatchObject({ ok: false, refusal: "storage-failed" });
+    expect(storage.puts.filter((sent) => sent === 1)).toHaveLength(2);
+    const { rows } = await pool.query(
+      `SELECT status, heartbeat_at FROM phis.site_cdn_uploads WHERE site_id = $1 AND file_name = 'other.bin'`, [site.id]);
+    expect(rows).toEqual([{ status: PhisCdnUploadStatusCode.Uploading, heartbeat_at: null }]);
+  });
+
+  it("ends the row and throws on an error that would happen again", async () => {
+    const body = threeParts();
+    source.files.set("/r.bin", { body });
+    const broken: PhisCdnTarget = {
+      ...target, storage: { ...target.storage, completeUpload: async () => { throw new TypeError("not a function"); } },
+    };
+    await expect(resume(body, {}, broken)).rejects.toThrow(/not a function/u);
+    expect(await uploadRows()).toMatchObject([{ status: PhisCdnUploadStatusCode.Failed }]);
+    expect(await readPhiTestSpaceBytes(site.siteSpaceId)).toEqual({ used: 0, reserved: 0 });
+  });
+
+  it("leaves no unchecked object at the key where the read-back is interrupted", async () => {
+    const body = threeParts();
+    await interrupt(body, PART + 10);
+    const unreadable: PhisCdnTarget = {
+      ...target,
+      storage: {
+        ...target.storage,
+        getObjectRangeStream: async () => { throw Object.assign(new Error("no answer"), { name: "TimeoutError" }); },
+      },
+    };
+    await expect(resume(body, {}, unreadable)).rejects.toThrow(/no answer/u);
+    expect(storage.objects.has(KEY)).toBe(false);
+    expect(await uploadRows()).toMatchObject([{ status: PhisCdnUploadStatusCode.Uploading, heartbeat_at: null }]);
+    source.ranges = [];
+    expect(await resume(body)).toMatchObject({ ok: true });
+    expect(source.ranges).toEqual([undefined]);
+    await expectPublished(body);
+  });
+
+  it("holds a parked import's reservation until it runs out, then the prune job gives it back", async () => {
+    await setPhiTestMediaConfig(site, {});
+    const body = threeParts();
+    await interrupt(body, PART + 10);
+    const prune = () => prunePhisCdnUploads(pool, { openTarget: async (siteId) => siteId === site.id ? target : null });
+    await prune();
+    expect(await readPhiTestSpaceBytes(site.siteSpaceId)).toEqual({ used: 0, reserved: body.length });
+    expect(storage.uploads.size).toBe(1);
+    await pool.query(`UPDATE phis.site_cdn_uploads SET expires_at = NOW() - INTERVAL '1 minute' WHERE site_id = $1`, [site.id]);
+    await prune();
+    expect(await readPhiTestSpaceBytes(site.siteSpaceId)).toEqual({ used: 0, reserved: 0 });
+    expect(storage.uploads.size).toBe(0);
+  });
+
+  it("carries a Private import on in the private bucket", async () => {
+    const privateStorage = new PhiTestCdnStorage();
+    await privateStorage.start();
+    try {
+      const { rows } = await pool.query<{ id: number }>(
+        `INSERT INTO phis.media_storage_profiles (site_id, key, provider_id, config, flags, checksum_algorithm)
+         VALUES ($1, 'private', '@pgtest/storage/s3', '{"bucket":"private.cdn.example.invalid"}', $2, 'sha256') RETURNING id`,
+        [site.id, PhiMediaStorageProfileFlags.Cdn],
+      );
+      await setSiteCdnPrivate(pool, { siteId: site.id, privateStorageProfileId: rows[0]!.id, signingSecretReference: "site:test:core:cdn.signing.1" });
+      await registerProduct(pool, {
+        siteId: site.id, supplier: ADDON, listeners: [],
+        draft: normalizePhisProductDraft({ key: "app.testing", type: "access", title: "t", summary: "", flags: PhisProductFlag.Free }),
+      });
+      await setProductState(pool, { siteId: site.id, supplier: ADDON, key: "app.testing", state: "active", listeners: [], providers: () => [] });
+      const gated: PhisCdnTarget = {
+        ...target,
+        cdn: (await readSiteCdn(pool, site.id))!,
+        private: { profile: (await readSiteCdnProfile(pool, site.id, { id: rows[0]!.id }))!, storage: privateStorage.adapter() },
+      };
+      const body = threeParts();
+      const access = { flags: PhisCdnFileFlag.Private, requires: [`${ADDON}:app.testing` as const] };
+      source.files.set("/r.bin", { body, cutAfter: PART + 10 });
+      expect(await importPhisCdnFile(pool, gated, request("/r.bin", body, access), caller())).toMatchObject({ refusal: "source-failed" });
+      source.files.set("/r.bin", { body });
+      expect(await importPhisCdnFile(pool, gated, request("/r.bin", body, access), caller())).toMatchObject({ ok: true });
+      expect(privateStorage.objects.get(KEY)?.body.equals(body)).toBe(true);
+      expect(storage.objects.size).toBe(0);
+      expect(storage.uploads.size).toBe(0);
+    } finally {
+      await privateStorage.stop();
+    }
   });
 
   it("links a file without bytes, counting nothing; again is Already, a copy's key is taken", async () => {
