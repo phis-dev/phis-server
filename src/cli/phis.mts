@@ -737,7 +737,7 @@ Usage:
   phis payment settlements retry --site <site key> [--payment <payment id>]
   phis payment refund settle  --site <site key> --payment <payment id> --refund <failed refund id>
                               --by <refund id>[,<refund id>...] [--apply] [--accept-difference]
-                     A failed refund was made good by refunds made at the Provider: without --apply only shows both sides
+                     A failed refund was made good by refunds made at the Provider or recorded: without --apply only shows both sides
 
   phis product list   --site <site key> [--supplier <@scope/name>] [--publisher <reference>]
                       [--state <draft|active|withdrawn|locked>[,...]] [--unreleased]

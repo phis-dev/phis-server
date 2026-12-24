@@ -3389,6 +3389,7 @@ logged as `addon.build_manifest.invalid`) until `phis addon upgrade` installs a 
 
 **Merchant actions.** A payment profile's merchant action policy names `requires` on the consumer's ladder
 (empty: no member; the Site's Admin and the operator need none), beside its jobs and events (`PhisPaymentMerchantActionPolicy`).
+The action `refund` covers `recordRefund` too, a refund paid outside the Provider (PAYMENTS.md section 5).
 
 ### Capabilities an Add-on supplies
 

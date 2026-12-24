@@ -9,8 +9,8 @@ import { openPhisFailedRefunds } from "./refunds.ts";
 import type { PhisStoredPaymentRefund } from "./types.ts";
 
 /**
- * `phis payment refund settle`: Accounting states that refunds made at the Provider made a failed one good, where
- * Core could not tell by itself (PAYMENTS.md section 5). Each named refund gets `replacesId`; the consumer is told
+ * `phis payment refund settle`: Accounting states that refunds made at the Provider, or recorded as paid outside
+ * it, made a failed one good, where Core could not tell by itself (PAYMENTS.md section 5). Each named refund gets `replacesId`; the consumer is told
  * by `payment.changed`. Core records at most the reversals it records anyway and takes none back: where one is
  * surplus, or the amounts differ, the answer says what Accounting books by hand.
  */
@@ -44,7 +44,9 @@ export async function settlePhisPaymentRefund(pool: Pool, input: {
     const by = input.byIds.map(id => {
       const found = refunds.find(entry => entry.record.id === id);
       if (!found) throw new Error(`Refund ${id} is not one of this payment.`);
-      if (found.operationId !== null) throw new Error(`Refund ${id} was asked for through PhiS; only one made at the Provider can be named.`);
+      if (found.operationId !== null && found.record.recorded === null) {
+        throw new Error(`Refund ${id} was asked for through PhiS; only one made at the Provider or recorded as paid outside it can be named.`);
+      }
       if (found.record.status !== "succeeded") throw new Error(`Refund ${id} is ${found.record.status}, not succeeded.`);
       if (found.record.replacesId !== null) throw new Error(`Refund ${id} makes another refund good already (${found.record.replacesId}).`);
       return found;

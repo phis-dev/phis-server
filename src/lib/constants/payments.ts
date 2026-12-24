@@ -12,6 +12,8 @@ export const PHIS_PAYMENT_KNOCK_REPEATS = 3;
 export const PHIS_PAYMENT_CALL_TIMEOUT_MS = 15_000;
 export const PHIS_PAYMENT_RECOVERY_LIMIT = 100;
 export const PHIS_PAYMENT_MAX_REFUNDS = 500;
+/** The longest note of a recorded refund (`recordRefund`); `phis.payment_refunds.recorded_note` holds as much. */
+export const PHIS_PAYMENT_REFUND_NOTE_LENGTH = 500;
 export const PHIS_PAYMENT_INSTANCE_STALE_SECONDS = 90;
 /** How long after Core last asked the Provider about a profile a consumer may ask it again. */
 export const PHIS_PAYMENT_REACH_REFRESH_SECONDS = 60;

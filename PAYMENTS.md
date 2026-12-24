@@ -87,7 +87,8 @@ merchant. A browser knowing a payment id is not entitled to operate it.
 Core additionally enforces the configured merchant-action policy for capture, cancel and refund:
 the Admin, a level or duty on the consuming Add-on's ladder (`requires`), or an explicitly authorized system context. A
 job or verified event may be such a context; an ordinary request labelled `internal` by a Site proxy
-is not sufficient. Unverified external hooks cannot use these consumer methods, with two exceptions:
+is not sufficient. The policy and the grant operation of `refund` cover `recordRefund` (section 5): no
+separate action exists. Unverified external hooks cannot use these consumer methods, with two exceptions:
 `profileFeatures` and `chooseCollection` read what Core recorded of a profile's declarations and name
 nothing of a payment, a customer or the account, so a public hook may call them (section 14). Every other
 operation, including every other one under the grant `read`, refuses a hook with `forbidden`.
@@ -149,7 +150,8 @@ manifest asks (`payments.observe.reason`, the line the operator reads first) and
 profile -- `payment.changed` with the `payment` facts, written to its outbox beside the consumer's row where
 it is enabled and ready on the Site, never twice to an Add-on that is both; the `subscription` facts reach
 the consumer alone -- and reads them through `get`, `getRefund`, `listPayments` and `listProfiles`, and
-nothing more: no command, no operation, no subscription, stored method, document or settlement. Withdrawn
+nothing more: no command, no operation, no subscription, stored method, document or settlement. A refund it
+reads carries no `idempotencyKey`, and a recorded one neither its `note` nor its `recordedBy`. Withdrawn
 from the draft, it reads nothing further. `listPayments({ profileKey, cursor?, limit? })` answers one
 profile's payments newest first (creation instant, then id), 50 by default and at most 100, with an opaque
 cursor that is `null` on the last page: every consumer's for an observer, the caller's own under `read`
@@ -282,7 +284,8 @@ result. A full refund does not turn the original payment into a failed or cancel
 
 Core enforces same currency, non-negative totals, captured amount no greater than the customer's total
 (section 12; under the fixed-total policy that is the agreed amount), and successful plus reserved
-refunds no greater than captured funds. Fulfilment remains the consumer's
+refunds no greater than captured funds (a refund at the Provider on top of a recorded one is the one exception,
+below). Fulfilment remains the consumer's
 decision: it checks the captured amount against its own amount due, not merely the state name.
 Captured funds are not a claim of payout completion or immunity from later disputes. Payouts, answering a
 dispute and platform commissions are outside this execution contract.
@@ -305,7 +308,9 @@ and whether or not a reversal was recorded. While one is open:
 
 - `refund` without `replaces`, whatever its amount, is refused (`invalid_state`; the message names the open
   refunds and their minors): it would return, and document, the same money again. Money of another amount can
-  then be returned only at the Provider, or after the failed refunds are replaced.
+  then be returned only at the Provider, or after the failed refunds are replaced. Where the payment has a recorded
+  refund, an open one holds back a plain `refund` or `recordRefund` only while it can still be made good: the pending
+  and succeeded refunds and its amount stay within `capturedMinor`.
 - A refund made at the Provider (in its dashboard) cannot name `replaces`. Where exactly one open refund has its
   amount, Core takes it as if it did (`replacesId` set, no second reversal). Otherwise (another amount, or several
   of that amount) it stands on its own, and Accounting gets the notice `payment-refund-unmatched`, naming the
@@ -314,8 +319,8 @@ and whether or not a reversal was recorded. While one is open:
 
 **Settled by hand.** `phis payment refund settle --site <key> --payment <id> --refund <failed refund id> --by <refund
 id>[,<refund id>...]` (operator, [docs/CLI.md](docs/CLI.md#payment-profiles)) states that refunds made at the
-Provider made a failed one good: succeeded refunds of the same payment that PhiS did not ask for and that replace
-nothing yet. Without `--apply` it only shows both sides. With it each gets `replacesId`, the payment's version moves
+Provider, or recorded as paid outside it, made a failed one good: succeeded refunds of the same payment that PhiS did
+not send to the Provider and that replace nothing yet. Without `--apply` it only shows both sides. With it each gets `replacesId`, the payment's version moves
 and the consumer is told by `payment.changed`; where the amounts together differ from the failed one,
 `--accept-difference` is needed too. Under `stated` one reversal is kept for the money returned where that can be:
 a named refund not reversed yet carries the failed refund's reversal. A reversal Core has recorded is never taken
@@ -323,9 +328,39 @@ back (`reinstate` refuses a refund's reversal): where a named refund has one of 
 surplus (the others then record their own), and where the amounts differ, the carried one is too large or too small.
 The answer (`byHand`) says what Accounting books by hand. One refund cannot make two failed ones good.
 
-`listRefunds(paymentId)` answers every refund of a payment, oldest first, failed ones and those made outside
-PhiS included, at most 500: the consumer's own under `read`, or one the Add-on observes (then without
-`idempotencyKey`, as `getRefund` does); empty where the payment is unknown to it.
+**Recorded refunds.** `recordRefund({ paymentId, idempotencyKey, minor, paidAt, note, tax?, replaces? })` writes
+a refund the merchant paid back outside the Provider (a bank transfer, cash). It is a row of the same ledger,
+`succeeded` at once, without a provider binding, with `recorded: { paidAt, note, recordedBy }`; `recorded` is
+`null` on every other refund. The Provider is never asked and no lease is claimed: one transaction writes the
+operation (action `refund`, already `succeeded`, so one key is never also a `refund`), the refund,
+`refundedMinor`, `payment.changed` and, under `stated`, the `tax` task.
+
+- The rules are those of `refund`: the captured balance less the pending and succeeded refunds, `replaces` for a
+  failed refund (and required while one is open), `tax`, the grant operation `refund` and the merchant action
+  `refund`; an unresolved operation of the payment is `reconciliation_required`. The method's `Refund` and
+  `PartialRefund` are not asked, and the profile may be disabled or retired.
+- `paidAt` is an ISO 8601 instant with a zone, not in the future; `note` a text of 1 to 500 characters, trimmed.
+  A wrong value is `invalid_input`, and so is a `paidAt` on a day, in the Site's time zone, before the one the
+  payment was created on: money is not paid back before the payment exists. `recordedBy` is the acting person's entitlement subject, set by Core; `null`
+  for the operator, a job and an event, and once the account is deleted. An observer gets `note` and
+  `recordedBy` as `null`.
+- `succeededAt`, the tax reversal and a credit note are dated when the refund is recorded; `paidAt` is the day
+  the money went. Core asks the Provider for no settlement and no document of it.
+- It cannot be undone. Core takes back no reversal that belongs to a refund.
+- A new record is logged as `payment.refund.recorded` (payment, refund, `replacesId`, amount, `paidAt`, who,
+  consumer), without the note.
+
+**A refund at the Provider on top of a recorded one.** Only the refunds the Provider knows are held against what
+it captured; a Provider that reports more than it captured is still refused (`provider_unavailable`).
+`refundedMinor` is the sum of the succeeded refunds, at most `capturedMinor`. When a refund made at the Provider
+succeeds and brings that sum above the captured amount, Accounting gets the notice `payment-refund-exceeds`,
+once per such refund, opened and closed at once. The refund stays in the ledger as reported; under `stated` its
+reversal is refused where nothing is left to reverse and shows under the failed tax recordings.
+
+`listRefunds(paymentId)` answers every refund of a payment, oldest first, failed ones, those made outside PhiS
+and those recorded included, at most 500: the consumer's own under `read`, or one the Add-on observes (then
+without `idempotencyKey`, and without `note` and `recordedBy` of a recorded one, as `getRefund` does); empty
+where the payment is unknown to it.
 
 **Disputes.** A Provider states a payment's disputes in one word (`observation.dispute`: `open` while any is
 open, else `lost` where any was lost, else `won`; absent or `null`: none). Core reads it anew with every
@@ -789,6 +824,7 @@ handling), checks the calculation against the lines, records the tax transaction
   refund's `taxTransactionId`; what the Provider reports as a refund's additions is not taken under `stated`.
   A list names lines of the payment (or `shipping`) once each and adds up to `minor`; `all` is only for a refund
   of everything still captured (`invalid_input` otherwise).
+  A recorded refund (`recordRefund`, section 5) is reversed in the same way.
 - **Reverse charge under `final`** (design/TAXES.md section 20, decision 12). A reverse-charged line costs its
   gross price less its tax share (TAXES.md, rates engine), so the calculation's `base` is below the lines' sum.
   The consumer states that reduction as one more stated discount with the reserved reference `reverse-charge`
@@ -1241,13 +1277,15 @@ every case. A refund with a fee of its own is `settled −1000, fee 30, net −1
 `settled −1000, fee 0, withheldTax −81, net −919`; the failed refund coming back `settled 1000, net 1000` with
 the same `refundId`. `gross` stays the payment's or refund's magnitude in its own currency.
 
-- **Collecting.** The transaction that records a capture or a succeeded refund writes a task per kind the
+- **Recorded refunds** (section 5) moved nothing on the balance at the Provider: they have no record and no
+  `settlements` or `documents` task, and `listSettlements` does not show them.
+- **Collecting.** The transaction that records a capture or a succeeded refund of the Provider writes a task per kind the
   method declared (`phis.payment_record_tasks`: `settlements`, and `documents` where a declared kind is
   `Fetchable`), and under `stated` a `tax` task (section 12), written first. A `tax` task is done through the
   engine of `taxes:v1`, never the payment Provider: a tax service that does not answer, or a refund whose sale
   is not recorded yet, is asked again without an attempt (every five minutes, 14 days from the fact); a
-  refusal of the engine fails the task at once. `fact_at` is when Core observed the capture or refund -- the
-  instant the tax is posted at -- and a retry never moves it. Failed and pending recordings are listed by
+  refusal of the engine fails the task at once. `fact_at` is when Core observed the capture or refund, and a
+  retry never moves it. The sale's tax is posted at that instant, a refund's reversal when its task runs. Failed and pending recordings are listed by
   `phis tax recordings`, and `phis tax recordings retry` starts a failed one again (design/TAXES.md section 14;
   the Accounting page waits for its routes). A `documents` task of the same fact waits while its `tax` task is
   pending, so a Provider's document names the transaction. The Core job `payments.records.collect` (every five minutes, bounded per run) asks

@@ -1,10 +1,11 @@
 import "server-only";
 import { listPhisEntitlementListeners } from "@/lib/addons/entitlements-capability";
 import type { PhisAddonManifestV1 } from "@phis/contracts/addon";
-import type { PhisPaymentNotificationsCapabilityV1 } from "@phis/contracts/payments";
+import type { PhisPaymentNotificationsCapabilityV1, PhisPaymentRefund } from "@phis/contracts/payments";
 import { getPool } from "../db";
 import { listPhiSiteActiveModuleIdsWithDb } from "../../db/site-active-module-ids.mts";
 import { getSiteByKey } from "../../db/sites";
+import { ensureEntitlementSubject } from "../../db/entitlements.mts";
 import {
   claimPhisPaymentReceipt, findPhisPaymentForNotification, findPhisPaymentStoredMethodsForNotification, hasUnboundUnresolvedPhisPayment, readPhisPaymentProfile,
   releasePhisPaymentReceipt,
@@ -69,6 +70,21 @@ function logPhisPaymentProviderFailure(failure: PhisPaymentProviderFailure) {
   });
 }
 
+/**
+ * Who recorded a refund as paid outside the Provider, and what: the audit line beside the ledger row. The note
+ * stays out, because it may hold bank details.
+ */
+function logPhisPaymentRefundRecorded(scope: PhisPaymentScope, authority: PhisPaymentAuthority, refund: PhisPaymentRefund) {
+  const actor = authority.kind === "request" ? authority.actorUserId ?? "operator" : authority.kind === "hook" ? authority.kind : `${authority.kind}:${authority.id}`;
+  logRuntimeEvent("info", "payment.refund.recorded", {
+    message: "A refund paid outside the payment Provider was recorded.",
+    siteKey: scope.siteKey,
+    pluginKey: scope.consumerAddonId,
+    meta: { paymentId: refund.paymentId, refundId: refund.id, replacesId: refund.replacesId, currency: refund.amount.currency, minor: refund.amount.minor,
+      paidAt: refund.recorded!.paidAt, actor },
+  });
+}
+
 export function buildPhisPaymentsCapability(input: {
   scope: PhisPaymentScope; manifest: PhisAddonManifestV1; authority: PhisPaymentAuthority; signal: AbortSignal;
 }) {
@@ -82,6 +98,9 @@ export function buildPhisPaymentsCapability(input: {
     // The Site role, never the Site access `accounting`, and only of a person acting (owner, 2026-11-27).
     billingStaff: async () => authority.kind === "request" && authority.actorUserId !== null && holdsPhisBillingRole(scope.siteId, authority.actorUserId),
     merchantAuthorized: async (_action, policy) => authorizesPhisMerchantAction({ siteId: scope.siteId, manifest, authority }, policy),
+    actingSubject: async () => authority.kind === "request" && authority.actorUserId !== null
+      ? ensureEntitlementSubject(getPool(), scope.siteId, authority.actorUserId) : null,
+    refundRecorded: refund => logPhisPaymentRefundRecorded(scope, authority, refund),
   });
   return Object.freeze({
     listProfiles: engine.listProfiles.bind(engine), listMethods: engine.listMethods.bind(engine),
@@ -93,6 +112,7 @@ export function buildPhisPaymentsCapability(input: {
     complete: afterPaymentCommit(scope.siteId, engine.complete.bind(engine)),
     refresh: afterPaymentCommit(scope.siteId, engine.refresh.bind(engine)), capture: afterPaymentCommit(scope.siteId, engine.capture.bind(engine)),
     cancel: afterPaymentCommit(scope.siteId, engine.cancel.bind(engine)), refund: afterPaymentCommit(scope.siteId, engine.refund.bind(engine)),
+    recordRefund: afterPaymentCommit(scope.siteId, engine.recordRefund.bind(engine)),
     getStoredMethod: engine.getStoredMethod.bind(engine), listStoredMethods: engine.listStoredMethods.bind(engine),
     removeStoredMethod: afterPaymentCommit(scope.siteId, engine.removeStoredMethod.bind(engine)),
     createSubscription: afterPaymentCommit(scope.siteId, engine.createSubscription.bind(engine)),

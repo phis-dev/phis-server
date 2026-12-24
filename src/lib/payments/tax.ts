@@ -174,6 +174,7 @@ export function phisPaymentTaxRecorder(options: {
       if (payment.record.taxTransactionId === null) return "wait";
       const refund = (await listPhisPaymentRefunds(options.pool, payment.record.id)).find(entry => entry.record.id === task.refundId);
       if (!refund || refund.record.status !== "succeeded") throw new PhisPaymentTaxRefusal("invalid_state", "The refund did not succeed.");
+      // A recorded refund (`recordRefund`) is reversed as any other: by its status, `replacesId` and operation.
       // A refund that makes a failed one good records no second reversal: it carries the first one's. That one may
       // have made another good itself and failed before it carried anything, so the chain is followed down.
       const all = refund.record.replacesId === null ? [] : await listPhisPaymentRefunds(options.pool, payment.record.id);

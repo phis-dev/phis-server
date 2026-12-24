@@ -79,7 +79,7 @@ describe("core capability deliverability", () => {
     const capabilities = buildPhisAddonCapabilities({ manifest: manifestRequiring([PHIS_CORE_CAPABILITIES.payments, PHIS_CORE_CAPABILITIES.paymentNotifications]),
       manifestDigest: "probe", siteId: 1, siteKey: "probe-site", actorUserId: null });
     expect(capabilities.paymentNotifications).toBeUndefined();
-    expect(Object.keys(capabilities.payments!).sort()).toEqual(["listProfiles", "listMethods", "profileFeatures", "refreshProfileFeatures", "chooseCollection", "create", "get", "listPayments", "getOperation", "getRefund", "listRefunds", "complete", "refresh", "capture", "cancel", "refund",
+    expect(Object.keys(capabilities.payments!).sort()).toEqual(["listProfiles", "listMethods", "profileFeatures", "refreshProfileFeatures", "chooseCollection", "create", "get", "listPayments", "getOperation", "getRefund", "listRefunds", "complete", "refresh", "capture", "cancel", "refund", "recordRefund",
       "getStoredMethod", "listStoredMethods", "removeStoredMethod", "createSubscription", "getSubscription", "listSubscriptionPeriods",
       "cancelSubscription", "resumeSubscription", "settleSubscription", "settlePeriodByDocument", "replaceSubscriptionMethod",
       "setupMethod", "refreshStoredMethod", "changeSubscriptionPrice", "previewSubscriptionChange", "changeSubscription", "cancelSubscriptionChange",

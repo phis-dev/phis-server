@@ -140,6 +140,16 @@ export async function readPhisPayment(db: Db, siteId: number, id: string, consum
   return rows[0] ? paymentFromRow(rows[0]) : null;
 }
 
+/**
+ * Whether money would have been paid back before the payment existed: by the day in the Site's time zone,
+ * because a person states the day they paid and it is sent as that day's start.
+ */
+export async function isPhisPaymentPaidBackBeforeIt(db: Db, siteId: number, paymentId: string, paidAt: string): Promise<boolean> {
+  const { rows } = await db.query<{ before: boolean }>(`SELECT ($3::timestamptz AT TIME ZONE s.time_zone)::date < (p.created_at AT TIME ZONE s.time_zone)::date AS before
+    FROM phis.payments p JOIN phis.sites s ON s.id = p.site_id WHERE p.site_id = $1 AND p.id = $2::uuid`, [siteId, phisUuidParam(paymentId), paidAt]);
+  return rows[0]!.before;
+}
+
 /** The payment a notification names; `several` where two answer to the reference (an id and another's binding). */
 export async function findPhisPaymentForNotification(db: Db, siteId: number, profileKey: string, reference: string): Promise<PhisStoredPayment | "several" | null> {
   const { rows } = await db.query<PaymentRow>(`SELECT * FROM phis.payments WHERE site_id = $1 AND profile_key = $2
@@ -168,11 +178,17 @@ export async function readPhisPaymentOperation(db: Db, id: string, scope?: PhisP
 }
 
 /** A refund's record carries the key its consumer asked for it with, read from its operation and never stored beside it. */
-const REFUND_COLUMNS = "r.record, r.operation_id, r.binding, o.idempotency_key";
-const REFUND_JOIN = "phis.payment_refunds r LEFT JOIN phis.payment_operations o ON o.id = r.operation_id";
-type RefundRow = { record: Omit<PhisStoredPaymentRefund["record"], "idempotencyKey">; operation_id: string | null; binding: PhisStoredPaymentRefund["binding"]; idempotency_key: string | null };
-const refundFromRow = (row: RefundRow): PhisStoredPaymentRefund =>
-  ({ record: { ...row.record, idempotencyKey: row.idempotency_key }, operationId: row.operation_id, binding: row.binding });
+/** `recorded` is put together from its columns when the row is read, as the key is. */
+const REFUND_COLUMNS = "r.record, r.operation_id, r.binding, o.idempotency_key, r.recorded_paid_at, r.recorded_note, s.reference AS recorded_by";
+const REFUND_JOIN = `phis.payment_refunds r LEFT JOIN phis.payment_operations o ON o.id = r.operation_id
+  LEFT JOIN phis.entitlement_subjects s ON s.id = r.recorded_by_subject_id`;
+type RefundRow = { record: Omit<PhisStoredPaymentRefund["record"], "idempotencyKey" | "recorded">; operation_id: string | null; binding: PhisStoredPaymentRefund["binding"];
+  idempotency_key: string | null; recorded_paid_at: Date | null; recorded_note: string | null; recorded_by: string | null };
+const refundFromRow = (row: RefundRow): PhisStoredPaymentRefund => ({
+  record: { ...row.record, idempotencyKey: row.idempotency_key,
+    recorded: row.recorded_paid_at === null ? null : { paidAt: row.recorded_paid_at.toISOString(), note: row.recorded_note!, recordedBy: row.recorded_by } },
+  operationId: row.operation_id, binding: row.binding,
+});
 
 /** A refund of a payment of the Site, of one consumer's payments where `consumerAddonId` is given; with the payment's consumer. */
 export async function readPhisPaymentRefund(db: Db, id: string, scope: { siteId: number; consumerAddonId: string | null }): Promise<(PhisStoredPaymentRefund & { consumerAddonId: string }) | null> {
@@ -254,12 +270,16 @@ export async function writePhisPaymentOperation(db: Db, operation: PhisStoredPay
   await db.query("UPDATE phis.payment_operations SET record = $2::jsonb WHERE id = $1", [operation.record.id, JSON.stringify(operation.record)]);
 }
 export async function writePhisPaymentRefund(db: Db, refund: PhisStoredPaymentRefund) {
-  const { idempotencyKey: _fromOperation, ...record } = refund.record;
-  await db.query(`INSERT INTO phis.payment_refunds (id, payment_id, operation_id, remote_reference, binding, record)
-    VALUES ($1, $2, $3, $4, $5::jsonb, $6::jsonb) ON CONFLICT (id) DO UPDATE SET
+  const { idempotencyKey: _fromOperation, recorded, ...record } = refund.record;
+  // What was recorded is written once; the values stand in every insert so that the row's check holds.
+  await db.query(`INSERT INTO phis.payment_refunds (id, payment_id, operation_id, remote_reference, binding, record,
+      recorded_paid_at, recorded_note, recorded_by_subject_id)
+    VALUES ($1, $2::uuid, $3, $4, $5::jsonb, $6::jsonb, $7::timestamptz, $8,
+      (SELECT s.id FROM phis.entitlement_subjects s JOIN phis.payments p ON p.site_id = s.site_id WHERE p.id = $2::uuid AND s.reference = $9))
+    ON CONFLICT (id) DO UPDATE SET
       remote_reference = EXCLUDED.remote_reference, binding = EXCLUDED.binding, record = EXCLUDED.record`,
     [refund.record.id, refund.record.paymentId, refund.operationId, refund.binding?.reference ?? null,
-      JSON.stringify(refund.binding), JSON.stringify(record)]);
+      JSON.stringify(refund.binding), JSON.stringify(record), recorded?.paidAt ?? null, recorded?.note ?? null, recorded?.recordedBy ?? null]);
 }
 
 /** Called under the payment lock. A lease protects ordering; it never authorizes an external replay. */

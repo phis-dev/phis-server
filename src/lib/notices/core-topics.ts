@@ -196,4 +196,19 @@ export const PHI_CORE_NOTICE_TOPICS: readonly PhiCoreNoticeTopicDescriptor[] = [
     parameters: [{ name: "reference", type: "text" }, { name: "payment", type: "text" }, { name: "refund", type: "text" }, { name: "amount", type: "text" },
       { name: "failed", type: "text" }],
   },
+  /*
+   * A refund made at the Provider on top of one recorded as paid outside it (PAYMENTS.md section 5): more went
+   * back than the payment captured. One per such refund, opened and closed at once: a person checks.
+   */
+  {
+    name: "payment-refund-exceeds",
+    severity: "warning",
+    audience: { ladder: PHI_CORE_ACCOUNTING_LADDER, level: "manager" },
+    subject: { text: "More was paid back than payment %1 captured", parameters: ["reference"] },
+    lines: [
+      { text: "The refund %1 over %2 was made at the payment provider, although the rest of payment %3 was already recorded as paid back outside it. Check whether the customer was paid twice.", parameters: ["refund", "amount", "payment"] },
+    ],
+    resolved: [{ text: "Reported once for payment %1; PhiS changes nothing by itself.", parameters: ["reference"] }],
+    parameters: [{ name: "reference", type: "text" }, { name: "payment", type: "text" }, { name: "refund", type: "text" }, { name: "amount", type: "text" }],
+  },
 ];

@@ -3082,6 +3082,19 @@ CREATE INDEX IF NOT EXISTS addon_hook_delivery_attempts_received_at_idx
 CREATE INDEX IF NOT EXISTS addon_hook_delivery_attempts_site_id_idx
   ON phis.addon_hook_delivery_attempts (site_id);
 
+-- A subject is the reference Core hands an Add-on in place of a user id: one per person and Site, so a
+-- purchase one Add-on records and a right another one reads are about the same reference.
+CREATE TABLE IF NOT EXISTS phis.entitlement_subjects (
+  id SERIAL PRIMARY KEY,
+  site_id SMALLINT NOT NULL REFERENCES phis.sites(id) ON DELETE CASCADE,
+  user_id INT NOT NULL REFERENCES phis.user_accounts(id) ON DELETE CASCADE,
+  reference VARCHAR(40) NOT NULL,
+  created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+  CONSTRAINT entitlement_subjects_user_unique UNIQUE (site_id, user_id),
+  CONSTRAINT entitlement_subjects_reference_unique UNIQUE (reference),
+  CONSTRAINT entitlement_subjects_reference_check CHECK (reference ~ '^sub_[a-z0-9]{24}$')
+);
+
 -- What Core owes an Add-on, written in the transaction that caused it.
 --
 -- Telling an integration in the request that produced the change would tie a person's reply to a third
@@ -3229,9 +3242,19 @@ CREATE TABLE IF NOT EXISTS phis.payment_refunds (
   record JSONB NOT NULL,
   -- When Core first recorded the refund: what `listRefunds` orders by.
   created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+  -- A refund the merchant paid outside the Provider and recorded (`recordRefund`); NULL for every other.
+  recorded_paid_at TIMESTAMPTZ NULL,
+  recorded_note VARCHAR(500) NULL,
+  recorded_by_subject_id INT NULL REFERENCES phis.entitlement_subjects(id) ON DELETE SET NULL,
   UNIQUE (payment_id, remote_reference),
   CHECK ((record->'amount'->>'minor') ~ '^[1-9][0-9]{0,15}$'),
-  CHECK (record->>'status' IN ('pending','succeeded','failed','canceled'))
+  CHECK (record->>'status' IN ('pending','succeeded','failed','canceled')),
+  CONSTRAINT payment_refunds_recorded_check CHECK (
+    (recorded_paid_at IS NULL) = (recorded_note IS NULL)
+    AND (recorded_paid_at IS NOT NULL OR recorded_by_subject_id IS NULL)
+    AND (recorded_paid_at IS NULL OR
+      (remote_reference IS NULL AND operation_id IS NOT NULL AND record->>'status' = 'succeeded'))
+  )
 );
 
 CREATE TABLE IF NOT EXISTS phis.payment_notification_receipts (
@@ -3906,19 +3929,6 @@ CREATE TABLE IF NOT EXISTS phis.product_attributes (
 
 -- Entitlements: who holds which product, from when until when (SERVER_ADDONS.md, entitlements:v1).
 --
--- A subject is the reference Core hands an Add-on in place of a user id: one per person and Site, so a
--- purchase one Add-on records and a right another one reads are about the same reference.
-CREATE TABLE IF NOT EXISTS phis.entitlement_subjects (
-  id SERIAL PRIMARY KEY,
-  site_id SMALLINT NOT NULL REFERENCES phis.sites(id) ON DELETE CASCADE,
-  user_id INT NOT NULL REFERENCES phis.user_accounts(id) ON DELETE CASCADE,
-  reference VARCHAR(40) NOT NULL,
-  created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
-  CONSTRAINT entitlement_subjects_user_unique UNIQUE (site_id, user_id),
-  CONSTRAINT entitlement_subjects_reference_unique UNIQUE (reference),
-  CONSTRAINT entitlement_subjects_reference_check CHECK (reference ~ '^sub_[a-z0-9]{24}$')
-);
-
 -- One source's statement that a subject holds a product. `source` is the Add-on that wrote it, or
 -- '@phis/server' for an entry the operator wrote by hand; `reference` is the source's own name for it,
 -- which is what makes stating it twice harmless. `product` is a product id (`phis.products`) and no

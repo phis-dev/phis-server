@@ -422,6 +422,61 @@ describe("payments under stated tax", () => {
     expect((await taxes().listTransactions({ reversesId: payment.taxTransactionId! })).map(entry => entry.id)).toEqual([first.taxTransactionId]);
   });
 
+  it("reverses a recorded refund as any other: in proportion, by lines and as all", async () => {
+    const { api, payment, calculation } = await paid();
+    const ebook = calculation.lines.find(line => line.reference === "ebook")!;
+    const lineMinor = (BigInt(ebook.amountMinor) + BigInt(ebook.taxMinor)).toString();
+    const record = (minor: string, tax?: "all" | { reference: string; minor: string }[]) => api.recordRefund({ paymentId: payment.id, idempotencyKey: randomUUID(), minor,
+      paidAt: new Date().toISOString(), note: "Bank transfer", ...(tax ? { tax } : {}) });
+    const reversalOf = async (refundId: string) => (await taxes().getTransaction((await api.getRefund(refundId))!.taxTransactionId!))!;
+    const byLines = await record(lineMinor, [{ reference: "ebook", minor: lineMinor }]);
+    const inProportion = await record("1000");
+    // `all` only for everything still captured.
+    await expect(record("1000", "all")).rejects.toMatchObject({ code: "invalid_input" });
+    const rest = (BigInt(payment.capturedMinor) - BigInt(lineMinor) - BigInt(1000)).toString();
+    const all = await record(rest, "all");
+    expect((await tasks(payment.id)).filter(task => task.refund_id !== null).map(task => task.kind)).toEqual(["tax", "tax", "tax"]);
+    await collect();
+    await collect();
+
+    expect((await reversalOf(byLines.refund!.id)).total.minor).toBe(lineMinor);
+    expect((await reversalOf(inProportion.refund!.id)).total.minor).toBe("1000");
+    expect((await reversalOf(all.refund!.id)).total.minor).toBe(rest);
+    expect((await api.getRefund(byLines.refund!.id))!.additions).not.toBeNull();
+    expect((await api.get(payment.id))!.refundedMinor).toBe(payment.capturedMinor);
+  });
+
+  it("carries the failed refund's reversal over to a recorded one that makes it good", async () => {
+    const { api, payment } = await paid();
+    const made = await api.refund({ paymentId: payment.id, idempotencyKey: randomUUID(), minor: "1000", reason: "Return" });
+    await collect();
+    remote.states.get(payment.id)!.refunds = remote.states.get(payment.id)!.refunds.map(refund => ({ ...refund, status: "failed" as const }));
+    await api.refresh(payment.id);
+    const again = await api.recordRefund({ paymentId: payment.id, idempotencyKey: randomUUID(), minor: "1000", paidAt: new Date().toISOString(), note: "Cash",
+      replaces: made.refund!.id });
+    await collect();
+    const first = (await api.getRefund(made.refund!.id))!;
+    expect(await api.getRefund(again.refund!.id)).toMatchObject({ replacesId: first.id, taxTransactionId: first.taxTransactionId, additions: first.additions,
+      recorded: { note: "Cash" } });
+    expect((await taxes().listTransactions({ reversesId: payment.taxTransactionId! })).map(entry => entry.id)).toEqual([first.taxTransactionId]);
+  });
+
+  it("has no reversal for a refund at the Provider on top of a recorded one of everything", async () => {
+    const { api, payment } = await paid();
+    const recorded = await api.recordRefund({ paymentId: payment.id, idempotencyKey: randomUUID(), minor: payment.capturedMinor, paidAt: new Date().toISOString(), note: "Cash" });
+    await collect();
+    const state = remote.states.get(payment.id)!;
+    state.refunds = [...state.refunds, { operationId: null, minor: "1000", status: "succeeded", binding: { reference: `re_${randomUUID()}`, data: {} }, additions: null }];
+    await api.refresh(payment.id);
+    await collect();
+    const external = (await api.listRefunds(payment.id)).at(-1)!;
+    expect(external).toMatchObject({ recorded: null, taxTransactionId: null, additions: null });
+    expect((await tasks(payment.id)).find(task => task.refund_id === external.id)).toMatchObject({ kind: "tax", state: "failed", last_error: expect.any(String) });
+    expect((await taxes().listTransactions({ reversesId: payment.taxTransactionId! })).map(entry => entry.id))
+      .toEqual([(await api.getRefund(recorded.refund!.id))!.taxTransactionId]);
+    expect((await api.get(payment.id))!.refundedMinor).toBe(payment.capturedMinor);
+  });
+
   it("follows a chain of replacements to the reversal, past one that failed before it carried it", async () => {
     const { api, payment, calculation } = await paid();
     const ebook = calculation.lines.find(line => line.reference === "ebook")!;

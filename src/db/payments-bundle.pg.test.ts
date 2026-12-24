@@ -7,12 +7,14 @@ import {
 import { PhisPaymentEngine } from "@/lib/payments/engine";
 import { notifyPhisPaymentAccounting } from "@/lib/payments/notice";
 import { collectPhisPaymentRecords } from "@/lib/payments/records";
-import { buildPhisPaymentNotificationsCapability } from "@/lib/payments/runtime";
+import { buildPhisPaymentNotificationsCapability, buildPhisPaymentsCapability } from "@/lib/payments/runtime";
+import { logRuntimeEvent } from "@/lib/log";
+import type { PhisAddonManifestV1 } from "@phis/contracts/addon";
 import type { PhisPaymentAccountingNotice } from "@/lib/payments/types";
 import { listPhisPaymentRefunds, readPhisPaymentProfile, recordPhisPaymentProfileFeatures, setPhisPaymentProfileEnabled, writePhisPaymentProfile } from "./payments.mts";
 import { retryPhisPaymentRecordTasks } from "./payment-records.mts";
 import { settlePhisPaymentRefund } from "@/lib/payments/refund-settle";
-import { closePhiTestPool, createPhiTestSite, dropPhiTestSites, requirePhiTestDatabase, type PhiTestSite } from "../../test/pg/harness";
+import { closePhiTestPool, createPhiTestSite, createPhiTestUser, dropPhiTestSites, requirePhiTestDatabase, type PhiTestSite } from "../../test/pg/harness";
 import { StoringProvider } from "../../test/pg/payment-storing-provider";
 import { PHIS_NOTICE_CORE_PROVIDER_ID, listOpenPhisNoticesOfTopic } from "./thread-notices";
 import { TEST_CURRENCY_FEATURES } from "../../test/payment-features";
@@ -26,6 +28,7 @@ import { TEST_CURRENCY_FEATURES } from "../../test/payment-features";
 const providerBinding = vi.hoisted(() => ({ addonId: "@pgtest/bundle-provider", factory: null as null | (() => unknown) }));
 vi.mock("@/lib/addons/services.ts", () => ({ resolvePhisServiceProvider: async () => ({ addonId: providerBinding.addonId, factory: providerBinding.factory }) }));
 vi.mock("@/lib/addons/event-trigger.ts", () => ({ schedulePhisAddonEventDelivery: vi.fn() }));
+vi.mock("@/lib/log", async importOriginal => ({ ...(await importOriginal<typeof import("@/lib/log")>()), logRuntimeEvent: vi.fn() }));
 const CONSUMER = "@pgtest/bundle-consumer";
 const OBSERVER = "@pgtest/bundle-observer";
 const DAY = 86_400_000;
@@ -541,6 +544,265 @@ describe("the payments of the 0.18 contract bundle", () => {
       expect((await api.get(id))!.version).toBe(version + 1);
       await api.refund({ paymentId: id, idempotencyKey: randomUUID(), minor: "1000", reason: "Other" });
       await expect(settle(true, true)).rejects.toThrow("still to be made good");
+    });
+  });
+
+  describe("recorded refunds", () => {
+    // The payments here are created now; the start of today is never before them by day.
+    const PAID_AT = `${new Date().toISOString().slice(0, 10)}T00:00:00.000Z`;
+    const record = (paymentId: string, minor: string, extra: { replaces?: string; idempotencyKey?: string; note?: string; paidAt?: string } = {}) =>
+      ({ paymentId, idempotencyKey: randomUUID(), minor, paidAt: PAID_AT, note: "Bank transfer 7", ...extra });
+    const events = async (paymentId: string) => (await (await requirePhiTestDatabase()).query(
+      "SELECT 1 FROM phis.addon_event_outbox WHERE payment_id = $1 AND addon_id = $2 AND event = 'payment.changed'", [paymentId, CONSUMER])).rowCount;
+    const rows = async (paymentId: string) => listPhisPaymentRefunds(await requirePhiTestDatabase(), paymentId);
+    const fails = async (api: PhisPaymentEngine, paymentId: string) => {
+      remote.states.get(paymentId)!.refunds = remote.states.get(paymentId)!.refunds.map(entry => ({ ...entry, status: "failed" as const }));
+      await api.refresh(paymentId);
+    };
+    const dashboard = async (api: PhisPaymentEngine, paymentId: string, minor: string, status: "succeeded" | "pending" = "succeeded") => {
+      const state = remote.states.get(paymentId)!;
+      state.refunds = [...state.refunds, { operationId: null, minor, status, binding: { reference: `re_${randomUUID()}`, data: {} }, additions: null }];
+      await api.refresh(paymentId);
+    };
+
+    it("writes a succeeded refund at once, asks the Provider nothing and owes it no record", async () => {
+      remote.currency = { ...TEST_CURRENCY_FEATURES, settlementCurrencies: ["CHF"], flags: PhisPaymentCurrencyFeatureFlag.SettlementRecords };
+      const { api, id } = await paid();
+      const before = { tasks: await tasks(id), events: (await events(id))!, version: (await api.get(id))!.version };
+      const execute = vi.spyOn(remote, "execute"); const observe = vi.spyOn(remote, "observe"); const recover = vi.spyOn(remote, "recover");
+      const input = record(id, "3000", { paidAt: PAID_AT.replace("T00:00:00.000Z", "T01:00:00+01:00"), note: "  Bank transfer 7  " });
+      const made = await api.recordRefund(input);
+      expect(made).toMatchObject({ operation: { action: "refund", state: "succeeded", errorCode: null },
+        payment: { status: "captured", refundedMinor: "3000", version: before.version + 1 },
+        refund: { status: "succeeded", replacesId: null, idempotencyKey: input.idempotencyKey, additions: null, taxTransactionId: null,
+          recorded: { paidAt: PAID_AT, note: "Bank transfer 7", recordedBy: null } } });
+      expect(made.refund!.succeededAt).not.toBeNull();
+      expect(await api.getRefund(made.refund!.id)).toEqual(made.refund);
+      expect(await rows(id)).toMatchObject([{ binding: null, operationId: made.operation.id }]);
+      expect(execute).not.toHaveBeenCalled(); expect(observe).not.toHaveBeenCalled(); expect(recover).not.toHaveBeenCalled();
+      execute.mockRestore(); observe.mockRestore(); recover.mockRestore();
+      expect(await tasks(id)).toEqual(before.tasks);
+      expect(await events(id)).toBe(before.events + 1);
+
+      // The same key answers the same, and writes nothing.
+      expect((await api.recordRefund(input)).refund!.id).toBe(made.refund!.id);
+      expect(await events(id)).toBe(before.events + 1);
+      for (const other of [{ ...input, minor: "2000" }, { ...input, note: "Cash" }, { ...input, paidAt: PAID_AT.replace("T00:00", "T00:01") }]) {
+        await expect(api.recordRefund(other)).rejects.toMatchObject({ code: "idempotency_conflict" });
+      }
+      // One key is never both a recorded refund and one sent to the Provider.
+      await expect(api.refund({ paymentId: id, idempotencyKey: input.idempotencyKey, minor: "3000", reason: "Return" })).rejects.toMatchObject({ code: "idempotency_conflict" });
+      const sent = { paymentId: id, idempotencyKey: randomUUID(), minor: "1000", reason: "Return" };
+      await api.refund(sent);
+      await expect(api.recordRefund(record(id, "1000", { idempotencyKey: sent.idempotencyKey }))).rejects.toMatchObject({ code: "idempotency_conflict" });
+      // The Provider knows only its own; an observation keeps what was recorded.
+      await api.refresh(id);
+      expect(await api.get(id)).toMatchObject({ refundedMinor: "4000", status: "captured" });
+      expect(await rows(id)).toHaveLength(2);
+      expect(notices).toEqual([]);
+    });
+
+    it("stops at what is left of the capture, a pending refund at the Provider keeping its share", async () => {
+      const { api, id } = await paid();
+      await api.recordRefund(record(id, "4000"));
+      await dashboard(api, id, "3000", "pending");
+      await expect(api.recordRefund(record(id, "3001"))).rejects.toMatchObject({ code: "invalid_state" });
+      await api.recordRefund(record(id, "3000"));
+      expect((await api.get(id))!.refundedMinor).toBe("7000");
+      await expect(api.recordRefund(record(id, "1"))).rejects.toMatchObject({ code: "invalid_state" });
+    });
+
+    it("refuses what is no refund: an unknown payment, tax without stated, a zero amount, the future", async () => {
+      const { api, id } = await paid();
+      await expect(api.recordRefund(record(randomUUID(), "1000"))).rejects.toMatchObject({ code: "not_found" });
+      await expect(api.recordRefund({ ...record(id, "1000"), tax: "all" })).rejects.toMatchObject({ code: "invalid_input" });
+      await expect(api.recordRefund(record(id, "0"))).rejects.toMatchObject({ code: "invalid_input" });
+      await expect(api.recordRefund(record(id, "1000", { paidAt: new Date(Date.now() + HOUR).toISOString() }))).rejects.toMatchObject({ code: "invalid_input" });
+      await expect((await service(OBSERVER)).recordRefund(record(id, "1000"))).rejects.toMatchObject({ code: "not_found" });
+      expect(await rows(id)).toEqual([]);
+    });
+
+    it("asks neither the method's refund features nor an enabled profile", async () => {
+      const { api, id } = await paid();
+      const pool = await requirePhiTestDatabase();
+      await pool.query("UPDATE phis.payments SET method_features = jsonb_set(method_features, '{flags}', '0') WHERE id = $1", [id]);
+      await expect(api.refund({ paymentId: id, idempotencyKey: randomUUID(), minor: "1000", reason: "Return" })).rejects.toMatchObject({ code: "unsupported_operation" });
+      await setPhisPaymentProfileEnabled(pool, (await readPhisPaymentProfile(pool, site.id, "sandbox"))!, false);
+      try {
+        expect((await api.recordRefund(record(id, "1000"))).refund!.status).toBe("succeeded");
+      } finally {
+        await setPhisPaymentProfileEnabled(pool, (await readPhisPaymentProfile(pool, site.id, "sandbox"))!, true);
+      }
+    });
+
+    it("waits while a command of the payment is unresolved", async () => {
+      const { api, id } = await paid();
+      await (await requirePhiTestDatabase()).query(`UPDATE phis.payment_operations SET record = record || '{"state":"indeterminate"}' WHERE payment_id = $1`, [id]);
+      await expect(api.recordRefund(record(id, "1000"))).rejects.toMatchObject({ code: "reconciliation_required" });
+    });
+
+    it("makes a failed refund good, once and only by its amount", async () => {
+      const { api, id } = await paid();
+      const made = await api.refund({ paymentId: id, idempotencyKey: randomUUID(), minor: "3000", reason: "Return" });
+      const failed = made.refund!.id;
+      await expect(api.recordRefund(record(id, "3000", { replaces: failed }))).rejects.toMatchObject({ code: "invalid_state" });
+      await fails(api, id);
+      // Without `replaces` the same money would be reversed twice.
+      await expect(api.recordRefund(record(id, "3000"))).rejects.toMatchObject({ code: "invalid_state", message: expect.stringContaining(failed) });
+      await expect(api.recordRefund(record(id, "2000", { replaces: failed }))).rejects.toMatchObject({ code: "invalid_state" });
+      await expect(api.recordRefund({ ...record(id, "3000", { replaces: failed }), tax: "all" })).rejects.toMatchObject({ code: "invalid_input" });
+      const again = await api.recordRefund(record(id, "3000", { replaces: failed }));
+      expect(again.refund).toMatchObject({ status: "succeeded", replacesId: failed });
+      expect(again.payment.refundedMinor).toBe("3000");
+      await expect(api.recordRefund(record(id, "3000", { replaces: failed }))).rejects.toMatchObject({ code: "invalid_state" });
+      await api.refresh(id);
+      expect((await api.get(id))!.refundedMinor).toBe("3000");
+      expect(notices).toEqual([]);
+    });
+
+    it("keeps a refund at the Provider on top of a recorded one, caps the sum and tells Accounting once", async () => {
+      const { api, id } = await paid();
+      await api.recordRefund(record(id, "10000"));
+      // Pending first: nothing went back yet.
+      await dashboard(api, id, "2500", "pending");
+      expect((await api.get(id))!.refundedMinor).toBe("10000");
+      expect(notices).toEqual([]);
+      const state = remote.states.get(id)!;
+      state.refunds = state.refunds.map(entry => ({ ...entry, status: "succeeded" as const }));
+      await api.refresh(id);
+      await api.refresh(id);
+      expect(await api.get(id)).toMatchObject({ status: "captured", refundedMinor: "10000", flags: 0 });
+      const external = (await api.listRefunds(id)).find(refund => refund.recorded === null)!;
+      expect(external).toMatchObject({ status: "succeeded", replacesId: null, idempotencyKey: null });
+      expect(notices).toEqual([{ kind: "refund-exceeds", paymentId: id, reference: (await api.get(id))!.reference, refund: { id: external.id, amount: "CHF 25.00" } }]);
+      await expect(api.refund({ paymentId: id, idempotencyKey: randomUUID(), minor: "1", reason: "More" })).rejects.toMatchObject({ code: "invalid_state" });
+      await notifyPhisPaymentAccounting(site.id, notices[0]!);
+      const pool = await requirePhiTestDatabase();
+      expect((await pool.query("SELECT topic FROM phis.thread_notices WHERE site_id = $1 AND topic_key = $2", [site.id, external.id])).rows)
+        .toEqual([{ topic: "payment-refund-exceeds" }]);
+      expect((await listOpenPhisNoticesOfTopic(pool, PHIS_NOTICE_CORE_PROVIDER_ID, "payment-refund-exceeds")).filter(notice => notice.siteId === site.id)).toEqual([]);
+    });
+
+    it("refuses a day before the payment was created, by the Site's day", async () => {
+      const { api, id } = await paid();
+      const pool = await requirePhiTestDatabase();
+      await pool.query("UPDATE phis.sites SET time_zone = 'Europe/Zurich' WHERE id = $1", [site.id]);
+      try {
+        await pool.query("UPDATE phis.payments SET created_at = '2026-12-10T23:30:00Z' WHERE id = $1", [id]);
+        // Created on the 11th in Zurich: that day's start is taken, the day before is not.
+        await expect(api.recordRefund(record(id, "1000", { paidAt: "2026-12-10T22:59:59Z" }))).rejects.toMatchObject({ code: "invalid_input" });
+        await expect(api.recordRefund(record(id, "1000", { paidAt: "0000-01-01T00:00:00Z" }))).rejects.toMatchObject({ code: "invalid_input" });
+        await expect(api.recordRefund(record(id, "1000", { paidAt: "0001-01-01T00:00:00Z" }))).rejects.toMatchObject({ code: "invalid_input" });
+        expect((await api.recordRefund(record(id, "1000", { paidAt: "2026-12-10T23:00:00Z" }))).refund!.status).toBe("succeeded");
+      } finally {
+        await pool.query("UPDATE phis.sites SET time_zone = 'UTC' WHERE id = $1", [site.id]);
+      }
+    });
+
+    it("still refuses a Provider whose refunds, with one in flight it does not list, pass the capture", async () => {
+      const { api, id } = await paid();
+      const execute = vi.spyOn(remote, "execute").mockRejectedValueOnce(new Error("connection reset"));
+      const sent = await api.refund({ paymentId: id, idempotencyKey: randomUUID(), minor: "3000", reason: "Return" });
+      execute.mockRestore();
+      expect(sent.operation.state).toBe("indeterminate");
+      // Seven and a half thousand alone is within the capture, which the validation of the observation takes.
+      const recover = vi.spyOn(remote, "recover").mockResolvedValue({ outcome: "unknown" });
+      await expect(dashboard(api, id, "7500")).rejects.toMatchObject({ code: "provider_unavailable" });
+      recover.mockRestore();
+      expect((await api.get(id))!.refundedMinor).toBe("0");
+      expect(await rows(id)).toHaveLength(1);
+    });
+
+    it("lets a refund at the Provider on top of a recorded one fail, and frees what is left", async () => {
+      const { api, id } = await paid();
+      await api.recordRefund(record(id, "9000"));
+      await dashboard(api, id, "2500");
+      expect((await api.get(id))!.refundedMinor).toBe("10000");
+      expect(notices).toMatchObject([{ kind: "refund-exceeds" }]);
+      await fails(api, id);
+      expect((await api.get(id))!.refundedMinor).toBe("9000");
+      // The failed 25 can never be made good beside 90 of 100.
+      const external = (await api.listRefunds(id)).find(refund => refund.recorded === null)!;
+      await expect(api.recordRefund(record(id, "2500", { replaces: external.id }))).rejects.toMatchObject({ code: "invalid_state" });
+      await api.refund({ paymentId: id, idempotencyKey: randomUUID(), minor: "400", reason: "Rest" });
+      await api.recordRefund(record(id, "600"));
+      expect((await api.get(id))!.refundedMinor).toBe("10000");
+    });
+
+    it("keeps an open failed refund that still fits blocking beside a recorded one", async () => {
+      const { api, id } = await paid();
+      await api.recordRefund(record(id, "5000"));
+      await dashboard(api, id, "2500");
+      await fails(api, id);
+      await expect(api.recordRefund(record(id, "1000"))).rejects.toMatchObject({ code: "invalid_state" });
+      await expect(api.refund({ paymentId: id, idempotencyKey: randomUUID(), minor: "1000", reason: "Other" })).rejects.toMatchObject({ code: "invalid_state" });
+    });
+
+    it("says nothing of a pending refund on top of a recorded one that then fails", async () => {
+      const { api, id } = await paid();
+      await api.recordRefund(record(id, "9000"));
+      await dashboard(api, id, "2500", "pending");
+      expect((await api.get(id))!.refundedMinor).toBe("9000");
+      await fails(api, id);
+      expect((await api.get(id))!.refundedMinor).toBe("9000");
+      expect(notices).toEqual([]);
+      // It never succeeded: nothing is open.
+      await api.recordRefund(record(id, "1000"));
+    });
+
+    it("takes a dashboard refund after a recorded one that made a failed one good as one of its own", async () => {
+      const { api, id } = await paid();
+      const made = await api.refund({ paymentId: id, idempotencyKey: randomUUID(), minor: "3000", reason: "Return" });
+      await fails(api, id);
+      await api.recordRefund(record(id, "3000", { replaces: made.refund!.id }));
+      await dashboard(api, id, "3000");
+      const external = (await api.listRefunds(id)).at(-1)!;
+      expect(external).toMatchObject({ replacesId: null, recorded: null });
+      expect((await api.get(id))!.refundedMinor).toBe("6000");
+      expect(notices).toEqual([]);
+    });
+
+    it("settles by hand a failed refund that was recorded before Core heard of the failure", async () => {
+      const { api, id } = await paid();
+      const made = await api.refund({ paymentId: id, idempotencyKey: randomUUID(), minor: "3000", reason: "Return" });
+      const recorded = await api.recordRefund(record(id, "3000"));
+      await fails(api, id);
+      await expect(api.refund({ paymentId: id, idempotencyKey: randomUUID(), minor: "1000", reason: "Other" })).rejects.toMatchObject({ code: "invalid_state" });
+      const pool = await requirePhiTestDatabase();
+      const settle = () => settlePhisPaymentRefund(pool, { siteId: site.id, paymentId: id, failedId: made.refund!.id, byIds: [recorded.refund!.id], apply: true, acceptDifference: false });
+      expect(await settle()).toMatchObject({ applied: true, amountsDiffer: false, byHand: [] });
+      expect(await api.getRefund(recorded.refund!.id)).toMatchObject({ replacesId: made.refund!.id, recorded: { note: "Bank transfer 7" } });
+      await expect(settle()).rejects.toThrow("still to be made good");
+      await api.refund({ paymentId: id, idempotencyKey: randomUUID(), minor: "1000", reason: "Other" });
+    });
+
+    it("names the acting person, logs who recorded it, hides both from an observer and forgets a person who is gone", async () => {
+      const { api, id } = await paid();
+      const pool = await requirePhiTestDatabase();
+      const userId = await createPhiTestUser(site);
+      const manifest = { addonId: CONSUMER, jobs: [], eventHandlers: [] } as unknown as PhisAddonManifestV1;
+      const capability = buildPhisPaymentsCapability({ scope: { siteId: site.id, siteKey: site.key, consumerAddonId: CONSUMER }, manifest,
+        authority: { kind: "request", operator: true, actorUserId: userId }, signal: new AbortController().signal });
+      vi.mocked(logRuntimeEvent).mockClear();
+      const input = record(id, "3000");
+      const made = await capability.recordRefund(input);
+      await capability.recordRefund(input);
+      const recordedBy = made.refund!.recorded!.recordedBy;
+      expect(recordedBy).toBe((await pool.query<{ reference: string }>("SELECT reference FROM phis.entitlement_subjects WHERE site_id = $1 AND user_id = $2", [site.id, userId])).rows[0]!.reference);
+      const logged = vi.mocked(logRuntimeEvent).mock.calls.filter(call => call[1] === "payment.refund.recorded");
+      expect(logged).toEqual([["info", "payment.refund.recorded", expect.objectContaining({ pluginKey: CONSUMER, meta: { paymentId: id, refundId: made.refund!.id,
+        replacesId: null, currency: "CHF", minor: "3000", paidAt: PAID_AT, actor: userId } })]]);
+      expect(JSON.stringify(logged)).not.toContain("Bank transfer");
+
+      const observer = await service(OBSERVER);
+      const hidden = { paidAt: PAID_AT, note: null, recordedBy: null };
+      expect(await observer.getRefund(made.refund!.id)).toMatchObject({ idempotencyKey: null, recorded: hidden });
+      expect(await observer.listRefunds(id)).toMatchObject([{ idempotencyKey: null, recorded: hidden }]);
+      expect(await api.listRefunds(id)).toMatchObject([{ recorded: { note: "Bank transfer 7", recordedBy } }]);
+
+      // As the deletion of the account does (`account-deletion.mts`).
+      await pool.query("DELETE FROM phis.entitlement_subjects WHERE site_id = $1 AND user_id = $2", [site.id, userId]);
+      expect((await api.getRefund(made.refund!.id))!.recorded).toEqual({ paidAt: PAID_AT, note: "Bank transfer 7", recordedBy: null });
     });
   });
 

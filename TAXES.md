@@ -239,7 +239,7 @@ this engine (`src/lib/payments/tax.ts`):
   expiry; a tax service's profile only calculations of its current revision. The payment's `taxTransactionId`
   is written in the transaction that writes the sale, beside whoever holds the payment, with `payment.changed`.
 - **Reversed for a refund**, once it succeeded and the sale is recorded: `reversePayment` (keys
-  `phis:refund:<id>:<attempt>`) by the lines the refund named, `all`, or the refund's money spread over what is
+  `phis:refund:<id>:<attempt>`), a recorded one (`recordRefund`, PAYMENTS.md section 5) included, by the lines the refund named, `all`, or the refund's money spread over what is
   left of the lines (`phisTaxProportionalReversal`, largest remainder; everything left is `all`). The refund
   gets the reversal's id and its tax as `additions`. A consumer's own `reverse` of the same sale (a credit note
   without money back) counts against what is left as any reversal does.

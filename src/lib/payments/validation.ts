@@ -15,7 +15,7 @@ import type { PhisAddonManifestV1 } from "@phis/contracts/addon";
 import {
   PHIS_PAYMENT_MAX_ADDITIONS, PHIS_PAYMENT_MAX_CHECKOUT_EXPIRY_SECONDS, PHIS_PAYMENT_MAX_DISCOUNTS, PHIS_PAYMENT_MAX_LINE_ITEMS,
   PHIS_PAYMENT_MAX_LINE_QUANTITY, PHIS_PAYMENT_MAX_PROVIDER_TAX_CODES, PHIS_PAYMENT_MAX_REFUNDS, PHIS_PAYMENT_MAX_TAX_IDS,
-  PHIS_PAYMENT_REVERSE_CHARGE_DISCOUNT, PHIS_PAYMENT_TAX_CATEGORIES, PHIS_PAYMENT_TEXT_LENGTH,
+  PHIS_PAYMENT_REFUND_NOTE_LENGTH, PHIS_PAYMENT_REVERSE_CHARGE_DISCOUNT, PHIS_PAYMENT_TAX_CATEGORIES, PHIS_PAYMENT_TEXT_LENGTH,
 } from "../constants/payments.ts";
 import { isPhiEmailAddress } from "../helpers/normalize.ts";
 import { isPhisProductId } from "../addons/product-draft.ts";
@@ -39,6 +39,26 @@ export function requirePhisPaymentMinor(value: unknown, positive = false): asser
   if (typeof value !== "string" || !(positive ? /^[1-9][0-9]{0,15}$/ : /^(0|[1-9][0-9]{0,15})$/).test(value)) {
     throw new PhisPaymentError("invalid_input");
   }
+}
+
+/**
+ * What `recordRefund` states of the money paid back outside the Provider: `paidAt`, an ISO instant with a zone
+ * that is not in the future, as Core stores it, and `note`, trimmed, 1 to 500 characters.
+ */
+export function validatePhisPaymentRecordedRefund(paidAt: unknown, note: unknown, now = Date.now()): { paidAt: string; note: string } {
+  const invalid = (message: string) => new PhisPaymentError("invalid_input", message);
+  if (typeof paidAt !== "string" || paidAt.length > 40 || !ISO_INSTANT.test(paidAt) || !Number.isFinite(Date.parse(paidAt))
+    // PostgreSQL has no year before 1, also not where an offset moves the instant there.
+    || new Date(paidAt).getUTCFullYear() < 1
+    // `Date.parse` rolls a day no month has over into the next one.
+    || new Date(`${paidAt.slice(0, 10)}T00:00:00Z`).toISOString().slice(0, 10) !== paidAt.slice(0, 10)) throw invalid("paidAt is an ISO instant with a zone.");
+  if (Date.parse(paidAt) > now) throw invalid("paidAt lies in the future.");
+  const text = typeof note === "string" ? note.trim() : "";
+  // A NUL or half a surrogate pair cannot be stored.
+  if (text.length < 1 || text.length > PHIS_PAYMENT_REFUND_NOTE_LENGTH || /[\u0000\p{Surrogate}]/u.test(text)) {
+    throw invalid(`note is a text of 1 to ${PHIS_PAYMENT_REFUND_NOTE_LENGTH} characters.`);
+  }
+  return { paidAt: new Date(paidAt).toISOString(), note: text };
 }
 
 /** A currency a payment accepts (`PHIS_PAYMENT_CURRENCY_EXPONENTS`), as the uppercase code it is stored under. */

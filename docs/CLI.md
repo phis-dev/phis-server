@@ -2465,8 +2465,11 @@ Provider's dashboard with another amount, in parts, or while two failed refunds 
 cannot tell what it made good: the failed refund stays open (PhiS refuses further plain refunds of the payment) and
 Accounting gets the notice `payment-refund-unmatched`. `phis payment refund settle` says it
 ([PAYMENTS.md](../PAYMENTS.md#5-operations-idempotency-and-recovery)). `--by` names succeeded refunds of the same
-payment made at the Provider that replace nothing yet. Without `--apply` nothing changes. `--accept-difference` is
+payment, made at the Provider or recorded as paid outside it, that replace nothing yet. Without `--apply` nothing changes. `--accept-difference` is
 needed where the amounts differ. What Core cannot correct in the books is printed (`byHand`) and is booked by hand.
+Where the money went by bank transfer or cash instead and is not recorded yet, the consumer records it
+(`recordRefund` with `replaces`; in the Shop, "Record a refund paid outside" on the order). Where it was recorded
+before the failure was known, `settle --by` names that recorded refund.
 With `--json`: `{ ok, action: "payment.refund.settle", site, paymentId, reference, consumerAddonId, currency,
 taxHandling, failed: { id, minor, succeededAt, reversal: { id, tax, total } | null }, by: [ the same per refund ],
 differenceMinor, amountsDiffer, byHand: [ text ], applied }`. Who ran it is logged (`payment.refund.settled`,

@@ -128,7 +128,12 @@ export type PhisPaymentAccountingNotice =
    * A refund made at the Provider while failed refunds' tax reversals stood, which Core could not match to one
    * of them: `refund` is the new one, `failed` the ones it may have made good. Amounts are written out.
    */
-  | { kind: "refund-unmatched"; paymentId: string; reference: string; refund: { id: string; amount: string }; failed: { id: string; amount: string }[] };
+  | { kind: "refund-unmatched"; paymentId: string; reference: string; refund: { id: string; amount: string }; failed: { id: string; amount: string }[] }
+  /**
+   * A refund made at the Provider on top of one recorded as paid outside it: together they are more than the
+   * payment captured. `refund` is the Provider's, its amount written out.
+   */
+  | { kind: "refund-exceeds"; paymentId: string; reference: string; refund: { id: string; amount: string } };
 
 export type PhisPaymentReceipt = {
   profileKey: string;

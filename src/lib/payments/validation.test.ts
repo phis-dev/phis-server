@@ -2,7 +2,7 @@ import { describe, expect, it, vi } from "vitest";
 import type { PhisAddonManifestV1 } from "@phis/contracts/addon";
 import { buildPhisPaymentProviderContext } from "./provider.ts";
 import { normalizePhisPaymentTotals, phisPaymentMethodSupports, phisPaymentPricingSelector, phisPaymentReachTakes, phisPaymentReturnUrl, validatePhisPaymentCustomerDetails,
-  validatePhisPaymentCustomerEmail, validatePhisPaymentAppearance, validatePhisPaymentMoney, validatePhisPaymentPricing, validatePhisPaymentExpiresAt, validatePhisPaymentProfileDraft, validatePhisPaymentProviderProbe, validatePhisPaymentObservation } from "./validation.ts";
+  validatePhisPaymentCustomerEmail, validatePhisPaymentAppearance, validatePhisPaymentMoney, validatePhisPaymentPricing, validatePhisPaymentExpiresAt, validatePhisPaymentRecordedRefund, validatePhisPaymentProfileDraft, validatePhisPaymentProviderProbe, validatePhisPaymentObservation } from "./validation.ts";
 import type { PhisPaymentProfile } from "./types.ts";
 import { TEST_ALL_METHOD_FLAGS, TEST_CURRENCY_FEATURES, TEST_OPEN_REACH } from "../../../test/payment-features.ts";
 
@@ -302,6 +302,28 @@ describe("Payment authority inputs", () => {
       [draft.observers, { ...payout, requiredCoreCapabilities: [] }],
     ] as const) {
       expect(() => validatePhisPaymentProfileDraft({ ...draft, observers }, "demo", provider, { [payout.addonId]: manifest as PhisAddonManifestV1 })).toThrow();
+    }
+  });
+});
+
+describe("what a recorded refund states", () => {
+  const now = Date.parse("2026-12-24T12:00:00Z");
+  const read = (paidAt: unknown, note: unknown = "Bank transfer") => validatePhisPaymentRecordedRefund(paidAt, note, now);
+
+  it("takes an instant that is not in the future, as UTC", () => {
+    expect(read("2026-12-24T13:00:00+01:00")).toEqual({ paidAt: "2026-12-24T12:00:00.000Z", note: "Bank transfer" });
+    for (const paidAt of ["2026-12-24T12:00:00.001Z", "2026-12-25T00:00:00Z", "2026-12-24", "2026-12-24T11:00:00", "2026-02-30T00:00:00Z", "2026-12-32T00:00:00Z",
+      "0000-01-01T00:00:00Z", "0001-01-01T00:00:00+01:00",
+      "yesterday", "", 0, null, undefined, new Date(now)]) {
+      expect(() => read(paidAt), String(paidAt)).toThrow(expect.objectContaining({ code: "invalid_input" }));
+    }
+  });
+
+  it("takes a note of 1 to 500 characters, trimmed", () => {
+    expect(read("2026-12-01T00:00:00Z", "  E-banking\nRef 7  ").note).toBe("E-banking\nRef 7");
+    expect(read("2026-12-01T00:00:00Z", ` ${"x".repeat(500)} `).note).toHaveLength(500);
+    for (const note of ["", "   ", "x".repeat(501), "a\u0000b", "a\ud800b", 7, null, undefined, ["x"]]) {
+      expect(() => validatePhisPaymentRecordedRefund("2026-12-01T00:00:00Z", note, now), JSON.stringify(note)).toThrow(expect.objectContaining({ code: "invalid_input" }));
     }
   });
 });

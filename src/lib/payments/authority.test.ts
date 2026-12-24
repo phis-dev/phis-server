@@ -7,6 +7,7 @@ vi.mock("../addons/event-trigger.ts", () => ({ schedulePhisAddonEventDelivery: v
 const dependencies = vi.hoisted(() => ({ profile: null as unknown, payment: null as unknown, granted: vi.fn(async () => [] as unknown[]),
   role: false, admin: false, billing: false, transaction: vi.fn(async () => { throw new Error("authorized-reservation-boundary"); }) }));
 vi.mock("../db", () => ({ getPool: () => ({}) }));
+vi.mock("../../db/entitlements.mts", () => ({ ensureEntitlementSubject: async () => "sub_000000000000000000000000" }));
 vi.mock("../../db/payments.mts", () => ({ listPhisPaymentProfilesGrantedTo: (...args: unknown[]) => dependencies.granted(...args as []), readPhisPayment: async () => dependencies.payment, readPhisPaymentProfile: async () => dependencies.profile,
   readPhisPaymentOperation: async () => ({ record: { id: "operation-1", paymentId: "payment-1" } }), readPhisPaymentRefund: async () => ({ record: { id: "refund-1", paymentId: "payment-1" }, consumerAddonId: (dependencies.payment as { consumerAddonId: string }).consumerAddonId }),
   readPhisPaymentStoredMethod: async () => ({ record: { id: "method-1", profileKey: "sandbox" } }) }));
@@ -20,7 +21,8 @@ vi.mock("../addons/levels-capability.ts", () => ({ phisOwnLadderOf: () => undefi
   levelClaims: dependencies.role ? [{ ladder: "@test/shop", level: 7, duties: 0 }] : [],
 }) }));
 
-describe("Core-bound Payment merchant authority", () => {
+// Recording a refund paid outside the Provider is judged by the very table `refund` is.
+describe.each(["refund", "recordRefund"] as const)("Core-bound Payment merchant authority: %s", method => {
   const manifest = { addonId: "@test/shop", jobs: [{ id: "settle" }], eventHandlers: [{ event: "payment.changed" }] } as unknown as PhisAddonManifestV1;
   beforeEach(() => {
     dependencies.admin = false; dependencies.role = false; dependencies.transaction.mockClear();
@@ -33,7 +35,9 @@ describe("Core-bound Payment merchant authority", () => {
     return buildPhisPaymentsCapability({ scope: { siteId: 1, siteKey: "demo", consumerAddonId: manifest.addonId }, manifest, authority, signal: new AbortController().signal });
   }
   async function tryRefund(authority: PhisPaymentAuthority) {
-    return capability(authority).refund({ paymentId: "payment-1", idempotencyKey: "refund-1", minor: "500", reason: "Return" });
+    const input = { paymentId: "payment-1", idempotencyKey: "refund-1", minor: "500" };
+    return method === "refund" ? capability(authority).refund({ ...input, reason: "Return" })
+      : capability(authority).recordRefund({ ...input, paidAt: "2026-10-05T00:00:00Z", note: "Bank transfer" });
   }
   it.each([
     { kind: "request", operator: false, actorUserId: null },

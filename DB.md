@@ -3344,6 +3344,11 @@ the capture, a refund (also a refund that failed and came back), a dispute.
   without `idempotencyKey`, which is read from the refund's operation).
 - `created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()` (0.18): when Core first recorded the refund; `listRefunds`
   orders by it.
+- `recorded_paid_at TIMESTAMPTZ NULL`, `recorded_note VARCHAR(500) NULL`,
+  `recorded_by_subject_id INT NULL REFERENCES phis.entitlement_subjects ON DELETE SET NULL` (0.18): a refund the
+  merchant paid outside the Provider and recorded (`recordRefund`), NULL for every other; written once. The check
+  `payment_refunds_recorded_check` holds the day and the note together, a person only beside them, and such a
+  row to an operation, no `remote_reference` and the status `succeeded`.
 - Unique `(payment_id, remote_reference)` preserves one identity for each remote refund.
 - Amount is positive and bounded; status is `pending`, `succeeded`, `failed` or `canceled`. `succeeded`
   may become `failed`; the record's `succeededAt` keeps that it had succeeded, `replacesId` names the failed

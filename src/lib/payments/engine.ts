@@ -10,6 +10,7 @@ import type {
   PhisPaymentSubscriptionCreateInput, PhisPaymentSubscriptionPeriod, PhisPaymentSubscriptionResult, PhisPaymentSubscriptionTerms, PhisPaymentsCapabilityV1,
   PhisPayment, PhisPaymentAddition, PhisPaymentRefund,
 } from "@phis/contracts/payments";
+import type { PhisEntitlementSubject } from "@phis/contracts/entitlements";
 import { PHIS_PAYMENT_RECOVERY_ABSENCE_SECONDS } from "@phis/contracts/payments";
 import {
   PhisPaymentCurrencyFeatureFlag, PhisPaymentDocumentFeatureFlag, PhisPaymentFeatureFlag, PhisPaymentFlag, PhisPaymentSubscriptionFlag,
@@ -29,7 +30,7 @@ import {
 import {
   claimPhisPayment, claimPhisPaymentProfileRefresh, recordPhisPaymentProfileFeatures, rememberPhisPaymentNotification, settlePhisPaymentNotification, findPhisPaymentIdempotency, insertPhisPayment, insertPhisPaymentOperation,
   listPhisPaymentOperations, listPhisPaymentProfilesGrantedTo, listPhisPaymentRefunds, listPhisPayments, readPhisPayment, readPhisPaymentOperation, readPhisPaymentProfile,
-  readPhisPaymentRefund, writePhisPayment, writePhisPaymentOperation, writePhisPaymentRefund, finishPhisPaymentReceipt,
+  isPhisPaymentPaidBackBeforeIt, readPhisPaymentRefund, writePhisPayment, writePhisPaymentOperation, writePhisPaymentRefund, finishPhisPaymentReceipt,
   findPhisPaymentStoredMethodSetup, insertPhisPaymentStoredMethod, listPhisPaymentStoredMethods, readPhisPaymentStoredMethod,
   revokeSupersededPhisPaymentStoredMethods, writePhisPaymentStoredMethod, writePhisPaymentStoredMethodSetupCheckout,
 } from "../../db/payments.mts";
@@ -44,7 +45,7 @@ import {
 } from "../constants/payments.ts";
 import { choosePhisPaymentCollection, phisPaymentMethodCollects, probePhisPaymentProfileCurrency, readPhisPaymentProfileFeatures } from "./profile-features.ts";
 import { PhisPaymentError, validPhisPaymentProviderUiPlan, copyPhisPaymentAdditions, normalizePhisPaymentTotals, phisPaymentMethodSupports, phisPaymentPricingSelector, phisPaymentReachTakes,
-  phisPaymentReturnUrl, phisPaymentTotalsWithStated, requirePhisPaymentCurrency, requirePhisPaymentMinor, requirePhisPaymentReference, validatePhisPaymentCustomerEmail, validatePhisPaymentAppearance,
+  phisPaymentReturnUrl, phisPaymentTotalsWithStated, requirePhisPaymentCurrency, requirePhisPaymentMinor, validatePhisPaymentRecordedRefund, requirePhisPaymentReference, validatePhisPaymentCustomerEmail, validatePhisPaymentAppearance,
   validatePhisPaymentExpiresAt, validatePhisPaymentMoney, validatePhisPaymentObservation, validatePhisPaymentPricing, validatePhisPaymentPricingSelector,
   validatePhisPaymentProviderProbe, validatePhisPaymentProviderStoredMethod } from "./validation.ts";
 import {
@@ -71,6 +72,69 @@ type MutationAction = Exclude<Action, "create" | "charge">;
 const grantedFor = (action: Action): PhisPaymentGrantedOperation => action === "charge" ? "read" : action;
 type MutationInput = { paymentId: string; idempotencyKey: string; minor?: string; reason?: string; tax?: "all" | readonly { reference: string; minor: string }[] | null;
   replaces?: string | null };
+type RefundInput = { paymentId: string; idempotencyKey: string; minor: string; tax?: "all" | readonly { reference: string; minor: string }[] | null; replaces?: string | null };
+
+/** A refund's `replaces`, read: the failed refund it makes good, or `null`. */
+function readReplaces(input: Pick<MutationInput, "replaces" | "tax">): string | null {
+  const replaces = input.replaces ?? null;
+  if (replaces === null) return null;
+  requirePhisPaymentReference(replaces);
+  // The first refund's reversal stands: there is nothing to say about tax a second time.
+  if (input.tax !== undefined && input.tax !== null) throw new PhisPaymentError("invalid_input", "A refund that replaces another states no tax.");
+  return replaces;
+}
+
+/**
+ * How a refund's tax is reversed, asked only under `stated` and refused under every other handling. Core
+ * reverses once the refund succeeded (the `tax` record task), by what the request kept.
+ */
+function readRefundTax(tax: MutationInput["tax"], pricing: PhisPaymentPricing, minor: string): PhisPaymentRefundTax {
+  if (tax !== undefined && tax !== null && pricing.tax !== "stated") throw new PhisPaymentError("invalid_input");
+  return pricing.tax === "stated" ? validatePhisPaymentRefundTax(tax, pricing, minor) : null;
+}
+
+/**
+ * The rules of a refund's amount, the same for one Core asks the Provider for and one recorded as paid outside
+ * it; read under the payment's row lock. `partial`: less than everything left of the capture may be refunded.
+ */
+function requirePhisRefundable(payment: PhisStoredPayment, refunds: readonly PhisStoredPaymentRefund[],
+  input: { minor: string; replaces: string | null; tax: PhisPaymentRefundTax; partial: boolean }) {
+  const { minor, replaces } = input;
+  const reserved = sumPhisRefunds(refunds, ["pending", "succeeded"]);
+  if (replaces !== null) {
+    // Only a refund that had succeeded and then failed, of the same amount, and only once per claim.
+    const failed = refunds.find(r => r.record.id === replaces);
+    if (!failed || failed.record.status !== "failed" || failed.record.succeededAt === null || failed.record.amount.minor !== minor
+      || [...phisPaymentRefundChains(refunds).values()].some(chain => chain.some(r => r.id === replaces) && isPhisRefundClaimLive(chain))) throw new PhisPaymentError("invalid_state");
+  } else {
+    // A plain refund would return, and document, the same money again.
+    let open = openPhisFailedRefunds(refunds);
+    // Beside a recorded refund, one made at the Provider on top of it may fail when its amount no longer fits
+    // into the capture: nothing can make it good, so it holds back nothing. Without a recorded refund every
+    // open one does.
+    if (refunds.some(r => r.record.recorded !== null)) {
+      open = open.filter(r => reserved + BigInt(r.amount.minor) <= BigInt(payment.record.capturedMinor));
+    }
+    if (open.length > 0) throw new PhisPaymentError("invalid_state",
+      `A failed refund of this payment is not made good: refund with replaces (${open.map(r => `${r.id}, ${r.amount.minor}`).join("; ")}).`);
+  }
+  if (!input.partial && BigInt(minor) !== BigInt(payment.record.capturedMinor) - reserved) throw new PhisPaymentError("unsupported_operation");
+  if (payment.record.status !== "captured" || reserved + BigInt(minor) > BigInt(payment.record.capturedMinor)) throw new PhisPaymentError("invalid_state");
+  // `all` reverses what is left of the sale, so only a refund of everything still captured may say it.
+  if (input.tax === "all" && BigInt(minor) !== BigInt(payment.record.capturedMinor) - reserved) throw new PhisPaymentError("invalid_input");
+}
+
+function sumPhisRefunds(refunds: readonly PhisStoredPaymentRefund[], statuses: readonly PhisPaymentRefund["status"][]): bigint {
+  return refunds.filter(r => statuses.includes(r.record.status)).reduce((sum, r) => sum + BigInt(r.record.amount.minor), BigInt(0));
+}
+
+/** What an observer reads of a refund: no key, and of a recorded one neither the note nor the person. */
+function observedRefund(refund: PhisPaymentRefund): PhisPaymentRefund {
+  return { ...refund, idempotencyKey: null, recorded: refund.recorded && { ...refund.recorded, note: null, recordedBy: null } };
+}
+
+const writtenAmount = (refund: PhisStoredPaymentRefund) => `${refund.record.amount.currency} ${formatPhisTaxMinor(refund.record.amount.minor, refund.record.amount.currency)}`;
+
 /** The period of a subscription a payment settles; Core's own knowledge, never a consumer's argument. */
 /** `changeId`: the payment is the one of a change's `due`, linked to it in the payment's own transaction. */
 /** `at`: when the schedule makes the charge, which the retries after it are counted from. */
@@ -173,6 +237,13 @@ type Options = {
    * without an acting user. Injected for the reason `providerFailed` is.
    */
   billingStaff?: () => Promise<boolean>;
+  /**
+   * The acting person's entitlement subject, made where they never needed one: what `recordRefund` names as
+   * `recordedBy`. Absent or `null` without an acting person.
+   */
+  actingSubject?: () => Promise<PhisEntitlementSubject | null>;
+  /** Told of a refund `recordRefund` recorded, once, after it was committed; a repeated request tells nothing. */
+  refundRecorded?: (refund: PhisPaymentRefund) => void;
   /**
    * How a tax service of `taxes:v1` is reached, for the tax Core calculates itself under `stated` (a
    * subscription's period, a change's due). Injected for the reason `resolveProvider` is; absent, a tax
@@ -360,16 +431,19 @@ export class PhisPaymentEngine implements PhisPaymentsCapabilityV1 {
     const refund = await readPhisPaymentRefund(this.pool, id, { siteId: this.scope.siteId, consumerAddonId: null });
     if (!refund) return null;
     if (refund.consumerAddonId === this.scope.consumerAddonId && await this.persisted(refund.record.paymentId, "read")) return refund.record;
-    return await this.observed(refund.record.paymentId) ? { ...refund.record, idempotencyKey: null } : null;
+    return await this.observed(refund.record.paymentId) ? observedRefund(refund.record) : null;
   }
 
-  /** Every refund of one payment, oldest first: the consumer's own, or one this Add-on observes (without the keys). */
+  /**
+   * Every refund of one payment, oldest first: the consumer's own, or one this Add-on observes (without the keys,
+   * and without the note and the person of a recorded one).
+   */
   async listRefunds(paymentId: string): Promise<readonly PhisPaymentRefund[]> {
     requirePhisPaymentReference(paymentId);
     const own = !!await this.persisted(paymentId, "read");
     if (!own && !await this.observed(paymentId)) return [];
     const refunds = await listPhisPaymentRefunds(this.pool, paymentId);
-    return refunds.slice(0, PHIS_PAYMENT_MAX_REFUNDS).map(refund => own ? refund.record : { ...refund.record, idempotencyKey: null });
+    return refunds.slice(0, PHIS_PAYMENT_MAX_REFUNDS).map(refund => own ? refund.record : observedRefund(refund.record));
   }
 
   /**
@@ -2291,6 +2365,65 @@ export class PhisPaymentEngine implements PhisPaymentsCapabilityV1 {
   }
 
   /**
+   * A refund the merchant paid outside the Provider (PAYMENTS.md section 5, recorded refunds): the rules of
+   * `refund` without the method's features, written `succeeded` in one transaction. The Provider is never asked,
+   * so no lease is claimed: the row is written under its lock, beside whoever holds the payment.
+   */
+  async recordRefund(input: RefundInput & { paidAt: string; note: string }): Promise<PhisPaymentCommandResult> {
+    if (!input || typeof input !== "object") throw new PhisPaymentError("invalid_input");
+    input = structuredClone(input);
+    requirePhisPaymentReference(input.paymentId); requirePhisPaymentReference(input.idempotencyKey);
+    requirePhisPaymentMinor(input.minor, true);
+    const { paidAt, note } = validatePhisPaymentRecordedRefund(input.paidAt, input.note);
+    const replaces = readReplaces(input);
+    const found = await this.persisted(input.paymentId, "refund");
+    if (!found) throw new PhisPaymentError("not_found");
+    const pricing = found.payment.record.pricing;
+    const refundTax = readRefundTax(input.tax, pricing, input.minor);
+    const request = { paymentId: input.paymentId, minor: input.minor, paidAt, note, ...(pricing.tax === "stated" ? { tax: refundTax } : {}), ...(replaces !== null ? { replaces } : {}) };
+    // Before the transaction: it is a statement of its own on the pool.
+    const recordedBy = await this.options.actingSubject?.() ?? null;
+    const result = await withPoolTransaction(this.pool, async db => {
+      // The action is `refund`'s, so one key is never both a recorded refund and one sent to the Provider.
+      const previous = await findPhisPaymentIdempotency(db, this.scope, "refund", input.idempotencyKey);
+      if (previous) { if (!isDeepStrictEqual(previous.request, request)) throw new PhisPaymentError("idempotency_conflict"); return { previous }; }
+      await this.checkProfileRevision(db, found.profile, "refund");
+      const payment = (await readPhisPayment(db, this.scope.siteId, input.paymentId, this.scope.consumerAddonId, true))!;
+      const operations = await listPhisPaymentOperations(db, input.paymentId);
+      if (has(payment.record.flags, PhisPaymentFlag.ReconciliationRequired) || operations.some(o => ["reserved", "indeterminate"].includes(o.record.state))) throw new PhisPaymentError("reconciliation_required");
+      if (!payment.binding) throw new PhisPaymentError("invalid_state");
+      if (await isPhisPaymentPaidBackBeforeIt(db, this.scope.siteId, input.paymentId, paidAt)) {
+        throw new PhisPaymentError("invalid_input", "paidAt lies before the payment was created.");
+      }
+      const refunds = await listPhisPaymentRefunds(db, input.paymentId);
+      requirePhisRefundable(payment, refunds, { minor: input.minor, replaces, tax: refundTax, partial: true });
+      const operationId = randomUUID();
+      // Written ended: only an operation that is unresolved, or newly reserved, is ever sent or recovered.
+      const operation: PhisNewPaymentOperation = { record: { id: operationId, paymentId: input.paymentId, action: "refund", state: "succeeded", errorCode: null }, request,
+        command: { action: "refund", operationId, paymentId: input.paymentId, providerIdempotencyKey: operationId, binding: payment.binding, minor: input.minor, reason: "" } };
+      await insertPhisPaymentOperation(db, this.scope, input.idempotencyKey, operation);
+      const refund: PhisStoredPaymentRefund = {
+        record: { id: randomUUID(), paymentId: input.paymentId, amount: { currency: payment.record.amount.currency, minor: input.minor }, additions: null, status: "succeeded",
+          taxTransactionId: null, succeededAt: new Date().toISOString(), replacesId: replaces, idempotencyKey: input.idempotencyKey,
+          recorded: { paidAt, note, recordedBy } },
+        binding: null, operationId,
+      };
+      await writePhisPaymentRefund(db, refund);
+      const refunded = sumPhisRefunds([...refunds, refund], ["succeeded"]);
+      const captured = BigInt(payment.record.capturedMinor);
+      payment.record.refundedMinor = (refunded > captured ? captured : refunded).toString();
+      payment.record.version += 1;
+      await writePhisPayment(db, payment, { operationId, refundId: refund.record.id }, { keepLease: true });
+      // Nothing is documented or settled by the Provider; under `stated` the reversal is Core's, as for every refund.
+      await enqueuePhisPaymentRecordTasks(db, payment, [refund.record.id], { documents: false, settlements: false, tax: pricing.tax === "stated" });
+      return { recorded: await this.result(db, payment, operationId) };
+    });
+    if (result.previous) return this.resume(result.previous.record.id);
+    this.options.refundRecorded?.(result.recorded!.refund!);
+    return result.recorded!;
+  }
+
+  /**
    * `core`: Core's own act on a payment it made for a subscription (a change's checkout it ends), under no
    * consumer's merchant policy; every rule of the payment itself still holds.
    */
@@ -2299,19 +2432,11 @@ export class PhisPaymentEngine implements PhisPaymentsCapabilityV1 {
     requirePhisPaymentReference(input.paymentId); requirePhisPaymentReference(input.idempotencyKey);
     if (action === "capture" || action === "refund") requirePhisPaymentMinor(input.minor, true);
     if (action === "refund" && (typeof input.reason !== "string" || input.reason.length > 500)) throw new PhisPaymentError("invalid_input");
-    const replaces = action === "refund" ? input.replaces ?? null : null;
-    if (replaces !== null) {
-      requirePhisPaymentReference(replaces);
-      // The first refund's reversal stands: there is nothing to say about tax a second time.
-      if (input.tax !== undefined && input.tax !== null) throw new PhisPaymentError("invalid_input", "A refund that replaces another states no tax.");
-    }
+    const replaces = action === "refund" ? readReplaces(input) : null;
     const found = core ? await this.persisted(input.paymentId, "read") : await this.persisted(input.paymentId, action);
     if (!found) throw new PhisPaymentError("not_found");
-    // How a refund's tax is reversed is asked only under `stated`, and refused under every other handling. Core
-    // reverses once the refund succeeded (the `tax` record task), by what the request kept.
     const pricing = found.payment.record.pricing;
-    if (action === "refund" && input.tax !== undefined && input.tax !== null && pricing.tax !== "stated") throw new PhisPaymentError("invalid_input");
-    const refundTax: PhisPaymentRefundTax = action === "refund" && pricing.tax === "stated" ? validatePhisPaymentRefundTax(input.tax, pricing, input.minor!) : null;
+    const refundTax: PhisPaymentRefundTax = action === "refund" ? readRefundTax(input.tax, pricing, input.minor!) : null;
     const request = { paymentId: input.paymentId, ...(action === "capture" || action === "refund" ? { minor: input.minor } : {}), ...(action === "refund" ? { reason: input.reason } : {}),
       ...(action === "refund" && pricing.tax === "stated" ? { tax: refundTax } : {}), ...(replaces !== null ? { replaces } : {}) };
     const result = await withPoolTransaction(this.pool, async db => {
@@ -2333,22 +2458,7 @@ export class PhisPaymentEngine implements PhisPaymentsCapabilityV1 {
       if (action === "cancel" && !["awaiting_customer", "authorized"].includes(payment.record.status)) throw new PhisPaymentError("invalid_state");
       const refunds = await listPhisPaymentRefunds(db, input.paymentId);
       if (action === "refund") {
-        if (replaces !== null) {
-          // Only a refund that had succeeded and then failed, of the same amount, and only once per claim.
-          const failed = refunds.find(r => r.record.id === replaces);
-          if (!failed || failed.record.status !== "failed" || failed.record.succeededAt === null || failed.record.amount.minor !== minor
-            || [...phisPaymentRefundChains(refunds).values()].some(chain => chain.some(r => r.id === replaces) && isPhisRefundClaimLive(chain))) throw new PhisPaymentError("invalid_state");
-        } else {
-          // A plain refund would return, and document, the same money again.
-          const open = openPhisFailedRefunds(refunds);
-          if (open.length > 0) throw new PhisPaymentError("invalid_state",
-            `A failed refund of this payment is not made good: refund with replaces (${open.map(r => `${r.id}, ${r.amount.minor}`).join("; ")}).`);
-        }
-        const reserved = refunds.filter(r => ["pending", "succeeded"].includes(r.record.status)).reduce((sum, r) => sum + BigInt(r.record.amount.minor), BigInt(0));
-        if (!has(features, PhisPaymentFeatureFlag.PartialRefund) && BigInt(minor!) !== BigInt(payment.record.capturedMinor) - reserved) throw new PhisPaymentError("unsupported_operation");
-        if (payment.record.status !== "captured" || reserved + BigInt(minor!) > BigInt(payment.record.capturedMinor)) throw new PhisPaymentError("invalid_state");
-        // `all` reverses what is left of the sale, so only a refund of everything still captured may say it.
-        if (refundTax === "all" && BigInt(minor!) !== BigInt(payment.record.capturedMinor) - reserved) throw new PhisPaymentError("invalid_input");
+        requirePhisRefundable(payment, refunds, { minor: minor!, replaces, tax: refundTax, partial: has(features, PhisPaymentFeatureFlag.PartialRefund) });
       }
       const operationId = randomUUID();
       const common = { operationId, paymentId: input.paymentId, providerIdempotencyKey: operationId, binding: payment.binding };
@@ -2358,7 +2468,7 @@ export class PhisPaymentEngine implements PhisPaymentsCapabilityV1 {
       await insertPhisPaymentOperation(db, this.scope, input.idempotencyKey, operation);
       const refund: PhisStoredPaymentRefund | null = action === "refund" ? {
         record: { id: randomUUID(), paymentId: input.paymentId, amount: { currency: payment.record.amount.currency, minor: minor! }, additions: null, status: "pending",
-          taxTransactionId: null, succeededAt: null, replacesId: replaces, idempotencyKey: input.idempotencyKey },
+          taxTransactionId: null, succeededAt: null, replacesId: replaces, idempotencyKey: input.idempotencyKey, recorded: null },
         binding: null, operationId,
       } : null;
       if (refund) await writePhisPaymentRefund(db, refund);
@@ -2523,6 +2633,8 @@ export class PhisPaymentEngine implements PhisPaymentsCapabilityV1 {
       const disputeBefore = payment.dispute;
       // Refunds made at the Provider that may or may not make a failed one good.
       const unmatched: { refund: PhisStoredPaymentRefund; open: string[] }[] = [];
+      // Refunds made at the Provider that brought the succeeded ones above what was captured.
+      const exceeding: PhisStoredPaymentRefund[] = [];
       let observedDispute = false;
       if (result.outcome === "applied" || result.outcome === "pending") {
         const requestedKind = operations.some(o => o.command.action === "create" && o.command.checkoutKind === "provider-ui") ? "provider-ui" as const : "redirect" as const;
@@ -2530,7 +2642,7 @@ export class PhisPaymentEngine implements PhisPaymentsCapabilityV1 {
         validatePhisPaymentObservation(payment, profile, result.observation, statedTaxes, { requestedKind, activeModuleIds });
         // A charge has nobody to wait for: a Provider that needs the customer says so by rejecting it.
         if (payment.record.initiator !== "customer" && result.observation.status === "awaiting_customer") throw new PhisPaymentError("provider_unavailable");
-        changedRefundId = this.applyObservation(payment, result.observation, operations, refunds, statedTaxes, unmatched);
+        changedRefundId = this.applyObservation(payment, result.observation, operations, refunds, statedTaxes, unmatched, exceeding);
         observedDispute = !!result.observation.dispute;
         if (operation && operation.record.action !== "refund") {
           const confirmed = operation.record.action === "create" || operation.record.action === "charge" || operation.record.action === "complete"
@@ -2586,10 +2698,13 @@ export class PhisPaymentEngine implements PhisPaymentsCapabilityV1 {
         await reopenPhisPaymentRecordTask(db, payment.record.id, null, "settlements");
       }
       for (const { refund, open } of unmatched) {
-        const amount = (entry: PhisStoredPaymentRefund) => `${entry.record.amount.currency} ${formatPhisTaxMinor(entry.record.amount.minor, entry.record.amount.currency)}`;
         this.note(db, { kind: "refund-unmatched", paymentId: payment.record.id, reference: payment.record.reference,
-          refund: { id: refund.record.id, amount: amount(refund) },
-          failed: refunds.filter(r => open.includes(r.record.id)).map(r => ({ id: r.record.id, amount: amount(r) })) });
+          refund: { id: refund.record.id, amount: writtenAmount(refund) },
+          failed: refunds.filter(r => open.includes(r.record.id)).map(r => ({ id: r.record.id, amount: writtenAmount(r) })) });
+      }
+      for (const refund of exceeding) {
+        this.note(db, { kind: "refund-exceeds", paymentId: payment.record.id, reference: payment.record.reference,
+          refund: { id: refund.record.id, amount: writtenAmount(refund) } });
       }
       if (captured || refunded.length > 0) {
         await enqueuePhisPaymentRecordTasks(db, payment, [...(captured ? [null] : []), ...refunded.map(r => r.record.id)], {
@@ -2616,9 +2731,10 @@ export class PhisPaymentEngine implements PhisPaymentsCapabilityV1 {
   }
 
   private applyObservation(payment: PhisStoredPayment, observation: PhisPaymentProviderObservation, operations: PhisStoredPaymentOperation[], refunds: PhisStoredPaymentRefund[],
-    statedTaxes: PhisPaymentAddition[] | null, unmatched: { refund: PhisStoredPaymentRefund; open: string[] }[]) {
+    statedTaxes: PhisPaymentAddition[] | null, unmatched: { refund: PhisStoredPaymentRefund; open: string[] }[], exceeding: PhisStoredPaymentRefund[]) {
     let changedRefundId: string | null = null;
     const external: PhisStoredPaymentRefund[] = [];
+    const newlySucceeded: PhisStoredPaymentRefund[] = [];
     for (const remote of observation.refunds) {
       const operation = remote.operationId ? operations.find(o => o.record.id === remote.operationId && o.record.action === "refund") : null;
       if (remote.operationId && !operation) throw new PhisPaymentError("provider_unavailable");
@@ -2629,9 +2745,10 @@ export class PhisPaymentEngine implements PhisPaymentsCapabilityV1 {
       if (refund && (refund.record.amount.minor !== remote.minor || (refund.binding && !isDeepStrictEqual(refund.binding, remote.binding))
         // A succeeded refund may come back (`failed`), and nothing else.
         || (refund.record.status === "succeeded" && remote.status !== "succeeded" && remote.status !== "failed"))) throw new PhisPaymentError("provider_unavailable");
+      const succeededBefore = refund?.record.status === "succeeded";
       if (!refund) {
         refund = { record: { id: randomUUID(), paymentId: payment.record.id, amount: { currency: payment.record.amount.currency, minor: remote.minor }, additions: null, status: remote.status,
-          taxTransactionId: null, succeededAt: null, replacesId: null, idempotencyKey: null },
+          taxTransactionId: null, succeededAt: null, replacesId: null, idempotencyKey: null, recorded: null },
           operationId: remote.operationId, binding: { reference: remote.binding.reference, data: { ...remote.binding.data } } };
         refunds.push(refund); changedRefundId = refund.record.id;
         if (remote.operationId === null && (remote.status === "pending" || remote.status === "succeeded")) external.push(refund);
@@ -2645,6 +2762,7 @@ export class PhisPaymentEngine implements PhisPaymentsCapabilityV1 {
       }
       refund.binding = { reference: remote.binding.reference, data: { ...remote.binding.data } }; refund.record.status = remote.status;
       if (remote.status === "succeeded" && refund.record.succeededAt === null) refund.record.succeededAt = new Date().toISOString();
+      if (remote.status === "succeeded" && !succeededBefore) newlySucceeded.push(refund);
       if (operation) {
         operation.record.state = remote.status === "pending" ? "pending" : remote.status === "succeeded" ? "succeeded" : "failed";
         operation.record.errorCode = ["failed", "canceled"].includes(remote.status) ? "provider_rejected" : null;
@@ -2661,9 +2779,13 @@ export class PhisPaymentEngine implements PhisPaymentsCapabilityV1 {
     }
     // A complete PSP snapshot cannot make a previously observed remote refund disappear.
     if (refunds.some(r => r.binding && !observation.refunds.some(remote => remote.binding.reference === r.binding!.reference))) throw new PhisPaymentError("provider_unavailable");
-    const reserved = refunds.filter(r => ["pending", "succeeded"].includes(r.record.status)).reduce((sum, r) => sum + BigInt(r.record.amount.minor), BigInt(0));
-    if (reserved > BigInt(observation.capturedMinor)) throw new PhisPaymentError("provider_unavailable");
-    const refundedMinor = refunds.filter(r => r.record.status === "succeeded").reduce((sum, r) => sum + BigInt(r.record.amount.minor), BigInt(0)).toString();
+    // Only what the Provider knows is held against what it captured: a recorded refund was paid beside it, and
+    // a refund at the Provider on top of one is a fact to keep, not an inconsistency.
+    const captured = BigInt(observation.capturedMinor);
+    if (sumPhisRefunds(refunds.filter(r => r.record.recorded === null), ["pending", "succeeded"]) > captured) throw new PhisPaymentError("provider_unavailable");
+    const refunded = sumPhisRefunds(refunds, ["succeeded"]);
+    if (refunded > captured) exceeding.push(...newlySucceeded);
+    const refundedMinor = (refunded > captured ? captured : refunded).toString();
     payment.binding = { reference: observation.binding.reference, data: { ...observation.binding.data } };
     // The dispute in one word, read anew with every observation. A Provider that states none any more has closed
     // an open one without loss; how a closed one ended is kept.
