@@ -2,7 +2,7 @@ import { describe, expect, it } from "vitest";
 
 import { createPhiDraftCmsInstanceId, createPhiPresetCmsInstanceId } from "@phis/contracts/cms";
 
-import { computePhisModulePackagesFingerprint, readPhisSiteTransferParts, stringifyPhisSiteTransfer } from "./format";
+import { computePhisModulePackagesFingerprint, readPhisSiteTransferParts, stringifyPhisSiteTransfer } from "@phis/contracts/site-transfer";
 import {
   collectPhisTransferReferences,
   collectPhisTreeDraftInstanceIds,
@@ -69,7 +69,7 @@ describe("site transfer format", () => {
   it("sorts keys at every depth and fingerprints a package set regardless of order", () => {
     expect(stringifyPhisSiteTransfer({ b: 1, a: { d: [{ z: 1, y: 2 }], c: 3 } }))
       .toBe('{\n  "a": {\n    "c": 3,\n    "d": [\n      {\n        "y": 2,\n        "z": 1\n      }\n    ]\n  },\n  "b": 1\n}\n');
-    expect(computePhisModulePackagesFingerprint([{ name: "a", spec: "1" }, { name: "b", spec: "2" }]))
-      .toBe(computePhisModulePackagesFingerprint([{ name: "b", spec: "2" }, { name: "a", spec: "1" }]));
+    expect(computePhisModulePackagesFingerprint([{ name: "a", version: "1" }, { name: "b", version: "2" }]))
+      .toBe(computePhisModulePackagesFingerprint([{ name: "b", version: "2" }, { name: "a", version: "1" }]));
   });
 });

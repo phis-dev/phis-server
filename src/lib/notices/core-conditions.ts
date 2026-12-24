@@ -9,6 +9,7 @@ import {
 import { PHIS_NOTICE_KEY_PATTERN } from "@phis/contracts/notices";
 
 import { readPhiAddonEventBacklog, type PhiAddonEventBacklog } from "@/db/addon-events";
+import { readLimitedSiteMediaUseWithDb } from "@/db/media-space-quota.mts";
 import { readPhiGivenUpMailCounts } from "@/db/notifications";
 import { PHIS_NOTICE_CORE_PROVIDER_ID, listOpenPhisNoticesOfTopic, type PhisStoredNotice } from "@/db/thread-notices";
 import { getPhisAddonInstalledManifest } from "@/lib/addons/installed";
@@ -21,7 +22,7 @@ import { raisePhiCoreNotice, resolvePhiCoreNotice } from "./raise";
 
 /*
  * Core's notices about conditions its own jobs see across Sites (`core-topics.ts`): event deliveries that
- * stopped, mails given up, dunning that could not remind. Each is judged by a job that already runs -- one
+ * stopped, mails given up, dunning that could not remind, a Site's media library close to its limit. Each is judged by a job that already runs -- one
  * grouped query over the condition and one over the topic's open notices, never a query per request -- and
  * only what changed is written: a raise where a cause appeared or its values moved, a resolve where it
  * cleared. A repeat with the same values is not written, so a condition that holds for hours costs no
@@ -247,6 +248,73 @@ export async function settlePhiNotificationsUndeliverableNotices() {
       message: "The notices of undeliverable mails could not be judged.",
       error: normalizeLogThrowable(error),
       meta: { topic: PHI_NOTIFICATIONS_UNDELIVERABLE_NOTICE },
+    });
+    return { raised: 0, resolved: 0 };
+  }
+}
+
+/* ------------------------------------------------------------------------------------------------ */
+/* media-site-limit-near                                                                             */
+/* ------------------------------------------------------------------------------------------------ */
+
+export const PHI_MEDIA_SITE_LIMIT_NOTICE = "media-site-limit-near";
+/** The percentage of the limit in use that opens the notice; open, it follows the figure down to the second. */
+export const PHI_MEDIA_SITE_LIMIT_RAISE_PERCENT = 90;
+export const PHI_MEDIA_SITE_LIMIT_RESOLVE_PERCENT = 85;
+
+/** A byte figure as a person reads it, in binary units. */
+function formatPhiByteCount(bytes: number) {
+  const units = ["B", "KiB", "MiB", "GiB", "TiB"];
+  let value = bytes;
+  let unit = 0;
+  while (value >= 1024 && unit < units.length - 1) {
+    value /= 1024;
+    unit += 1;
+  }
+  return `${unit === 0 ? value : Number(value.toFixed(1))} ${units[unit]}`;
+}
+
+/**
+ * The decisions for `media-site-limit-near`, pure: the Sites with a limit and what they have stored. A limit
+ * of 0 takes nothing and counts as full. An open notice of a Site without a limit any more is resolved.
+ */
+export function judgePhiMediaSiteLimit(input: {
+  sites: readonly { siteId: number; quotaBytes: number; usedBytes: number }[];
+  open: Iterable<PhisStoredNotice>;
+}): PhiCoreNoticeCellDecision[] {
+  const open = new Set([...input.open].map((notice) => notice.siteId));
+  const decisions: PhiCoreNoticeCellDecision[] = [];
+  const limited = new Set<number>();
+  for (const { siteId, quotaBytes, usedBytes } of input.sites) {
+    limited.add(siteId);
+    const percent = quotaBytes === 0 ? 100 : Math.floor((usedBytes / quotaBytes) * 100);
+    const threshold = open.has(siteId) ? PHI_MEDIA_SITE_LIMIT_RESOLVE_PERCENT : PHI_MEDIA_SITE_LIMIT_RAISE_PERCENT;
+    if (percent >= threshold) {
+      decisions.push({ siteId, key: null, raise: { percent: String(percent), limit: formatPhiByteCount(quotaBytes) } });
+    } else if (open.has(siteId)) {
+      decisions.push({ siteId, key: null, resolve: {} });
+    }
+  }
+  for (const siteId of open) {
+    if (!limited.has(siteId)) decisions.push({ siteId, key: null, resolve: {} });
+  }
+  return decisions;
+}
+
+/** After `upload-sessions.prune`: raises or resolves `media-site-limit-near` where that changed. Never throws. */
+export async function settlePhiMediaSiteLimitNotices() {
+  try {
+    const [sites, open] = await Promise.all([
+      readLimitedSiteMediaUseWithDb(getPool()), readOpenPhiCoreNoticeCells(PHI_MEDIA_SITE_LIMIT_NOTICE),
+    ]);
+    return await applyPhiCoreNoticeDecisions(
+      PHI_MEDIA_SITE_LIMIT_NOTICE, open, judgePhiMediaSiteLimit({ sites, open: open.values() }),
+    );
+  } catch (error) {
+    logRuntimeEvent("error", "notice.core_failed", {
+      message: "The notices of Sites close to their media limit could not be judged.",
+      error: normalizeLogThrowable(error),
+      meta: { topic: PHI_MEDIA_SITE_LIMIT_NOTICE },
     });
     return { raised: 0, resolved: 0 };
   }

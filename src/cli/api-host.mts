@@ -1,7 +1,8 @@
 import type { Pool } from "pg";
 
 import { renderApacheAcmeChallenge, renderApacheHttpsRedirect, renderApacheSslLines } from "../lib/proxy-tls-blocks.ts";
-import { obtainPhiCertificate, readPhiStagePorts } from "./proxy.mts";
+import { PHIS_PROXY_CLEARED_HEADERS, PHIS_PUBLIC_PROXY_HEADER } from "../lib/proxy-cleared-headers.ts";
+import { formatPhiStageOrigin, obtainPhiCertificate, readPhiStageListen } from "./proxy.mts";
 import { NGINX_ACME_WEBROOT, optional, readUpstream, requireSite, writeNginx, type FlagMap } from "./cdn.mts";
 
 /*
@@ -16,7 +17,7 @@ const PHIS_API_HOST_PATTERN = /^(?=.{1,253}$)([a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?
 
 /** The loopback origin of the Core on this host, which is what the translation mirror's doors are served by. */
 export function readDefaultCoreOrigin(root: string) {
-  return `http://127.0.0.1:${readPhiStagePorts(root)[0]}`;
+  return formatPhiStageOrigin(readPhiStageListen(root));
 }
 
 function readApiHost(flags: FlagMap) {
@@ -27,7 +28,7 @@ function readApiHost(flags: FlagMap) {
 }
 
 /** The headers the Site's doors never pass on (as the nginx file sets them empty); the mirror's doors keep `x-phis-token`. */
-const API_STRIPPED_HEADERS = ["Authorization", "x-phis-site-key", "x-phis-token", "x-phis-internal-token", "x-phis-actions-key", "x-phis-user"];
+const API_STRIPPED_HEADERS = ["Authorization", "x-phis-site-key", "x-phis-token", "x-phis-internal-token", "x-phis-actions-key", "x-phis-user", ...PHIS_PROXY_CLEARED_HEADERS];
 
 /** The server blocks of an API host: an allowlist of paths to the Site and to the Core, a 404 for the rest. */
 export function renderPhisApiNginxConfig(input: { site: string; host: string; upstream: string; core: string; tls: boolean }) {
@@ -45,7 +46,11 @@ export function renderPhisApiNginxConfig(input: { site: string; host: string; up
   ];
   // The mirror's own credential: a mirror client sends the published read token in x-phis-token, and Core's
   // /api/v1 guard reads it from there, so the two mirror doors pass it (as the cdn host's doors did).
-  const mirrorStripped = stripped.filter((line) => !line.includes("x-phis-token"));
+  // These two reach Core itself, so they are marked as its public name: no Site key is taken there.
+  const mirrorStripped = [
+    ...stripped.filter((line) => !line.includes("x-phis-token")),
+    `        proxy_set_header ${PHIS_PUBLIC_PROXY_HEADER} 1;`,
+  ];
   const location = (match: string, upstream: string, timeouts: string, strip = stripped) => [
     `    location ${match} {`,
     `        proxy_pass ${upstream};`,
@@ -126,6 +131,8 @@ export function renderPhisApiApacheConfig(input: { site: string; host: string; u
   RequestHeader set X-Real-IP "%{REMOTE_ADDR}s"
   RequestHeader set X-Forwarded-Proto "${input.tls ? "https" : "http"}"
   # mod_proxy_http adds X-Forwarded-For and X-Forwarded-Host itself.
+  # It also drops every header a client names in \`Connection:\`, after RequestHeader has set it.
+  RequestHeader unset Connection
 
   ProxyPass /.well-known/acme-challenge/ !
   ProxyPass /api/hooks/ ${input.upstream}/api/hooks/ connectiontimeout=5 timeout=60
@@ -142,6 +149,8 @@ ${unset(API_STRIPPED_HEADERS)}
   # The mirror's own credential: a mirror client sends the published read token in x-phis-token.
   <LocationMatch "^/api/v1/(tr|locales)$">
 ${unset(API_STRIPPED_HEADERS.filter((header) => header !== "x-phis-token"))}
+    # Core itself answers these: marked as its public name, where no Site key is taken.
+    RequestHeader set ${PHIS_PUBLIC_PROXY_HEADER} "1"
   </LocationMatch>
 
   # Everything else is not published here.

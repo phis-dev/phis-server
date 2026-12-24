@@ -12,7 +12,7 @@ The examples use:
 | server address | `http://127.0.0.1:5301` (the Debian package's port; use yours) |
 | Site key | `acme` |
 | Site source path | `/srv/phis/sites/acme` |
-| Site instance path | `/srv/phis/instances/acme` |
+| Site instance path | `/srv/phis/sites/acme/current` |
 
 Run `phis` with `--root /srv/phis/stages/prod`, or export `PHIS_ROOT=/srv/phis/stages/prod` once; the
 examples below assume the variable is exported.
@@ -27,9 +27,8 @@ sudo phis install                  # asks: in the browser, or completely here
 ```
 
 `phis install --mode full` creates the database on the local PostgreSQL as `postgres` (or through
-`--admin-uri`), creates the media root `/srv/phis/media` and the Site roots `/srv/phis/sites` and
-`/srv/phis/instances` for the `phis` account (what `media.local.rootDir`, `sites.sourcePathRoot` and
-`sites.instancePathRoot` name), asks for the sender (`--email-from`, written to `email.from`), applies the
+`--admin-uri`), creates the media root `/srv/phis/media` and the Site root `/srv/phis/sites` for the `phis`
+account (what `media.local.rootDir` and `sites.sourcePathRoot` name), asks for the sender (`--email-from`, written to `email.from`), applies the
 schema, creates the first operator (a password left empty is generated and shown
 once), optionally a first Site with its administrator, and with `--domain <host>` writes and enables the
 proxy file when Apache or nginx is installed. It leaves the setup closed, starts `phis@prod.service` and
@@ -39,7 +38,7 @@ unattended. HTTPS is a separate, deliberate step once DNS points at the host:
 `phis proxy tls --domain <host> --email <you>` ([section 8](#the-servers-own-web-server)). A proxy that
 step put on HTTPS stays on HTTPS when `phis install` runs again for the same domain and web server.
 
-`phis install --mode browser` does only what the browser cannot -- the keys, the same three directories,
+`phis install --mode browser` does only what the browser cannot -- the keys, the same two directories,
 the database with `--local-db` or `--admin-uri` and the sender with `--email-from` -- opens the setup window, starts the service and prints the SSH tunnel to
 reach `/setup` ([the setup pages](#alternative-the-setup-pages)).
 
@@ -73,9 +72,12 @@ The sections below are the same installation step by step, and what a host witho
   package tarball: the server and the `phis` CLI run on Node alone. **pnpm** is needed only to build the
   server from source (the release builds with pnpm 11; `@phis/server` names pnpm in `devEngines`, so npm
   refuses to run the repository's own scripts).
-- **A package manager for each Site**, which `phis init` and `phis update` run in the Site's directory:
-  **npm** by default for a new Site, or yarn, bun or pnpm if the Site uses one; see
-  [Package manager](./CLI.md#package-manager).
+- **`phis-site` on every Site host** (npm package `@phis/site-cli`, `npm install -g @phis/site-cli`): it
+  creates, builds and runs the Sites (step 6). `phis` and the Debian package do none of that.
+- **A package manager for each Site**, which `phis-site` runs in the Site's directory: **npm** by default for
+  a new Site, or yarn, bun or pnpm if the Site uses one (`--package-manager`, else the Site's
+  `packageManager` field or lockfile).
+- **`polkitd`** on a Site host, so the Site's account may restart its units and start its build.
 - **PostgreSQL** with the `pg_trgm` extension available (Debian: part of the `postgresql`
   package). `pg_trgm` is a trusted extension, so a role with `CREATE` on the database can install it.
 - A **reverse proxy** (nginx or Apache) for TLS and public host names.
@@ -208,15 +210,14 @@ install -d -o phis -g phis /srv/phis/stages/prod/config
 | `config/phis-config.json` | Copy from `phis-server/config/phis-config.json` and adjust. On Debian it is a symbolic link to the packaged `/usr/share/phis/phis-config.json`, which an upgrade replaces: put a change in `phis-runtime.json`, whose values override it, or replace the link with a copy of your own, which the package then leaves alone. |
 | `config/phis-runtime.json` | Create; start from `phis-server/config/phis-runtime.example.json` (Debian: `/usr/share/doc/phis/examples/`). Contains secrets: mode `0600`, owned by the service account. |
 | `config/phis-addons.json` | Optional; `phis addon install` creates it. |
-| `config/phis-modules.json` | Optional; `phis module add` creates it. |
 
 In `phis-config.json`, check at least:
 
 | Key | Why |
 | --- | --- |
 | `translation.supportedLocales`, `translation.sourceLocale` | `phis site add` accepts only supported locales. |
-| `sites.sourcePathRoot`, `sites.instancePathRoot`, `sites.basePort` | Default Site source path, instance path and port (`basePort + site id`). |
-| `sites.staticPoolPathRoot`, `sites.staticPoolReleases` | Where each Site's static pool lies (`<root>/<key>`; unset: `<source path>/static-pool`) and how many of the newest releases it keeps beside the running ones (1 to 50, default 3). The web server sends `/_next/static/` from there ([CLI.md](./CLI.md#phis-site-static-synclist)). |
+| `sites.sourcePathRoot`, `sites.basePort` | Default Site source path and port (`basePort + site id`). A release runs from the link `current` in the source directory. |
+| `sites.staticPoolPathRoot`, `sites.staticPoolReleases` | Where each Site's static pool lies (`<root>/<key>`; unset: `<source path>/static-pool`) and how many of the newest releases it keeps beside the running ones (1 to 50, default 3). The web server sends `/_next/static/` from there (`phis-site static`). |
 | `media.local.rootDir` | Where the Local Storage Profile writes media; default `/srv/phis/media`. |
 | `email.from`, `email.fromName`, `email.smtp.targets` | Outbound mail. `email.from` has no default, and nothing can be mailed until it is set; `phis setup status` warns. `phis email test --to <you>` (or "Send test email" under Infrastructure in the operator console) sends one message by exactly that path and prints each target's outcome. |
 | `email.smtp.auth.user`, `email.smtp.auth.password` | Login to the SMTP relay, for an installation without a local mail server. Both or neither (`phis config validate` refuses one alone). |
@@ -242,15 +243,14 @@ the send fails when the relay does not offer it; `"secure": true` (port 465) enc
 `phis-runtime.json` (readable by its owner alone) and is not shown by the operator console. Check it with
 `phis email test --to <you>`.
 
-The defaults of the three directories are this layout: `/srv/phis/media`, `/srv/phis/sites` and
-`/srv/phis/instances`, shared by every stage of a host. An installation set up with the earlier defaults
+The defaults of the two directories are this layout: `/srv/phis/media` and `/srv/phis/sites`, shared by every stage of a host. An installation set up with the earlier defaults
 (`/var/phis/media`, `/opt/phis/sources`, `/var/www/phis/sites`) names its paths in `phis-runtime.json`.
-`phis install`, `phis site add` and `phis init` create a missing one for the owner of `config/` (mode
-`0750` for media, `0755` for the Site roots); without them, as root:
+`phis install` and `phis site add` create a missing one for the owner of `config/` (mode
+`0750` for media, `0755` for the Site root); without them, as root:
 
 ```sh
 install -d -o phis -g phis -m 0750 /srv/phis/media
-install -d -o phis -g phis -m 0755 /srv/phis/sites /srv/phis/instances
+install -d -o phis -g phis -m 0755 /srv/phis/sites
 ```
 
 In `phis-runtime.json`, set the values the server needs. `phis db bootstrap` writes the two connection
@@ -291,7 +291,7 @@ phis config validate
 
 `api.internalToken` is the operator's token: the `phis` CLI carries out commands through the serving
 instance with it (route class `operator`). It is never copied into a Site and opens none of a Site's routes;
-every Site has a transport key of its own, which `phis init` (step 6) issues (`phis site credential`).
+every Site has a transport key of its own (step 6, `phis site credential`).
 `operator.sessionSecret` signs the operator session cookies; it is deliberately not the internal token. The `/setup` finish step makes every key that is
 still missing, too.
 
@@ -457,32 +457,88 @@ Without `--password` the account gets an unknown random password; set one with
 
 ## 6. Scaffold the Site
 
+Everything from here to a running release is `phis-site`'s, on the host that runs the Site -- this one, on a
+single host. Its reference is `docs/CLI.md` of `@phis/site-cli`.
+
+**Who runs what.** On this host, type these commands in a root shell. A line with `phis` or without a prefix
+runs as root. Type the `phis-site` commands below as the account that owns the Site's directory, here
+`sudo -u phis`. `phis-site` runs no command as root (only its help and version): it works in a directory the
+Site's account can write, and root would follow whatever that account put there. Whatever runs the Site's own
+copy of `phis-site` or installs (`--install`) is also refused for an account that does not own the directory.
+
+First the host's tools, once per Site host:
+
 ```sh
-phis init acme --path /srv/phis/sites/acme --api-base-url http://127.0.0.1:5301
+npm install -g @phis/site-cli                       # the host's copy, /usr/bin/phis-site
+apt install polkitd
+install -d -m 0755 /var/lib/phis-site/build-locks   # the build slots of this host
+touch /var/lib/phis-site/build-locks/build-1.lock
 ```
 
-- The Site row must exist, and the target must not exist or be an empty directory; otherwise use
-  `phis reconcile`.
-- `init` issues the Site its own key into `config/phis-site-credential` (mode `0600`); the Site's unit loads it
-  as a systemd credential (step 7, `phis site config systemd`: `LoadCredential=phis-site-credential:<file>`),
-  and the Site reads it from `$CREDENTIALS_DIRECTORY` only. Without the credential the Site does not start.
-- `--path` defaults to `<sites.sourcePathRoot>/<site key>`.
+Then where the web server reads the Site's build files from. They are built by the Site's account and
+read by the web server, which cannot enter the Site's own directory (`0750`), so on a combined host the
+static pool lies outside it, readable through the web server's group (`www-data` for nginx and Apache, `caddy`
+for Caddy). Add the key to `config/phis-runtime.json`, inside the `sites` object `phis site add` has written
+there (the file keeps its owner `phis` and mode `0600`):
+
+```json
+{ "sites": { "staticPoolPathRoot": "/srv/phis/static" } }
+```
+
+```sh
+phis config validate
+install -d -o root -g root -m 0755 /srv/phis/static
+install -d -o phis -g www-data -m 2750 /srv/phis/static/acme   # one per Site
+```
+
+Then the units, the slice, the polkit rule, the host file and the web server file, rendered by Core into a
+new directory only root can write, since root runs what lies in it (`bundle` refuses a directory of another
+owner or one others can write):
+
+```sh
+out=$(mktemp -d /root/phis-bundle.XXXXXX)
+phis site config bundle --key acme --out "$out"
+sh "$out/install.sh" && systemctl daemon-reload     # enables nothing
+```
+
+The bundle is rendered on the Core host; for a Site on another host copy the directory there, keeping it
+root's, and run its `install.sh` there. It holds `/etc/phis/sites/acme.json`, from which `phis-site` takes the
+Site's paths, static pool, instances and build unit.
+
+Then the Site's key, and the scaffold, as the Site's account:
+
+```sh
+cd /srv/phis/sites
+sudo -u phis phis-site credential generate acme --path /srv/phis/sites/acme   # prints the key's SHA-256
+phis site credential add --site acme --sha256 <that digest>                   # on the Core host
+sudo -u phis phis-site init acme --path /srv/phis/sites/acme --api-base-url http://127.0.0.1:5301 --install
+```
+
+- The Site row must exist, and the target must not exist or hold nothing but the Site's secret files;
+  otherwise use `phis-site reconcile`.
+- The key lies in `config/phis-site-credential` (mode `0600`); the Site's unit loads it as a systemd
+  credential (`LoadCredential=phis-site-credential:<file>`), and the Site reads it from
+  `$CREDENTIALS_DIRECTORY` only. Without the credential the Site does not start. `phis site credential issue
+  --out` makes and registers the key in one step on a single host.
+- `--path` defaults to the host file's source path; inside the Site's directory `<key>` may be left out.
 - `--api-base-url` is required: the address the Site's server-side code uses to reach
   `@phis/server`, as seen from the host the Site runs on. The Debian package serves on
   `http://127.0.0.1:5301`. Only `init` writes it into `config/site-runtime.json`.
 - `--package-manager` defaults to `npm` for a new Site.
-- `init` prints which `@phis/ui` it pinned and its registry-provided tested package versions
-  (JSON `siteVersions`, source `registry`).
+- `--install` and the build keep npm's cache in `<site>/.phis/npm-cache` (`npm_config_cache`), which they set
+  themselves: the `phis` account has no home.
+- `init` asks Core for the Site and Core's version with the key and scaffolds that Major.Minor line.
 
 What `init` writes (scaffold version 3):
 
 | Path | Content |
 | --- | --- |
-| `package.json` | Scripts `dev`, `build`, `start`, `typecheck`; exact pins of `@phis/ui` and of the versions it was tested with (`next`, `react`, `react-dom`, `antd`, `@ant-design/icons`, `typescript`, `@types/*`), see below; `engines.node >=24.21.0`; `packageManager`. |
+| `package.json` | Scripts `dev`, `build`, `start`, `typecheck`; exact pins of `@phis/site-cli` (devDependency), of `@phis/ui` and of the versions it was tested with (`next`, `react`, `react-dom`, `antd`, `@ant-design/icons`, `typescript`, `@types/*`), see below; `engines.node >=24.21.0`; `packageManager`. |
 | `tsconfig.json`, `next.config.ts` | `output: "standalone"`, the in-memory render cache handler from `@phis/ui/next/cache-handler`, `transpilePackages` with `@phis/ui` and the installed Module packages from `src/generated/site-module-packages.json`. The configuration is wrapped in `withPhiNextConfig` from `@phis/ui/next/config`, which generates Ant Design's structure from the Ant Design installed in the Site. |
-| `.gitignore` | Ignores `node_modules/`, `.next/`, build output, `.phis/releases/`, `config/site-runtime.json` and `config/phis-site-credential`. |
+| `.gitignore` | Ignores `node_modules/`, `.next/`, build output, `.phis/releases/`, `.phis/build/`, `current`, `current@*`, `config/site-runtime.json`, `config/phis-site-credential` and `config/phis-member-token`. |
 | `config/site-runtime.json` | `site.key`, `site.publicUrl`, `phis.apiBaseUrl`, `network.internalApiTimeoutMs` (`8000`); no token. Mode `0600`; run as root, `init` gives it the owner of the nearest directory that existed before (the Sites root `phis install` made for `phis`). |
-| `config/phis-site-credential` | The Site's transport key, issued by `init` (`phis site credential issue`), the key alone. Mode `0600`, owner of `config/`. Loaded by the Site's unit as the credential `phis-site-credential`; the operator's CLI reads it for `phis update` and `phis site check`. |
+| `config/phis-site-credential` | The Site's transport key (made before `init`), the key alone. Mode `0600`, owner of `config/`. Loaded by the Site's unit as the credential `phis-site-credential`; `phis-site` reads it for its calls to Core. |
+| `config/phis-modules.json` | The Module packages the Site is built with, an empty list at first; in the Site's git. |
 | `config/site-runtime.example.json` | The same keys with `site.publicUrl` and `phis.apiBaseUrl` empty. |
 | `src/proxy.ts` | Request routing (`@phis/ui/next/site-proxy`). |
 | `src/app/(site)/` | Route group for everything that reads the request: root layout, index page, `not-found`, `forbidden`, `unauthorized`; the Public Area under `[root]/` and the Areas `accounting`, `admin`, `app`, `builder`, `editor`, `intra`, each with a `(root)` and a `(pages)` branch and their region slots; `builder/api/[[...path]]`. |
@@ -492,28 +548,29 @@ What `init` writes (scaffold version 3):
 | `src/app/sitemap.xml/route.ts`, `src/app/robots.txt/route.ts` | The crawler files. Asset bytes travel through the `/api/site` proxy. |
 | `src/app/globals.css` | Empty Site stylesheet. |
 | `src/runtime-modules/` | Area hosts that receive the Module projection. |
-| `src/generated/site-modules.ts`, `site-modules-client-<area>.ts`, `site-modules-authoring-client.ts`, `site-modules-fonts.ts`, `site-module-packages.json` | The Module projection, empty until `phis module add`. Build state, ignored by git. |
+| `src/generated/site-modules.ts`, `site-modules-client-<area>.ts`, `site-modules-authoring-client.ts`, `site-modules-fonts.ts`, `site-module-packages.json` | The Module projection, empty until `phis-site module add`. Build state, ignored by git. |
 | `.phis/scaffold-manifest.json` | Scaffold version, Site key, and the SHA-256 of every file written. `reconcile` uses it. |
 
 `config/site-runtime.json`, `.gitignore` and the `src/generated/` files belong to the Site after
 `init`: `reconcile` leaves them as they are.
 
 The versions in `package.json` are none of the scaffold's own. `@phis/ui` is the newest one published in
-the Server's Major.Minor line (PhiS 0.8.x takes the newest `@phis/ui` 0.8.x; contracts, Server and
+Core's Major.Minor line (PhiS 0.8.x takes the newest `@phis/ui` 0.8.x; contracts, Server and
 `@phis/ui` share Major.Minor). Everything beside it is what that `@phis/ui` states in
 `package.json#phis.testedWith`, the exact versions it is built and tested with. Both are asked of the npm
 registry with `npm view`, in the Site's directory, so the npm configuration applies (`registry`, scope
 registries, auth, proxy). npm caches under the home directory, and the `phis` service account has none;
 when the environment sets no `npm_config_cache`, those calls use `/var/cache/phis-npm` if it exists and
-is writable (the Debian package creates it, owned by `phis`; elsewhere `install -d -o phis -g phis /var/cache/phis-npm`), else npm's default. If the registry cannot answer, has no UI release in the Server's line, or the
+is writable (the Debian package creates it, owned by `phis`; elsewhere `install -d -o phis -g phis /var/cache/phis-npm`), else npm's default. If the registry cannot answer, has no UI release in Core's line, or the
 selected version lacks valid `phis.testedWith`, the command stops. Check registry access or publish a
-matching UI release with exact tested package versions, then retry. The Server build does not query
-or record UI versions. A Site created by hand from a clone takes its versions from its own `package.json`.
+matching UI release with exact tested package versions, then retry. A Site created by hand from a clone takes its versions from its own `package.json`.
 
-`src/generated/` is ignored by git as well. The projection is what the operator installed, and its
-source is the desired state in the PhiS root (`config/phis-modules.json`), not the Site's history: a
-fresh clone gets the empty files from `reconcile` and the installed Modules from `phis module sync`. Every other file is canonical and is overwritten by
-`reconcile`. Put Site-specific code in new files, not in canonical ones.
+`src/generated/` is ignored by git as well. The projection is written from the list of Modules the Site is
+built with, `config/phis-modules.json`, which is in the Site's git: `phis-site update` writes it from that list
+after the install and before the build, and on a development machine `phis-site module sync` does. A Site
+without the list is refused by `update`, `module`, `check` and `report --development`, not taken as a Site
+without Modules. Every other file is canonical
+and is overwritten by `reconcile`. Put Site-specific code in new files, not in canonical ones.
 
 `config/site-runtime.json` is ignored by git, so a fresh clone of the Site has none: create it from
 `config/site-runtime.example.json` on every host that builds or runs the Site. `reconcile` does not
@@ -522,23 +579,26 @@ create it.
 The canonical files are thin wrappers: routes, proxy and Area hosts call into `@phis/ui` and hold no
 CMS, media, locale or proxy logic of their own. A change to that shared behaviour reaches a Site by
 updating `@phis/ui` and rebuilding. The scaffold contains no optional feature packages; Modules are
-added only with `phis module add` (step 9), and `reconcile` keeps them.
+added only with `phis-site module add` (step 9), and `reconcile` keeps them.
 
 Commit the repository.
 
 ## 7. Install, build and run the Site
 
 ```sh
-sudo -u phis phis update acme --path /srv/phis/sites/acme
+cd /srv/phis/sites/acme
+sudo -u phis phis-site update acme --path /srv/phis/sites/acme
 ```
 
-`update` reconciles the scaffold, runs the Site's package manager (install, `typecheck`, `build`),
-and copies the standalone build with `.next/static` and `public/` into
-`/srv/phis/sites/acme/.phis/releases/<release id>/`. The printed release id is the directory name.
+`update` reconciles the scaffold, runs the Site's package manager (install, `typecheck`, `build`; the Module projection is written between the first two),
+copies the standalone build with `.next/static` and `public/` into
+`/srv/phis/sites/acme/.phis/releases/<release id>/` and tells Core what the host now holds. The printed release
+id is the directory name. It runs the Site's own copy of `phis-site`, which needs the dependencies installed
+once: `phis-site init --install`, or `phis-site reconcile acme --install`. The build runs in the Site's build
+unit, one build at a time on the host.
 Next nests the app inside `.next/standalone` when the Site is built inside a workspace; `update` finds
 it there and writes a `server.js` at the top of the release that starts it, so every release starts
-the same way. Equivalent by hand: `npm install && npm run typecheck && npm run build` in the Site
-directory, without the release copy.
+the same way.
 
 The release's `.next/static` gets a Brotli (`.br`, quality 11) and a gzip (`.gz`, level 9) copy beside
 every file of 1 kB or more whose type compresses (scripts, styles, JSON, SVG, fonts other than WOFF); the
@@ -548,9 +608,9 @@ doubles the size of `.next/static` on disk (17 MB of scripts and styles came to 
 `.gz`). A release whose app Next nested links `.next/static` at its top as well.
 
 `update` then adds the release's `.next/static`, copies included, to the Site's static pool,
-`/srv/phis/sites/acme/static-pool/`, which the web server snippets of step 8 serve `/_next/static/` from,
+`/srv/phis/static/acme/` (step 6), which the web server snippets of step 8 serve `/_next/static/` from,
 and keeps the files of the newest three releases and of every release an instance runs there
-([CLI.md](./CLI.md#phis-site-static-synclist)). The build runs with the Site's Server Actions key,
+(`phis-site static list`). The build runs with the Site's Server Actions key,
 `config/next-server-actions-key`, which `update` makes the first time. Next writes that key into the build
 (`.next/server/server-reference-manifest.json`), so `update` leaves every directory of the release `0750`
 (its `.next/cache` `0700`) for the Site's account and group, and the Site's `.next` the same; the web server
@@ -565,13 +625,16 @@ in place of the link.
 `@phis/ui` and the other dependencies must be resolvable by the package manager, from a registry or a
 workspace.
 
-Run the release from the instance path:
+Nothing runs the release yet. Switch the Site to it and enable its unit, which step 6 already installed:
 
 ```sh
-ln -sfn /srv/phis/sites/acme/.phis/releases/<release id> /srv/phis/instances/acme
-cd /srv/phis/instances/acme
-NODE_ENV=production HOSTNAME=127.0.0.1 PORT=52001 node server.js
+sudo -u phis phis-site release use <release id> --site acme   # links current, restarts, waits until ready
+systemctl enable phis-site-acme.service                       # several instances: phis-site-acme@1 ...@2
 ```
+
+`release use` restarts through the polkit rule of step 6. One lock per Site keeps `release use`, `rollback`,
+`restart` and `prune` from running at once, and `phis-site release rollback` puts every instance back to what
+it ran before the last `release use` or `rollback`.
 
 - The port is `sites.basePort + site id` (`phis site config runtime --key acme` prints it).
 - The Site reads `config/site-runtime.json` once per process, through the release's link from
@@ -583,19 +646,47 @@ NODE_ENV=production HOSTNAME=127.0.0.1 PORT=52001 node server.js
 - `npm start` (`next start`) in the source directory also serves the build, but warns that it does
   not work with the scaffold's `output: "standalone"`; use `server.js` in production.
 
-For development, `npm run dev` in the Site directory runs `next dev`.
+For development, `npm run dev` in the Site directory runs `next dev`; `phis-site report --development` tells Core
+which Modules it holds.
 
 ## 8. Web server and service units
 
-`phis site config` prints snippets; it writes nothing ([CLI.md](./CLI.md#phis-site-config)). The
-operator UI (`/operator?section=sites`, a Site's deployment action) shows the same snippets, Apache and
-nginx both, the stage's web server first; over HTTPS when `phis proxy tls` set the stage up for it; and
-Caddy collapsed after them.
+The bundle of step 6 already put the units and the web server file at their paths
+(`/etc/systemd/system/phis-site-acme.service`, `/etc/nginx/sites-available/phis-site-acme`; for Apache
+`/etc/apache2/sites-available/phis-site-acme.conf`, for Caddy `/etc/caddy/Caddyfile.d/phis-site-acme.caddy`).
+Enable the web server file; do not write a second one for the same host name:
 
 ```sh
-phis site config systemd --key acme > /etc/systemd/system/phis-site-acme.service
-phis site config nginx   --key acme > /etc/nginx/sites-available/acme.conf
+# nginx
+ln -s /etc/nginx/sites-available/phis-site-acme /etc/nginx/sites-enabled/
+nginx -t && systemctl reload nginx
+
+# Apache instead
+a2enmod proxy proxy_http headers rewrite deflate && a2ensite phis-site-acme
+apache2ctl configtest && systemctl reload apache2
 ```
+
+The bundle renders the web server the stage's record names, nginx where it names none, and HTTPS where that
+record says `phis proxy tls` set the stage up for it. An HTTPS file names a certificate under
+`/etc/letsencrypt/live/www.acme.example/`, which has to exist before the file is enabled. To serve the Site over
+HTTPS with nginx, obtain the certificate first, then enable the file as above, then put the renewal on the
+webroot the file answers:
+
+```sh
+apt install certbot
+install -d -m 0755 /var/www/phis-acme
+systemctl stop nginx; certbot certonly --standalone -d www.acme.example; systemctl start nginx
+phis site config nginx --key acme --tls > /etc/nginx/sites-available/phis-site-acme   # if it is not HTTPS yet
+ln -sf /etc/nginx/sites-available/phis-site-acme /etc/nginx/sites-enabled/
+nginx -t && systemctl reload nginx
+certbot certonly --webroot -w /var/www/phis-acme -d www.acme.example --force-renewal \
+  --deploy-hook 'systemctl reload nginx'
+```
+
+`phis site config` also prints each file on its own and writes nothing
+([CLI.md](./CLI.md#phis-site-config)); the operator UI (`/operator?section=sites`, a Site's deployment action)
+shows the same snippets, Apache and nginx both, the stage's web server first; over HTTPS when `phis proxy tls`
+set the stage up for it; and Caddy collapsed after them.
 
 The systemd unit runs `/usr/bin/node server.js` as `phis` in the instance path with
 `NODE_ENV=production`, `HOSTNAME=127.0.0.1`, `PORT=<port>` and `Restart=always`. It carries
@@ -606,12 +697,12 @@ Site its key (step 6); systemd reads the file as root and gives the process a co
 
 ```sh
 systemctl daemon-reload
-systemctl enable --now phis-site-acme.service
 ```
 
 A Site with several instances (`phis site config add`) gets one unit per instance:
 `phis site config systemd --key acme --instance <n>` into `phis-site-acme-<n>.service`, numbered as
-`phis site config runtime --key acme` lists them. A Site unit has no drain step; `phis instance drain`
+`phis site config runtime --key acme` lists them. With `phis site config set instances` it has one template
+unit, `phis-site-acme@.service`, which the bundle installs. A Site unit has no drain step; `phis instance drain`
 is for server instances.
 
 The nginx file belongs in nginx's `http` context, which is where Debian includes
@@ -621,8 +712,7 @@ block on port 80 for the Site's host name with `client_max_body_size 2g`, `proxy
 `Host $http_host` and the forwarding headers. Keep `keepalive_timeout` below Node's keep-alive timeout
 of 5 s when you edit it: otherwise nginx reuses connections Node has closed and `POST` requests fail
 with `502` (the phis-host README, section "Web server in front of several instances", has the details
-and the Apache equivalent). Add TLS (a `listen 443 ssl` block and certificates), enable it and reload
-nginx. The Site's proxy routes forward `/api/auth`, `/api/site`, `/api/addons` and `/api/hooks` to the
+and the Apache equivalent). The Site's proxy routes forward `/api/auth`, `/api/site`, `/api/addons` and `/api/hooks` to the
 server internally, so the server itself needs no public host name for the Site.
 Expose the operator UI (`/operator`) only to operators.
 
@@ -630,14 +720,14 @@ Expose the operator UI (`/operator`) only to operators.
 
 Every web server snippet (`nginx`, `apache`, `caddy`) does two things the Site itself does not:
 
-- **`/_next/static/` is served from disk**, from the Site's static pool (`<source path>/static-pool/_next/static`),
-  with `Cache-Control: public, max-age=31536000, immutable`, and the `.br` or `.gz` copy `phis update` wrote
+- **`/_next/static/` is served from disk**, from the Site's static pool (`<static pool>/_next/static`),
+  with `Cache-Control: public, max-age=31536000, immutable`, and the `.br` or `.gz` copy `phis-site update` wrote
   (step 7) when the browser accepts it. The pool holds the files of the last releases side by side, so
   instances on different releases may share one web server and be updated one after the other
   ([CLI.md, "Several instances of a Site on one host"](./CLI.md#several-instances-of-a-site-on-one-host)).
   Only a Site with an instance on this host has its files there; a Site whose instances all run elsewhere
   proxies these requests too, as does `site config nginx --source`. A Site whose release predates the
-  pool needs `phis site static sync --key <site>` once before its web server reads the new snippet.
+  pool needs `phis-site static sync --site <site>` once before its web server reads the new snippet.
 - **Everything else is compressed live by the web server.** The browser's `Accept-Encoding` is not passed
   on, so the Site answers uncompressed (Next would only offer gzip), and the web server picks the
   encoding: pages, RSC payloads (`text/x-component`), JSON, scripts and styles of 1 kB or more.
@@ -675,6 +765,22 @@ instance of the same stage as a further line in that pool. Another stage is anot
 its own database: give it its own `upstream` and `server` block, never a line in this one. The Apache
 template is a `balancer://phis` with `ttl=4` per member, which is the same rule on that side.
 
+### `.well-known` files
+
+A Site's `/.well-known/` files (app associations, domain verifications, `security.txt`) need no web server
+configuration: the proxy passes the address to the Site like any other, and the Site answers it from Core,
+the same on every hostname it is served on. Keep them with
+[`phis site well-known`](./CLI.md#phis-site-well-known-setlistremove) or in the Site's administration, and
+remove a location written by hand for them -- a rewrite of the proxy file deletes it anyway. Only
+`/.well-known/acme-challenge/` is answered by the web server.
+
+A Site's Maintainer and Admin write these files, subfolders included, without you. What they can do with them
+on the hostname: obtain a TLS certificate for it from a CA that validates over HTTP (`pki-validation/`), tie
+apps to it (`apple-app-site-association`, `assetlinks.json`), publish PGP keys for addresses at the domain
+(`openpgpkey/`), let other origins use its passkeys (`webauthn`), and prove the domain to outside services.
+Each write and removal in the administration is logged at `warn` (`site.well_known.set|removed`) with the
+Site, the account, the name, size, content type and digest, never the content; watch for them.
+
 ### The server's own web server
 
 The proxy in front of the server itself (the operator UI, and the host name Sites call) is written for its
@@ -696,6 +802,25 @@ Both commands write the whole file again: change their flags rather than the fil
 `--domain` writes the file too: as HTTPS when the stage's record (`config/phis-proxy.json`) says
 `proxy tls` put that domain on HTTPS behind that web server, else as plain HTTP. Plain HTTP over a TLS proxy
 takes `phis proxy config <apache|nginx> --domain <host> --write` without `--tls`.
+
+No Site key is accepted through this name: each file marks what it forwards (`x-phis-public-proxy`). A Site on
+this host takes Core's local address (`http://127.0.0.1:5301`) as its Core address; a Site on another host takes
+a tunnel or the transport host.
+
+### The transport host, for Sites on other hosts
+
+Name a free port in `config/phis-runtime.json`, restart the instance, then write the web server file:
+
+```json
+{ "api": { "transportPort": 5311 } }
+```
+
+```sh
+systemctl restart phis@prod
+phis transport tls --host core.example.net --email ops@example.com --allow 203.0.113.10
+```
+
+See [CLI.md](./CLI.md#transport) and [AUTHENTICATION.md](../AUTHENTICATION.md#the-transport-host).
 
 ### API host
 
@@ -767,19 +892,17 @@ reasoning and what an edge cache in front would have to respect.
 A Site Module is a package the Site build includes.
 
 ```sh
-phis module add --site acme --package @phis/marketplace --spec 0.1.0 --path /srv/phis/sites/acme
-sudo -u phis phis update acme --path /srv/phis/sites/acme
+cd /srv/phis/sites/acme
+sudo -u phis phis-site module add --site acme --package @acme/catalog --spec <version>
+sudo -u phis phis-site update acme --path /srv/phis/sites/acme --use
 ```
 
-`module add` records the Module in `config/phis-modules.json`, adds the dependency when `--spec` is
-given, and rewrites `src/generated/site-modules*.ts` — including `site-modules-fonts.ts`, which lists
-the installed packages that export `./fonts`, and `site-module-packages.json`, which `next.config.ts`
-reads so Next compiles every installed Module package. A package added before it is installed is not yet
-readable, so run `phis module sync --site acme --path /srv/phis/sites/acme` after the install to
-pick up the typefaces it ships. `update` installs and builds a new release;
-deploy it (step 7) and restart the Site service. Then activate the Module for an Area in the Builder.
-`phis module check --site acme` inspects the installed packages
-([CLI.md](./CLI.md#module-site-modules)).
+`module add` records the Module in the Site's `config/phis-modules.json` and adds the dependency when `--spec`
+is given. `update --use` installs, writes `src/generated/site-modules*.ts` from the list -- including
+`site-modules-fonts.ts`, which lists the installed packages that export `./fonts`, and
+`site-module-packages.json`, which `next.config.ts` reads so Next compiles every installed Module package --
+builds a new release and switches the Site to it. Then activate the Module for an Area in the
+Builder. `phis-site module check` inspects the installed packages.
 
 ## 10. Add Add-ons
 
@@ -837,13 +960,29 @@ phis addon reconcile
 ```
 
 From source, restart the server instances one by one (`phis instance drain` first). Then check
-`phis instance list`, and run `phis site check --key acme` against each Site.
+`phis instance list`.
 
 ### Site
 
+After an upgrade of the server's Major.Minor, the Site's `@phis/ui` and `@phis/site-cli` have to be raised to
+that line **before** `update --use`; without that `update` is refused by the version check. Raise them, the
+versions that `@phis/ui` states in `phis.testedWith`, and any Module package whose peer range does not allow
+the new line, in one go. `npm` run as `phis` needs a cache, since the account has no home:
+
 ```sh
-sudo -u phis phis update acme --path /srv/phis/sites/acme
+npm install -g @phis/site-cli@<server's Major.Minor>     # as root, the host's copy
+cd /srv/phis/sites/acme
+cache=npm_config_cache=/srv/phis/sites/acme/.phis/npm-cache
+sudo -u phis env $cache npm view @phis/ui@<version> phis.testedWith
+sudo -u phis env $cache npm install --save-exact @phis/ui@<version> @phis/site-cli@<version> \
+  next@<tested> react@<tested> react-dom@<tested> antd@<tested> ...   # every entry of testedWith
+sudo -u phis phis-site update acme --path /srv/phis/sites/acme --use
+sudo -u phis phis-site check --site acme                  # on each Site's host
 ```
+
+A patch release of the same line needs the two commands `update --use` and `check` only. `check` needs
+`--site` when it is run outside the Site's directory. (A pnpm, yarn or bun Site uses its own manager's
+commands for the `npm install` line.)
 
 `update` runs `reconcile` first, which:
 
@@ -851,9 +990,7 @@ sudo -u phis phis update acme --path /srv/phis/sites/acme
 - adds to `package.json` what the scaffold needs and the Site lacks, keeping every version, script
   and field the Site already has; only `engines.node` is set to `>=24.21.0`. A dependency it adds is
   pinned to the version the Site's own `@phis/ui` states in `phis.testedWith` (if the Site pins one exactly;
-  otherwise as `init` chooses). To move to a newer `@phis/ui` or Next, raise the versions in the Site
-  (`npm install @phis/ui@<version>`, and the `next`, `antd` and `react` that release states in
-  `npm view @phis/ui@<version> phis.testedWith`) and then run `update`;
+  otherwise as `init` chooses). It never raises a version the Site states;
 - keeps the Site-owned files (`PHI_SITE_OWNED_AFTER_INIT`: `config/site-runtime.json`, `.gitignore`,
   `src/generated/site-modules*.ts`) as they are;
 - removes files an earlier scaffold wrote and the current one no longer does, if their content is
@@ -862,10 +999,12 @@ sudo -u phis phis update acme --path /srv/phis/sites/acme
   different one.
 
 A Site scaffolded before `.phis/releases/` was part of the generated `.gitignore` needs that line
-added by hand; `reconcile` does not rewrite `.gitignore`.
+added by hand; `reconcile` appends only the lines for the member token, `current`, `current@*`,
+`.phis/build/`, `.phis/release-history.json`, `.phis/switch.lock`, `.phis/npm-cache/` and `.phis/home/`.
 
-Review the changes (`phis reconcile acme --json` lists every file with its action, and `git diff`
-shows them), then deploy the new release (step 7) and restart the Site service. To change the
+Review the changes (`phis-site reconcile acme --json` lists every file with its action, and `git diff`
+shows them; run it as the Site's account), then switch to the new release (`phis-site release use`, or
+`update --use`). To change the
 server address or token of an existing Site, edit `config/site-runtime.json` yourself; `reconcile`
 does not rewrite it. Keep it at mode `0600`, owned by the account the Site runs as: it holds the internal
-token. A Site created by `phis init` 0.8.0 or earlier has it at `0644`; `chmod 0600` it by hand.
+token. A Site scaffolded by 0.8.0 or earlier has it at `0644`; `chmod 0600` it by hand.

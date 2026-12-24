@@ -322,6 +322,7 @@ export type ResolvedRevisionScope =
       scopeId: number | null;
       publishedRevisionId: number | null;
       workingDraftRevisionId: number | null;
+      submittedRevisionId: number | null;
       /** The other half's pointers: they stay live whichever half a delete is about. */
       otherPartRevisionIds: readonly (number | null)[];
     }
@@ -332,6 +333,7 @@ export type ResolvedRevisionScope =
       scopeId: number | null;
       publishedRevisionId: number | null;
       workingDraftRevisionId: number | null;
+      submittedRevisionId: number | null;
     }
   | {
       kind: "navigation";
@@ -339,6 +341,7 @@ export type ResolvedRevisionScope =
       scopeId: number | null;
       publishedRevisionId: number | null;
       workingDraftRevisionId: number | null;
+      submittedRevisionId: number | null;
     }
   | {
       kind: "theme";
@@ -346,6 +349,7 @@ export type ResolvedRevisionScope =
       scopeId: number | null;
       publishedRevisionId: number | null;
       workingDraftRevisionId: number | null;
+      submittedRevisionId: number | null;
     };
 
 /**
@@ -365,6 +369,7 @@ async function resolveRevisionScopeWithDb(
     const structure = [scope?.publishedRevisionId ?? null, scope?.workingDraftRevisionId ?? null] as const;
     const modules = [scope?.publishedModulesRevisionId ?? null, scope?.workingModuleDraftRevisionId ?? null] as const;
     const own = input.kind === "modules" ? modules : structure;
+    const submitted = [scope?.submittedRevisionId ?? null, scope?.submittedModuleRevisionId ?? null] as const;
     return {
       kind: "area",
       part: input.kind === "modules" ? "modules" : "structure",
@@ -373,7 +378,8 @@ async function resolveRevisionScopeWithDb(
       scopeId: scope?.id ?? null,
       publishedRevisionId: own[0],
       workingDraftRevisionId: own[1],
-      otherPartRevisionIds: input.kind === "modules" ? structure : modules,
+      submittedRevisionId: input.kind === "modules" ? submitted[1] : submitted[0],
+      otherPartRevisionIds: input.kind === "modules" ? [...structure, submitted[0]] : [...modules, submitted[1]],
     };
   }
 
@@ -389,6 +395,7 @@ async function resolveRevisionScopeWithDb(
       scopeId: scope?.id ?? null,
       publishedRevisionId: scope?.publishedRevisionId ?? null,
       workingDraftRevisionId: scope?.workingDraftRevisionId ?? null,
+      submittedRevisionId: scope?.submittedRevisionId ?? null,
     };
   }
 
@@ -403,6 +410,7 @@ async function resolveRevisionScopeWithDb(
       scopeId: scope?.id ?? null,
       publishedRevisionId: scope?.publishedRevisionId ?? null,
       workingDraftRevisionId: scope?.workingDraftRevisionId ?? null,
+      submittedRevisionId: scope?.submittedRevisionId ?? null,
     };
   }
 
@@ -420,6 +428,7 @@ async function resolveRevisionScopeWithDb(
     scopeId: scope?.id ?? null,
     publishedRevisionId: scope?.publishedRevisionId ?? null,
     workingDraftRevisionId: scope?.workingDraftRevisionId ?? null,
+    submittedRevisionId: scope?.submittedRevisionId ?? null,
   };
 }
 
@@ -453,6 +462,12 @@ async function readRestoredDraftMetaWithDb(
   };
 }
 
+function withoutSubmittedMeta(metaJson: Record<string, unknown>) {
+  const { submitted: _submitted, ...rest } = metaJson;
+  void _submitted;
+  return rest;
+}
+
 async function cleanupEmptyPageScopeWithDb(db: DbQueryable, scopeId: number) {
   const { rows } = await db.query<{ count: string }>(
     `SELECT COUNT(*)::text AS count
@@ -469,7 +484,8 @@ async function cleanupEmptyPageScopeWithDb(db: DbQueryable, scopeId: number) {
     `DELETE FROM phis.site_page_scopes
      WHERE id = $1
        AND published_revision_id IS NULL
-       AND working_draft_revision_id IS NULL`,
+       AND working_draft_revision_id IS NULL
+       AND submitted_revision_id IS NULL`,
     [scopeId],
   );
 }
@@ -583,6 +599,7 @@ export function isLiveScopeRevision(scope: ResolvedRevisionScope, revisionId: nu
   return (
     scope.publishedRevisionId === revisionId ||
     scope.workingDraftRevisionId === revisionId ||
+    scope.submittedRevisionId === revisionId ||
     (scope.kind === "area" && scope.otherPartRevisionIds.includes(revisionId))
   );
 }
@@ -644,7 +661,8 @@ export async function restoreSiteRevision(
       message: `Restored from revision #${input.revisionId}`,
       metaJson: keepsDraftMeta
         ? {
-            ...revision.metaJson,
+            // Who put the old revision forward says nothing about the new one.
+            ...withoutSubmittedMeta(revision.metaJson),
             draft: await readRestoredDraftMetaWithDb(client, table, scope.scopeId),
           }
         : null,

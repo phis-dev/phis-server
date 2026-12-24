@@ -1,6 +1,6 @@
 import { describe, expect, it } from "vitest";
 
-import { editPhisAreaModules, mergePhisJsonPatch, patchPhisAreaNode } from "./site-transfer.mts";
+import { editPhisAreaModules, mergePhisJsonPatch, patchPhisAreaNode } from "@phis/contracts/site-transfer";
 
 describe("phis area modules and area set", () => {
   const config = {

@@ -71,14 +71,14 @@ describe("core capability deliverability", () => {
     const capabilities = buildPhisAddonCapabilities({ manifest: manifestRequiring([PHIS_CORE_CAPABILITIES.taxes]),
       manifestDigest: "probe", siteId: 1, siteKey: "probe-site", actorUserId: null });
     expect(Object.keys(capabilities.taxes!).sort()).toEqual(["listTaxProfiles", "taxProfileFeatures", "refreshTaxProfileFeatures", "coverage", "calculate",
-      "record", "reverse", "validateTaxId", "getCalculation", "getTransaction", "listTransactions"].sort());
+      "record", "reverse", "reinstate", "validateTaxId", "getCalculation", "getTransaction", "listTransactions"].sort());
   });
 
   it("binds Payment notifications only to an original hook and keeps the consumer surface narrow", () => {
     const capabilities = buildPhisAddonCapabilities({ manifest: manifestRequiring([PHIS_CORE_CAPABILITIES.payments, PHIS_CORE_CAPABILITIES.paymentNotifications]),
       manifestDigest: "probe", siteId: 1, siteKey: "probe-site", actorUserId: null });
     expect(capabilities.paymentNotifications).toBeUndefined();
-    expect(Object.keys(capabilities.payments!).sort()).toEqual(["listProfiles", "listMethods", "profileFeatures", "refreshProfileFeatures", "chooseCollection", "create", "get", "listPayments", "getOperation", "getRefund", "complete", "refresh", "capture", "cancel", "refund",
+    expect(Object.keys(capabilities.payments!).sort()).toEqual(["listProfiles", "listMethods", "profileFeatures", "refreshProfileFeatures", "chooseCollection", "create", "get", "listPayments", "getOperation", "getRefund", "listRefunds", "complete", "refresh", "capture", "cancel", "refund",
       "getStoredMethod", "listStoredMethods", "removeStoredMethod", "createSubscription", "getSubscription", "listSubscriptionPeriods",
       "cancelSubscription", "resumeSubscription", "settleSubscription", "settlePeriodByDocument", "replaceSubscriptionMethod",
       "setupMethod", "refreshStoredMethod", "changeSubscriptionPrice", "previewSubscriptionChange", "changeSubscription", "cancelSubscriptionChange",

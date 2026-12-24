@@ -196,8 +196,8 @@ export async function linkExternalIdentity(input: {
   }
 }
 
-export async function listUserAuthIdentities(userId: number) {
-  const { rows } = await getPool().query<{
+export async function listUserAuthIdentities(userId: number, db?: Pick<PoolClient, "query">) {
+  const { rows } = await (db ?? getPool()).query<{
     id: number;
     provider_key: string;
     issuer: string;

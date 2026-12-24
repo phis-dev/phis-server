@@ -31,8 +31,6 @@ export const PhisSiteCredentialFlag = {
   Revoked: 1,
 } as const;
 
-export { PHIS_SITE_CREDENTIAL_FILE, PHIS_SITE_CREDENTIAL_NAME } from "../lib/site-credential-names.ts";
-
 /** A key's prefix, so a leaked one is recognisable as what it is. */
 const SECRET_PREFIX = "phisk_";
 

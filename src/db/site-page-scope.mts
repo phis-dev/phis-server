@@ -24,11 +24,13 @@ export type SitePageScopeRecord = {
   tombstonedAt: string | null;
   publishedRevisionId: number | null;
   workingDraftRevisionId: number | null;
+  /** The revision put forward for release (CONTENT.md, Submission). */
+  submittedRevisionId: number | null;
 };
 
 export const SITE_PAGE_SCOPE_COLUMNS =
   "id, site_id, area_id, path, draft_path, owner_module_id, preset_key, tombstoned_at, " +
-  "published_revision_id, working_draft_revision_id";
+  "published_revision_id, working_draft_revision_id, submitted_revision_id";
 
 export type SitePageScopeRow = {
   id: number;
@@ -41,6 +43,7 @@ export type SitePageScopeRow = {
   tombstoned_at: Date | string | null;
   published_revision_id: number | null;
   working_draft_revision_id: number | null;
+  submitted_revision_id: number | null;
 };
 
 export function mapSitePageScopeRow(row: SitePageScopeRow): SitePageScopeRecord {
@@ -59,6 +62,7 @@ export function mapSitePageScopeRow(row: SitePageScopeRow): SitePageScopeRecord 
         : String(row.tombstoned_at),
     publishedRevisionId: row.published_revision_id,
     workingDraftRevisionId: row.working_draft_revision_id,
+    submittedRevisionId: row.submitted_revision_id,
   };
 }
 

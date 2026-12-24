@@ -25,6 +25,7 @@ import {
 } from "../../test/pg/harness";
 import { buildPhisAddonCdnCapability } from "../lib/addons/cdn-capability";
 import { PhiMediaStorageProfileFlags } from "../lib/constants/media";
+import { readSiteMediaRoomWithDb, setSiteMediaLimitWithDb } from "../db/media-space-quota.mts";
 import { runPhisCdnCommand, type PhisCdnCommandDeps } from "./cdn.mts";
 import { useStorageProfile } from "./storage.mts";
 
@@ -114,6 +115,14 @@ describe.skipIf(!configured)("phis cdn", () => {
 
     await expect(cdn("publish", { name: "qwen", version: "1.0.0", file: source, as: "model.gguf" })).rejects.toThrow(/written once/u);
     await expect(cdn("publish", { name: "qwen", version: "1.0.1", file: file("x.html", bytes) })).rejects.toThrow(/\.html/u);
+  });
+
+  it("publishes past the operator's limit on the Site and counts, so the Site then takes nothing new", async () => {
+    await cdn("attach", { profile: "cdn", "public-base-url": "https://cdn.example.invalid" });
+    await setSiteMediaLimitWithDb(pool, site.id, 4);
+    await cdn("publish", { name: "over", version: "1", file: file("over.bin", Buffer.from("twelve bytes")) });
+    expect(await readPhiTestSpaceBytes(site.siteSpaceId)).toEqual({ used: 12, reserved: 0 });
+    expect(await readSiteMediaRoomWithDb(pool, site.id)).toBe(0);
   });
 
   it("uploads in parts and carries an interrupted upload on", async () => {

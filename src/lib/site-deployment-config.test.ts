@@ -4,12 +4,21 @@ import {
   buildApacheConfig,
   buildCaddyConfig,
   buildNginxConfig,
+  buildPolkitRule,
+  buildSiteHostFile,
+  buildSystemdBuildUnit,
+  buildSystemdSlice,
   buildSystemdUnit,
   PHIS_SITE_DEFAULT_USER,
+  resolveSiteBuildUnitName,
+  resolveSiteCliPath,
+  resolveSiteLimits,
+  resolveSiteLocalInstanceCount,
   resolveSiteLocalInstancePaths,
   resolveSiteLocalInstances,
   resolveSiteRuntimeDirectoryName,
   resolveSiteServiceAccount,
+  resolveSiteSliceName,
   resolveSiteSourcePath,
   resolveSiteStaticPool,
   resolveSiteUnitInaccessiblePaths,
@@ -31,6 +40,11 @@ const settings = {
 
 /** A unit that hides nothing: what these tests look at is elsewhere. */
 const hidden = { inaccessiblePaths: [] as string[] };
+
+/** `base` with `count` instances of the Site on this host. */
+function numbered<T extends { basePort?: number; overrides?: Record<string, object> }>(base: T, key: string, count: number) {
+  return { ...base, overrides: { ...base.overrides, [key]: { ...base.overrides?.[key], localInstances: count } } };
+}
 
 describe("the generated nginx configuration", () => {
   /*
@@ -98,7 +112,7 @@ describe("the account a Site's unit runs as (0.15)", () => {
 
     const unit = buildSystemdUnit(site, own, hidden);
     expect(unit).toContain("[Service]\nUser=phis-acme\nGroup=phis-acme\nWorkingDirectory=");
-    expect(buildSystemdUnit(site, own, { ...hidden, instances: 2 })).toContain("[Service]\nUser=phis-acme\nGroup=phis-acme\n");
+    expect(buildSystemdUnit(site, numbered(own, "acme-shop", 2), hidden)).toContain("[Service]\nUser=phis-acme\nGroup=phis-acme\n");
     // Without them, as before: phis, and no Group= line.
     const plain = buildSystemdUnit(site, settings, hidden);
     expect(plain).toContain("[Service]\nUser=phis\nWorkingDirectory=");
@@ -122,7 +136,7 @@ describe("the account a Site's unit runs as (0.15)", () => {
     expect(inaccessiblePaths).toEqual(["/srv/phis/media", "/srv/phis/stages/prod", "/var/phis/media"]);
     for (const unit of [
       buildSystemdUnit(site, settings, { inaccessiblePaths }),
-      buildSystemdUnit(site, { basePort: 52000 }, { inaccessiblePaths, instances: 2 }),
+      buildSystemdUnit(site, numbered({ basePort: 52000 }, "acme-shop", 2), { inaccessiblePaths }),
     ]) {
       expect(unit).toContain("NoNewPrivileges=yes\n");
       expect(unit).toContain("PrivateTmp=yes\n");
@@ -187,7 +201,7 @@ describe("the web server snippets behind TLS", () => {
 
 describe("compression and the build files on disk", () => {
   /*
-   * `phis update` writes a `.br` and a `.gz` beside every file of the release's `.next/static`. The web
+   * `phis-site update` writes a `.br` and a `.gz` beside every file of the release's `.next/static`. The web
    * server sends those from disk, cached for good, and compresses the rest itself: the Site is asked for
    * no encoding, so it answers uncompressed and the web server can choose Brotli, which Next cannot.
    */
@@ -283,15 +297,16 @@ describe("the static pool's place", () => {
   });
 });
 
-describe("several instances of a Site on one host (--instances)", () => {
+describe("several instances of a Site on one host (localInstances)", () => {
   const single = { basePort: 53000 };
+  const two = numbered(single, "phisys", 2);
   const phisys: SiteDeploymentRecord = { id: 1, key: "phisys", name: "phisys.com", hostname: "dev.phisys.com" };
 
   it("numbers them from 1, each on its own port and link", () => {
     expect(resolveSiteLocalInstances(phisys, single, 3)).toEqual([
-      { number: 1, host: "localhost", port: 53001, path: "/srv/phis/instances/phisys@1" },
-      { number: 2, host: "localhost", port: 53101, path: "/srv/phis/instances/phisys@2" },
-      { number: 3, host: "localhost", port: 53201, path: "/srv/phis/instances/phisys@3" },
+      { number: 1, host: "localhost", port: 53001, path: "/srv/phis/sites/phisys/current@1" },
+      { number: 2, host: "localhost", port: 53101, path: "/srv/phis/sites/phisys/current@2" },
+      { number: 3, host: "localhost", port: 53201, path: "/srv/phis/sites/phisys/current@3" },
     ]);
     for (const wrong of [0, 17, 1.5, Number.NaN]) {
       expect(() => resolveSiteLocalInstances(phisys, single, wrong)).toThrow(/1 to 16/u);
@@ -302,11 +317,11 @@ describe("several instances of a Site on one host (--instances)", () => {
   });
 
   it("is one systemd template unit whose instance number picks the port", () => {
-    const unit = buildSystemdUnit(phisys, single, { ...hidden, instances: 2 });
+    const unit = buildSystemdUnit(phisys, two, hidden);
 
     expect(unit).toContain("# /etc/systemd/system/phis-site-phisys@.service");
     expect(unit).toContain("systemctl enable --now phis-site-phisys@1 phis-site-phisys@2");
-    expect(unit).toContain("WorkingDirectory=/srv/phis/instances/phisys@%i\n");
+    expect(unit).toContain("WorkingDirectory=/srv/phis/sites/phisys/current@%i\n");
     expect(unit).toContain("Environment=PHIS_SITE_PORT_1=53001 PHIS_SITE_PORT_2=53101\n");
     expect(unit).toContain("Environment=PHIS_SITE_INSTANCE=%i\n");
     // A number not listed refuses to start instead of taking Next's port 3000.
@@ -317,7 +332,7 @@ describe("several instances of a Site on one host (--instances)", () => {
     expect(unit).toContain("SuccessExitStatus=143");
     expect(unit).toMatch(/^TimeoutStopSec=\d+$/mu);
     expect(unit).not.toContain("Environment=PORT=");
-    expect(() => buildSystemdUnit(phisys, single, { ...hidden, instances: 2, instanceIndex: 0 })).toThrow(/one of them/u);
+    expect(() => buildSystemdUnit(phisys, two, { ...hidden, instanceIndex: 0 })).toThrow(/numbered ones/u);
   });
 
   it("gives the single unit its drain directory and a graceful stop as well", () => {
@@ -328,12 +343,12 @@ describe("several instances of a Site on one host (--instances)", () => {
   });
 
   it("pools the numbered instances in every web server, and Apache and Caddy probe their readiness", () => {
-    const nginx = buildNginxConfig(phisys, single, { instances: 2 });
+    const nginx = buildNginxConfig(phisys, two);
     expect(nginx).toContain("  server 127.0.0.1:53001 max_fails=1 fail_timeout=10s;\n  server 127.0.0.1:53101 max_fails=1 fail_timeout=10s;");
     expect(nginx).toContain("keepalive_timeout 4s;");
     expect(nginx).toContain("alias /srv/phis/sites/phisys/static-pool/_next/static/;");
 
-    const apache = buildApacheConfig(phisys, single, { instances: 2, tls: true });
+    const apache = buildApacheConfig(phisys, two, { tls: true });
     expect(apache).toContain("a2enmod proxy proxy_http proxy_balancer lbmethod_byrequests proxy_hcheck headers rewrite deflate");
     expect(apache).toContain('<Proxy "balancer://phis_site_phisys">');
     expect(apache).toContain(
@@ -344,7 +359,7 @@ describe("several instances of a Site on one host (--instances)", () => {
     // One instance needs no balancer; its connections close below Node's keep-alive all the same.
     expect(buildApacheConfig(phisys, single)).toContain("ProxyPass / http://127.0.0.1:53001/ ttl=4");
 
-    const caddy = buildCaddyConfig(phisys, single, { instances: 2 });
+    const caddy = buildCaddyConfig(phisys, two);
     expect(caddy).toContain("reverse_proxy 127.0.0.1:53001 127.0.0.1:53101 {");
     expect(caddy).toContain("health_uri /api/site/ready");
     expect(buildCaddyConfig(phisys, single)).not.toContain("health_uri");
@@ -357,24 +372,24 @@ describe("several instances of a Site on one host (--instances)", () => {
   });
 
   it("lets Caddy try the next instance for 5 s when one cannot be reached", () => {
-    for (const caddy of [buildCaddyConfig(phisys, single, { instances: 2 }), buildCaddyConfig(phisys, single)]) {
+    for (const caddy of [buildCaddyConfig(phisys, two), buildCaddyConfig(phisys, single)]) {
       expect(caddy).toMatch(/reverse_proxy [^\n]+ \{\n\t+lb_policy round_robin\n\t+lb_try_duration 5s\n/u);
     }
   });
 
   it("answers the readiness route to this host only, in every web server", () => {
-    const nginx = buildNginxConfig(phisys, single, { instances: 2 });
+    const nginx = buildNginxConfig(phisys, two);
     expect(nginx).toMatch(/location = \/api\/site\/ready \{\n\s+allow 127\.0\.0\.1;\n\s+allow ::1;\n\s+deny all;\n\s+proxy_pass http:\/\/phis_site_phisys;/u);
     // Before the catch-all, which would otherwise answer it.
     expect(nginx.indexOf("location = /api/site/ready")).toBeLessThan(nginx.indexOf("location / {"));
 
-    for (const apache of [buildApacheConfig(phisys, single, { instances: 2 }), buildApacheConfig(phisys, single, { tls: true })]) {
+    for (const apache of [buildApacheConfig(phisys, two), buildApacheConfig(phisys, single, { tls: true })]) {
       expect(apache).toMatch(/<Location "\/api\/site\/ready">\n\s+Require local\n\s+<\/Location>/u);
     }
     // Apache's own probe asks each member directly and is untouched.
-    expect(buildApacheConfig(phisys, single, { instances: 2 })).toContain("hcuri=/api/site/ready");
+    expect(buildApacheConfig(phisys, two)).toContain("hcuri=/api/site/ready");
 
-    for (const caddy of [buildCaddyConfig(phisys, single, { instances: 2 }), buildCaddyConfig(phisys, single)]) {
+    for (const caddy of [buildCaddyConfig(phisys, two), buildCaddyConfig(phisys, single)]) {
       expect(caddy).toMatch(/@phis_local_only \{\n\t\tpath \/api\/site\/ready\n\t\tnot remote_ip 127\.0\.0\.1 ::1\n\t\}/u);
       // Inside the handle that proxies, before the proxy (Caddy orders respond before reverse_proxy anyway).
       expect(caddy).toMatch(/handle \{\n\t\trespond @phis_local_only 403\n/u);
@@ -389,15 +404,169 @@ describe("a Site's paths from the configuration alone", () => {
   it("needs only the key: source, static pool and the instance paths on this host", () => {
     const configured = {
       sourcePathRoot: "/data/sites/",
-      instancePathRoot: "/data/instances",
       overrides: { other: { instances: [{ host: "localhost", path: "/elsewhere/other" }, { host: "10.0.0.9", path: "/remote/other" }] } },
     };
     expect(resolveSiteSourcePath({ key: "acme" }, configured)).toBe("/data/sites/acme");
     expect(resolveSiteStaticPool({ key: "acme" }, configured)).toBe("/data/sites/acme/static-pool");
-    expect(resolveSiteLocalInstancePaths({ key: "acme" }, configured)).toEqual(["/data/instances/acme"]);
+    expect(resolveSiteLocalInstancePaths({ key: "acme" }, configured)).toEqual(["/data/sites/acme/current"]);
     // Only the local ones: a path on another host runs nothing here.
     expect(resolveSiteLocalInstancePaths({ key: "other" }, configured)).toEqual(["/elsewhere/other"]);
     // The same paths the Site row gives.
     expect(resolveSiteLocalInstancePaths(site, settings)).toEqual(["/srv/phis/instances/acme-shop"]);
+  });
+});
+
+describe("what root puts on a Site's host", () => {
+  const limited = {
+    basePort: 52000,
+    limits: { memoryMaxMb: 3072, instanceMemoryMaxMb: 1024, buildMemoryMaxMb: 2048, cpuQuotaPercent: 200, tasksMax: 512 },
+    overrides: { acme: { user: "phis-acme" } },
+  };
+  const acme: SiteDeploymentRecord = { id: 3, key: "acme", name: "Acme", hostname: "acme.test" };
+  const dashed: SiteDeploymentRecord = { id: 4, key: "shop-2", name: "Shop 2", hostname: "shop2.test" };
+
+  it("runs the Site's units from its own link, in its slice, with a start limit", () => {
+    const unit = buildSystemdUnit(acme, limited, hidden);
+    expect(unit).toContain("WorkingDirectory=/srv/phis/sites/acme/current\nSlice=phis-site-acme.slice\nMemoryMax=1024M\n");
+    expect(unit).toContain("StartLimitIntervalSec=60\nStartLimitBurst=10\n");
+    expect(unit).toContain("Restart=always\nRestartSec=2\n");
+    expect(buildSystemdUnit(acme, { basePort: 52000 }, hidden)).not.toContain("MemoryMax");
+  });
+
+  it("writes a - of the key as \\x2d in the slice's name, so no Site's slice lies inside another's", () => {
+    expect(resolveSiteSliceName("shop-2")).toBe("phis-site-shop\\x2d2.slice");
+    expect(buildSystemdUnit(dashed, limited, hidden)).toContain("Slice=phis-site-shop\\x2d2.slice\n");
+    expect(buildSystemdSlice(acme, limited)).toBe(`# /etc/systemd/system/phis-site-acme.slice
+[Unit]
+Description=Acme site
+
+[Slice]
+MemoryMax=3072M
+CPUQuota=200%
+TasksMax=512
+`);
+    expect(buildSystemdSlice(acme, {})).toContain("[Slice]\n");
+  });
+
+  it("builds in a unit of its own, which no other Site's units can be named like", () => {
+    expect(buildSystemdBuildUnit(acme, limited, { inaccessiblePaths: ["/srv/phis/stages/prod"] })).toBe(`# /etc/systemd/system/phis-site-acme@build.service
+[Unit]
+Description=Acme site build
+
+[Service]
+Type=oneshot
+User=phis-acme
+WorkingDirectory=/srv/phis/sites/acme
+Slice=phis-site-acme.slice
+MemoryMax=2048M
+OOMScoreAdjust=500
+# The Site gains no privileges, has its own /tmp and sees none of the Core's directories.
+NoNewPrivileges=yes
+PrivateTmp=yes
+InaccessiblePaths=-/srv/phis/stages/prod
+Environment=npm_config_cache=/srv/phis/sites/acme/.phis/npm-cache
+ExecStart=/usr/bin/phis-site build-run acme
+# Up to 5000 s waiting for a free build slot of the host, plus 5400 s for the build.
+TimeoutStartSec=10400
+`);
+    expect(resolveSiteBuildUnitName("acme")).not.toBe("phis-site-acme-build.service");
+  });
+
+  it("lets the Site's account restart its own units and start its build, nothing else", () => {
+    const rule = buildPolkitRule(acme, limited);
+    expect(rule).toContain('subject.user !== "phis-acme"');
+    expect(rule).toContain("/^phis-site-acme(@[0-9]+)?\\.service$/.test(unit) && verb === \"restart\"");
+    expect(rule).toContain('unit === "phis-site-acme@build.service" && (verb === "start" || verb === "stop")');
+    const unitPattern = /^phis-site-acme(@[0-9]+)?\.service$/u;
+    expect(unitPattern.test("phis-site-acme-build.service")).toBe(false);
+  });
+
+  it("states the host file phis-site reads, for one instance and for several", () => {
+    expect(buildSiteHostFile(acme, limited)).toEqual({
+      formatVersion: 1,
+      siteKey: "acme",
+      sourcePath: "/srv/phis/sites/acme",
+      staticPoolPath: "/srv/phis/sites/acme/static-pool",
+      staticPoolReleases: 3,
+      buildUnit: "phis-site-acme@build.service",
+      instances: [{
+        id: "single", port: 52003, linkPath: "/srv/phis/sites/acme/current",
+        unit: "phis-site-acme.service", runtimeDirectory: "/run/phis-site-acme",
+      }],
+    });
+    expect(buildSiteHostFile(acme, numbered(limited, "acme", 2)).instances).toEqual([
+      { id: "1", port: 52003, linkPath: "/srv/phis/sites/acme/current@1", unit: "phis-site-acme@1.service", runtimeDirectory: "/run/phis-site-acme@1" },
+      { id: "2", port: 52103, linkPath: "/srv/phis/sites/acme/current@2", unit: "phis-site-acme@2.service", runtimeDirectory: "/run/phis-site-acme@2" },
+    ]);
+  });
+
+  it("reads localInstances, limits and cliPath strictly", () => {
+    for (const localInstances of [0, 17, 1.5, "2"]) {
+      expect(() => resolveSiteLocalInstanceCount(acme, { overrides: { acme: { localInstances } } } as never)).toThrow(/localInstances/u);
+    }
+    expect(() => resolveSiteLimits(acme, { limits: { memoryMaxMb: 0 } })).toThrow(/sites\.limits\.memoryMaxMb/u);
+    expect(() => resolveSiteLimits(acme, { overrides: { acme: { limits: { memory: 1 } } } } as never)).toThrow(/not a limit/u);
+    expect(resolveSiteLimits(acme, { limits: { tasksMax: 100 }, overrides: { acme: { limits: { tasksMax: 200 } } } })).toEqual({ tasksMax: 200 });
+    for (const cliPath of ["phis-site", "/usr/bin/phis site", "/usr/bin/x\nUser=root"]) {
+      expect(() => resolveSiteCliPath(acme, { overrides: { acme: { cliPath } } })).toThrow(/cliPath/u);
+    }
+  });
+});
+
+/* Keys hold `.` and `_` beside `-`, and no template may let one Site's reach another's. */
+describe("Sites keyed shop.a, shop-a and shop_a", () => {
+  const keys = ["shop.a", "shop-a", "shop_a"];
+  const keyed = keys.map((key, index) => ({ id: index + 1, key, name: "Shop", hostname: `${index}.shop.test` }));
+
+  it("each gets a polkit rule that restarts its own units alone", () => {
+    for (const own of keyed) {
+      const pattern = /if \(\/(.+)\/\.test\(unit\)/u.exec(buildPolkitRule(own))![1]!;
+      for (const key of keys) {
+        for (const unit of [`phis-site-${key}.service`, `phis-site-${key}@2.service`]) {
+          expect([own.key, unit, new RegExp(pattern, "u").test(unit)]).toEqual([own.key, unit, key === own.key]);
+        }
+      }
+    }
+  });
+
+  it("each gets unit, slice and build names and web server names of its own", () => {
+    for (const read of [
+      (own: SiteDeploymentRecord) => resolveSiteSliceName(own.key),
+      (own: SiteDeploymentRecord) => resolveSiteBuildUnitName(own.key),
+      (own: SiteDeploymentRecord) => resolveSiteRuntimeDirectoryName(own.key),
+      (own: SiteDeploymentRecord) => /upstream (\S+) \{/u.exec(buildNginxConfig(own))![1]!.toLowerCase(),
+    ]) {
+      expect(new Set(keyed.map(read)).size).toBe(keys.length);
+    }
+    for (const own of keyed) expect(/upstream (\S+) \{/u.exec(buildNginxConfig(own))![1]).toMatch(/^[a-z0-9_]+$/u);
+    // Keys without `.` and `_` keep the name they had.
+    expect(buildNginxConfig(keyed[1]!)).toContain("upstream phis_site_shop_a {");
+  });
+});
+
+describe("what a unit would read as something else", () => {
+  const own: SiteDeploymentRecord = { id: 3, key: "shop", name: "Shop", hostname: "shop.test" };
+
+  it.each(["/srv/my sites/shop", "/srv/sites/100%", "/srv/sites/$HOME", "relative/shop", '/srv/"shop"'])(
+    "refuses the source path %s in every unit",
+    (path) => {
+      const wrong = { overrides: { shop: { source: { path } } } };
+      expect(() => buildSystemdBuildUnit(own, wrong, hidden)).toThrow(/absolute path without blanks/u);
+      expect(() => buildSystemdUnit(own, wrong, hidden)).toThrow(/absolute path without blanks/u);
+      expect(() => buildSystemdUnit(own, numbered(wrong, "shop", 2), hidden)).toThrow(/absolute path without blanks/u);
+    },
+  );
+
+  it("refuses such an instance path", () => {
+    const wrong = { overrides: { shop: { instances: [{ path: "/srv/a b" }] } } };
+    expect(() => buildSystemdUnit(own, wrong, hidden)).toThrow(/instance path/u);
+  });
+
+  it("keeps a Site's name from adding lines or specifiers to a unit", () => {
+    const named = { ...own, name: "A\n[Service]\nUser=root\r\n100% \\" };
+    for (const unit of [buildSystemdUnit(named, {}, hidden), buildSystemdBuildUnit(named, {}, hidden), buildSystemdSlice(named)]) {
+      expect(unit).not.toMatch(/^User=root/mu);
+      expect(unit).toMatch(/^Description=A \[Service\] User=root 100%% /mu);
+    }
   });
 });

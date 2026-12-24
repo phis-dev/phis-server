@@ -52,6 +52,33 @@ export function digestPhisAddonSchemaDescriptor(descriptor: PhisAddonSchemaDescr
   return createHash("sha256").update(stablePhiJson(descriptor)).digest("hex");
 }
 
+type AppliedSchema = { migration_version: number; checksum: string };
+
+/** Whether the applied schema is the declared one, version and shape alike: then `migrate` has nothing to do. */
+function isPhisAddonSchemaApplied(applied: AppliedSchema | undefined, schema: PhisAddonSchemaDescriptor) {
+  return applied !== undefined &&
+    applied.migration_version === schema.version &&
+    applied.checksum === digestPhisAddonSchemaDescriptor(schema);
+}
+
+/**
+ * Whether `phis addon migrate` has something to do for this manifest: it declares tables and what was
+ * applied last is not them -- another version, or the same version with another shape (an added column).
+ * The comparison `migratePhisAddon` makes; reads only.
+ */
+export async function isPhisAddonMigrationPending(db: Pick<Pool, "query">, manifest: PhisAddonManifestV1) {
+  if (!manifest.schema) return false;
+  const { rows } = await db.query<AppliedSchema>(
+    `SELECT migration_version, checksum
+       FROM phis.server_addon_migrations
+      WHERE addon_id = $1
+      ORDER BY migration_version DESC
+      LIMIT 1`,
+    [manifest.addonId],
+  );
+  return !isPhisAddonSchemaApplied(rows[0], manifest.schema);
+}
+
 function purgeAdvice(addonId: string) {
   return `Run \`phis addon purge --addon ${addonId}\` and migrate again.`;
 }
@@ -146,7 +173,7 @@ export async function migratePhisAddon(
 
     if (appliedRows.length > 0) {
       const current = appliedRows.at(-1)!;
-      if (current.migration_version === manifest.schema.version && current.checksum === checksum) {
+      if (isPhisAddonSchemaApplied(current, manifest.schema)) {
         return {
           addonId: manifest.addonId,
           schemaName,

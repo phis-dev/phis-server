@@ -14,7 +14,7 @@ import sharp from "sharp";
 const stored = vi.hoisted(() => new Map<string, Buffer>());
 const streamed = vi.hoisted(() => ({ count: 0 }));
 
-vi.mock("@/lib/api-v1-guard", () => ({ guardApiV1: () => null, readApiV1TokenMode: async () => "site" }));
+vi.mock("@/lib/api-v1-guard", () => ({ guardPhiTransportKey: async () => null, guardPhiTransportRequest: async () => null, guardApiV1: () => null, readApiV1TokenMode: async () => "site" }));
 vi.mock("@/lib/media-storage", async (importOriginal) => ({
   ...(await importOriginal<typeof import("@/lib/media-storage")>()),
   createPhisMediaStorageServiceForProfile: async () => ({
@@ -186,6 +186,9 @@ describe("phis media import against PostgreSQL", () => {
       await sql(`UPDATE phis.media_spaces SET quota_bytes = 10 WHERE id = $1`, [own.siteSpaceId]);
       expect(await importSiteMediaFile(ref(own), file(png))).toMatchObject({ status: "refused", reason: "media_quota_exceeded" });
       expect(await readPhiTestSpaceBytes(own.siteSpaceId)).toEqual({ used: 0, reserved: 0 });
+      // The operator's limit on the Site is named as its own reason, and answered before the Space's.
+      await sql(`INSERT INTO phis.site_media_limits (site_id, quota_bytes) VALUES ($1, 10)`, [own.id]);
+      expect(await importSiteMediaFile(ref(own), file(png))).toMatchObject({ status: "refused", reason: "site_media_quota_exceeded" });
       expect(await assetCount(own)).toBe(0);
     });
 

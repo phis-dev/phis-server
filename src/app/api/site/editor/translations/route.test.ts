@@ -20,7 +20,7 @@ vi.mock("@/lib/guards/site-admin-api", () => {
 });
 vi.mock("@/lib/log", () => ({ logRuntimeEvent: () => undefined }));
 
-import { DELETE, GET } from "./route";
+import { DELETE, GET, PATCH } from "./route";
 
 const call = (query: string) => DELETE(new NextRequest(`https://core.test/api/site/editor/translations?${query}`, { method: "DELETE" }));
 
@@ -50,5 +50,16 @@ describe("deleting several editor translations", () => {
   it("refuses more than the bulk limit", async () => {
     const response = await call(Array.from({ length: 201 }, (_, index) => `id=${index + 1}%3Ade`).join("&"));
     expect(response.status).toBe(400);
+  });
+});
+
+describe("writing editor translations", () => {
+  it("refuses a body past 32 MiB with 413", async () => {
+    const response = await PATCH(new NextRequest("https://core.test/api/site/editor/translations", {
+      method: "PATCH",
+      headers: { "content-length": String(33 * 1024 * 1024) },
+      body: "{}",
+    }));
+    expect(response.status).toBe(413);
   });
 });

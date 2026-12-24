@@ -4,6 +4,7 @@ import { NextResponse } from "next/server";
 import {
   ensureSiteMediaConfig,
   listAddonMediaSpaces,
+  readSiteMediaUsage,
   updateSiteMediaConfig,
   type SiteMediaConfigRecord,
   type SiteMediaConfigUpdate,
@@ -63,9 +64,10 @@ export async function GET(request: NextRequest) {
   if (error) return error;
   const site = context.site!;
   const config = await ensureSiteMediaConfig(site.id);
-  const addonSpaces = await listAddonMediaSpaces(site.id);
+  const [addonSpaces, siteUsage] = await Promise.all([listAddonMediaSpaces(site.id), readSiteMediaUsage(site.id)]);
   return NextResponse.json({
     media: serializeMediaConfig(config),
+    siteUsage,
     /*
      * The Add-on Spaces this Site holds, so a Site default can be departed from for one of them.
      *
@@ -100,6 +102,10 @@ export async function PATCH(request: NextRequest) {
     if (body[field] !== undefined) {
       issues.push(`${field} is derived from the active Modules and cannot be set here.`);
     }
+  }
+  // The limit on the Site's whole library is the operator's (`phis site set --media-quota-bytes`).
+  if (body.siteQuotaBytes !== undefined) {
+    issues.push("siteQuotaBytes is set by the operator and cannot be set here.");
   }
   const update: SiteMediaConfigUpdate = {
     defaultUserQuotaBytes: readOptionalQuota(body.defaultUserQuotaBytes, "defaultUserQuotaBytes", issues),

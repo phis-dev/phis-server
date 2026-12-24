@@ -30,6 +30,7 @@ import {
   ensureSiteMediaSpace,
   getMediaStorageProfile,
   isPhiMediaObjectSizeAllowed,
+  isSiteMediaFullFor,
   PhiMediaLifecycleStatus,
 } from "@/db/media-spaces";
 import { PhiMediaKind } from "@/lib/constants/media";
@@ -66,6 +67,7 @@ export type MediaSourceErrorCode =
   | "unsafe_svg_upload"
   | "image_too_large"
   | "media_quota_exceeded"
+  | "site_media_quota_exceeded"
   | "storage_profile_unavailable"
   | "storage_profile_disabled"
   | "storage_provider_unavailable";
@@ -82,6 +84,7 @@ const ERROR_STATUS: Record<MediaSourceErrorCode, number> = {
   unsafe_svg_upload: 400,
   image_too_large: 422,
   media_quota_exceeded: 413,
+  site_media_quota_exceeded: 413,
   storage_profile_unavailable: 503,
   storage_profile_disabled: 409,
   storage_provider_unavailable: 503,
@@ -473,7 +476,9 @@ export async function importMediaSourceItem(input: {
   });
   if (!inspection.ok) throw new MediaSourceError(inspection.code, inspection.message);
   const overQuota = () => new MediaSourceError("media_quota_exceeded", "Media Space quota exceeded.");
-  // An early answer for a Space that is plainly full; the reservation below is what decides.
+  const siteFull = () => new MediaSourceError("site_media_quota_exceeded", "The site's media storage is full.");
+  // Early answers for a Site or Space that is plainly full; the reservation below is what decides.
+  if (await isSiteMediaFullFor(site.id, file.body.byteLength)) throw siteFull();
   if (space.quotaBytes !== null && space.usedBytes + space.reservedBytes + file.body.byteLength > space.quotaBytes) {
     throw overQuota();
   }
@@ -515,7 +520,7 @@ export async function importMediaSourceItem(input: {
         title: file.title,
         altText: file.altText,
       });
-      if (!asset) throw overQuota();
+      if (typeof asset === "string") throw asset === "site-full" ? siteFull() : overQuota();
       return { asset, created: true };
     });
     if (!outcome.created) await written.discard?.();

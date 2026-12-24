@@ -17,7 +17,6 @@ import { schedulePhisUserEventDelivery } from "@/lib/addons/user-events";
 import { requirePhisSiteRequest } from "@/lib/api-v1-site-request";
 import { getPool, withTransaction } from "@/lib/db";
 import { notifyPhiPerson } from "@/lib/notifications/enqueue";
-import { getSiteMailConfig } from "@/lib/form-config";
 import { logRuntimeEvent } from "@/lib/log";
 import { hashPassword } from "@/lib/password";
 import { decryptRegistrationPassword } from "@/lib/registration-secret";
@@ -121,7 +120,6 @@ export async function POST(request: Request) {
   }
 
   try {
-    const siteConfig = await getSiteMailConfig(site.id);
     const normalizedEmail = intent.email?.trim() ?? "";
     if (!normalizedEmail) {
       return NextResponse.json(

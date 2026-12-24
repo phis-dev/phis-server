@@ -10,6 +10,7 @@ import {
   ensureSiteMediaSpace,
   getMediaStorageProfile,
   isPhiMediaObjectSizeAllowed,
+  isSiteMediaFullFor,
 } from "@/db/media-spaces";
 import {
   deleteSiteModuleMediaFile,
@@ -33,7 +34,7 @@ import {
   PHIS_MODULE_MEDIA_FOLDER_NAME_MAX_LENGTH,
   PHIS_MODULE_MEDIA_TEXT_MAX_LENGTH,
   type PhisModuleMediaOutcome,
-} from "@/lib/module-media";
+} from "@phis/contracts/module-media";
 
 /**
  * The import of a Module package's media into a Site's library (design/MODULE_MEDIA.md, section 5).
@@ -197,6 +198,9 @@ export async function importModuleMediaFile(site: Site, input: PhisModuleMediaFi
   });
   if (!inspection.ok) return fail(inspection.code, inspection.message);
   const overQuota = () => fail("media_quota_exceeded", "The Site Space's quota is used up.");
+  const siteFull = () => fail("site_media_quota_exceeded", "The site's media storage is full.");
+  // Early answers for a Site or Space that is plainly full; the reservation below is what decides.
+  if (await isSiteMediaFullFor(site.id, input.body.byteLength)) return siteFull();
   if (space.quotaBytes !== null && space.usedBytes + space.reservedBytes + input.body.byteLength > space.quotaBytes) {
     return overQuota();
   }
@@ -220,7 +224,7 @@ export async function importModuleMediaFile(site: Site, input: PhisModuleMediaFi
         site, space, profile, inspection, object, folderId, originalName,
         title: input.title, altText: input.alt, meta: { source: "module", package: packageName, key },
       });
-      if (!asset) return { outcome: overQuota(), created: false };
+      if (typeof asset === "string") return { outcome: asset === "site-full" ? siteFull() : overQuota(), created: false };
       await writeSiteModuleMediaFile(db, { siteId: site.id, packageName, key, assetId: asset.id, sourceChecksum: sha256, flags: 0 });
       return {
         created: true,

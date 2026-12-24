@@ -6,6 +6,7 @@ import { isPhisSecretInstanceError } from "@phis/contracts/addon";
 
 import type { PhisSecretInstanceScope, PhisSecretInstanceWriteResult } from "@/db/server-secret-instances.mts";
 import { getPhisAddonInstalledManifest } from "@/lib/addons/installed";
+import { readPhiBoundedBody } from "@/lib/helpers/request";
 import { schedulePhisAddonEventDelivery } from "@/lib/addons/event-trigger";
 import type { SiteAdminApiGuardedContext } from "@/lib/guards/site-admin-api";
 import { logRuntimeEvent } from "@/lib/log";
@@ -51,15 +52,16 @@ export function phisSecretInstanceScopeOf(context: SiteAdminApiGuardedContext): 
 
 /** The JSON body of a write, or a refusal that says nothing of what was sent. */
 export async function readPhisSecretInstanceBody(request: Request): Promise<unknown> {
-  let text: string;
+  let bytes: Uint8Array | null;
   try {
-    text = await request.text();
+    bytes = await readPhiBoundedBody(request, BODY_MAX_BYTES);
   } catch {
     throw phisSecretInstanceError("invalid", "The request body could not be read.");
   }
-  if (Buffer.byteLength(text, "utf8") > BODY_MAX_BYTES) {
+  if (!bytes) {
     throw phisSecretInstanceError("invalid", `The request body is larger than ${BODY_MAX_BYTES} bytes.`);
   }
+  const text = new TextDecoder().decode(bytes);
   try {
     return JSON.parse(text) as unknown;
   } catch {

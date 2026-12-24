@@ -1,6 +1,7 @@
 import { PHIS_SITE_READY_PATH } from "@phis/contracts/http";
+import { readPhisSiteHostFile, type PhisSiteHostFile } from "@phis/contracts/site-host";
 
-import { PHIS_DEFAULT_SITE_INSTANCE_ROOT, PHIS_DEFAULT_SITE_SOURCE_ROOT } from "./host-layout.ts";
+import { PHIS_DEFAULT_SITE_SOURCE_ROOT } from "./host-layout.ts";
 import { PHIS_SITE_CREDENTIAL_FILE, PHIS_SITE_CREDENTIAL_NAME } from "./site-credential-names.ts";
 import {
   PHI_ACME_WEBROOT,
@@ -12,23 +13,52 @@ import {
   renderNginxSslLines,
 } from "./proxy-tls-blocks.ts";
 import { renderCaddySiteBlock } from "./caddy-blocks.ts";
+import { PHIS_SITE_PROXY_CLEARED_HEADERS } from "./proxy-cleared-headers.ts";
 
 const DEFAULT_LOCAL_HOST = "localhost";
 const DEFAULT_INSTANCE_PORT_BASE = 52000;
 
-/** `sites.staticPoolReleases`: how many of the newest releases a Site's static pool keeps (site-static-pool.mts). */
+/** `sites.staticPoolReleases`: how many of the newest releases a Site's static pool keeps (`phis-site static`). */
 export const PHIS_STATIC_POOL_RELEASES_DEFAULT = 3;
 export const PHIS_STATIC_POOL_RELEASES_MIN = 1;
 export const PHIS_STATIC_POOL_RELEASES_MAX = 50;
 /** The static pool's directory in the Site's source directory, unless `sites.staticPoolPathRoot` is set. */
 export const PHIS_SITE_STATIC_POOL_DIRECTORY = "static-pool";
 
-/** `--instances`: at most this many instances of one Site on one host. */
+/** `sites.overrides.<key>.localInstances`: at most this many instances of one Site on one host. */
 export const PHIS_SITE_INSTANCES_MAX = 16;
 /** Instance n of a Site listens on its port plus (n - 1) times this, as PHIS-SITE-HOST-ARCHITECTURE's 53007/53107. */
 export const PHIS_SITE_INSTANCE_PORT_STEP = 100;
 /** How long a stopping instance may finish the requests it has (Next closes its listener on SIGTERM first). */
 const SITE_STOP_TIMEOUT_SECONDS = 30;
+/** Where `phis-site` is, unless `sites.overrides.<key>.cliPath` says otherwise. */
+export const PHIS_SITE_CLI_DEFAULT_PATH = "/usr/bin/phis-site";
+/** How long `phis-site` waits in the build unit for a free build slot of the host (its `PHIS_LOCK_WAIT_MS`). */
+const SITE_BUILD_LOCK_WAIT_SECONDS = 5000;
+/** How long a Site's build may take once it has its slot. */
+const SITE_BUILD_RUN_SECONDS = 5400;
+/** `TimeoutStartSec` of the build unit: it covers the wait and the build, so a build that waited is not ended early. */
+const SITE_BUILD_TIMEOUT_SECONDS = SITE_BUILD_LOCK_WAIT_SECONDS + SITE_BUILD_RUN_SECONDS;
+
+/** `sites.limits` and `sites.overrides.<key>.limits`: what a Site's units may take. A value not set is no limit. */
+export type PhiSiteLimits = {
+  /** The Site's slice: every instance and the build together. */
+  memoryMaxMb?: number;
+  instanceMemoryMaxMb?: number;
+  buildMemoryMaxMb?: number;
+  /** The slice; 100 is one processor. */
+  cpuQuotaPercent?: number;
+  /** The slice. */
+  tasksMax?: number;
+};
+
+export const PHIS_SITE_LIMIT_KEYS = [
+  "memoryMaxMb",
+  "instanceMemoryMaxMb",
+  "buildMemoryMaxMb",
+  "cpuQuotaPercent",
+  "tasksMax",
+] as const satisfies readonly (keyof PhiSiteLimits)[];
 const DEFAULT_NGINX_CLIENT_MAX_BODY_SIZE = "2g";
 /** The same limit in Caddy's units. */
 const DEFAULT_CADDY_MAX_BODY_SIZE = "2GB";
@@ -54,7 +84,11 @@ export type SiteConfigTarget =
   | "caddy"
   | "systemd"
   | "docker-compose"
-  | "runtime";
+  | "runtime"
+  | "slice"
+  | "build"
+  | "polkit"
+  | "host";
 
 export type SiteLocation = {
   host: string;
@@ -96,12 +130,18 @@ export type SiteDeploymentOverride = {
   user?: string;
   /** The unit's group; the account's own group where unset. */
   group?: string;
+  /** How many instances of the Site run on its host; 1 when unset. */
+  localInstances?: number;
+  /** Laid over `sites.limits`, field by field. */
+  limits?: PhiSiteLimits;
+  /** Where `phis-site` is on the Site's host, for the build unit. */
+  cliPath?: string;
 };
 
 export type SiteDeploymentSettings = {
   sourcePathRoot?: string;
-  instancePathRoot?: string;
   basePort?: number;
+  limits?: PhiSiteLimits;
   staticPoolPathRoot?: string;
   staticPoolReleases?: number;
   overrides?: Record<string, SiteDeploymentOverride>;
@@ -111,11 +151,6 @@ export type SiteRenderOptions = {
   useSource?: boolean;
   /** Which instance a systemd unit is for, as `phis site config runtime` numbers them. */
   instanceIndex?: number;
-  /**
-   * `--instances <n>`: n numbered instances of the Site on this host (`resolveSiteLocalInstances`), one
-   * systemd template unit for all of them and a web server pool over all of them.
-   */
-  instances?: number;
   /**
    * nginx and Apache: serve the Site on 443 and redirect port 80 there, the way `phis proxy tls` serves
    * the server. Set when the stage's proxy record says `tls: true`, so a Site behind that web server
@@ -166,8 +201,8 @@ export function hasSiteSourceOverride(
 }
 
 /**
- * The Site's source directory from the configuration alone: what the commands that run on the Site's host
- * without the database (`phis site static`, `phis site actions-key`) need of the Site.
+ * The Site's source directory from the configuration alone: what the files for the Site's host need of it,
+ * without the database.
  */
 export function resolveSiteSourcePath(site: Pick<SiteDeploymentRecord, "key">, settings?: SiteDeploymentSettings) {
   return resolveSiteOverride(site as SiteDeploymentRecord, settings)?.source?.path?.trim()
@@ -194,8 +229,9 @@ export function resolveSiteSource(
   };
 }
 
+/** The link in the Site's source directory to the release an instance runs (`phis-site release use`). */
 function defaultInstancePath(site: Pick<SiteDeploymentRecord, "key">, settings?: SiteDeploymentSettings) {
-  return `${normalizePathRoot(settings?.instancePathRoot, PHIS_DEFAULT_SITE_INSTANCE_ROOT)}/${site.key}`;
+  return `${resolveSiteSourcePath(site, settings).replace(/\/+$/, "")}/current`;
 }
 
 function buildDefaultInstance(site: SiteDeploymentRecord, settings?: SiteDeploymentSettings): SiteLocation {
@@ -237,10 +273,15 @@ function isLocalHost(host: string) {
   return ["localhost", "127.0.0.1", "::1", "[::1]"].includes(host.trim().toLowerCase());
 }
 
+/** One name per machine: this host's several names are one, so ports on them meet. */
+export function normalizePhisSiteHostName(host: string) {
+  return isLocalHost(host) ? DEFAULT_LOCAL_HOST : host.trim().toLowerCase();
+}
+
 /**
  * The paths of the Site's instances on this host, from the configuration alone (no port, no Site row): the
  * links whose targets are the releases running here. The numbered ones beside them (`<path>@<n>`) are found
- * on disk (site-static-pool.mts).
+ * on disk (`phis-site static`).
  */
 export function resolveSiteLocalInstancePaths(site: Pick<SiteDeploymentRecord, "key">, settings?: SiteDeploymentSettings) {
   const overrideInstances = resolveSiteOverride(site as SiteDeploymentRecord, settings)?.instances;
@@ -265,10 +306,56 @@ export function resolvePrimaryInstance(
 export type SiteLocalInstance = SiteLocation & { number: number; port: number };
 
 /**
+ * `sites.overrides.<key>.localInstances`: how many instances of the Site run on its host, 1 when unset.
+ * Read strictly: a value that is no such number is an error, not 1.
+ */
+export function resolveSiteLocalInstanceCount(site: Pick<SiteDeploymentRecord, "key">, settings?: SiteDeploymentSettings) {
+  const value: unknown = resolveSiteOverride(site as SiteDeploymentRecord, settings)?.localInstances;
+  if (value === undefined) return 1;
+  if (typeof value !== "number" || !Number.isInteger(value) || value < 1 || value > PHIS_SITE_INSTANCES_MAX) {
+    throw new Error(
+      `sites.overrides.${site.key}.localInstances must be an integer from 1 to ${PHIS_SITE_INSTANCES_MAX}, not ${JSON.stringify(value)}.`,
+    );
+  }
+  return value;
+}
+
+function readSiteLimits(value: unknown, setting: string): PhiSiteLimits {
+  if (value === undefined) return {};
+  if (typeof value !== "object" || value === null || Array.isArray(value)) throw new Error(`${setting} must be an object.`);
+  const unknown = Object.keys(value).find((name) => !(PHIS_SITE_LIMIT_KEYS as readonly string[]).includes(name));
+  if (unknown !== undefined) throw new Error(`${setting}.${unknown} is not a limit; the limits are ${PHIS_SITE_LIMIT_KEYS.join(", ")}.`);
+  for (const [name, limit] of Object.entries(value)) {
+    if (typeof limit !== "number" || !Number.isSafeInteger(limit) || limit < 1) {
+      throw new Error(`${setting}.${name} must be a whole number of at least 1, not ${JSON.stringify(limit)}.`);
+    }
+  }
+  return value as PhiSiteLimits;
+}
+
+/** The Site's limits: `sites.limits` with `sites.overrides.<key>.limits` laid over it, each read strictly. */
+export function resolveSiteLimits(site: Pick<SiteDeploymentRecord, "key">, settings?: SiteDeploymentSettings): PhiSiteLimits {
+  return {
+    ...readSiteLimits(settings?.limits, "sites.limits"),
+    ...readSiteLimits(resolveSiteOverride(site as SiteDeploymentRecord, settings)?.limits, `sites.overrides.${site.key}.limits`),
+  };
+}
+
+/** `sites.overrides.<key>.cliPath`, an absolute path a unit can name, else `PHIS_SITE_CLI_DEFAULT_PATH`. */
+export function resolveSiteCliPath(site: Pick<SiteDeploymentRecord, "key">, settings?: SiteDeploymentSettings) {
+  const value: unknown = resolveSiteOverride(site as SiteDeploymentRecord, settings)?.cliPath;
+  if (value === undefined) return PHIS_SITE_CLI_DEFAULT_PATH;
+  if (typeof value !== "string" || !value.startsWith("/") || /[\s"'\\%$]/u.test(value)) {
+    throw new Error(`sites.overrides.${site.key}.cliPath must be an absolute path without blanks or quotes, not ${JSON.stringify(value)}.`);
+  }
+  return value;
+}
+
+/**
  * Several instances of one Site on this host, numbered from 1: instance n runs from `<instance path>@<n>`
  * -- a link of its own, so one instance can switch to a new release while the others still run the old
  * one -- and listens on the primary instance's port plus (n - 1) times `PHIS_SITE_INSTANCE_PORT_STEP`.
- * `phis site config systemd|nginx|apache|caddy --instances <n>` all number them this way.
+ * `sites.overrides.<key>.localInstances` says how many there are; every template numbers them this way.
  */
 export function resolveSiteLocalInstances(
   site: SiteDeploymentRecord,
@@ -276,11 +363,11 @@ export function resolveSiteLocalInstances(
   count: number,
 ): SiteLocalInstance[] {
   if (!Number.isInteger(count) || count < 1 || count > PHIS_SITE_INSTANCES_MAX) {
-    throw new Error(`--instances takes a number from 1 to ${PHIS_SITE_INSTANCES_MAX}, not ${count}.`);
+    throw new Error(`A Site has 1 to ${PHIS_SITE_INSTANCES_MAX} instances on a host, not ${count}.`);
   }
   const primary = resolvePrimaryInstance(site, settings);
   if (!isLocalHost(primary.host)) {
-    throw new Error(`Site ${site.key} runs on ${primary.host}; --instances numbers the instances on this host.`);
+    throw new Error(`Site ${site.key} runs on ${primary.host}; localInstances numbers the instances on this host.`);
   }
   const port = requireInstancePort(primary, "systemd");
   return Array.from({ length: count }, (_, index) => {
@@ -294,11 +381,11 @@ export function resolveSiteLocalInstances(
 
 /**
  * The directory under `/run` that systemd gives a Site's instance (`RuntimeDirectory=`), where
- * `phis site drain` leaves the file the Site's readiness reads. systemd removes it when the instance
+ * `phis-site drain` leaves the file the Site's readiness reads. systemd removes it when the instance
  * stops, so a restart is never drained.
  *
  * Instance n's is `phis-site-<key>@<n>`, as its unit is `phis-site-<key>@<n>`. A site key holds letters,
- * digits and `-` but never `@`, so the name cannot be another Site's: with `-<n>`, instance 2 of `shop`
+ * digits, `-`, `_` and `.` but never `@`, so the name cannot be another Site's: with `-<n>`, instance 2 of `shop`
  * and the single unit of a Site keyed `shop-2` shared `/run/phis-site-shop-2`.
  */
 export function resolveSiteRuntimeDirectoryName(siteKey: string, instance?: number) {
@@ -400,14 +487,14 @@ export function resolveSiteUnitInaccessiblePaths(input: {
     if (inside) {
       throw new Error(
         `Site ${input.site.key}'s ${inside} lies in ${value}, which its unit hides from the Site: move the Site's `
-          + "directories out of the Core's (sites.sourcePathRoot, sites.instancePathRoot, sites.staticPoolPathRoot).",
+          + "directories out of the Core's (sites.sourcePathRoot, sites.staticPoolPathRoot).",
       );
     }
   }
   return [...new Set(paths)].sort();
 }
 
-/** Where a Site's static pool lies (site-static-pool.mts): `<sites.staticPoolPathRoot>/<key>`, else in its source. */
+/** Where a Site's static pool lies (`phis-site static`): `<sites.staticPoolPathRoot>/<key>`, else in its source. */
 export function resolveSiteStaticPool(site: Pick<SiteDeploymentRecord, "key">, settings?: SiteDeploymentSettings) {
   const root = settings?.staticPoolPathRoot?.trim();
   if (root) return `${normalizePathRoot(root, root)}/${site.key}`;
@@ -428,11 +515,10 @@ export function resolveSiteStaticPoolReleases(settings?: SiteDeploymentSettings)
   return value;
 }
 
-/** What the web server proxies to: the numbered instances with `--instances`, else every configured one. */
-function resolveProxyTargets(site: SiteDeploymentRecord, settings?: SiteDeploymentSettings, options?: SiteRenderOptions) {
-  return options?.instances === undefined
-    ? resolveSiteInstances(site, settings)
-    : resolveSiteLocalInstances(site, settings, options.instances);
+/** What the web server proxies to: the numbered instances where a Site has several here, else every configured one. */
+function resolveProxyTargets(site: SiteDeploymentRecord, settings?: SiteDeploymentSettings) {
+  const count = resolveSiteLocalInstanceCount(site, settings);
+  return count === 1 ? resolveSiteInstances(site, settings) : resolveSiteLocalInstances(site, settings, count);
 }
 
 function requireInstancePort(instance: SiteLocation, target: SiteConfigTarget) {
@@ -443,9 +529,42 @@ function requireInstancePort(instance: SiteLocation, target: SiteConfigTarget) {
   return instance.port;
 }
 
-/** An nginx name for this Site: variable names allow letters, digits and `_` only. */
+/**
+ * An nginx name for this Site: variable names allow letters, digits and `_` only. A key holds `-`, `.` and
+ * `_`, so writing all of them as `_` would give `shop-a`, `shop.a` and `shop_a` one name. A key without `.`
+ * and `_` keeps `phis_site_<key>`; one with either is `phis_sitex_<key>_<one letter per separator>`
+ * (`d`ash, `p`oint, `u`nderscore), which no two keys share.
+ */
 function nginxName(site: SiteDeploymentRecord) {
-  return `phis_site_${site.key.replace(/[^a-z0-9_]/gi, "_")}`;
+  const masked = site.key.replace(/[^a-z0-9]/gu, "_");
+  if (!/[._]/u.test(site.key)) return `phis_site_${masked}`;
+  const letters: Record<string, string> = { "-": "d", ".": "p", _: "u" };
+  return `phis_sitex_${masked}_${[...site.key].map((character) => letters[character] ?? "").join("")}`;
+}
+
+/**
+ * A path a unit file can name: absolute, with nothing systemd reads otherwise -- a blank ends a value of
+ * `Environment=` or an argument, `%` is a specifier, `$` a variable.
+ */
+function requireUnitPath(value: string, setting: string) {
+  if (!value.startsWith("/") || /[\s"'\\%$]/u.test(value)) {
+    throw new Error(`${setting} must be an absolute path without blanks or quotes, not ${JSON.stringify(value)}.`);
+  }
+  return value;
+}
+
+/** The Site's source directory as its units name it. */
+function requireUnitSourcePath(site: SiteDeploymentRecord, settings?: SiteDeploymentSettings) {
+  return requireUnitPath(resolveSiteSource(site, settings).path, `Site ${site.key}'s source path`).replace(/\/+$/u, "");
+}
+
+/**
+ * The Site's name in a unit's `Description=`. A Site Admin may write the name, and root installs the unit:
+ * a line break would start a directive of its own, a `\` at the end would continue into the next line, and
+ * `%` is a specifier.
+ */
+function unitDescriptionName(site: SiteDeploymentRecord) {
+  return site.name.replace(/[\u0000-\u001f\u007f\u0085\u2028\u2029\\]+/gu, " ").trim().replaceAll("%", "%%");
 }
 
 /**
@@ -470,6 +589,8 @@ function buildProxyHeaderLines(connectionVariable: string, extraHeaders: string[
     "proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;",
     // The Site answers uncompressed, and nginx compresses: Brotli where it can, which Next cannot.
     'proxy_set_header Accept-Encoding "";',
+    // Nothing a caller sends under these names reaches the Site.
+    ...PHIS_SITE_PROXY_CLEARED_HEADERS.map((header) => `proxy_set_header ${header} "";`),
     ...extraHeaders,
   ]
     .map((line) => `    ${line}`)
@@ -510,8 +631,8 @@ const READY_ROUTE_NOTE = [
 const STATIC_CACHE_CONTROL = "public, max-age=31536000, immutable";
 
 /**
- * Where the web server reads `/_next/static/` from: the Site's static pool (`src/lib/site-static-pool.mts`),
- * which `phis update` fills with every release's `.next/static` -- the `.br` and `.gz` copies beside each
+ * Where the web server reads `/_next/static/` from: the Site's static pool (`phis-site static`),
+ * which `phis-site update` fills with every release's `.next/static` -- the `.br` and `.gz` copies beside each
  * file included -- and keeps for the newest `sites.staticPoolReleases` releases and every release an
  * instance runs. So instances on different releases can stand behind one web server: a page from either
  * names files that are there. Only a Site with an instance on this host builds here, so a Site whose
@@ -526,9 +647,8 @@ type SiteStaticSource = { kind: "pool"; directory: string };
 function resolveStaticSource(
   site: SiteDeploymentRecord,
   settings?: SiteDeploymentSettings,
-  options?: SiteRenderOptions,
 ): SiteStaticSource | null {
-  if (!resolveProxyTargets(site, settings, options).some((target) => isLocalHost(target.host))) return null;
+  if (!resolveProxyTargets(site, settings).some((target) => isLocalHost(target.host))) return null;
   return { kind: "pool", directory: `${resolveSiteStaticPool(site, settings)}/_next/static` };
 }
 
@@ -576,8 +696,8 @@ function renderNginxBrotliNote() {
 function renderNginxStaticLocation(staticRoot: string) {
   return `
   # Next's build files, from the Site's static pool: the files of the last releases side by side, with the
-  # compressed copies \`phis update\` wrote, so instances on different releases can share this server.
-  # \`phis update\` fills it; \`phis site static sync\` fills it from the releases the instances run.
+  # compressed copies \`phis-site update\` wrote, so instances on different releases can share this server.
+  # \`phis-site update\` fills it; \`phis-site static sync\` fills it from the releases the instances run.
   # add_header here replaces any of the server block's: repeat a server-wide one
   # (Strict-Transport-Security) in this location.
   location ^~ /_next/static/ {
@@ -601,12 +721,12 @@ function renderNginxStaticLocation(staticRoot: string) {
  * The container profile is deliberately not the same: there, `0.0.0.0` is the interface the sibling
  * container reaches, and the boundary is `expose` rather than the bind address.
  *
- * One unit per configured instance, chosen by `instanceIndex`, each on its own port and path; or, with
- * `instances`, one template unit for n numbered instances on this host (`buildSystemdTemplateUnit`).
+ * One unit per configured instance, chosen by `instanceIndex`, each on its own port and path; or, where the
+ * Site has several instances here (`localInstances`), one template unit for them (`buildSystemdTemplateUnit`).
  *
  * Stopping is graceful: on SIGTERM Next closes its listener and finishes the requests it has, then exits
  * with 143, which is a clean stop here; `TimeoutStopSec` bounds it. There is no `ExecStop`: a Site
- * instance is taken out of rotation with `phis site drain`, which its readiness (`/api/site/ready`)
+ * instance is taken out of rotation with `phis-site drain`, which its readiness (`/api/site/ready`)
  * reports, before it stops. The drain file lies in the unit's `RuntimeDirectory`, which systemd removes
  * when the instance stops, so the next start is ready again.
  */
@@ -615,11 +735,12 @@ export function buildSystemdUnit(
   settings?: SiteDeploymentSettings,
   options?: SiteRenderOptions,
 ) {
-  if (options?.instances !== undefined) {
-    if (options.instanceIndex !== undefined) {
-      throw new Error("--instance picks one configured instance and --instances numbers them; give one of them.");
+  const count = resolveSiteLocalInstanceCount(site, settings);
+  if (count > 1) {
+    if (options?.instanceIndex !== undefined) {
+      throw new Error(`--instance picks one configured instance, and ${site.key} has ${count} numbered ones (localInstances).`);
     }
-    return buildSystemdTemplateUnit(site, settings, options.instances, options);
+    return buildSystemdTemplateUnit(site, settings, count, options);
   }
   const instances = resolveSiteInstances(site, settings);
   const instance = options?.instanceIndex === undefined
@@ -631,18 +752,20 @@ export function buildSystemdUnit(
     );
   }
   const port = requireInstancePort(instance, "systemd");
+  requireUnitPath(instance.path, `Site ${site.key}'s instance path`);
   // The drain file of the primary instance's unit; a unit picked by --instance has none, as two of them may share a host.
   const runtimeDirectory = options?.instanceIndex === undefined
-    ? `# phis site drain --key ${site.key} leaves its file here; it goes when the instance stops.
+    ? `# phis-site drain --site ${site.key} leaves its file here; it goes when the instance stops.
 RuntimeDirectory=${resolveSiteRuntimeDirectoryName(site.key)}
 `
     : "";
   return `[Unit]
-Description=${site.name} site runtime (${instance.host}:${port})
+Description=${unitDescriptionName(site)} site runtime (${instance.host}:${port})
 After=network.target
-
+${renderSystemdStartLimitLines()}
 [Service]
 ${renderSystemdAccountLines(site, settings)}WorkingDirectory=${instance.path}
+${renderSystemdSliceLines(site, settings)}
 Environment=NODE_ENV=production
 Environment=HOSTNAME=127.0.0.1
 Environment=PORT=${port}
@@ -650,6 +773,133 @@ ${renderSystemdServiceCommon(site, settings, options)}${runtimeDirectory}ExecSta
 ${renderSystemdStopLines()}
 [Install]
 WantedBy=multi-user.target`;
+}
+
+/** A Site that keeps failing to start stops being restarted after ten tries in a minute. */
+function renderSystemdStartLimitLines() {
+  return `StartLimitIntervalSec=60
+StartLimitBurst=10
+`;
+}
+
+/** The Site's slice, and one instance's own memory limit where it has one. */
+function renderSystemdSliceLines(site: SiteDeploymentRecord, settings?: SiteDeploymentSettings) {
+  const { instanceMemoryMaxMb } = resolveSiteLimits(site, settings);
+  return `Slice=${resolveSiteSliceName(site.key)}
+${instanceMemoryMaxMb === undefined ? "" : `MemoryMax=${instanceMemoryMaxMb}M\n`}`;
+}
+
+/**
+ * The Site's slice. A `-` in a slice's name makes a level of the hierarchy -- `phis-site-shop-2.slice` would
+ * lie under `phis-site-shop.slice` and share its limits -- so a key's `-` is written `\x2d`.
+ */
+export function resolveSiteSliceName(siteKey: string) {
+  return `phis-site-${siteKey.replace(/-/gu, "\\x2d")}.slice`;
+}
+
+/** The unit that builds the Site: an instance name no other Site's units can take, as no key holds `@`. */
+export function resolveSiteBuildUnitName(siteKey: string) {
+  return `phis-site-${siteKey}@build.service`;
+}
+
+/** The slice every unit of the Site runs in, with the limits of the Site as a whole. */
+export function buildSystemdSlice(site: SiteDeploymentRecord, settings?: SiteDeploymentSettings) {
+  const limits = resolveSiteLimits(site, settings);
+  const lines = [
+    limits.memoryMaxMb === undefined ? null : `MemoryMax=${limits.memoryMaxMb}M`,
+    limits.cpuQuotaPercent === undefined ? null : `CPUQuota=${limits.cpuQuotaPercent}%`,
+    limits.tasksMax === undefined ? null : `TasksMax=${limits.tasksMax}`,
+  ].filter((line): line is string => line !== null);
+  return `# /etc/systemd/system/${resolveSiteSliceName(site.key)}
+[Unit]
+Description=${unitDescriptionName(site)} site
+
+[Slice]
+${lines.map((line) => `${line}\n`).join("")}`;
+}
+
+/**
+ * The unit `phis-site update` starts to build: as the Site's account, in its slice, one build at a time per
+ * host (`build-run` waits for its turn), with an npm cache of the Site's own.
+ */
+export function buildSystemdBuildUnit(
+  site: SiteDeploymentRecord,
+  settings?: SiteDeploymentSettings,
+  options?: SiteRenderOptions,
+) {
+  const source = requireUnitSourcePath(site, settings);
+  const { buildMemoryMaxMb } = resolveSiteLimits(site, settings);
+  return `# /etc/systemd/system/${resolveSiteBuildUnitName(site.key)}
+[Unit]
+Description=${unitDescriptionName(site)} site build
+
+[Service]
+Type=oneshot
+${renderSystemdAccountLines(site, settings)}WorkingDirectory=${source}
+Slice=${resolveSiteSliceName(site.key)}
+${buildMemoryMaxMb === undefined ? "" : `MemoryMax=${buildMemoryMaxMb}M\n`}OOMScoreAdjust=500
+${renderSystemdHardeningLines(options)}Environment=npm_config_cache=${source}/.phis/npm-cache
+ExecStart=${resolveSiteCliPath(site, settings)} build-run ${site.key}
+# Up to ${SITE_BUILD_LOCK_WAIT_SECONDS} s waiting for a free build slot of the host, plus ${SITE_BUILD_RUN_SECONDS} s for the build.
+TimeoutStartSec=${SITE_BUILD_TIMEOUT_SECONDS}
+`;
+}
+
+/**
+ * The polkit rule that lets the Site's account restart its own units and start and stop its build, and
+ * nothing else; `enable` stays root's. A site key holds lower-case letters, digits, `-`, `_` and `.`; the
+ * last means any character to a regular expression, so the key is escaped there.
+ */
+export function buildPolkitRule(site: SiteDeploymentRecord, settings?: SiteDeploymentSettings) {
+  const { user } = resolveSiteServiceAccount(site, settings);
+  const keyPattern = site.key.replace(/[.*+?^${}()|[\]\\/]/gu, "\\$&");
+  return `// /etc/polkit-1/rules.d/60-phis-site-${site.key}.rules
+polkit.addRule(function (action, subject) {
+  if (action.id !== "org.freedesktop.systemd1.manage-units" || subject.user !== "${user}") return;
+  var unit = action.lookup("unit"), verb = action.lookup("verb");
+  if (/^phis-site-${keyPattern}(@[0-9]+)?\\.service$/.test(unit) && verb === "restart") return polkit.Result.YES;
+  if (unit === "${resolveSiteBuildUnitName(site.key)}" && (verb === "start" || verb === "stop")) return polkit.Result.YES;
+});
+`;
+}
+
+/** The instances the Site has on its host, as its units and links are named. */
+export function resolveSiteHostInstances(site: SiteDeploymentRecord, settings?: SiteDeploymentSettings) {
+  const count = resolveSiteLocalInstanceCount(site, settings);
+  if (count === 1) {
+    const primary = resolvePrimaryInstance(site, settings);
+    if (!isLocalHost(primary.host)) throw new Error(`Site ${site.key} runs on ${primary.host}; it has no instance on a host of its own.`);
+    return [{
+      id: "single",
+      port: requireInstancePort(primary, "host"),
+      linkPath: primary.path,
+      unit: `phis-site-${site.key}.service`,
+      runtimeDirectory: `/run/${resolveSiteRuntimeDirectoryName(site.key)}`,
+    }];
+  }
+  return resolveSiteLocalInstances(site, settings, count).map((instance) => ({
+    id: String(instance.number),
+    port: instance.port,
+    linkPath: instance.path,
+    unit: `phis-site-${site.key}@${instance.number}.service`,
+    runtimeDirectory: `/run/${resolveSiteRuntimeDirectoryName(site.key, instance.number)}`,
+  }));
+}
+
+/**
+ * `/etc/phis/sites/<key>.json` (`PhisSiteHostFile`), which root writes and `phis-site` reads, so nothing the
+ * Site's account can change decides what root's units run. A development host removes `buildUnit` from it.
+ */
+export function buildSiteHostFile(site: SiteDeploymentRecord, settings?: SiteDeploymentSettings): PhisSiteHostFile {
+  return readPhisSiteHostFile({
+    formatVersion: 1,
+    siteKey: site.key,
+    sourcePath: resolveSiteSource(site, settings).path,
+    staticPoolPath: resolveSiteStaticPool(site, settings),
+    staticPoolReleases: resolveSiteStaticPoolReleases(settings),
+    buildUnit: resolveSiteBuildUnitName(site.key),
+    instances: resolveSiteHostInstances(site, settings),
+  });
 }
 
 /**
@@ -678,7 +928,7 @@ ${options.inaccessiblePaths.map((value) => `InaccessiblePaths=-${value}`).join("
 }
 
 function renderSystemdServiceCommon(site: SiteDeploymentRecord, settings: SiteDeploymentSettings | undefined, options: SiteRenderOptions | undefined) {
-  const credentialFile = `${resolveSiteSource(site, settings).path.replace(/\/+$/, "")}/${PHIS_SITE_CREDENTIAL_FILE}`;
+  const credentialFile = `${requireUnitSourcePath(site, settings)}/${PHIS_SITE_CREDENTIAL_FILE}`;
   return `# The Site's transport key (phis site credential), read by the Site from $CREDENTIALS_DIRECTORY/${PHIS_SITE_CREDENTIAL_NAME}.
 LoadCredential=${PHIS_SITE_CREDENTIAL_NAME}:${credentialFile}
 ${renderSystemdHardeningLines(options)}# Rendered Public pages are kept in this process's memory, 128 MB unless set here. Every instance holds
@@ -692,6 +942,7 @@ function renderSystemdStopLines() {
 SuccessExitStatus=143
 TimeoutStopSec=${SITE_STOP_TIMEOUT_SECONDS}
 Restart=always
+RestartSec=2
 `;
 }
 
@@ -703,32 +954,32 @@ Restart=always
  * reads the unit, and the variable it names when it starts the process -- so one file holds the whole
  * mapping, and a number that is not listed refuses to start rather than fall back to Next's port 3000.
  * Each instance runs from its own link, `<instance path>@<n>`, and has its own runtime directory for
- * `phis site drain --instance <n>`.
+ * `phis-site drain --instance <n>`.
  */
 function buildSystemdTemplateUnit(
   site: SiteDeploymentRecord,
   settings: SiteDeploymentSettings | undefined,
   count: number,
-  options: SiteRenderOptions,
+  options: SiteRenderOptions | undefined,
 ) {
   const instances = resolveSiteLocalInstances(site, settings, count);
-  const primaryPath = instances[0]!.path.replace(/@1$/u, "");
+  const primaryPath = requireUnitPath(instances[0]!.path.replace(/@1$/u, ""), `Site ${site.key}'s instance path`);
   const ports = instances.map((instance) => `PHIS_SITE_PORT_${instance.number}=${instance.port}`).join(" ");
   return `# /etc/systemd/system/phis-site-${site.key}@.service -- instances ${instances.map((instance) => instance.number).join(", ")}:
 #   systemctl enable --now ${instances.map((instance) => `phis-site-${site.key}@${instance.number}`).join(" ")}
 # Instance n runs the release ${primaryPath}@<n> links to.
 [Unit]
-Description=${site.name} site runtime, instance %i
+Description=${unitDescriptionName(site)} site runtime, instance %i
 After=network.target
-
+${renderSystemdStartLimitLines()}
 [Service]
 ${renderSystemdAccountLines(site, settings)}WorkingDirectory=${primaryPath}@%i
-Environment=NODE_ENV=production
+${renderSystemdSliceLines(site, settings)}Environment=NODE_ENV=production
 Environment=HOSTNAME=127.0.0.1
 # Instance number to port. A number not listed here does not start.
 Environment=${ports}
 Environment=PHIS_SITE_INSTANCE=%i
-${renderSystemdServiceCommon(site, settings, options)}# phis site drain --key ${site.key} --instance <n> leaves its file here; it goes when the instance stops.
+${renderSystemdServiceCommon(site, settings, options)}# phis-site drain --site ${site.key} --instance <n> leaves its file here; it goes when the instance stops.
 RuntimeDirectory=${resolveSiteRuntimeDirectoryName(site.key)}@%i
 ExecStartPre=/usr/bin/test -n "\${PHIS_SITE_PORT_%i}"
 ExecStart=/usr/bin/env PORT=\${PHIS_SITE_PORT_%i} /usr/bin/node server.js
@@ -765,7 +1016,7 @@ export function buildDockerCompose(site: SiteDeploymentRecord, settings?: SiteDe
  * several Sites can be included side by side.
  *
  * nginx compresses what it proxies (gzip, and Brotli where its module is installed) and sends
- * `/_next/static/` from the Site's static pool with the copies `phis update` compressed. A development
+ * `/_next/static/` from the Site's static pool with the copies `phis-site update` compressed. A development
  * server (`useSource`) builds no release, so there everything is proxied.
  *
  * nginx without NGINX Plus does not probe `/api/site/ready`. It takes an instance out of rotation by its
@@ -782,7 +1033,7 @@ export function buildNginxConfig(
     options?.useSource && hasSiteSourceOverride(site, settings)
       ? resolveSiteSource(site, settings)
       : null;
-  const targets = source ? [source] : resolveProxyTargets(site, settings, options);
+  const targets = source ? [source] : resolveProxyTargets(site, settings);
   const servers = targets.map((target) => {
     const port = requireInstancePort(target, "nginx");
     return `${isLocalHost(target.host) ? "127.0.0.1" : target.host}:${port}`;
@@ -800,7 +1051,7 @@ ${buildProxyHeaderLines(connection, [`proxy_set_header Origin http://${servers[0
 `
     : "";
 
-  const staticRoot = source ? null : resolveStaticSource(site, settings, options)?.directory ?? null;
+  const staticRoot = source ? null : resolveStaticSource(site, settings)?.directory ?? null;
   const location = `${staticRoot ? renderNginxStaticLocation(staticRoot) : ""}
 ${READY_ROUTE_NOTE.map((line) => `  # ${line}`).join("\n")}
   location = ${PHIS_SITE_READY_PATH} {
@@ -862,7 +1113,7 @@ ${serverBlocks}`;
  * Apache: the Site's part of a virtual host. Live compression by output filter -- Brotli first where
  * `mod_brotli` is loaded, gzip (`mod_deflate`) for a browser without it -- on answers the Site sends
  * uncompressed, because the browser's `Accept-Encoding` is not passed on. `/_next/static/` is served from
- * the release on disk: a rewrite picks the `.br` or `.gz` copy `phis update` wrote, `AddEncoding` labels
+ * the release on disk: a rewrite picks the `.br` or `.gz` copy `phis-site update` wrote, `AddEncoding` labels
  * it and the type comes from the original's extension, with `.br`/`.gz` taken out of the type mapping
  * (Debian's `mime.conf` types `.gz` as `application/x-gzip`).
  */
@@ -871,7 +1122,7 @@ function renderApacheSiteBody(site: SiteDeploymentRecord, targets: readonly stri
   const staticBlock = staticRoot
     ? `
   # Next's build files, from the Site's static pool: the files of the last releases side by side, with the
-  # compressed copies \`phis update\` wrote, so instances on different releases can share this host.
+  # compressed copies \`phis-site update\` wrote, so instances on different releases can share this host.
   ProxyPass /_next/static/ !
   Alias /_next/static/ ${staticRoot}/
   <Directory ${staticRoot}>
@@ -907,6 +1158,8 @@ function renderApacheSiteBody(site: SiteDeploymentRecord, targets: readonly stri
     </IfModule>
   </IfModule>
   RequestHeader unset Accept-Encoding "expr=%{REQUEST_URI} !~ m#^/_next/static/#"
+  # Nothing a caller sends under these names reaches the Site.
+${PHIS_SITE_PROXY_CLEARED_HEADERS.map((header) => `  RequestHeader unset ${header}`).join("\n")}
 ${staticBlock}
 ${READY_ROUTE_NOTE.map((line) => `  # ${line}`).join("\n")}
   <Location "${PHIS_SITE_READY_PATH}">
@@ -958,11 +1211,10 @@ export function buildApacheConfig(
   settings?: SiteDeploymentSettings,
   options?: SiteRenderOptions,
 ) {
-  const targets = (options?.instances === undefined
-    ? [resolvePrimaryInstance(site, settings)]
-    : resolveSiteLocalInstances(site, settings, options.instances))
+  const count = resolveSiteLocalInstanceCount(site, settings);
+  const targets = (count === 1 ? [resolvePrimaryInstance(site, settings)] : resolveSiteLocalInstances(site, settings, count))
     .map((target) => `${isLocalHost(target.host) ? "127.0.0.1" : target.host}:${requireInstancePort(target, "apache")}`);
-  const body = renderApacheSiteBody(site, targets, resolveStaticSource(site, settings, options)?.directory ?? null);
+  const body = renderApacheSiteBody(site, targets, resolveStaticSource(site, settings)?.directory ?? null);
   const modules = apacheModulesNote(targets);
   if (options?.tls) {
     return `${modules}
@@ -998,7 +1250,7 @@ ${body}
  * the Site's readiness when there are several, and `/_next/static/` from the Site's static pool when an
  * instance is on this host.
  *
- * - `file_server { precompressed br gzip }` sends the `.br` or `.gz` copy `phis update` wrote beside each
+ * - `file_server { precompressed br gzip }` sends the `.br` or `.gz` copy `phis-site update` wrote beside each
  *   file, and sets `Vary` itself.
  * - `encode zstd gzip` compresses the rest live, on answers the Site sends uncompressed because the
  *   browser's `Accept-Encoding` is not passed on (renderCaddySiteBlock).
@@ -1011,17 +1263,18 @@ export function buildCaddyConfig(
   settings?: SiteDeploymentSettings,
   options?: SiteRenderOptions,
 ) {
-  const upstreams = resolveProxyTargets(site, settings, options).map((target) => {
+  const upstreams = resolveProxyTargets(site, settings).map((target) => {
     const port = requireInstancePort(target, "caddy");
     return `${isLocalHost(target.host) ? "127.0.0.1" : target.host}:${port}`;
   });
   const block = renderCaddySiteBlock({
+    clearedHeaders: PHIS_SITE_PROXY_CLEARED_HEADERS,
     host: site.hostname,
     tls: options?.tls === true,
     upstreams,
     maxBodySize: DEFAULT_CADDY_MAX_BODY_SIZE,
     compress: true,
-    staticRoot: resolveStaticSource(site, settings, options)?.directory ?? null,
+    staticRoot: resolveStaticSource(site, settings)?.directory ?? null,
     staticCacheControl: STATIC_CACHE_CONTROL,
     // Caddy probes each instance itself and leaves out one that answers 503 (drained, starting).
     healthUri: upstreams.length > 1 ? PHIS_SITE_READY_PATH : null,
@@ -1113,6 +1366,14 @@ export function renderSiteConfig(
       return buildCaddyConfig(site, settings, options);
     case "systemd":
       return buildSystemdUnit(site, settings, options);
+    case "slice":
+      return buildSystemdSlice(site, settings);
+    case "build":
+      return buildSystemdBuildUnit(site, settings, options);
+    case "polkit":
+      return buildPolkitRule(site, settings);
+    case "host":
+      return `${JSON.stringify(buildSiteHostFile(site, settings), null, 2)}\n`;
     case "docker-compose":
       return buildDockerCompose(site, settings);
     case "runtime":

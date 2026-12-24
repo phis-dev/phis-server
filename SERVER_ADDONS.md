@@ -340,7 +340,10 @@ fixed window of 60 seconds, after which Core answers `429` with a `Retry-After` 
 name the same class share one budget, and a route in a class of its own has its own. The counter lives in
 the memory of the running instance: it is not shared between the instances of a load-balanced
 installation, and it starts afresh when the process does. Callers whose address cannot be read share a
-single bucket rather than each getting their own.
+single bucket rather than each getting their own. One call is not counted: a hook read by the Site's own server
+-- its confirmed key, and no forwarding header (`x-forwarded-for`, `x-forwarded-host`, `x-real-ip`,
+`forwarded`) -- as a page render makes it. A visitor the Site relays carries those headers and is counted, by
+the address where the Site names one.
 
 ### Media limits
 
@@ -908,6 +911,7 @@ Site, bounded per run, and recorded in the ledger like any other job:
 | `taxes.prune` | forgets tax calculations that expired unrecorded and tax id checks nothing refers to after 30 days | daily 03:40 |
 | `taxes.rates.sync` | asks each Site's tax rate sources when its schedule (weekly unless set) falls due, and writes what differs as proposals a person confirms | daily 04:10 |
 | `addresses.prune` | deletes the `Removed` addresses and the guests' addresses older than 30 days that no billing document within its retention and no Add-on share names; at most 1000 a run | daily 03:35 |
+| `group-invitations.prune` | deletes joined, approved, declined, revoked and expired group invitations 30 days after they ended; bounded per run | daily 04:25 |
 | `secret-instances.purge` | deletes the secret instances nobody bound and nothing read within 7 days of their creation (an abandoned credential form), with their sealed rows, an audit row each and `secret-instance.changed` (`deleted`) to the owner; at most 2000 a run | daily 03:50 |
 
 A step that has more to do than one run allows is finished by the next one. The nights are staggered
@@ -944,6 +948,11 @@ they write carries them as its author. A command can therefore do nothing that p
 the browser. Naming somebody is safe because the route takes only the operator's token
 (`api.internalToken`, route class `operator`), which no Site holds; no request to an Add-on's own routes
 reaches it.
+
+Over a Site's routes (`/api/site/addons/{scope}/{name}/commands`) a member runs a command as themself, and
+only one whose manifest states `requires`: without it nothing says which member may. Such a command is left
+out of the member list and answered `409 requires_not_held`; `phis addon command` runs it as before. An
+Add-on that means members to run a command states `requires` on it.
 
 A handler throws to refuse, and its message is what the operator reads (`422`). A command Core would
 not start -- not installed, not declared, not enabled for the Site, a build the registry does not
@@ -1215,7 +1224,7 @@ are gone.
 `--without-module` enables the server half on its own, for the case that is genuinely meant.
 
 Disabling needs no such rule: the Module deactivates itself the moment the Site's request is withdrawn,
-so there is no window to protect. Removing it for good is `phis module del` and a build, in that order
+so there is no window to protect. Removing it for good is `phis-site module del` and a build, in that order
 and at leisure.
 
 **A Service Provider is refused for a Site that never asked.** `resolvePhisServiceProvider`
@@ -1300,7 +1309,7 @@ From the first public release of `@phis/server`, a capability name may only gain
 be replaced in place. An installation that updates `@phis/ui` and `@phis/server` independently through npm
 has no other protection: they agree on capability ids and on nothing else.
 
-`phis site check --key <site key>` compares what a Site's Modules require against what its server offers
+`phis-site check` compares what a Site's Modules require against what its server offers
 and names the Modules that lost theirs. The comparison happens in the Site, because `@phis/server` does not
 depend on `@phis/ui` and cannot know what a Site requires. It reports the running Site, so it is the check
 to run after an update rather than a prediction about one.
@@ -1589,8 +1598,15 @@ list(table, ownerId, slot?)         -> the files of a row
 signedDownloadUrl(table, id, expiresInSeconds, disposition?, filename?)
                                  -> a time-limited address of one file, or null
 remove(table, id)                   -> takes a file out of its slot, and the file with it
-usage()                             -> what the Space holds, reserves, and is allowed
+usage()                             -> what the Space holds, reserves, is allowed, and has room for
 ```
+
+**Usage.** `usage()` answers `{ bytes, reservedBytes, quotaBytes, availableBytes }`. `quotaBytes` is the
+Space's effective ceiling, `null` for none. `availableBytes` is the room for one more file now, the figure to
+compare a file's size with: the smaller of what the Space's ceiling and the operator's limit on the Site's
+whole media library leave, each less what is stored and held for uploads under it, never negative; `null`
+where neither is set. It says nothing of the size of a single file and reserves nothing. Bytes only, no file
+count; variants, subsets and staging files take disk space beyond them.
 
 **Signed downloads.** `signedDownloadUrl` is `storage:v1`'s (above) for a file of the Add-on's slots, by
 `{ table, id }` (`PhisAddonAssetView.id`): for a slot whose `delivery` keeps it from the public, the
@@ -2176,7 +2192,7 @@ The design is [design/COMMERCE_COORDINATION.md](./design/COMMERCE_COORDINATION.m
   the version whose terms the operator compared; a product that has moved on since is refused with `409`,
   judged under the lock on its row, so terms nobody compared are never released.
 
-The capability: `list`, `get`, `register`, `setState`, `remove`, `annotate`.
+The capability: `list`, `search`, `get`, `register`, `setState`, `remove`, `annotate`.
 
 **Reads are open** to every Add-on that requires the capability. `list({ ids?, supplier?, publisher?, type?,
 states?, released?, cursor?, limit?, locale? })` answers `active` products only unless `states` is given; `ids` asks for
@@ -2185,6 +2201,20 @@ unless `states` says otherwise; `limit` is
 at most 200 and 50 by default; the `cursor` is opaque and is passed back. `released: false` is the
 operator's release list: products not released, and released ones with pending terms. `get` answers
 `null` for a product the Site does not have.
+
+**Search.** `search({ query, ids?, locale?, limit? })` answers `{ ids, limited }`: the `active` products whose
+title or summary holds every word of `query`, those with all words in the title first, then in the order of
+`list`. It looks in the source texts and in the texts as `locale` reads them; case and accents do not count.
+`query` is 1 to 100 characters of at most 8 words; `ids` narrows to those products (at most 1000, none answers
+none); `limit` is at most 1000, the default. A search in a language has up to 200 titles and summaries that
+have no translation yet translated, as a read does, and then looks again, so the first searches of a language
+are slower. `limited` says that the answer may not be all: more matched than `limit`, or more than 200 texts
+were missing, so products found only by a translation not made yet may be absent. A caller then shows what it
+got as possibly incomplete and does not treat a product's absence as "does not match"; the next search
+translates the next 200 (`ids` narrows which products are filled; narrowing `query` does not). A text the
+translation provider never answers stays missing and takes one of those places each time. A search makes one
+pass over the Site's active products (two after a fill); there is no index.
+An unverified hook may search.
 
 **Writing.** The supplier is the calling Add-on and is not a parameter, so a supplier writes its own
 products and another's is simply not found (`null`, `false`), not refused. `register` is idempotent on
@@ -2240,21 +2270,18 @@ and the proposal's key joined by dots (`@phis/phisys` and `phivoice-ai` are `phi
 product `@phis/products:phis.phisys.phivoice-ai`; `phisSitePackageProductKey`), which no two packages can share,
 since neither part may hold a dot.
 
-Core cannot read a Site's packages (its files may be elsewhere), so the CLI hands them over: `phis update`
-(after the media import) and `phis module products sync` post each installed package's whole list to `POST
-/api/v1/module-products` as `{ package, proposals }` (the Site's key; taking one now `as` a member needs the
-operator's token), and Core keeps it
+Core cannot read a Site's packages (its files may be elsewhere), so the Site's host hands them over: `phis-site update`
+(after the media import) and `phis-site module products sync` post each installed package's whole list to `POST
+/api/v1/module-products` as `{ package, proposals }` (the Site's key), and Core keeps it
 (`site_module_product_proposals`), replacing what it kept of that package. **They are taken when a Site Admin
 activates the package in the Builder**: publishing an Area's Module selection (`POST
 /api/site/cms/area/modules/publish`) that holds one of the package's Modules (`<package>/…`) takes every kept
 proposal of it not taken yet, as the person who published (`takeModuleProductProposalsOnActivation`). The
 publish is answered as before whatever comes of them: one that cannot be taken keeps waiting, with why noted on
-its kept row for `phis module check` -- `@phis/products` not on for the Site, a picture not imported, or the
+its kept row for `phis-site module check` -- `@phis/products` not on for the Site, a picture not imported, or the
 admin lacking `@phis/products`' `editor` role (`supplier_refused`) -- and an error is logged, never answered. A
-package already active when a proposal is handed over takes it at its next activation, or with `--as`.
-`phis module products sync --site … --as <member>` (and `phis update … --as <member>`) also posts each proposal
-the Site has not taken, one per request as `{ package, proposal, as }`, to take it now as that member. Either
-way Core, under a lock per Site: answers a recorded one `taken` and asks nothing; records one whose product the
+package already active when a proposal is handed over takes it at its next activation. Core, under a lock per
+Site: answers a recorded one `taken` and asks nothing; records one whose product the
 Site has already (`found`, `site_module_products` flag `Found`) and leaves the product as it is; lets one whose
 picture, icon or any gallery picture is not in the Site's library yet wait (`media_missing`); and otherwise runs
 `product.add` for `@phis/products` as that person (`runPhisAddonCommand`, exactly as `phis addon command` would,
@@ -2262,10 +2289,10 @@ so the person needs its `editor` role) with the description and the Asset ids th
 gallery in its order, and records it `created`. A proposal is taken once and never again: a product the Site changed, withdrew or removed
 is not made or changed by a later sync, and a proposal the package drops changes nothing. Where `@phis/products`
 is not on for the Site the proposal waits, and a refusal of `product.add` is reported; neither is recorded, so
-the next sync asks again. `phis module check` validates the field and lists each proposal as `created`,
+the next sync asks again. `phis-site module check` validates the field and lists each proposal as `created`,
 `found` or `waiting`, with why it waits; waiting fails nothing. Taking a proposal is a person's act and not a
-job's, because a command has an actor (Commands, above): without `--as`, `phis update` only hands the
-proposals over, and the Builder's activation is the person.
+job's, because a command has an actor (Commands, above): `phis-site update` only hands the proposals over,
+and the Builder's activation is the person.
 
 **A supplier that is switched off or removed.** Its `active` products go to `withdrawn` and are marked as
 withdrawn for that reason; when the Add-on is switched on again, exactly those return to `active`. Products
@@ -2832,7 +2859,17 @@ Putting a file into the Site's CDN catalogue (`PhisCdnPublishCapabilityV1`), as 
   below does. The same bytes under the key again answer `Already`, other bytes `key-taken`: what changes goes
   under a new version.
 
-All three answer `{ ok: true, file, flags }` -- `PhisCdnPublishResultFlags.Already` where the key was there with
+- `withdraw({ key })` withdraws one file this Add-on imported, linked or put, public or Private, and deletes
+  its bytes before it resolves, as `phis cdn withdraw --delete` does: a copy leaves the bucket and the Site
+  Space, a link keeps its entry. It answers `{ ok: true, already }` -- `already` where the file was withdrawn
+  and its bytes gone before this call -- or `{ ok: false, refusal, message }`: `not-configured`, `not-found`
+  (no such key; an import still running is not in the catalogue), `not-yours` (another origin, or withdrawn
+  by the operator with its bytes kept, which this leaves alone), or
+  `storage-failed` (the file is withdrawn all the same; asking again removes the bytes). The key stays taken
+  for good. Core keeps no record of who names a key, so there is no refusal for a file something still
+  refers to: check that first.
+
+`import`, `link` and `put` answer `{ ok: true, file, flags }` -- `PhisCdnPublishResultFlags.Already` where the key was there with
 the same SHA-256 (for an import without one: the same size and address, by this Add-on), so a job that lost
 its lease can ask again -- or `{ ok: false, refusal, message }`. A request that is not of the contract's
 shape throws.
@@ -2850,15 +2887,16 @@ origin `addon`, with the address; none for a put). What bounds it is Core's, not
 - **The type.** HTML, SVG, XML and JavaScript are refused as `phis cdn publish` refuses them, and so is a
   source that answers `text/html` (`content-type-refused`).
 - **The size.** At most the Site's `max_object_bytes` (`too-large`), for a link too. A copy counts in the
-  Site Space and is refused past its quota (`quota-exceeded`); a link counts nothing.
+  Site Space and is refused past its quota or the operator's limit on the Site's media library
+  (`quota-exceeded`, the message naming which); a link counts nothing.
 - **The bytes.** Read once in 16 MiB parts, two in flight, hashed as they are read and compared before the
   upload is completed: another length is `size-mismatch`, another hash `checksum-mismatch`, and nothing is
   left behind. The signal -- a job's lease -- aborts the import the same way.
 - **One upload per key.** An upload of the key open elsewhere, an import, a put or a Maintainer's, is `busy`.
 
 A job, a route and a command get it; an unverified hook gets a capability whose every call throws, because
-nobody stands behind such a request. There is no withdraw and no delete: a file an Add-on published is
-withdrawn on the Site's CDN page or with `phis cdn withdraw`. A private source is not supported: a later
+nobody stands behind such a request. Files of another origin are withdrawn on the Site's CDN page or with
+`phis cdn withdraw`. A private source is not supported: a later
 optional `credential` field naming one of the Add-on's own secrets is meant for it.
 
 `import` and `put` take `flags: PhisCdnFileFlag.Private` with `requires` (1 to 20 products of the Site): the
@@ -2932,7 +2970,7 @@ that this Add-on may delete what the Site's people uploaded, and an Add-on that 
   plus Module media names of the same Site and a message's attachment -- and deletes only at zero.
   Automatic release protects every same-Site Module media mapping, including hand bindings and mappings
   left after package removal. Manual Media library deletion protects a mapped Asset or Folder only
-  while the package remains in the Site's CLI desired state (`config/phis-modules.json`); Folder deletion
+  while a release the Site's hosts reported holds the package (and while none has reported at all); Folder deletion
   includes mapped descendants. A manual refusal names the package/key, so the operator can rebind the
   name or remove the package first. External deletion still leaves a target that the next Module media
   sync repairs, including an orphaned hand binding.

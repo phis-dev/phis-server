@@ -141,13 +141,18 @@ function authority(
 
 const ACTOR = 10;
 const OTHER = 20;
-const write = (who: SiteGroupApiAuthority, input: { target?: number; current?: number; next?: number; staff?: boolean }) =>
+const write = (
+  who: SiteGroupApiAuthority,
+  input: { target?: number; current?: number; next?: number; staff?: boolean; direct?: boolean },
+) =>
   decideSiteGroupMembershipWrite(who, {
     actorUserId: ACTOR,
     targetUserId: input.target ?? OTHER,
     current: input.current ?? 0,
     next: input.next,
     targetIsStaff: input.staff,
+    // Somebody with a level is taken to hold it directly unless the test says otherwise.
+    direct: input.direct ?? (input.current ?? 0) !== 0,
   });
 const refusal = (decision: ReturnType<typeof write>) => (decision.allowed ? null : decision.error);
 
@@ -194,18 +199,28 @@ describe("a Team's members (decideSiteGroupMembershipWrite)", () => {
 
 describe("a Company's or Project's members (decideSiteGroupMembershipWrite)", () => {
   for (const kind of [PhiSiteGroupKind.Company, PhiSiteGroupKind.Project]) {
-    it(`keeps kind ${kind} as before: Maintainer writes any level, the Manager below Manager`, () => {
+    it(`kind ${kind}: Maintainer adds and writes any level, the Manager changes and removes below Manager`, () => {
       expect(refusal(write(authority(kind, { maintainer: true }), { next: Manager }))).toBeNull();
-      expect(refusal(write(authority(kind, { own: Manager }), { next: Editor, staff: false }))).toBeNull();
+      expect(refusal(write(authority(kind, { admin: true }), { next: Member }))).toBeNull();
+      expect(refusal(write(authority(kind, { own: Manager }), { current: Member, next: Editor }))).toBeNull();
+      expect(refusal(write(authority(kind, { own: Manager }), { current: Editor }))).toBeNull();
       expect(refusal(write(authority(kind, { own: Manager }), { next: Manager }))).toBe("manager_level_forbidden");
+    });
+
+    it(`kind ${kind}: nobody below Maintainer adds somebody who is not directly in it`, () => {
+      const manager = authority(kind, { own: Manager });
+      expect(refusal(write(manager, { next: Member }))).toBe("invite_only");
+      // Reached through a member group only: a level, but no row of their own.
+      expect(refusal(write(manager, { current: Editor, next: Editor, direct: false }))).toBe("invite_only");
+      expect(refusal(write(authority(kind, { delegated: true }), { next: Member }))).toBe("invite_only");
     });
   }
 });
 
 describe("an Add-on's group delegated to the Site (decideSiteGroupMembershipWrite)", () => {
-  it("lets somebody meeting groupWriter.requires write any level, as the Add-on's writer could", () => {
+  it("lets somebody meeting groupWriter.requires write a direct member's any level and remove anybody", () => {
     for (const kind of [PhiSiteGroupKind.Company, PhiSiteGroupKind.Project]) {
-      expect(refusal(write(authority(kind, { delegated: true }), { next: Manager }))).toBeNull();
+      expect(refusal(write(authority(kind, { delegated: true }), { current: Member, next: Manager }))).toBeNull();
       expect(refusal(write(authority(kind, { delegated: true }), { current: Manager }))).toBeNull();
     }
   });
@@ -216,13 +231,13 @@ describe("what an actor may do with a group (siteGroupAbilities)", () => {
 
   it("lets a Maintainer create, rename and retire a Team, and nothing else", () => {
     expect(siteGroupAbilities(authority(PhiSiteGroupKind.Team, { maintainer: true }), live)).toEqual({
-      members: false, invite: false, rename: true, retire: true, reactivate: false, flags: false, nest: false,
+      members: false, invite: false, add: false, rename: true, retire: true, reactivate: false, flags: false, nest: false,
     });
   });
 
   it("lets the Team Manager run members, invitations and settings, not the name or retirement", () => {
     expect(siteGroupAbilities(authority(PhiSiteGroupKind.Team, { own: Manager }), live)).toEqual({
-      members: true, invite: true, rename: false, retire: false, reactivate: false, flags: true, nest: false,
+      members: true, invite: true, add: true, rename: false, retire: false, reactivate: false, flags: true, nest: false,
     });
   });
 
@@ -234,9 +249,13 @@ describe("what an actor may do with a group (siteGroupAbilities)", () => {
       .toBe(true);
   });
 
-  it("keeps a Company's or Project's Manager able to rename and retire it, and invites for Teams only", () => {
+  it("lets a Company's or Project's Manager invite, rename and retire it, but add nobody directly", () => {
     const manager = siteGroupAbilities(authority(PhiSiteGroupKind.Project, { own: Manager }), live);
-    expect(manager).toMatchObject({ members: true, invite: false, rename: true, retire: true, reactivate: false });
+    expect(manager).toMatchObject({ members: true, invite: true, add: false, rename: true, retire: true, reactivate: false });
+    expect(siteGroupAbilities(authority(PhiSiteGroupKind.Company, { maintainer: true }), live))
+      .toMatchObject({ invite: true, add: true });
+    expect(siteGroupAbilities(authority(PhiSiteGroupKind.Company, { own: Manager }), { ...live, retired: true }))
+      .toMatchObject({ invite: false, add: false });
     expect(siteGroupAbilities(authority(PhiSiteGroupKind.Company, { own: Manager }), { ...live, local: false }).rename).toBe(false);
   });
 });
@@ -258,7 +277,7 @@ describe("members only where the Site writes them (siteGroupAbilities, owner 202
 
   it("gives the delegate the members and nothing else of the group", () => {
     expect(siteGroupAbilities(authority(PhiSiteGroupKind.Company, { delegated: true }), addonGroup)).toEqual({
-      members: true, invite: false, rename: false, retire: false, reactivate: false, flags: false, nest: false,
+      members: true, invite: true, add: false, rename: false, retire: false, reactivate: false, flags: false, nest: false,
     });
   });
 
@@ -273,9 +292,6 @@ describe("members only where the Site writes them (siteGroupAbilities, owner 202
     expect(siteGroupAbilities(authority(PhiSiteGroupKind.Team, { admin: true }), core).nest).toBe(false);
   });
 
-  it("finds a delegate's candidates as a Manager's: contacts and an exact address", () => {
-    expect(siteGroupCandidateScope(authority(PhiSiteGroupKind.Company, { delegated: true }))).toBe("contacts");
-  });
 });
 
 describe("whom a candidate search answers (siteGroupCandidateScope)", () => {
@@ -285,9 +301,10 @@ describe("whom a candidate search answers (siteGroupCandidateScope)", () => {
     expect(siteGroupCandidateScope(authority(PhiSiteGroupKind.Team, { maintainer: true }))).toBeNull();
   });
 
-  it("keeps a Company's or Project's Manager to their contacts, Maintainer and Admin to everybody", () => {
-    expect(siteGroupCandidateScope(authority(PhiSiteGroupKind.Company, { own: Manager }))).toBe("contacts");
-    expect(siteGroupCandidateScope(authority(PhiSiteGroupKind.Project, { own: Manager }))).toBe("contacts");
+  it("answers a Company's or Project's Manager and delegate nobody, Maintainer and Admin everybody", () => {
+    expect(siteGroupCandidateScope(authority(PhiSiteGroupKind.Company, { own: Manager }))).toBeNull();
+    expect(siteGroupCandidateScope(authority(PhiSiteGroupKind.Project, { own: Manager }))).toBeNull();
+    expect(siteGroupCandidateScope(authority(PhiSiteGroupKind.Company, { delegated: true }))).toBeNull();
     expect(siteGroupCandidateScope(authority(PhiSiteGroupKind.Company, { maintainer: true }))).toBe("all");
   });
 });

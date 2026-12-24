@@ -11,6 +11,7 @@ import {
   PhiMediaUploadSessionStatus,
 } from "@/lib/media-upload-sessions";
 import { nextMediaError, requirePhiMediaUploadSession } from "../../_helpers";
+import { guardPhiTransportKey } from "@/lib/api-v1-guard";
 
 /**
  * Where a Client says an upload it was asked to deliver elsewhere did not arrive.
@@ -62,6 +63,8 @@ export async function POST(
   request: NextRequest,
   { params }: { params: Promise<{ token: string }> | { token: string } },
 ) {
+  const unkeyed = await guardPhiTransportKey(request);
+  if (unkeyed) return unkeyed;
   const resolvedParams = await Promise.resolve(params);
   const token = resolvedParams.token?.trim() || "";
   if (!token) {

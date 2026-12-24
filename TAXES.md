@@ -164,15 +164,27 @@ the sources without a notice: the operator sees its answer.
   names what is given back tax included and is split in the original line's proportion (half up), the reversal
   that empties a line taking its exact remainder; never past zero (`reversal_exceeds`), never recalculated.
   The first `all` of an untouched sale is `full` at the engine, everything else `partial`; one more partial
-  reversal than the engine's `maxPartialReversals` is `too_many_reversals`. A reversal is not reversed.
-- **Durable operations** (`phis.tax_operations`). Both are reserved under the consumer's key with the
+  reversal than the engine's `maxPartialReversals` is `too_many_reversals`. A reversal is not reversed. The key
+  of a reversal that was taken back is refused (`invalid_state`); reversing anew takes a new one.
+- **`reinstate`.** Under `reverse`: takes one whole reversal back, for one whose credit note could not be
+  issued. The result is a transaction of kind `reinstatement` with the reversal's lines and totals,
+  `reversesId` the reversal, posted now; what the reversal gave back counts as sold again and can be reversed
+  anew. Once per reversal (a partial unique index); the same key answers the same transaction. Refused
+  (`invalid_state`) for a sale or a reinstatement, a reversal taken back already, one a document that was not
+  voided prints, one of a payment's refund, Core's own reversal of a reminder fee's tax, and under a tax
+  service's profile. Under the sale's row lock, which `reverse` takes, and the reversal's, which a credit
+  note's issue takes. No credit note prints a reversal that was taken back.
+- **Discounts with `lines`.** A discount naming its `lines` (by `reference`, `shipping` for the shipping) is
+  spread over these alone, those first and in the order stated, and refused (`invalid_input`) where it is more
+  than what is left of them. The others are then spread together over every line and the shipping.
+- **Durable operations** (`phis.tax_operations`). `record` and `reverse` are reserved under the consumer's key with the
   transaction id and one provider idempotency key before an engine is asked; one calculation records once
   (a partial unique index). The rates engine writes operation and transaction in one transaction. A tax
   service is asked outside any transaction; `applied` writes the transaction with its binding, `rejected`
   fails the operation with the refusal, an answer it cannot tell leaves it `indeterminate` and answers
   `provider_unavailable`. The same request again, or the hourly Core job `taxes.operations.recover`, asks the
-  service's `recover` with the same command; nothing records twice. The split lines of every open or
-  succeeded reversal count against what is left.
+  service's `recover` with the same command and `submittedAt`, the instant Core reserved it; nothing records
+  twice. The split lines of every open or succeeded reversal that was not taken back count against what is left.
 - **Reads.** `getCalculation`, `getTransaction`, `listTransactions` (by `reference` or `reversesId`, exactly
   one) answer the consumer's own under `read`; `taxProfileFeatures` the recording; `coverage` per country and
   category the row a rates profile's lookup takes (`invalid_state` for a tax service).
@@ -194,11 +206,12 @@ counts as `valid` (decision 4).
 
 ## 6. The ledger and the report
 
-Every recorded sale and reversal is a row of `phis.tax_transactions` with its lines in
+Every recorded sale, reversal and reinstatement is a row of `phis.tax_transactions` with its lines in
 `phis.tax_transaction_lines` (amount, tax, rate, jurisdiction, taxability, and for the rates engine the row it
 took), whatever engine computed it, with `retain_until` the end of the posted year plus ten. It names no
 account. `phis tax journal` lists it; `phis tax report --from --to` sums the live ledger per profile,
-jurisdiction, rate, currency and taxability, sales and reversals apart and net, the base always net of tax
+jurisdiction, rate, currency and taxability, sales and reversals apart and net (a reinstatement counts among
+the sales, on the day it was made), the base always net of tax
 (`src/lib/taxes/report.ts`, CSV with `--csv`). Test transactions never reach the report. Amounts stay in the
 sale's currency (decision 8). The daily Core job `taxes.prune` (03:40 UTC) forgets calculations that expired
 unrecorded and tax id checks older than 30 days that nothing refers to.
@@ -283,7 +296,7 @@ the CLI calls; each is listed with its request and answer in [docs/API.md](./doc
 | `POST accounting/taxes/sources/sync` | Manager | "Check now": once in 10 minutes per Site, counted from any run (`429`) |
 | `GET accounting/taxes/sources/:key/presets/:preset`, `POST accounting/taxes/profiles/:key/import` | Manager | a preset asked now; its import, all or none |
 | `PUT settings/taxes/sources/order`, `PUT settings/taxes/sources/schedule` | Manager | the order (every source once) and `everyDays` 1-366 |
-| `GET accounting/taxes/transactions`, `.../transactions/:id` | Accountant | the ledger (`mode` live by default), one transaction with its reversals |
+| `GET accounting/taxes/transactions`, `.../transactions/:id` | Accountant | the ledger (`mode` live by default), one transaction with what answers it: a sale's reversals and their reinstatements, a reversal's reinstatement |
 | `GET accounting/taxes/report` | Accountant | `from`, `to` required; `format=csv` downloads |
 | `GET accounting/taxes/recordings`, `POST .../recordings/:paymentId/retry` | Accountant | "Failed recordings" (`state` failed by default) and Retry (`refundId` absent: all of the payment, `null`: the capture) |
 

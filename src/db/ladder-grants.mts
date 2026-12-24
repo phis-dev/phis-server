@@ -201,6 +201,25 @@ export async function phiTeamCarriesGrants(db: Queryable, siteId: number, groupI
 /* ------------------------------------------------------------------------------------------------ */
 
 /**
+ * Revokes the member tokens of those of these people who hold no Core role on the Site any more, of their
+ * own or through a Team: a token is a staff tool, and it does not come back with a later role. Called in the
+ * transaction of every write that can take a role away.
+ */
+export async function revokePhiMemberTokensWithoutCoreRole(
+  db: Queryable,
+  input: { siteId: number; userIds: readonly number[] },
+) {
+  if (input.userIds.length === 0) return;
+  await db.query(
+    `UPDATE phis.user_site_tokens AS token
+     SET revoked_at = NOW()
+     WHERE token.site_id = $1 AND token.user_id = ANY($2::int[]) AND token.revoked_at IS NULL
+       AND ${phiEffectiveCoreRoleFlagsSql("token.site_id", "token.user_id")} = 0`,
+    [input.siteId, [...input.userIds]],
+  );
+}
+
+/**
  * Moves the authorization revision of one person on a Site, so every cached viewer of theirs is read again,
  * and with `sessions` also makes their open sessions look at the Site's factor policy again: a policy scoped
  * to Core roles may reach them now, and nothing else would make them look (`0` is older than every revision).
@@ -216,6 +235,7 @@ export async function bumpPhiAuthorizationRevision(
      WHERE site_id = $1 AND user_id = ANY($2::int[])`,
     [input.siteId, [...input.userIds]],
   );
+  await revokePhiMemberTokensWithoutCoreRole(db, input);
   if (input.sessions) {
     await db.query(
       `UPDATE phis.user_sessions SET auth_policy_revision = 0

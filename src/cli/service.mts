@@ -174,7 +174,7 @@ function escapeXml(value: string) {
  * `<domain>\<user>` and no password to the service manager, which is how a virtual account is named, and
  * `allowservicelogon` is left out -- the right to log on as a service is the virtual account's already,
  * and the account to grant it to does not exist before the service does. node's own directory leads the
- * PATH, so `npm` (`phis init`, `site-versions.mts`) is the one shipped beside it; WinSW expands
+ * PATH, so `npm` is the one shipped beside it; WinSW expands
  * `%PATH%` in the value.
  *
  * Not carried over: `ExecStop=phis instance drain`. A stop is Ctrl+C, then termination after the timeout;

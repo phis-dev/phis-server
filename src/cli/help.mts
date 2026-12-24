@@ -5,14 +5,13 @@ import { PHIS_COMMAND_FLAGS } from "./argv.mts";
  * one command prints (`phis <command> --help`).
  *
  * `host` is the machine the command needs: `core` the Core host (database, stage configuration,
- * secrets), `site` the Site host (the Site's source, its build and its Modules), `edge` the web server
- * that answers the public names. `role` is who the command is for once Sites run their own CLI: `site`
- * marks what a Site's own administrator may do through a later Site CLI (`phis-site`), `operator` what
- * stays the operator's -- Add-ons, schema, secrets, instances, the web server. `src/cli/help.test.ts`
+ * secrets), `edge` the web server that answers the public names; what runs on a Site's host is `phis-site`
+ * (package `@phis/site-cli`), not this program. `role` is whose the command is: `site` marks what concerns
+ * one Site's own administration, `operator` what stays the operator's -- Add-ons, schema, secrets, instances, the web server. `src/cli/help.test.ts`
  * holds this table to the flag table, so a command cannot be added without saying where it runs.
  */
 
-export type PhisCommandHost = "core" | "site" | "edge";
+export type PhisCommandHost = "core" | "edge";
 export type PhisCommandRole = "operator" | "site";
 
 export const PHIS_COMMAND_HOSTS: Record<string, { host: PhisCommandHost; role: PhisCommandRole }> = {
@@ -53,40 +52,37 @@ export const PHIS_COMMAND_HOSTS: Record<string, { host: PhisCommandHost; role: P
   "site user": { host: "core", role: "operator" },
   "user delete": { host: "core", role: "site" },
   "user reset-second-factor": { host: "core", role: "site" },
-  "site check": { host: "site", role: "site" },
   "site customer-numbers assign": { host: "core", role: "operator" },
   "site credential issue": { host: "core", role: "operator" },
   "site credential rotate": { host: "core", role: "operator" },
   "site credential revoke": { host: "core", role: "operator" },
   "site credential list": { host: "core", role: "operator" },
-  "site credential generate": { host: "site", role: "operator" },
   "site credential add": { host: "core", role: "operator" },
+  "site token issue": { host: "core", role: "operator" },
+  "site token list": { host: "core", role: "operator" },
+  "site token revoke": { host: "core", role: "operator" },
+  "site builds list": { host: "core", role: "operator" },
+  "site builds forget": { host: "core", role: "operator" },
+  "site well-known set": { host: "core", role: "site" },
+  "site well-known list": { host: "core", role: "site" },
+  "site well-known remove": { host: "core", role: "site" },
   "site config set source": { host: "core", role: "operator" },
   "site config set user": { host: "core", role: "operator" },
+  "site config set limits": { host: "core", role: "operator" },
+  "site config set instances": { host: "core", role: "operator" },
   "site config add": { host: "core", role: "operator" },
   "site config del": { host: "core", role: "operator" },
   "site config nginx": { host: "edge", role: "operator" },
   "site config apache": { host: "edge", role: "operator" },
   "site config caddy": { host: "edge", role: "operator" },
   "site config systemd": { host: "core", role: "operator" },
+  "site config slice": { host: "core", role: "operator" },
+  "site config build": { host: "core", role: "operator" },
+  "site config polkit": { host: "core", role: "operator" },
+  "site config host": { host: "core", role: "operator" },
+  "site config bundle": { host: "core", role: "operator" },
   "site config docker-compose": { host: "core", role: "operator" },
   "site config runtime": { host: "core", role: "operator" },
-  "site static sync": { host: "site", role: "operator" },
-  "site static list": { host: "site", role: "operator" },
-  "site actions-key rotate": { host: "site", role: "operator" },
-  "site drain": { host: "site", role: "operator" },
-  "site undrain": { host: "site", role: "operator" },
-  "init": { host: "site", role: "site" },
-  "reconcile": { host: "site", role: "site" },
-  "update": { host: "site", role: "site" },
-  "module list": { host: "site", role: "site" },
-  "module add": { host: "site", role: "site" },
-  "module del": { host: "site", role: "site" },
-  "module sync": { host: "site", role: "site" },
-  "module check": { host: "site", role: "site" },
-  "module media sync": { host: "site", role: "site" },
-  "module media list": { host: "site", role: "site" },
-  "module media bind": { host: "site", role: "site" },
   "addon list": { host: "core", role: "operator" },
   "addon check": { host: "core", role: "operator" },
   "addon install": { host: "core", role: "operator" },
@@ -98,6 +94,9 @@ export const PHIS_COMMAND_HOSTS: Record<string, { host: PhisCommandHost; role: P
   "addon remove": { host: "core", role: "operator" },
   "addon purge": { host: "core", role: "operator" },
   "addon forget": { host: "core", role: "operator" },
+  "addon requests list": { host: "core", role: "operator" },
+  "addon requests answer": { host: "core", role: "operator" },
+  "addon requests decline": { host: "core", role: "operator" },
   "addon site": { host: "core", role: "operator" },
   "addon config": { host: "core", role: "site" },
   "grant show": { host: "core", role: "site" },
@@ -139,12 +138,18 @@ export const PHIS_COMMAND_HOSTS: Record<string, { host: PhisCommandHost; role: P
   "cdn rotate-secret": { host: "edge", role: "operator" },
   "api nginx": { host: "edge", role: "operator" },
   "api tls": { host: "edge", role: "operator" },
+  "transport nginx": { host: "edge", role: "operator" },
+  "transport apache": { host: "edge", role: "operator" },
+  "transport caddy": { host: "edge", role: "operator" },
+  "transport tls": { host: "edge", role: "operator" },
   "payment profile list": { host: "core", role: "operator" },
   "payment profile add": { host: "core", role: "operator" },
   "payment profile set": { host: "core", role: "operator" },
   "payment profile probe": { host: "core", role: "operator" },
   "payment profile enable": { host: "core", role: "operator" },
   "payment profile retire": { host: "core", role: "operator" },
+  "payment settlements retry": { host: "core", role: "operator" },
+  "payment refund settle": { host: "core", role: "operator" },
   "product list": { host: "core", role: "site" },
   "product show": { host: "core", role: "site" },
   "product release": { host: "core", role: "operator" },
@@ -275,7 +280,7 @@ export function renderPhisCommandHelp(command: string, usageText: string) {
 
 /** The commands by host, as docs/CLI.md lists them under "Commands by host". */
 export function renderPhisCommandsByHost() {
-  const hosts: PhisCommandHost[] = ["core", "site", "edge"];
+  const hosts: PhisCommandHost[] = ["core", "edge"];
   return hosts.map((host) => {
     const commands = Object.entries(PHIS_COMMAND_HOSTS).filter(([, entry]) => entry.host === host);
     return [

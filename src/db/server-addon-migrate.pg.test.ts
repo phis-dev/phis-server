@@ -3,6 +3,7 @@ import { afterAll, beforeAll, describe, expect, it } from "vitest";
 
 import {
   digestPhisAddonSchemaDescriptor,
+  isPhisAddonMigrationPending,
   migratePhisAddon,
   purgePhisAddon,
 } from "./server-addon-migrate.mts";
@@ -209,6 +210,9 @@ describe("Add-on migration runner", () => {
     );
 
     const extended = extendedDescriptor();
+    // The same schema version with another shape waits for migrate, as `addon upgrade` then says.
+    expect(await isPhisAddonMigrationPending(pool, manifestWith())).toBe(false);
+    expect(await isPhisAddonMigrationPending(pool, manifestWith(extended))).toBe(true);
     const outcome = await migratePhisAddon(
       migrationPool,
       { manifest: manifestWith(extended), releaseBuildId: RELEASE, servingRole },
@@ -251,6 +255,10 @@ describe("Add-on migration runner", () => {
       "a".repeat(64),
     );
     expect(again.action).toBe("unchanged");
+    expect(await isPhisAddonMigrationPending(pool, manifestWith(extended))).toBe(false);
+    // One never migrated waits too; one without tables never does.
+    expect(await isPhisAddonMigrationPending(pool, { ...manifestWith(), addonId: "@pgtest/never" })).toBe(true);
+    expect(await isPhisAddonMigrationPending(pool, { ...manifestWith(), schema: null })).toBe(false);
   });
 
   it("steps to a later version by adding, and refuses to step back", async () => {

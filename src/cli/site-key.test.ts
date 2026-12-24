@@ -2,7 +2,7 @@ import type { Pool } from "pg";
 import { describe, expect, it, vi } from "vitest";
 
 import { listPhiStoredPages } from "./page.mts";
-import { readPhiTranslationStatus } from "./translations-exchange.mts";
+import { readPhiTranslationStatus } from "../db/translations-exchange.mts";
 import { readPhiTranslationUsage } from "./translations-usage.mts";
 
 describe("--site is read in lower case, as keys are stored", () => {

@@ -65,7 +65,7 @@ describe.skipIf(!configured)("entitlements bound to a subscription", () => {
 
   const record = (id: string, input: { status?: string; periodEnd?: string | null; endedAt?: string | null; graceDays?: number; flags?: number }) => ({
     id, reference: `ref-${id}`, profileKey: "sub", status: input.status ?? "active", version: 1, nextChargeAt: null, flags: input.flags ?? 0,
-    collection: { mode: "automatic", dunning: { retryAfterDays: [] } }, graceDays: input.graceDays ?? grace, term: null, pendingChange: null,
+    collection: { mode: "automatic", dunning: { retryAfterDays: [], unavailableDays: 14 } }, graceDays: input.graceDays ?? grace, term: null, pendingChange: null,
     period: input.periodEnd === undefined || input.periodEnd === null ? null
       : { index: 0, startsAt: new Date(Date.parse(input.periodEnd) - 30 * DAY).toISOString(), endsAt: input.periodEnd },
     endedAt: input.endedAt ?? null,

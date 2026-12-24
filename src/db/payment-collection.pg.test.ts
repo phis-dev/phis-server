@@ -80,7 +80,7 @@ describe("subscriptions collected by request, changed, and what payments settled
   function agreement(overrides = {}) {
     return { profileKey: "sandbox", reference: `sub-${randomUUID()}`, idempotencyKey: randomUUID(), payerReference: `payer-${randomUUID()}`, interval: QUARTER,
       recurring: terms("2700"), first: terms("6300", "Plan, first quarter and setup"),
-      collection: { mode: "automatic", dunning: { retryAfterDays: [3, 5, 7] } } as PhisPaymentCollection, graceDays: 14,
+      collection: { mode: "automatic", dunning: { retryAfterDays: [3, 5, 7], unavailableDays: 14 } } as PhisPaymentCollection, graceDays: 14,
       methodKey: "card" as string | null, checkoutKind: "redirect" as const, returnPath: "/return", ...overrides };
   }
   async function running(overrides: Partial<ReturnType<typeof agreement>> = {}) {
@@ -184,7 +184,7 @@ describe("subscriptions collected by request, changed, and what payments settled
       await expect(api.createSubscription(agreement({ collection: { mode: "payment-request", leadDays: 31 }, methodKey: "invoice" }))).rejects.toMatchObject({ code: "invalid_input" });
       await expect(api.createSubscription(agreement({ interval: { unit: "week", count: 1 }, graceDays: 0, collection: { mode: "payment-request", leadDays: 7 }, methodKey: "invoice" })))
         .rejects.toMatchObject({ code: "invalid_input" });
-      await expect(api.createSubscription(agreement({ collection: { mode: "automatic", leadDays: 3, dunning: { retryAfterDays: [] } } as never }))).rejects.toMatchObject({ code: "invalid_input" });
+      await expect(api.createSubscription(agreement({ collection: { mode: "automatic", leadDays: 3, dunning: { retryAfterDays: [], unavailableDays: 14 } } as never }))).rejects.toMatchObject({ code: "invalid_input" });
       await expect(api.createSubscription(agreement({ collection: { mode: "provider-managed" } }))).rejects.toMatchObject({ code: "unsupported_operation" });
     });
   });
@@ -367,7 +367,7 @@ describe("subscriptions collected by request, changed, and what payments settled
   describe("settlement records", () => {
     const record = (patch: Record<string, unknown> = {}) => ({ reference: `txn_${randomUUID()}`, gross: { currency: "CHF", minor: "1990" },
       settled: { currency: "CHF", minor: "1990" }, fee: { currency: "CHF", minor: "60" }, withheldTax: null, net: { currency: "CHF", minor: "1930" }, exchangeRate: null,
-      availableAt: "2026-12-04T00:00:00.000Z", bookedAt: "2026-11-27T10:00:00.000Z", refund: null, ...patch });
+      availableAt: "2026-12-04T00:00:00.000Z", bookedAt: "2026-11-27T10:00:00.000Z", refund: null, kind: "capture" as const, ...patch });
     async function capturedPayment() {
       remote.currency = { ...TEST_CURRENCY_FEATURES, settlementCurrencies: ["CHF"], flags: PhisPaymentCurrencyFeatureFlag.SettlementRecords };
       const api = await service();
@@ -425,9 +425,9 @@ describe("subscriptions collected by request, changed, and what payments settled
       expect((await tasks(paymentId)).map(task => [task.refund_id, task.state])).toEqual([[null, "done"], [refund.refund!.id, "pending"]]);
       const binding = (await listPhisPaymentRefunds(pool, paymentId))[0]!.binding!;
       const chf = (minor: string) => ({ currency: "CHF", minor });
-      const out = record({ refund: binding, settled: chf("-1990"), fee: chf("30"), net: chf("-2020"), exchangeRate: "0.9312000000" });
-      const feeBack = record({ refund: binding, gross: chf("0"), settled: chf("0"), fee: chf("-60"), net: chf("60") });
-      const cameBack = record({ refund: binding, settled: chf("1990"), fee: chf("0"), net: chf("1990"), bookedAt: "2026-11-28T10:00:00.000Z" });
+      const out = record({ kind: "refund", refund: binding, settled: chf("-1990"), fee: chf("30"), net: chf("-2020"), exchangeRate: "0.9312000000" });
+      const feeBack = record({ kind: "refund", refund: binding, gross: chf("0"), settled: chf("0"), fee: chf("-60"), net: chf("60") });
+      const cameBack = record({ kind: "refund-returned", refund: binding, settled: chf("1990"), fee: chf("0"), net: chf("1990"), bookedAt: "2026-11-28T10:00:00.000Z" });
       remote.settlements.set(paymentId, { state: "complete", records: [{ ...booked, fee: chf("99"), net: chf("1891") }, out, feeBack, cameBack] });
       await collect();
       expect((await tasks(paymentId)).map(task => task.state)).toEqual(["done", "done"]);

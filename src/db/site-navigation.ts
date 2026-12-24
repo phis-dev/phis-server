@@ -867,6 +867,8 @@ export async function publishSiteNavigationRevision(
   input: {
     key: string;
     revisionId?: number | null;
+    /** The release of a submission: `revisionId` must still be the submitted one. */
+    submitted?: boolean;
     /** Set by the publish route: refuses a Draft that names a target that is gone, as a save does. */
     checkReferences?: boolean;
   },
@@ -882,7 +884,7 @@ export async function publishSiteNavigationRevision(
       client,
       NAVIGATION,
       siteId,
-      { key: normalizedKey, revisionId: input.revisionId },
+      { key: normalizedKey, revisionId: input.revisionId, submitted: input.submitted },
     );
     const overlay = parseSiteNavigationOverlay(revision.treeJson, normalizedKey);
     // A restored Draft that was not saved since may name a target that is gone; indexing what goes live

@@ -2,12 +2,13 @@ import "server-only";
 
 import { NextResponse, type NextRequest } from "next/server";
 
+import { readPhiBoundedJson } from "./request";
+
+/** A publish, save or submit body, at most `PHI_JSON_BODY_MAX_BYTES`; null where it is longer or no JSON. */
 export async function readSiteCmsRequestJson(request: NextRequest) {
-  try {
-    return await request.json();
-  } catch {
-    return null;
-  }
+  const read = await readPhiBoundedJson(request);
+  // eslint-disable-next-line @typescript-eslint/no-explicit-any -- as `request.json()` answers
+  return (read.tooLarge ? null : read.value) as any;
 }
 
 export function readSiteCmsRequestSearchParam(request: NextRequest, key: string) {

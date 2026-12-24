@@ -4,20 +4,23 @@ This document defines how a Site's content -- the words and pictures on its Page
 entries of its content types -- is written, held back and published, apart from the structure that
 places it.
 
-## Two authorities
+## Two kinds of thing
 
 A Page or an Area is two things that are published apart:
 
 - **Structure** is the revision tree: layouts, widgets, their placement and their configuration. A
-  Builder writes it as a Working Draft; a Publisher publishes it (`site_page_scopes`,
-  `site_area_scopes`, their revisions).
+  Builder writes it as a Working Draft and submits it; a Publisher publishes it (`site_page_scopes`,
+  `site_area_scopes`, their revisions). A Page's title and description are structure: an Author does not
+  change them.
 - **Content** is what a Widget shows: a text, a Markdown or HTML body, an image. It lives in
   `site_content` and its versions. An Author, a Publisher or a Builder writes a draft of it; a
   Publisher publishes it.
 
-Neither publish carries the other. Publishing a Page puts its structure live and leaves every text on
-it as the last content publish left it; publishing a text puts that text live on whatever structure is
-live. A Publisher may do both in one act, but as two named steps, never as a side effect.
+Publishing a Page or an Area shell publishes its structure and every text on it whose current version is
+not the published one, in one transaction (below). If others wrote some of those versions of texts that are
+already live, the publish is refused until the Publisher confirms them by version or leaves them out.
+Publishing a text publishes that text alone, on whatever structure is live. An Area's Module selection
+carries no text.
 
 Content types that are not placed by a Widget -- `news`, `blog` -- are content only. They follow the
 same draft, submission and publish rules below and have no structure of their own; a Page that shows
@@ -81,16 +84,106 @@ that has content, written or not; it is empty when there is none. The writer sta
 without reading the draft again. Each is the row's current version, except for a value left as read while
 somebody else saved: that Widget keeps the version read, so a later change to it is refused with `409`.
 
+An `asset` content can show **no image**: a version without an asset, written by `PUT
+/api/site/editor/content` with `value: null`, or by a structure save that states `null` in the bound field of
+a Widget that has content. It is saved, submitted and published like any other version. A structure save
+that leaves the field out writes nothing.
+
+One save does more: where the stored tree it builds on holds an `asset` Widget of the Site unbound, the
+published tree does not bind it either, and a content row of it exists, the live Site shows nothing of that
+row -- a picture removed long ago may still be its published version. The save that binds the Widget takes the
+published and submitted version off the row and, where it states no picture, writes "no image". The current
+version then goes live with the next publish of the Page or shell, as a new one does.
+
+## Publishing with texts
+
+The texts of a Page or shell are the content rows bound to the `contentBinding` Widgets of the revision
+going live. A preset node without a row has nothing to publish; the preset's value shows.
+
+`POST /api/site/cms/page/publish` and `/area/publish` state `texts`:
+
+- `current` -- the Builder's Publish. Every text whose current version is not the published one goes live.
+  A text that was never published always goes with the Page. A published text whose current version was
+  written by somebody else (or by nobody recorded: import, deleted account) has to be named in
+  `confirmedVersionIds`, or in `withheldContentIds`, which keeps its published version live and its draft
+  and submission as they are. Otherwise the publish answers `409` with `code: "texts_by_others"` and
+  `texts: [{ contentId, instanceId, versionId, storage, preview, writtenBy, writtenAt }]`, and writes
+  nothing. `storage` is `text`, `html`, `markdown` or `asset`, whose `preview` is the asset id, or `null`
+  for no image. A save
+  in between makes a new version, which is asked about again. Withholding a never-published text or one of
+  the Publisher's own is refused with `400`, `code: "withheld_text_not_allowed"`, and `contentId`.
+- `submitted` -- the release of a submission: `revisionId` is the submitted revision,
+  `confirmedVersionIds` exactly the versions `GET /api/site/editor/releases` listed for it, and for a Page
+  `pendingPath` the listed pending path or `null`. Any difference is `409`, `code: "submission_changed"`.
+  A Working Draft saved after the submission stays open.
+
+A text a Publisher took off the live Site (`DELETE .../editor/content/publish`) is withdrawn, not never
+published: neither kind of publish puts it back, a submission on it stays waiting in a row of its own, and
+only publishing the text itself (`POST .../editor/content/publish`) does. `GET .../editor/content` and
+`GET .../editor/texts` answer `withdrawn` per text.
+
+A publish of a Page whose only change is a new address (no Working Draft) moves the address and nothing
+else: no text goes along and the published tree is neither checked nor written again. Releasing such a
+submission publishes the texts its entry listed.
+
+Both answer `{ revisionId, contents, withdrawnContents }`, each a list of `{ contentId, instanceId,
+versionId }`: the texts put live, and the withdrawn texts of the tree that stay offline, with their current
+version. The
+scope row is locked, then the content rows by ascending id; structure and texts move together or not at
+all. A submission on a text the new structure removes is cleared, and a deletion publishes no text. A Site
+import and an Area revert publish structure alone and decide about content themselves.
+
+Restoring a revision restores structure only: publishing it publishes today's texts, not the texts of
+that time. Reset to preset publishes and withdraws no text.
+
 ## Submission
 
-- `site_content.submitted_version_id` is the version an Author put forward for publication. Submitting
-  names the current version; a later save leaves the submission on the version that was submitted, so
-  an Author can keep writing without changing what the Publisher was asked to look at.
-- A Publisher publishes a named version -- normally the submitted one. Publishing clears the
-  submission; withdrawing a submission clears it without publishing.
-- The Publisher's queue is every row with a submission, grouped by the Page, Area or entry it belongs
-  to. Rows whose current version differs from the published one without a submission are drafts in
-  progress, visible but not queued.
+A submission puts forward what is to be released. Drafts nobody submitted are visible to everybody who
+edits and are not queued.
+
+- **A text.** `site_content.submitted_version_id` is the version put forward. Submitting names the current
+  version; a later save leaves the submission on that version. Publishing clears it, withdrawing clears it
+  without publishing. `POST /api/site/editor/content/submit` and `/publish` take
+  `{ items: [{ contentId, versionId }] }`, act on all or none and answer `{ items }`; a refusal names the
+  `contentId`.
+- **A Page, an Area's structure or Module selection, a Navigation, a Theme.** The scope's
+  `submitted_revision_id` (an Area also `submitted_module_revision_id`) points at the revision put forward;
+  `meta_json.submitted = { at, byUserId }` says who and when. `POST .../submit` (`/api/site/cms/page`,
+  `/area`, `/area/modules`, `/navigation`, `/theme`) takes the publish address and `revisionId`, the open
+  Working Draft -- or, for a Page with only a new address waiting, its published revision -- and answers
+  `{ revisionId, contents }`. With a Page or shell it submits the current version of every text of its tree
+  that differs from the published one, others' included. A new submission replaces the old one.
+- A save after a submission writes a new revision and makes it the Working Draft: the submitted one is
+  never written again, and it cannot be deleted from the history.
+- `DELETE .../submit` sends back or withdraws: the pointer and the submissions of every text in that tree,
+  one an Author submitted apart included. It answers `{ withdrawn }`, and `409 submission_changed` when
+  another revision is submitted than the one named. Nothing is deleted.
+- Discarding a Draft withdraws the submission with it; publishing clears it; restoring leaves it standing.
+- The release of a Module selection, Navigation or Theme submission states `submitted: true` in the body of
+  its publish, beside `revisionId`: it publishes only while that revision is the submitted one, and
+  otherwise answers `409`, `code: "submission_changed"`. Without it the publish is the Builder's.
+- The draft reads answer `submission: { revisionId, at, by } | null`, also where no draft is open, and so
+  does `GET /api/site/cms/theme`. `GET /api/site/cms/area/modules/draft?areas=public,app` answers
+  `{ areas }`, one entry per Area in the order asked: `area` and what `?area=` answers for it.
+
+The queue (`GET /api/site/editor/releases`) lists one item per submitted `page`, `area`, `navigation` and
+`theme`, with `revisionId`, `submittedAt`, `submittedBy` and `draftAhead`; a `page` or `area` carries its
+`texts` (the submitted versions of its tree and the never-published ones that go live with it) and
+`emptyTexts`, the Site-created Widgets with no words at all. A Page adds `pendingPath` and `change` (`new`,
+`update`, `delete`, `address`). `content` items are the submitted texts in no listed tree, `entry` items
+the submitted entries.
+
+## Texts list
+
+`GET /api/site/editor/texts?state=&area=&search=&page=&pageSize=&sortKey=&sortOrder=` lists every Widget
+text of the Site -- text, Markdown and HTML rows -- with its current words, state (`published`, `draft`,
+`submitted`, `withdrawn`), `withdrawn` (true for a text taken off the live Site; with a submission standing
+its state is `submitted`), place, writer and date, answering `{ rows, total, page, pageSize }`. `sortKey` is `text`,
+`state`, `writtenBy` or `writtenAt` (the default, newest first). Texts a Module ships appear once changed.
+
+`meta.place` on a content row says where the last write showed it: a Site Page by its `pageScopeId` (reads
+answer its present `path`), a Module's Page by `ownerModuleId` and `presetKey`, or an Area. Nothing renders
+by it.
 
 ## Terms
 
@@ -139,6 +232,12 @@ newest wins among equals. A detail Page asks this once for all of its parts.
 | Read drafts | Maintainer, Builder, Author, Publisher | Maintainer, Author, Publisher |
 | Save a draft, submit | Maintainer, Builder, Author, Publisher | Maintainer, Author, Publisher |
 | Publish, withdraw | Maintainer, Publisher | Maintainer, Publisher |
+
+| Act on structure (Page, shell, Module selection, Navigation, Theme) | Who |
+|---|---|
+| Save, discard, restore, submit | Maintainer, Builder |
+| Send back or withdraw a submission | Maintainer, Builder, Publisher |
+| Publish | Maintainer, Publisher |
 
 Core Admin passes every check through the central override. Authors may write any draft, not only their
 own; the version check above keeps two writers from overwriting each other unseen. Every version

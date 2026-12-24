@@ -13,6 +13,7 @@ import {
   type PhiViewerRoleClaim,
 } from "@/lib/authorization";
 import { USER_SITE_FLAG_DISABLED, isUserSiteEnabled } from "@/lib/user-site-flags";
+import { revokePhiMemberTokensOfUserWithDb } from "@/db/user-site-tokens.mts";
 import { resolveEffectivePhiViewerRoleClaims } from "@/lib/effective-authorization";
 import { resolveEffectivePhiViewerGroupClaims } from "@/db/site-groups";
 import {
@@ -21,6 +22,7 @@ import {
   readPhiLadderStandingRows,
   readPhiTeamCoreRoleFlags,
   type PhiLadderStandingRow,
+  revokePhiMemberTokensWithoutCoreRole,
 } from "@/db/ladder-grants.mts";
 import { readAvailablePhisProviderIds } from "@/lib/addons/capability-snapshot";
 import { listPhiCountingLadders, projectPhiViewerLevelClaims } from "@/lib/addons/ladders";
@@ -250,6 +252,9 @@ export async function upsertUserSiteMembership(input: {
       await assignPhisCustomerNumber(client, input.siteId, input.userId);
       registered = await announcePhisUserEvent(client, { userId: input.userId, siteIds: [input.siteId], event: "user.registered" });
     }
+    if ((input.userSiteFlags ?? 0) & USER_SITE_FLAG_DISABLED) {
+      await revokePhiMemberTokensOfUserWithDb(client, { userId: input.userId, siteId: input.siteId });
+    }
     if (input.coreRoleFlags !== undefined) {
       const before = await readRoleClaims(client, input.userId, input.siteId);
       const previous =
@@ -271,6 +276,7 @@ export async function upsertUserSiteMembership(input: {
           [input.userId, input.siteId],
         );
         rows[0] = revision.rows[0];
+        await revokePhiMemberTokensWithoutCoreRole(client, { siteId: input.siteId, userIds: [input.userId] });
         // A factor policy scoped to roles may reach these sessions now, and nothing else would make
         // them look: the Site policy revision has not moved. `0` is older than every revision.
         await client.query(
@@ -331,6 +337,9 @@ export async function changeUserSiteFlags(
     [userId, siteId, change.set ?? 0, change.clear ?? 0],
   );
   const row = rows[0];
+  if (row && (change.set ?? 0) & USER_SITE_FLAG_DISABLED) {
+    await revokePhiMemberTokensOfUserWithDb(pool, { userId, siteId });
+  }
   return row ? mapMembership(row, await readRoleClaims(pool, userId, siteId)) : null;
 }
 

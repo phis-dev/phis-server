@@ -7,6 +7,7 @@ const mocks = vi.hoisted(() => ({
   existing: vi.fn(),
   createAsset: vi.fn(),
   reserve: vi.fn(),
+  siteFull: vi.fn(),
   commit: vi.fn(),
   config: vi.fn(),
   profile: vi.fn(),
@@ -33,6 +34,7 @@ vi.mock("@/db/media-spaces", () => ({
   isPhiMediaObjectSizeAllowed: (size: number, config: { maxObjectBytes: number }) => size <= config.maxObjectBytes,
   PhiMediaLifecycleStatus: { Ready: 1 },
   reserveMediaSpaceQuota: mocks.reserve,
+  isSiteMediaFullFor: mocks.siteFull,
 }));
 vi.mock("@/db/site-module-media", () => ({ commitMediaSpaceBytes: mocks.commit }));
 vi.mock("@/lib/addons/services", () => ({ PhiServiceProviderUnavailableError: class extends Error {} }));
@@ -96,7 +98,8 @@ beforeEach(() => {
   mocks.config.mockResolvedValue({ maxObjectBytes: 1000 });
   mocks.profile.mockResolvedValue({ id: 3, providerId: "x" });
   mocks.inspect.mockResolvedValue({ ok: true, contentType: "image/png", width: 1, height: 1, blurDataUrl: null });
-  mocks.reserve.mockResolvedValue(true);
+  mocks.reserve.mockResolvedValue("reserved");
+  mocks.siteFull.mockResolvedValue(false);
   mocks.put.mockResolvedValue({ storageKey: "k/1", byteSize: 3 });
   mocks.createAsset.mockImplementation(async (input: Record<string, unknown>) => ({ id: 99, ...input }));
   mocks.del.mockResolvedValue(undefined);
@@ -249,9 +252,17 @@ describe("importing an item", () => {
     expect(mocks.put).not.toHaveBeenCalled();
     // The reservation decides: refused after the write, so the object goes again.
     mocks.space.mockReturnValue({ id: 7, kind: 1, defaultStorageProfileId: 3, quotaBytes: null, usedBytes: 0, reservedBytes: 0 });
-    mocks.reserve.mockResolvedValue(false);
+    mocks.reserve.mockResolvedValue("space-full");
     expect(await codeOf(run())).toBe("media_quota_exceeded:413");
     expect(mocks.del).toHaveBeenCalledWith("k/1");
+    mocks.del.mockClear();
+    mocks.reserve.mockResolvedValue("site-full");
+    expect(await codeOf(run())).toBe("site_media_quota_exceeded:413");
+    expect(mocks.del).toHaveBeenCalledWith("k/1");
+    mocks.put.mockClear();
+    mocks.siteFull.mockResolvedValue(true);
+    expect(await codeOf(run())).toBe("site_media_quota_exceeded:413");
+    expect(mocks.put).not.toHaveBeenCalled();
   });
 
   it("writes the object before it takes the lock, and reads on the lock's connection inside it", async () => {

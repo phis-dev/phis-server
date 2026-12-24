@@ -1,16 +1,18 @@
 import { Pool } from "pg";
 import sharp from "sharp";
-import { afterAll, beforeAll, describe, expect, it } from "vitest";
+import { afterAll, beforeAll, describe, expect, it, vi } from "vitest";
 
 import { PHIS_ASSET_PUT_MAX_BYTES } from "@phis/contracts/addon";
 
 import { applyPhisAddonSchema, dropPhisAddonSchema } from "./server-addon-schema.mts";
 import { getPhisConfigSync } from "@/lib/config";
 import { buildPhisAddonAssetsCapability } from "@/lib/addons/assets-capability";
-import { ensureAddonMediaSpace, getMediaStorageProfile } from "@/db/media-spaces";
-import { createPhisMediaStorageServiceForProfile } from "@/lib/media-storage";
+import { ensureAddonMediaSpace, getMediaStorageProfile, reserveMediaSpaceQuota } from "@/db/media-spaces";
+import { setSiteMediaLimitWithDb } from "@/db/media-space-quota.mts";
+import { createPhisMediaStorageServiceForProfile, PhisMediaStorageService } from "@/lib/media-storage";
 import {
   closePhiTestPool,
+  createPhiTestGroupSpace,
   createPhiTestSite,
   createPhiTestUser,
   dropPhiTestSites,
@@ -253,6 +255,57 @@ describe("putting bytes the Add-on holds", () => {
     await pool.query(`UPDATE phis.media_spaces SET quota_bytes = NULL WHERE id = $1`, [current.id]);
     await assets().put({ table: "shop", ownerId: shopId, slot: "shots", contentType: "image/png", bytes });
     expect((await space()).usedBytes).toBe(before.usedBytes + bytes.byteLength);
+  });
+
+  it("tells an Add-on the room left under its Space and the Site's limit", async () => {
+    const pool = await requirePhiTestDatabase();
+    const current = await space();
+    const usage = () => assets().usage();
+    expect(await usage()).toMatchObject({ quotaBytes: null, availableBytes: null });
+    const held = current.usedBytes + current.reservedBytes;
+    await setSiteMediaLimitWithDb(pool, site.id, held + 100);
+    // Only the Site's limit: a number while the Space has none.
+    expect(await usage()).toMatchObject({ quotaBytes: null, availableBytes: 100 });
+    await pool.query(`UPDATE phis.media_spaces SET quota_bytes = $2 WHERE id = $1`, [current.id, current.usedBytes + 40]);
+    expect(await usage()).toMatchObject({ availableBytes: 40 });
+    await setSiteMediaLimitWithDb(pool, site.id, held + 10);
+    expect(await usage()).toMatchObject({ availableBytes: 10 });
+    await setSiteMediaLimitWithDb(pool, site.id, 0);
+    expect(await usage()).toMatchObject({ availableBytes: 0 });
+    const bytes = await png(110);
+    await expect(assets().put({ table: "shop", ownerId: shopId, slot: "shots", contentType: "image/png", bytes }))
+      .rejects.toThrow(/site's media storage is full/u);
+    await expect(assets({ actorUserId: actor }).begin({
+      table: "shop", ownerId: shopId, slot: "shots", contentType: "image/png", sizeBytes: 10,
+    })).rejects.toThrow(/site's media storage is full/u);
+    await setSiteMediaLimitWithDb(pool, site.id, null);
+    await pool.query(`UPDATE phis.media_spaces SET quota_bytes = NULL WHERE id = $1`, [current.id]);
+  });
+
+  it("holds no lock of the Site while the Provider takes the bytes", async () => {
+    const pool = await requirePhiTestDatabase();
+    await setSiteMediaLimitWithDb(pool, site.id, 1_000_000);
+    const other = await createPhiTestGroupSpace(site);
+    let release!: () => void;
+    let writing!: () => void;
+    const gate = new Promise<void>((resolve) => { release = resolve; });
+    const started = new Promise<void>((resolve) => { writing = resolve; });
+    const real = PhisMediaStorageService.prototype.putObject;
+    const spy = vi.spyOn(PhisMediaStorageService.prototype, "putObject").mockImplementation(async function (this: PhisMediaStorageService, input) {
+      writing();
+      await gate;
+      return real.call(this, input);
+    });
+    try {
+      const pending = assets().put({ table: "shop", ownerId: shopId, slot: "shots", contentType: "image/png", bytes: await png(120) });
+      await started;
+      expect(await reserveMediaSpaceQuota({ spaceId: other, bytes: 10 })).toBe("reserved");
+      release();
+      await pending;
+    } finally {
+      spy.mockRestore();
+      await setSiteMediaLimitWithDb(pool, site.id, null);
+    }
   });
 
   it("hands out no signed download address where the storage cannot presign, and checks the ask and the row first", async () => {

@@ -1,14 +1,13 @@
 #!/usr/bin/env node
 
 import { randomBytes } from "node:crypto";
-import { existsSync, readFileSync, statSync, writeFileSync } from "node:fs";
+import { readFileSync, statSync, writeFileSync } from "node:fs";
 import path from "node:path";
 import process from "node:process";
 import { Pool } from "pg";
 import packageJson from "../../package.json" with { type: "json" };
 
 import {
-  describePhiSiteUserOverrideIssues,
   getDefaultPhiRoot,
   listPhiAddonEventsStallSiteKeys,
   loadConfigFileSync,
@@ -16,8 +15,6 @@ import {
   readMergedPhiConfigSync,
   readPhiNoticeResolvedRetentionDays,
   readPhiRuntimeConfigSync,
-  readPhiSiteHostConfigSync,
-  readPhiStaticConfigSync,
   resolvePhiSiteSourceLocale,
   resolvePhiConfigPaths,
   type PlatformSuperUser,
@@ -33,11 +30,10 @@ import {
   buildRuntimeSummary,
   hasSiteSourceOverride,
   renderSiteConfig,
-  resolveSiteInstances,
   resolveSiteLocalInstances,
+  resolveSiteLocalInstanceCount,
+  normalizePhisSiteHostName,
   resolveSiteServiceAccount,
-  resolveSiteSource,
-  resolveSiteSourcePath,
   resolveSiteUnitInaccessiblePaths,
   type SiteConfigTarget,
   type SiteDeploymentRecord,
@@ -80,12 +76,14 @@ import {
   readAddonDesiredStateForChange,
   describeAddonConfigurationState,
   previewAddonConfiguration,
+  readAddonMigrationPending,
   readInstalledAddonSettings,
   removeAddon,
   setAddonEnabled,
   readPhisDesiredAddonBuildDigest,
   waitForPhisAddonConvergence,
 } from "./addons.mts";
+import { isPhisAddonModuleHalfRunning } from "./addon-module-half.mts";
 import {
   listPhisServerInstances,
   markPhisServerInstanceStopped,
@@ -111,6 +109,7 @@ import {
   planPhiServerProxyRemoval,
   readPhiProxyKind,
   readPhiServerProxyRecord,
+  readPhiStageListen,
   readPhiStagePorts,
   removePhiServerProxyConfig,
   renderPhiServerProxyConfig,
@@ -140,18 +139,6 @@ import {
   listPhiConfiguredDirectories,
 } from "../lib/configured-directories.ts";
 import { PHIS_DEFAULT_MEDIA_ROOT } from "../lib/host-layout.ts";
-import {
-  inspectSiteModulePackage,
-  type PhiSiteModulePackageReport,
-} from "./module-package.mts";
-import {
-  addSiteModuleDependency,
-  readSiteModuleDesiredState,
-  removeSiteModuleDependency,
-  writeSiteModuleDesiredState,
-  writeSiteModuleProjection,
-  type PhiSiteModuleEntry,
-} from "./modules.mts";
 import {
   buildPhisAddonSettingViews,
   parsePhisAddonSettingValue,
@@ -185,7 +172,7 @@ import {
 } from "../db/server-addon-asset-sweep.mts";
 import { PHI_MAINTENANCE_TASKS, runPhiMaintenance } from "./maintain.mts";
 import {
-  readPhisPaymentProviderRegistrations, recoverPhisPayments, reprobeUpgradedPhisPaymentProviders, runPhisPaymentProfileCommand,
+  readPhisPaymentProviderRegistrations, recoverPhisPayments, reprobeUpgradedPhisPaymentProviders, retryPhisPaymentSettlements, runPhisPaymentProfileCommand, settlePhisPaymentRefundCommand,
   type PhisPaymentReprobe,
 } from "./payments.mts";
 import { runPhisEntitlementCommand } from "./entitlements.mts";
@@ -194,6 +181,7 @@ import { PHIS_BILLING_USAGE, runPhisBillingCommand } from "./billing.mts";
 import { PHIS_TAX_USAGE, runPhisTaxCommand } from "./taxes.mts";
 import { PHIS_GRANT_USAGE, runPhisGrantCommand } from "./grants.mts";
 import { setPhisBillingRetentionYears, setPhisBillingStorageQuota } from "../db/billing.mts";
+import { readSiteMediaFiguresWithDb, setSiteMediaLimitWithDb } from "../db/media-space-quota.mts";
 import { runPhisAddonAccessLogCommand } from "./access-log.mts";
 import { runPhisAddonUsersCommand } from "./users.mts";
 import { listBillingListenersOf, listEntitlementListenersOf, listUserListenersOf, listUserRemovedListenersOf } from "../lib/addons/commerce-listeners.ts";
@@ -204,25 +192,6 @@ import { hasPhiAccount, resetPhiSecondFactor } from "../db/second-factor-reset.m
 import { PHIS_USERS_ACCESS_LOG_MAX_DAYS } from "../lib/constants/users.ts";
 import { runPhisProductCommand } from "./products.mts";
 import { reconcileProductSupplyAfterChange, syncAddonProductsAtSite } from "./product-sync.mts";
-import {
-  bindModuleMedia,
-  checkModuleMedia,
-  describeModuleMediaOutcome,
-  listModuleMedia,
-  syncModuleMedia,
-  syncModuleMediaWithWarnings,
-} from "./module-media.mts";
-import { runSiteUpdateAfterInstall } from "./site-update.mts";
-import {
-  describeModuleProductOutcome,
-  describeModuleProductStates,
-  listModuleProducts,
-  readModuleProductPackages,
-  syncModuleProducts,
-  type ModuleProductListRow,
-} from "./module-products.mts";
-import { listSiteModuleProductProposals, listSiteModuleProducts } from "../db/site-module-products.mts";
-import { PHIS_SITE_PACKAGE_PRODUCT_SUPPLIER } from "@phis/contracts/products";
 import { PHI_LOCAL_MEDIA_STORAGE_PROVIDER_ID, PhisCdnCheckObjectFlags, PhisAddonInstallationFlag, PhisAddonSecretFlag, PhisMediaStorageProbeFlag, PhisMediaStorageProvisionFlag } from "@phis/contracts/addon";
 import { checkPhiDependencyLicenses } from "./licenses.mts";
 import { checkPhiMediaOwnership, findPhiMediaOrphanedLocalStaging } from "./media-check.mts";
@@ -235,7 +204,7 @@ import {
   importPhiTranslations,
   readPhiTranslationExchangeFile,
   readPhiTranslationStatus,
-} from "./translations-exchange.mts";
+} from "../db/translations-exchange.mts";
 import {
   addStorageProfile,
   listStorageProfiles,
@@ -262,26 +231,16 @@ import { ensurePhisSiteIdentityWithDb, rotatePhisSiteIdentityWithDb } from "../d
 import { assignPhisCustomerNumbersToMembers } from "../lib/customer-number.ts";
 import {
   addPhisSiteCredentialHashWithDb,
-  generatePhisSiteCredentialSecret,
-  hashPhisSiteCredentialSecret,
   issuePhisSiteCredentialWithDb,
   listPhisSiteCredentialsWithDb,
-  PHIS_SITE_CREDENTIAL_FILE,
   revokePhisSiteCredentialsWithDb,
   writePhisSiteCredentialFile,
   type PhisSiteCredentialView,
 } from "../db/site-credentials.mts";
-import { readPhisSiteCredentialFile } from "./module-media.mts";
 import {
-  checkPhisSiteStaticPoolBeforeBuild,
-  ensurePhisSiteServerActionsKey,
+  assertPhisSiteInstancesConfigured,
   findPhisSiteInstancePortClash,
-  findPhisSiteStaticPoolGaps,
   listPhisOtherSitesPorts,
-  rotatePhisSiteServerActionsKey,
-  runPhisSiteDrainCommand,
-  runPhisSiteStaticCommand,
-  syncPhisSiteStaticPool,
   type PhisTakenPort,
 } from "./site-instances.mts";
 import { PHI_MEDIA_STORAGE_LIFECYCLE_DAYS } from "../lib/media-storage-policies-core.ts";
@@ -315,14 +274,12 @@ import { listPhisSecretInstanceListenersOf } from "../lib/secrets/instances.ts";
 import { buildPhiSecretReference, PHI_SECRET_SEGMENT_PATTERN } from "../lib/secrets/reference.ts";
 import { PHIS_TOKEN_HEADER } from "../lib/constants/http-headers.ts";
 import { renderPhisCommandHelp } from "./help.mts";
+import { editPhisAreaModules, narrowPhisSiteTransferFile, patchPhisAreaNode } from "@phis/contracts/site-transfer";
 import {
-  editPhisAreaModules,
   exportPhisSite,
   formatPhisSiteImportFailure,
   formatPhisSiteImportPlan,
   importPhisSite,
-  narrowPhisSiteTransferFile,
-  patchPhisAreaNode,
   PhisCoreAnswerError,
   PHIS_SITE_TRANSFER_DEFAULT_PARTS,
   postToCore,
@@ -337,20 +294,16 @@ import {
 } from "./site-transfer.mts";
 import { PHI_CORE_JOB_OWNER, PhiJobRunFlag, PhiJobStateFlag } from "../lib/constants/jobs.ts";
 import { listPhiJobRuns, listPhiJobStates, setPhiJobPaused } from "../db/job-runs.mts";
-import { PHIS_CMS_AREA_KEYS, resolvePhisCmsAreaMask } from "../lib/constants/cms-areas.ts";
-import {
-  listSiteModuleBlockUsageWithDb,
-  type SiteModuleBlockUsageRecord,
-} from "../db/site-module-usage.ts";
-import {
-  PHI_SITE_SCAFFOLD_PACKAGE_MANAGERS,
-  reconcilePhiSiteScaffold,
-  resolvePhiSiteInstallArgs,
-  runPhiSitePackageCommand,
-  type PhiSiteScaffoldPackageManager,
-  type PhiSiteScaffoldRuntime,
-} from "../lib/site-scaffold.mts";
-import { flattenPhiSiteVersions, resolvePhiSiteScaffoldVersions } from "../lib/site-versions.mts";
+import { runPhisSiteBuildsCommand } from "./site-builds.mts";
+import { runPhisSiteWellKnownCommand } from "./site-well-known.mts";
+import { runPhisAddonRequestsCommand } from "./addon-requests.mts";
+import { runPhisSiteTokenCommand } from "./member-tokens.mts";
+import { escapePhiJsonForTerminal } from "../lib/helpers/control-characters.ts";
+import { runPhisTransportCommand } from "./transport-host.mts";
+import { fulfilPhisSiteAddonRequestsWithDb } from "../db/site-addon-requests.mts";
+import { buildPhisSiteConfigBundle, writePhisSiteConfigBundle } from "./site-config-bundle.mts";
+import { resolvePhiStageWebServer } from "../lib/server-proxy-record.ts";
+import { readPhisRunningSitePackages } from "../db/site-builds.mts";
 import { readTrimmedFlag as getOptionalFlag, requireFlag as getRequiredFlag, parsePhisArgv, type FlagMap } from "./argv.mts";
 import { ensurePhisAddonGeneratedSecrets, findPhisAddonMissingSecrets } from "../lib/addons/secrets-declared.ts";
 import { normalizePhiEmail, normalizePhiSiteKey } from "../lib/helpers/normalize.ts";
@@ -375,42 +328,12 @@ function readCliRuntimeConfig() {
   return readPhiRuntimeConfigSync(configRoot);
 }
 
-/**
- * The configuration of a command on a Site's host, which a Site's own account runs: without the runtime
- * file where that account may not read it, and said so once -- on stderr with `--json`, so the JSON on
- * stdout stays one document (`readPhiSiteHostConfigSync`).
- */
-function readCliSiteHostConfig(json: boolean) {
-  const { config, runtimeRead } = readPhiSiteHostConfigSync(configRoot);
-  if (!runtimeRead) {
-    const message = `Note: ${resolvePhiConfigPaths(configRoot).runtime} is not this account's to read; `
-      + "the Site's settings come from phis-config.json alone.";
-    if (json) console.error(message);
-    else console.log(message);
-  }
-  return config;
-}
-
-/**
- * A change to `sites.overrides.<key>` in `phis-runtime.json`, refused when the Site, running as its own
- * account, would then depend on that file for its paths (`describePhiSiteUserOverrideIssues`). Only the
- * Site changed is judged, so another Site's state never blocks the change that would fix this one.
- */
-function writeCliSiteOverrides(runtimeConfig: ReturnType<typeof readCliRuntimeConfig>, siteKey: string) {
-  const issues = describePhiSiteUserOverrideIssues(
-    mergePhiConfigLayers(readPhiStaticConfigSync(configRoot), runtimeConfig),
-    runtimeConfig,
-  ).filter((issue) => issue.startsWith(`sites.overrides.${siteKey} `));
-  if (issues.length > 0) throw new Error(issues.join(" "));
-  writeCliRuntimeConfig(runtimeConfig);
-}
-
 function writeCliRuntimeConfig(config: Parameters<typeof writePhiRuntimeConfigSync>[0]) {
   writePhiRuntimeConfigSync(config, configRoot);
 }
 
 function printJson(value: unknown) {
-  console.log(JSON.stringify(value, null, 2));
+  console.log(escapePhiJsonForTerminal(JSON.stringify(value, null, 2)));
 }
 
 function logCliError(event: string, message: string, meta?: Record<string, unknown>) {
@@ -572,6 +495,8 @@ Usage:
   --password -x works; a switch takes none. A flag the command does not read is refused.
   Environment: PHIS_ROOT, PHIS_APP_ROOT, PHIS_INSTANCE_ID, PHIS_SKIP_VERSION_CHECK=1.
   Reference: docs/CLI.md; installed from the Debian package, /usr/share/doc/phis/CLI.md.gz.
+  A Site's own commands (its files, builds, releases, instances and Modules) are phis-site's, on the Site's
+  host (package @phis/site-cli).
 
   phis install [--mode browser|full] [--local-db | --admin-uri <postgres uri>] [--db-name <installation>]
                [--for <duration>] [--operator-email <email>] [--operator-password <pw>] [--operator-name <name>]
@@ -580,7 +505,7 @@ Usage:
                 [--site-admin-email <email>] [--site-admin-password <pw>]]
                [--email-from <address>] [--domain <host> [--proxy apache|nginx]]
                          Asks for what a flag does not give, when run in a terminal. Every step skips what exists.
-                         Creates media.local.rootDir, sites.sourcePathRoot and sites.instancePathRoot when missing.
+                         Creates media.local.rootDir and sites.sourcePathRoot when missing.
 
   phis setup enable [--for <duration, e.g. 30m, 1h; at most 4h>]
   phis setup disable
@@ -614,11 +539,14 @@ Usage:
   phis site list [--key|-k <site key>]
   phis site add --key|-k <site key> --name|-n <site name> --hostname|-h <hostname> --public-base-url|-u <url>
                 --source-locale <locale> --default-locale <locale> [--available-locales <csv>]
-                --support-email|-e <email> [--time-zone <iana zone>]
+                --support-email|-e <email> [--time-zone <iana zone>] [--media-quota-bytes <n|none>]
   phis site set --key|-k <site key> [--name|-n <site name>] [--hostname|-h <hostname>] [--public-base-url|-u <url>] [--support-email|-e <email>] [--time-zone <iana zone>]
                  [--default-locale <locale>]
                  [--users-access-log-days <1-3650>] [--billing-quota-bytes <n|none>] [--billing-quota-objects <n|none>]
-                 [--billing-retention-years <1-30>]
+                 [--billing-retention-years <1-30>] [--media-quota-bytes <n|none>]
+                         --media-quota-bytes limits the Site's whole media library in bytes, over all its Spaces
+                         with the CDN's copies; new files are refused at it. Image variants, font subsets and
+                         staging files take disk space beyond it, and no number of files is limited.
   phis site enable --key|-k <site key>
   phis site disable --key|-k <site key>
   phis site del --key|-k <site key> [--force]
@@ -658,8 +586,6 @@ Usage:
   phis site user --site <site key> --email <email> --password <pw> [--overwrite]
   phis user delete --user <user id> [--site <site key>]   deletes the account on every Site, or removes the person from one
   phis user reset-second-factor --user <user id> [--site <site key>]   removes authenticators, passkeys and recovery codes, ends sessions
-  phis site check --key|-k <site key> [--url <base url>] [--path <site source path>]
-                         Asks the running Site with its own key, read from <path>/config/phis-site-credential.
   phis site credential issue --site <site key> --out <file> [--label <text>]
                          A new transport key for the Site, written to <file> (must not exist, 0600), never to
                          standard output; the Site's unit loads it: LoadCredential=phis-site-credential:<file>.
@@ -667,56 +593,51 @@ Usage:
                          Issues the next key; the previous ones stay active until revoked (or --revoke-previous).
   phis site credential revoke --site <site key> --id <key id>
   phis site credential list --site <site key>
-  phis site credential generate --out <file>
-                         On the Site's host: a new key in <file> (must not exist, 0600); prints only its SHA-256.
   phis site credential add --site <site key> --sha256 <hex> [--label <text>]
-                         Registers a key made elsewhere by its SHA-256; Core never sees the key.
+                         Registers a key made elsewhere (phis-site credential generate on the Site's host)
+                         by its SHA-256; Core never sees the key.
+  phis site token issue --site <site key> --user <email|user id> --scope <read,content,structure,publish,
+                        members,settings,commands,media> --label <text> --out <file> [--expires <days>]
+                         A member token for a member of staff, written to <file> (must not exist, 0600); the
+                         Site Admin sees it marked as issued by the operator. 90 days where --expires is left out.
+  phis site token list --site <site key> [--user <email|user id>]
+  phis site token revoke --site <site key> --id <token id>
+  phis site builds list --site <site key> [--not-reported-since <time>]
+                         What each host of the Site reported it holds: releases, Module packages, running instances.
+                         A host without a report since the time (else for 30 days) is marked.
+  phis site builds forget --site <site key> --host <host id>
+                         Removes a retired host's report.
+  phis site well-known set --key|-k <site key> --name <name> --file <path|-> [--content-type <type>]
+                         Creates or replaces /.well-known/<name> of the Site; subfolders are allowed. At most
+                         128 KiB, 20 files per Site. --content-type where the name does not fix it (.json,
+                         apple-app-site-association, .txt, .xml do): application/json,
+                         "text/plain; charset=utf-8", application/xml or application/octet-stream.
+  phis site well-known list --key|-k <site key>
+  phis site well-known remove --key|-k <site key> --name <name>
   phis site config set source --key|-k <site key> [--source-host <host> --source-port <port> --source-path <path>]
   phis site config set user --key|-k <site key> [--user <account>] [--group <group>]
                          The Linux account (and group) the Site's unit runs as; none removes both: phis again.
+  phis site config set limits [--key|-k <site key>] [--memory-max-mb <n>] [--instance-memory-max-mb <n>]
+                         [--build-memory-max-mb <n>] [--cpu-quota-percent <n>] [--tasks-max <n>]
+                         sites.limits, or with --key the Site's own, laid over them; a limit not given is removed.
+  phis site config set instances --key|-k <site key> --count <n>
+                         Instances of the Site on its host: instance i on its port + 100 * (i - 1).
   phis site config add --key|-k <site key> --instance-host <host> [--instance-port <port>] --instance-path <path>
   phis site config del --key|-k <site key> --instance-host <host>
-  phis site config nginx --key|-k <site key> [--source] [--tls] [--instances <n>]
-  phis site config apache --key|-k <site key> [--tls] [--instances <n>]
-  phis site config caddy --key|-k <site key> [--tls] [--instances <n>]
-  phis site config systemd --key|-k <site key> [--instance <n> | --instances <n>]
-                         --instances <n>: n instances on this host, instance i on the Site's port + 100 * (i - 1)
-                         from <instance path>@<i>; systemd prints one template unit phis-site-<key>@.service.
+  phis site config nginx --key|-k <site key> [--source] [--tls]
+  phis site config apache --key|-k <site key> [--tls]
+  phis site config caddy --key|-k <site key> [--tls]
+  phis site config systemd --key|-k <site key> [--instance <n>]
+                         Several instances (set instances): one template unit phis-site-<key>@.service, instance i
+                         from <source>/current@<i>; one instance: phis-site-<key>.service from <source>/current.
+  phis site config slice --key|-k <site key>    the Site's systemd slice, with its limits
+  phis site config build --key|-k <site key>    the unit that builds it
+  phis site config polkit --key|-k <site key>   the rule that lets the Site's account restart its units and build
+  phis site config host --key|-k <site key>     /etc/phis/sites/<key>.json
+  phis site config bundle --key|-k <site key> --out <directory>
+                         All of these and the web server's configuration as files, with install.sh for root.
   phis site config docker-compose --key|-k <site key>
   phis site config runtime --key|-k <site key>
-  phis site static sync --key|-k <site key> [--release <release id>]... [--path <site source path>]
-                         Adds the releases' build files to the Site's static pool (default: the releases its
-                         instance links here lead to) and keeps the newest sites.staticPoolReleases and the
-                         running ones. Needs no database; as the Site's account, never root.
-  phis site static list --key|-k <site key>
-  phis site actions-key rotate --key|-k <site key> [--path <site source path>]
-                         A new Server Actions key in <path>/config/next-server-actions-key, never printed. Takes
-                         effect with the next full rollout: once every instance runs a release built after it.
-  phis site drain --key|-k <site key> [--instance <n>]
-                         Takes an instance here out of rotation: /api/site/ready answers 503 until it restarts.
-  phis site undrain --key|-k <site key> [--instance <n>]
-
-  phis init <site key> --api-base-url <url> [--path <site source path>] [--package-manager pnpm|npm|yarn|bun] [--install]
-  phis reconcile <site key> [--path <site source path>] [--package-manager pnpm|npm|yarn|bun] [--install]
-  phis update <site key> [--path <site source path>] [--package-manager pnpm|npm|yarn|bun] [--as <email|user id>]
-                         Hands the products the Site's packages propose to Core, which takes them when a
-                         Site Admin activates the package in the Builder; --as takes them now as that member
-                         (phis module products sync).
-                         --path defaults to <sites.sourcePathRoot>/<site key>. Without --package-manager the
-                         Site's own is used (packageManager field, else its lockfile; npm for a new Site).
-                         reconcile and update need no database: the Site's own account runs them.
-
-  phis module list [--site <site key>]
-  phis module add   --site <site key> --package <@scope/name> [--spec <version or workspace:*>] [--path <site source path>]
-  phis module del   --site <site key> --package <@scope/name> [--force] [--path <site source path>]
-  phis module sync  --site <site key> [--path <site source path>]
-  phis module check --site <site key> [--package <@scope/name>] [--path <site source path>]
-  phis module media sync --site <site key> [--path <site source path>]
-  phis module media list --site <site key> [--path <site source path>]
-  phis module media bind --site <site key> --package <name> --key <key> (--asset <id> | --folder <id> | --reset)
-  phis module products sync --site <site key> [--as <email|user id>] [--path <site source path>]
-  phis module products list --site <site key> [--path <site source path>]
-
   phis addon list
   phis addon check
   phis addon install --artifact <path to addon.mjs>
@@ -742,6 +663,10 @@ Usage:
   phis addon job     --addon <@scope/name> --job <job id> --site <site key> --api-base-url <url>
   phis addon job     --addon <@scope/name> --job <job id> [--site <site key>] --pause | --resume
   phis addon jobs    [--addon <@scope/name>] [--site <site key>] [--limit <runs>]
+  phis addon requests list [--site <site key>] [--all]
+  phis addon requests answer --id <request id> --text <text>
+  phis addon requests decline --id <request id> [--text <text>]
+                     What Site Admins asked for. answer leaves the request open; addon site --enable closes it.
   phis addon commands [--addon <@scope/name>]
   phis addon command --addon <@scope/name> --command <command id> --site <site key> --as <email|user id>
                      [--input <json|@file|->] --api-base-url <url>
@@ -787,12 +712,24 @@ Usage:
                     [--format nginx|apache] [--tls] [--write]
   phis api tls      --site <site key> --host <api host> --upstream <site origin> [--core <origin>] [--email <email>]
 
+  phis transport nginx  --host <name> [--allow <address|cidr>]... [--tls] [--write]
+  phis transport apache --host <name> [--allow <address|cidr>]... [--tls]
+  phis transport caddy  --host <name> [--allow <address|cidr>]... [--tls]
+                     The web server name other Site hosts reach this Core by: /api/v1 and /api/site only, never
+                     the operator's routes, each call with its Site's key. Without --tls only the certificate
+                     challenge is served. --write is nginx's.
+  phis transport tls --host <name> --email <address> [--allow <address|cidr>]...
+
   phis payment profile list   --site <site key>
   phis payment profile add    --site <site key> --file <profile.json>
   phis payment profile set    --site <site key> --file <profile.json>
   phis payment profile probe  --site <site key> --key <profile key> --currency <CUR>[,<CUR>...]
   phis payment profile enable --site <site key> --key <profile key> --currency <CUR>[,<CUR>...]
   phis payment profile retire --site <site key> --key <profile key>
+  phis payment settlements retry --site <site key> [--payment <payment id>]
+  phis payment refund settle  --site <site key> --payment <payment id> --refund <failed refund id>
+                              --by <refund id>[,<refund id>...] [--apply] [--accept-difference]
+                     A failed refund was made good by refunds made at the Provider: without --apply only shows both sides
 
   phis product list   --site <site key> [--supplier <@scope/name>] [--publisher <reference>]
                       [--state <draft|active|withdrawn|locked>[,...]] [--unreleased]
@@ -1026,7 +963,6 @@ async function validateConfig(json: boolean) {
   const config = mergePhiConfigLayers(staticResult.config, runtimeResult.config);
   const issues = [
     ...validatePhiConfig(config),
-    ...describePhiSiteUserOverrideIssues(config, runtimeResult.config),
     ...await describeUnknownStallSiteKeys(config),
   ];
   const ok = !staticResult.error && !runtimeResult.error && issues.length === 0;
@@ -1137,10 +1073,88 @@ function ensureOperatorSecretCommand(json: boolean) {
   );
 }
 
+/** `--count`, `--memory-max-mb` and their like: a whole number of at least 1, or undefined where absent. */
+function readPositiveFlag(flags: FlagMap, name: string) {
+  const value = getOptionalFlag(flags, name);
+  if (value === undefined) return undefined;
+  if (!/^[1-9]\d{0,11}$/.test(value)) throw new Error(`--${name} is a whole number of at least 1, not "${value}".`);
+  return Number(value);
+}
+
+const SITE_LIMIT_FLAGS = {
+  "memory-max-mb": "memoryMaxMb",
+  "instance-memory-max-mb": "instanceMemoryMaxMb",
+  "build-memory-max-mb": "buildMemoryMaxMb",
+  "cpu-quota-percent": "cpuQuotaPercent",
+  "tasks-max": "tasksMax",
+} as const;
+
+/**
+ * `phis site config set limits [--key <site key>]`: `sites.limits`, or `sites.overrides.<key>.limits`, in
+ * `phis-runtime.json`. What is given is set, what is not removed.
+ */
+async function setSiteLimits(flags: FlagMap, json: boolean) {
+  const siteKey = getOptionalFlag(flags, "key")?.toLowerCase();
+  if (siteKey) await getSiteByKey(siteKey);
+  const limits: Record<string, number> = {};
+  for (const [flag, name] of Object.entries(SITE_LIMIT_FLAGS)) {
+    const value = readPositiveFlag(flags, flag);
+    if (value !== undefined) limits[name] = value;
+  }
+  const next = Object.keys(limits).length > 0 ? limits : undefined;
+  const runtimeConfig = readCliRuntimeConfig();
+  const nextSites = { ...(runtimeConfig.sites ?? {}) };
+  if (siteKey) {
+    const nextOverrides = { ...(nextSites.overrides ?? {}) };
+    const nextOverride = { ...(nextOverrides[siteKey] ?? {}), limits: next };
+    if (!next) delete nextOverride.limits;
+    if (isEmptySiteOverride(nextOverride)) delete nextOverrides[siteKey];
+    else nextOverrides[siteKey] = nextOverride;
+    nextSites.overrides = nextOverrides;
+  } else {
+    nextSites.limits = next;
+    if (!next) delete nextSites.limits;
+  }
+  runtimeConfig.sites = nextSites;
+  writeCliRuntimeConfig(runtimeConfig);
+  if (json) {
+    printJson({ ok: true, action: "site.config.set.limits", site: siteKey ?? null, limits });
+    return;
+  }
+  console.log(`${next ? "Set" : "Removed"} the limits${siteKey ? ` of ${siteKey}` : " of every Site"}. Render the slice and units again (phis site config bundle).`);
+}
+
+/** `phis site config set instances --key <site key> --count <n>`: `sites.overrides.<key>.localInstances`; 1 removes it. */
+async function setSiteLocalInstances(flags: FlagMap, json: boolean) {
+  const siteKey = getRequiredFlag(flags, "key").toLowerCase();
+  const site = await getSiteByKey(siteKey);
+  const count = readPositiveFlag(flags, "count");
+  if (count === undefined) throw new Error("Missing --count.");
+  const settings = readCliMergedConfig().sites;
+  if (count > 1) await refuseSiteInstancePortClash(site, settings, count);
+
+  const runtimeConfig = readCliRuntimeConfig();
+  const nextSites = { ...(runtimeConfig.sites ?? {}) };
+  const nextOverrides = { ...(nextSites.overrides ?? {}) };
+  const nextOverride = { ...(nextOverrides[siteKey] ?? {}), localInstances: count };
+  if (count === 1) delete (nextOverride as { localInstances?: number }).localInstances;
+  if (isEmptySiteOverride(nextOverride)) delete nextOverrides[siteKey];
+  else nextOverrides[siteKey] = nextOverride;
+  nextSites.overrides = nextOverrides;
+  runtimeConfig.sites = nextSites;
+  writeCliRuntimeConfig(runtimeConfig);
+  if (json) {
+    printJson({ ok: true, action: "site.config.set.instances", site: siteKey, count });
+    return;
+  }
+  console.log(`${siteKey} runs ${count} instance(s) on its host. Render its files again (phis site config bundle --key ${siteKey} --out <directory>).`);
+}
+
 /** An override that sets nothing any more, which goes rather than stay as `{}`. */
 function isEmptySiteOverride(override: NonNullable<NonNullable<ReturnType<typeof readCliRuntimeConfig>["sites"]>["overrides"]>[string]) {
   return !override.sourceLocale && !override.source && !(override.instances && override.instances.length > 0)
-    && override.user === undefined && override.group === undefined;
+    && override.user === undefined && override.group === undefined
+    && override.localInstances === undefined && override.limits === undefined && override.cliPath === undefined;
 }
 
 /**
@@ -1170,7 +1184,7 @@ async function setSiteServiceAccountOverride(flags: FlagMap, json: boolean) {
   else nextOverrides[siteKey] = nextOverride;
   nextSites.overrides = nextOverrides;
   runtimeConfig.sites = nextSites;
-  writeCliSiteOverrides(runtimeConfig, siteKey);
+  writeCliRuntimeConfig(runtimeConfig);
 
   if (json) {
     printJson({
@@ -1224,7 +1238,7 @@ async function setSiteSourceOverride(flags: FlagMap, json: boolean) {
 
     nextSites.overrides = nextOverrides;
     runtimeConfig.sites = nextSites;
-    writeCliSiteOverrides(runtimeConfig, siteKey);
+    writeCliRuntimeConfig(runtimeConfig);
 
     if (json) {
       printJson({
@@ -1255,7 +1269,7 @@ async function setSiteSourceOverride(flags: FlagMap, json: boolean) {
   nextOverrides[siteKey] = nextOverride;
   nextSites.overrides = nextOverrides;
   runtimeConfig.sites = nextSites;
-  writeCliSiteOverrides(runtimeConfig, siteKey);
+  writeCliRuntimeConfig(runtimeConfig);
 
   if (json) {
     printJson({
@@ -1306,7 +1320,7 @@ async function addSiteInstance(flags: FlagMap, json: boolean) {
   nextOverrides[siteKey] = nextOverride;
   nextSites.overrides = nextOverrides;
   runtimeConfig.sites = nextSites;
-  writeCliSiteOverrides(runtimeConfig, siteKey);
+  writeCliRuntimeConfig(runtimeConfig);
 
   if (json) {
     printJson({
@@ -1356,7 +1370,7 @@ async function deleteSiteInstancesByHost(flags: FlagMap, json: boolean) {
 
   nextSites.overrides = nextOverrides;
   runtimeConfig.sites = nextSites;
-  writeCliSiteOverrides(runtimeConfig, siteKey);
+  writeCliRuntimeConfig(runtimeConfig);
 
   if (json) {
     printJson({
@@ -1382,6 +1396,7 @@ async function createSite(flags: FlagMap, json: boolean) {
   const defaultLocale = getRequiredFlag(flags, "default-locale").toLowerCase();
   const supportEmail = normalizePhiEmail(getSiteSupportEmailFlag(flags, true) ?? "");
   const timeZone = readTimeZoneFlag(flags) ?? "UTC";
+  const mediaQuotaBytes = readQuotaFlag(flags, "media-quota-bytes") ?? null;
   const availableLocales = Array.from(
     new Set(
       [
@@ -1463,6 +1478,7 @@ async function createSite(flags: FlagMap, json: boolean) {
       supportEmail,
       mailHost,
       timeZone,
+      mediaQuotaBytes,
     });
   } catch (error) {
     writeCliRuntimeConfig(previousRuntimeConfig);
@@ -1487,6 +1503,7 @@ async function createSite(flags: FlagMap, json: boolean) {
       sourceLocale,
       defaultLocale: created.defaultLocale,
       availableLocales: created.availableLocales,
+      mediaQuotaBytes,
     });
     return;
   }
@@ -1830,16 +1847,6 @@ async function resolveSecretIdentity(flags: FlagMap) {
   };
 }
 
-/** The manager an operator named, or undefined for the Site's own; see `resolvePhiSitePackageManager`. */
-function readSiteScaffoldPackageManager(flags: FlagMap): PhiSiteScaffoldPackageManager | undefined {
-  const value = getOptionalFlag(flags, "package-manager");
-  if (value === undefined) return undefined;
-  if ((PHI_SITE_SCAFFOLD_PACKAGE_MANAGERS as readonly string[]).includes(value)) {
-    return value as PhiSiteScaffoldPackageManager;
-  }
-  throw new Error(`Unsupported package manager: ${value}. Use ${PHI_SITE_SCAFFOLD_PACKAGE_MANAGERS.join(", ")}.`);
-}
-
 /**
  * Core's address as the Site's server-side code reaches it.
  *
@@ -1924,7 +1931,7 @@ async function runSiteTransferCommand(
   if (group === "site" && command === "export") {
     const out = getRequiredFlag(flags, "out");
     const parts = readPhisPartsFlag(getOptionalFlag(flags, "parts"), PHIS_SITE_TRANSFER_DEFAULT_PARTS)!;
-    const file = await exportPhisSite(core, { configRoot, siteKey, parts });
+    const file = await exportPhisSite(core, { siteKey, parts });
     const written = writePhisSiteTransferFile(out, file);
     const result = {
       ok: true,
@@ -1947,7 +1954,6 @@ async function runSiteTransferCommand(
   if (group === "site" && command === "import") {
     const file = readPhisSiteTransferFileFrom(getRequiredFlag(flags, "file"));
     await runImport({
-      configRoot,
       siteKey,
       file,
       parts: readPhisPartsFlag(getOptionalFlag(flags, "parts"), null),
@@ -1968,14 +1974,14 @@ async function runSiteTransferCommand(
 
   const area = getRequiredFlag(flags, "area").toLowerCase();
   if (command === "show") {
-    printJson(await showPhisArea(core, { configRoot, siteKey, area }));
+    printJson(await showPhisArea(core, { siteKey, area }));
     return;
   }
 
   if (command === "modules") {
     const add = readModuleIdList(lists, "add");
     const remove = readModuleIdList(lists, "remove");
-    const shown = await showPhisArea(core, { configRoot, siteKey, area });
+    const shown = await showPhisArea(core, { siteKey, area });
     if (add.length === 0 && remove.length === 0) {
       const runtimeModules = (shown.modules?.config.modules as { runtimeModules?: unknown } | undefined)?.runtimeModules;
       const modules = Array.isArray(runtimeModules) ? runtimeModules : [];
@@ -1984,10 +1990,9 @@ async function runSiteTransferCommand(
       else for (const id of modules) console.log(String(id));
       return;
     }
-    const file = await exportPhisSite(core, { configRoot, siteKey, parts: ["modules"] });
+    const file = await exportPhisSite(core, { siteKey, parts: ["modules"] });
     const config = editPhisAreaModules(file.parts.modules?.areas[area]?.config ?? { modules: { runtimeModules: [] } }, add, remove);
     await runImport({
-      configRoot,
       siteKey,
       file: narrowPhisSiteTransferFile(file, "modules", area, config),
       parts: ["modules"],
@@ -2009,11 +2014,10 @@ async function runSiteTransferCommand(
       throw new Error(`--config is not JSON: ${error instanceof Error ? error.message : String(error)}`);
     }
     if (!isPhisRecordValue(patch)) throw new Error("--config is a JSON object, merged into the node's config (RFC 7396).");
-    const file = await exportPhisSite(core, { configRoot, siteKey, parts: ["structure"] });
+    const file = await exportPhisSite(core, { siteKey, parts: ["structure"] });
     const current = file.parts.structure?.areas[area];
     if (!current) throw new Error(`The ${area} Area of ${siteKey} has no published structure.`);
     await runImport({
-      configRoot,
       siteKey,
       file: narrowPhisSiteTransferFile(file, "structure", area, patchPhisAreaNode(current.tree, node, patch)),
       parts: ["structure"],
@@ -2146,553 +2150,6 @@ function readApiBaseUrlFlag(flags: FlagMap, command: string) {
     throw new Error(`--api-base-url must be an http or https URL: ${value}`);
   }
   return value.replace(/\/+$/, "");
-}
-
-/**
- * The Site Module commands.
- *
- * `add` and `del` record what an operator installed and rewrite the projection in the same step, because
- * for a Module the generated file *is* the application -- there is no separate reconcile the way an
- * Add-on artifact needs one. `sync` exists for the case where the projection and the desired state have
- * drifted, after a scaffold or a hand edit.
- */
-/**
- * What a Site needs from its server, and what it is not getting.
- *
- * A Module whose Core capability is missing deactivates itself, which is correct and silent: the feature
- * is gone and the reason is in a log nobody reads until something is reported. This turns that into a
- * command to run after an update.
- *
- * The Site is asked rather than computed, because `phi-server` does not depend on `@phis/ui` and cannot
- * know what a Site requires. It reports the running Site, not a prediction about the next one.
- */
-async function runSiteCheckCommand(flags: FlagMap, json: boolean) {
-  const site = await getSiteByKey(getRequiredFlag(flags, "key"));
-  const mergedConfig = readCliMergedConfig();
-  /*
-   * The Site answers its own key only, the one its unit loads (B7): read here from the Site's source root,
-   * which is where `phis init` and the rollout put it. The operator's token is not the Site's any more.
-   */
-  const siteRoot = getOptionalFlag(flags, "path") ?? resolveSiteSource(site, mergedConfig.sites).path;
-  const token = readPhisSiteCredentialFile(siteRoot);
-  const override = getOptionalFlag(flags, "url");
-  const instance = resolveSiteInstances(site, mergedConfig.sites)[0];
-  if (!override && !instance) {
-    throw new Error(`Site ${site.key} has no instance to ask.`);
-  }
-  const baseUrl = override ?? `http://${instance.host}:${instance.port}`;
-
-  const response = await fetch(`${baseUrl.replace(/\/$/, "")}/api/site/module-diagnostics`, {
-    headers: { [PHIS_TOKEN_HEADER]: token, accept: "application/json" },
-    cache: "no-store",
-  }).catch((error: unknown) => {
-    throw new Error(
-      `Could not reach ${baseUrl}: ${error instanceof Error ? error.message : String(error)}`,
-    );
-  });
-
-  const body = await response.json().catch(() => null) as {
-    ok?: boolean;
-    offeredCapabilities?: string[];
-    unavailable?: Array<{
-      area: string;
-      moduleId: string;
-      diagnosticCode: string;
-      missingCapabilities: string[];
-    }>;
-    error?: string;
-  } | null;
-
-  if (!body || (response.status !== 200 && response.status !== 409)) {
-    throw new Error(`Site ${site.key} answered ${response.status}${body?.error ? `: ${body.error}` : ""}.`);
-  }
-
-  try {
-    await checkModuleMedia({
-      siteKey: site.key,
-      siteRoot: resolveSiteSource(site, mergedConfig.sites).path,
-      packageNames: (readSiteModuleDesiredState(configRoot).sites[site.key]?.modules ?? []).map((entry) => entry.packageName),
-    });
-  } catch (error) {
-    console.warn(`Warning: Could not locate Module media declarations for ${site.key}: ${error instanceof Error ? error.message : String(error)}. Check the Site source path, then run phis module media sync --site ${site.key}.`);
-  }
-
-  if (json) {
-    printJson(body);
-  } else if (body.ok) {
-    console.log(
-      `${site.key}: every Module has its server capabilities (${body.offeredCapabilities?.length ?? 0} offered).`,
-    );
-  } else {
-    console.log(`${site.key}: ${body.unavailable?.length ?? 0} Module(s) deactivated.`);
-    for (const entry of body.unavailable ?? []) {
-      const missing = entry.missingCapabilities.join(", ") || "-";
-      console.log(`  ${entry.area}/${entry.moduleId}  ${entry.diagnosticCode}  missing: ${missing}`);
-    }
-    console.log(`Offered: ${(body.offeredCapabilities ?? []).join(", ") || "none"}`);
-  }
-
-  if (!body.ok) {
-    process.exitCode = 1;
-  }
-}
-
-/**
- * What the inspection found, said once per package.
- *
- * A package that is not installed yet is reported as such rather than as sound: `phis module add` runs
- * before the package manager does, and silence there would read as a pass.
- */
-/**
- * Installed packages the projection could place in no Area, because their package.json#phis declares no
- * Module. The Site refuses to build on them; this says why before the build does.
- */
-function reportUnplacedSiteModulePackages(siteKey: string, packageNames: readonly string[]) {
-  for (const packageName of packageNames) {
-    console.log(
-      `  ${packageName} declares no Module in package.json#phis, so no Area holds it. Install it, or ` +
-      `fix its declaration, then run phis module sync --site ${siteKey}.`,
-    );
-  }
-}
-
-function reportSiteModulePackages(
-  siteKey: string,
-  reports: readonly PhiSiteModulePackageReport[],
-) {
-  if (reports.length === 0) {
-    console.log(`${siteKey}: no Site Modules installed.`);
-    return;
-  }
-  for (const report of reports) {
-    if (report.root === null) {
-      console.log(`  ${report.packageName}  not installed yet -- run this again after installing.`);
-      continue;
-    }
-    if (report.issues.length === 0) {
-      console.log(`  ${report.packageName}  ok`);
-      continue;
-    }
-    console.log(`  ${report.packageName}  ${report.issues.length} issue(s)`);
-    for (const issue of report.issues) {
-      console.log(`    ${issue.code}  ${issue.message}`);
-    }
-  }
-}
-
-type PhiSiteModuleAreaUsage = {
-  area: string;
-  entries: SiteModuleBlockUsageRecord[];
-  blocks: number;
-};
-
-/**
- * What a package still draws on this Site, Area by Area.
- *
- * Asked with the package name rather than a Module id: one package carries one product, so every
- * block any of its Modules owns begins with that name, and the declaration -- which a package that
- * has already been uninstalled no longer has -- is not needed to ask.
- */
-async function readSiteModulePackageUsage(siteId: number, packageName: string) {
-  const areas: PhiSiteModuleAreaUsage[] = [];
-  for (const area of PHIS_CMS_AREA_KEYS) {
-    const entries = await listSiteModuleBlockUsageWithDb(
-      getPool(),
-      siteId,
-      resolvePhisCmsAreaMask(area),
-      packageName,
-    );
-    if (entries.length > 0) {
-      areas.push({
-        area,
-        entries,
-        blocks: entries.reduce((total, entry) => total + entry.blocks, 0),
-      });
-    }
-  }
-  return { areas, blocks: areas.reduce((total, entry) => total + entry.blocks, 0) };
-}
-
-function describeSiteModuleUsageEntry(entry: SiteModuleBlockUsageRecord) {
-  if (entry.kind === "area") {
-    return "Area shell";
-  }
-  return entry.path ?? `${entry.ownerModuleId ?? "?"}:${entry.presetKey ?? "?"}`;
-}
-
-function reportSiteModulePackageUsage(areas: readonly PhiSiteModuleAreaUsage[]) {
-  for (const area of areas) {
-    for (const entry of area.entries) {
-      console.log(`  ${area.area}  ${describeSiteModuleUsageEntry(entry)}  ${entry.blocks}`);
-    }
-  }
-}
-
-/**
- * `phis module media sync|list|bind`: HTTP to the running Core and files of the Site, never the database.
- *
- * The Site's directory is `--path` when given, and then nothing here touches the database at all. Without
- * it the directory is resolved as the other `module` commands resolve it, which reads the Site's row and
- * the stage's `sites` settings -- the only part of these commands that needs the database.
- */
-async function runSiteModuleMediaCommand(subcommand: string | undefined, flags: FlagMap, json: boolean) {
-  if (subcommand !== "sync" && subcommand !== "list" && subcommand !== "bind") {
-    throw new Error("Use phis module media sync, list or bind.");
-  }
-  const siteKey = getRequiredFlag(flags, "site").toLowerCase();
-  const explicitPath = getOptionalFlag(flags, "path");
-  const siteRoot = explicitPath
-    ?? resolveSiteSource(await getSiteByKey(siteKey), readCliMergedConfig().sites).path;
-  if (!existsSync(path.join(siteRoot, "package.json"))) {
-    throw new Error(`No Site at ${siteRoot} (no package.json). Pass --path if the Site lives elsewhere.`);
-  }
-  const packageNames = (readSiteModuleDesiredState(configRoot).sites[siteKey]?.modules ?? []).map((entry) => entry.packageName);
-
-  if (subcommand === "sync") {
-    const report = await syncModuleMedia({ siteKey, siteRoot, packageNames });
-    if (json) {
-      printJson({ ok: report.refused.length === 0, action: "module.media.sync", ...report });
-    } else if (report.declared === 0) {
-      console.log(`No installed package of ${siteKey} declares media.`);
-    } else {
-      for (const item of report.items) console.log(`  ${describeModuleMediaOutcome(item)}`);
-    }
-    if (report.refused.length > 0) {
-      throw new Error(`${report.refused.length} Module media item(s) were refused by Core.`);
-    }
-    return;
-  }
-
-  if (subcommand === "list") {
-    const { rows, issues } = await listModuleMedia({ siteKey, siteRoot, packageNames });
-    if (json) {
-      printJson({ ok: issues.length === 0, action: "module.media.list", site: siteKey, rows, issues });
-    } else {
-      if (rows.length === 0) console.log(`No Module media declared or stored for ${siteKey}.`);
-      for (const row of rows) {
-        console.log(`  ${row.kind.padEnd(6)} ${row.packageName} ${row.key}  ${row.id ?? "-"}  ${row.state}`);
-      }
-      for (const issue of issues) console.error(`  invalid: ${issue}`);
-    }
-    if (issues.length > 0) process.exitCode = 1;
-    return;
-  }
-
-  const packageName = getRequiredFlag(flags, "package");
-  const key = getRequiredFlag(flags, "key");
-  const asset = getOptionalFlag(flags, "asset");
-  const folder = getOptionalFlag(flags, "folder");
-  const reset = flags.get("reset") === true;
-  if ([asset, folder, reset ? "reset" : undefined].filter((value) => value !== undefined).length !== 1) {
-    throw new Error("Give exactly one of --asset <id>, --folder <id> or --reset.");
-  }
-  const toId = (value: string, name: string) => {
-    if (!/^\d+$/.test(value) || !Number.isSafeInteger(Number(value)) || Number(value) <= 0) {
-      throw new Error(`--${name} must be an id.`);
-    }
-    return Number(value);
-  };
-  const result = await bindModuleMedia({
-    siteKey,
-    siteRoot,
-    packageNames,
-    request: asset !== undefined
-      ? { packageName, key, asset: toId(asset, "asset") }
-      : folder !== undefined
-        ? { packageName, key, folder: toId(folder, "folder") }
-        : { packageName, key, reset: true },
-  });
-  if (json) {
-    printJson({ ...result, action: "module.media.bind", site: siteKey, packageName, key });
-  } else if (result.ok) {
-    console.log(`${result.action === "bound" ? "Bound" : "Reset"} ${result.kind} ${key} of ${packageName} for ${siteKey}.`);
-  }
-  if (!result.ok) {
-    throw new Error(result.detail);
-  }
-}
-
-/**
- * `phis module products sync|list`: the products the Site's packages propose, handed to Core -- which has
- * `@phis/products` take them once per Site when a Site Admin activates the package in the Builder -- and
- * taken now as the member `--as` names. HTTP to the running Core and files of the Site, as `phis module
- * media`; the database is read only to find the Site's directory without `--path`.
- */
-async function runSiteModuleProductsCommand(subcommand: string | undefined, flags: FlagMap, json: boolean) {
-  if (subcommand !== "sync" && subcommand !== "list") {
-    throw new Error("Use phis module products sync or list.");
-  }
-  const siteKey = getRequiredFlag(flags, "site").toLowerCase();
-  const explicitPath = getOptionalFlag(flags, "path");
-  const siteRoot = explicitPath
-    ?? resolveSiteSource(await getSiteByKey(siteKey), readCliMergedConfig().sites).path;
-  if (!existsSync(path.join(siteRoot, "package.json"))) {
-    throw new Error(`No Site at ${siteRoot} (no package.json). Pass --path if the Site lives elsewhere.`);
-  }
-  const packageNames = (readSiteModuleDesiredState(configRoot).sites[siteKey]?.modules ?? []).map((entry) => entry.packageName);
-
-  if (subcommand === "list") {
-    const { rows, issues } = await listModuleProducts({ siteKey, siteRoot, packageNames });
-    if (json) {
-      printJson({ ok: issues.length === 0, action: "module.products.list", site: siteKey, rows, issues });
-    } else {
-      if (rows.length === 0) console.log(`No product proposed or taken for ${siteKey}.`);
-      for (const row of rows) console.log(`  ${describeModuleProductListRow(row)}`);
-      for (const issue of issues) console.error(`  invalid: ${issue}`);
-    }
-    if (issues.length > 0) process.exitCode = 1;
-    return;
-  }
-
-  const report = await syncModuleProducts({
-    siteKey, siteRoot, packageNames, as: getOptionalFlag(flags, "as"),
-    operatorToken: readCliMergedConfig().api?.internalToken?.trim() || undefined,
-  });
-  if (json) {
-    printJson({ ok: report.refused.length === 0, action: "module.products.sync", ...report });
-  } else if (report.proposed === 0) {
-    console.log(`No installed package of ${siteKey} proposes products.`);
-  } else {
-    for (const item of report.items) console.log(`  ${describeModuleProductOutcome(item)}`);
-  }
-  if (report.refused.length > 0) {
-    throw new Error(`${PHIS_SITE_PACKAGE_PRODUCT_SUPPLIER.addonId} refused ${report.refused.length} proposed product(s).`);
-  }
-}
-
-function describeModuleProductListRow(row: ModuleProductListRow) {
-  return `${row.state.padEnd(18)} ${row.packageName} ${row.key}  ${PHIS_SITE_PACKAGE_PRODUCT_SUPPLIER.addonId}:${row.productKey}${row.why ? ` -- ${row.why}` : ""}`;
-}
-
-/**
- * What `phis module check` says of the proposals: each one taken (and as what) or waiting, and why it
- * waits -- not handed to Core, waiting for the Builder's activation, or what the last attempt there
- * answered (the admin who activated it may not keep products, say). Waiting fails nothing -- a Site
- * without `@phis/products`, or one nobody activated yet, is a state.
- */
-async function readSiteModuleProductCheck(siteId: number, siteKey: string, siteRoot: string, packageNames: readonly string[]) {
-  const packages = readModuleProductPackages(siteRoot, packageNames).filter((entry) => entry.proposals.length > 0);
-  if (packages.length === 0) return { rows: [] as ModuleProductListRow[], waitingReason: null as string | null };
-  const pool = getPool();
-  const supplier = PHIS_SITE_PACKAGE_PRODUCT_SUPPLIER.addonId;
-  const enabled = (await readPhisAddonSiteStates(pool, supplier)).some((state) => state.siteId === siteId && state.requestedEnabled);
-  const stored = (await listSiteModuleProductProposals(pool, siteId))
-    .map(({ packageName, key, waitingReason, waitingDetail }) => ({ packageName, key, waitingReason, waitingDetail }));
-  const rows = describeModuleProductStates(packages, await listSiteModuleProducts(pool, siteId), stored);
-  return {
-    rows,
-    waitingReason: enabled
-      ? `activate the package in the Builder as a Site Admin who keeps products, or run phis module products sync --site ${siteKey} --as <member who keeps products>`
-      : `${supplier} is not enabled for ${siteKey} (phis addon site --addon ${supplier} --site ${siteKey} --enable), then activate or sync`,
-  };
-}
-
-async function runSiteModuleCommand(command: string, remaining: readonly string[], flags: FlagMap, json: boolean) {
-  if (command === "media") {
-    await runSiteModuleMediaCommand(remaining[0], flags, json);
-    return;
-  }
-  if (command === "products") {
-    await runSiteModuleProductsCommand(remaining[0], flags, json);
-    return;
-  }
-  const requireFlag = (key: string) => {
-    const value = getOptionalFlag(flags, key);
-    if (!value) {
-      throw new Error(`Missing --${key}.`);
-    }
-    return value;
-  };
-
-  if (command === "list") {
-    const siteKey = getOptionalFlag(flags, "site");
-    const state = readSiteModuleDesiredState(configRoot);
-    const rows = siteKey
-      ? [[siteKey, state.sites[siteKey]?.modules ?? []] as const]
-      : Object.entries(state.sites).map(([key, site]) => [key, site.modules] as const);
-    if (json) {
-      printJson(Object.fromEntries(rows));
-      return;
-    }
-    if (rows.length === 0) {
-      console.log("No Site Modules installed.");
-      return;
-    }
-    for (const [key, modules] of rows) {
-      console.log(`${key}: ${modules.length === 0 ? "none" : ""}`);
-      for (const entry of modules) {
-        console.log(`  ${entry.packageName}  origin=${entry.origin}${entry.spec ? `  spec=${entry.spec}` : ""}`);
-      }
-    }
-    return;
-  }
-
-  const site = await getSiteByKey(requireFlag("site"));
-  const mergedConfig = readCliMergedConfig();
-  const siteRoot = getOptionalFlag(flags, "path") ?? resolveSiteSource(site, mergedConfig.sites).path;
-  const state = readSiteModuleDesiredState(configRoot);
-  const current = state.sites[site.key]?.modules ?? [];
-
-  /*
-   * Every command below reads or writes the Site's files. A Site root that is not there reads as "no
-   * package installed" to `check`, and `add`, `del` and `sync` would write the projection into a
-   * directory that is nobody's Site -- recorded as installed, and in no build.
-   */
-  if (!existsSync(path.join(siteRoot, "package.json"))) {
-    throw new Error(`No Site at ${siteRoot} (no package.json). Pass --path if the Site lives elsewhere.`);
-  }
-
-  if (command === "check") {
-    const only = getOptionalFlag(flags, "package");
-    const targets = only ? current.filter((entry) => entry.packageName === only) : current;
-    if (only && targets.length === 0) {
-      throw new Error(`${only} is not installed for site ${site.key}.`);
-    }
-    const reports = targets.map((entry) => inspectSiteModulePackage(siteRoot, entry.packageName));
-    const products = await readSiteModuleProductCheck(site.id, site.key, siteRoot, targets.map((entry) => entry.packageName));
-    if (json) {
-      printJson({ site: site.key, root: siteRoot, reports, products });
-    } else {
-      reportSiteModulePackages(site.key, reports);
-      if (products.rows.length > 0) {
-        console.log("  proposed products:");
-        for (const row of products.rows) console.log(`    ${describeModuleProductListRow(row)}`);
-        if (products.rows.some((row) => row.state === "waiting")) console.log(`    waiting: ${products.waitingReason}`);
-      }
-    }
-    if (reports.some((report) => report.issues.length > 0)) {
-      process.exitCode = 1;
-    }
-    return;
-  }
-
-  if (command === "sync") {
-    const result = writeSiteModuleProjection(siteRoot, current);
-    if (json) {
-      printJson({ site: site.key, root: siteRoot, ...result });
-    } else {
-      console.log(
-        `Wrote the projection for ${site.key} (${result.moduleCount} Module(s), ` +
-        `${result.fontPackages.length} with typefaces); rebuild the Site.`,
-      );
-      reportUnplacedSiteModulePackages(site.key, result.unplacedPackages);
-    }
-    return;
-  }
-
-  if (command === "add") {
-    const packageName = requireFlag("package");
-    const spec = getOptionalFlag(flags, "spec");
-    if (current.some((entry) => entry.packageName === packageName)) {
-      throw new Error(`${packageName} is already installed for site ${site.key}.`);
-    }
-    // A spec means the package is written into the Site's dependencies; without one it has to be
-    // resolvable already. Nothing is fetched here either way.
-    const entry: PhiSiteModuleEntry = {
-      packageName,
-      origin: spec ? "resolved" : "local",
-      ...(spec ? { spec } : {}),
-    };
-    state.sites[site.key] = { modules: [...current, entry] };
-    if (spec) {
-      addSiteModuleDependency(siteRoot, packageName, spec);
-    }
-    writeSiteModuleDesiredState(configRoot, state);
-    const result = writeSiteModuleProjection(siteRoot, state.sites[site.key].modules);
-    const report = inspectSiteModulePackage(siteRoot, packageName);
-    if (report.root !== null) {
-      await syncModuleMediaWithWarnings({ siteKey: site.key, siteRoot, packageNames: [packageName] });
-    }
-    if (json) {
-      printJson({ site: site.key, root: siteRoot, added: entry, report, ...result });
-    } else {
-      console.log(
-        `Installed ${packageName} for ${site.key}. Install dependencies and rebuild the Site; then activate the Module for an Area in the Builder.`,
-      );
-      if (report.root === null) {
-        /*
-         * Which Areas the package serves, and whether it ships typefaces, is read from the package
-         * itself, which is not there yet. Projected without either, the Site would refuse to build --
-         * the Server half names a Module no Area is placed for -- and that is the intended answer, but
-         * the remedy belongs here.
-         */
-        console.log(
-          `  Then run phis module sync --site ${site.key}, so the package's Areas and a ./fonts ` +
-          "boundary reach the projection.",
-        );
-      } else {
-        reportUnplacedSiteModulePackages(site.key, result.unplacedPackages);
-      }
-      reportSiteModulePackages(site.key, [report]);
-    }
-    if (report.issues.length > 0) {
-      process.exitCode = 1;
-    }
-    return;
-  }
-
-  if (command === "del") {
-    const packageName = requireFlag("package");
-    if (!current.some((entry) => entry.packageName === packageName)) {
-      throw new Error(`${packageName} is not installed for site ${site.key}.`);
-    }
-    /*
-     * The same question the Builder asks before switching a Module off, asked here because this is
-     * the harsher half of it: a Module switched off can be switched back on, a package taken out of
-     * the build cannot until it is put back. The blocks are not deleted either way -- they stay in
-     * their pages and stop being drawn -- and that is exactly what nobody would notice happening.
-     */
-    const usage = await readSiteModulePackageUsage(site.id, packageName);
-    const forced = flags.get("force") === true;
-    if (usage.blocks > 0 && !forced) {
-      if (json) {
-        printJson({
-          site: site.key,
-          package: packageName,
-          removed: null,
-          blocks: usage.blocks,
-          usage: usage.areas,
-          error: "Module blocks are in use on published pages.",
-        });
-        process.exitCode = 1;
-        return;
-      }
-      console.log(
-        `${packageName} draws ${usage.blocks} block(s) on published pages of ${site.key}:`,
-      );
-      reportSiteModulePackageUsage(usage.areas);
-      throw new Error(
-        "Removing the package stops all of them being drawn. Switch the Module off in the Builder " +
-        "first, or pass --force to carry it out.",
-      );
-    }
-    state.sites[site.key] = {
-      modules: current.filter((entry) => entry.packageName !== packageName),
-    };
-    const removedDependency = removeSiteModuleDependency(siteRoot, packageName);
-    writeSiteModuleDesiredState(configRoot, state);
-    const result = writeSiteModuleProjection(siteRoot, state.sites[site.key].modules);
-    if (json) {
-      printJson({
-        site: site.key,
-        root: siteRoot,
-        removed: packageName,
-        removedDependency,
-        blocks: usage.blocks,
-        usage: usage.areas,
-        ...result,
-      });
-    } else {
-      console.log(`Removed ${packageName} from ${site.key}; rebuild the Site.`);
-      if (usage.blocks > 0) {
-        console.log(`  ${usage.blocks} block(s) stop being drawn:`);
-        reportSiteModulePackageUsage(usage.areas);
-      }
-    }
-    return;
-  }
-
-  throw new Error(`Unknown module command: ${command}`);
 }
 
 /**
@@ -3106,175 +2563,17 @@ function printStageLeftovers(
   }
 }
 
-/** A site key as the commands on a Site's host take it, with no Site row to look it up in. */
-function readSiteHostKey(value: string) {
-  const siteKey = value.trim().toLowerCase();
-  if (!/^[a-z0-9][a-z0-9-]*$/u.test(siteKey)) throw new Error(`Not a site key: ${value}.`);
-  return siteKey;
-}
-
-/**
- * `--as` takes a Module's product proposals as a member, which is the operator's: with `api.internalToken`
- * from `phis-runtime.json`. A Site's own account cannot read that file, and is told so rather than
- * handed on without the token.
- */
-function readOperatorTokenForAs(command: string) {
-  let token: string | undefined;
-  try {
-    token = readCliRuntimeConfig().api?.internalToken?.trim() || undefined;
-  } catch (error) {
-    throw new Error(
-      `phis ${command} --as acts as a member, which is the operator's: it reads api.internalToken from `
-        + `${resolvePhiConfigPaths(configRoot).runtime}. ${(error as Error).message} `
-        + `Run it without --as as the Site's account, then phis module products sync --site <key> --as <member> as the operator.`,
-      { cause: error },
-    );
-  }
-  if (!token) throw new Error(`phis ${command} --as acts as a member, which is the operator's: it needs api.internalToken.`);
-  return token;
-}
-
-async function runSiteScaffoldCommand(
-  mode: "init" | "reconcile" | "update",
-  siteKeyInput: string | undefined,
-  flags: FlagMap,
-  json: boolean,
-) {
-  if (!siteKeyInput?.trim()) throw new Error(`Missing site key for phis ${mode}.`);
-  /*
-   * `init` registers the Site's key with the Core and writes its address, so it reads the Site's row and is
-   * the operator's. `reconcile` and `update` need of the Site its key alone, from which the configuration
-   * gives every path, the way `phis site static` takes it: no database, so a Site's own account runs them.
-   */
-  const siteRecord = mode === "init" ? await getSiteByKey(siteKeyInput) : null;
-  const site = siteRecord ?? { key: readSiteHostKey(siteKeyInput) };
-  const mergedConfig = mode === "init" ? readCliMergedConfig() : readCliSiteHostConfig(json);
-  const root = getOptionalFlag(flags, "path") ?? resolveSiteSourcePath(site, mergedConfig.sites);
-  // Before anything is built: `--as` needs the operator's token, which a Site's own account cannot read.
-  const operatorToken = mode === "update" && getOptionalFlag(flags, "as") !== undefined
-    ? readOperatorTokenForAs("update")
-    : undefined;
-  // Before anything is written or built, what would otherwise stop the update after the build: root, no
-  // flock(1), an instance link of the Site on this host that leads to no release.
-  if (mode === "update") await checkPhisSiteStaticPoolBeforeBuild(site, mergedConfig.sites);
-  let runtime: PhiSiteScaffoldRuntime | undefined;
-  // Before the scaffold, which writes under sites.sourcePathRoot unless --path names somewhere else.
-  const directoryProblems = mode === "init"
-    ? describePhiConfiguredDirectoryProblems(ensurePhiStageDirectories(configRoot))
-    : [];
-  if (siteRecord) {
-    const apiBaseUrl = readApiBaseUrlFlag(flags, "init");
-    runtime = { publicBaseUrl: siteRecord.publicBaseUrl ?? `https://${siteRecord.hostname}`, apiBaseUrl };
-  }
-  // The pins come from `@phis/ui`, never from this CLI: the newest of the Server's line and the versions it
-  // states it was tested with, both from the registry at runtime (src/lib/site-versions.mts).
-  const siteVersions = await resolvePhiSiteScaffoldVersions({
-    serverVersion: packageJson.version,
-    siteRoot: path.resolve(root),
-    mode: mode === "init" ? "init" : "reconcile",
-  });
-  // Only `init` pins everything; a reconcile's versions reach a dependency the Site lacks, and none is usual.
-  if (!json && mode === "init") {
-    console.log(`Site versions: @phis/ui ${siteVersions.uiVersion} and the versions it was tested with, from the npm registry.`);
-  }
-  const result = await reconcilePhiSiteScaffold(root, {
-    siteKey: site.key,
-    packageManager: readSiteScaffoldPackageManager(flags),
-    packageVersions: flattenPhiSiteVersions(siteVersions),
-    runtime,
-  }, mode === "init" ? "init" : "reconcile");
-  /*
-   * The Site's own transport key, never the operator's token: issued here into `config/phis-site-credential`
-   * (0600, the Site's account, ignored by git), which the Site's unit loads as its credential
-   * (`phis site config systemd`).
-   */
-  const credential = siteRecord
-    ? await (async () => {
-      const configDirectory = statSync(path.join(result.root, "config"));
-      const issued = await issueSiteCredentialIntoFile(
-        siteRecord,
-        "phis init",
-        path.join(result.root, PHIS_SITE_CREDENTIAL_FILE),
-        { uid: configDirectory.uid, gid: configDirectory.gid },
-      );
-      return { id: issued.credential.id, file: issued.file };
-    })()
-    : null;
-  const manager = result.packageManager;
-  const shouldInstall = mode === "update" || flags.get("install") === true;
-  if (shouldInstall) {
-    await runPhiSitePackageCommand(result.root, manager, resolvePhiSiteInstallArgs(manager, false));
-  }
-  // One key for every build of the Site, so its releases share Server Action ids and encrypted arguments.
-  const serverActionsKey = mode === "update" ? ensurePhisSiteServerActionsKey(result.root) : null;
-  // The installed packages declare media and products; media failures warn without blocking the build.
-  const updated = mode === "update" ? await runSiteUpdateAfterInstall({
-    siteKey: site.key,
-    siteRoot: result.root,
-    packageNames: (readSiteModuleDesiredState(configRoot).sites[site.key]?.modules ?? []).map((entry) => entry.packageName),
-    manager,
-    as: getOptionalFlag(flags, "as"),
-    operatorToken,
-    serverActionsKey: serverActionsKey!.key,
-    json,
-  }) : null;
-  const moduleMedia = updated?.moduleMedia ?? null;
-  const moduleProducts = updated?.moduleProducts ?? null;
-  const release = updated?.release ?? null;
-  // The web server sends /_next/static/ from the pool, so the release's files are there before it runs.
-  const staticPool = release ? await syncPhisSiteStaticPool(site, mergedConfig.sites, [release.path]) : null;
-  // The release links to this file rather than carrying it, so a release built without it starts and fails.
-  const runtimeConfigMissing = mode === "update" && !existsSync(path.join(result.root, "config", "site-runtime.json"));
-  if (json) {
-    printJson({
-      ok: true,
-      action: `site.${mode}`,
-      installed: shouldInstall,
-      built: mode === "update",
-      siteVersions,
-      moduleMedia,
-      moduleProducts,
-      release,
-      staticPool,
-      serverActionsKey: serverActionsKey ? { file: serverActionsKey.file, created: serverActionsKey.created } : null,
-      runtimeConfigMissing,
-      directoryProblems,
-      credential,
-      ...result,
-    });
-    return;
-  }
-  const changed = result.changes.filter((entry) => entry.action !== "unchanged");
-  console.log(`${mode === "init" ? "Initialized" : mode === "update" ? `Updated and built release ${release?.releaseId}` : "Reconciled"} ${site.key} at ${result.root} with ${manager}; ${changed.length} file(s) changed.`);
-  printDirectoryProblems(directoryProblems);
-  if (credential) {
-    console.log(`  The Site's key ${credential.id} is in ${credential.file}; its unit loads it (phis site config systemd).`);
-  }
-  if (serverActionsKey?.created) {
-    console.log(`  Made the Site's Server Actions key in ${serverActionsKey.file}; every later build uses it.`);
-  }
-  if (staticPool) {
-    console.log(
-      `  Static pool ${staticPool.pool}: release ${release!.releaseId} added, ${staticPool.kept.length} release(s) kept, `
-        + `${staticPool.removedFiles} file(s) of ${staticPool.removedReleases.length} older release(s) removed.`,
-    );
-  }
-  if (runtimeConfigMissing) {
-    console.log(
-      `  note: ${path.join(result.root, "config", "site-runtime.json")} does not exist. The release reads it from ` +
-      "there; create it from config/site-runtime.example.json before starting the release.",
-    );
-  }
-}
-
 async function printSites(flags: FlagMap, json: boolean) {
   const keyFilter = getOptionalFlag(flags, "key")?.toLowerCase();
-  const sites = (await listSites())
-    .filter((site) => (keyFilter ? site.key.toLowerCase() === keyFilter : true))
-    .map((site) => ({
-      ...site,
-      sourceLocale: resolvePhiSiteSourceLocale(readCliMergedConfig(), site.key),
-    }));
+  const listed = (await listSites())
+    .filter((site) => (keyFilter ? site.key.toLowerCase() === keyFilter : true));
+  // One query for all of them: the operator's media limit and what counts against it.
+  const media = await readSiteMediaFiguresWithDb(getPool(), keyFilter && listed.length === 1 ? listed[0]!.id : null);
+  const sites = listed.map((site) => ({
+    ...site,
+    sourceLocale: resolvePhiSiteSourceLocale(readCliMergedConfig(), site.key),
+    ...media.get(site.id)!,
+  }));
 
   if (json) {
     printJson(sites);
@@ -3288,7 +2587,8 @@ async function printSites(flags: FlagMap, json: boolean) {
 
   for (const site of sites) {
     console.log(
-      `${site.key}  enabled=${site.enabled ? "true" : "false"}  hostname=${site.hostname}  users-access-log-days=${site.usersAccessLogDays}  name=${site.name}`,
+      `${site.key}  enabled=${site.enabled ? "true" : "false"}  hostname=${site.hostname}  users-access-log-days=${site.usersAccessLogDays}  ` +
+      `media-quota-bytes=${site.mediaQuotaBytes ?? "none"}  media-used-bytes=${site.mediaUsedBytes}  name=${site.name}`,
     );
   }
 }
@@ -3312,7 +2612,9 @@ async function readSiteUnitInaccessiblePaths(site: SiteDeploymentRecord, siteSet
 }
 
 async function printSiteConfig(targetInput: string, flags: FlagMap, json: boolean) {
-  const target = targetInput.trim().toLowerCase() as SiteConfigTarget;
+  const requested = targetInput.trim().toLowerCase();
+  const bundle = requested === "bundle";
+  const target = (bundle ? "systemd" : requested) as SiteConfigTarget;
   const allowedTargets = new Set<SiteConfigTarget>([
     "nginx",
     "apache",
@@ -3320,6 +2622,10 @@ async function printSiteConfig(targetInput: string, flags: FlagMap, json: boolea
     "systemd",
     "docker-compose",
     "runtime",
+    "slice",
+    "build",
+    "polkit",
+    "host",
   ]);
 
   if (!allowedTargets.has(target)) {
@@ -3340,13 +2646,29 @@ async function printSiteConfig(targetInput: string, flags: FlagMap, json: boolea
   if (instanceIndex !== undefined && (!Number.isSafeInteger(instanceIndex) || instanceIndex < 0)) {
     throw new Error(`--instance takes an instance number as phis site config runtime lists them, not "${instanceFlag}".`);
   }
-  const instancesFlag = getOptionalFlag(flags, "instances");
-  const instances = instancesFlag === undefined ? undefined : Number(instancesFlag);
-  if (instancesFlag !== undefined) {
-    if (instancesFlag.trim() !== String(instances)) {
-      throw new Error(`--instances takes a number of instances, not "${instancesFlag}".`);
+  // Numbered instances must not take a port something else on their host holds.
+  const instanceCount = resolveSiteLocalInstanceCount(site, siteSettings);
+  if (instanceCount > 1) await refuseSiteInstancePortClash(site, siteSettings, instanceCount);
+  if (["nginx", "apache", "caddy", "systemd", "host"].includes(target)) {
+    assertPhisSiteInstancesConfigured(site.key, instanceCount);
+  }
+
+  if (bundle) {
+    const webServer = resolvePhiStageWebServer(configRoot);
+    const kind = webServer.kind ?? "nginx";
+    const out = writePhisSiteConfigBundle(getRequiredFlag(flags, "out"), buildPhisSiteConfigBundle({
+      site,
+      settings: siteSettings,
+      webServer: kind,
+      tls: webServer.tls,
+      inaccessiblePaths: await readSiteUnitInaccessiblePaths(site, siteSettings),
+    }));
+    if (json) {
+      printJson({ ok: true, action: "site.config.bundle", site: site.key, directory: out, webServer: kind });
+      return;
     }
-    await refuseSiteInstancePortClash(site, siteSettings, instances!);
+    console.log(`Wrote the files of ${site.key} to ${out}, with ${kind} as its web server. As root on its host: sh ${out}/install.sh`);
+    return;
   }
 
   // `--tls`: the 443 host and the redirect, for a host whose certificate `phis proxy tls` (or certbot) holds.
@@ -3354,13 +2676,11 @@ async function printSiteConfig(targetInput: string, flags: FlagMap, json: boolea
   const config = renderSiteConfig(target, site, siteSettings, {
     useSource,
     instanceIndex,
-    instances,
     tls,
-    ...(target === "systemd" ? { inaccessiblePaths: await readSiteUnitInaccessiblePaths(site, siteSettings) } : {}),
+    ...(target === "systemd" || target === "build"
+      ? { inaccessiblePaths: await readSiteUnitInaccessiblePaths(site, siteSettings) }
+      : {}),
   });
-  if ((target === "nginx" || target === "apache" || target === "caddy") && !useSource) {
-    await warnSiteStaticPoolGaps(site, siteSettings);
-  }
 
   if (json) {
     if (target === "runtime") {
@@ -3380,7 +2700,7 @@ async function printSiteConfig(targetInput: string, flags: FlagMap, json: boolea
 }
 
 /**
- * `--instances`: the numbered instances' ports (`resolveSiteLocalInstances`) must not be taken on this
+ * The numbered instances' ports (`resolveSiteLocalInstances`) must not be taken on their
  * host -- by another Site's instance, its numbered ones included, or by Core: this stage's port and every
  * other stage's under the stages root (`PORT` of its `.env`). A Site whose ports lie closer than that sets
  * its instances' ports itself (`phis site config add`).
@@ -3392,32 +2712,21 @@ async function refuseSiteInstancePortClash(site: SiteDeploymentRecord, settings:
     ...listPhiOtherStages(stage ?? "").map((name) => path.resolve(PHI_STAGES_ROOT, name)),
   ])];
   const taken: PhisTakenPort[] = [
-    ...await listPhisOtherSitesPorts(site, await listSites(), settings),
-    ...stageRoots.flatMap((root) => readPhiStagePorts(root).map((port) => ({ port, owner: `Core (${root})` }))),
+    ...listPhisOtherSitesPorts(site, await listSites(), settings),
+    ...stageRoots.flatMap((root) => readPhiStagePorts(root)
+      .map((port) => ({ host: normalizePhisSiteHostName("localhost"), port, owner: `Core (${root})` }))),
   ];
   const clash = findPhisSiteInstancePortClash(site, resolveSiteLocalInstances(site, settings, count), taken);
   if (clash) throw new Error(clash);
 }
 
-/**
- * `site config nginx|apache|caddy` serve `/_next/static/` from the static pool, so a release an instance on
- * this host runs that the pool does not hold would lose its build files at the next reload. Warned on
- * stderr, not refused: the snippet is printed, not installed, and the pool may well be filled
- * (`phis site static sync`, the first step of setting it up) between writing it and reloading the web
- * server; refusing would also keep the snippet from a host that only renders it. stdout stays the snippet.
- */
-async function warnSiteStaticPoolGaps(site: SiteDeploymentRecord, settings: SiteDeploymentSettings | undefined) {
-  try {
-    const gaps = await findPhisSiteStaticPoolGaps(site, settings);
-    if (gaps.missing.length > 0) {
-      console.warn(
-        `Warning: the static pool ${gaps.pool} holds no files of ${gaps.missing.join(", ")}, which an instance of ${site.key} `
-          + `here runs; its /_next/static/ answers 404 from this configuration. Run phis site static sync --key ${site.key} first.`,
-      );
-    }
-  } catch (error) {
-    console.warn(`Warning: could not compare the running releases of ${site.key} with its static pool: ${(error as Error).message}`);
-  }
+/** A quota flag: a whole number, `none` (null) to lift the ceiling, or undefined where the flag is absent. */
+function readQuotaFlag(flags: FlagMap, key: "billing-quota-bytes" | "billing-quota-objects" | "media-quota-bytes") {
+  const raw = getOptionalFlag(flags, key);
+  if (raw === undefined) return undefined;
+  if (raw === "none") return null;
+  if (!/^\d{1,15}$/.test(raw)) throw new Error(`--${key} is a whole number, or none.`);
+  return Number(raw);
 }
 
 /** `--time-zone`, validated and in its canonical spelling, or undefined where the flag is absent. */
@@ -3472,15 +2781,10 @@ async function updateSiteFields(flags: FlagMap, json: boolean) {
   const usersAccessLogDays = accessLogFlag === undefined ? undefined : Number(accessLogFlag);
 
   // Core's private billing store has a ceiling of its own; `none` lifts it.
-  const readQuota = (key: "billing-quota-bytes" | "billing-quota-objects") => {
-    const raw = getOptionalFlag(flags, key);
-    if (raw === undefined) return undefined;
-    if (raw === "none") return null;
-    if (!/^\d{1,15}$/.test(raw)) throw new Error(`--${key} is a whole number, or none.`);
-    return Number(raw);
-  };
-  const billingQuotaBytes = readQuota("billing-quota-bytes");
-  const billingQuotaObjects = readQuota("billing-quota-objects");
+  const billingQuotaBytes = readQuotaFlag(flags, "billing-quota-bytes");
+  const billingQuotaObjects = readQuotaFlag(flags, "billing-quota-objects");
+  // The operator's limit on the Site's whole media library; no route sets it.
+  const mediaQuotaBytes = readQuotaFlag(flags, "media-quota-bytes");
   // How long billing documents are kept: ten years unless the Site's law says other (eight in Germany).
   // A document keeps the end it was issued with; only documents issued afterwards follow a change.
   const retentionFlag = getOptionalFlag(flags, "billing-retention-years");
@@ -3491,9 +2795,9 @@ async function updateSiteFields(flags: FlagMap, json: boolean) {
 
   if (!name && !supportEmail && !hostname && !publicBaseUrl && !timeZone && usersAccessLogDays === undefined
     && billingQuotaBytes === undefined && billingQuotaObjects === undefined && billingRetentionYears === undefined
-    && defaultLocaleFlag === undefined) {
+    && defaultLocaleFlag === undefined && mediaQuotaBytes === undefined) {
     throw new Error(
-      "Nothing to set. Provide at least --name, --hostname, --public-base-url, --support-email, --time-zone, --default-locale, --users-access-log-days, --billing-quota-bytes, --billing-quota-objects or --billing-retention-years.",
+      "Nothing to set. Provide at least --name, --hostname, --public-base-url, --support-email, --time-zone, --default-locale, --users-access-log-days, --billing-quota-bytes, --billing-quota-objects, --billing-retention-years or --media-quota-bytes.",
     );
   }
 
@@ -3527,6 +2831,17 @@ async function updateSiteFields(flags: FlagMap, json: boolean) {
   if (billingRetentionYears !== undefined) {
     await setPhisBillingRetentionYears(getPool(), updated.id, billingRetentionYears);
   }
+  if (mediaQuotaBytes !== undefined) {
+    await setSiteMediaLimitWithDb(getPool(), updated.id, mediaQuotaBytes);
+  }
+  const media = (await readSiteMediaFiguresWithDb(getPool(), updated.id)).get(updated.id)!;
+  // A limit below what is held is allowed: nothing is deleted, new files are refused until use falls below it.
+  if (mediaQuotaBytes != null && media.mediaUsedBytes + media.mediaReservedBytes > mediaQuotaBytes) {
+    console.warn(
+      `warning: ${updated.key} holds ${media.mediaUsedBytes} bytes (${media.mediaReservedBytes} more held for running uploads), ` +
+      `more than the limit of ${mediaQuotaBytes}. Nothing is deleted; new files are refused until it falls below the limit.`,
+    );
+  }
   // The default locale joins the available ones; the source language stays the installation's.
   const locales = defaultLocaleFlag === undefined
     ? { defaultLocale: updated.defaultLocale, availableLocales: updated.availableLocales }
@@ -3550,6 +2865,7 @@ async function updateSiteFields(flags: FlagMap, json: boolean) {
       usersAccessLogDays: updated.usersAccessLogDays,
       defaultLocale: locales.defaultLocale,
       availableLocales: locales.availableLocales,
+      ...media,
     });
     return;
   }
@@ -3653,26 +2969,6 @@ async function issueSiteCredentialIntoFile(
   }
 }
 
-/**
- * `phis site credential generate --out <file>`: a key made on the Site's host, for `credential add` on the
- * Core host. Written like an issued key -- a file that must not exist yet, 0600, the key alone without a
- * newline -- and only its SHA-256 printed, which is what Core stores anyway. Needs neither the database nor
- * the Site row: the host that runs the Site never has to reach Core's database to get its key.
- */
-function generateSiteCredentialFile(flags: FlagMap, json: boolean) {
-  const secret = generatePhisSiteCredentialSecret();
-  const file = writePhisSiteCredentialFile(getRequiredFlag(flags, "out"), secret);
-  const sha256 = hashPhisSiteCredentialSecret(secret).toString("hex");
-  if (json) {
-    printJson({ ok: true, action: "site.credential.generate", file, sha256 });
-    return;
-  }
-  console.log(`Wrote a new key to ${file} (0600). Its SHA-256, for the Core host:`);
-  console.log(sha256);
-  console.log(`  On the Core host: phis site credential add --site <site key> --sha256 ${sha256} [--label <text>]`);
-  console.log(`  The Site's unit loads the file: LoadCredential=phis-site-credential:${file}.`);
-}
-
 function describeSiteCredential(credential: PhisSiteCredentialView) {
   return `${credential.id}  ${credential.state}  created ${credential.createdAt}  last used ${credential.lastUsedAt ?? "never"}${credential.label ? `  ${credential.label}` : ""}`;
 }
@@ -3687,12 +2983,8 @@ function describeSiteCredential(credential: PhisSiteCredentialView) {
  * ones active until `revoke --id` (or `--revoke-previous`, once the Site runs on the new one).
  */
 async function runSiteCredentialCommand(action: string | undefined, flags: FlagMap, json: boolean) {
-  if (action === "generate") {
-    generateSiteCredentialFile(flags, json);
-    return;
-  }
   if (action !== "issue" && action !== "rotate" && action !== "revoke" && action !== "list" && action !== "add") {
-    throw new Error("Unsupported site credential command; use generate, add, issue, rotate, revoke or list.");
+    throw new Error("Unsupported site credential command; use add, issue, rotate, revoke or list.");
   }
   const site = await getSiteByKey(getRequiredFlag(flags, "site"));
   if (action === "add") {
@@ -3735,7 +3027,7 @@ async function runSiteCredentialCommand(action: string | undefined, flags: FlagM
   const revokePrevious = action === "rotate" && flags.get("revoke-previous") === true;
   const out = getRequiredFlag(flags, "out");
   // As root, the key goes to the owner of the directory it lands in -- the Site's `config/`, its account's --
-  // so `phis update` as that account reads it, as after `phis init`.
+  // so `phis-site` as that account reads it.
   const outDirectory = process.getuid?.() === 0 ? statSync(path.dirname(path.resolve(out))) : null;
   const { credential, file } = await issueSiteCredentialIntoFile(
     site,
@@ -4277,21 +3569,6 @@ async function main() {
 
   const [group, command, ...remaining] = parsed.positionals;
 
-  if (group === "init") {
-    await runSiteScaffoldCommand("init", command, flags, json);
-    return;
-  }
-
-  if (group === "reconcile") {
-    await runSiteScaffoldCommand("reconcile", command, flags, json);
-    return;
-  }
-
-  if (group === "update") {
-    await runSiteScaffoldCommand("update", command, flags, json);
-    return;
-  }
-
   if (group === "install" && !command) {
     await runPhiInstall(configRoot, flags, {
       bootstrapDatabase: async ({ local, adminUri, name }) => {
@@ -4384,6 +3661,7 @@ async function main() {
       domain: assertPhiProxyDomain(getRequiredFlag(flags, "domain")),
       tls: flags.get("tls") === true,
       ports: readPhiStagePorts(configRoot),
+      host: readPhiStageListen(configRoot).host,
     };
     if (flags.get("write") !== true) {
       console.log(renderPhiServerProxyConfig(input));
@@ -4421,10 +3699,11 @@ async function main() {
     }
     const domain = assertPhiProxyDomain(getRequiredFlag(flags, "domain"));
     const ports = readPhiStagePorts(configRoot);
+    const { host } = readPhiStageListen(configRoot);
     if (kind === "caddy") {
       // No certbot: with the host name as its address, Caddy obtains the certificate and renews it itself.
       const result = applyAndRecordPhiServerProxyConfig(configRoot, {
-        kind, domain, tls: true, ports, email: getOptionalFlag(flags, "email"),
+        kind, domain, tls: true, ports, host, email: getOptionalFlag(flags, "email"),
       });
       if (json) {
         printJson({ ok: true, action: "proxy.tls", domain, path: result.path, steps: result.steps.map((entry) => entry.command) });
@@ -4462,11 +3741,6 @@ async function main() {
 
   if (group === "config" && command === "validate") {
     await validateConfig(json);
-    return;
-  }
-
-  if (group === "site" && command === "check") {
-    await runSiteCheckCommand(flags, json);
     return;
   }
 
@@ -4541,45 +3815,59 @@ async function main() {
     return;
   }
 
+  if (group === "site" && command === "token") {
+    const site = await getSiteByKey(getRequiredFlag(flags, "site"));
+    await runPhisSiteTokenCommand({
+      action: remaining[0]?.trim().toLowerCase(), pool: getPool(), site,
+      user: getOptionalFlag(flags, "user"), scope: getOptionalFlag(flags, "scope"),
+      expires: getOptionalFlag(flags, "expires"), label: getOptionalFlag(flags, "label"),
+      out: getOptionalFlag(flags, "out"), id: getOptionalFlag(flags, "id"), json, printJson,
+    });
+    return;
+  }
+
+  if (group === "addon" && command === "requests") {
+    const siteKey = getOptionalFlag(flags, "site");
+    await runPhisAddonRequestsCommand({
+      action: remaining[0]?.trim().toLowerCase(), pool: getPool(),
+      siteId: siteKey ? (await getSiteByKey(siteKey)).id : null, all: flags.get("all") === true,
+      id: getOptionalFlag(flags, "id"), text: getOptionalFlag(flags, "text"), json, printJson,
+    });
+    return;
+  }
+
+  if (group === "transport") {
+    // From the stage alone: the web server's file needs no database.
+    const result = await runPhisTransportCommand({ root: configRoot }, command, flags, parsed.lists.get("allow") ?? []);
+    if (json) printJson(result);
+    else {
+      if ("content" in result && !result.written) console.log(result.content);
+      if ("certificate" in result) console.log(result.certificate);
+      if (result.written) console.log(`Wrote the transport host ${result.host}.`);
+    }
+    return;
+  }
+
+  if (group === "site" && command === "builds") {
+    const site = await getSiteByKey(getRequiredFlag(flags, "site"));
+    await runPhisSiteBuildsCommand({
+      action: remaining[0]?.trim().toLowerCase(), pool: getPool(), site, host: getOptionalFlag(flags, "host"),
+      notReportedSince: getOptionalFlag(flags, "not-reported-since"), json, printJson,
+    });
+    return;
+  }
+
+  if (group === "site" && command === "well-known") {
+    const site = await getSiteByKey(getRequiredFlag(flags, "key"));
+    await runPhisSiteWellKnownCommand({
+      action: remaining[0]?.trim().toLowerCase(), pool: getPool(), site, name: getOptionalFlag(flags, "name"),
+      file: getOptionalFlag(flags, "file"), contentType: getOptionalFlag(flags, "content-type"), json, printJson,
+    });
+    return;
+  }
+
   if (group === "site" && command === "credential") {
     await runSiteCredentialCommand(remaining[0]?.trim().toLowerCase(), flags, json);
-    return;
-  }
-
-  if (group === "site" && command === "static") {
-    // From the configuration alone: the Site's host has no database.
-    await runPhisSiteStaticCommand({
-      action: remaining[0]?.trim().toLowerCase(),
-      siteKey: getRequiredFlag(flags, "key"),
-      settings: readCliSiteHostConfig(json).sites,
-      releases: parsed.lists.get("release") ?? [],
-      sourcePath: getOptionalFlag(flags, "path"),
-      json,
-      printJson,
-    });
-    return;
-  }
-
-  if (group === "site" && command === "actions-key") {
-    if (remaining[0]?.trim().toLowerCase() !== "rotate") throw new Error("Unsupported site actions-key command; use rotate.");
-    rotatePhisSiteServerActionsKey({
-      siteKey: getRequiredFlag(flags, "key"),
-      settings: readCliSiteHostConfig(json).sites,
-      sourcePath: getOptionalFlag(flags, "path"),
-      json,
-      printJson,
-    });
-    return;
-  }
-
-  if (group === "site" && (command === "drain" || command === "undrain")) {
-    runPhisSiteDrainCommand({
-      drain: command === "drain",
-      siteKey: getRequiredFlag(flags, "key"),
-      instance: getOptionalFlag(flags, "instance"),
-      json,
-      printJson,
-    });
     return;
   }
 
@@ -4607,6 +3895,14 @@ async function main() {
       const subject = remaining[1]?.trim().toLowerCase();
       if (subject === "user") {
         await setSiteServiceAccountOverride(flags, json);
+        return;
+      }
+      if (subject === "limits") {
+        await setSiteLimits(flags, json);
+        return;
+      }
+      if (subject === "instances") {
+        await setSiteLocalInstances(flags, json);
         return;
       }
       if (subject !== "source") {
@@ -5369,6 +4665,21 @@ async function main() {
     return;
   }
 
+  if (group === "payment" && command === "settlements" && remaining[0] === "retry") {
+    const result = await retryPhisPaymentSettlements(getPool(), flags);
+    if (json) printJson({ ok: true, action: "payment.settlements.retry", ...result });
+    else console.log(result.retried ? `${result.retried} settlement task(s) of ${result.site} pending again; payments.records.collect asks the Provider at its next run.`
+      : `No failed settlement task at ${result.site}.`);
+    return;
+  }
+
+  if (group === "payment" && command === "refund" && remaining[0] === "settle") {
+    const result = await settlePhisPaymentRefundCommand(getPool(), flags);
+    if (json) printJson({ ok: true, action: "payment.refund.settle", ...result.data });
+    else for (const line of result.lines) console.log(line);
+    return;
+  }
+
   if (group === "product") {
     const result = await runPhisProductCommand(configRoot, getPool(), [command ?? "", ...remaining], flags);
     if (json) printJson({ ok: true, action: `product.${[command, ...remaining].filter(Boolean).join(".")}`, ...result.data });
@@ -5557,11 +4868,6 @@ async function main() {
     return;
   }
 
-  if (group === "module") {
-    await runSiteModuleCommand(command, remaining, flags, json);
-    return;
-  }
-
   if (group === "addon" && command === "list") {
     const listed = listAddons(configRoot);
     // Per Site that asked for an Add-on and is not ready, with the settings still missing.
@@ -5667,8 +4973,10 @@ async function main() {
      * switches the Add-on's module off there; this is where the operator hears of it, before that happens.
      */
     const configuration = await previewAddonConfiguration(configRoot, getPool(), upgraded.addonId);
+    // Asked of the database, not of the two versions: an added column keeps the schema version.
+    const schemaChanged = await readAddonMigrationPending(configRoot, getPool(), upgraded.addonId);
     const convergence = await awaitAddonConvergence(timeoutSeconds, json);
-    const result = { ...upgraded, configuration, convergence };
+    const result = { ...upgraded, schemaChanged, configuration, convergence };
     if (convergence && !convergence.converged) process.exitCode = 1;
     if (json) {
       printJson(result);
@@ -6274,8 +5582,11 @@ async function main() {
     const site = await getSiteByKey(getRequiredFlag(flags, "site"));
     const declaredModules = readInstalledAddonModules(configRoot, addonId);
     const modulePackage = readInstalledAddonPackageName(configRoot, addonId);
-    const siteModules = readSiteModuleDesiredState(configRoot).sites[site.key]?.modules ?? [];
-    const moduleInstalled = siteModules.some((entry) => entry.packageName === modulePackage);
+    const moduleInstalled = await isPhisAddonModuleHalfRunning({
+      declaredModules,
+      modulePackage,
+      readRunning: () => readPhisRunningSitePackages(getPool(), site.id),
+    });
     if (wantsEnable && declaredModules.length > 0 && !moduleInstalled) {
       /*
        * The Module half is installed and built before the Add-on is switched on, not after.
@@ -6289,9 +5600,10 @@ async function main() {
        */
       if (flags.get("without-module") !== true) {
         throw new Error(
-          `${addonId} has a Module half (${modulePackage}) that ${site.key} does not have. ` +
-          `Run phis module add --site ${site.key} --package ${modulePackage}, rebuild the Site, ` +
-          "then enable. Pass --without-module to enable the server half on its own.",
+          `${addonId} has a Module half (${modulePackage}) that no running release of ${site.key} is reported to hold. ` +
+          `On the Site's host run phis-site module add --site ${site.key} --package ${modulePackage}, build (phis-site update), ` +
+          "switch to the release (phis-site release use) and let its host report it (phis site builds list), then enable. " +
+          "Pass --without-module to enable the server half on its own.",
         );
       }
     }
@@ -6309,6 +5621,10 @@ async function main() {
     if (!state) {
       throw new Error(`${addonId} was not activated for ${site.key}; there was nothing to disable.`);
     }
+    // What the Site Admin asked for is there: the open request closes as fulfilled.
+    const fulfilledRequests = wantsEnable
+      ? await fulfilPhisSiteAddonRequestsWithDb(getPool(), { siteId: site.id, addonId })
+      : 0;
     /*
      * The product directory follows the Add-on: its declared products are registered for the Site, and
      * its products are withdrawn when it goes and come back when it does (COMMERCE_COORDINATION.md
@@ -6351,6 +5667,7 @@ async function main() {
       console.log(
         `${addonId} is now ${wantsEnable ? "requested" : "withdrawn"} for ${site.key}.`,
       );
+      if (fulfilledRequests > 0) console.log("  the Site's request for it is closed as fulfilled");
       for (const entry of groups) {
         console.log(`  group ${entry.key} ${entry.action}`);
       }
@@ -6365,7 +5682,7 @@ async function main() {
       }
       if (!wantsEnable && moduleInstalled) {
         console.log(
-          `  ${modulePackage} deactivates itself now; remove it with phis module del and rebuild ` +
+          `  ${modulePackage} deactivates itself now; remove it with phis-site module del and rebuild ` +
           "when it should go for good.",
         );
       }

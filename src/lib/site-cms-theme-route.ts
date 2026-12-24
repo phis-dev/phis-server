@@ -29,6 +29,8 @@ import {
   runSiteCmsKeyedRouteAction,
   SITE_CMS_KEYED_ROUTES,
 } from "@/lib/site-cms-revision-route";
+import { readSiteCmsPublishSubmitted } from "@/lib/site-cms-publish-texts";
+import { readSiteSubmission } from "@/db/site-submissions";
 
 const ROUTE = SITE_CMS_KEYED_ROUTES.theme;
 
@@ -41,10 +43,11 @@ export async function handleSiteCmsThemeRead(request: NextRequest) {
   const key = normalizeSiteThemeScopeKey(readSiteCmsRequestSearchParam(request, "key"));
 
   return runSiteCmsKeyedRouteAction(request, context!, ROUTE, "read", { key }, async () => {
-    const [runtime, draft, scope] = await Promise.all([
+    const [runtime, draft, scope, submission] = await Promise.all([
       getSiteRuntimeConfig(context!.site!.id),
       getSiteCurrentThemeDraft(context!.site!.id, { key }),
       getSiteThemeScope(context!.site!.id, { key }),
+      readSiteSubmission(context!.site!.id, { kind: "theme", key }),
     ]);
 
     return NextResponse.json({
@@ -53,6 +56,7 @@ export async function handleSiteCmsThemeRead(request: NextRequest) {
       draft,
       publishedRevisionId: scope?.publishedRevisionId ?? null,
       workingDraftRevisionId: scope?.workingDraftRevisionId ?? null,
+      submission,
     });
   });
 }
@@ -66,15 +70,19 @@ export async function handleSiteCmsThemeDraftRead(request: NextRequest) {
   const key = normalizeSiteThemeScopeKey(readSiteCmsRequestSearchParam(request, "key"));
 
   return runSiteCmsKeyedRouteAction(request, context!, ROUTE, "draft_read", { key }, async () => {
-    const draft = await getSiteCurrentThemeDraft(context!.site!.id, { key });
+    const [draft, submission] = await Promise.all([
+      getSiteCurrentThemeDraft(context!.site!.id, { key }),
+      readSiteSubmission(context!.site!.id, { kind: "theme", key }),
+    ]);
     if (!draft) {
-      return noSiteCmsDraft();
+      return noSiteCmsDraft(submission);
     }
 
     return NextResponse.json({
       key: draft.theme.key,
       revisionId: draft.revisionId,
       theme: draft.theme,
+      submission,
     });
   });
 }
@@ -157,12 +165,18 @@ export async function handleSiteCmsThemePublish(request: NextRequest) {
     return error;
   }
 
-  const payload = (await readSiteCmsRequestJson(request)) as { key?: unknown; revisionId?: unknown } | null;
+  const payload = (await readSiteCmsRequestJson(request)) as
+    | { key?: unknown; revisionId?: unknown; submitted?: unknown }
+    | null;
   const key = readSiteCmsRequestSearchParam(request, "key") ??
     (typeof payload?.key === "string" ? payload.key : null);
   const { revisionId, invalid } = readSiteCmsPublishRevision(request, payload);
   if (invalid) {
     return invalid;
+  }
+  const release = readSiteCmsPublishSubmitted(payload, revisionId);
+  if (release.invalid) {
+    return release.invalid;
   }
 
   const log = { key, meta: { revisionId } };
@@ -170,6 +184,7 @@ export async function handleSiteCmsThemePublish(request: NextRequest) {
     const result = await publishSiteThemeRevision(context!.site!.id, {
       key,
       revisionId,
+      submitted: release.submitted,
       checkReferences: true,
     });
 

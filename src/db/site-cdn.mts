@@ -395,14 +395,30 @@ export async function replaceSiteCdnFileRequirements(db: Queryable, input: {
   return rows.length === 1;
 }
 
-/** Marks a file withdrawn. False where there is no such file or it already was. */
-export async function withdrawSiteCdnFile(db: Queryable, siteId: number, key: string): Promise<boolean> {
+/**
+ * Marks a file withdrawn, and with `removalAsked` that its bytes are to go. False where there is no such
+ * file or it already was withdrawn.
+ */
+export async function withdrawSiteCdnFile(
+  db: Queryable,
+  siteId: number,
+  key: string,
+  options: { removalAsked?: boolean } = {},
+): Promise<boolean> {
+  const removal = options.removalAsked === true ? PhisCdnFileFlags.RemovalAsked : 0;
   const { rowCount } = await db.query(
-    `UPDATE phis.site_cdn_files SET flags = flags | $3::int
+    `UPDATE phis.site_cdn_files SET flags = flags | $3::int | $4::int
       WHERE site_id = $1 AND object_key = $2 AND (flags & $3::int) = 0`,
-    [siteId, key, PhisCdnFileFlags.Withdrawn],
+    [siteId, key, PhisCdnFileFlags.Withdrawn, removal],
   );
-  return rowCount === 1;
+  if (rowCount === 1) return true;
+  if (removal !== 0) {
+    await db.query(
+      `UPDATE phis.site_cdn_files SET flags = flags | $3::int WHERE site_id = $1 AND object_key = $2`,
+      [siteId, key, removal],
+    );
+  }
+  return false;
 }
 
 /**

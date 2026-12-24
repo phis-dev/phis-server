@@ -9,7 +9,7 @@
  * the Folder is resolved to an id once before the first file (`/api/v1/media/import/folder`).
  */
 
-import { PHIS_MODULE_MEDIA_FOLDER_NAME_MAX_LENGTH, PHIS_MODULE_MEDIA_TEXT_MAX_LENGTH } from "./module-media.ts";
+import { PHIS_MODULE_MEDIA_FOLDER_NAME_MAX_LENGTH, PHIS_MODULE_MEDIA_TEXT_MAX_LENGTH } from "@phis/contracts/module-media";
 
 export const PHIS_MEDIA_IMPORT_ROUTE = "/api/v1/media/import";
 export const PHIS_MEDIA_IMPORT_FOLDER_ROUTE = "/api/v1/media/import/folder";

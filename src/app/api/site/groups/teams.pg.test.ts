@@ -27,7 +27,7 @@ const state = vi.hoisted(() => ({
   notify: [] as { occasion: string; recipient: Record<string, unknown>; params?: Record<string, unknown> }[],
 }));
 
-vi.mock("@/lib/api-v1-guard", () => ({ guardApiV1: async () => null, readApiV1TokenMode: async () => null }));
+vi.mock("@/lib/api-v1-guard", () => ({ guardPhiTransportKey: async () => null, guardPhiTransportRequest: async () => null, guardApiV1: async () => null, readApiV1TokenMode: async () => null }));
 vi.mock("@/lib/site-context", () => ({ resolveSiteFromHeaders: async () => state.site }));
 vi.mock("@/lib/site-auth/authenticated-site-user", () => ({
   requireCsrfCheckedSite: async () => ({ ok: true, site: state.site }),
@@ -237,16 +237,10 @@ describe.skipIf(!configured)("groups by kind, candidates and Team invitations on
       expect(found).not.toContain(people.teamManager);
     });
 
-    it("answers a Maintainer nothing for a Team, and a Company's Manager only contacts and an exact address", async () => {
+    it("answers a Maintainer nothing for a Team, and a Company's Manager nobody", async () => {
       expect((await call(candidates, people.maintainer, `/x?groupId=${team}`)).body.error).toBe("team_members_admin_only");
-      const contacts = ids((await call(candidates, people.companyManager, `/x?groupId=${company}&limit=50`)).body);
-      expect(contacts).toContain(people.colleague);
-      expect(contacts).not.toContain(people.customer);
-      const { rows } = await pool.query<{ email_normalized: string }>(`SELECT email_normalized FROM phis.user_emails WHERE user_id = $1`, [people.customer]);
-      const exact = ids((await call(candidates, people.companyManager, `/x?groupId=${company}&q=${encodeURIComponent(rows[0]!.email_normalized)}`)).body);
-      expect(exact).toEqual([people.customer]);
-      const partial = ids((await call(candidates, people.companyManager, `/x?groupId=${company}&q=${encodeURIComponent(rows[0]!.email_normalized.slice(0, 12))}`)).body);
-      expect(partial).not.toContain(people.customer);
+      expect(await call(candidates, people.companyManager, `/x?groupId=${company}&limit=50`))
+        .toMatchObject({ status: 403, body: { error: "invite_only" } });
       expect((await call(candidates, people.companyManager, "/x")).status).toBe(400);
     });
   });
@@ -254,7 +248,7 @@ describe.skipIf(!configured)("groups by kind, candidates and Team invitations on
   describe("invitations", () => {
     const fresh = () => `${PHI_TEST_SITE_KEY_PREFIX}invite-${process.pid}-${Math.random().toString(36).slice(2)}@example.invalid`;
 
-    it("answers every invitation 'sent', by the Team Manager or the Admin only, into Teams only", async () => {
+    it("answers every Team invitation 'sent', by the Team Manager or the Admin only", async () => {
       const answer = await call(invite, people.teamManager, "/x", { method: "POST", body: { groupId: team, email: fresh(), level: Editor } });
       expect(answer).toEqual({ status: 200, body: { status: "sent" } });
       expect(state.notify[0]).toMatchObject({ occasion: "team_invitation", params: { teamName: "Operations" } });
@@ -263,7 +257,6 @@ describe.skipIf(!configured)("groups by kind, candidates and Team invitations on
       expect((await call(invite, people.teamManager, "/x", { method: "POST", body: { groupId: team, email: existing.rows[0]!.email_normalized, level: Member } })).body)
         .toEqual({ status: "sent" });
       expect((await call(invite, people.maintainer, "/x", { method: "POST", body: { groupId: team, email: fresh(), level: Member } })).status).toBe(403);
-      expect((await call(invite, people.admin, "/x", { method: "POST", body: { groupId: company, email: fresh(), level: Member } })).body.error).toBe("not_a_team");
       expect((await call(invite, people.teamManager, "/x", { method: "POST", body: { groupId: team, email: fresh(), level: Manager } })).status).toBe(400);
     });
 
@@ -297,7 +290,7 @@ describe.skipIf(!configured)("groups by kind, candidates and Team invitations on
 
       await call(invite, people.admin, "/x", { method: "POST", body: { groupId: team, email: fresh(), level: Member } });
       const expired = tokenOf();
-      await pool.query(`UPDATE phis.site_team_invitations SET expires_at = NOW() - INTERVAL '1 minute' WHERE group_id = $1 AND state = 1`, [team]);
+      await pool.query(`UPDATE phis.site_group_invitations SET expires_at = NOW() - INTERVAL '1 minute' WHERE group_id = $1 AND state = 1`, [team]);
       expect((await call(accept, 0, "/x", { method: "POST", body: { token: expired } }))).toMatchObject({ status: 410, body: { code: "invitation_expired" } });
       expect((await call(invitationInfo, 0, `/x?token=${expired}`))).toMatchObject({ status: 410, body: { ok: false, code: "expired" } });
       expect((await call(accept, 0, "/x", { method: "POST", body: { token: "0".repeat(64) } }))).toMatchObject({ status: 404, body: { code: "invitation_unknown" } });

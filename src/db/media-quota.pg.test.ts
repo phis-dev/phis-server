@@ -45,14 +45,14 @@ describe("Media quota accounting against PostgreSQL", () => {
     it("accepts a reservation that fits exactly", async () => {
       const spaceId = await createPhiTestGroupSpace(site, 1_000);
 
-      expect(await reserveMediaSpaceQuota({ spaceId, bytes: 1_000 })).toBe(true);
+      expect(await reserveMediaSpaceQuota({ spaceId, bytes: 1_000 })).toBe("reserved");
       expect(await readPhiTestSpaceBytes(spaceId)).toEqual({ used: 0, reserved: 1_000 });
     });
 
     it("refuses a reservation one byte over and changes nothing", async () => {
       const spaceId = await createPhiTestGroupSpace(site, 1_000);
 
-      expect(await reserveMediaSpaceQuota({ spaceId, bytes: 1_001 })).toBe(false);
+      expect(await reserveMediaSpaceQuota({ spaceId, bytes: 1_001 })).toBe("space-full");
       expect(await readPhiTestSpaceBytes(spaceId)).toEqual({ used: 0, reserved: 0 });
     });
 
@@ -61,32 +61,28 @@ describe("Media quota accounting against PostgreSQL", () => {
       const pool = await requirePhiTestDatabase();
       await pool.query(`UPDATE phis.media_spaces SET used_bytes = 600 WHERE id = $1`, [spaceId]);
 
-      expect(await reserveMediaSpaceQuota({ spaceId, bytes: 400 })).toBe(true);
-      expect(await reserveMediaSpaceQuota({ spaceId, bytes: 1 })).toBe(false);
+      expect(await reserveMediaSpaceQuota({ spaceId, bytes: 400 })).toBe("reserved");
+      expect(await reserveMediaSpaceQuota({ spaceId, bytes: 1 })).toBe("space-full");
     });
 
     it("inherits the Site default when the Space carries no override", async () => {
       await setPhiTestMediaConfig(site, { defaultGroupQuotaBytes: 500 });
       const spaceId = await createPhiTestGroupSpace(site);
 
-      expect(await reserveMediaSpaceQuota({ spaceId, bytes: 501 })).toBe(false);
-      expect(await reserveMediaSpaceQuota({ spaceId, bytes: 500 })).toBe(true);
+      expect(await reserveMediaSpaceQuota({ spaceId, bytes: 501 })).toBe("space-full");
+      expect(await reserveMediaSpaceQuota({ spaceId, bytes: 500 })).toBe("reserved");
     });
 
     it("lets a Space override raise the allowance above the Site default", async () => {
       await setPhiTestMediaConfig(site, { defaultGroupQuotaBytes: 500 });
       const spaceId = await createPhiTestGroupSpace(site, 2_000);
 
-      expect(await reserveMediaSpaceQuota({ spaceId, bytes: 2_000 })).toBe(true);
+      expect(await reserveMediaSpaceQuota({ spaceId, bytes: 2_000 })).toBe("reserved");
     });
 
-    // Two billion rather than something larger: the reservation passes its byte count as an untyped
-    // parameter, so PostgreSQL infers `integer` and anything past 2^31 fails in the driver. Nothing
-    // can reach that today -- `max_object_bytes` caps a single upload far below it -- but a Space
-    // holding terabytes would need the parameter cast before this statement could count it.
-    it("treats a Site Space without an override as unlimited", async () => {
-      expect(await reserveMediaSpaceQuota({ spaceId: site.siteSpaceId, bytes: 2_000_000_000 })).toBe(true);
-      await releaseMediaSpaceReservation({ spaceId: site.siteSpaceId, bytes: 2_000_000_000 });
+    it("treats a Site Space without an override as unlimited, past 2^31 bytes too", async () => {
+      expect(await reserveMediaSpaceQuota({ spaceId: site.siteSpaceId, bytes: 3_000_000_000 })).toBe("reserved");
+      await releaseMediaSpaceReservation({ spaceId: site.siteSpaceId, bytes: 3_000_000_000 });
     });
 
     // The decisive one: two requests that each fit alone but not together. If the read and the write
@@ -99,7 +95,7 @@ describe("Media quota accounting against PostgreSQL", () => {
         reserveMediaSpaceQuota({ spaceId, bytes: 600 }),
       ]);
 
-      expect(outcomes.filter(Boolean)).toHaveLength(1);
+      expect(outcomes.filter((outcome) => outcome === "reserved")).toHaveLength(1);
       expect(await readPhiTestSpaceBytes(spaceId)).toEqual({ used: 0, reserved: 600 });
     });
 
@@ -149,7 +145,7 @@ describe("Media quota accounting against PostgreSQL", () => {
       await reserveMediaSpaceQuota({ spaceId, bytes: 800 });
       await createPhiTestUploadSession({ site, spaceId, actorUserId: userId, sizeBytes: 800, expiresInSeconds: -60 });
 
-      expect(await reserveMediaSpaceQuota({ spaceId, bytes: 900 })).toBe(true);
+      expect(await reserveMediaSpaceQuota({ spaceId, bytes: 900 })).toBe("reserved");
     });
 
     it("still counts a live session against a new reservation", async () => {
@@ -157,7 +153,7 @@ describe("Media quota accounting against PostgreSQL", () => {
       await reserveMediaSpaceQuota({ spaceId, bytes: 800 });
       await createPhiTestUploadSession({ site, spaceId, actorUserId: userId, sizeBytes: 800, expiresInSeconds: 600 });
 
-      expect(await reserveMediaSpaceQuota({ spaceId, bytes: 900 })).toBe(false);
+      expect(await reserveMediaSpaceQuota({ spaceId, bytes: 900 })).toBe("space-full");
     });
 
     it("only collects sessions of the Space it was asked about", async () => {

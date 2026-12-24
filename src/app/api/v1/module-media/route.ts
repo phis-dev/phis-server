@@ -4,14 +4,14 @@ import { getPool } from "@/lib/db";
 import { listSiteModuleMediaFiles, listSiteModuleMediaFolders, isSiteModuleMediaBound } from "@/db/site-module-media";
 import { guardApiV1 } from "@/lib/api-v1-guard";
 import { resolveSiteFromHeaders } from "@/lib/site-context";
-import type { PhisModuleMediaMapping } from "@/lib/module-media";
+import type { PhisModuleMediaMapping } from "@phis/contracts/module-media";
 
 export const dynamic = "force-dynamic";
 
 /**
  * Every Module media row of the Site, with the digest each file was written from.
  *
- * What `phis module media sync` reads to post only the files that are missing or changed, and what `list`
+ * What `phis-site module media sync` reads to post only the files that are missing or changed, and what `list`
  * reads to say what each declared name stands for. Internal token only: it is an operator's view, with
  * digests and hand bindings, where `/api/v1/site/module-media` gives the Site's runtime ids alone.
  */

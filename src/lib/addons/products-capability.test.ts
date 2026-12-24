@@ -13,6 +13,8 @@ const state = vi.hoisted(() => ({
   annotate: vi.fn(async (input: Record<string, unknown>): Promise<unknown> => ({ id: "p", galleryMedia: [], input })),
   fill: vi.fn(async (input: { locale: string; msgs: string[] }) => input.msgs.map((msg) => `${input.locale.toUpperCase()} ${msg}`)),
   used: vi.fn(),
+  search: vi.fn(),
+  toTranslate: vi.fn(async (..._args: unknown[]): Promise<unknown[]> => []),
   external: vi.fn(async (input: { locale: string; msgs: string[] }) => input.msgs.map((msg) => `${input.locale.toUpperCase()} ${msg}`)),
 }));
 vi.mock("./installed.ts", () => ({ getPhisAddonInstalledManifest: () => state.installed }));
@@ -38,6 +40,8 @@ vi.mock("@/db/products.mts", async () => ({
   PHIS_PRODUCT_TEXT_FIELDS: ["title", "summary", "description", "link_label"],
   phisProductTextContext: (id: number, field: string) => `product ${id} ${field === "link_label" ? "link label" : field}`,
   listProducts: (_pool: unknown, input: Record<string, unknown>) => state.list(input),
+  searchProducts: (_pool: unknown, input: Record<string, unknown>) => state.search(input),
+  listProductsToTranslate: (_pool: unknown, input: Record<string, unknown>) => state.toTranslate(input),
   readProduct: (_pool: unknown, ...args: unknown[]) => state.read(...args),
   registerProduct: (_pool: unknown, input: Record<string, unknown>) => state.register(input),
   setProductState: (_pool: unknown, input: Record<string, unknown>) => state.setState(input),
@@ -408,5 +412,18 @@ describe("products capability", () => {
       await capability().annotate({ id: "@acme/licenses:pro", data: { text: "x".repeat(8 * 1024 - 20) } });
       expect(state.annotate).toHaveBeenCalledTimes(1);
     });
+  });
+
+  it("says limited where the fill of missing texts was cut, and looks again after one", async () => {
+    const products = capability();
+    state.search.mockReset();
+    state.search.mockResolvedValueOnce({ ids: [], limited: false, fill: [1, 2], fillCut: true })
+      .mockResolvedValueOnce({ ids: ["@acme/licenses:a"], limited: false, fill: [], fillCut: false });
+    expect(await products.search({ query: "a", locale: "de" })).toEqual({ ids: ["@acme/licenses:a"], limited: true });
+    expect(state.toTranslate).toHaveBeenLastCalledWith({ siteId: 7, locale: "de", rowIds: [1, 2] });
+    state.search.mockReset();
+    state.search.mockResolvedValue({ ids: [], limited: false, fill: [], fillCut: false });
+    expect(await products.search({ query: "a", locale: "de" })).toEqual({ ids: [], limited: false });
+    expect(state.search).toHaveBeenCalledTimes(1);
   });
 });

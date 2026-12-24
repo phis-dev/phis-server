@@ -43,7 +43,7 @@ describe("the dunning policy", () => {
   const due = at("2026-06-01T00:00:00.000Z");
 
   it("counts every retry from the day the period fell due, not from the attempt before", () => {
-    const policy = { retryAfterDays: [3, 5, 7] } as const;
+    const policy = { retryAfterDays: [3, 5, 7], unavailableDays: 14 } as const;
 
     // Nothing is owed before the first charge was made at all.
     expect(nextPhisPaymentDunningAttempt(due, policy, 0)).toBeNull();
@@ -54,28 +54,39 @@ describe("the dunning policy", () => {
     expect(nextPhisPaymentDunningAttempt(due, policy, 4)).toBeNull();
   });
 
+  it("drops the days that had passed when a late attempt was made", () => {
+    const policy = { retryAfterDays: [3, 5, 7], unavailableDays: 14 } as const;
+    expect(iso(nextPhisPaymentDunningAttempt(due, policy, 1, at("2026-06-06T00:00:00.000Z")))).toBe("2026-06-08T00:00:00.000Z");
+    expect(iso(nextPhisPaymentDunningAttempt(due, policy, 1, at("2026-06-03T00:00:00.000Z")))).toBe("2026-06-04T00:00:00.000Z");
+    expect(nextPhisPaymentDunningAttempt(due, policy, 1, at("2026-06-20T00:00:00.000Z"))).toBeNull();
+  });
+
   it("takes a policy whose retries lie within the grace, and a copy of it", () => {
-    const stated = { retryAfterDays: [3, 5, 7] };
+    const stated = { retryAfterDays: [3, 5, 7], unavailableDays: 14 };
     const policy = validatePhisPaymentDunningPolicy(stated, 7);
-    expect(policy).toEqual({ retryAfterDays: [3, 5, 7] });
+    expect(policy).toEqual({ retryAfterDays: [3, 5, 7], unavailableDays: 14 });
     expect(policy.retryAfterDays).not.toBe(stated.retryAfterDays);
     // With a grace of 0 there is nothing to retry in.
-    expect(validatePhisPaymentDunningPolicy({ retryAfterDays: [] }, 0)).toEqual({ retryAfterDays: [] });
+    expect(validatePhisPaymentDunningPolicy({ retryAfterDays: [], unavailableDays: 0 }, 0)).toEqual({ retryAfterDays: [], unavailableDays: 0 });
   });
 
   it("refuses retries that are out of order, on one day, too many, past the grace or shaped otherwise", () => {
     const bad = [
-      { retryAfterDays: [5, 3] },
-      { retryAfterDays: [3, 3] },
-      { retryAfterDays: [0] },
-      { retryAfterDays: [15] },
-      { retryAfterDays: [1, 2, 3, 4, 5, 6, 7, 8, 9] },
-      { retryAfterDays: [3], onExhausted: "unpaid" },
-      { retryAfterDays: "3" },
+      { retryAfterDays: [5, 3], unavailableDays: 14 },
+      { retryAfterDays: [3, 3], unavailableDays: 14 },
+      { retryAfterDays: [0], unavailableDays: 14 },
+      { retryAfterDays: [15], unavailableDays: 14 },
+      { retryAfterDays: [1, 2, 3, 4, 5, 6, 7, 8, 9], unavailableDays: 14 },
+      { retryAfterDays: [3], unavailableDays: 14, onExhausted: "unpaid" },
+      { retryAfterDays: "3", unavailableDays: 14 },
+      { retryAfterDays: [3] },
+      { retryAfterDays: [3], unavailableDays: 31 },
+      { retryAfterDays: [3], unavailableDays: -1 },
+      { retryAfterDays: [3], unavailableDays: 1.5 },
       null,
     ];
     for (const policy of bad) expect(() => validatePhisPaymentDunningPolicy(policy, 14)).toThrow();
-    expect(() => validatePhisPaymentDunningPolicy({ retryAfterDays: [3] }, 2)).toThrow();
+    expect(() => validatePhisPaymentDunningPolicy({ retryAfterDays: [3], unavailableDays: 0 }, 2)).toThrow();
   });
 });
 

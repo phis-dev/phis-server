@@ -13,6 +13,7 @@ import {
   deleteOrphanedSiteWidgetContentWithDb,
   isPresetWidgetInstance,
   readSiteWidgetContentRowsWithDb,
+  retireSiteWidgetContentVersionsWithDb,
   readSiteWidgetContentVersionsWithDb,
   writeSiteWidgetContentWithClient,
   type SiteWidgetContentWriteResult,
@@ -21,6 +22,15 @@ import {
   type SiteWidgetContentStage,
 } from "@/db/site-widget-content";
 import { listSiteModuleBlockUsageWithDb } from "@/db/site-module-usage";
+import {
+  applySiteTreeTextsPlanWithDb,
+  planSiteTreeTextsPublishWithDb,
+  readSiteTreeBoundInstanceIds,
+  SiteSubmissionChangedError,
+  withdrawSiteTreeTextsWithDb,
+  type SitePublishedText,
+  type SitePublishTexts,
+} from "@/db/site-tree-texts";
 import { materializeSiteMediaAvailabilityWithDb } from "@/db/media-spaces";
 import { materializeSiteThreadKindsWithDb } from "@/db/threads";
 import { materializeSiteModuleSeedsWithDb } from "@/db/module-seeds";
@@ -82,7 +92,7 @@ import {
   validateCmsPageRevisionForPublish,
 } from "@/lib/cms/publish-validation";
 import type { PhiViewerAccessPolicy } from "@/lib/authorization";
-import { toPhiRecord } from "@/lib/helpers/record";
+import { isPhiRecord, toPhiRecord } from "@/lib/helpers/record";
 import { phiPrepared } from "@/lib/db-prepared";
 import {
   getSiteAreaScopeWithDb,
@@ -136,6 +146,11 @@ function readWidgetAssetContentBindingSourceValue(
   widgetId: PhiCmsInstanceId,
 ) {
   const rawValue = config?.[binding.sourceField];
+  // "No image", stated: only reached for a Widget that has content.
+  if (rawValue === null) {
+    return null;
+  }
+
   if (typeof rawValue === "number" && Number.isInteger(rawValue) && rawValue > 0) {
     return rawValue;
   }
@@ -1049,6 +1064,8 @@ const SITE_AREA_SCOPE_POINTER_COLUMNS = {
   workingDraftRevisionId: "working_draft_revision_id",
   workingModuleDraftRevisionId: "working_module_draft_revision_id",
   publishedModulesRevisionId: "published_modules_revision_id",
+  submittedRevisionId: "submitted_revision_id",
+  submittedModuleRevisionId: "submitted_module_revision_id",
 } as const;
 
 /**
@@ -1313,10 +1330,16 @@ async function normalizeRevisionContentWidgetsWithDb(
   scope: {
     scopeKind: "page" | "area";
     areaMask: number;
+    /** The Page's scope; an Area has none. */
+    pageScopeId?: number | null;
     path?: string | null;
     /** The preset the scope stands on, which is what lets a preset node keep its field. */
     sourcePreset: SitePresetIdentity | null;
     createdByUserId?: number | null;
+    /** The stored tree this save builds on, and the published revision of its scope. */
+    sourceTree: unknown;
+    sourceRevisionId: number | null;
+    publishedRevisionId: number | null;
   },
 ) {
   const area = resolvePhisCmsAreaKey(scope.areaMask);
@@ -1325,14 +1348,17 @@ async function normalizeRevisionContentWidgetsWithDb(
     : {
         scope: "page",
         area,
-        path: scope.sourcePreset ? null : scope.path ?? null,
+        pageScopeId: scope.sourcePreset ? null : scope.pageScopeId ?? null,
         ownerModuleId: scope.sourcePreset?.ownerModuleId ?? null,
         presetKey: scope.sourcePreset?.presetKey ?? null,
       };
+  // Locked here all at once, by ascending id: the writes below follow node order, and locking one by one
+  // in that order can deadlock a content publish, which takes its rows by ascending id.
   const rows = await readSiteWidgetContentRowsWithDb(
     db,
     siteId,
     widgets.filter((widget) => widget.contentBinding).map((widget) => widget.id),
+    { forUpdate: true },
   );
   // Read on the transaction's client: a second pool checkout per Widget can exhaust the pool.
   const assetIds = widgets.flatMap((widget) => {
@@ -1349,6 +1375,7 @@ async function normalizeRevisionContentWidgetsWithDb(
     `SELECT id, title, alt_text FROM phis.media_assets WHERE site_id = $1 AND id = ANY($2::int[])`,
     [siteId, assetIds],
   )).rows.map((row) => [row.id, { title: row.title, altText: row.alt_text }]));
+  const firstBound = await readFirstBoundAssetWidgetIdsWithDb(db, widgets, rows, scope);
   const normalizedWidgets: typeof widgets = [];
   const contentVersions: Record<string, number> = {};
 
@@ -1365,8 +1392,23 @@ async function normalizeRevisionContentWidgetsWithDb(
     }
 
     const config = { ...(stableWidget.config ?? {}) };
-    const rawValue = config[contentBinding.sourceField];
+    let rawValue = config[contentBinding.sourceField];
     delete config[contentBinding.sourceField];
+    /*
+     * A picture removed while the tree did not bind the Widget left its row as it was, published picture
+     * included. Binding it again must not bring that back: what was published or submitted is taken off the
+     * row, and a save that states no picture states "no image".
+     */
+    let statedConfig = stableWidget.config;
+    let writeBase = baseVersionId;
+    if (row && firstBound.has(widget.id)) {
+      await retireSiteWidgetContentVersionsWithDb(db, row.id);
+      if (rawValue === undefined) {
+        rawValue = null;
+        statedConfig = { ...config, [contentBinding.sourceField]: null };
+        writeBase = row.currentVersionId;
+      }
+    }
     /*
      * With content, a stated value is a write of it -- emptying it too. Without content, a Widget that
      * states no value, as one just inserted, keeps its binding and nothing is written, so that its
@@ -1387,9 +1429,9 @@ async function normalizeRevisionContentWidgetsWithDb(
         typeKey,
       );
       if (contentBinding.storage === "asset") {
-        const assetId = readWidgetAssetContentBindingSourceValue(stableWidget.config, contentBinding, stableWidget.id);
-        const asset = assets.get(assetId);
-        if (!asset) {
+        const assetId = readWidgetAssetContentBindingSourceValue(statedConfig, contentBinding, stableWidget.id);
+        const asset = assetId === null ? null : assets.get(assetId);
+        if (asset === undefined) {
           throw new SiteCmsDeadReferenceError(`Widget ${stableWidget.id} references unknown media asset ${assetId}.`);
         }
         written = await writeSiteWidgetContentWithClient(db, {
@@ -1397,7 +1439,7 @@ async function normalizeRevisionContentWidgetsWithDb(
           instanceId: stableWidget.id,
           storage: "asset",
           value: assetId,
-          baseVersionId: row ? baseVersionId ?? null : null,
+          baseVersionId: row ? writeBase ?? null : null,
           slug,
           referenceAreaId: scope.areaMask,
           asset,
@@ -1424,6 +1466,39 @@ async function normalizeRevisionContentWidgetsWithDb(
   }
 
   return { widgets: normalizedWidgets, contentVersions };
+}
+
+/**
+ * The asset Widgets this save binds for the first time although a content row of theirs exists: the stored
+ * tree it builds on holds them unbound, and so does the published one, so the live Site shows nothing of
+ * that row. A preset's node is the Module's and is left alone. Reads the published revision only where it
+ * is another than the source and something is left to decide.
+ */
+async function readFirstBoundAssetWidgetIdsWithDb(
+  db: DbQueryable,
+  widgets: CmsPageWriteInput["contentWidgets"],
+  rows: ReadonlyMap<string, unknown>,
+  scope: { scopeKind: "area" | "page"; sourceTree: unknown; sourceRevisionId: number | null; publishedRevisionId: number | null },
+): Promise<Set<string>> {
+  const unbound = new Set(isPhiRecord(scope.sourceTree) && Array.isArray(scope.sourceTree.contentWidgets)
+    ? scope.sourceTree.contentWidgets.flatMap((widget) =>
+        isPhiRecord(widget) && !widget.contentBinding && typeof widget.id === "string" ? [widget.id] : [])
+    : []);
+  const candidates = new Set((widgets ?? []).flatMap((widget) =>
+    widget.contentBinding?.storage === "asset" &&
+      unbound.has(widget.id) && rows.has(widget.id) && !isPresetWidgetInstance(widget.id)
+      ? [widget.id as string]
+      : []));
+  if (candidates.size === 0 || scope.publishedRevisionId == null || scope.publishedRevisionId === scope.sourceRevisionId) {
+    return candidates;
+  }
+  const published = await getSiteRevisionByIdWithDb(
+    db,
+    scope.scopeKind === "page" ? PAGE : AREA,
+    scope.publishedRevisionId,
+  );
+  for (const id of readSiteTreeBoundInstanceIds(published?.treeJson)) candidates.delete(id);
+  return candidates;
 }
 
 export async function saveSitePageDraftRevision(
@@ -1487,9 +1562,13 @@ export async function saveSitePageDraftRevision(
     const content = await normalizeRevisionContentWidgetsWithDb(client, siteId, input.contentWidgets, {
       scopeKind: "page",
       areaMask,
+      pageScopeId: scope.id,
       path: scope.path ?? input.path,
       sourcePreset: sourcePreset ?? null,
       createdByUserId: options?.createdByUserId ?? null,
+      sourceTree,
+      sourceRevisionId,
+      publishedRevisionId: scope.publishedRevisionId,
     });
     const nextRevisionInput = {
       ...revisionInput,
@@ -1512,7 +1591,8 @@ export async function saveSitePageDraftRevision(
       version: persistedDraft ? persistedDraft.version + 1 : 1,
       nextNodeSequence: requestedDraft?.nextNodeSequence ?? 1,
     };
-    const revision = persistedDraft
+    // The submitted revision is not written again: a save on it writes a new one (CONTENT.md, Submission).
+    const revision = persistedDraft && persistedDraft.revisionId !== scope.submittedRevisionId
       ? await updateSiteDraftRevisionWithDb(client, PAGE, persistedDraft.revisionId, scope.id, {
           flags,
           treeJson: nextRevisionInput as unknown as Record<string, unknown>,
@@ -1606,6 +1686,9 @@ export async function saveSiteAreaDraftRevision(
       areaMask,
       sourcePreset: sourcePreset ?? null,
       createdByUserId: options?.createdByUserId ?? null,
+      sourceTree,
+      sourceRevisionId,
+      publishedRevisionId: scope.publishedRevisionId,
     });
     const nextRevisionInput = {
       ...revisionInput,
@@ -1624,7 +1707,7 @@ export async function saveSiteAreaDraftRevision(
       version: persistedDraft ? persistedDraft.version + 1 : 1,
       nextNodeSequence: requestedDraft?.nextNodeSequence ?? 1,
     };
-    const revision = persistedDraft
+    const revision = persistedDraft && persistedDraft.revisionId !== scope.submittedRevisionId
       ? await updateSiteDraftRevisionWithDb(client, AREA, persistedDraft.revisionId, scope.id, {
           flags: PhiCmsRevisionFlags.Draft,
           treeJson: nextRevisionInput as unknown as Record<string, unknown>,
@@ -1731,6 +1814,10 @@ export async function publishSitePageRevision(
     areaMask: number;
     address: SitePageScopeAddress;
     revisionId?: number | null;
+    /** What happens to the texts of the tree, in the same transaction (CONTENT.md, Publishing with texts). */
+    texts: SitePublishTexts;
+    /** With `submitted`: the pending path the list showed, `null` for none. */
+    pendingPath?: string | null;
     /** Set by the publish route: refuses a Draft that names a target that is gone, as a save does. */
     checkReferences?: boolean;
   },
@@ -1738,6 +1825,10 @@ export async function publishSitePageRevision(
   revisionId: number;
   /** The address this publish actually moved, so the audit trail names it where it happened. */
   moved: { movedFrom: string; movedTo: string } | null;
+  /** The texts this publish put live. */
+  contents: SitePublishedText[];
+  /** The texts of the tree that were taken off the live Site and stay off it. */
+  withdrawnContents: SitePublishedText[];
 }> {
   return withTransaction(async (client) => {
     const scope = await getSitePageScopeWithDb(client, siteId, input.areaMask, input.address, {
@@ -1747,34 +1838,59 @@ export async function publishSitePageRevision(
       throw new Error("No page draft scope found.");
     }
 
-    // Publishing makes a revision live and clears the Working Draft, so it takes that Draft and nothing
-    // else: an older revision named here would drop the Draft unsaid. An old revision goes live by being
-    // restored into a Draft first.
-    assertPublishesWorkingDraft(input.revisionId, scope, "Page");
-    const revisionId = input.revisionId ?? scope.workingDraftRevisionId;
-    if (!Number.isInteger(revisionId) || (revisionId as number) <= 0) {
-      /*
-       * A rename on its own writes no revision, so this is a real state and not a mistake: there is a
-       * pending address and nothing else to publish. The Page keeps the revision it already had.
-       */
-      const movedOnly = await promoteSitePageDraftPathWithDb(client, scope);
-      if (movedOnly && scope.publishedRevisionId != null) {
-        const publishedRevision = await getSiteRevisionByIdWithDb(
-          client,
-          PAGE,
-          scope.publishedRevisionId,
-        );
-        if (!publishedRevision || publishedRevision.scopeId !== scope.id) {
-          throw new Error("Published page revision pointer belongs to a different scope.");
-        }
-        return { revisionId: publishedRevision.id, moved: movedOnly };
+    let revisionId: number | null | undefined = input.revisionId;
+    if (input.texts.mode === "submitted") {
+      if (
+        revisionId == null || revisionId !== scope.submittedRevisionId ||
+        (input.pendingPath ?? null) !== scope.draftPath
+      ) {
+        throw new SiteSubmissionChangedError();
       }
+    } else {
+      // Publishing makes a revision live and clears the Working Draft, so it takes that Draft and nothing
+      // else: an older revision named here would drop the Draft unsaid. An old revision goes live by being
+      // restored into a Draft first.
+      assertPublishesWorkingDraft(input.revisionId, scope, "Page");
+      // A rename on its own writes no revision: there is a pending address, and the Page keeps the
+      // revision it has.
+      revisionId ??= scope.workingDraftRevisionId ??
+        (scope.draftPath != null ? scope.publishedRevisionId : null);
+    }
+    if (!Number.isInteger(revisionId) || (revisionId as number) <= 0) {
       throw new Error("No page draft revision available to publish.");
     }
 
     const revision = await getSiteRevisionByIdWithDb(client, PAGE, revisionId as number);
     if (!revision || revision.scopeId !== scope.id) {
       throw new Error("Page draft revision not found for the requested scope.");
+    }
+
+    /*
+     * A rename with no Draft changes the address and nothing else: the published tree is neither
+     * validated nor written again, and the Builder's publish takes no text along. A released submission
+     * still publishes the texts its list named.
+     */
+    if (
+      scope.draftPath != null && revision.id === scope.publishedRevisionId &&
+      (scope.workingDraftRevisionId == null || input.texts.mode === "submitted")
+    ) {
+      const textsPlan = await planSiteTreeTextsPublishWithDb(client, siteId, {
+        tree: revision.treeJson,
+        previousTree: null,
+        supersededTree: null,
+        deleted: false,
+        texts: input.texts.mode === "submitted" ? input.texts : { mode: "none" },
+      });
+      if (scope.submittedRevisionId === revision.id) {
+        await setSiteRevisionScopePointersWithDb(client, PAGE, scope.id, {
+          publishedRevisionId: scope.publishedRevisionId,
+          workingDraftRevisionId: scope.workingDraftRevisionId,
+          submittedRevisionId: null,
+        });
+      }
+      const moved = await promoteSitePageDraftPathWithDb(client, scope);
+      await applySiteTreeTextsPlanWithDb(client, textsPlan);
+      return { revisionId: revision.id, moved, contents: textsPlan.publish, withdrawnContents: textsPlan.withdrawn };
     }
 
     const revisionTree = readValidatedPageRevisionTree(revision.treeJson);
@@ -1789,6 +1905,16 @@ export async function publishSitePageRevision(
     const materializedTreeJson = { ...materializedTree } as Record<string, unknown>;
     delete materializedTreeJson.areaMask;
     const deleted = isDeletedPageRevision(revisionTree, revision.flags);
+    // Decided before anything is written: a refusal leaves structure and texts as they were.
+    const textsPlan = await planSiteTreeTextsPublishWithDb(client, siteId, {
+      tree: materializedTreeJson,
+      previousTree: previousPublishedRevision?.treeJson ?? null,
+      supersededTree: scope.submittedRevisionId == null || scope.submittedRevisionId === revision.id
+        ? null
+        : (await getSiteRevisionByIdWithDb(client, PAGE, scope.submittedRevisionId))?.treeJson ?? null,
+      deleted,
+      texts: input.texts,
+    });
     const nextFlags =
       PhiCmsRevisionFlags.Published |
       (deleted ? PhiCmsRevisionFlags.Deleted : 0);
@@ -1808,11 +1934,17 @@ export async function publishSitePageRevision(
     }
     await setSiteRevisionScopePointersWithDb(client, PAGE, scope.id, {
       publishedRevisionId: revision.id,
-      workingDraftRevisionId: null,
+      // A release of the submitted revision leaves a Draft that was saved after it open.
+      workingDraftRevisionId:
+        input.texts.mode === "submitted" && scope.workingDraftRevisionId !== revision.id
+          ? scope.workingDraftRevisionId
+          : null,
+      submittedRevisionId: null,
     });
     await setSitePageScopeTombstoneWithDb(client, scope.id, deleted);
     const moved = await promoteSitePageDraftPathWithDb(client, scope);
-    return { revisionId: revision.id, moved };
+    await applySiteTreeTextsPlanWithDb(client, textsPlan);
+    return { revisionId: revision.id, moved, contents: textsPlan.publish, withdrawnContents: textsPlan.withdrawn };
   });
 }
 
@@ -1913,7 +2045,7 @@ export async function saveSiteAreaModulesDraftRevision(
       nextNodeSequence: requestedDraft?.nextNodeSequence ?? persistedDraft?.nextNodeSequence ?? 1,
     };
     const flags = PhiCmsAreaRevisionFlags.Draft | PhiCmsAreaRevisionFlags.Modules;
-    const revision = persistedDraft
+    const revision = persistedDraft && persistedDraft.revisionId !== scope.submittedModuleRevisionId
       ? await updateSiteDraftRevisionWithDb(client, AREA, persistedDraft.revisionId, scope.id, {
           flags,
           treeJson,
@@ -1953,8 +2085,10 @@ export async function publishSiteAreaRevision(
     areaMask: number;
     sourcePreset: SitePresetIdentity;
     revisionId?: number | null;
+    /** What happens to the texts of the tree, in the same transaction (CONTENT.md, Publishing with texts). */
+    texts: SitePublishTexts;
   },
-): Promise<{ revisionId: number }> {
+): Promise<{ revisionId: number; contents: SitePublishedText[]; withdrawnContents: SitePublishedText[] }> {
   return withTransaction(async (client) => {
     const scope = await getSiteAreaScopeWithDb(client, siteId, input.areaMask, {
       forUpdate: true,
@@ -1963,7 +2097,13 @@ export async function publishSiteAreaRevision(
       throw new Error("No area draft scope found.");
     }
 
-    assertPublishesWorkingDraft(input.revisionId, scope, "Area");
+    if (input.texts.mode === "submitted") {
+      if (input.revisionId == null || input.revisionId !== scope.submittedRevisionId) {
+        throw new SiteSubmissionChangedError();
+      }
+    } else {
+      assertPublishesWorkingDraft(input.revisionId, scope, "Area");
+    }
     const revisionId = input.revisionId ?? scope.workingDraftRevisionId;
     if (!Number.isInteger(revisionId) || (revisionId as number) <= 0) {
       throw new Error("No area draft revision available to publish.");
@@ -1981,6 +2121,18 @@ export async function publishSiteAreaRevision(
     const materializedTree = validateCmsAreaRevisionForPublish(revisionTree);
     const materializedTreeJson = { ...materializedTree } as Record<string, unknown>;
     delete materializedTreeJson.areaMask;
+    const previousPublishedRevision = scope.publishedRevisionId == null
+      ? null
+      : await getSiteRevisionByIdWithDb(client, AREA, scope.publishedRevisionId);
+    const textsPlan = await planSiteTreeTextsPublishWithDb(client, siteId, {
+      tree: materializedTreeJson,
+      previousTree: previousPublishedRevision?.treeJson ?? null,
+      supersededTree: scope.submittedRevisionId == null || scope.submittedRevisionId === revision.id
+        ? null
+        : (await getSiteRevisionByIdWithDb(client, AREA, scope.submittedRevisionId))?.treeJson ?? null,
+      deleted: false,
+      texts: input.texts,
+    });
     await writePublishedSiteRevisionWithDb(client, AREA, revision.id, {
       flags: PhiCmsAreaRevisionFlags.Published,
       treeJson: materializedTreeJson,
@@ -1996,10 +2148,15 @@ export async function publishSiteAreaRevision(
     });
     await setSiteAreaScopePointersWithDb(client, scope.id, {
       publishedRevisionId: revision.id,
-      workingDraftRevisionId: null,
+      workingDraftRevisionId:
+        input.texts.mode === "submitted" && scope.workingDraftRevisionId !== revision.id
+          ? scope.workingDraftRevisionId
+          : null,
+      submittedRevisionId: null,
     });
+    await applySiteTreeTextsPlanWithDb(client, textsPlan);
 
-    return { revisionId: revision.id };
+    return { revisionId: revision.id, contents: textsPlan.publish, withdrawnContents: textsPlan.withdrawn };
   });
 }
 
@@ -2016,23 +2173,32 @@ export async function publishSiteAreaModulesRevision(
   input: {
     areaMask: number;
     revisionId?: number | null;
+    /** The release of a submission: `revisionId` must still be the submitted one. */
+    submitted?: boolean;
   },
 ): Promise<{ revisionId: number; config: Record<string, unknown> }> {
 
   return withTransaction(async (client) => {
     const scope = await getSiteAreaScopeWithDb(client, siteId, input.areaMask, { forUpdate: true });
+    // What was put forward is released even after the Module Draft moved on.
+    const releasesSubmission = input.revisionId != null && input.revisionId === scope?.submittedModuleRevisionId;
+    if (input.submitted && !releasesSubmission) {
+      throw new SiteSubmissionChangedError();
+    }
     if (!scope) {
       throw new Error("No area draft scope found.");
     }
 
-    assertPublishesWorkingDraft(
-      input.revisionId,
-      {
-        workingDraftRevisionId: scope.workingModuleDraftRevisionId,
-        publishedRevisionId: scope.publishedModulesRevisionId,
-      },
-      "Area Module",
-    );
+    if (!releasesSubmission) {
+      assertPublishesWorkingDraft(
+        input.revisionId,
+        {
+          workingDraftRevisionId: scope.workingModuleDraftRevisionId,
+          publishedRevisionId: scope.publishedModulesRevisionId,
+        },
+        "Area Module",
+      );
+    }
     const revisionId = input.revisionId ?? scope.workingModuleDraftRevisionId;
     if (!Number.isInteger(revisionId) || (revisionId as number) <= 0) {
       throw new Error("No Area Module draft revision available to publish.");
@@ -2050,7 +2216,11 @@ export async function publishSiteAreaModulesRevision(
     });
     await setSiteAreaScopePointersWithDb(client, scope.id, {
       publishedModulesRevisionId: revision.id,
-      workingModuleDraftRevisionId: null,
+      workingModuleDraftRevisionId:
+        releasesSubmission && scope.workingModuleDraftRevisionId !== revision.id
+          ? scope.workingModuleDraftRevisionId
+          : null,
+      submittedModuleRevisionId: null,
     });
     await materializeSiteMediaAvailabilityWithDb(client, siteId);
     await materializeSiteThreadKindsWithDb(client, siteId);
@@ -2396,6 +2566,40 @@ export async function getSiteCurrentAreaModulesDraft(
   };
 }
 
+/**
+ * The open Module drafts of several Areas, keyed by Area mask, with one read of their scopes and one of
+ * the revisions those name. An Area without an open draft is absent.
+ */
+export async function getSiteCurrentAreaModulesDrafts(siteId: number, areaMasks: readonly number[]) {
+  const db = getPool();
+  const { rows } = await db.query<SiteAreaScopeRow>(
+    `SELECT ${SITE_AREA_SCOPE_COLUMNS}
+     FROM phis.site_area_scopes
+     WHERE site_id = $1
+       AND area_id = ANY($2::int[])`,
+    [siteId, areaMasks],
+  );
+  const scopes = rows.map(mapSiteAreaScopeRow);
+  const revisions = await getSiteRevisionsByIdsWithDb(
+    db,
+    AREA,
+    scopes.flatMap((scope) => scope.workingModuleDraftRevisionId ?? []),
+  );
+  return new Map(scopes.flatMap((scope) => {
+    const revision = scope.workingModuleDraftRevisionId == null
+      ? undefined
+      : revisions.get(scope.workingModuleDraftRevisionId);
+    if (!revision || !hasPhiFlag(revision.flags, PhiCmsAreaRevisionFlags.Draft) || revision.scopeId !== scope.id) {
+      return [];
+    }
+    return [[scope.areaMask, {
+      revisionId: revision.id,
+      draft: readSiteCmsDraftState(revision),
+      config: readValidatedAreaModulesRevision(revision).config,
+    }] as const];
+  }));
+}
+
 /** What one Area stores for a shell identity: the open draft of each half, else what is published. */
 export type SiteStoredArea = {
   structure:
@@ -2510,7 +2714,11 @@ export async function deleteSiteAreaModulesDraftRevision(
     }
 
     await deleteSiteRevisionsWithDb(client, AREA, scope.id, [scope.workingModuleDraftRevisionId]);
-    await setSiteAreaScopePointersWithDb(client, scope.id, { workingModuleDraftRevisionId: null });
+    // Discarding also withdraws the submission.
+    await setSiteAreaScopePointersWithDb(client, scope.id, {
+      workingModuleDraftRevisionId: null,
+      submittedModuleRevisionId: null,
+    });
     return { deleted: true };
   });
 }
@@ -2537,6 +2745,16 @@ export async function deleteSitePageDraftRevision(
     const discardedPendingPath = scope.draftPath != null;
     if (discardedPendingPath) {
       await client.query(`UPDATE phis.site_page_scopes SET draft_path = NULL WHERE id = $1`, [scope.id]);
+    }
+    // Discarding also withdraws the submission, its texts with it.
+    if (scope.submittedRevisionId != null && (scope.workingDraftRevisionId != null || discardedPendingPath)) {
+      const submitted = await getSiteRevisionByIdWithDb(client, PAGE, scope.submittedRevisionId);
+      await withdrawSiteTreeTextsWithDb(client, siteId, submitted?.treeJson ?? null);
+      await setSiteRevisionScopePointersWithDb(client, PAGE, scope.id, {
+        publishedRevisionId: scope.publishedRevisionId,
+        workingDraftRevisionId: scope.workingDraftRevisionId,
+        submittedRevisionId: null,
+      });
     }
     if (scope.workingDraftRevisionId == null) {
       return { deleted: discardedPendingPath };
@@ -2583,6 +2801,12 @@ export async function deleteSiteAreaDraftRevision(
       input.sourcePreset,
     )) {
       throw new Error("Area draft preset identity does not match the requested scope.");
+    }
+    // Discarding also withdraws the submission, its texts with it.
+    if (scope.submittedRevisionId != null) {
+      const submitted = await getSiteRevisionByIdWithDb(client, AREA, scope.submittedRevisionId);
+      await withdrawSiteTreeTextsWithDb(client, siteId, submitted?.treeJson ?? null);
+      await setSiteAreaScopePointersWithDb(client, scope.id, { submittedRevisionId: null });
     }
     const removedAreaDraft = await deleteSiteRevisionsWithDb(client, AREA, scope.id, [
       scope.workingDraftRevisionId,
@@ -2647,6 +2871,7 @@ export async function deleteSiteAreaOverride(
     await setSiteAreaScopePointersWithDb(client, scope.id, {
       publishedRevisionId: null,
       workingDraftRevisionId: null,
+      submittedRevisionId: null,
     });
     const removed = await client.query<{ tree_json: Record<string, unknown> }>(
       `DELETE FROM phis.site_area_revisions
@@ -2668,7 +2893,9 @@ export async function deleteSiteAreaOverride(
          AND published_revision_id IS NULL
          AND working_draft_revision_id IS NULL
          AND working_module_draft_revision_id IS NULL
-         AND published_modules_revision_id IS NULL`,
+         AND published_modules_revision_id IS NULL
+         AND submitted_revision_id IS NULL
+         AND submitted_module_revision_id IS NULL`,
       [scope.id],
     );
     return { deleted: removed.rowCount != null && removed.rowCount > 0 };

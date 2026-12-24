@@ -619,6 +619,117 @@ export async function listProductDirectory(db: DbQueryable, input: {
   return { products: await mapProducts(db, rows), total };
 }
 
+/** What `searchProducts` asks about: the Site's active products, all or those named. */
+type ProductSearchScope = {
+  siteId: number;
+  siteSourceLocale: string;
+  /** The language read, as the translation stores key it; null for the texts as written. */
+  locale: string | null;
+  ids: readonly PhisProductId[] | null;
+};
+
+/** A locale's base language in SQL, as `resolvePhiLocaleBase` reads it. */
+const baseLanguageSql = (value: string) => `split_part(translate(lower(${value}), '_', '-'), '-', 1)`;
+
+/**
+ * Each candidate's title and summary as written and as `locale` reads them (null where nothing is held): the
+ * translation on the field's message, else, for a product written in a third language, the rendering of the
+ * external path (`phisProductExternalTextContext`). One read of the Site's external renderings for all of
+ * them, since a context alone leads no index. Parameters: $1 Site, $2 the Site's source language, $3 ids, $4 locale.
+ */
+const SEARCH_TEXTS_SQL = `WITH candidates AS (
+    SELECT p.id, p.supplier_addon_id || ':' || p.key AS product, p.title, p.summary,
+      ${baseLanguageSql("COALESCE(p.source_locale, $2::text)")} AS language
+    FROM phis.products p
+    WHERE p.site_id = $1 AND p.state = 'active' AND ($3::text[] IS NULL OR p.supplier_addon_id || ':' || p.key = ANY($3::text[]))
+  ),
+  external AS (
+    SELECT DISTINCT ON (m.ctx) m.ctx,
+      CASE WHEN ${baseLanguageSql("$4::text")} = ${baseLanguageSql("$2::text")} THEN m.msg ELSE l.translation END AS text
+    FROM phis.tr_site_msg m
+    LEFT JOIN phis.tr_site_lang l ON l.msg_id = m.id AND l.locale = $4::text
+    WHERE $4::text IS NOT NULL AND m.site_id = $1 AND m.ctx LIKE '[extern]product %'
+    ORDER BY m.ctx, m.id DESC
+  ),
+  texts AS (
+    SELECT c.id, c.product, c.title, c.summary, c.language <> ${baseLanguageSql("$4::text")} AS translated,
+      COALESCE(tl.translation, te.text) AS local_title, COALESCE(sl.translation, se.text) AS local_summary
+    FROM candidates c
+    LEFT JOIN phis.product_texts t ON t.product_id = c.id AND t.field = 'title' AND c.language <> ${baseLanguageSql("$4::text")}
+    LEFT JOIN phis.tr_site_lang tl ON tl.msg_id = t.msg_id AND tl.locale = $4::text AND btrim(tl.translation) <> ''
+    LEFT JOIN external te ON te.ctx = '[extern]product ' || c.id || ' title'
+      AND c.language <> ${baseLanguageSql("$4::text")} AND c.language <> ${baseLanguageSql("$2::text")}
+    LEFT JOIN phis.product_texts s ON s.product_id = c.id AND s.field = 'summary' AND c.language <> ${baseLanguageSql("$4::text")}
+    LEFT JOIN phis.tr_site_lang sl ON sl.msg_id = s.msg_id AND sl.locale = $4::text AND btrim(sl.translation) <> ''
+    LEFT JOIN external se ON se.ctx = '[extern]product ' || c.id || ' summary'
+      AND c.language <> ${baseLanguageSql("$4::text")} AND c.language <> ${baseLanguageSql("$2::text")}
+  )`;
+
+const searchParameters = (scope: ProductSearchScope) => [scope.siteId, scope.siteSourceLocale, scope.ids, scope.locale];
+
+/** A text as a search compares it: decomposed, its combining marks dropped, in lower case. */
+const foldSql = (text: string) => `lower(regexp_replace(normalize(${text}, NFD), '[\\u0300-\\u036f]', '', 'g'))`;
+
+/**
+ * The active products whose title or summary holds every one of `words`, those with all of them in the title
+ * first, then in the directory's order (`listProducts`). One pass over the candidates; no index.
+ */
+export async function searchProducts(db: DbQueryable, input: ProductSearchScope & { words: readonly string[]; limit: number; maxTexts: number })
+  : Promise<PhisProductSearchRead> {
+  // One row: the matches, and in a language read the texts it has no translation of yet -- both from one pass
+  // over the texts, so the Site's external renderings are read once.
+  const { rows } = await db.query<{ products: PhisProductId[]; missing: { id: number; texts: number }[] }>(
+    `${SEARCH_TEXTS_SQL},
+    folded AS (
+      SELECT id, product, ${foldSql("concat_ws(E'\\n', title, local_title)")} AS titles,
+        ${foldSql("concat_ws(E'\\n', title, local_title, summary, local_summary)")} AS everything
+      FROM texts
+    ),
+    words AS (SELECT ${foldSql("word")} AS word FROM unnest($5::text[]) AS word),
+    matches AS (
+      SELECT product, id, EXISTS (SELECT 1 FROM words WHERE position(word IN titles) = 0) AS beyond_title FROM folded
+      WHERE NOT EXISTS (SELECT 1 FROM words WHERE position(word IN everything) = 0)
+      ORDER BY beyond_title, id
+      LIMIT $6::int
+    ),
+    missing AS (
+      SELECT id, (btrim(title) <> '' AND local_title IS NULL)::int + (btrim(summary) <> '' AND local_summary IS NULL)::int AS texts
+      FROM texts
+      WHERE translated AND ((btrim(title) <> '' AND local_title IS NULL) OR (btrim(summary) <> '' AND local_summary IS NULL))
+      ORDER BY id
+      LIMIT $7::int
+    )
+    SELECT ARRAY(SELECT product FROM matches ORDER BY beyond_title, id) AS products,
+      COALESCE((SELECT json_agg(json_build_object('id', id, 'texts', texts) ORDER BY id) FROM missing), '[]') AS missing`,
+    // One more than the texts to fill: each product misses at least one, so a longer list is always seen to be cut.
+    [...searchParameters(input), input.words, input.limit + 1, input.maxTexts + 1],
+  );
+  const { products, missing } = rows[0]!;
+  let texts = 0;
+  const fill = missing.filter((row) => (texts += row.texts) <= input.maxTexts).map((row) => row.id);
+  return { ids: products.slice(0, input.limit), limited: products.length > input.limit, fill, fillCut: fill.length < missing.length };
+}
+
+/**
+ * The products named by a search's `fill`, each as a read in `locale` takes it, for the translation on the
+ * usual way.
+ */
+export async function listProductsToTranslate(db: DbQueryable, input: { siteId: number; locale: string; rowIds: readonly number[] })
+  : Promise<PhisStoredProduct[]> {
+  const { rows } = await db.query<ProductRow>(
+    `SELECT ${PRODUCT_COLUMNS} ${PRODUCT_FROM} WHERE p.site_id = $1 AND p.id = ANY($2::int[]) ORDER BY p.id`,
+    [input.siteId, input.rowIds],
+  );
+  return mapProducts(db, rows, input.locale);
+}
+
+/**
+ * `fill`: the first products by the directory's order whose title or summary is read translated in the
+ * language searched and has no translation yet, at most `maxTexts` texts together (their row ids);
+ * `fillCut`: there are more than those.
+ */
+export type PhisProductSearchRead = { ids: PhisProductId[]; limited: boolean; fill: number[]; fillCut: boolean };
+
 const CURSOR_PREFIX = "p1.";
 function encodeCursor(id: number) {
   return `${CURSOR_PREFIX}${Buffer.from(String(id)).toString("base64url")}`;

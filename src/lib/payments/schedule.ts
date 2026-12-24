@@ -18,6 +18,8 @@ export const PHIS_PAYMENT_DUNNING_MAX_ATTEMPTS = 8;
 /** The longest grace and the longest lead a subscription may have, in whole days. */
 export const PHIS_PAYMENT_GRACE_MAX_DAYS = 30;
 export const PHIS_PAYMENT_LEAD_MAX_DAYS = 30;
+/** The longest a period's grace is moved on where a charge could not be made at all (`unavailableDays`). */
+export const PHIS_PAYMENT_UNAVAILABLE_MAX_DAYS = 30;
 /** How many days before a requested period's end the customer is reminded (`moment: "reminder"`). */
 export const PHIS_PAYMENT_REMINDER_DAYS = 3;
 /** The longest invoice term under `invoice`, in whole days from an invoice's issue to its due date. */
@@ -78,15 +80,16 @@ export function phisInvoicePeriodDueAt(period: Pick<PhisPaymentSubscriptionPerio
  */
 export function validatePhisPaymentDunningPolicy(value: unknown, graceDays: number): PhisPaymentDunningPolicy {
   const policy = value as PhisPaymentDunningPolicy;
-  if (!policy || typeof policy !== "object" || Object.keys(policy).some(key => key !== "retryAfterDays")
-    || !Array.isArray(policy.retryAfterDays) || policy.retryAfterDays.length > PHIS_PAYMENT_DUNNING_MAX_ATTEMPTS) throw new PhisPaymentError("invalid_input");
+  if (!policy || typeof policy !== "object" || Object.keys(policy).some(key => key !== "retryAfterDays" && key !== "unavailableDays")
+    || !Array.isArray(policy.retryAfterDays) || policy.retryAfterDays.length > PHIS_PAYMENT_DUNNING_MAX_ATTEMPTS
+    || !Number.isInteger(policy.unavailableDays) || policy.unavailableDays < 0 || policy.unavailableDays > PHIS_PAYMENT_UNAVAILABLE_MAX_DAYS) throw new PhisPaymentError("invalid_input");
   let previous = 0;
   for (const days of policy.retryAfterDays) {
     // Strictly later each time: two attempts on one day are one attempt made twice.
     if (!Number.isInteger(days) || days <= previous || days > graceDays) throw new PhisPaymentError("invalid_input");
     previous = days;
   }
-  return { retryAfterDays: [...policy.retryAfterDays] };
+  return { retryAfterDays: [...policy.retryAfterDays], unavailableDays: policy.unavailableDays };
 }
 
 /** A whole number of days after an instant. */
@@ -116,11 +119,16 @@ export function addPhisPaymentIntervals(anchor: Date, interval: PhisPaymentInter
 
 /**
  * When the next automatic attempt is owed, after `attempts` have been made for a period that fell due
- * at `dueAt`; `null` when the policy allows no further one.
+ * at `dueAt`; `null` when the policy allows no further one. A day of the policy that had passed when the
+ * latest attempt was made (`attemptedAt`: it came late, after a time in which none could be made) is dropped.
  */
-export function nextPhisPaymentDunningAttempt(dueAt: Date, policy: PhisPaymentDunningPolicy, attempts: number): Date | null {
-  const days = policy.retryAfterDays[attempts - 1];
-  return attempts >= 1 && days !== undefined ? new Date(dueAt.getTime() + days * DAY_MS) : null;
+export function nextPhisPaymentDunningAttempt(dueAt: Date, policy: PhisPaymentDunningPolicy, attempts: number, attemptedAt?: Date): Date | null {
+  if (attempts < 1) return null;
+  for (const days of policy.retryAfterDays.slice(attempts - 1)) {
+    const at = new Date(dueAt.getTime() + days * DAY_MS);
+    if (!attemptedAt || at > attemptedAt) return at;
+  }
+  return null;
 }
 
 /**

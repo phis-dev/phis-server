@@ -406,13 +406,17 @@ export async function listSiteCmsReferencesToAsset(
          ref.source_revision_id IS NULL
          OR ref.source_kind = 3
          OR (ref.source_kind = 1 AND ref.source_revision_id IN (
-              page_scope.published_revision_id, page_scope.working_draft_revision_id))
+              page_scope.published_revision_id, page_scope.working_draft_revision_id,
+              page_scope.submitted_revision_id))
          OR (ref.source_kind = 2 AND ref.source_revision_id IN (
-              nav_scope.published_revision_id, nav_scope.working_draft_revision_id))
+              nav_scope.published_revision_id, nav_scope.working_draft_revision_id,
+              nav_scope.submitted_revision_id))
          OR (ref.source_kind = 4 AND ref.source_revision_id IN (
-              area_scope.published_revision_id, area_scope.working_draft_revision_id))
+              area_scope.published_revision_id, area_scope.working_draft_revision_id,
+              area_scope.submitted_revision_id))
          OR (ref.source_kind = 5 AND ref.source_revision_id IN (
-              theme_scope.published_revision_id, theme_scope.working_draft_revision_id))
+              theme_scope.published_revision_id, theme_scope.working_draft_revision_id,
+              theme_scope.submitted_revision_id))
        )
      ORDER BY ref.source_kind, ref.source_scope_id, ref.source_location`,
     [siteId, assetId],
@@ -456,11 +460,14 @@ export async function countSiteCmsReferencesToPageWithDb(
          ref.source_revision_id IS NULL
          OR ref.source_kind = 3
          OR (ref.source_kind = 1 AND ref.source_revision_id IN (
-              page_scope.published_revision_id, page_scope.working_draft_revision_id))
+              page_scope.published_revision_id, page_scope.working_draft_revision_id,
+              page_scope.submitted_revision_id))
          OR (ref.source_kind = 2 AND ref.source_revision_id IN (
-              nav_scope.published_revision_id, nav_scope.working_draft_revision_id))
+              nav_scope.published_revision_id, nav_scope.working_draft_revision_id,
+              nav_scope.submitted_revision_id))
          OR (ref.source_kind = 4 AND ref.source_revision_id IN (
-              area_scope.published_revision_id, area_scope.working_draft_revision_id))
+              area_scope.published_revision_id, area_scope.working_draft_revision_id,
+              area_scope.submitted_revision_id))
        )
      GROUP BY ref.source_kind`,
     [siteId, pageScopeId],

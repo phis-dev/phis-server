@@ -7,7 +7,7 @@ import { phisAddonReadyOnSiteSql } from "../lib/constants/server-addons.ts";
 import { PhisPaymentError, requirePhisPaymentReference } from "../lib/payments/validation.ts";
 import type {
   PhisPaymentProfile, PhisPaymentReceipt, PhisPaymentScope, PhisStoredPayment, PhisStoredPaymentMethod,
-  PhisStoredPaymentOperation, PhisStoredPaymentRefund,
+  PhisNewPaymentOperation, PhisStoredPaymentOperation, PhisStoredPaymentRefund,
 } from "../lib/payments/types.ts";
 import { phisUuidParam } from "./uuid-param.mts";
 
@@ -16,6 +16,7 @@ type PaymentRow = {
   site_id: number; consumer_addon_id: string; provider_key: string; merchant_identity: string;
   profile_revision: number; currency_exponent: number; binding: PhisStoredPayment["binding"];
   method_features: PhisStoredPayment["features"]; record: PhisStoredPayment["record"]; generation: number; lease_token: string | null; lease_until: Date | null; notified_generation: number | null;
+  dispute: PhisStoredPayment["dispute"];
   document_subject: string | null; document_label: string | null;
 };
 /** `PhisPaymentFlag.ReconciliationRequired` of a payment row's record, in SQL. */
@@ -26,7 +27,7 @@ function paymentFromRow(row: PaymentRow): PhisStoredPayment {
     features: row.method_features, binding: row.binding, record: row.record,
     generation: Number(row.generation), leaseToken: row.lease_token, leaseUntil: row.lease_until,
     notifiedGeneration: row.notified_generation === null ? null : Number(row.notified_generation),
-    documentSubject: row.document_subject, documentLabel: row.document_label };
+    dispute: row.dispute, documentSubject: row.document_subject, documentLabel: row.document_label };
 }
 
 export async function readPhisPaymentProfile(db: Db, siteId: number, key: string, lock = false): Promise<PhisPaymentProfile | null> {
@@ -139,25 +140,46 @@ export async function readPhisPayment(db: Db, siteId: number, id: string, consum
   return rows[0] ? paymentFromRow(rows[0]) : null;
 }
 
-export async function findPhisPaymentForNotification(db: Db, siteId: number, profileKey: string, reference: string): Promise<PhisStoredPayment | null> {
+/** The payment a notification names; `several` where two answer to the reference (an id and another's binding). */
+export async function findPhisPaymentForNotification(db: Db, siteId: number, profileKey: string, reference: string): Promise<PhisStoredPayment | "several" | null> {
   const { rows } = await db.query<PaymentRow>(`SELECT * FROM phis.payments WHERE site_id = $1 AND profile_key = $2
     AND (id = $4::uuid OR binding->>'reference' = $3) LIMIT 2`, [siteId, profileKey, reference, phisUuidParam(reference)]);
-  return rows.length === 1 ? paymentFromRow(rows[0]!) : null;
+  return rows.length > 1 ? "several" : rows[0] ? paymentFromRow(rows[0]) : null;
 }
 
+/** Whether a creation under the profile is unresolved and has no binding yet, so a Provider's own reference cannot be matched. */
+export async function hasUnboundUnresolvedPhisPayment(db: Db, siteId: number, profileKey: string): Promise<boolean> {
+  const { rowCount } = await db.query(`SELECT 1 FROM phis.payments p WHERE p.site_id = $1 AND p.profile_key = $2 AND p.binding IS NULL
+    AND EXISTS (SELECT 1 FROM phis.payment_operations o WHERE o.payment_id = p.id AND o.record->>'action' IN ('create','charge')
+      AND o.record->>'state' IN ('reserved','pending','indeterminate')) LIMIT 1`, [siteId, profileKey]);
+  return (rowCount ?? 0) > 0;
+}
+
+const OPERATION_COLUMNS = "record, command, request, first_possible_submission_at, idempotency_key";
+type OperationRow = Pick<PhisStoredPaymentOperation, "record" | "command" | "request"> & { first_possible_submission_at: Date; idempotency_key: string };
+const operationFromRow = (row: OperationRow): PhisStoredPaymentOperation => ({ record: row.record, command: row.command, request: row.request,
+  submittedAt: row.first_possible_submission_at.toISOString(), idempotencyKey: row.idempotency_key });
+
 export async function readPhisPaymentOperation(db: Db, id: string, scope?: PhisPaymentScope): Promise<PhisStoredPaymentOperation | null> {
-  const { rows } = await db.query<PhisStoredPaymentOperation>(`SELECT record, command, request FROM phis.payment_operations
+  const { rows } = await db.query<OperationRow>(`SELECT ${OPERATION_COLUMNS} FROM phis.payment_operations
     WHERE id = $1::uuid AND ($2::smallint IS NULL OR site_id = $2) AND ($3::text IS NULL OR consumer_addon_id = $3)`,
     [phisUuidParam(id), scope?.siteId ?? null, scope?.consumerAddonId ?? null]);
-  return rows[0] ?? null;
+  return rows[0] ? operationFromRow(rows[0]) : null;
 }
+
+/** A refund's record carries the key its consumer asked for it with, read from its operation and never stored beside it. */
+const REFUND_COLUMNS = "r.record, r.operation_id, r.binding, o.idempotency_key";
+const REFUND_JOIN = "phis.payment_refunds r LEFT JOIN phis.payment_operations o ON o.id = r.operation_id";
+type RefundRow = { record: Omit<PhisStoredPaymentRefund["record"], "idempotencyKey">; operation_id: string | null; binding: PhisStoredPaymentRefund["binding"]; idempotency_key: string | null };
+const refundFromRow = (row: RefundRow): PhisStoredPaymentRefund =>
+  ({ record: { ...row.record, idempotencyKey: row.idempotency_key }, operationId: row.operation_id, binding: row.binding });
 
 /** A refund of a payment of the Site, of one consumer's payments where `consumerAddonId` is given; with the payment's consumer. */
 export async function readPhisPaymentRefund(db: Db, id: string, scope: { siteId: number; consumerAddonId: string | null }): Promise<(PhisStoredPaymentRefund & { consumerAddonId: string }) | null> {
-  const { rows } = await db.query<{ record: PhisStoredPaymentRefund["record"]; operation_id: string | null; binding: PhisStoredPaymentRefund["binding"]; consumer_addon_id: string }>(
-    `SELECT r.record, r.operation_id, r.binding, p.consumer_addon_id FROM phis.payment_refunds r JOIN phis.payments p ON p.id = r.payment_id
+  const { rows } = await db.query<RefundRow & { consumer_addon_id: string }>(
+    `SELECT ${REFUND_COLUMNS}, p.consumer_addon_id FROM ${REFUND_JOIN} JOIN phis.payments p ON p.id = r.payment_id
      WHERE r.id = $1::uuid AND p.site_id = $2 AND ($3::text IS NULL OR p.consumer_addon_id = $3)`, [phisUuidParam(id), scope.siteId, scope.consumerAddonId]);
-  return rows[0] ? { record: rows[0].record, operationId: rows[0].operation_id, binding: rows[0].binding, consumerAddonId: rows[0].consumer_addon_id } : null;
+  return rows[0] ? { ...refundFromRow(rows[0]), consumerAddonId: rows[0].consumer_addon_id } : null;
 }
 
 /**
@@ -182,19 +204,21 @@ export async function listPhisPayments(db: Db, input: {
 }
 
 export async function listPhisPaymentOperations(db: Db, paymentId: string): Promise<PhisStoredPaymentOperation[]> {
-  return (await db.query<PhisStoredPaymentOperation>("SELECT record, command, request FROM phis.payment_operations WHERE payment_id = $1 ORDER BY first_possible_submission_at, id", [paymentId])).rows;
+  return (await db.query<OperationRow>(`SELECT ${OPERATION_COLUMNS} FROM phis.payment_operations WHERE payment_id = $1 ORDER BY first_possible_submission_at, id`, [paymentId]))
+    .rows.map(operationFromRow);
 }
+/** Oldest first; a payment has at most `PHIS_PAYMENT_MAX_REFUNDS`. */
 export async function listPhisPaymentRefunds(db: Db, paymentId: string): Promise<PhisStoredPaymentRefund[]> {
-  return (await db.query<{ record: PhisStoredPaymentRefund["record"]; operation_id: string | null; binding: PhisStoredPaymentRefund["binding"] }>(
-    "SELECT record, operation_id, binding FROM phis.payment_refunds WHERE payment_id = $1 ORDER BY id", [paymentId])).rows
-    .map(row => ({ record: row.record, operationId: row.operation_id, binding: row.binding }));
+  return (await db.query<RefundRow>(`SELECT ${REFUND_COLUMNS} FROM ${REFUND_JOIN} WHERE r.payment_id = $1 ORDER BY r.created_at, r.id`, [paymentId]))
+    .rows.map(refundFromRow);
 }
 
 export async function findPhisPaymentIdempotency(db: Db, scope: PhisPaymentScope, action: string, key: string): Promise<PhisStoredPaymentOperation | null> {
   // Also serializes a first create before there is any payment row to lock.
   await db.query("SELECT pg_advisory_xact_lock(hashtextextended($1, 0))", [JSON.stringify(["payment-operation", scope.siteId, scope.consumerAddonId, action, key])]);
-  return (await db.query<PhisStoredPaymentOperation>(`SELECT record, command, request FROM phis.payment_operations
-    WHERE site_id = $1 AND consumer_addon_id = $2 AND action = $3 AND idempotency_key = $4`, [scope.siteId, scope.consumerAddonId, action, key])).rows[0] ?? null;
+  const { rows } = await db.query<OperationRow>(`SELECT ${OPERATION_COLUMNS} FROM phis.payment_operations
+    WHERE site_id = $1 AND consumer_addon_id = $2 AND action = $3 AND idempotency_key = $4`, [scope.siteId, scope.consumerAddonId, action, key]);
+  return rows[0] ? operationFromRow(rows[0]) : null;
 }
 
 export async function insertPhisPayment(db: Db, payment: PhisStoredPayment) {
@@ -220,7 +244,7 @@ export async function insertPhisPayment(db: Db, payment: PhisStoredPayment) {
       payment.documentSubject, payment.documentLabel]);
 }
 
-export async function insertPhisPaymentOperation(db: Db, scope: PhisPaymentScope, key: string, operation: PhisStoredPaymentOperation) {
+export async function insertPhisPaymentOperation(db: Db, scope: PhisPaymentScope, key: string, operation: PhisNewPaymentOperation) {
   await db.query(`INSERT INTO phis.payment_operations (id, payment_id, site_id, consumer_addon_id, action, idempotency_key, request, command, record)
     VALUES ($1, $2, $3, $4, $5, $6, $7::jsonb, $8::jsonb, $9::jsonb)`,
     [operation.record.id, operation.record.paymentId, scope.siteId, scope.consumerAddonId, operation.record.action, key,
@@ -230,11 +254,12 @@ export async function writePhisPaymentOperation(db: Db, operation: PhisStoredPay
   await db.query("UPDATE phis.payment_operations SET record = $2::jsonb WHERE id = $1", [operation.record.id, JSON.stringify(operation.record)]);
 }
 export async function writePhisPaymentRefund(db: Db, refund: PhisStoredPaymentRefund) {
+  const { idempotencyKey: _fromOperation, ...record } = refund.record;
   await db.query(`INSERT INTO phis.payment_refunds (id, payment_id, operation_id, remote_reference, binding, record)
     VALUES ($1, $2, $3, $4, $5::jsonb, $6::jsonb) ON CONFLICT (id) DO UPDATE SET
       remote_reference = EXCLUDED.remote_reference, binding = EXCLUDED.binding, record = EXCLUDED.record`,
     [refund.record.id, refund.record.paymentId, refund.operationId, refund.binding?.reference ?? null,
-      JSON.stringify(refund.binding), JSON.stringify(refund.record)]);
+      JSON.stringify(refund.binding), JSON.stringify(record)]);
 }
 
 /** Called under the payment lock. A lease protects ordering; it never authorizes an external replay. */
@@ -272,9 +297,9 @@ export async function settlePhisPaymentNotification(db: Db, paymentId: string, c
  */
 export async function writePhisPayment(db: Db, payment: PhisStoredPayment, event: { operationId: string | null; refundId: string | null } | null,
   options: { keepLease?: boolean } = {}) {
-  await db.query(`UPDATE phis.payments SET record = $2::jsonb, binding = $3::jsonb, updated_at = NOW()
+  await db.query(`UPDATE phis.payments SET record = $2::jsonb, binding = $3::jsonb, dispute = $4, updated_at = NOW()
       ${options.keepLease ? "" : ", lease_token = NULL, lease_until = NULL"} WHERE id = $1`,
-    [payment.record.id, JSON.stringify(payment.record), JSON.stringify(payment.binding)]);
+    [payment.record.id, JSON.stringify(payment.record), JSON.stringify(payment.binding), payment.dispute]);
   if (event) {
     const facts = JSON.stringify({ paymentId: payment.record.id, reference: payment.record.reference,
       version: payment.record.version, operationId: event.operationId, refundId: event.refundId });

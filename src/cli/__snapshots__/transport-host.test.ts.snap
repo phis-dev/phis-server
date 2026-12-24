@@ -1,0 +1,140 @@
+// Vitest Snapshot v1, https://vitest.dev/guide/snapshot.html
+
+exports[`the transport host files > writes the apache file 1`] = `
+"# The transport host of this PhiS installation: Site hosts reach Core here, each with its Site's key.
+# Written by phis transport apache. Written whole each time: change the flags, not the file.
+# Modules: a2enmod proxy proxy_http headers alias ssl
+# Apache has no request limit of its own here: Core's apply, and --allow is recommended.
+
+<VirtualHost *:80>
+  ServerName core.example.net
+
+  # certbot's webroot challenge (\`phis transport tls\`), answered here rather than by phis.
+  Alias /.well-known/acme-challenge/ /var/www/phis-acme/.well-known/acme-challenge/
+  <Directory /var/www/phis-acme/.well-known/acme-challenge/>
+    Require all granted
+  </Directory>
+
+  # Everything but the challenge goes to HTTPS.
+  RedirectMatch permanent "^/(?!\\.well-known/acme-challenge/)(.*)$" "https://core.example.net/$1"
+</VirtualHost>
+
+<VirtualHost *:443>
+  ServerName core.example.net
+
+  SSLEngine on
+  SSLCertificateFile /etc/letsencrypt/live/core.example.net/fullchain.pem
+  SSLCertificateKeyFile /etc/letsencrypt/live/core.example.net/privkey.pem
+
+  ProxyRequests Off
+  ProxyPreserveHost On
+  # X-Forwarded-* stay as the Site sent them; Core believes them once the key is confirmed.
+  ProxyAddHeaders Off
+  LimitRequestBody 2147483647
+  # mod_proxy_http drops every header a client names in \`Connection:\`, after RequestHeader has set it: without
+  # this line a client could take the transport header off again. Nothing here upgrades a connection.
+  RequestHeader unset Connection
+  # The sender Core counts by; written over whatever arrived.
+  RequestHeader set x-phis-transport-address "%{REMOTE_ADDR}s"
+  RequestHeader unset X-Real-IP
+
+  <Location "/">
+    Require ip 203.0.113.10 2001:db8::/64
+  </Location>
+
+  RedirectMatch 404 "^/(?!api/(v1|site)/)"
+  RedirectMatch 404 "^/api/v1/operator(/|$)"
+  ProxyPassMatch "^/api/v1/operator(/|$)" !
+  ProxyPassMatch "^/api/(v1|site)/(.*)$" "http://127.0.0.1:5301/api/$1/$2" connectiontimeout=5 timeout=300
+</VirtualHost>
+"
+`;
+
+exports[`the transport host files > writes the caddy file 1`] = `
+"# The transport host of this PhiS installation: Site hosts reach Core here, each with its Site's key.
+# Written by phis transport caddy. Written whole each time: change the flags, not the file.
+# Caddy has no request limit built in: Core's apply, and --allow is recommended.
+core.example.net {
+	request_body {
+		max_size 2GB
+	}
+	@phis_denied not remote_ip 203.0.113.10 2001:db8::/64
+	@phis_operator path /api/v1/operator /api/v1/operator/*
+	@phis_api path /api/v1/* /api/site/*
+	route {
+		respond @phis_denied 403
+		respond @phis_operator 404
+		reverse_proxy @phis_api 127.0.0.1:5301 {
+			# The sender Core counts by; written over whatever arrived.
+			header_up x-phis-transport-address {remote_host}
+			header_up X-Forwarded-For {header.X-Forwarded-For}
+			header_up X-Forwarded-Host {header.X-Forwarded-Host}
+			header_up X-Forwarded-Proto {header.X-Forwarded-Proto}
+			header_up -X-Real-IP
+			transport http {
+				response_header_timeout 300s
+				keepalive 4s
+			}
+		}
+		respond 404
+	}
+}
+"
+`;
+
+exports[`the transport host files > writes the nginx file 1`] = `
+"# The transport host of this PhiS installation: Site hosts reach Core here, each with its Site's key.
+# Written by phis transport nginx. Written whole each time: change the flags, not the file.
+limit_req_zone $binary_remote_addr zone=phis_transport:10m rate=200r/s;
+
+server {
+  listen 80;
+  listen [::]:80;
+  server_name core.example.net;
+
+  location /.well-known/acme-challenge/ {
+    root /var/www/phis-acme;
+  }
+  location / {
+    return 301 https://$host$request_uri;
+  }
+}
+
+server {
+  listen 443 ssl;
+  listen [::]:443 ssl;
+  server_name core.example.net;
+  ssl_certificate     /etc/letsencrypt/live/core.example.net/fullchain.pem;
+  ssl_certificate_key /etc/letsencrypt/live/core.example.net/privkey.pem;
+  client_max_body_size 2g;
+  # Only these addresses.
+  allow 203.0.113.10;
+  allow 2001:db8::/64;
+  deny all;
+
+  location ^~ /api/v1/operator/ {
+    return 404;
+  }
+  location ~ ^/api/(v1|site)/ {
+    limit_req zone=phis_transport burst=400 nodelay;
+    limit_req_status 429;
+    proxy_pass http://127.0.0.1:5301;
+    proxy_http_version 1.1;
+    proxy_set_header Connection "";
+    proxy_set_header Host $http_host;
+    # The sender Core counts by; written over whatever arrived.
+    proxy_set_header x-phis-transport-address $remote_addr;
+    # The Site names its visitor itself, one entry; Core believes it once the key is confirmed.
+    proxy_set_header X-Forwarded-For $http_x_forwarded_for;
+    proxy_set_header X-Forwarded-Host $http_x_forwarded_host;
+    proxy_set_header X-Forwarded-Proto $http_x_forwarded_proto;
+    proxy_set_header X-Real-IP "";
+    proxy_request_buffering off;
+    proxy_read_timeout 300s;
+  }
+  location / {
+    return 404;
+  }
+}
+"
+`;

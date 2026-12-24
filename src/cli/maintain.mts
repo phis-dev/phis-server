@@ -9,6 +9,7 @@ import { readPhisAddonStorageUsage } from "../db/server-addon-storage-usage.mts"
 import {
   closePhisSupportTicketsPastRequesterWindow,
   collectOrphanedPhisAddonAssets,
+  forgetFinishedPhisGroupInvitations,
   forgetExpiredPhisUsersAccessLog,
   pruneExpiredPhisAccessRecords,
   forgetSettledPhisHookDeliveries,
@@ -204,6 +205,11 @@ export const PHI_MAINTENANCE_TASKS: readonly PhiMaintenanceTask[] = Object.freez
     id: "addresses",
     summary: "Delete removed addresses and guests' addresses older than 30 days that no retained document and no share names.",
     run: (pool, { dryRun }) => prunePhisSiteAddresses(pool, { dryRun }),
+  },
+  {
+    id: "group-invitations",
+    summary: "Delete accepted, declined, revoked and expired group invitations 30 days after they ended.",
+    run: (pool, { dryRun }) => forgetFinishedPhisGroupInvitations(pool, { dryRun }),
   },
   {
     id: "secret-instances",

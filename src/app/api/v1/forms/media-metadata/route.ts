@@ -9,6 +9,7 @@ import {
 } from "@/lib/media-asset-update";
 import { requireMediaAssetContext } from "@/lib/guards/site-media-api";
 import { normalizeNullableString, readJsonObjectBody } from "@/lib/helpers/request";
+import { guardPhiTransportKey } from "@/lib/api-v1-guard";
 
 const MEDIA_ASSET_FLAG_VALUES = new Set<number>(Object.values(PhiMediaAssetFlags));
 
@@ -34,6 +35,8 @@ function normalizeFlags(value: unknown) {
 }
 
 export async function POST(request: NextRequest) {
+  const unkeyed = await guardPhiTransportKey(request);
+  if (unkeyed) return unkeyed;
   // The Asset is named in the body and the authority is read against it, so the body comes first.
   const body = await readJsonObjectBody(request);
   const assetId = Number(body?.assetId);

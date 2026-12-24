@@ -45,6 +45,7 @@ import {
   readTextOrNumber as readValue,
 } from "@/lib/helpers/request";
 import { logRuntimeEvent } from "@/lib/log";
+import { guardPhiTransportKey } from "@/lib/api-v1-guard";
 
 export const dynamic = "force-dynamic";
 
@@ -81,12 +82,13 @@ async function readAbilities(context: SiteGroupApiContext, group: { id: number; 
 
 /**
  * One group with its members, `?groupId=`: `{ group: { id, key, name, kind, flags, manages, retired, can }, members,
- * total }`, `can` as `siteGroupAbilities` (`members`, `invite`, `rename`, `retire`, `reactivate`, `flags`, `nest`);
+ * total }`, `can` as `siteGroupAbilities` (`members`, `invite`, `add`, `rename`, `retire`, `reactivate`, `flags`, `nest`);
  * one member row per membership row with `via` (the member group a nested row came through, else null) and
  * `editable` (written here, and the group's members are the Site's to write). Administration reads every row; a
  * colleague the direct rows, and only of a group they are in directly. Without `groupId`, the groups:
  * `?scope=mine` those the actor is in directly, `?scope=site` (Maintainer, Admin) all of them: `{ rows, total }`,
- * `memberCount` counting people.
+ * `memberCount` counting people, `manages` whether the actor administers the members and `adds` whether
+ * they may add somebody new directly.
  */
 export async function GET(request: NextRequest) {
   const groupId = parseStrictPositiveInt(request.nextUrl.searchParams.get("groupId"));
@@ -228,6 +230,10 @@ export async function GET(request: NextRequest) {
       // only where the Site writes them at all (`administeredHere`).
       manages: administeredHere.has(group.id) && ((group.kind === PhiSiteGroupKind.Team ? admin : siteWide) ||
         (membershipFlags & PhiGroupMembershipFlags.Manager) === PhiGroupMembershipFlags.Manager),
+      // Whether the actor may add somebody new directly (`can.add`); a Company's or Project's Manager invites.
+      adds: administeredHere.has(group.id) && group.retiredAt == null && (group.kind === PhiSiteGroupKind.Team
+        ? admin || (membershipFlags & PhiGroupMembershipFlags.Manager) === PhiGroupMembershipFlags.Manager
+        : siteWide),
       memberCount: group.memberCount,
       showMemberCompany: (group.flags & PhiSiteGroupFlags.ShowMemberCompany) !== 0,
       // What this group may do with conversations. Availability of the kind is the Site's, declared by
@@ -303,6 +309,8 @@ function applyGroupFlag(flags: number, name: keyof typeof PATCHABLE_GROUP_FLAGS,
 const GROUP_NAME_MAX = 255;
 
 export async function PATCH(request: NextRequest) {
+  const unkeyed = await guardPhiTransportKey(request);
+  if (unkeyed) return unkeyed;
   const groupId = parseStrictPositiveInt(request.nextUrl.searchParams.get("groupId"));
   const body = await request.json().catch(() => null) as Record<string, unknown> | null;
   const flagNames = (Object.keys(PATCHABLE_GROUP_FLAGS) as (keyof typeof PATCHABLE_GROUP_FLAGS)[])
@@ -402,11 +410,15 @@ export async function PATCH(request: NextRequest) {
 /**
  * Sets one person's level in a group. Who may write which level is the group's kind's question
  * (`decideSiteGroupMembershipWrite`): a Team's members are the Admin's and its Manager's, who admits Staff
- * accounts only, and nobody adds or changes themselves in a Team. An Add-on's declared group, and its runtime
+ * accounts only, and nobody adds or changes themselves in a Team. In a Company or Project only Maintainer and
+ * Admin add somebody who is not directly in it yet; its Manager or a delegate gets `403 invite_only` and
+ * invites. An Add-on's declared group, and its runtime
  * group where the manifest says `groupWriter.members: "site"`, take members here too -- also from whoever
  * meets its `groupWriter.requires` --; any other group of an Add-on answers `409 membership_refused`.
  */
 export async function PUT(request: NextRequest) {
+  const unkeyed = await guardPhiTransportKey(request);
+  if (unkeyed) return unkeyed;
   const body = await request.json().catch(() => null) as {
     groupId?: unknown; userId?: unknown; membershipFlags?: unknown;
   } | null;
@@ -448,8 +460,13 @@ export async function PUT(request: NextRequest) {
   }
 }
 
-/** Removes one person from a group; a Team's member may also leave it themselves (its Manager too). */
+/**
+ * Removes one person from a group; a member of a group of any kind may also leave it themselves (a Team's
+ * Manager too, a Company's or Project's Manager not: `403 manager_level_forbidden`).
+ */
 export async function DELETE(request: NextRequest) {
+  const unkeyed = await guardPhiTransportKey(request);
+  if (unkeyed) return unkeyed;
   const groupId = parseStrictPositiveInt(request.nextUrl.searchParams.get("groupId"));
   const userId = parseStrictPositiveInt(request.nextUrl.searchParams.get("userId"));
   if (!groupId || !userId) {

@@ -61,6 +61,12 @@ export const PhisCdnFileFlags = {
    * `Private` import or put; never together with `Linked`, and never changed after the row is written.
    */
   Private: 1 << 3,
+  /**
+   * Somebody asked for the bytes to go (`--delete`, the CDN page's delete, or the Add-on's `withdraw`).
+   * Set before the storage is asked, so a withdrawn file that carries it and not `Deleted` is an unfinished
+   * removal, and one without it was withdrawn to be kept: an Add-on may finish the first and never the second.
+   */
+  RemovalAsked: 1 << 4,
 } as const;
 
 /** The state bits, bits 0-7; what lies above them is the platform. */

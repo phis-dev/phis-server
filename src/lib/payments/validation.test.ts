@@ -135,6 +135,13 @@ describe("Payment authority inputs", () => {
     expect(() => validatePhisPaymentPricing({ ...policy, discounts: [{ reference: "d1", label: "Deal", minor: "4000" }] }, { currency: "CHF", minor: "1" })).toThrow();
     expect(() => validatePhisPaymentPricing({ ...policy, lineItems: [{ ...line, taxCategory: "luxury" }] }, { currency: "CHF", minor: "3250" })).toThrow();
     expect(() => validatePhisPaymentPricing({ ...policy, lineItems: [{ ...line, quantity: 1.5 }] }, { currency: "CHF", minor: "1750" })).toThrow();
+    // A discount may name the lines and the shipping it reduces, each once, and no more than they cost.
+    const scoped = { ...policy, discounts: [{ reference: "d1", label: "Deal", minor: "250", lines: ["sku-1", "shipping"] }] };
+    expect(validatePhisPaymentPricing(scoped, { currency: "CHF", minor: "3250" })).toEqual(scoped);
+    for (const lines of [[], ["sku-2"], ["sku-1", "sku-1"], "sku-1"]) {
+      expect(() => validatePhisPaymentPricing({ ...policy, discounts: [{ reference: "d1", label: "Deal", minor: "250", lines }] }, { currency: "CHF", minor: "3250" })).toThrow();
+    }
+    expect(() => validatePhisPaymentPricing({ ...policy, discounts: [{ reference: "d1", label: "Deal", minor: "600", lines: ["shipping"] }] }, { currency: "CHF", minor: "2900" })).toThrow();
     const customer = { country: "CH", postalCode: "8000", region: null, addressSource: "billing", taxIds: [], name: "Ada Muster", line1: "Bahnhofstrasse 1", line2: null, city: "Zürich" };
     expect(validatePhisPaymentPricing({ ...policy, customer }, { currency: "CHF", minor: "3250" })).toEqual({ ...policy, customer });
     expect(() => validatePhisPaymentPricing({ ...policy, customer: { ...customer, country: "ch" } }, { currency: "CHF", minor: "3250" })).toThrow();

@@ -9,6 +9,7 @@ import {
 import { PhiGroupMembershipFlags } from "@/lib/constants/site-groups";
 import { requireSiteGroupMemberApiContext } from "@/lib/guards/site-group-api";
 import { parseStrictPositiveInt } from "@/lib/helpers/request";
+import { guardPhiTransportKey } from "@/lib/api-v1-guard";
 
 /*
  * Reading one group's members.
@@ -21,6 +22,8 @@ export async function GET(
   request: NextRequest,
   context: { params: Promise<{ groupId: string }> },
 ) {
+  const unkeyed = await guardPhiTransportKey(request);
+  if (unkeyed) return unkeyed;
   const { groupId: rawGroupId } = await context.params;
   const groupId = parseStrictPositiveInt(rawGroupId);
   if (groupId === null) {

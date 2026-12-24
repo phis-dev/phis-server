@@ -5,6 +5,7 @@ import { getMediaAssetBySiteAndId } from "@/db/media";
 import { ensureFontAssetSubset } from "@/lib/font-subsets";
 import { canDeliverMediaAsset, mediaDeliveryCacheControl, mediaDeliveryNotModified, mediaDeliverySafetyHeaders } from "@/lib/media-delivery";
 import { PhisMediaStorageRefusedError } from "@/lib/media-storage-route";
+import { guardPhiTransportRequest } from "@/lib/api-v1-guard";
 import { resolveSiteFromHeaders } from "@/lib/site-context";
 import { normalizeNonNegativeInteger, parseStrictPositiveInt } from "@/lib/helpers/request";
 
@@ -17,6 +18,9 @@ import { normalizeNonNegativeInteger, parseStrictPositiveInt } from "@/lib/helpe
  * only shorter.
  */
 async function deliver(request: NextRequest, rawId: string, rawSubsetKey: string) {
+  // Delivery asks no key of its own; over the transport host it takes the Site's like everything else.
+  const unkeyed = await guardPhiTransportRequest(request);
+  if (unkeyed) return unkeyed;
   const site = await resolveSiteFromHeaders(request.headers);
   const id = parseStrictPositiveInt(rawId) ?? 0;
   const subsetKey = normalizeNonNegativeInteger(rawSubsetKey);

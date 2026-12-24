@@ -23,6 +23,7 @@ import {
   readTextOrNumber as readValue,
 } from "@/lib/helpers/request";
 import { logRuntimeEvent } from "@/lib/log";
+import { guardPhiTransportKey } from "@/lib/api-v1-guard";
 
 export const dynamic = "force-dynamic";
 
@@ -73,6 +74,8 @@ function projectEdge(view: PhiGroupEdgeView, editable: boolean) {
  * Manager, and whoever an Add-on's group is delegated to.
  */
 export async function GET(request: NextRequest) {
+  const unkeyed = await guardPhiTransportKey(request);
+  if (unkeyed) return unkeyed;
   const groupId = parseStrictPositiveInt(request.nextUrl.searchParams.get("groupId"));
   if (!groupId) return NextResponse.json({ error: "invalid_group" }, { status: 400 });
   const guarded = await requireSiteGroupManagerApiContext(request, groupId);
@@ -103,6 +106,8 @@ function nestingRefusal(error: PhiGroupNestingError) {
  * with 10 000 member groups).
  */
 export async function PUT(request: NextRequest) {
+  const unkeyed = await guardPhiTransportKey(request);
+  if (unkeyed) return unkeyed;
   const body = await request.json().catch(() => null) as {
     groupId?: unknown; memberGroupId?: unknown; level?: unknown;
   } | null;
@@ -162,6 +167,8 @@ export async function PUT(request: NextRequest) {
  * between its own groups is that Add-on's (`removed: false`). Maintainer and Admin.
  */
 export async function DELETE(request: NextRequest) {
+  const unkeyed = await guardPhiTransportKey(request);
+  if (unkeyed) return unkeyed;
   const groupId = parseStrictPositiveInt(request.nextUrl.searchParams.get("groupId"));
   const memberGroupId = parseStrictPositiveInt(request.nextUrl.searchParams.get("memberGroupId"));
   if (!groupId || !memberGroupId) return NextResponse.json({ error: "invalid_nesting" }, { status: 400 });

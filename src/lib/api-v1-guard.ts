@@ -1,16 +1,30 @@
 import "server-only";
 
 import { createHash, timingSafeEqual } from "node:crypto";
+import { isIP } from "node:net";
 
 import { NextResponse } from "next/server";
+import {
+  PHIS_MEMBER_TOKEN_HEADER,
+  PHIS_RELAY_TOKEN_HEADER,
+  PHIS_TRANSPORT_ADDRESS_HEADER,
+} from "@phis/contracts/http";
 
 import { getPhisConfigSync } from "@/lib/config";
-import { SESSION_COOKIE_NAME, sha256Hex } from "@/lib/auth";
+import { parseSessionCookieValue, SESSION_COOKIE_NAME, sha256Hex, verifySecretHash } from "@/lib/auth";
 import { readPhiClientIp } from "@/lib/helpers/request";
 import { checkRateLimit, getClientIp } from "@/lib/rate-limit";
+import { readAccessBurstAddressKey } from "@/lib/access-records/normalize";
 import { PHIS_FORM_RELAY_HEADER, PHIS_SITE_KEY_HEADER, PHIS_TOKEN_HEADER } from "@/lib/constants/http-headers";
+import { PHIS_PUBLIC_PROXY_HEADER, PHIS_TRANSPORT_DOOR_HEADER } from "@/lib/proxy-cleared-headers";
+import { isPhiTransportDoorMark } from "@/lib/transport-door";
+import { findPhisLiveSessionSecretHashWithDb } from "@/db/site-session-secret.mts";
 import { findPhisSiteCredentialWithDb, notePhisSiteCredentialUseWithDb } from "@/db/site-credentials.mts";
 import { getPool } from "@/lib/db";
+import { logRuntimeEvent } from "@/lib/log";
+import { notePhiLogVia, openPhiLogRequest } from "@/lib/log-via";
+import { resolvePhiMemberTokenRoute } from "@/lib/member-token/routes";
+import { PHI_TRANSPORT_ACTS_PER_MINUTE_DEFAULT } from "@/lib/config-core";
 import { normalizePhiSiteKey } from "@/lib/helpers/normalize";
 
 const AUTH_HEADER = "authorization";
@@ -136,6 +150,180 @@ type GuardOptions = {
  */
 export type ApiV1TokenMode = "operator" | "site" | "public" | null;
 
+/*
+ * The transport host (`phis transport nginx|apache|caddy`): the web server name other Site hosts reach this
+ * Core by. It forwards to the transport port, whose listener marks each request (`transport-listener.ts`);
+ * what came in that way is answered for a confirmed Site key alone -- the operator's token, the public read
+ * token and no token are all refused. On every other port `x-phis-transport-address` means nothing.
+ */
+export function isPhiTransportRequest(request: Request) {
+  return request.headers.has(PHIS_TRANSPORT_DOOR_HEADER);
+}
+
+/**
+ * What a door refuses before anybody is asked who they are: a door mark that is not this process's own, and
+ * a request on the transport port whose web server named no sender.
+ */
+function refusePhiDoor(request: Request) {
+  if (!isPhiTransportRequest(request)) return null;
+  return isPhiTransportDoorMark(request.headers.get(PHIS_TRANSPORT_DOOR_HEADER)) && readKeyPeerAddress(request)
+    ? null
+    : forbidden();
+}
+
+export const PHIS_SITE_KEY_PUBLIC_NAME_REFUSAL =
+  "A Site key is not accepted through Core's public name. A Site on another host reaches Core through the " +
+  "transport host (`phis transport`), a Site on this host connects to Core locally.";
+
+/*
+ * Behind `phis proxy`, the package's web server files and the mirror doors of an API host. Decided by what the
+ * request presents, never by looking a key up: a valid key, a revoked one and a made-up one are answered
+ * alike, so the public name does not tell whether a leaked key still works. The operator's and the public
+ * read token are the only ones it takes.
+ *
+ * `readsTokens`: the route reads its token from either header, so any other token is meant as a Site key.
+ * The doors that read none -- Media delivery, hooks, an operator's session routes -- take `x-phis-token` and
+ * the relay header for one, and leave an `Authorization` of the caller's own (a payment provider's) alone.
+ */
+function refusePhiSiteKeyThroughPublicName(request: Request, readsTokens = false) {
+  if (!request.headers.has(PHIS_PUBLIC_PROXY_HEADER)) return null;
+  const token = readProvidedToken(request);
+  const claimsSiteKey = request.headers.has(PHIS_RELAY_TOKEN_HEADER) || (
+    token !== "" &&
+    (readsTokens || request.headers.has(PHIS_TOKEN_HEADER)) &&
+    !isOperatorOrPublicToken(token)
+  );
+  return claimsSiteKey
+    ? NextResponse.json({ error: PHIS_SITE_KEY_PUBLIC_NAME_REFUSAL }, { status: 403 })
+    : null;
+}
+
+function isOperatorOrPublicToken(token: string) {
+  const provided = createHash("sha256").update(token, "utf8").digest();
+  return sameSecret(provided, getOperatorToken()) || sameSecret(provided, getPublicToken());
+}
+
+/** Where a key is counted: the transport host's peer there, the visitor the Site named elsewhere. */
+function readKeyPeerAddress(request: Request) {
+  if (!isPhiTransportRequest(request)) return readPhiClientIp(request);
+  const address = request.headers.get(PHIS_TRANSPORT_ADDRESS_HEADER)?.trim().toLowerCase() ?? "";
+  return isIP(address) ? address : null;
+}
+
+const TRANSPORT_ADDRESSES_MAX = 1_024;
+const transportAddressesSeen = new Set<string>();
+
+/** Says once per process that a Site key is used from an address this process has not seen it from. */
+function noteTransportKeyAddress(request: Request, credentialId: string, siteKey: string) {
+  if (!isPhiTransportRequest(request)) return;
+  const address = readKeyPeerAddress(request);
+  const seen = `${credentialId}\n${address ?? ""}`;
+  if (transportAddressesSeen.has(seen)) return;
+  if (transportAddressesSeen.size >= TRANSPORT_ADDRESSES_MAX) transportAddressesSeen.clear();
+  transportAddressesSeen.add(seen);
+  logRuntimeEvent("warn", "site.credential.new_address", {
+    message: "A Site key was used over the transport host from a new address.",
+    siteKey: siteKey || null,
+    meta: { credentialId, address },
+  });
+}
+
+const forbidden = () => NextResponse.json({ error: "Forbidden." }, { status: 403 });
+
+/**
+ * For the routes that ask no token of their own -- the readiness probe, Media delivery, operator-session
+ * Add-on routes: none of them reads a member's token, so none opens to one, and over the transport host
+ * they answer only beside the Site's own key. Null where the request may go on.
+ */
+export async function guardPhiTransportRequest(request: Request) {
+  return refusePhiMemberTokenHeader(request) ?? guardPhiTransportKey(request);
+}
+
+/**
+ * The key part of the rule alone, for a route that does work -- reads a body, looks a resource up -- before
+ * the guard that decides who is asking: without it such a route would answer 400 or 404 over the transport
+ * host to a caller with no key.
+ */
+export async function guardPhiTransportKey(request: Request) {
+  const refused = refusePhiDoor(request) ?? refusePhiSiteKeyThroughPublicName(request);
+  if (refused) return refused;
+  if (!isPhiTransportRequest(request)) return null;
+  return (await readApiV1TokenMode(request)) === "site" ? null : forbidden();
+}
+
+/**
+ * An Add-on hook: no token and no person, and over the transport host a Site that forwards it -- its key as
+ * `x-phis-relay-token`, which says who relays and nothing about who asks, or as `x-phis-token`. The only
+ * routes that take the relay header.
+ */
+export async function guardPhiTransportHook(request: Request) {
+  const refused = refusePhiMemberTokenHeader(request)
+    ?? refusePhiDoor(request)
+    ?? refusePhiSiteKeyThroughPublicName(request);
+  if (refused) return refused;
+  if (!isPhiTransportRequest(request) || (await readApiV1TokenMode(request)) === "site") return null;
+  const relay = request.headers.get(PHIS_RELAY_TOKEN_HEADER)?.trim();
+  if (relay) {
+    const siteKey = normalizePhiSiteKey(request.headers.get(PHIS_SITE_KEY_HEADER));
+    const credentialId = await confirmSiteKey(
+      siteKey,
+      createHash("sha256").update(relay, "utf8").digest(),
+      readKeyPeerAddress(request),
+    );
+    if (credentialId) {
+      noteTransportKeyAddress(request, credentialId, siteKey);
+      return null;
+    }
+  }
+  return forbidden();
+}
+
+function refusePhiMemberTokenHeader(request: Request) {
+  return request.headers.has(PHIS_MEMBER_TOKEN_HEADER)
+    ? NextResponse.json({ error: "No member token opens this route.", code: "member_token_route" }, { status: 403 })
+    : null;
+}
+
+/*
+ * What is counted over the transport host: acts nobody is signed in for -- signing in, registering, password
+ * mails, forms -- a mail sent with the Site's sender, and the read of registrants' names and addresses. A key
+ * alone, stolen, would otherwise do them without a limit. One budget per Site key and sender address (an IPv6
+ * one by its /64, which one host has to itself), so each of a Site's hosts has its own. A live session of the named Site is not counted; a made-up cookie is.
+ */
+const TRANSPORT_COUNTED_ROUTES: readonly { path: RegExp; methods: ReadonlySet<string> }[] = [
+  { path: /^\/api\/v1\/(auth|forms)\//u, methods: WRITE_METHODS },
+  { path: /^\/api\/v1\/email\/send$/u, methods: new Set(["POST"]) },
+  // HEAD is answered by the GET handler.
+  { path: /^\/api\/v1\/admin\/customers\/registration-profile$/u, methods: new Set(["GET", "HEAD"]) },
+];
+
+async function holdsSiteSession(request: Request) {
+  const parsed = parseSessionCookieValue(readCookieValue(request, SESSION_COOKIE_NAME));
+  if (!parsed) return false;
+  const secretHash = await findPhisLiveSessionSecretHashWithDb(getPool(), {
+    sessionId: parsed.sessionId,
+    siteKey: normalizePhiSiteKey(request.headers.get(PHIS_SITE_KEY_HEADER)),
+  });
+  return secretHash !== null && verifySecretHash(parsed.sessionSecret, secretHash);
+}
+
+async function refuseTooManyTransportActs(request: Request, path: string) {
+  if (
+    !TRANSPORT_COUNTED_ROUTES.some((route) => route.methods.has(request.method) && route.path.test(path)) ||
+    getPhisConfigSync().api?.disableRateLimit === true ||
+    (await holdsSiteSession(request))
+  ) {
+    return null;
+  }
+  const retryAfter = await checkRateLimit(
+    `transport-act:${sha256Hex(readProvidedToken(request))}:${readAccessBurstAddressKey(readKeyPeerAddress(request) ?? "")}`,
+    getPhisConfigSync().api?.transportActsPerMinute ?? PHI_TRANSPORT_ACTS_PER_MINUTE_DEFAULT,
+  );
+  return retryAfter === null
+    ? null
+    : NextResponse.json({ error: "Too many requests." }, { status: 429, headers: { "Retry-After": String(retryAfter) } });
+}
+
 function getPublicToken() {
   return getPhisConfigSync().api?.publicToken?.trim() ?? "";
 }
@@ -188,6 +376,7 @@ export function resetApiV1SiteKeyCacheForTest() {
   siteKeyUseNoted.clear();
   siteKeyMisses.clear();
   siteKeyMissesByAddress.clear();
+  transportAddressesSeen.clear();
 }
 
 function noteSiteKeyMiss(missKey: string, address: string | null, now: number) {
@@ -242,7 +431,9 @@ async function resolveTokenMode(request: Request): Promise<ApiV1TokenMode> {
     return "public";
   }
   const siteKey = normalizePhiSiteKey(request.headers.get(PHIS_SITE_KEY_HEADER));
-  if (await confirmSiteKey(siteKey, provided, readPhiClientIp(request))) {
+  const credentialId = await confirmSiteKey(siteKey, provided, readKeyPeerAddress(request));
+  if (credentialId) {
+    noteTransportKeyAddress(request, credentialId, siteKey);
     return "site";
   }
   return null;
@@ -268,8 +459,33 @@ export function readApiV1TokenMode(request: Request): Promise<ApiV1TokenMode> {
   return mode;
 }
 
+/** What a proxy or a Site's relay writes about a request that somebody else sent it. */
+const FORWARDING_HEADERS = ["forwarded", "x-forwarded-for", "x-forwarded-host", "x-real-ip"] as const;
+
+/**
+ * Whether a Site's own server asks for itself, as while rendering a page: its confirmed key, and nothing that
+ * speaks of a visitor. A visitor's request the Site relays carries forwarding headers, with the address or
+ * without it, and is not this.
+ */
+export async function isPhiSiteOwnServerCall(request: Request) {
+  if (readPhiClientIp(request) !== null) return false;
+  if (FORWARDING_HEADERS.some((name) => request.headers.get(name)?.trim())) return false;
+  return namesSite(request) && (await readApiV1TokenMode(request)) === "site";
+}
+
 export async function guardApiV1(request: Request, options: GuardOptions = {}) {
+  // Before the first await, so every record of this request can say how its person got in.
+  openPhiLogRequest();
+  const closed = refusePhiDoor(request) ?? refusePhiSiteKeyThroughPublicName(request, true);
+  if (closed) return closed;
   const tokenMode = await readApiV1TokenMode(request);
+
+  if (isPhiTransportRequest(request) && tokenMode !== "site") {
+    return forbidden();
+  }
+  if (tokenMode === "operator") {
+    notePhiLogVia("operator");
+  }
 
   if (
     options.token
@@ -291,12 +507,28 @@ export async function guardApiV1(request: Request, options: GuardOptions = {}) {
   }
 
   const path = new URL(request.url).pathname;
+  // A member's token opens the routes of its table and nothing else, and only beside the Site's own key. The
+  // token itself is read with the person (`resolvePhiMemberTokenRequest`).
+  if (request.headers.has(PHIS_MEMBER_TOKEN_HEADER)) {
+    if (tokenMode !== "site" || !namesSite(request)) return forbidden();
+    if (!resolvePhiMemberTokenRoute(request.method, path)) {
+      return NextResponse.json(
+        { error: "No member token opens this route.", code: "member_token_route" },
+        { status: 403 },
+      );
+    }
+  }
   if (
     path.startsWith("/api/site/") &&
     WRITE_METHODS.has(request.method) &&
     isCrossOriginBrowserWrite(request)
   ) {
     return NextResponse.json({ error: "Cross-origin write refused." }, { status: 403 });
+  }
+
+  if (isPhiTransportRequest(request)) {
+    const refused = await refuseTooManyTransportActs(request, path);
+    if (refused) return refused;
   }
 
   const config = getPhisConfigSync();

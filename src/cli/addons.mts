@@ -15,6 +15,7 @@ import type { Pool } from "pg";
 import packageJson from "../../package.json" with { type: "json" };
 
 import {
+  isPhisAddonMigrationPending,
   migratePhisAddon,
   purgePhisAddon,
 } from "../db/server-addon-migrate.mts";
@@ -105,8 +106,7 @@ function writeArtifactAtomic(filePath: string, bytes: Buffer) {
 /**
  * Absence is an empty state, not an error.
  *
- * An installation that never installed an Add-on has no file, the same way one that never added a
- * Module has none (`src/cli/modules.mts`). Refusing to read it made every `addon list` on a fresh
+ * An installation that never installed an Add-on has no file. Refusing to read it made every `addon list` on a fresh
  * machine look like a fault, and made the file something a checkout had to carry -- which put
  * deployment state under version control, where every install showed up as a source change.
  */
@@ -624,12 +624,17 @@ export async function upgradeAddon(root: string, flags: FlagMap) {
     artifact: target,
     previousArtifactKept:
       previous.packageVersion === manifest.packageVersion ? null : previous.directory,
-    schemaChanged: manifest.migrationVersion > existing.manifest.migrationVersion,
     flags: existing.flags,
     pendingRegistryReconciliation: true,
     // The whole list for the new build rather than what changed: the operator agrees to what will run.
     ...describeAddonAuthority(addonId, manifest),
   };
+}
+
+/** Whether the installed manifest of the Add-on waits for `addon migrate`, by the comparison `migrate` makes. */
+export async function readAddonMigrationPending(root: string, pool: Pool, addonId: string) {
+  const installed = readAddonDesiredState(root).addons.find((addon) => addon.addonId === addonId);
+  return installed ? await isPhisAddonMigrationPending(pool, installed.manifest) : false;
 }
 
 /**

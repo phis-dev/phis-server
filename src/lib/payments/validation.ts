@@ -193,7 +193,9 @@ export function validatePhisPaymentObservation(payment: PhisStoredPayment, profi
       || BigInt(observation.capturedMinor) < BigInt(previous.capturedMinor)
       || (previous.status === "captured" && observation.status !== "captured")
       || (observation.status !== "captured" && observation.capturedMinor !== "0")
-      || (observation.status === "captured" && observation.capturedMinor === "0")
+      // Nothing captured is a payment only where a customer's code brought the total to nothing.
+      || (observation.status === "captured" && observation.capturedMinor === "0"
+        && !(observation.totals?.total.minor === "0" && "lineItems" in previous.pricing && previous.pricing.promotionCodes === "provider"))
       || (observation.status !== "authorized" && observation.authorizedMinor !== "0")
       || (observation.status === "authorized" && observation.authorizedMinor === "0")
       || (previous.captureMode === "automatic" && observation.status === "authorized")) return fail();
@@ -210,6 +212,7 @@ export function validatePhisPaymentObservation(payment: PhisStoredPayment, profi
         if (url.protocol !== "https:" || url.username || url.password || url.href.length > 8192) return fail();
       } else if (!validPhisPaymentProviderUiPlan(observation.checkout, profile.providerAddonId, checkout.activeModuleIds)) return fail();
     }
+    if (observation.dispute !== undefined && observation.dispute !== null && !["open", "won", "lost"].includes(observation.dispute)) return fail();
     for (const date of [observation.authorizationExpiresAt, observation.checkout?.expiresAt ?? null]) {
       if (date !== null && (typeof date !== "string" || !Number.isFinite(Date.parse(date)))) return fail();
     }
@@ -420,12 +423,25 @@ export function validatePhisPaymentLines(value: { lineItems?: unknown; shipping?
   requireList(value.discounts, PHIS_PAYMENT_MAX_DISCOUNTS);
   const discountReferences = new Set<string>();
   let reductions = BigInt(0);
+  // What each line, and the shipping, costs: what a discount that names them may reduce.
+  const costs = new Map(lineItems.map(line => [line.reference, BigInt(line.quantity) * BigInt(line.unitMinor)]));
+  if (shipping) costs.set("shipping", BigInt(shipping.minor));
   const discounts = value.discounts.map((discount): PhisPaymentDiscount => {
-    requireKeys(discount, ["reference", "label", "minor"]);
+    const named = !!discount && typeof discount === "object" && (discount as { lines?: unknown }).lines !== undefined;
+    requireKeys(discount, ["reference", "label", "minor", ...(named ? ["lines"] : [])]);
     requirePhisPaymentReference(discount.reference); requireText(discount.label); requirePhisPaymentMinor(discount.minor, true);
     if (discountReferences.has(discount.reference)) invalid();
     discountReferences.add(discount.reference); reductions += BigInt(discount.minor);
-    return { reference: discount.reference, label: discount.label, minor: discount.minor };
+    if (!named) return { reference: discount.reference, label: discount.label, minor: discount.minor };
+    requireList(discount.lines, costs.size);
+    let cost = BigInt(0);
+    const lines = new Set<string>();
+    for (const line of discount.lines) {
+      if (typeof line !== "string" || lines.has(line) || !costs.has(line)) invalid();
+      lines.add(line as string); cost += costs.get(line as string)!;
+    }
+    if (BigInt(discount.minor) > cost) invalid();
+    return { reference: discount.reference, label: discount.label, minor: discount.minor, lines: [...lines] };
   });
   requirePhisPaymentMinor(gross.toString());
   if (reductions > gross) invalid();

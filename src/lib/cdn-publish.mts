@@ -294,13 +294,17 @@ async function requireSiteSpaceId(db: Pool | PoolClient, siteId: number) {
   return spaceId;
 }
 
-async function reserveSiteBytes(db: Pool | PoolClient, siteId: number, bytes: number) {
-  const spaceId = await requireSiteSpaceId(db, siteId);
-  if (!await reserveMediaSpaceQuotaWithDb(db, { spaceId, bytes })) {
-    throw new PhisCdnPublishRefusal("quota-exceeded", "Storing it would pass the quota of the Site Space, which copied CDN files count in.", {
-      requestedBytes: bytes,
-    });
-  }
+async function reserveSiteBytes(client: PoolClient, siteId: number, bytes: number) {
+  const spaceId = await requireSiteSpaceId(client, siteId);
+  const reservation = await reserveMediaSpaceQuotaWithDb(client, { spaceId, bytes });
+  if (reservation === "reserved") return;
+  throw new PhisCdnPublishRefusal(
+    "quota-exceeded",
+    reservation === "site-full"
+      ? "Storing it would pass the operator's limit on the Site's whole media library, which copied CDN files count in."
+      : "Storing it would pass the quota of the Site Space, which copied CDN files count in.",
+    { requestedBytes: bytes },
+  );
 }
 
 async function releaseSiteBytes(db: Pool | PoolClient, siteId: number, bytes: number) {
@@ -818,8 +822,12 @@ export function phisCdnPartLength(sizeBytes: number, partSizeBytes: number, part
   return Math.max(0, Math.min(partSizeBytes, sizeBytes - start));
 }
 
-/** The part numbers the storage holds for an upload: the assembly's, or the single object once it landed. */
-export async function listPhisCdnUploadedParts(target: PhisCdnTarget, upload: SiteCdnUploadRecord) {
+/**
+ * The part numbers the storage holds for an upload: the assembly's, or the single object once it landed.
+ * `sign` names the parts the caller is about to send, whose addresses `resumption.plan.parts` then answers
+ * where the storage does not hold them yet; none by default, since asking what is held needs no address.
+ */
+export async function listPhisCdnUploadedParts(target: PhisCdnTarget, upload: SiteCdnUploadRecord, sign: readonly number[] = []) {
   if (upload.providerUploadId) {
     const resumption = await target.storage.resumeUploadPlan({
       storageKey: upload.key,
@@ -827,6 +835,7 @@ export async function listPhisCdnUploadedParts(target: PhisCdnTarget, upload: Si
       contentType: upload.contentType,
       sizeBytes: upload.sizeBytes,
       expiresAt: new Date(Date.now() + PRESIGN_TTL_MS).toISOString(),
+      partNumbers: sign,
       ...(phisCdnVerifiesSha256(target.profile) && upload.partSha256 ? { partChecksums: upload.partSha256 } : {}),
     });
     if (!resumption) return { uploaded: [] as number[], resumption: null };
@@ -973,7 +982,7 @@ export async function relayPhisCdnUploadPart(pool: Pool, target: PhisCdnTarget, 
   }
   const verifies = phisCdnVerifiesSha256(target.profile);
   if (upload.providerUploadId) {
-    const { resumption, uploaded } = await listPhisCdnUploadedParts(target, upload);
+    const { resumption, uploaded } = await listPhisCdnUploadedParts(target, upload, [input.partNumber]);
     if (!resumption) throw new PhisCdnPublishRefusal("storage-failed", "The storage no longer knows this upload.");
     const part = resumption.plan.parts.find((entry) => entry.partNumber === input.partNumber);
     if (!part) {

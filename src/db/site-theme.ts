@@ -234,6 +234,8 @@ export async function publishSiteThemeRevision(
      * Absent, as the Builder publishes: the Theme published is the one the Site shows.
      */
     makeLive?: boolean;
+    /** The release of a submission: `revisionId` must still be the submitted one. */
+    submitted?: boolean;
     /** Set by the publish route: refuses a Draft that names a target that is gone, as a save does. */
     checkReferences?: boolean;
   },
@@ -255,6 +257,7 @@ export async function publishSiteThemeRevision(
     const { scope, revision } = await selectSiteKeyedRevisionForPublishWithDb(client, THEME, siteId, {
       key: normalizedKey,
       revisionId: input?.revisionId,
+      submitted: input?.submitted,
     });
     const tree = parseSiteThemeRevisionTree(revision.treeJson, normalizedKey);
     if (input?.checkReferences && revision.id !== scope.publishedRevisionId) {

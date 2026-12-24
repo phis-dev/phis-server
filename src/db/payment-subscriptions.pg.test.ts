@@ -72,7 +72,7 @@ describe("subscriptions on Core's own schedule", () => {
       recurring: { amount: { currency: "CHF", minor: "2700" }, pricing: FINAL, description: "Plan, one quarter" },
       // The first payment carries the one-time fee as well.
       first: { amount: { currency: "CHF", minor: "6300" }, pricing: FINAL, description: "Plan, first quarter and setup" },
-      collection: { mode: "automatic", dunning: { retryAfterDays: [3, 5, 7] } } as PhisPaymentCollection, graceDays: 14,
+      collection: { mode: "automatic", dunning: { retryAfterDays: [3, 5, 7], unavailableDays: 14 } } as PhisPaymentCollection, graceDays: 14,
       methodKey: "card" as string | null, checkoutKind: "redirect" as const, returnPath: "/return", ...overrides };
   }
   /** A subscription whose first payment the customer has made: active, in its first period. */
@@ -94,7 +94,7 @@ describe("subscriptions on Core's own schedule", () => {
     const created = await api.createSubscription(input);
 
     expect(created.subscription).toMatchObject({ status: "pending", period: null, term: null, storedMethodId: null, nextChargeAt: null, reference: input.reference,
-      collection: { mode: "automatic", dunning: { retryAfterDays: [3, 5, 7] } }, graceDays: 14, flags: 0, pendingChange: null });
+      collection: { mode: "automatic", dunning: { retryAfterDays: [3, 5, 7], unavailableDays: 14 } }, graceDays: 14, flags: 0, pendingChange: null });
     // The first payment is an ordinary hosted payment that also stores the method.
     expect(created.payment!.payment).toMatchObject({ status: "awaiting_customer", reference: `${input.reference}#0`, subscriptionId: created.subscription.id,
       periodIndex: 0, initiator: "customer", amount: { currency: "CHF", minor: "6300" } });
@@ -183,7 +183,7 @@ describe("subscriptions on Core's own schedule", () => {
     // Nor is a policy whose retries pass the grace, a grace past 30 days or the period, or a mode not built.
     await expect(api.createSubscription(agreement({ graceDays: 5 }))).rejects.toMatchObject({ code: "invalid_input" });
     await expect(api.createSubscription(agreement({ graceDays: 31 }))).rejects.toMatchObject({ code: "invalid_input" });
-    await expect(api.createSubscription(agreement({ interval: { unit: "week", count: 1 }, graceDays: 7, collection: { mode: "automatic", dunning: { retryAfterDays: [] } } })))
+    await expect(api.createSubscription(agreement({ interval: { unit: "week", count: 1 }, graceDays: 7, collection: { mode: "automatic", dunning: { retryAfterDays: [], unavailableDays: 14 } } })))
       .rejects.toMatchObject({ code: "invalid_input" });
     await expect(api.createSubscription(agreement({ collection: { mode: "automatic", dunning: { retryAfterDays: [3], onExhausted: "unpaid" } } as never })))
       .rejects.toMatchObject({ code: "invalid_input" });
@@ -299,7 +299,8 @@ describe("subscriptions on Core's own schedule", () => {
         expect(await api.advanceSubscription(id, new Date(at))).toMatchObject({ postponed: expect.anything() });
         expect(await read(api, id)).toMatchObject({ nextChargeAt: new Date(at + 3_600_000).toISOString() });
       }
-      expect((await read(api, id)).status).toBe("active");
+      // Two days without a possible charge: past due and saying why, but two days end nothing, past the grace or not.
+      expect(await read(api, id)).toMatchObject({ status: "past_due", flags: PhisPaymentSubscriptionFlag.ChargeUnavailable });
       expect((await api.listSubscriptionPeriods(id))[0]).toMatchObject({ index: 1, status: "open" });
       expect(remote.charges).toHaveLength(0);
     } finally { await profile(true); }
@@ -339,7 +340,7 @@ describe("subscriptions on Core's own schedule", () => {
   });
 
   it("ends at once on a declined renewal with a grace of 0", async () => {
-    const { api, id, subscription } = await running({ graceDays: 0, collection: { mode: "automatic", dunning: { retryAfterDays: [] } } });
+    const { api, id, subscription } = await running({ graceDays: 0, collection: { mode: "automatic", dunning: { retryAfterDays: [], unavailableDays: 14 } } });
     remote.next = "declined";
 
     await api.advanceSubscription(id, after(subscription.period!.endsAt));

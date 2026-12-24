@@ -61,7 +61,7 @@ vi.mock("@/lib/addons/capabilities", () => ({
   },
 }));
 vi.mock("@/lib/addons/core-capabilities", () => ({ isPhisAddonCapabilityDeliverable: () => true }));
-vi.mock("@/lib/api-v1-guard", () => ({ guardApiV1: async () => null }));
+vi.mock("@/lib/api-v1-guard", () => ({ guardApiV1: async () => null, guardPhiTransportRequest: async () => null, guardPhiTransportKey: async () => null, guardPhiTransportHook: async () => null }));
 vi.mock("@/lib/rate-limit", () => ({ checkRateLimit: async () => null, getClientIp: () => "127.0.0.1" }));
 vi.mock("@/lib/site-context", () => ({
   resolveSiteFromHeaders: async () => ({

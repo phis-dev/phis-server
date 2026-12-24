@@ -10,7 +10,7 @@
  *
  *   phis.cmd             windows\phis-cli.cmd, the command on the PATH
  *   winsw.exe            WinSW 2.12, which `phis install` copies into each stage (service.mts)
- *   node\                Node.js with npm -- `phis init` and the Site version lookup run npm
+ *   node\                Node.js with npm
  *   server\              server.js, .next, public, node_modules, dist\phis.mjs, phis.cmd, the schema
  *   share\phis-config.json   the static configuration without the Linux paths (`phis install` links it)
  *   LICENSE, NOTICE, THIRD-PARTY-NOTICES.md
@@ -220,12 +220,11 @@ function copyResolved(from, to) {
 
 /**
  * The static configuration the Windows package ships (owner's decision): the checked-in one without the
- * three paths under /srv, which then fall back to %ProgramData%\phis (src/lib/host-layout.ts).
+ * paths under /srv, which then fall back to %ProgramData%\phis (src/lib/host-layout.ts).
  */
 function writeWindowsStaticConfig(source, file) {
   const config = JSON.parse(readFileSync(path.join(source, "config", "phis-config.json"), "utf8"));
   delete config.sites?.sourcePathRoot;
-  delete config.sites?.instancePathRoot;
   delete config.media?.local?.rootDir;
   if (config.media?.local && Object.keys(config.media.local).length === 0) delete config.media.local;
   const text = `${JSON.stringify(config, null, 2)}\n`;

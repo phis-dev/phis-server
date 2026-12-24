@@ -12,6 +12,7 @@ import { schedulePhisAddonEventDelivery } from "@/lib/addons/event-trigger.ts";
 import { withPoolTransaction } from "@/lib/db-transaction";
 import { claimPhisPaymentReceipt, findPhisPaymentForNotification, listPhisPaymentRecoveryCandidates, listPhisPaymentRefunds, readPhisPayment, readPhisPaymentProfile,
   recordPhisPaymentProfileFeatures, setPhisPaymentProfileEnabled, writePhisPaymentProfile, claimPhisPayment } from "./payments.mts";
+import type { PhisStoredPayment } from "@/lib/payments/types";
 import { closePhiTestPool, createPhiTestSite, dropPhiTestSites, requirePhiTestDatabase, type PhiTestSite } from "../../test/pg/harness";
 
 const providerBinding = vi.hoisted(() => ({ addonId: "@pgtest/payment-provider", factory: null as null | (() => unknown) }));
@@ -321,7 +322,7 @@ describe("durable Payment execution", () => {
   });
   it("does not acknowledge a live competing receipt as a completed duplicate", async () => {
     const api = await service(); const result = await api.create(input()); const pool = await requirePhiTestDatabase(); const id = randomUUID();
-    const payment = (await findPhisPaymentForNotification(pool, site.id, "sandbox", result.payment.id))!;
+    const payment = (await findPhisPaymentForNotification(pool, site.id, "sandbox", result.payment.id)) as PhisStoredPayment;
     expect(await claimPhisPaymentReceipt(pool, payment, id)).not.toBe("busy");
     await expect(hook(result.payment.id, id).receive({ profileKey: "sandbox" })).rejects.toMatchObject({ code: "provider_unavailable" });
     await pool.query("UPDATE phis.payment_notification_receipts SET claim_until = NOW() - interval '1 second' WHERE delivery_id = $1", [id]);
@@ -330,7 +331,8 @@ describe("durable Payment execution", () => {
   it("retains retryability after Provider failure and rejects unsigned or unknown correlation", async () => {
     const api = await service(); const result = await api.create(input()); const id = randomUUID();
     await expect(hook(result.payment.id, id, "forged").receive({ profileKey: "sandbox" })).rejects.toMatchObject({ code: "invalid_input" });
-    await expect(hook(randomUUID()).receive({ profileKey: "sandbox" })).rejects.toMatchObject({ code: "provider_unavailable" });
+    // A payment Core does not have is another installation's on the same merchant account: taken, nothing to do.
+    expect(await hook(randomUUID()).receive({ profileKey: "sandbox" })).toEqual({ outcome: "ignored" });
     remote.unavailable = true;
     await expect(hook(result.payment.id, id).receive({ profileKey: "sandbox" })).rejects.toMatchObject({ code: "provider_unavailable" });
     remote.unavailable = false;

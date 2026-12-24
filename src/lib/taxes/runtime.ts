@@ -71,6 +71,7 @@ export function buildPhisTaxesCapability(input: { scope: PhisTaxScope; manifest:
     calculate: engine.calculate.bind(engine),
     record: engine.record.bind(engine),
     reverse: engine.reverse.bind(engine),
+    reinstate: engine.reinstate.bind(engine),
     validateTaxId: engine.validateTaxId.bind(engine),
     getCalculation: engine.getCalculation.bind(engine),
     getTransaction: engine.getTransaction.bind(engine),

@@ -21,6 +21,8 @@ import {
   getMediaStorageProfile,
   isMediaStorageProfileWritable,
   releaseMediaSpaceReservation,
+  isSiteMediaFullFor,
+  readSiteMediaRoomFor,
   reserveMediaSpaceQuota,
   resolveEffectiveMediaQuotaBytes,
 } from "@/db/media-spaces";
@@ -114,6 +116,23 @@ function view(row: PhisAddonAssetRow): PhisAddonAssetView {
       : null,
     createdAt: row.createdAt,
   };
+}
+
+/** Why a reservation was refused, as an Add-on is told. */
+function noRoomMessage(reservation: "space-full" | "site-full") {
+  return reservation === "site-full"
+    ? "The site's media storage is full."
+    : "This Add-on's store on this Site has no room for a file of that size.";
+}
+
+/**
+ * `usage().availableBytes`: the room for one more file, the smaller of what the Space's ceiling and the
+ * operator's limit on the Site leave, never negative; `null` where neither is set.
+ */
+function availableMediaBytes(input: { quotaBytes: number | null; heldBytes: number; siteRoomBytes: number | null }) {
+  const spaceRoom = input.quotaBytes === null ? null : Math.max(0, input.quotaBytes - input.heldBytes);
+  if (spaceRoom === null) return input.siteRoomBytes;
+  return input.siteRoomBytes === null ? spaceRoom : Math.min(spaceRoom, input.siteRoomBytes);
 }
 
 export function buildPhisAddonAssetsCapability(input: {
@@ -346,10 +365,9 @@ export function buildPhisAddonAssetsCapability(input: {
        * bound what the store holds: deciding at the end would let ten clients write a gigabyte apiece
        * and then refuse the bookkeeping for five of them, with the bytes already paid for.
        */
-      if (!await reserveMediaSpaceQuota({ spaceId: space.id, bytes: sizeBytes })) {
-        throw new PhisAddonAssetError(
-          "This Add-on's store on this Site has no room for a file of that size.",
-        );
+      const reservation = await reserveMediaSpaceQuota({ spaceId: space.id, bytes: sizeBytes });
+      if (reservation !== "reserved") {
+        throw new PhisAddonAssetError(noRoomMessage(reservation));
       }
 
       const token = createPhiMediaUploadSessionToken();
@@ -685,26 +703,38 @@ export function buildPhisAddonAssetsCapability(input: {
 
       const originalName = (fileName?.trim() || `${slot}-${randomUUID()}`).slice(0, 255);
       const storageKey = service.createStorageKey({ siteKey });
+      // Early answers so a body is not written just to be refused; the reservation below decides.
+      const quota = resolveEffectiveMediaQuotaBytes(space, mediaConfig);
+      if (await isSiteMediaFullFor(siteId, size)) {
+        throw new PhisAddonAssetError(noRoomMessage("site-full"));
+      }
+      if (quota !== null && space.usedBytes + space.reservedBytes + size > quota) {
+        throw new PhisAddonAssetError(noRoomMessage("space-full"));
+      }
       let written = false;
       try {
+        /*
+         * The object is written before the transaction: the reservation locks the Site's media limit, which
+         * every upload of the Site takes, so nothing may wait for a Provider while holding it. The object
+         * outlives a refusal or a failure below, and each of those deletes it.
+         */
+        const stored = await service.putObject({
+          storageKey,
+          body,
+          contentType,
+          metadata: { siteKey, filename: originalName },
+        });
+        written = true;
         const outcome = await withTransaction(async (client) => {
           const raced = await lockAndFindPhisAddonSpaceAssetByDigest(client, { siteId, spaceId: space.id, sha256 });
           if (raced !== null) {
             return { raced };
           }
           // Booked in this transaction, so a failure anywhere below gives the room back with the rest.
-          if (!await reserveMediaSpaceQuota({ spaceId: space.id, bytes: size }, client)) {
-            throw new PhisAddonAssetError(
-              "This Add-on's store on this Site has no room for a file of that size.",
-            );
+          const reservation = await reserveMediaSpaceQuota({ spaceId: space.id, bytes: size }, client);
+          if (reservation !== "reserved") {
+            throw new PhisAddonAssetError(noRoomMessage(reservation));
           }
-          const stored = await service.putObject({
-            storageKey,
-            body,
-            contentType,
-            metadata: { siteKey, filename: originalName },
-          });
-          written = true;
           const asset = await createMediaAsset({
             siteId,
             spaceId: space.id,
@@ -754,6 +784,9 @@ export function buildPhisAddonAssetsCapability(input: {
           throw error;
         });
         if ("raced" in outcome) {
+          // The same bytes were recorded meanwhile; the object written here is nobody's.
+          await service.deleteObject(storageKey).catch(() => {});
+          written = false;
           return answerForExisting(outcome.raced!);
         }
         // The displaced file, removed after the row that pointed at it is gone, as `finalize` does.
@@ -766,7 +799,7 @@ export function buildPhisAddonAssetsCapability(input: {
         }
         return view(row);
       } catch (error) {
-        // The object is written inside the transaction and outlives its failure; nothing points at it.
+        // The object outlives the failure of the transaction; nothing points at it.
         if (written) {
           await service.deleteObject(storageKey).catch(() => {});
         }
@@ -903,6 +936,8 @@ export function buildPhisAddonAssetsCapability(input: {
     async usage() {
       const space = await ensureAddonMediaSpace(siteId, addonId);
       const config = await ensureSiteMediaConfig(siteId);
+      // The effective ceiling after inheritance, because that is the one that gets applied.
+      const quotaBytes = resolveEffectiveMediaQuotaBytes(space, config);
       return {
         bytes: space.usedBytes,
         /*
@@ -912,9 +947,11 @@ export function buildPhisAddonAssetsCapability(input: {
          * against a ceiling this said there was no room under.
          */
         reservedBytes: space.reservedBytes,
-        // The effective ceiling after inheritance, because that is the one that gets applied. `null`
-        // is no limit; an explicit `0` is a revocation and stays a `0`.
-        quotaBytes: resolveEffectiveMediaQuotaBytes(space, config),
+        // `null` is no limit; an explicit `0` is a revocation and stays a `0`.
+        quotaBytes,
+        availableBytes: availableMediaBytes({
+          quotaBytes, heldBytes: space.usedBytes + space.reservedBytes, siteRoomBytes: await readSiteMediaRoomFor(siteId),
+        }),
       };
     },
   } satisfies PhisAssetsCapabilityV1);

@@ -3,6 +3,7 @@ import { NextResponse, type NextRequest } from "next/server";
 import { guardApiV1 } from "@/lib/api-v1-guard";
 import { getPhiCliSiteByKey } from "@/db/cli-sites.mts";
 import { getPool } from "@/lib/db";
+import { readPhiBoundedJson, refusePhiBodyTooLarge } from "@/lib/helpers/request";
 import { resolvePhisCommandActor } from "@/lib/addons/command-actor";
 import { PhisAddonCommandError, runPhisAddonCommand } from "@/lib/addons/commands";
 import { logRuntimeEvent } from "@/lib/log";
@@ -34,11 +35,11 @@ export async function POST(request: NextRequest) {
     return guardError;
   }
 
-  const declaredLength = Number(request.headers.get("content-length") ?? "0");
-  if (Number.isFinite(declaredLength) && declaredLength > PHIS_ADDON_COMMAND_BODY_LIMIT_BYTES) {
-    return NextResponse.json({ error: "The command input is too large." }, { status: 413 });
+  const read = await readPhiBoundedJson(request, PHIS_ADDON_COMMAND_BODY_LIMIT_BYTES);
+  if (read.tooLarge) {
+    return refusePhiBodyTooLarge("The command input is too large.");
   }
-  const body = await request.json().catch(() => null) as {
+  const body = read.value as {
     addonId?: unknown;
     commandId?: unknown;
     siteKey?: unknown;

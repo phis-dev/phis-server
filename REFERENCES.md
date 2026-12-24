@@ -236,7 +236,7 @@ audit/feedback but does not rewrite reference owners because their stable identi
 the new path.
 
 A Scope's set is replaced per Scope, and its rows stay readable across every revision that Scope points
-at: published and Working Draft. An Area's Module selection lives in Modules revisions of its own, which
+at: published, Working Draft and submitted. An Area's Module selection lives in Modules revisions of its own, which
 hold `config.modules` and nothing a reference can sit in, so they index nothing and an Area is reconciled
 against its structure pointers alone. A publish that may promote a revision other than the one its save
 indexed rewrites the set for the tree it published. Page and Asset deletion flows query the

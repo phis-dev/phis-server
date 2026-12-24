@@ -29,7 +29,12 @@ import {
   readSiteTransferPageScopesWithDb,
   readSiteTransferSettingsWithDb,
 } from "@/db/site-transfer";
-import { publishSiteWidgetContent, readSiteWidgetContentRowsWithDb } from "@/db/site-widget-content";
+import {
+  markSiteWidgetContentsWithdrawn,
+  publishSiteWidgetContents,
+  readSiteWidgetContentRowsWithDb,
+  writeImportedSiteWidgetContents,
+} from "@/db/site-widget-content";
 import { importSiteTranslations } from "@/db/translations";
 import { updateSiteTransferSettings } from "@/db/sites";
 import {
@@ -45,17 +50,22 @@ import { normalizePhiTimeZone } from "@/lib/helpers/time-zone";
 import { logRuntimeEvent, normalizeLogThrowable } from "@/lib/log";
 import { applySitePageMetaPatch } from "@/lib/site-cms-write-route";
 import {
+  formatPhisSiteTransferContentScope,
+  formatPhisSiteTransferPageScope,
+  isPhisSiteTransferScopeName,
+  type PhisSiteImportApplied,
+  type PhisSiteImportAppliedContent,
+  type PhisSiteImportPlanReport,
+  type PhisSiteImportResult,
+  type PhisSiteTransferAreaContent,
+  type PhisSiteTransferPageContent,
   type PhisSiteTransferContent,
   type PhisSiteTransferFile,
   type PhisSiteTransferPage,
   type PhisSiteTransferPart,
-} from "@/lib/site-transfer/format";
-import {
-  formatPhisSiteTransferPageScope,
-  PHIS_SITE_IMPORT_LIVE_THEME_SCOPE,
-  type PhisSiteImportPlan,
-  type PhisSiteImportPlanReport,
-} from "@/lib/site-transfer/plan";
+  type PhisSiteTransferScopeName,
+} from "@phis/contracts/site-transfer";
+import type { PhisSiteImportPlan } from "@/lib/site-transfer/plan";
 import {
   collectPhisTreeDraftInstanceIds,
   mintPhisDraftInstanceIds,
@@ -65,6 +75,7 @@ import {
   replacePhisInstanceIds,
 } from "@/lib/site-transfer/references";
 import { readPhisKeptDraftRevisions, readPhisTreeContentBindings } from "@/lib/site-transfer/snapshot";
+import type { PhisSiteActor } from "@/lib/site-members";
 
 /**
  * The third step of `phis site import`: writing a plan through the Builder's own functions.
@@ -83,7 +94,8 @@ import { readPhisKeptDraftRevisions, readPhisTreeContentBindings } from "@/lib/s
  *
  * In order: settings (one transaction); the Site Pages the file brings and the target lacks, as empty
  * Drafts, so every reference to them has a scope id; the Pages' trees; Themes; Module selections; Area
- * structures; Navigations; translations (one transaction). With `--publish`, only then is anything
+ * structures; Navigations; the content that hangs on no tree, on the preset nodes' own ids and as drafts
+ * (one transaction); translations (one transaction). With `--publish`, only then is anything
  * published -- Themes (the file's live one made the Site's, no other), Module selections, Pages, Areas,
  * Navigations, the content that was live on the source -- so a failure among the Drafts leaves the live
  * Site as it was.
@@ -95,38 +107,30 @@ import { readPhisKeptDraftRevisions, readPhisTreeContentBindings } from "@/lib/s
  * made is a conflict unless `--force`. An import never deletes a scope the file does not hold.
  */
 
-/** Who an import is written as. The operator for now; a member through a future Site route. */
-export type PhisSiteImportActor = { kind: "operator" };
-
-export type PhisSiteImportApplied = {
-  part: PhisSiteTransferPart;
-  scope: string;
-  /** The Draft written, or the revision published; null for settings and translations. */
-  revisionId: number | null;
-  published: boolean;
-};
-
-export type PhisSiteImportResult = PhisSiteImportPlanReport & {
-  applied: PhisSiteImportApplied[];
-  translationsWritten: number;
-};
-
 /**
  * An import that stopped part way. `applied` is what stayed written, `failedScope` the scope it stopped at
- * (null before the first one). `conflict` is true where somebody else's write stood in the way -- a Draft
+ * (null before the first one, and for what has no name, which the message then says). `conflict` is true where somebody else's write stood in the way -- a Draft
  * that appeared, a Page that was created meanwhile, a Draft state that moved -- and the route answers 409;
  * anything else is a fault and answers 500.
  */
 export class PhisSiteImportError extends Error {
   readonly applied: PhisSiteImportApplied[];
-  readonly failedScope: string | null;
+  readonly contentsApplied: PhisSiteImportAppliedContent[];
+  readonly failedScope: PhisSiteTransferScopeName | null;
   readonly conflict: boolean;
 
-  constructor(cause: unknown, applied: PhisSiteImportApplied[], failedScope: string | null) {
+  /** `stoppedAt`: a scope name, or what has none (`settings`, `translations`, `live theme`, `content`). */
+  constructor(
+    cause: unknown,
+    applied: PhisSiteImportApplied[],
+    contentsApplied: PhisSiteImportAppliedContent[],
+    stoppedAt: string | null,
+  ) {
     const message = cause instanceof Error ? cause.message : String(cause);
-    super(failedScope ? `${failedScope}: ${message}` : message, { cause });
+    super(stoppedAt ? `${stoppedAt}: ${message}` : message, { cause });
     this.applied = applied;
-    this.failedScope = failedScope;
+    this.contentsApplied = contentsApplied;
+    this.failedScope = stoppedAt && isPhisSiteTransferScopeName(stoppedAt) ? stoppedAt : null;
     this.conflict = cause instanceof PhisSiteImportDraftAppearedError
       || cause instanceof SiteCmsDraftConflictError
       || cause instanceof SitePageExistsError;
@@ -157,7 +161,7 @@ function mapContent(
   idMap: ReadonlyMap<string, string>,
 ): PhisSiteTransferContent {
   return Object.fromEntries(Object.entries(content).map(([instanceId, entry]) => {
-    if (entry.storage !== "asset") return [idMap.get(instanceId) ?? instanceId, entry];
+    if (entry.storage !== "asset" || entry.value === null) return [idMap.get(instanceId) ?? instanceId, entry];
     const assetId = assetMap.get(entry.value as number);
     if (assetId === undefined) throw new Error(`The content of Widget ${instanceId} shows Asset ${String(entry.value)}, which the plan did not map.`);
     return [idMap.get(instanceId) ?? instanceId, { ...entry, value: assetId }];
@@ -225,6 +229,11 @@ function pageWriteBody(page: PhisSiteTransferPage, body: Record<string, unknown>
   };
 }
 
+/** The names of the scopes a plan writes; what has no name is asked of the plan by its part. */
+function writtenScopeNames(report: PhisSiteImportPlanReport) {
+  return new Set<string>(report.scopes.filter((scope) => scope.action !== "unchanged").flatMap((scope) => scope.scope ?? []));
+}
+
 /**
  * Every tree the plan would write, checked as the Builder's save checks it, before anything is written:
  * references mapped as the import maps them (a Page the import creates stands in with a scope id no scope
@@ -235,7 +244,7 @@ function pageWriteBody(page: PhisSiteTransferPage, body: Record<string, unknown>
 export function validatePhisSiteImportTrees(file: PhisSiteTransferFile, plan: PhisSiteImportPlan): PhisSiteImportPlan {
   const report = plan.report;
   if (report.unresolved.length > 0) return plan;
-  const writes = new Set(report.scopes.filter((scope) => scope.action !== "unchanged").map((scope) => scope.scope));
+  const writes = writtenScopeNames(report);
   const wanted = new Set(report.parts);
   const parts = file.parts;
   const pages = new Map(plan.pageMap);
@@ -247,8 +256,8 @@ export function validatePhisSiteImportTrees(file: PhisSiteTransferFile, plan: Ph
       .filter((id) => !owned.has(readPhisDraftInstanceRevision(id) ?? 0));
     return mintPhisDraftInstanceIds(foreign, kind, STAND_IN_DRAFT.revisionId, STAND_IN_DRAFT.nextNodeSequence);
   };
-  const invalid: Array<{ scope: string; error: string }> = [];
-  const check = (scope: string, run: () => string | null) => {
+  const invalid: PhisSiteImportPlanReport["invalid"] = [];
+  const check = (scope: PhisSiteTransferScopeName, run: () => string | null) => {
     if (!writes.has(scope)) return;
     try {
       const error = run();
@@ -268,7 +277,7 @@ export function validatePhisSiteImportTrees(file: PhisSiteTransferFile, plan: Ph
   }
   if (wanted.has("structure")) {
     for (const [area, entry] of Object.entries(parts.structure?.areas ?? {})) {
-      const scope = `area:${area}`;
+      const scope = `structure:${area}` as const;
       check(scope, () => {
         const tree = mapRefs(entry.tree);
         const idMap = mint(scope, "area", tree);
@@ -292,7 +301,7 @@ export function validatePhisSiteImportTrees(file: PhisSiteTransferFile, plan: Ph
   }
   if (wanted.has("navigation")) {
     for (const [key, entry] of Object.entries(parts.navigation?.menus ?? {})) {
-      const scope = `navigation:${key}`;
+      const scope = `navigation:${key}` as const;
       check(scope, () => {
         const overlay = mapRefs(entry.overlay);
         parseSiteNavigationOverlay(replacePhisInstanceIds(overlay, mint(scope, "navigation", overlay)), key);
@@ -334,13 +343,14 @@ async function planInstanceIds(
   return { foreign, idMap, nextNodeSequence: first + foreign.length };
 }
 
-function auditScope(site: Site, actor: PhisSiteImportActor, part: PhisSiteTransferPart, scope: string, meta: Record<string, unknown>) {
+function auditScope(site: Site, actor: PhisSiteActor, part: PhisSiteTransferPart, scope: string | null, meta: Record<string, unknown>) {
   logRuntimeEvent("info", "site.import.scope_written", {
     message: "Site import wrote a scope.",
     siteKey: site.key,
     actorRole: actor.kind,
+    ...(actor.kind === "member" ? { userId: actor.userId } : {}),
     targetType: `site-import-${part}`,
-    targetId: scope,
+    targetId: scope ?? part,
     meta,
   });
 }
@@ -349,7 +359,9 @@ export async function applyPhisSiteImport(
   site: Site,
   file: PhisSiteTransferFile,
   plan: PhisSiteImportPlan,
-  actor: PhisSiteImportActor,
+  actor: PhisSiteActor,
+  /** What follows a publish that the Builder's route does beside it, for a member who imports. */
+  hooks: { modulesPublished?: () => Promise<unknown> } = {},
 ): Promise<PhisSiteImportResult> {
   const report = plan.report;
   if (!report.ready) {
@@ -360,9 +372,20 @@ export async function applyPhisSiteImport(
   }
   const publish = report.publish;
   const force = report.force;
-  const writes = new Set(report.scopes.filter((scope) => scope.action !== "unchanged").map((scope) => scope.scope));
+  const writes = writtenScopeNames(report);
+  const writesPart = (part: PhisSiteTransferPart) =>
+    report.scopes.some((scope) => scope.part === part && scope.scope === null && scope.action !== "unchanged");
+  const createdByUserId = actor.kind === "member" ? actor.userId : null;
   const applied: PhisSiteImportApplied[] = [];
+  const contentsApplied: PhisSiteImportAppliedContent[] = [];
   const publishedContent: string[] = [];
+  /** The target's Widgets whose text the source had withdrawn. */
+  const withdrawnContent: string[] = [];
+  const collectWithdrawnContent = (tree: Record<string, unknown>, content: PhisSiteTransferContent) => {
+    for (const binding of readPhisTreeContentBindings(tree)) {
+      if (content[binding.instanceId]?.withdrawn) withdrawnContent.push(binding.instanceId);
+    }
+  };
   const pool = getPool();
   const message = "Imported with phis site import.";
   const pageMap = new Map(plan.pageMap);
@@ -375,12 +398,12 @@ export async function applyPhisSiteImport(
   /** Scopes whose open Working Draft is this import's own placeholder. */
   const ownDrafts = new Set<string>();
 
-  const record = (part: PhisSiteTransferPart, scope: string, revisionId: number | null) => {
+  const record = (part: PhisSiteTransferPart, scope: PhisSiteTransferScopeName | null, revisionId: number | null) => {
     applied.push({ part, scope, revisionId, published: false });
     auditScope(site, actor, part, scope, { revisionId, published: false });
   };
-  const recordPublished = (part: PhisSiteTransferPart, scope: string, revisionId: number) => {
-    const entry = applied.find((item) => item.scope === scope);
+  const recordPublished = (part: PhisSiteTransferPart, scope: PhisSiteTransferScopeName | null, revisionId: number) => {
+    const entry = applied.find((item) => item.part === part && item.scope === scope);
     if (entry) entry.published = true;
     else applied.push({ part, scope, revisionId, published: true });
     auditScope(site, actor, part, scope, { revisionId, published: true });
@@ -403,16 +426,16 @@ export async function applyPhisSiteImport(
     ownDrafts.add(scope);
   };
 
-  const writtenPages: Array<{ page: PhisSiteTransferPage; scope: string; saved: Awaited<ReturnType<typeof writePage>> }> = [];
-  const writtenAreas: Array<{ scope: string; areaMask: number; saved: { revisionId: number; sourcePreset: unknown }; tree: Record<string, unknown>; content: PhisSiteTransferContent }> = [];
-  const writtenThemes: Array<{ key: string; revisionId: number }> = [];
-  const writtenModules: Array<{ scope: string; areaMask: number; revisionId: number }> = [];
-  const writtenNavigations: Array<{ scope: string; key: string; revisionId: number }> = [];
+  const writtenPages: Array<{ page: PhisSiteTransferPage; scope: PhisSiteTransferScopeName; saved: Awaited<ReturnType<typeof writePage>> }> = [];
+  const writtenAreas: Array<{ scope: PhisSiteTransferScopeName; areaMask: number; saved: { revisionId: number; sourcePreset: unknown }; tree: Record<string, unknown>; content: PhisSiteTransferContent }> = [];
+  const writtenThemes: Array<{ scope: PhisSiteTransferScopeName; key: string; revisionId: number }> = [];
+  const writtenModules: Array<{ scope: PhisSiteTransferScopeName; areaMask: number; revisionId: number }> = [];
+  const writtenNavigations: Array<{ scope: PhisSiteTransferScopeName; key: string; revisionId: number }> = [];
   let translationsWritten = 0;
 
   try {
     // Settings: the Site row itself, at once and in one transaction -- a Site has no Draft of its settings.
-    if (wanted.has("settings") && parts.settings && writes.has("settings")) {
+    if (wanted.has("settings") && parts.settings && writesPart("settings")) {
       current = "settings";
       const incoming = parts.settings;
       const timeZone = normalizePhiTimeZone(incoming.timeZone);
@@ -428,7 +451,7 @@ export async function applyPhisSiteImport(
         // Locales are only ever added.
         availableLocales: [...new Set([...held.availableLocales, ...incoming.availableLocales, incoming.defaultLocale])],
       });
-      record("settings", "settings", null);
+      record("settings", null, null);
     }
 
     // Site Pages the file brings and the target lacks get their scope first, so that every reference to
@@ -453,7 +476,7 @@ export async function applyPhisSiteImport(
         });
         if (!validated.ok) throw new Error(describeValidation(validated));
         const areaMask = resolvePhisCmsAreaMask(page.area);
-        const created = await saveSitePageDraftRevision(site.id, validated.value, { createdByUserId: null, message, createOnly: true });
+        const created = await saveSitePageDraftRevision(site.id, validated.value, { createdByUserId, message, createOnly: true });
         const path = page.path;
         placeholder(scope, async () => {
           await deleteSitePageDraftRevision(site.id, { areaMask, address: { kind: "path", path } });
@@ -467,7 +490,7 @@ export async function applyPhisSiteImport(
       for (const [sourceId, identity] of plan.pagesCreated) {
         const scope = scopes.find((candidate) =>
           resolvePhisCmsAreaKey(candidate.areaId) === identity.area && candidate.path === identity.path);
-        if (!scope) throw new Error(`page:${identity.area}${identity.path} was not created.`);
+        if (!scope) throw new Error(`pages:${identity.area}${identity.path} was not created.`);
         pageMap.set(sourceId, scope.scopeId);
       }
     }
@@ -477,29 +500,30 @@ export async function applyPhisSiteImport(
       const scope = formatPhisSiteTransferPageScope(page);
       if (!writes.has(scope)) continue;
       current = scope;
-      const saved = await writePage(site, plan.sameOrigin, page, mapRefs(page.tree), mapRefs(page.content), plan.assetMap, message, {
+      const saved = await writePage(site, createdByUserId, plan.sameOrigin, page, mapRefs(page.tree), mapRefs(page.content), plan.assetMap, message, {
         guard: (open) => guardDraft(scope, open),
         placeholder: (discard) => placeholder(scope, discard),
       });
       placeholders.delete(scope);
       writtenPages.push({ page, scope, saved });
+      collectWithdrawnContent(saved.tree, saved.content);
       record("pages", scope, saved.revisionId);
     }
 
     // Themes: no node ids, a keyed Draft each.
     for (const [key, entry] of Object.entries(wanted.has("theme") ? parts.theme?.themes ?? {} : {})) {
-      const scope = `theme:${key}`;
+      const scope = `theme:${key}` as const;
       if (!writes.has(scope)) continue;
       current = scope;
       guardDraft(scope, (await getSiteThemeScope(site.id, { key }))?.workingDraftRevisionId != null);
-      const saved = await saveSiteThemeDraftRevision(site.id, { key, label: entry.label, theme: mapRefs(entry.theme), message });
-      writtenThemes.push({ key, revisionId: saved.revisionId });
+      const saved = await saveSiteThemeDraftRevision(site.id, { key, label: entry.label, theme: mapRefs(entry.theme), message }, { createdByUserId });
+      writtenThemes.push({ scope, key, revisionId: saved.revisionId });
       record("theme", scope, saved.revisionId);
     }
 
     // Module selections, before the structures that may depend on them.
     for (const [area, entry] of Object.entries(wanted.has("modules") ? parts.modules?.areas ?? {} : {})) {
-      const scope = `modules:${area}`;
+      const scope = `modules:${area}` as const;
       if (!writes.has(scope)) continue;
       current = scope;
       const areaMask = resolvePhisCmsAreaMask(area);
@@ -511,14 +535,14 @@ export async function applyPhisSiteImport(
         ...(open ? { draft: open.draft } : {}),
       });
       if (!validated.ok) throw new Error(describeValidation(validated));
-      const saved = await saveSiteAreaModulesDraftRevision(site.id, validated.value, { createdByUserId: null, message });
+      const saved = await saveSiteAreaModulesDraftRevision(site.id, validated.value, { createdByUserId, message });
       writtenModules.push({ scope, areaMask, revisionId: saved.revisionId });
       record("modules", scope, saved.revisionId);
     }
 
     // Area structures.
     for (const [area, entry] of Object.entries(wanted.has("structure") ? parts.structure?.areas ?? {} : {})) {
-      const scope = `area:${area}`;
+      const scope = `structure:${area}` as const;
       if (!writes.has(scope)) continue;
       current = scope;
       const areaMask = resolvePhisCmsAreaMask(area);
@@ -527,7 +551,7 @@ export async function applyPhisSiteImport(
       const save = async (body: Record<string, unknown>, draft: CmsDraftWriteState | null) => {
         const validated = validateCmsAreaPresetWriteInput({ ...body, area, ...(draft ? { draft } : {}) });
         if (!validated.ok) throw new Error(describeValidation(validated));
-        return saveSiteAreaDraftRevision(site.id, validated.value, { createdByUserId: null, message });
+        return saveSiteAreaDraftRevision(site.id, validated.value, { createdByUserId, message });
       };
       const readDraft = async () => (await getSiteCurrentAreaDraft(site.id, { areaMask }))?.draft ?? null;
       let draft = await readDraft();
@@ -555,6 +579,7 @@ export async function applyPhisSiteImport(
       const saved = await save(body, draft ? { ...draft, nextNodeSequence: ids.nextNodeSequence ?? draft.nextNodeSequence } : null);
       placeholders.delete(scope);
       writtenAreas.push({ scope, areaMask, saved, tree: finalTree, content: finalContent });
+      collectWithdrawnContent(finalTree, finalContent);
       record("structure", scope, saved.revisionId);
     }
 
@@ -562,7 +587,7 @@ export async function applyPhisSiteImport(
     if (wanted.has("navigation")) {
       const navScopes = await readSiteTransferKeyedScopesWithDb(pool, site.id, "navigation");
       for (const [key, entry] of Object.entries(parts.navigation?.menus ?? {})) {
-        const scope = `navigation:${key}`;
+        const scope = `navigation:${key}` as const;
         if (!writes.has(scope)) continue;
         current = scope;
         const overlay = mapRefs(entry.overlay);
@@ -579,7 +604,7 @@ export async function applyPhisSiteImport(
             key,
             overlay: { navKey: key, itemOverrides: [], customItems: [], tombstones: [] },
             nextNodeSequence: published,
-          }, { createdByUserId: null });
+          }, { createdByUserId });
           placeholder(scope, async () => {
             await deleteSiteNavigationDraftRevision(site.id, { key });
           });
@@ -596,41 +621,104 @@ export async function applyPhisSiteImport(
           key,
           overlay: finalOverlay,
           nextNodeSequence,
-        }, { createdByUserId: null });
+        }, { createdByUserId });
         placeholders.delete(scope);
         writtenNavigations.push({ scope, key, revisionId: saved.revisionId });
         record("navigation", scope, saved.revisionId);
       }
     }
 
+    // Content on preset nodes no tree of the file binds: their ids are the same here.
+    const writtenContents = new Set(report.contents.filter((entry) => entry.action !== "unchanged").map((entry) => entry.instanceId));
+    const standalone: Array<PhisSiteTransferAreaContent | PhisSiteTransferPageContent> = [
+      ...(wanted.has("structure") ? parts.structure?.contents ?? [] : []),
+      ...(wanted.has("pages") ? parts.pages?.contents ?? [] : []),
+    ].filter((entry) => writtenContents.has(entry.instanceId));
+    if (standalone.length > 0) {
+      current = "content";
+      await writeImportedSiteWidgetContents({
+        siteId: site.id,
+        createdByUserId,
+        items: standalone.map((entry) => {
+          const assetId = entry.storage === "asset" && entry.value !== null ? plan.assetMap.get(entry.value as number) : null;
+          if (assetId === undefined) {
+            throw new Error(`The content of Widget ${entry.instanceId} shows Asset ${String(entry.value)}, which the plan did not map.`);
+          }
+          return {
+            instanceId: entry.instanceId,
+            storage: entry.storage,
+            value: entry.storage === "asset" ? assetId : mapRefs(entry.value),
+            referenceAreaId: resolvePhisCmsAreaMask(entry.area),
+            place: "presetKey" in entry
+              ? {
+                  scope: "page" as const,
+                  area: entry.area,
+                  pageScopeId: null,
+                  ownerModuleId: entry.ownerModuleId,
+                  presetKey: entry.presetKey,
+                }
+              : { scope: "area" as const, area: entry.area },
+          };
+        }),
+      });
+      for (const entry of standalone) {
+        contentsApplied.push({ instanceId: entry.instanceId, scope: formatPhisSiteTransferContentScope(entry), published: false });
+        if (entry.published) publishedContent.push(entry.instanceId);
+        if (entry.withdrawn) withdrawnContent.push(entry.instanceId);
+      }
+      logRuntimeEvent("info", "site.import.contents_written", {
+        message: "Site import wrote content without a tree.",
+        siteKey: site.key,
+        actorRole: actor.kind,
+        ...(actor.kind === "member" ? { userId: actor.userId } : {}),
+        targetType: "site-import-content",
+        meta: { contents: standalone.length },
+      });
+    }
+
+    // Marked while everything is still a Draft, so no publish from here on takes such a text for a new one.
+    await markSiteWidgetContentsWithdrawn({ siteId: site.id, instanceIds: withdrawnContent, takeOffLive: false });
+
     // Translations: added and updated, never deleted, in one transaction.
     if (wanted.has("translations") && parts.translations) {
       current = "translations";
       translationsWritten = await importSiteTranslations(site.id, parts.translations.entries);
-      record("translations", "translations", null);
+      record("translations", null, null);
     }
 
     // Only now is anything published: a failure above left the live Site as it was.
     if (publish) {
       const live = wanted.has("theme") ? parts.theme?.live ?? null : null;
       for (const theme of writtenThemes) {
-        current = `theme:${theme.key}`;
+        current = theme.scope;
         await publishSiteThemeRevision(site.id, { key: theme.key, revisionId: theme.revisionId, makeLive: theme.key === live });
-        recordPublished("theme", current, theme.revisionId);
+        recordPublished("theme", theme.scope, theme.revisionId);
       }
-      if (live != null && writes.has(PHIS_SITE_IMPORT_LIVE_THEME_SCOPE) && !writtenThemes.some((theme) => theme.key === live)) {
+      if (live != null && writesPart("theme") && !writtenThemes.some((theme) => theme.key === live)) {
         // The live Theme is the target's already, as stored: its published revision is published again.
-        current = PHIS_SITE_IMPORT_LIVE_THEME_SCOPE;
+        current = "live theme";
         const scope = await getSiteThemeScope(site.id, { key: live });
         if (!scope || scope.publishedRevisionId == null) throw new Error(`The target has no published Theme "${live}".`);
         guardDraft(`theme:${live}`, scope.workingDraftRevisionId != null);
         const result = await publishSiteThemeRevision(site.id, { key: live, revisionId: scope.publishedRevisionId });
-        recordPublished("theme", PHIS_SITE_IMPORT_LIVE_THEME_SCOPE, result.revisionId);
+        recordPublished("theme", null, result.revisionId);
       }
       for (const modules of writtenModules) {
         current = modules.scope;
         await publishSiteAreaModulesRevision(site.id, { areaMask: modules.areaMask, revisionId: modules.revisionId });
         recordPublished("modules", modules.scope, modules.revisionId);
+      }
+      // As a Builder publish does: activating a package's Module takes the products it proposes, as who activated it.
+      if (writtenModules.length > 0 && hooks.modulesPublished) {
+        try {
+          await hooks.modulesPublished();
+        } catch (hookError) {
+          logRuntimeEvent("error", "site.import.products_failed", {
+            message: "Taking the proposed products after an import published a Module selection failed.",
+            siteKey: site.key,
+            error: normalizeLogThrowable(hookError),
+          });
+        }
       }
       for (const { page, scope, saved } of writtenPages) {
         current = scope;
@@ -638,6 +726,7 @@ export async function applyPhisSiteImport(
           areaMask: resolvePhisCmsAreaMask(page.area),
           address: saved.address,
           revisionId: saved.revisionId,
+          texts: { mode: "none" },
         });
         collectPublishedContent(saved.tree, saved.content);
         recordPublished("pages", scope, saved.revisionId);
@@ -648,6 +737,7 @@ export async function applyPhisSiteImport(
           areaMask: area.areaMask,
           sourcePreset: area.saved.sourcePreset as Parameters<typeof publishSiteAreaRevision>[1]["sourcePreset"],
           revisionId: area.saved.revisionId,
+          texts: { mode: "none" },
         });
         collectPublishedContent(area.tree, area.content);
         recordPublished("structure", area.scope, area.saved.revisionId);
@@ -658,24 +748,35 @@ export async function applyPhisSiteImport(
         recordPublished("navigation", navigation.scope, navigation.revisionId);
       }
 
+      // What the source had withdrawn leaves the target's live Site with the same publish.
+      current = "content";
+      await markSiteWidgetContentsWithdrawn({ siteId: site.id, instanceIds: withdrawnContent, takeOffLive: true });
+
       // The content of what was published goes live with it, where it was live on the source.
       if (publishedContent.length > 0) {
         current = "content";
-        const rows = await readSiteWidgetContentRowsWithDb(pool, site.id, publishedContent);
-        for (const row of rows.values()) {
-          if (row.currentVersionId != null && row.currentVersionId !== row.publishedVersionId) {
-            const outcome = await publishSiteWidgetContent({ siteId: site.id, contentId: row.id, versionId: row.currentVersionId });
-            if (!outcome.ok) throw new Error(`Content of Widget ${row.instanceId} could not be published (${outcome.reason}).`);
+        const rows = [...(await readSiteWidgetContentRowsWithDb(pool, site.id, publishedContent)).values()];
+        // All of it in one transaction: it goes live together or not at all.
+        const items = rows.flatMap((row) => row.currentVersionId != null && row.currentVersionId !== row.publishedVersionId
+          ? [{ contentId: row.id, versionId: row.currentVersionId }]
+          : []);
+        if (items.length > 0) {
+          const outcome = await publishSiteWidgetContents({ siteId: site.id, items });
+          if (!outcome.ok) {
+            const refused = rows.find((row) => row.id === outcome.contentId);
+            throw new Error(`Content of Widget ${refused?.instanceId ?? outcome.contentId} could not be published (${outcome.reason}).`);
           }
         }
+        const live = new Set(publishedContent);
+        for (const entry of contentsApplied) entry.published = live.has(entry.instanceId);
       }
     }
   } catch (error) {
     await discardPlaceholders(site, placeholders);
-    throw new PhisSiteImportError(error, applied, current);
+    throw new PhisSiteImportError(error, applied, contentsApplied, current);
   }
 
-  return { ...report, applied, translationsWritten };
+  return { ...report, applied, contentsApplied, translationsWritten };
 }
 
 /**
@@ -700,6 +801,7 @@ async function discardPlaceholders(site: Site, placeholders: ReadonlyMap<string,
 /** One Page: its Working Draft (made first where ids need minting), its tree, its title and description. */
 async function writePage(
   site: Site,
+  createdByUserId: number | null,
   sameOrigin: boolean,
   page: PhisSiteTransferPage,
   tree: Record<string, unknown>,
@@ -719,7 +821,7 @@ async function writePage(
       sourceLocale: site.sourceLocale,
       pageInput: validated.value,
     });
-    return saveSitePageDraftRevision(site.id, withMeta.value, { createdByUserId: null, message });
+    return saveSitePageDraftRevision(site.id, withMeta.value, { createdByUserId, message });
   };
 
   let draft = await readDraft();

@@ -94,4 +94,89 @@ export const PHI_CORE_NOTICE_TOPICS: readonly PhiCoreNoticeTopicDescriptor[] = [
     resolved: [{ text: "The dunning reminded of every overdue invoice again." }],
     parameters: [{ name: "failed", type: "text" }],
   },
+  /*
+   * A Site's media library is close to the operator's limit (`phis site set --media-quota-bytes`): at 90 %
+   * of it stored, resolved below 85 % or when the limit is lifted. Judged by `upload-sessions.prune`. To the
+   * Admins, who can make room or ask the operator.
+   */
+  {
+    name: "media-site-limit-near",
+    severity: "warning",
+    audience: "admins",
+    subject: { text: "The site's media storage is almost full" },
+    lines: [
+      { text: "%1 percent of the site's media storage limit of %2 is in use.", parameters: ["percent", "limit"] },
+      { text: "Once the limit is reached, no file can be uploaded or imported. Delete files that are no longer needed, or ask the operator to raise the limit." },
+    ],
+    resolved: [{ text: "The site's media storage has room again." }],
+    parameters: [{ name: "percent", type: "text" }, { name: "limit", type: "text" }],
+  },
+  /*
+   * Subscriptions whose open period Core could not even try to charge on two days (PAYMENTS.md, dunning): the
+   * profile is disabled or its grant withdrawn, or the Provider or the tax engine does not answer. One notice
+   * per Site with their number; resolved once none is left. To the Managers of `core:accounting`.
+   */
+  {
+    name: "subscription-charges-unavailable",
+    severity: "error",
+    audience: { ladder: PHI_CORE_ACCOUNTING_LADDER, level: "manager" },
+    subject: { text: "Subscriptions cannot be charged" },
+    lines: [
+      { text: "%1 subscriptions could not be charged on two or more days, for a reason that is not the customer's.", parameters: ["waiting"] },
+      { text: "Check that the payment profile is enabled and granted and that the Provider and the tax engine answer; the server log names each (payment.subscription.postponed)." },
+      { text: "A subscription still not charged when its extended grace ends is canceled. One whose payment is unresolved does not end; where the Provider Add-on was removed, a person has to decide." },
+    ],
+    resolved: [{ text: "Every subscription can be charged again, or has ended." }],
+    parameters: [{ name: "waiting", type: "text" }],
+  },
+  /*
+   * A dispute (chargeback) of a payment (PAYMENTS.md, disputes). One notice per payment (key: its id), opened
+   * while the dispute waits, closed with its outcome (`won` or `lost`). To the Managers of `core:accounting`.
+   */
+  {
+    name: "payment-disputed",
+    severity: "warning",
+    audience: { ladder: PHI_CORE_ACCOUNTING_LADDER, level: "manager" },
+    subject: { text: "Payment %1 is disputed", parameters: ["reference"] },
+    lines: [
+      { text: "The payment Provider reports a dispute of the payment %1. Its money may already be off the balance.", parameters: ["reference"] },
+      { text: "The settlements of the payment show what moved. A dispute is answered at the Provider." },
+    ],
+    resolved: [{ text: "The dispute of payment %1 is closed: %2. The sale, its tax and what it granted stay as they are.", parameters: ["reference", "outcome"] }],
+    parameters: [{ name: "reference", type: "text" }, { name: "outcome", type: "text" }],
+  },
+  /*
+   * A closed dispute of a payment turned into the other outcome (`lost` -> `won` on appeal, or the reverse).
+   * One per payment, opened and closed at once.
+   */
+  {
+    name: "payment-dispute-changed",
+    severity: "warning",
+    audience: { ladder: PHI_CORE_ACCOUNTING_LADDER, level: "manager" },
+    subject: { text: "Dispute of payment %1: the outcome changed", parameters: ["reference"] },
+    lines: [
+      { text: "The dispute of payment %1 was reported %2 before and is now reported %3.", parameters: ["reference", "previous", "outcome"] },
+      { text: "Money moved again: the settlements of the payment show it. Check what the books say about this dispute." },
+    ],
+    resolved: [{ text: "The dispute of payment %1 now stands as %2. The sale, its tax and what it granted stay as they are.", parameters: ["reference", "outcome"] }],
+    parameters: [{ name: "reference", type: "text" }, { name: "previous", type: "text" }, { name: "outcome", type: "text" }],
+  },
+  /*
+   * A refund made at the Provider while a failed refund's tax reversal stood, which Core could not match to it
+   * (PAYMENTS.md section 5). One per new refund, opened and closed at once: a person corrects the books.
+   */
+  {
+    name: "payment-refund-unmatched",
+    severity: "warning",
+    audience: { ladder: PHI_CORE_ACCOUNTING_LADDER, level: "manager" },
+    subject: { text: "Check the books: a refund of payment %1", parameters: ["reference"] },
+    lines: [
+      { text: "The refund %1 over %2 of payment %3 (%4) was made at the payment Provider after a refund of this payment had failed.", parameters: ["refund", "amount", "reference", "payment"] },
+      { text: "Failed refunds not made good: %1.", parameters: ["failed"] },
+      { text: "The new refund stands on its own, with any tax reversal and credit note of its own. Where it made a failed refund good, the operator says so (phis payment refund settle); the answer names what to correct in the books." },
+    ],
+    resolved: [{ text: "Reported once for payment %1; PhiS changes nothing by itself.", parameters: ["reference"] }],
+    parameters: [{ name: "reference", type: "text" }, { name: "payment", type: "text" }, { name: "refund", type: "text" }, { name: "amount", type: "text" },
+      { name: "failed", type: "text" }],
+  },
 ];

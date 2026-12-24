@@ -284,8 +284,84 @@ Core enforces same currency, non-negative totals, captured amount no greater tha
 (section 12; under the fixed-total policy that is the agreed amount), and successful plus reserved
 refunds no greater than captured funds. Fulfilment remains the consumer's
 decision: it checks the captured amount against its own amount due, not merely the state name.
-Captured funds are not a claim of payout completion or immunity from later disputes. Payouts,
-settlement accounting, dispute workflows and platform commissions are outside this execution contract.
+Captured funds are not a claim of payout completion or immunity from later disputes. Payouts, answering a
+dispute and platform commissions are outside this execution contract.
+
+**A refund that fails later.** `succeeded` is not final: a Provider may report that the money came back
+(`failed`). Core takes exactly that transition, recomputes `refundedMinor`, says `payment.changed` with the
+refund's id and asks for the refund's settlements again. A tax reversal already recorded and a credit note
+already issued stand: the customer is still owed the money. `succeededAt` (set once, when Core first observed
+`succeeded`) says that a failed refund had succeeded. `refund({ replaces })` makes such a refund good: same
+`minor`, only once (another replacement is possible after the replacement itself failed), no `tax`
+(`invalid_input`); any other target is `invalid_state`. The new refund carries `replacesId`, and once it
+succeeded the first one's `taxTransactionId` and additions: no second reversal is recorded. A replacement that
+failed in turn before it carried that reversal is followed down to the refund it had replaced. Where none of
+them was ever reversed (the first failed before its task ran), the new refund records its own, by the first
+one's stated lines.
+
+**Refunds while a failed one is open.** A refund that had succeeded and failed is open while no pending or
+succeeded refund replaces it (a refund and its replacements are one claim on one amount), under every tax handling
+and whether or not a reversal was recorded. While one is open:
+
+- `refund` without `replaces`, whatever its amount, is refused (`invalid_state`; the message names the open
+  refunds and their minors): it would return, and document, the same money again. Money of another amount can
+  then be returned only at the Provider, or after the failed refunds are replaced.
+- A refund made at the Provider (in its dashboard) cannot name `replaces`. Where exactly one open refund has its
+  amount, Core takes it as if it did (`replacesId` set, no second reversal). Otherwise (another amount, or several
+  of that amount) it stands on its own, and Accounting gets the notice `payment-refund-unmatched`, naming the
+  payment, the new refund and the open ones. The notice is opened and closed at once. Core never chooses between
+  several. A refund first observed already `failed` or `canceled` takes nothing over.
+
+**Settled by hand.** `phis payment refund settle --site <key> --payment <id> --refund <failed refund id> --by <refund
+id>[,<refund id>...]` (operator, [docs/CLI.md](docs/CLI.md#payment-profiles)) states that refunds made at the
+Provider made a failed one good: succeeded refunds of the same payment that PhiS did not ask for and that replace
+nothing yet. Without `--apply` it only shows both sides. With it each gets `replacesId`, the payment's version moves
+and the consumer is told by `payment.changed`; where the amounts together differ from the failed one,
+`--accept-difference` is needed too. Under `stated` one reversal is kept for the money returned where that can be:
+a named refund not reversed yet carries the failed refund's reversal. A reversal Core has recorded is never taken
+back (`reinstate` refuses a refund's reversal): where a named refund has one of its own, the failed refund's is
+surplus (the others then record their own), and where the amounts differ, the carried one is too large or too small.
+The answer (`byHand`) says what Accounting books by hand. One refund cannot make two failed ones good.
+
+`listRefunds(paymentId)` answers every refund of a payment, oldest first, failed ones and those made outside
+PhiS included, at most 500: the consumer's own under `read`, or one the Add-on observes (then without
+`idempotencyKey`, as `getRefund` does); empty where the payment is unknown to it.
+
+**Disputes.** A Provider states a payment's disputes in one word (`observation.dispute`: `open` while any is
+open, else `lost` where any was lost, else `won`; absent or `null`: none). Core reads it anew with every
+observation and keeps it (`phis.payments.dispute`); a Provider that states none any more has closed an open
+dispute as `won`, and how a closed one ended stays. `PhisPaymentFlag.Disputed` (`open`) and `DisputeLost`
+(`lost`) follow the kept word; no captured or refunded amount changes. When the word moves, a first `won` and
+`lost` -> `won` included, Core asks for the capture's settlements again (14 days from now) and tells the
+Managers of `core:accounting`; where the flags change it also says `payment.changed` (to observers too):
+
+- `payment-disputed`, one per payment: open while the dispute waits, closed with `won` or `lost`. A dispute
+  first seen closed opens and closes it at once.
+- `payment-dispute-changed`: `lost` -> `won` or `won` -> `lost`, opened and closed at once.
+
+An inquiry that becomes a chargeback stays `open`, and its money is withdrawn only then. So Core also asks
+for the settlements again whenever an observation states a dispute whose movements are not recorded: `open` or
+`lost` without a `dispute` record, `won` with one and no `dispute-returned`. A lost dispute revokes nothing: the
+consumer decides what the sale still grants. A captured payment is not asked about on its own, so a dispute
+(or an escalation) whose notifications are all lost shows only after a `refresh`.
+
+**The limit of open dispute notices.** A Site has at most 20 `payment-disputed` notices open; a further one is
+not written, only logged: `notice.refused` (naming the topic) and `notice.core_failed`, whose `meta` carries
+`paymentId` and `reference` (`journalctl -u 'phis@*' | grep notice.core_failed`). Every payment with an open
+dispute, told or not, is found with:
+
+```sql
+SELECT p.id, p.record->>'reference' AS reference, p.updated_at FROM phis.payments p
+  JOIN phis.sites s ON s.id = p.site_id WHERE s.key = '<site key>' AND p.dispute = 'open' ORDER BY p.updated_at;
+```
+
+One whose notice was refused is reported when it closes, if there is room under the limit then.
+
+**Captured with 0.** Where a customer's code (`promotionCodes: "provider"`) brought the total to 0, the
+payment is `captured` with `capturedMinor` `"0"`: it is paid, owes no settlement task, is documented only
+where the Provider keeps a document, and cannot be refunded. Core accepts a capture of 0 in no other case.
+Such a code and `store` exclude each other (`invalid_input`), and so does `automatic` on a subscription's
+first payment.
 Stored payment methods and subscriptions are section 13.
 
 ## 6. Provider adapter
@@ -387,6 +463,7 @@ export interface PhisPaymentProviderV1 {
   recover(input: {
     command: PhisPaymentProviderCommand;
     binding: PhisPaymentProviderBinding | null;
+    submittedAt: string;
   }): Promise<PhisPaymentProviderExecution>;
   verifyNotification(input: {
     method: string;
@@ -427,7 +504,12 @@ not a network exception. A timeout, connection loss or unverifiable response aft
 `recover` establishes the result of the stored command by retrieving its remote object, using its
 operation correlation, or safely replaying the identical provider idempotency key within its documented
 retention window. If none is safe, it returns `unknown`. It must never create a replacement operation
-with a new key, another merchant account or another Provider. Complete observations reconcile all
+with a new key, another merchant account or another Provider. `submittedAt` is when Core reserved the
+command: it was not sent before, so it bounds the search. A Provider that lists its records completely and
+finds nothing answers `rejected` with `provider_unavailable` -- the command never arrived -- and only from
+`PHIS_PAYMENT_RECOVERY_ABSENCE_SECONDS` (600) on; Core treats an earlier such answer as `unknown` (the
+Core host's and database's clock must be kept by NTP: a command is looked for from its reservation on). The payment
+then ends `failed`, and the next hourly run or a new request can make another. Complete observations reconcile all
 refund records for that payment, including external refunds; a Provider may make multiple bounded API
 reads to obtain them. Observation and reconciliation never recreate a remote refund.
 
@@ -465,9 +547,13 @@ to unrelated Provider or consumer data.
 For `verified`, Core accepts the delivery id only after signature validation. For `lookup-required`,
 as with a classic Mollie notification, only a reference already bound to this profile's payment may
 be retrieved. The body supplies no trusted state. In both cases Core asks the authenticated Provider
-API for its current observation before updating payment records. A callback for an as-yet unknown
-remote reference is not remembered as processed: Core answers a retryable error while a pending create
-can be correlated, or the recovery path later establishes that payment's current result.
+API for its current observation before updating payment records.
+
+A verified delivery naming a payment this profile does not have (another Site, environment or integration on
+the same merchant account) is `ignored`: the Provider is answered 2xx, an info line
+`payment.notification.ignored` is logged and no receipt is kept. Two exceptions are refused as retryable:
+a reference that is no Core id (a Provider's own) while a creation under the profile is unresolved and has no
+binding, since the delivery may be faster than Core's answer; and a reference two payments answer to.
 
 Malformed/signature-rejected notifications fail without mutation. Unavailable credentials, verification
 services or Provider reads are retryable failures, not successful ignored deliveries. Unrelated events
@@ -554,7 +640,9 @@ not blindly replay an old command beyond the adapter's safe recovery window.
 Recovery is driven by a repeat of the same command, explicit `refresh`, an incoming notification or a
 bounded operator-invoked maintenance operation. There is no new per-instance polling timer. A provider
 read that is temporarily unavailable leaves the known state unchanged and reports that availability
-failure. It never marks an unknown operation failed merely because time passed.
+failure. It never marks an unknown operation failed merely because time passed: only a Provider's
+`rejected` does, and its `provider_unavailable` from `recover` only once the command is
+`PHIS_PAYMENT_RECOVERY_ABSENCE_SECONDS` old (section 6).
 
 ## 9. Minimum persistence and retention
 
@@ -834,10 +922,12 @@ a new one revokes the others and takes over their subscriptions. Storing needs t
 
 **A charge without the customer** is an ordinary payment with `initiator` `schedule` or `merchant`, no
 checkout, and operation action `charge`. It is not a consumer method: Core makes it for a subscription
-period under `automatic`, idempotent on a key derived from the subscription, the period and the attempt.
-Its answer is one of three: paid (or pending where `chargeResult` is `notified`); failed with
-`payment_declined`; or failed with `customer_action_required` or `stored_method_unavailable`, after which
-no retry can succeed without the payer. An unknown outcome is recovered, never sent again.
+period under `automatic`, idempotent on a key derived from the subscription, the period and the number of
+charges asked for. Its answer is one of these: paid (or pending where `chargeResult` is `notified`); failed
+with `payment_declined`; failed with `customer_action_required` or `stored_method_unavailable`, after which
+no retry can succeed without the payer; or refused with any other code, which says no charge was made for a
+reason that is not the payer's and uses no attempt (13.2). An unknown outcome is recovered, never sent
+again.
 
 ### 13.1 Collection modes
 
@@ -875,6 +965,25 @@ The first payment stores the method only under `automatic`. `replaceSubscription
   ends the subscription at once. Without a further attempt the customer may still settle the open period
   until the grace ends. Where the customer has to return (`CustomerActionRequired`), no attempt is made
   and the grace's end is the end; `replaceSubscriptionMethod` clears the bit and the schedule tries again.
+  A retry day that had already passed when the latest attempt was made (it came late) is dropped. An attempt
+  means a charge that was made: one that could not be (below) is not the latest attempt, and its retry day
+  stays owed.
+  A subscription collected automatically takes no promotion code (`promotionCodes: "provider"`) on any term,
+  `first` or `recurring`, at creation or in a change (`invalid_input`): each of its checkouts stores the method.
+- **A charge that cannot be made** (`automatic`): the profile is disabled, the grant withdrawn, the Provider
+  or the tax engine not reachable, or the Provider refused for a reason that is not the payer's
+  (`provider_unavailable`, `profile_unavailable`, `rate_limited`, `provider_rejected`, ...). It uses no
+  attempt, and the schedule looks again in an hour, also where an earlier charge of the period was declined
+  and the one that could not be made was a retry. The first time, the period's `graceEndsAt` moves on by
+  `dunning.unavailableDays` (0 to 30, stated by the consumer), once per period, capped so that
+  `graceDays` plus it stays below the shortest period; bound entitlements follow that date, and only the log
+  says more (`payment.subscription.postponed`). On the second day (UTC) without a possible charge the
+  subscription is `past_due` and says `ChargeUnavailable`, and the Managers of `core:accounting` are told
+  (`subscription-charges-unavailable`, one notice per Site with the number). A real attempt clears it; a
+  subscription ended for it keeps the flag. The period fails only when its grace has ended AND it could not
+  be charged on three different days, and never while a payment of it is unresolved, since money may have
+  moved (where the Provider Add-on was removed, a person decides). A decline counted after such a time keeps
+  the moved-on grace.
 
 | Status | Means |
 | --- | --- |
@@ -1119,7 +1228,9 @@ currency); the column goes by hand (DB.md) and every profile is probed again in 
 ## 15. Records: what was settled
 
 Beside the documents (section 16) Core records what each balance movement of a payment did to the merchant's
-balance at the Provider -- the capture, a refund, a refund that failed and came back, a dispute -- where the
+balance at the Provider -- the capture, a refund, a refund that failed and came back, a dispute's
+withdrawal and its return, a later adjustment: `kind` (`capture`, `refund`, `refund-returned`, `dispute`,
+`dispute-returned`, `adjustment`), with `refundId` exactly for `refund` and `refund-returned` -- where the
 payment's method declared `PhisPaymentCurrencyFeatureFlag.SettlementRecords` under the payment's policy
 (`PhisPaymentSettlement`: gross, settled, fee, withheld tax, net, exchange rate, available and booked at).
 Since phis-contracts faa7330 (owner, 2026-11-27) the amounts are **signed from the merchant's side**
@@ -1144,7 +1255,14 @@ the same `refundId`. `gross` stays the payment's or refund's magnitude in its ow
   correction is a further record). The task is done once the Provider answers `complete` and the capture
   or refund it stands for has a record; otherwise it is asked again after 5 minutes, 15 minutes, 1 hour,
   6 hours, then daily, for 14 days from the fact, and then given up (`failed`). A Provider that cannot be
-  reached uses no attempt; an answer that is refused does.
+  reached uses no attempt; an answer that is refused does. A dispute that moves (or whose movements are not
+  recorded yet) and a refund that fails open
+  the task of the capture or refund again, with 14 days counted anew.
+- **A given-up settlement task** is started again with `phis payment settlements retry --site <key>`
+  (`--payment <id>` for one payment, else every failed one of the Site): pending, 14 days counted anew.
+  **Rollout:** a Provider Add-on that states no `kind` on its settlement records has every answer refused, and
+  its tasks are given up after 14 days. Upgrade Core and the Provider Add-on (the Stripe adapter) together;
+  where the Add-on follows later than that, run the retry on each Site once it is in place.
 - **Checked.** Gross a non-negative amount in the payment's currency; the record balanced by the contract's one
   check, `isPhisPaymentSettlementBalanced` (signed minors without `-0`, one settlement currency, the sum exact
   on integers), which the table repeats (`payment_settlements_balanced_check`); an exchange rate a positive

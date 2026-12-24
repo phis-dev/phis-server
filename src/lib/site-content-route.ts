@@ -4,16 +4,18 @@ import { getMediaAssetBySiteAndId } from "@/db/media";
 import { getResolvedSiteContentByVersionIds, type SiteResolvedContentRecord } from "@/db/site-content";
 import {
   isSiteWidgetContentStorage,
-  publishSiteWidgetContent,
+  publishSiteWidgetContents,
   readSiteWidgetContentRowsWithDb,
+  readSiteWidgetContentWriters,
   saveSiteWidgetContent,
   SiteContentConflictError,
   SiteContentPrivateAssetError,
-  submitSiteWidgetContent,
+  submitSiteWidgetContents,
   withdrawSiteWidgetContent,
   withdrawSiteWidgetContentSubmission,
-  type SiteWidgetContentPlace,
-  type SiteWidgetContentPublishOutcome,
+  type SiteWidgetContentItem,
+  type SiteWidgetContentItemsOutcome,
+  type SiteWidgetContentPlaceInput,
   type SiteWidgetContentRow,
   type SiteWidgetContentStage,
 } from "@/db/site-widget-content";
@@ -60,6 +62,8 @@ export type SiteWidgetContentState = {
   currentVersionId: number | null;
   publishedVersionId: number | null;
   submittedVersionId: number | null;
+  /** Taken off the live Site, which only publishing this content puts back. */
+  withdrawn: boolean;
   /** The bound value in the stage asked for: a text, or an asset id. `null` where the stage has none. */
   value: string | number | null;
   /** The stage's version, resolved -- translated where a locale was asked for. */
@@ -91,6 +95,7 @@ async function readSiteWidgetContentStates(
       currentVersionId: row.currentVersionId,
       publishedVersionId: row.publishedVersionId,
       submittedVersionId: row.submittedVersionId,
+      withdrawn: row.withdrawn,
       value: content?.assetId ?? field?.source ?? null,
       content,
     };
@@ -126,7 +131,10 @@ export async function handleSiteWidgetContentRead(
   });
 }
 
-/** The Editor's read: every bound instance asked for, in its current stage and in the Site's own language. */
+/**
+ * The Editor's read: every bound instance asked for, in its current stage and in the Site's own language,
+ * with `currentWrittenAt` and `currentWrittenBy` of the current version.
+ */
 export async function handleSiteEditorContentRead(request: NextRequest) {
   const { context, error } = await requireSiteReviewApiContext(request);
   if (error) return error;
@@ -137,8 +145,15 @@ export async function handleSiteEditorContentRead(request: NextRequest) {
       { status: 400 },
     );
   }
+  const contents = await readSiteWidgetContentStates(context.site.id, instanceIds, "current", null);
+  const writers = await readSiteWidgetContentWriters(contents.flatMap((content) => content.currentVersionId ?? []));
   return NextResponse.json({
-    contents: await readSiteWidgetContentStates(context.site.id, instanceIds, "current", null),
+    contents: contents.map((content) => ({
+      ...content,
+      ...(content.currentVersionId == null
+        ? { currentWrittenAt: null, currentWrittenBy: null }
+        : writers.get(content.currentVersionId)),
+    })),
   });
 }
 
@@ -169,13 +184,16 @@ export async function handleSiteEditorContentWrite(request: NextRequest) {
   }
 
   const storage = body.storage;
-  let value: string | number;
+  let value: string | number | null;
   let asset: { title: string | null; altText: string | null } | null = null;
-  if (storage === "asset") {
+  if (storage === "asset" && body.value === null) {
+    // "No image": a version without an asset, saved and published like any other.
+    value = null;
+  } else if (storage === "asset") {
     const assetId = normalizeNullableInteger(body.value);
     const record = assetId != null && assetId > 0 ? await getMediaAssetBySiteAndId(site.id, assetId) : null;
     if (!record || assetId == null) {
-      return NextResponse.json({ error: "value must be a media asset of this Site." }, { status: 400 });
+      return NextResponse.json({ error: "value must be a media asset of this Site, or null for no image." }, { status: 400 });
     }
     value = assetId;
     asset = { title: record.title, altText: record.altText };
@@ -222,9 +240,10 @@ export async function handleSiteEditorContentWrite(request: NextRequest) {
 
 /**
  * Where the Editor wrote the content, as it says: the Page it had open, or the Area. Only kept for the
- * Publisher's queue, so a place that is not one is dropped rather than refused.
+ * Editor's lists, so a place that is not one is dropped rather than refused. A Site Page is stored by its
+ * scope (`saveSiteWidgetContent`).
  */
-function readSiteWidgetContentPlace(value: unknown, area: string): SiteWidgetContentPlace | null {
+function readSiteWidgetContentPlace(value: unknown, area: string): SiteWidgetContentPlaceInput | null {
   if (!value || typeof value !== "object") return null;
   const record = value as Record<string, unknown>;
   if (record.scope === "area") return { scope: "area", area };
@@ -236,22 +255,53 @@ function readSiteWidgetContentPlace(value: unknown, area: string): SiteWidgetCon
   return { scope: "page", area, path, ownerModuleId, presetKey };
 }
 
-function readContentAndVersion(body: Record<string, unknown>) {
-  const contentId = normalizeNullableInteger(body.contentId);
-  const versionId = normalizeNullableInteger(body.versionId);
-  return contentId != null && contentId > 0 && versionId != null && versionId > 0
-    ? { contentId, versionId }
+/** The most contents one act names. */
+const SITE_CONTENT_ITEMS_LIMIT = 200;
+
+/** `{ items: [{ contentId, versionId }] }`, each content named once. */
+function readContentItems(body: Record<string, unknown>): SiteWidgetContentItem[] | null {
+  const items = body.items;
+  if (!Array.isArray(items) || items.length === 0 || items.length > SITE_CONTENT_ITEMS_LIMIT) return null;
+  const read = items.flatMap((item) => {
+    const contentId = normalizeNullableInteger((item as Record<string, unknown> | null)?.contentId);
+    const versionId = normalizeNullableInteger((item as Record<string, unknown> | null)?.versionId);
+    return contentId != null && contentId > 0 && versionId != null && versionId > 0
+      ? [{ contentId, versionId }]
+      : [];
+  });
+  return read.length === items.length && new Set(read.map((item) => item.contentId)).size === read.length
+    ? read
     : null;
 }
 
-function toOutcomeResponse(outcome: SiteWidgetContentPublishOutcome) {
-  if (outcome.ok) return NextResponse.json(outcome);
-  return outcome.reason === "missing"
-    ? NextResponse.json({ error: "No such content." }, { status: 404 })
-    : NextResponse.json({ error: "That version is not the one this act applies to." }, { status: 409 });
+function invalidItemsResponse() {
+  return NextResponse.json(
+    { error: `items must list up to ${SITE_CONTENT_ITEMS_LIMIT} contentId and versionId pairs, each content once.` },
+    { status: 400 },
+  );
 }
 
-/** Puts the current version forward for publication (`POST`), or takes the submission back (`DELETE`). */
+function toOutcomeResponse(outcome: SiteWidgetContentItemsOutcome) {
+  if (outcome.ok) return NextResponse.json({ items: outcome.items });
+  return outcome.reason === "missing"
+    ? NextResponse.json(
+        { error: "No such content.", code: "content_missing", contentId: outcome.contentId },
+        { status: 404 },
+      )
+    : NextResponse.json(
+        {
+          error: "That version is not the one this act applies to.",
+          code: "content_version_mismatch",
+          contentId: outcome.contentId,
+        },
+        { status: 409 },
+      );
+}
+
+/**
+ * Puts current versions forward for publication (`POST { items }`, all or none, answering `{ items }`), or
+ * takes one submission back (`DELETE ?contentId=`).
+ */
 export async function handleSiteEditorContentSubmit(request: NextRequest) {
   const { context, error } = await requireSiteReviewApiContext(request);
   if (error) return error;
@@ -265,14 +315,15 @@ export async function handleSiteEditorContentSubmit(request: NextRequest) {
       ? NextResponse.json({ withdrawn: true })
       : NextResponse.json({ error: "No such content." }, { status: 404 });
   }
-  const target = readContentAndVersion(await readRequestBody(request));
-  if (!target) {
-    return NextResponse.json({ error: "contentId and versionId are required." }, { status: 400 });
-  }
-  return toOutcomeResponse(await submitSiteWidgetContent({ siteId: site.id, ...target }));
+  const items = readContentItems(await readRequestBody(request));
+  if (!items) return invalidItemsResponse();
+  return toOutcomeResponse(await submitSiteWidgetContents({ siteId: site.id, items }));
 }
 
-/** Puts a named version live (`POST`), or takes the content off the live Site (`DELETE`). */
+/**
+ * Puts named versions live (`POST { items }`, all or none, answering `{ items }`), or takes one content off
+ * the live Site (`DELETE ?contentId=`).
+ */
 export async function handleSiteEditorContentPublish(request: NextRequest) {
   const { context, error } = await requireSitePublisherApiContext(request);
   if (error) return error;
@@ -295,18 +346,16 @@ export async function handleSiteEditorContentPublish(request: NextRequest) {
     });
     return NextResponse.json({ withdrawn: true });
   }
-  const target = readContentAndVersion(await readRequestBody(request));
-  if (!target) {
-    return NextResponse.json({ error: "contentId and versionId are required." }, { status: 400 });
-  }
-  const outcome = await publishSiteWidgetContent({ siteId: site.id, ...target });
+  const items = readContentItems(await readRequestBody(request));
+  if (!items) return invalidItemsResponse();
+  const outcome = await publishSiteWidgetContents({ siteId: site.id, items });
   if (outcome.ok) {
     logRuntimeEvent("info", "site.editor.content.published", {
       area: "editor",
       message: "Widget content published.",
       siteKey: site.key,
       userId,
-      meta: target,
+      meta: { items },
     });
   }
   return toOutcomeResponse(outcome);

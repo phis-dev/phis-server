@@ -19,6 +19,7 @@ import { getPool } from "@/lib/db";
 import { readPhiGrantLocale, translatePhiLadderLabels } from "@/lib/grants-api";
 import { requireSiteAdminOnlyApiContext, requireSiteMaintainerApiContext } from "@/lib/guards/site-admin-api";
 import { PHI_BASE_ROLE_OPTIONS } from "@/lib/constants/phi-base-role-metadata";
+import { PHI_MEMBER_TOKEN_ROLE_RESERVED, phiRolesReservedFromMemberTokens } from "@/lib/member-token/reserved-roles";
 import { sendPhiPasswordSetupMail } from "@/lib/notifications/password-setup";
 import { addPhisSiteMember, normalizePhisCoreRoleFlags, PhisSiteMemberError, setPhisSiteMemberCoreRoles, buildPhisRoleTags } from "@/lib/site-members";
 import { logRuntimeEvent, normalizeLogThrowable } from "@/lib/log";
@@ -34,6 +35,8 @@ import {
   parseStrictPositiveInt,
   readRequestBody,
 } from "@/lib/helpers/request";
+import { hasPhiControlCharacters } from "@/lib/helpers/control-characters";
+import { isPhiAccountOwnedBySite } from "@/lib/site-account-ownership";
 
 import { PhiBaseRole, isPhiAdminExclusiveViolation, isPhiLadderKey } from "@phis/contracts/access";
 import { PHI_LADDER_DUTY_MASK } from "@phis/contracts/levels";
@@ -43,20 +46,15 @@ export const dynamic = "force-dynamic";
 
 type QueryValue = string | null;
 
-/**
- * An account is global: one address, one password, one profile, whichever Sites it belongs to. A Site
- * Admin governs all of it only while it belongs to their Site alone -- the Admin role grants no
- * cross-Site authority (AUTHORIZATION.md §3). Once other Sites share it, this Site keeps what is its
- * own, the membership with its roles and enabled state, and the person keeps the rest.
- */
-function isAccountOwnedBySite(account: { siteIds: readonly number[] }, siteId: number) {
-  return account.siteIds.length === 1 && account.siteIds[0] === siteId;
-}
-
 const ACCOUNT_SHARED_RESPONSE = {
   code: "account_shared",
   error:
     "This account also belongs to other sites; only its roles and enabled state can be changed here.",
+} as const;
+
+const TOKEN_ACCOUNT_ACCESS_RESPONSE = {
+  code: "member_token_account_access",
+  error: "A member token cannot change an e-mail address or send a password mail. Do this signed in.",
 } as const;
 
 /** A Site Admin holds no other Core role: Admin passes every role check already, so the combination is refused, never trimmed. */
@@ -326,6 +324,10 @@ export async function GET(request: NextRequest) {
   });
 }
 
+/**
+ * Adds a person to the Site with the named Core roles (`addPhisSiteMember`). With a member token, naming
+ * Admin or Maintainer is `403 member_token_role_reserved`, nothing added.
+ */
 export async function POST(request: NextRequest) {
   const { context, error } = await requireSiteAdminOnlyApiContext(request);
   if (error) {
@@ -344,6 +346,14 @@ export async function POST(request: NextRequest) {
 
   if (!email || !firstName || !lastName) {
     return NextResponse.json({ error: "Missing required fields." }, { status: 400 });
+  }
+
+  if ([firstName, lastName, companyName ?? "", displayName ?? ""].some((value) => hasPhiControlCharacters(value))) {
+    return NextResponse.json({ error: "A name holds no control characters." }, { status: 400 });
+  }
+
+  if (context.token && phiRolesReservedFromMemberTokens(roleFlags)) {
+    return NextResponse.json(PHI_MEMBER_TOKEN_ROLE_RESERVED, { status: 403 });
   }
 
   try {
@@ -374,7 +384,9 @@ export async function POST(request: NextRequest) {
 /**
  * Saves one user: name, address, own Core roles (Staff kept unless `staff: false`, `applyStaffRule`) and
  * enabled state, in one transaction (AUTHORIZATION.md section 5). Levels and duties are not saved here; they
- * are granted through `/api/site/grants`. The answer carries `standing` as `GET ?userId=` does. Admin together with any
+ * are granted through `/api/site/grants`. With a member token, a changed address or `changePassword` is
+ * `403 member_token_account_access`, nothing saved. With a member token, any save of another member who is
+ * Admin or Maintainer, or that would make them one, is `403 member_token_role_reserved`. The answer carries `standing` as `GET ?userId=` does. Admin together with any
  * other Core role is refused: `400 admin_exclusive`, nothing saved.
  */
 export async function PUT(request: NextRequest) {
@@ -426,6 +438,10 @@ export async function PUT(request: NextRequest) {
     return NextResponse.json({ error: "Missing required fields." }, { status: 400 });
   }
 
+  if ([requestedFirstName, requestedLastName, requestedCompanyName ?? "", requestedDisplayName ?? ""].some((value) => hasPhiControlCharacters(value))) {
+    return NextResponse.json({ error: "A name holds no control characters." }, { status: 400 });
+  }
+
   if (body.addonRoles !== undefined) {
     return NextResponse.json({ error: "addonRoles is gone; levels and duties are granted through /api/site/grants." }, { status: 400 });
   }
@@ -442,12 +458,21 @@ export async function PUT(request: NextRequest) {
     return NextResponse.json({ error: "Enabled state changes are not allowed for your own account." }, { status: 403 });
   }
 
+  if (context.token && !isSelf && phiRolesReservedFromMemberTokens(currentMembership?.coreRoleFlags ?? 0, effectiveRoleFlags)) {
+    return NextResponse.json(PHI_MEMBER_TOKEN_ROLE_RESERVED, { status: 403 });
+  }
+
+  // A member token never moves an address or mails a password link: a stolen one would take the account over.
+  if (context.token && (changePassword || requestedEmail !== target.emailNormalized)) {
+    return NextResponse.json(TOKEN_ACCOUNT_ACCESS_RESPONSE, { status: 403 });
+  }
+
   const existingUser = await getUserAccountByEmail(requestedEmail);
   if (existingUser && existingUser.id !== target.id) {
     return NextResponse.json({ error: "Email already exists." }, { status: 409 });
   }
 
-  const ownsAccount = isAccountOwnedBySite(target, site.id);
+  const ownsAccount = isPhiAccountOwnedBySite(target, site.id);
   if (!ownsAccount) {
     // The edit form sends the whole record, so a role change arrives with the address and name as they
     // are; only a value that actually differs reaches into the account the other Sites share.
@@ -551,7 +576,8 @@ export async function PUT(request: NextRequest) {
 /**
  * One switch on one membership: `enabled` (the Site Admin's), or `staff` -- making an existing account Staff
  * is the Maintainer's as well as the Admin's (owner, 2026-12-08), taking Staff away is the Admin's. Never on
- * one's own account.
+ * one's own account. With a member token, an Admin's or Maintainer's membership is
+ * `403 member_token_role_reserved`.
  */
 export async function PATCH(request: NextRequest) {
   const body = await readRequestBody(request);
@@ -590,6 +616,13 @@ export async function PATCH(request: NextRequest) {
     return NextResponse.json({ error: "Enabled state changes are not allowed for your own account." }, { status: 403 });
   }
 
+  if (context.token) {
+    const membership = await getUserSiteMembership(userId, site.id);
+    if (phiRolesReservedFromMemberTokens(membership?.coreRoleFlags ?? 0)) {
+      return NextResponse.json(PHI_MEMBER_TOKEN_ROLE_RESERVED, { status: 403 });
+    }
+  }
+
   const updated = await setAdminUserEnabled(userId, site.id, enabledValue);
   if (!updated) {
     return NextResponse.json({ error: "User not found." }, { status: 404 });
@@ -623,6 +656,9 @@ async function patchStaff(request: NextRequest, body: Record<string, unknown>) {
   const membership = await getUserSiteMembership(userId, context.site.id);
   if (!membership) {
     return NextResponse.json({ error: "User not found." }, { status: 404 });
+  }
+  if (context.token && phiRolesReservedFromMemberTokens(membership.coreRoleFlags)) {
+    return NextResponse.json(PHI_MEMBER_TOKEN_ROLE_RESERVED, { status: 403 });
   }
   const coreRoleFlags = body.staff === true
     ? membership.coreRoleFlags | PhiBaseRole.Staff

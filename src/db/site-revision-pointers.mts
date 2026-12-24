@@ -51,19 +51,19 @@ export const LIVE_REVISION_POINTERS: Partial<Record<PhiCmsReferenceSourceKind, {
 }>> = {
   [PhiCmsReferenceSourceKind.Page]: {
     table: "phis.site_page_scopes",
-    columns: ["published_revision_id", "working_draft_revision_id"],
+    columns: ["published_revision_id", "working_draft_revision_id", "submitted_revision_id"],
   },
   [PhiCmsReferenceSourceKind.Navigation]: {
     table: "phis.site_nav_scopes",
-    columns: ["published_revision_id", "working_draft_revision_id"],
+    columns: ["published_revision_id", "working_draft_revision_id", "submitted_revision_id"],
   },
   [PhiCmsReferenceSourceKind.Area]: {
     table: "phis.site_area_scopes",
-    columns: ["published_revision_id", "working_draft_revision_id"],
+    columns: ["published_revision_id", "working_draft_revision_id", "submitted_revision_id"],
   },
   [PhiCmsReferenceSourceKind.Theme]: {
     table: "phis.site_theme_scopes",
-    columns: ["published_revision_id", "working_draft_revision_id"],
+    columns: ["published_revision_id", "working_draft_revision_id", "submitted_revision_id"],
   },
 };
 
@@ -109,15 +109,18 @@ export async function setSiteRevisionScopePointersWithDb(
   input: {
     publishedRevisionId: number | null;
     workingDraftRevisionId: number | null;
+    /** Left as it is when not named: a save keeps a submission standing. */
+    submittedRevisionId?: number | null;
   },
 ) {
+  const submitted = input.submittedRevisionId;
   await db.query(
     `UPDATE phis.${table.scopeTable}
      SET published_revision_id = $2,
-         working_draft_revision_id = $3,
+         working_draft_revision_id = $3,${submitted === undefined ? "" : "\n         submitted_revision_id = $4,"}
          updated_at = NOW()
      WHERE id = $1`,
-    [scopeId, input.publishedRevisionId, input.workingDraftRevisionId],
+    [scopeId, input.publishedRevisionId, input.workingDraftRevisionId, ...(submitted === undefined ? [] : [submitted])],
   );
   await pruneSiteRevisionScopeReferencesWithDb(db, table, scopeId);
 }

@@ -1,18 +1,21 @@
 import "server-only";
 
 import type { PoolClient } from "pg";
+import { readPhisReportedSitePackageNames } from "@/db/site-builds.mts";
 import { listSiteModuleMediaAssetReferences, listSiteModuleMediaFolderBranchReferences } from "@/db/site-module-media";
-import { resolvePhiConfigPaths } from "@/lib/config-files";
 import { getPool } from "@/lib/db";
-import { readSiteModuleDesiredState } from "@/lib/site-module-desired-state.mts";
 
-type ModuleReference = { siteKey: string; packageName: string; key: string };
+type ModuleReference = { packageName: string };
 
-function installedReferences<T extends ModuleReference>(rows: T[]): T[] {
+/**
+ * The references a manual deletion has to respect: those of a package that a release the Site reported holds,
+ * running or kept. Without a report nothing is known to be gone, so every reference counts.
+ */
+async function installedReferences<T extends ModuleReference>(db: Pick<PoolClient, "query">, siteId: number, rows: T[]): Promise<T[]> {
   if (rows.length === 0) return [];
-  // Read on every deletion: module del/rebind takes effect without a Core restart or cache expiry.
-  const state = readSiteModuleDesiredState(resolvePhiConfigPaths().root);
-  return rows.filter((row) => state.sites[row.siteKey]?.modules.some((entry) => entry.packageName === row.packageName));
+  // Read on every deletion: a new report takes effect without a Core restart or cache expiry.
+  const reported = await readPhisReportedSitePackageNames(db, siteId);
+  return reported ? rows.filter((row) => reported.has(row.packageName)) : rows;
 }
 
 export async function collectInstalledModuleMediaAssetReferences(
@@ -20,9 +23,10 @@ export async function collectInstalledModuleMediaAssetReferences(
   assetId: number,
   db: Pick<PoolClient, "query"> = getPool(),
 ) {
-  return installedReferences(await listSiteModuleMediaAssetReferences(db, siteId, assetId));
+  return installedReferences(db, siteId, await listSiteModuleMediaAssetReferences(db, siteId, assetId));
 }
 
 export async function collectInstalledModuleMediaFolderReferences(siteId: number, spaceId: number, folderId: number) {
-  return installedReferences(await listSiteModuleMediaFolderBranchReferences(getPool(), siteId, spaceId, folderId));
+  const db = getPool();
+  return installedReferences(db, siteId, await listSiteModuleMediaFolderBranchReferences(db, siteId, spaceId, folderId));
 }

@@ -1,34 +1,75 @@
 import "server-only";
 
 import { getPool } from "@/lib/db";
-import { userDisplayNameSql } from "@/db/user-profiles";
+import {
+  clipSiteContentPreview,
+  readSiteContentPerson,
+  SITE_CONTENT_PREVIEW_SQL,
+  siteContentPersonSql,
+  toSiteContentIso,
+  type SiteContentPerson,
+  type SiteContentPersonColumns,
+} from "@/db/site-content-people";
+import { readSiteTreeBoundInstanceIds } from "@/db/site-tree-texts";
+import { SITE_CONTENT_FLAG_WITHDRAWN } from "@/db/site-content";
 import { resolvePhisCmsAreaKey } from "@/lib/constants/cms-areas";
+import { hasPhiFlag } from "@/lib/helpers/flags";
+import { PhiCmsRevisionFlags } from "@phis/contracts/cms";
 import { SITE_CONTENT_ENTRY_KINDS, type SiteContentEntryKind } from "@/db/site-content-entries";
-import { SITE_WIDGET_CONTENT_TYPES, type SiteWidgetContentPlace } from "@/db/site-widget-content";
+import {
+  isPresetWidgetInstance,
+  SITE_WIDGET_CONTENT_TYPES,
+} from "@/db/site-widget-content";
+import { readSiteWidgetContentPlaces, type SiteWidgetContentPlaceView } from "@/db/site-content-places";
 
 /*
- * The Publisher's queue (CONTENT.md, Submission): everything that waits for somebody to put it live.
+ * The Publisher's queue (CONTENT.md, Submission): everything somebody put forward.
  *
- * Three kinds of thing wait. A Widget's content an Author submitted; a content type's entry an Author
- * submitted; and the structure of a Page or an Area a Builder saved as a Working Draft -- structure has no
- * submission, because a Builder's draft is the request. Drafts in progress -- content saved and not
- * submitted -- are not queued: they are visible to everybody who edits, and nobody asked for them yet.
+ * A Page, an Area's structure or Module selection, a Navigation and a Theme wait once they were submitted;
+ * a Working Draft nobody submitted does not. The texts of a submitted Page or Area shell are listed inside
+ * its entry. A Widget's content submitted on its own, and a content type's entry, wait as rows of their own.
  */
 
-export type SiteReleasePerson = { userId: number; name: string | null; email: string | null };
+export type SiteReleasePerson = SiteContentPerson;
+
+type SiteReleaseStorage = "text" | "html" | "markdown" | "asset";
+
+/** One text a release of its Page or Area would put live. */
+export type SiteReleaseText = {
+  contentId: number;
+  instanceId: string;
+  storage: SiteReleaseStorage;
+  /** What the release publishes and names: the submitted version, or the current one of a new text. */
+  versionId: number;
+  currentVersionId: number | null;
+  publishedVersionId: number | null;
+  /** False for a text that was never published and goes live with the Page without a submission. */
+  submitted: boolean;
+  preview: string | null;
+  writtenAt: string;
+  writtenBy: SiteReleasePerson | null;
+};
+
+type SiteReleaseSubmitted = {
+  revisionId: number;
+  submittedAt: string;
+  submittedBy: SiteReleasePerson | null;
+  /** The writer kept saving after the submission: a later Working Draft is open. */
+  draftAhead: boolean;
+};
 
 export type SiteReleaseItem =
   | {
       kind: "content";
       contentId: number;
       instanceId: string;
-      storage: "text" | "html" | "markdown" | "asset";
+      storage: SiteReleaseStorage;
       submittedVersionId: number;
       currentVersionId: number | null;
       publishedVersionId: number | null;
       /** The submitted words, cut to a line; an asset answers its id. */
       preview: string | null;
-      place: SiteWidgetContentPlace | null;
+      place: SiteWidgetContentPlaceView | null;
       writtenAt: string;
       writtenBy: SiteReleasePerson | null;
     }
@@ -44,33 +85,44 @@ export type SiteReleaseItem =
       writtenAt: string;
       writtenBy: SiteReleasePerson | null;
     }
-  | {
+  | (SiteReleaseSubmitted & {
       kind: "page";
       area: string;
+      /** The address the Page is published by; `pendingPath` moves it with the release. */
       path: string | null;
+      pendingPath: string | null;
       ownerModuleId: string | null;
       presetKey: string | null;
-      revisionId: number;
-      savedAt: string;
-      savedBy: SiteReleasePerson | null;
-    }
-  | {
+      change: "new" | "update" | "delete" | "address";
+      texts: SiteReleaseText[];
+      /** Widgets the Site added that have no words at all and would show nothing. */
+      emptyTexts: number;
+    })
+  | (SiteReleaseSubmitted & {
       kind: "area";
       area: string;
-      /** Which of the Area's two Working Drafts: its structure, or its Module selection. */
+      /** Which of the Area's two halves: its structure, or its Module selection. */
       part: "structure" | "modules";
-      revisionId: number;
-      /**
-       * The Shell preset the structure draft stands on, which its publish names. Null for a Modules
-       * draft: the Module selection names no shell.
-       */
+      /** The Shell preset the structure stands on, which its release names. Null for a Module selection. */
       ownerModuleId: string | null;
       presetKey: string | null;
-      savedAt: string;
-      savedBy: SiteReleasePerson | null;
-    };
+      texts: SiteReleaseText[];
+      emptyTexts: number;
+    })
+  | (SiteReleaseSubmitted & {
+      kind: "navigation";
+      area: string;
+      /** `area:key`, as the publish and submit routes take it. */
+      key: string;
+      label: string | null;
+    })
+  | (SiteReleaseSubmitted & {
+      kind: "theme";
+      key: string;
+      label: string | null;
+    });
 
-const STORAGE_BY_TYPE = new Map<number, "text" | "html" | "markdown" | "asset">([
+const STORAGE_BY_TYPE = new Map<number, SiteReleaseStorage>([
   [4, "asset"],
   [5, "text"],
   [6, "html"],
@@ -82,157 +134,194 @@ const ENTRY_KIND_BY_TYPE = new Map<number, SiteContentEntryKind>(
     .map(([kind, declaration]) => [declaration.type, kind]),
 );
 
-/** The most a queue answers; a Site with more waiting than this has a different problem. */
+/** The most a queue answers of one kind; a Site with more waiting than this has a different problem. */
 const SITE_RELEASES_LIMIT = 200;
 
-function personSql(alias: string, idExpression: string) {
+type SubmittedRow = SiteContentPersonColumns & {
+  revision_id: number;
+  draft_revision_id: number | null;
+  submitted_at: string;
+};
+
+function submittedSql() {
+  const person = siteContentPersonSql("(r.meta_json #>> '{submitted,byUserId}')::int");
   return {
-    columns: `${idExpression} AS ${alias}_user_id,
-              ${userDisplayNameSql(`${alias}_profile`)} AS ${alias}_user_name,
-              ${alias}_directory.email_normalized AS ${alias}_user_email`,
-    joins: `LEFT JOIN phis.user_profiles ${alias}_profile ON ${alias}_profile.user_id = ${idExpression}
-            LEFT JOIN phis.user_account_directory ${alias}_directory ON ${alias}_directory.id = ${idExpression}`,
+    columns: `r.id AS revision_id, r.meta_json #>> '{submitted,at}' AS submitted_at, ${person.columns}`,
+    joins: person.joins,
   };
 }
 
-type PersonColumns = { person_user_id: number | null; person_user_name: string | null; person_user_email: string | null };
-
-function readPerson(row: PersonColumns): SiteReleasePerson | null {
-  return row.person_user_id == null
-    ? null
-    : { userId: row.person_user_id, name: row.person_user_name, email: row.person_user_email };
-}
-
-function toIso(value: Date | string) {
-  return value instanceof Date ? value.toISOString() : new Date(value).toISOString();
-}
-
-function readPlace(meta: unknown): SiteWidgetContentPlace | null {
-  const place = (meta as { place?: unknown } | null)?.place;
-  if (!place || typeof place !== "object") return null;
-  const record = place as Record<string, unknown>;
-  if (typeof record.area !== "string") return null;
-  if (record.scope === "area") return { scope: "area", area: record.area };
-  if (record.scope !== "page") return null;
-  const text = (value: unknown) => (typeof value === "string" && value ? value : null);
+function readSubmitted(row: SubmittedRow): SiteReleaseSubmitted {
   return {
-    scope: "page",
-    area: record.area,
-    path: text(record.path),
-    ownerModuleId: text(record.ownerModuleId),
-    presetKey: text(record.presetKey),
+    revisionId: row.revision_id,
+    submittedAt: toSiteContentIso(row.submitted_at),
+    submittedBy: readSiteContentPerson(row),
+    draftAhead: row.draft_revision_id != null && row.draft_revision_id !== row.revision_id,
   };
 }
 
-function clip(value: string | null, length = 160) {
-  if (!value) return null;
-  const line = value.replace(/\s+/g, " ").trim();
-  return line.length > length ? `${line.slice(0, length - 1)}…` : line;
+type ContentRow = SiteContentPersonColumns & {
+  id: number;
+  type: number;
+  slug: string;
+  instance_id: string | null;
+  meta: unknown;
+  submitted_version_id: number | null;
+  current_version_id: number | null;
+  published_version_id: number | null;
+  flags: number;
+  version_id: number | null;
+  asset_id: number | null;
+  written_at: Date | null;
+  preview: string | null;
+};
+
+/** Content rows with the version a release would publish: the submitted one, else the current one. */
+function contentSql(where: string, tail = "") {
+  const writer = siteContentPersonSql("v.created_by_user_id");
+  return `SELECT c.id, c.type, c.slug, c.instance_id, c.meta,
+                 c.submitted_version_id, c.current_version_id, c.published_version_id, c.flags,
+                 v.id AS version_id, v.asset_id, v.created_at AS written_at,
+                 ${writer.columns},
+                 ${SITE_CONTENT_PREVIEW_SQL} AS preview
+          FROM phis.site_content c
+          LEFT JOIN phis.site_content_versions v
+            ON v.id = COALESCE(c.submitted_version_id, c.current_version_id)
+          ${writer.joins}
+          WHERE c.site_id = $1 AND ${where}
+          ${tail}`;
+}
+
+function contentPreview(row: ContentRow) {
+  return row.asset_id != null ? String(row.asset_id) : clipSiteContentPreview(row.preview);
+}
+
+/** The texts a release of one tree would publish, and how many of its Widgets have none at all. */
+function treeTexts(tree: unknown, deleted: boolean, rows: ReadonlyMap<string, ContentRow>) {
+  const texts: SiteReleaseText[] = [];
+  let emptyTexts = 0;
+  for (const instanceId of deleted ? [] : readSiteTreeBoundInstanceIds(tree)) {
+    const row = rows.get(instanceId);
+    if (!row || row.current_version_id == null) {
+      // A preset node without a row shows the preset's value.
+      if (!isPresetWidgetInstance(instanceId)) emptyTexts += 1;
+      continue;
+    }
+    // A release leaves a withdrawn text offline; a submission on it waits in a row of its own.
+    if (hasPhiFlag(row.flags, SITE_CONTENT_FLAG_WITHDRAWN)) continue;
+    const storage = STORAGE_BY_TYPE.get(row.type);
+    const submitted = row.submitted_version_id != null;
+    if (!storage || row.version_id == null || (!submitted && row.published_version_id != null)) continue;
+    texts.push({
+      contentId: row.id,
+      instanceId,
+      storage,
+      versionId: row.version_id,
+      currentVersionId: row.current_version_id,
+      publishedVersionId: row.published_version_id,
+      submitted,
+      preview: contentPreview(row),
+      writtenAt: toSiteContentIso(row.written_at!),
+      writtenBy: readSiteContentPerson(row),
+    });
+  }
+  return { texts, emptyTexts };
 }
 
 /** Everything of this Site that waits for a Publisher, newest first within each kind. */
 export async function listSiteReleases(siteId: number): Promise<SiteReleaseItem[]> {
   const pool = getPool();
-  const writer = personSql("person", "v.created_by_user_id");
-  const saver = personSql("person", "COALESCE((r.meta_json #>> '{saved,byUserId}')::int, r.created_by_user_id)");
+  const submitted = submittedSql();
 
-  const [contents, pages, areas] = await Promise.all([
-    pool.query<PersonColumns & {
-      id: number;
-      type: number;
-      slug: string;
-      instance_id: string | null;
-      meta: unknown;
-      submitted_version_id: number;
-      current_version_id: number | null;
-      published_version_id: number | null;
-      asset_id: number | null;
-      written_at: Date;
-      preview: string | null;
-    }>(
-      `SELECT c.id, c.type, c.slug, c.instance_id, c.meta,
-              c.submitted_version_id, c.current_version_id, c.published_version_id,
-              v.asset_id, v.created_at AS written_at,
-              ${writer.columns},
-              (SELECT msg.msg
-               FROM phis.site_content_version_text xt
-               JOIN phis.tr_site_msg msg ON msg.id = xt.msg_id
-               WHERE xt.version_id = v.id
-               ORDER BY CASE xt.field_name WHEN 'title' THEN 0 ELSE 1 END, xt.field_name
-               LIMIT 1) AS preview
-       FROM phis.site_content c
-       JOIN phis.site_content_versions v ON v.id = c.submitted_version_id
-       ${writer.joins}
-       WHERE c.site_id = $1
-         AND c.submitted_version_id IS NOT NULL
-       ORDER BY v.created_at DESC, c.id DESC
-       LIMIT $2`,
-      [siteId, SITE_RELEASES_LIMIT],
-    ),
-    pool.query<PersonColumns & {
+  const [pages, areas, navigations, themes] = await Promise.all([
+    pool.query<SubmittedRow & {
       area_id: number;
       path: string | null;
       draft_path: string | null;
       owner_module_id: string | null;
       preset_key: string | null;
-      revision_id: number;
-      has_draft: boolean;
-      saved_at: string | Date | null;
-      created_at: Date;
+      published_revision_id: number | null;
+      flags: number;
+      tree_json: unknown;
     }>(
-      // A rename writes no revision: such a Page waits with its published one, which publishing may name
-      // again while no Draft is open. When it was asked for is the Scope's own change, by nobody recorded.
-      `SELECT s.area_id, s.path, s.draft_path, s.owner_module_id, s.preset_key,
-              r.id AS revision_id, s.working_draft_revision_id IS NOT NULL AS has_draft,
-              CASE WHEN s.working_draft_revision_id IS NULL THEN s.updated_at
-                   ELSE (r.meta_json #>> '{saved,at}')::timestamptz END AS saved_at,
-              r.created_at,
-              ${saver.columns}
+      `SELECT s.area_id, s.path, s.draft_path, s.owner_module_id, s.preset_key, s.published_revision_id,
+              s.working_draft_revision_id AS draft_revision_id, r.flags, r.tree_json, ${submitted.columns}
        FROM phis.site_page_scopes s
-       JOIN phis.site_page_revisions r ON r.id = COALESCE(
-              s.working_draft_revision_id,
-              CASE WHEN s.draft_path IS NOT NULL THEN s.published_revision_id END)
-       ${saver.joins}
+       JOIN phis.site_page_revisions r ON r.id = s.submitted_revision_id
+       ${submitted.joins}
        WHERE s.site_id = $1
-       ORDER BY COALESCE(
-                  CASE WHEN s.working_draft_revision_id IS NULL THEN s.updated_at
-                       ELSE (r.meta_json #>> '{saved,at}')::timestamptz END,
-                  r.created_at) DESC
+       ORDER BY r.meta_json #>> '{submitted,at}' DESC, r.id DESC
        LIMIT $2`,
       [siteId, SITE_RELEASES_LIMIT],
     ),
-    pool.query<PersonColumns & {
+    pool.query<SubmittedRow & {
       area_id: number;
       part: "structure" | "modules";
-      revision_id: number;
       owner_module_id: string | null;
       preset_key: string | null;
-      saved_at: string | null;
-      created_at: Date;
+      tree_json: unknown;
     }>(
-      `SELECT drafts.area_id, drafts.part, r.id AS revision_id,
+      `SELECT s.area_id, part.part, part.draft_revision_id,
               r.tree_json #>> '{sourcePreset,ownerModuleId}' AS owner_module_id,
               r.tree_json #>> '{sourcePreset,presetKey}' AS preset_key,
-              r.meta_json #>> '{saved,at}' AS saved_at, r.created_at,
-              ${saver.columns}
-       FROM (
-         SELECT s.area_id, 'structure' AS part, s.working_draft_revision_id AS revision_id
-         FROM phis.site_area_scopes s
-         WHERE s.site_id = $1 AND s.working_draft_revision_id IS NOT NULL
-         UNION ALL
-         SELECT s.area_id, 'modules' AS part, s.working_module_draft_revision_id
-         FROM phis.site_area_scopes s
-         WHERE s.site_id = $1 AND s.working_module_draft_revision_id IS NOT NULL
-       ) drafts
-       JOIN phis.site_area_revisions r ON r.id = drafts.revision_id
-       ${saver.joins}
-       ORDER BY COALESCE((r.meta_json #>> '{saved,at}')::timestamptz, r.created_at) DESC`,
+              CASE WHEN part.part = 'structure' THEN r.tree_json END AS tree_json,
+              ${submitted.columns}
+       FROM phis.site_area_scopes s
+       CROSS JOIN LATERAL (
+         VALUES ('structure', s.submitted_revision_id, s.working_draft_revision_id),
+                ('modules', s.submitted_module_revision_id, s.working_module_draft_revision_id)
+       ) AS part(part, revision_id, draft_revision_id)
+       JOIN phis.site_area_revisions r ON r.id = part.revision_id
+       ${submitted.joins}
+       WHERE s.site_id = $1
+       ORDER BY r.meta_json #>> '{submitted,at}' DESC, r.id DESC`,
       [siteId],
+    ),
+    pool.query<SubmittedRow & { key: string; label: string | null }>(
+      `SELECT s.key, s.label, s.working_draft_revision_id AS draft_revision_id, ${submitted.columns}
+       FROM phis.site_nav_scopes s
+       JOIN phis.site_nav_revisions r ON r.id = s.submitted_revision_id
+       ${submitted.joins}
+       WHERE s.site_id = $1
+       ORDER BY r.meta_json #>> '{submitted,at}' DESC, r.id DESC
+       LIMIT $2`,
+      [siteId, SITE_RELEASES_LIMIT],
+    ),
+    pool.query<SubmittedRow & { key: string; label: string | null }>(
+      `SELECT s.key, s.label, s.working_draft_revision_id AS draft_revision_id, ${submitted.columns}
+       FROM phis.site_theme_scopes s
+       JOIN phis.site_theme_revisions r ON r.id = s.submitted_revision_id
+       ${submitted.joins}
+       WHERE s.site_id = $1
+       ORDER BY r.meta_json #>> '{submitted,at}' DESC, r.id DESC
+       LIMIT $2`,
+      [siteId, SITE_RELEASES_LIMIT],
     ),
   ]);
 
+  // A deletion lists no texts, so what was submitted on such a Page stays in rows of its own.
+  const treeIds = [...new Set([
+    ...pages.rows.filter((row) => !hasPhiFlag(row.flags, PhiCmsRevisionFlags.Deleted)),
+    ...areas.rows,
+  ].flatMap((row) => readSiteTreeBoundInstanceIds(row.tree_json)))];
+  const [inTrees, standalone] = await Promise.all([
+    treeIds.length === 0
+      ? { rows: [] as ContentRow[] }
+      : pool.query<ContentRow>(contentSql(`c.instance_id = ANY($2::varchar[])`), [siteId, treeIds]),
+    pool.query<ContentRow>(
+      contentSql(
+        `c.submitted_version_id IS NOT NULL
+           AND (c.instance_id IS NULL OR c.instance_id <> ALL($2::varchar[]) OR (c.flags & $4::int) <> 0)`,
+        `ORDER BY v.created_at DESC, c.id DESC LIMIT $3`,
+      ),
+      [siteId, treeIds, SITE_RELEASES_LIMIT, SITE_CONTENT_FLAG_WITHDRAWN],
+    ),
+  ]);
+  const textRows = new Map(inTrees.rows.map((row) => [row.instance_id!, row]));
+  const places = await readSiteWidgetContentPlaces(siteId, standalone.rows.map((row) => row.meta));
+
   const items: SiteReleaseItem[] = [];
-  for (const row of contents.rows) {
+  standalone.rows.forEach((row, index) => {
     const storage = SITE_WIDGET_CONTENT_TYPES.includes(row.type) ? STORAGE_BY_TYPE.get(row.type) : undefined;
     if (storage && row.instance_id) {
       items.push({
@@ -240,15 +329,15 @@ export async function listSiteReleases(siteId: number): Promise<SiteReleaseItem[
         contentId: row.id,
         instanceId: row.instance_id,
         storage,
-        submittedVersionId: row.submitted_version_id,
+        submittedVersionId: row.submitted_version_id!,
         currentVersionId: row.current_version_id,
         publishedVersionId: row.published_version_id,
-        preview: storage === "asset" ? (row.asset_id == null ? null : String(row.asset_id)) : clip(row.preview),
-        place: readPlace(row.meta),
-        writtenAt: toIso(row.written_at),
-        writtenBy: readPerson(row),
+        preview: contentPreview(row),
+        place: places[index]!,
+        writtenAt: toSiteContentIso(row.written_at!),
+        writtenBy: readSiteContentPerson(row),
       });
-      continue;
+      return;
     }
     const entryKind = ENTRY_KIND_BY_TYPE.get(row.type);
     if (entryKind) {
@@ -257,26 +346,34 @@ export async function listSiteReleases(siteId: number): Promise<SiteReleaseItem[
         entryKind,
         contentId: row.id,
         slug: row.slug,
-        title: clip(row.preview),
-        submittedVersionId: row.submitted_version_id,
+        title: clipSiteContentPreview(row.preview),
+        submittedVersionId: row.submitted_version_id!,
         currentVersionId: row.current_version_id,
         publishedVersionId: row.published_version_id,
-        writtenAt: toIso(row.written_at),
-        writtenBy: readPerson(row),
+        writtenAt: toSiteContentIso(row.written_at!),
+        writtenBy: readSiteContentPerson(row),
       });
     }
-  }
+  });
   for (const row of pages.rows) {
+    const deleted = hasPhiFlag(row.flags, PhiCmsRevisionFlags.Deleted);
+    const change = deleted
+      ? "delete"
+      : row.published_revision_id == null
+        ? "new"
+        : row.draft_path != null && row.published_revision_id === row.revision_id
+          ? "address"
+          : "update";
     items.push({
       kind: "page",
       area: resolvePhisCmsAreaKey(row.area_id),
-      // The address the Page is published by; a pending path moves it with that publish.
       path: row.path,
+      pendingPath: row.draft_path,
       ownerModuleId: row.owner_module_id,
       presetKey: row.preset_key,
-      revisionId: row.revision_id,
-      savedAt: row.saved_at ? new Date(row.saved_at).toISOString() : toIso(row.created_at),
-      savedBy: row.has_draft ? readPerson(row) : null,
+      change,
+      ...readSubmitted(row),
+      ...treeTexts(row.tree_json, deleted, textRows),
     });
   }
   for (const row of areas.rows) {
@@ -284,12 +381,23 @@ export async function listSiteReleases(siteId: number): Promise<SiteReleaseItem[
       kind: "area",
       area: resolvePhisCmsAreaKey(row.area_id),
       part: row.part,
-      revisionId: row.revision_id,
       ownerModuleId: row.owner_module_id,
       presetKey: row.preset_key,
-      savedAt: row.saved_at ? new Date(row.saved_at).toISOString() : toIso(row.created_at),
-      savedBy: readPerson(row),
+      ...readSubmitted(row),
+      ...treeTexts(row.tree_json, false, textRows),
     });
+  }
+  for (const row of navigations.rows) {
+    items.push({
+      kind: "navigation",
+      area: row.key.slice(0, row.key.indexOf(":")),
+      key: row.key,
+      label: row.label,
+      ...readSubmitted(row),
+    });
+  }
+  for (const row of themes.rows) {
+    items.push({ kind: "theme", key: row.key, label: row.label, ...readSubmitted(row) });
   }
   return items;
 }

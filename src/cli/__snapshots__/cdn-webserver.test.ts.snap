@@ -31,6 +31,8 @@ exports[`the API host's Apache file > passes the same doors as the nginx file, s
   RequestHeader set X-Real-IP "%{REMOTE_ADDR}s"
   RequestHeader set X-Forwarded-Proto "https"
   # mod_proxy_http adds X-Forwarded-For and X-Forwarded-Host itself.
+  # It also drops every header a client names in \`Connection:\`, after RequestHeader has set it.
+  RequestHeader unset Connection
 
   ProxyPass /.well-known/acme-challenge/ !
   ProxyPass /api/hooks/ http://127.0.0.1:3000/api/hooks/ connectiontimeout=5 timeout=60
@@ -48,6 +50,9 @@ exports[`the API host's Apache file > passes the same doors as the nginx file, s
     RequestHeader unset x-phis-internal-token
     RequestHeader unset x-phis-actions-key
     RequestHeader unset x-phis-user
+    RequestHeader unset x-phis-member-token
+    RequestHeader unset x-phis-transport-address
+    RequestHeader unset x-phis-relay-token
   </LocationMatch>
   # The mirror's own credential: a mirror client sends the published read token in x-phis-token.
   <LocationMatch "^/api/v1/(tr|locales)$">
@@ -56,6 +61,11 @@ exports[`the API host's Apache file > passes the same doors as the nginx file, s
     RequestHeader unset x-phis-internal-token
     RequestHeader unset x-phis-actions-key
     RequestHeader unset x-phis-user
+    RequestHeader unset x-phis-member-token
+    RequestHeader unset x-phis-transport-address
+    RequestHeader unset x-phis-relay-token
+    # Core itself answers these: marked as its public name, where no Site key is taken.
+    RequestHeader set x-phis-public-proxy "1"
   </LocationMatch>
 
   # Everything else is not published here.

@@ -4,7 +4,7 @@ import { formatPhisTaxRate } from "./arithmetic.ts";
 
 /**
  * The Accounting report (TAXES.md section 14, owner decision 8): for a period, per profile, jurisdiction, rate
- * and currency, the taxable base and tax of sales, of reversals and net; zero-rated, exempt, outside-scope,
+ * and currency, the taxable base and tax of sales (a reinstatement counts as one), of reversals and net; zero-rated, exempt, outside-scope,
  * reverse-charged and not-registered amounts apart (the Swiss return asks for them apart, the OSS return per
  * member state and rate, and "not collected" is what a seller watches against a threshold). Amounts stay in
  * the currency of the sale; converting for a return is the accountant's.
@@ -33,7 +33,7 @@ export function buildPhisTaxReport(sums: readonly PhisTaxReportSum[]): PhisTaxRe
     const row = rows.get(key) ?? { profileKey: sum.profileKey, jurisdiction: sum.jurisdiction, rate, currency: sum.currency,
       taxability: sum.taxability as PhisTaxReportRow["taxability"], sales: { baseMinor: "0", taxMinor: "0" }, reversals: { baseMinor: "0", taxMinor: "0" },
       net: { baseMinor: "0", taxMinor: "0" }, lines: 0 };
-    const side = sum.kind === "sale" ? row.sales : row.reversals;
+    const side = sum.kind === "reversal" ? row.reversals : row.sales;
     side.baseMinor = (BigInt(side.baseMinor) + BigInt(sum.baseMinor)).toString();
     side.taxMinor = (BigInt(side.taxMinor) + BigInt(sum.taxMinor)).toString();
     row.net = { baseMinor: (BigInt(row.sales.baseMinor) - BigInt(row.reversals.baseMinor)).toString(),

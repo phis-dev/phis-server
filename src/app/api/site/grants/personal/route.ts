@@ -14,6 +14,7 @@ import {
 import { getUserSiteMembership } from "@/db/user-site-memberships";
 import { phiGrantRefusalResponse, requirePhiGrantContext } from "@/lib/grants-api";
 import { getPool } from "@/lib/db";
+import { PHI_MEMBER_TOKEN_ROLE_RESERVED, phiRolesReservedFromMemberTokens } from "@/lib/member-token/reserved-roles";
 import { logRuntimeEvent } from "@/lib/log";
 import { parseStrictPositiveInt } from "@/lib/helpers/request";
 
@@ -28,7 +29,8 @@ export const dynamic = "force-dynamic";
  * `levels`), where the person is not Staff -- no Core role, their own or a Team's; customers hold no level
  * (`not_staff`) -- and on a ladder that needs an Area role (`PHI_CORE_LADDER_ROLES`:
  * `@phis/server/core:accounting` the Accountant) where they do not hold it, their own or a Team's
- * (`role_required`). Taking a grant back is always allowed. Answers `{ userId, grant }` with the grant as stored afterwards (null when there is none).
+ * (`role_required`). Taking a grant back is always allowed. With a member token, neither is allowed for another
+ * member who is Admin or Maintainer (`403 member_token_role_reserved`). Answers `{ userId, grant }` with the grant as stored afterwards (null when there is none).
  */
 export async function PUT(request: NextRequest) {
   const { error, context } = await requirePhiGrantContext(request);
@@ -45,8 +47,12 @@ export async function PUT(request: NextRequest) {
     return NextResponse.json({ error: "invalid_grant", issues: read.issues }, { status: 400 });
   }
   const grant = read.grant;
-  if (!await getUserSiteMembership(userId, context.site.id)) {
+  const membership = await getUserSiteMembership(userId, context.site.id);
+  if (!membership) {
     return NextResponse.json({ error: "user_not_member" }, { status: 404 });
+  }
+  if (context.token && userId !== context.session.userId && phiRolesReservedFromMemberTokens(membership.coreRoleFlags)) {
+    return NextResponse.json(PHI_MEMBER_TOKEN_ROLE_RESERVED, { status: 403 });
   }
   const [before, targetRoleFlags, targetIsStaff] = await Promise.all([
     loadPhiLadderGrant(getPool(), context.site.id, userId, grant.ladder),
@@ -87,6 +93,12 @@ export async function DELETE(request: NextRequest) {
     return NextResponse.json({ error: "userId and ladder are required." }, { status: 400 });
   }
   const ladder = body.ladder as PhiLadderKey;
+  if (context.token && userId !== context.session.userId) {
+    const membership = await getUserSiteMembership(userId, context.site.id);
+    if (phiRolesReservedFromMemberTokens(membership?.coreRoleFlags ?? 0)) {
+      return NextResponse.json(PHI_MEMBER_TOKEN_ROLE_RESERVED, { status: 403 });
+    }
+  }
   const before = await loadPhiLadderGrant(getPool(), context.site.id, userId, ladder);
   const verdict = decidePhiLadderGrant({
     actor: context.subject,

@@ -19,7 +19,7 @@ describe("A retired group grants nothing", () => {
     // Both readers take that one projection: the single one and the request-actor read.
     expect(source).toMatch(/readEffectiveGroupFlagsWithDb[\s\S]*?phiEffectiveGroupMemberRowsSql\("\$1", "\$2"\)/u);
     expect(await read("src/db/site-request-actor.ts"))
-      .toContain('phiEffectiveGroupMemberRowsSql("session.site_id", "session.user_id")');
+      .toContain("phiEffectiveGroupMemberRowsSql(`${source}.site_id`, `${source}.user_id`)");
   });
 
   it("keeps its key, so the row is updated rather than deleted", async () => {

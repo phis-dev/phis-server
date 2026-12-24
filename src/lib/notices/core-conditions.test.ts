@@ -11,6 +11,7 @@ import { validatePhiConfig, type PhisConfig } from "@/lib/config-core";
 import {
   judgePhiAddonEventsStalled,
   judgePhiBillingDunningFailed,
+  judgePhiMediaSiteLimit,
   judgePhiNotificationsUndeliverable,
   phiAddonNoticeKey,
   resolvePhiAddonEventsStallMinutes,
@@ -168,5 +169,27 @@ describe("billing-dunning-failed", () => {
       { siteId: 2, key: null, resolve: {} },
     ]);
     expect(judgePhiBillingDunningFailed({ failed, open: notices, sawSite: () => false })).toEqual([{ siteId: 1, key: null, raise: { failed: "2" } }]);
+  });
+});
+
+describe("media-site-limit-near", () => {
+  const open = (siteId: number) => ({ siteId, key: null }) as PhisStoredNotice;
+  const judge = (usedBytes: number, isOpen: boolean, quotaBytes = 100) =>
+    judgePhiMediaSiteLimit({ sites: [{ siteId: 1, quotaBytes, usedBytes }], open: isOpen ? [open(1)] : [] });
+  const raised = (percent: string) => [{ siteId: 1, key: null, raise: { percent, limit: "100 B" } }];
+
+  it("raises at 90 %, not at 89", () => {
+    expect(judge(89, false)).toEqual([]);
+    expect(judge(90, false)).toEqual(raised("90"));
+  });
+
+  it("follows an open notice down to 85 % and resolves below", () => {
+    expect(judge(85, true)).toEqual(raised("85"));
+    expect(judge(84, true)).toEqual([{ siteId: 1, key: null, resolve: {} }]);
+  });
+
+  it("counts a limit of 0 as full and resolves where the limit is lifted", () => {
+    expect(judge(0, false, 0)).toEqual([{ siteId: 1, key: null, raise: { percent: "100", limit: "0 B" } }]);
+    expect(judgePhiMediaSiteLimit({ sites: [], open: [open(2)] })).toEqual([{ siteId: 2, key: null, resolve: {} }]);
   });
 });

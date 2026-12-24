@@ -233,6 +233,9 @@ The routes over the same data:
   /{addonId}`; `PUT /retention`; `GET /log`), are Site Admin only (`requireSiteAdminOnlyApiContext`): granting
   an Add-on to read the Site's people with nobody acting is the Site's own decision, and a Maintainer or an
   Accountant takes no part in it.
+- A member's linked sign-in providers, `GET` and `DELETE /api/site/admin/users/identities`, are Site
+  maintenance: a Maintainer and the Site Admin unlink one for a member whose account belongs to this Site
+  alone (`409 account_shared` otherwise), under the lockout check (AUTHENTICATION.md, "Unlinking a sign-in provider"). No member token opens them.
 - The user list, `GET /api/site/admin/users` (no addresses in it), and a user's login history on the Site,
   `GET /api/site/admin/users?historyUserId=` (every session, revoked and expired ones too), are Site
   maintenance (`requireSiteMaintainerApiContext`, the Site Admin through the evaluator): a Maintainer reads
@@ -389,18 +392,35 @@ Editor, never a Manager's row), a Maintainer creates, renames and retires it and
 changes themselves and everybody may leave, and putting a Team that carries grants back in service is the
 Admin's.
 
-### Team invitations
+### Group invitations
 
-A Team's Manager or the Admin invites somebody by e-mail address into the Team at a level up to Editor
-(`POST /api/site/groups/invitations`, `PhiTeamInvitationInput`). The answer is always `{ status: "sent" }`:
-nothing about the address is looked up when inviting, so the inviter learns nothing about accounts, which are
-the installation's and not the Site's. Core writes the invitation (`site_team_invitations`, the token kept
-only as its SHA-256, valid seven days, used once; inviting the same address into the same Team again
-withdraws the open one) and sends the mail `team_invitation` to the address, whose link leads to the site
-UI's page `/{locale}/team-invitation?token=` (its catch-all).
+Somebody is invited into a group by e-mail address at a level up to Editor
+(`POST /api/site/groups/invitations`, `PhiGroupInvitationInput`). Into a **Team** the Team's Manager and the
+Admin invite; into a **Company** or a **Project** its Manager, Maintainer and Admin, and whoever meets the
+`groupWriter.requires` of the Add-on the group belongs to. Only a group whose members the Site writes takes
+invitations (`409 membership_refused` otherwise), a retired one none (`409 group_retired`).
+
+The answer is always `{ status: "sent" }`: nothing about the address is looked up when inviting, so the inviter
+learns nothing about accounts, which are the installation's and not the Site's. Core writes the invitation
+(`site_group_invitations`, the token kept only as its SHA-256, valid seven days, used once; inviting the same
+address into the same group again withdraws the open one) and sends the mail to the address -- `team_invitation`
+for a Team, `group_invitation` otherwise, which also says that an account is needed -- whose link leads to the
+site UI's page `/{locale}/team-invitation?token=` (its catch-all).
+
+Limits: **20 invitations an hour** per inviter and Site, **3 a day** per group and address
+(`429 too_many_invitations` with `Retry-After`).
 
 Accepting (`POST /api/v1/auth/team-invitation/accept`, `{ token }`, CSRF-checked like the password reset; no
-session needed or made) settles by the address:
+session needed or made) settles by the group's kind and the address.
+
+**Company and Project:** the account that has the address (any of its addresses) and an enabled membership of
+this Site is a member at once -> `{ outcome: "joined", groupId }`. Somebody already directly in the group keeps
+their level; somebody who only reaches it through a member group gets a row of their own, under the group's
+provider. Acceptance creates no account and no membership of the Site: without them (no account, an account
+of another Site only, a disabled one) it answers `409 account_required` and the invitation **stays open** --
+the person registers with that address, or adds it to their account, and opens the same link again.
+
+**Team:**
 
 - **no account**: an account is made for it (the address verified by the link, `MustChangePassword`), Staff on
   the Site and in the Team at the invited level -> `{ outcome: "joined", groupId }`. It sets its password
@@ -415,14 +435,17 @@ session needed or made) settles by the address:
   account Staff on the Site (a membership is made where it has none) and puts it into the Team at the invited
   level, in one transaction; nobody decides their own request.
 
-States: 1 sent, 2 joined, 3 requested, 4 approved, 5 declined, 6 revoked; an invitation past `expires_at` is
-refused (`410 invitation_expired`) and listed as `expired`. The Team's Manager and the Admin list a Team's
-invitations (`GET /api/site/groups/invitations?groupId=`) and withdraw an open one
-(`DELETE ...?groupId=&id=`). The holder of a link reads what it is about without an account
-(`GET /api/v1/auth/team-invitation?token=`, in the form-preview shape: `{ ok: true, status: "open", preview: {
-team } }`, else `{ ok: false, code }` with `invalid_token`, `invitation_unknown`, `expired` or `closed`).
-Acceptance refusals answer `{ ok: false, code, error }`: `invalid_token`, `invitation_unknown`,
-`invitation_expired`, `invitation_used`, `invitation_revoked`, `group_retired`.
+States: 1 sent, 2 joined, 3 requested, 4 approved, 5 declined, 6 revoked (3 to 5 for a Team only); an
+invitation past `expires_at` is refused (`410 invitation_expired`) and listed as `expired`. Whoever may invite
+into a group lists its invitations (`GET /api/site/groups/invitations?groupId=`) and withdraws an open one
+(`DELETE ...?groupId=&id=`). Joined, approved, declined, revoked and expired invitations are deleted 30 days
+after they ended (job `group-invitations.prune`, `phis maintain --task group-invitations`); a waiting request
+is kept. The holder of a link reads what it is about without an account
+(`GET /api/v1/auth/team-invitation?token=`, in the form-preview shape: `{ ok: true, status: "open", preview }`,
+`preview` being `{ team }`, `{ company }` or `{ project }` with the group's name, else `{ ok: false, code }`
+with `invalid_token`, `invitation_unknown`, `expired`, `closed` or `account_required`). Acceptance refusals
+answer `{ ok: false, code, error }`: `invalid_token`, `invitation_unknown`, `invitation_expired`,
+`invitation_used`, `invitation_revoked`, `group_retired`, `account_required`.
 
 ### Support queues
 
@@ -504,7 +527,7 @@ provider's row.
 Levels and Team rights are stored in `phis.site_ladder_grants` (person, Site, `ladder_key`, level, duties),
 `phis.site_team_core_roles`, `phis.site_team_ladder_grants` and `phis.site_team_ladder_duties` (section 5).
 `ladder_key` has no foreign key on purpose: a ladder is not an Add-on row, and a Core ladder
-(`@phis/server/core:accounting`) is stored the same way. Team invitations are `phis.site_team_invitations` (token hash, address, Team, level, state).
+(`@phis/server/core:accounting`) is stored the same way. Group invitations are `phis.site_group_invitations` (token hash, address, group, level, state).
 
 Provider-qualified group claims use the one normalized `site_groups` and `site_group_members` path from
 [GROUPS_AND_STORAGE.md](./GROUPS_AND_STORAGE.md). Core role and group membership writers increment the

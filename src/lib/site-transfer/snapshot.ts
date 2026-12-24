@@ -4,6 +4,7 @@ import type { PoolClient } from "pg";
 
 import {
   findSiteTransferAssetsByNameWithDb,
+  readSiteTransferPlacedContentWithDb,
   readSiteTransferAreaScopesWithDb,
   readSiteTransferAssetIdentitiesWithDb,
   readSiteTransferKeyedScopesWithDb,
@@ -17,7 +18,10 @@ import {
   readSiteTransferTranslationsWithDb,
   withSiteTransferSnapshotRead,
 } from "@/db/site-transfer";
-import { resolvePhisCmsAreaKey } from "@/lib/constants/cms-areas";
+import { readStoredSiteWidgetContentPlace } from "@/db/site-content-places";
+import { getSiteWidgetContentStorage, SITE_WIDGET_CONTENT_TYPES } from "@/db/site-widget-content";
+import { isPresetWidgetInstance } from "@/db/site-widget-content-sweep.mts";
+import { isPhisCmsAreaKey, resolvePhisCmsAreaKey } from "@/lib/constants/cms-areas";
 import { isPhiRecord, toPhiRecord } from "@/lib/helpers/record";
 import { getConfiguredTranslationSupportedLocalesSync } from "@/lib/translation-locale-options";
 import {
@@ -33,10 +37,15 @@ import {
   type PhisSiteTransferPart,
   type PhisSiteTransferParts,
   type PhisSiteTransferReferences,
-} from "@/lib/site-transfer/format";
-import { formatPhisSiteTransferPageScope, type PhisSiteImportTarget } from "@/lib/site-transfer/plan";
+  type PhisSiteTransferAreaContent,
+  type PhisSiteTransferPageContent,
+  type PhisSiteTransferScopeName,
+  buildPhisModulePackages,
+  formatPhisSiteTransferPageScope,
+} from "@phis/contracts/site-transfer";
+import type { PhisSiteImportTarget } from "@/lib/site-transfer/plan";
 import {
-  collectPhisTransferReferences,
+  collectPhisTransferPartReferences,
   collectPhisTreeDraftInstanceIds,
   readPhisDraftInstanceRevision,
 } from "@/lib/site-transfer/references";
@@ -69,10 +78,67 @@ async function readContent(db: DbQueryable, siteId: number, tree: Record<string,
   for (const binding of bindings) {
     const held = values.get(binding.instanceId);
     if (held !== undefined) {
-      content[binding.instanceId] = { storage: binding.storage, value: held.value, published: held.published };
+      content[binding.instanceId] = {
+        storage: binding.storage,
+        value: held.value,
+        published: held.published,
+        ...(held.withdrawn ? { withdrawn: true as const } : {}),
+      };
     }
   }
   return content;
+}
+
+/**
+ * The content of these instances as a transfer carries it (`null`: every one filed under a Module's Page or an
+ * Area), each with where it is shown. A row without a value for its storage is left out.
+ */
+async function readPlacedContent(db: DbQueryable, siteId: number, instanceIds: readonly string[] | null) {
+  const rows = await readSiteTransferPlacedContentWithDb(db, siteId, SITE_WIDGET_CONTENT_TYPES, instanceIds);
+  return rows.flatMap((row) => {
+    const storage = getSiteWidgetContentStorage(row.type);
+    if (storage == null) return [];
+    const value = storage === "asset" ? row.assetId : row.texts[storage] ?? null;
+    if (storage !== "asset" && value == null) return [];
+    const entry: PhisSiteTransferContentValue = {
+      storage,
+      value,
+      published: row.published,
+      ...(row.withdrawn ? { withdrawn: true as const } : {}),
+    };
+    return [{ instanceId: row.instanceId, place: readStoredSiteWidgetContentPlace(row.meta), entry }];
+  });
+}
+
+/**
+ * The content that hangs on no tree of the file (`bound` holds the instances its trees bind): what was written
+ * for a preset node, whose id is the same on every Site, filed under a Module's Page or under an Area. Content
+ * of a Site's own nodes without a published tree is not carried: its id means nothing without the tree.
+ */
+async function readStandaloneContent(
+  db: DbQueryable,
+  siteId: number,
+  bound: ReadonlySet<string>,
+) {
+  const pages: PhisSiteTransferPageContent[] = [];
+  const areas: PhisSiteTransferAreaContent[] = [];
+  for (const { instanceId, place, entry } of await readPlacedContent(db, siteId, null)) {
+    if (!place || bound.has(instanceId) || !isPresetWidgetInstance(instanceId) || !isPhisCmsAreaKey(place.area)) continue;
+    if (place.scope === "area") {
+      areas.push({ instanceId, area: place.area, ...entry });
+    } else if (place.ownerModuleId && place.presetKey) {
+      pages.push({
+        instanceId,
+        area: place.area,
+        ownerModuleId: place.ownerModuleId,
+        presetKey: place.presetKey,
+        ...entry,
+      });
+    }
+  }
+  const byInstance = (left: { instanceId: string }, right: { instanceId: string }) =>
+    left.instanceId < right.instanceId ? -1 : left.instanceId > right.instanceId ? 1 : 0;
+  return { pages: pages.sort(byInstance), areas: areas.sort(byInstance) };
 }
 
 function withoutKeys(record: Record<string, unknown>, keys: readonly string[]) {
@@ -101,9 +167,8 @@ function comparePages(left: PhisSiteTransferPage, right: PhisSiteTransferPage) {
  * and the only one that reads nothing but the source.
  *
  * Published state only. A Working Draft is somebody's unfinished edit; a tombstoned Page is gone; a Page
- * that was never published does not exist for a visitor. `modulePackages` is the operator's statement of
- * the packages the Site is built with -- the Server does not read the desired-state file (G7) -- and goes
- * into the file as it is.
+ * that was never published does not exist for a visitor. `modulePackages` are the packages of the releases
+ * the Site runs, as its hosts reported them (`phis.site_builds`), and go into the file as they are.
  */
 export async function readPhisSiteSnapshot(
   db: DbQueryable,
@@ -165,7 +230,7 @@ export async function readPhisSiteSnapshot(
           content: await readContent(db, site.id, scope.publishedTree),
         };
       }
-      snapshot.structure = { version: 1, areas };
+      snapshot.structure = { version: 2, areas, contents: [] };
     }
   }
 
@@ -198,7 +263,17 @@ export async function readPhisSiteSnapshot(
         content: await readContent(db, site.id, tree),
       });
     }
-    snapshot.pages = { version: 1, pages: pages.sort(comparePages) };
+    snapshot.pages = { version: 2, pages: pages.sort(comparePages), contents: [] };
+  }
+
+  if (snapshot.structure || snapshot.pages) {
+    const bound = new Set([
+      ...Object.values(snapshot.structure?.areas ?? {}).map((area) => area.tree),
+      ...(snapshot.pages?.pages ?? []).map((page) => page.tree),
+    ].flatMap((tree) => readPhisTreeContentBindings(tree).map((binding) => binding.instanceId)));
+    const standalone = await readStandaloneContent(db, site.id, bound);
+    if (snapshot.structure) snapshot.structure.contents = standalone.areas;
+    if (snapshot.pages) snapshot.pages.contents = standalone.pages;
   }
 
   if (wanted.has("navigation")) {
@@ -241,35 +316,12 @@ export async function readPhisSiteSnapshotConsistently(
   return withSiteTransferSnapshotRead((db) => readPhisSiteSnapshot(db, site, parts, modulePackages));
 }
 
-/** The parts' values a reference can stand in, translations excepted: their texts are the store's. */
-export function listPhisSiteTransferReferenceCarriers(parts: PhisSiteTransferParts): unknown[] {
-  return [
-    parts.theme?.themes,
-    parts.modules?.areas,
-    parts.structure?.areas,
-    parts.pages?.pages.map((page) => ({ tree: page.tree, content: page.content })),
-    parts.navigation?.menus,
-  ].filter((value) => value !== undefined);
-}
-
 async function readPhisSiteTransferReferences(
   db: DbQueryable,
   siteId: number,
   parts: PhisSiteTransferParts,
 ): Promise<PhisSiteTransferReferences> {
-  const found = { assetIds: new Set<number>(), pageScopeIds: new Set<number>() };
-  for (const carrier of listPhisSiteTransferReferenceCarriers(parts)) {
-    collectPhisTransferReferences(carrier, found);
-  }
-  // An asset-bound Widget's value is an Asset id, not a field the walk recognises by name.
-  for (const content of [
-    ...Object.values(parts.structure?.areas ?? {}).map((area) => area.content),
-    ...(parts.pages?.pages ?? []).map((page) => page.content),
-  ]) {
-    for (const entry of Object.values(content)) {
-      if (entry.storage === "asset") found.assetIds.add(entry.value as number);
-    }
-  }
+  const found = collectPhisTransferPartReferences(parts);
 
   const assets: PhisSiteTransferReferences["assets"] = {};
   for (const row of await readSiteTransferAssetIdentitiesWithDb(db, siteId, [...found.assetIds])) {
@@ -315,7 +367,7 @@ export async function readPhisSiteImportTargetConsistently(
   site: { id: number; key: string; sourceLocale: string },
   file: PhisSiteTransferFile,
   parts: readonly PhisSiteTransferPart[],
-  modulePackages: PhisSiteTransferModulePackages,
+  modulePackages: PhisSiteTransferModulePackages | null,
 ) {
   return withSiteTransferSnapshotRead((db) => readPhisSiteImportTarget(db, site, file, parts, modulePackages));
 }
@@ -330,9 +382,9 @@ export async function readPhisSiteImportTarget(
   site: { id: number; key: string; sourceLocale: string },
   file: PhisSiteTransferFile,
   parts: readonly PhisSiteTransferPart[],
-  modulePackages: PhisSiteTransferModulePackages,
+  modulePackages: PhisSiteTransferModulePackages | null,
 ): Promise<PhisSiteImportTarget> {
-  const self = await readPhisSiteSnapshot(db, site, parts, modulePackages);
+  const self = await readPhisSiteSnapshot(db, site, parts, modulePackages ?? buildPhisModulePackages([]));
   const current = self.parts;
   const sameOrigin = self.origin === file.origin;
   const names = Object.values(file.references.assets).map((asset) => asset.name);
@@ -352,14 +404,16 @@ export async function readPhisSiteImportTarget(
     ownerModuleId: scope.ownerModuleId,
     presetKey: scope.presetKey,
   });
-  const openDrafts = [
-    ...areaScopes.flatMap((scope) => [
-      ...(scope.workingDraftRevisionId != null ? [`area:${resolvePhisCmsAreaKey(scope.areaId)}`] : []),
-      ...(scope.workingModuleDraftRevisionId != null ? [`modules:${resolvePhisCmsAreaKey(scope.areaId)}`] : []),
+  const openDrafts: PhisSiteTransferScopeName[] = [
+    ...areaScopes.flatMap((scope): PhisSiteTransferScopeName[] => [
+      ...(scope.workingDraftRevisionId != null ? [`structure:${resolvePhisCmsAreaKey(scope.areaId)}` as const] : []),
+      ...(scope.workingModuleDraftRevisionId != null ? [`modules:${resolvePhisCmsAreaKey(scope.areaId)}` as const] : []),
     ]),
     ...pageScopes.filter((scope) => scope.workingDraftRevisionId != null).map(pageLabel),
-    ...navScopes.filter((scope) => scope.workingDraftRevisionId != null).map((scope) => `navigation:${scope.key}`),
-    ...themeScopes.filter((scope) => scope.workingDraftRevisionId != null).map((scope) => `theme:${scope.key}`),
+    ...navScopes.filter((scope) => scope.workingDraftRevisionId != null)
+      .map((scope): PhisSiteTransferScopeName => `navigation:${scope.key}`),
+    ...themeScopes.filter((scope) => scope.workingDraftRevisionId != null)
+      .map((scope): PhisSiteTransferScopeName => `theme:${scope.key}`),
   ].sort();
 
   // Into the Site the file came from, ids minted on it keep their values; anywhere else none does.
@@ -370,7 +424,7 @@ export async function readPhisSiteImportTarget(
   };
   if (parts.includes("structure")) {
     for (const [area, entry] of Object.entries(file.parts.structure?.areas ?? {})) {
-      await own(`area:${area}`, "area", entry.tree);
+      await own(`structure:${area}`, "area", entry.tree);
     }
   }
   if (parts.includes("pages")) {
@@ -383,6 +437,14 @@ export async function readPhisSiteImportTarget(
       await own(`navigation:${key}`, "navigation", entry.overlay);
     }
   }
+
+  // What the target holds for the file's contents without a tree, wherever it shows them.
+  const standaloneIds = [
+    ...(parts.includes("structure") ? file.parts.structure?.contents ?? [] : []),
+    ...(parts.includes("pages") ? file.parts.pages?.contents ?? [] : []),
+  ].map((entry) => entry.instanceId);
+  const heldContents = new Map((await readPlacedContent(db, site.id, standaloneIds))
+    .map((row) => [row.instanceId, row.entry]));
 
   return {
     siteKey: site.key,
@@ -402,5 +464,6 @@ export async function readPhisSiteImportTarget(
     })),
     openDrafts,
     ownedDraftRevisions,
+    heldContents,
   };
 }

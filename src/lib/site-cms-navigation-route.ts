@@ -28,6 +28,8 @@ import {
   runSiteCmsKeyedRouteAction,
   SITE_CMS_KEYED_ROUTES,
 } from "@/lib/site-cms-revision-route";
+import { readSiteCmsPublishSubmitted } from "@/lib/site-cms-publish-texts";
+import { readSiteSubmission } from "@/db/site-submissions";
 
 const ROUTE = SITE_CMS_KEYED_ROUTES.navigation;
 
@@ -69,9 +71,12 @@ export async function handleSiteCmsNavigationDraftRead(request: NextRequest) {
   }
 
   return runSiteCmsKeyedRouteAction(request, context!, ROUTE, "draft_read", { key }, async () => {
-    const draft = await getSiteCurrentNavigationDraft(context!.site!.id, { key });
+    const [draft, submission] = await Promise.all([
+      getSiteCurrentNavigationDraft(context!.site!.id, { key }),
+      readSiteSubmission(context!.site!.id, { kind: "navigation", key }),
+    ]);
     if (!draft) {
-      return noSiteCmsDraft();
+      return noSiteCmsDraft(submission);
     }
 
     return NextResponse.json({
@@ -79,6 +84,7 @@ export async function handleSiteCmsNavigationDraftRead(request: NextRequest) {
       revisionId: draft.revisionId,
       nextNodeSequence: draft.nextNodeSequence,
       overlay: await projectSiteNavigationOverlayTargets(context!.site!.id, draft.overlay, "editor"),
+      submission,
     });
   });
 }
@@ -167,7 +173,9 @@ export async function handleSiteCmsNavigationPublish(request: NextRequest) {
     return error;
   }
 
-  const payload = (await readSiteCmsRequestJson(request)) as { key?: unknown; revisionId?: unknown } | null;
+  const payload = (await readSiteCmsRequestJson(request)) as
+    | { key?: unknown; revisionId?: unknown; submitted?: unknown }
+    | null;
   const key = readSiteCmsRequestSearchParam(request, "key") ??
     (typeof payload?.key === "string" ? payload.key : null);
   if (!key) {
@@ -178,12 +186,17 @@ export async function handleSiteCmsNavigationPublish(request: NextRequest) {
   if (invalid) {
     return invalid;
   }
+  const release = readSiteCmsPublishSubmitted(payload, revisionId);
+  if (release.invalid) {
+    return release.invalid;
+  }
 
   const log = { key, meta: { revisionId } };
   return runSiteCmsKeyedRouteAction(request, context!, ROUTE, "publish", log, async () => {
     const result = await publishSiteNavigationRevision(context!.site!.id, {
       key,
       revisionId,
+      submitted: release.submitted,
       checkReferences: true,
     });
 

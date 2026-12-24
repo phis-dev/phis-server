@@ -2,6 +2,8 @@ import "server-only";
 
 import { randomUUID } from "node:crypto";
 
+import type { PoolClient } from "pg";
+
 import { getSiteAuthLimits } from "@/db/site-auth";
 import { getPool, withTransaction } from "@/lib/db";
 import { toPhiIsoString } from "@/lib/helpers/timestamp";
@@ -88,8 +90,8 @@ function readPasskeyRow(row: PasskeyRow): StoredPasskey {
   };
 }
 
-export async function listUserPasskeys(userId: number, siteId: number) {
-  const { rows } = await getPool().query<PasskeyRow>(
+export async function listUserPasskeys(userId: number, siteId: number, db?: Pick<PoolClient, "query">) {
+  const { rows } = await (db ?? getPool()).query<PasskeyRow>(
     `SELECT ${PASSKEY_COLUMNS}
      FROM phis.user_auth_factors
      WHERE user_id = $1 AND site_id = $2 AND factor_type = $3

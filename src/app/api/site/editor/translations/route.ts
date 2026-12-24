@@ -13,10 +13,18 @@ import {
   upsertSiteTranslationsForSite,
 } from "@/db/translations";
 import {
+  exportPhiTranslations,
+  importPhiTranslations,
+  PhiTranslationImportRefusal,
+  readPhiTranslationExchangeValue,
+  readPhiTranslationStatus,
+} from "@/db/translations-exchange.mts";
+import {
   requireSiteAuthorApiContext,
   requireSitePublisherApiContext,
   requireSiteReviewApiContext,
 } from "@/lib/guards/site-admin-api";
+import { getPool } from "@/lib/db";
 import {
   filterSiteTranslationTargetLocales,
   resolvePhiLocaleCapability,
@@ -26,11 +34,16 @@ import { logRuntimeEvent } from "@/lib/log";
 import {
   normalizeString,
   parsePhiPagination,
-  readRequestBody,
+  readPhiBoundedJson,
+  refusePhiBodyTooLarge,
   parseStrictPositiveInt,
 } from "@/lib/helpers/request";
+import { toPhiRecord } from "@/lib/helpers/record";
 
 export const dynamic = "force-dynamic";
+
+/** A translator's file of a whole Site in one locale (`PhiTranslationExchangeInput`). */
+const TRANSLATIONS_BODY_MAX_BYTES = 32 * 1024 * 1024;
 
 const TRANSLATION_EDITOR_STATUSES = new Set<SiteTranslationEditorStatus>([
   "all",
@@ -55,6 +68,68 @@ function resolveWritableLocale(input: unknown, availableCodes: Set<string>) {
   return locale && availableCodes.has(locale) ? locale : "";
 }
 
+/** `view=status` (`PhiTranslationStatus`) and `view=exchange&locale=&missingOnly=1` (`PhiTranslationExchangeFile`). */
+async function answerExchangeView(siteKey: string, view: string, searchParams: URLSearchParams) {
+  if (view === "status") {
+    return NextResponse.json(await readPhiTranslationStatus(getPool(), { siteKey }));
+  }
+  const missingOnly = searchParams.get("missingOnly");
+  if (view !== "exchange" || (missingOnly !== null && missingOnly !== "0" && missingOnly !== "1")) {
+    return NextResponse.json({ error: "view is status or exchange, and missingOnly 0 or 1." }, { status: 400 });
+  }
+  const locale = resolvePhiLocaleCapability(searchParams.get("locale") ?? "")?.locale;
+  if (!locale) {
+    return NextResponse.json({ error: "Unsupported locale." }, { status: 400 });
+  }
+  return NextResponse.json(await exportPhiTranslations(getPool(), { siteKey, locale, missing: missingOnly === "1" }));
+}
+
+/**
+ * `PhiTranslationExchangeInput`: a translator's file written into the Site's store, which is live at once. A
+ * file that is none is 400, as is one with more than `PHI_SITE_TRANSLATION_BULK_LIMIT` translated entries (an
+ * entry with `translation: null` is skipped and not counted); one refused as a whole -- another store, a locale
+ * the Site does not offer, an entry `add` cannot create -- is 409 with nothing written.
+ */
+async function importExchangeFile(siteKey: string, userId: number | null, body: Record<string, unknown>) {
+  const options = { add: false, overwrite: false, replaceSource: false, dryRun: false };
+  for (const name of Object.keys(options) as Array<keyof typeof options>) {
+    const value = body[name];
+    if (value === undefined) continue;
+    if (typeof value !== "boolean") {
+      return NextResponse.json({ error: `${name} must be true or false.` }, { status: 400 });
+    }
+    options[name] = value;
+  }
+  let file;
+  try {
+    file = readPhiTranslationExchangeValue(body.file, options);
+    if (!resolvePhiLocaleCapability(file.locale)) throw new Error(`Unsupported locale ${file.locale}.`);
+  } catch (error) {
+    return NextResponse.json({ error: error instanceof Error ? error.message : String(error) }, { status: 400 });
+  }
+  // The limit of `action: "translations"` beside this; `phis translations import` takes a file of any length.
+  if (file.entries.filter((entry) => entry.translation !== null).length > PHI_SITE_TRANSLATION_BULK_LIMIT) {
+    return NextResponse.json(
+      { error: `file holds at most ${PHI_SITE_TRANSLATION_BULK_LIMIT} translated entries per call.` },
+      { status: 400 },
+    );
+  }
+  try {
+    const result = await importPhiTranslations(getPool(), file, { siteKey, ...options });
+    logRuntimeEvent("info", "site.editor.translations.imported", {
+      area: "editor",
+      message: "A translation file was imported.",
+      siteKey,
+      userId,
+      meta: { locale: result.locale, dryRun: result.dryRun, ...result.counts },
+    });
+    return NextResponse.json(result);
+  } catch (error) {
+    if (!(error instanceof PhiTranslationImportRefusal)) throw error;
+    return NextResponse.json({ error: error.message }, { status: 409 });
+  }
+}
+
 export async function GET(request: NextRequest) {
   const { context, error } = await requireSiteAuthorApiContext(request);
   if (error) {
@@ -63,12 +138,17 @@ export async function GET(request: NextRequest) {
 
   const site = context.site;
 
+  const { searchParams } = new URL(request.url);
+  const view = searchParams.get("view");
+  if (view !== null) {
+    return answerExchangeView(site.key, view, searchParams);
+  }
+
   const config = await getSiteRuntimeConfig(site.id);
   if (!config) {
     return NextResponse.json({ error: "Site not found." }, { status: 404 });
   }
 
-  const { searchParams } = new URL(request.url);
   const requestedLocale = searchParams.get("locale");
   const targetLocales = filterSiteTranslationTargetLocales(site.sourceLocale, config.availableLocales);
   const resolvedLocale = targetLocales.length > 0
@@ -129,12 +209,20 @@ export async function PATCH(request: NextRequest) {
     return NextResponse.json({ error: "Site not found." }, { status: 404 });
   }
 
-  const body = await readRequestBody(request);
+  const read = await readPhiBoundedJson(request, TRANSLATIONS_BODY_MAX_BYTES);
+  if (read.tooLarge) {
+    return refusePhiBodyTooLarge("The translation file is too large.");
+  }
+  const body = toPhiRecord(read.value);
   const action = normalizeString(body.action);
   const availableCodes = new Set(
     filterSiteTranslationTargetLocales(site.sourceLocale, config.availableLocales)
       .map((option) => option.code),
   );
+
+  if (action === "exchange") {
+    return importExchangeFile(site.key, context.session?.userId ?? null, body);
+  }
 
   if (action === "translation") {
     const msgId = normalizePositiveInt(body.msgId);

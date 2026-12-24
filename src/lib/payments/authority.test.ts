@@ -130,6 +130,7 @@ describe("a profile's recorded features, the two operations a hook may call", ()
     ["get", (api: ReturnType<typeof hook>) => api.get("payment-1")],
     ["getOperation", (api: ReturnType<typeof hook>) => api.getOperation("operation-1")],
     ["getRefund", (api: ReturnType<typeof hook>) => api.getRefund("refund-1")],
+    ["listRefunds", (api: ReturnType<typeof hook>) => api.listRefunds("payment-1")],
     ["getStoredMethod", (api: ReturnType<typeof hook>) => api.getStoredMethod("method-1")],
     ["listStoredMethods", (api: ReturnType<typeof hook>) => api.listStoredMethods({ profileKey: "sandbox", payerReference: "payer-1" })],
     ["getSubscription", (api: ReturnType<typeof hook>) => api.getSubscription("subscription-1")],

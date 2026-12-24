@@ -17,9 +17,13 @@ const mocks = vi.hoisted(() => ({
   sessions: vi.fn(),
   attemptLimit: vi.fn(),
   issuesCodes: vi.fn(),
+  lock: vi.fn(),
+  unproven: vi.fn(),
 }));
 
 vi.mock("server-only", () => ({}));
+// The proof itself is `proof/enrollment-proof.pg.test.ts`'s.
+vi.mock("@/lib/site-auth/enrollment-proof", () => ({ refusePhiEnrollmentWithoutProof: mocks.unproven }));
 vi.mock("@/lib/api-v1-guard", () => ({ guardApiV1: () => null }));
 vi.mock("@/lib/site-context", () => ({
   requireSiteFromExplicitKeyRequest: async () => ({
@@ -41,6 +45,8 @@ vi.mock("@/db/site-auth", () => ({
   ) => methods.find((method) => method.methodKey === methodKey && method.stage === stage) ?? null,
 }));
 vi.mock("@/db/user-accounts", () => ({ getUserAccountById: mocks.user }));
+vi.mock("@/lib/db", () => ({ withTransaction: async (body: (client: object) => unknown) => body({}) }));
+vi.mock("@/db/user-auth-identities", () => ({ lockPhiAccountForSignInRemoval: mocks.lock }));
 vi.mock("@/db/user-auth-factors", () => ({
   PHI_AUTH_FACTOR_TYPES: { passkey: 1, totp: 2, recoveryCode: 3 },
   listUserAuthFactors: mocks.factors,
@@ -63,6 +69,8 @@ vi.mock("@/lib/site-auth/attempt-limit", () => ({
   ),
 }));
 vi.mock("@/lib/site-auth/assurance", () => ({
+  enabledSecondFactorMethodKeys: (methods: Array<{ methodKey: string; stage: string; enabled: boolean }>) =>
+    methods.filter((method) => method.stage === "second-factor" && method.enabled).map((method) => method.methodKey),
   siteFactorPolicyRequiresSecondFactor: (policy: { requirement: string | null }) =>
     policy.requirement === "second-factor",
 }));
@@ -107,6 +115,7 @@ beforeEach(() => {
   mocks.recoveryStatus.mockResolvedValue(null);
   mocks.attemptLimit.mockResolvedValue(null);
   mocks.issuesCodes.mockReturnValue(true);
+  mocks.unproven.mockResolvedValue(null);
 });
 
 describe("DELETE account/factors/:id", () => {
@@ -115,7 +124,8 @@ describe("DELETE account/factors/:id", () => {
     mocks.factors.mockResolvedValue([factor("pending", 2, false)]);
     const response = await remove("pending");
     expect(response.status).toBe(200);
-    expect(mocks.deleteFactor).toHaveBeenCalledWith({ factorId: "pending", userId: 42, siteId: 7 });
+    expect(mocks.deleteFactor).toHaveBeenCalledWith({ factorId: "pending", userId: 42, siteId: 7 }, expect.anything());
+    expect(mocks.lock).toHaveBeenCalledWith(expect.anything(), 42);
   });
 
   it("refuses the last second factor where the Site requires one", async () => {
@@ -193,6 +203,19 @@ describe("POST account/sessions/revoke-others", () => {
 });
 
 describe("GET account/security", () => {
+  it("names the second-factor methods the Site has switched on", async () => {
+    mocks.settings.mockResolvedValue({
+      policy: noPolicy,
+      methods: [
+        passwordMethod,
+        { methodKey: "totp", stage: "second-factor", enabled: false },
+        { methodKey: "passkey", stage: "second-factor", enabled: true },
+      ],
+    });
+    const body = await (await readSecurity(new NextRequest("https://server.test/api/v1/auth/account/security"))).json();
+    expect(body.secondFactorMethods).toEqual(["passkey"]);
+  });
+
   it("carries the recovery-code status, never the codes, and null without any", async () => {
     mocks.factors.mockResolvedValue([factor("totp", 2), factor("recovery", 3)]);
     mocks.recoveryStatus.mockResolvedValue({
@@ -225,6 +248,12 @@ describe("POST account/recovery-codes/regenerate", () => {
     const response = await regenerate();
     expect(response.status).toBe(403);
     expect(await response.json()).toMatchObject({ code: "recovery_codes_disabled" });
+    expect(mocks.regenerate).not.toHaveBeenCalled();
+  });
+
+  it("makes no codes without the proof", async () => {
+    mocks.unproven.mockResolvedValue(new Response(JSON.stringify({ code: "proof_required" }), { status: 403 }));
+    expect((await regenerate()).status).toBe(403);
     expect(mocks.regenerate).not.toHaveBeenCalled();
   });
 

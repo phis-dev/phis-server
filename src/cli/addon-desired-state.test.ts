@@ -12,7 +12,7 @@ import { forgetAddon, readAddonDesiredState, readAddonDesiredStateForChange } fr
  * the installation docs said so. That made deployment state something a checkout had to carry, which
  * put it under version control -- and then every install showed up in the history as a source change.
  *
- * Absence is an empty state instead, the rule `modules.mts` already had for the Module half. The file
+ * Absence is an empty state instead, as it was for the Module half. The file
  * is what the CLI writes, not what a repository ships.
  */
 describe("the Add-on desired state when the file is absent", () => {

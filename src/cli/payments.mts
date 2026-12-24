@@ -1,4 +1,5 @@
 import { readFileSync } from "node:fs";
+import os from "node:os";
 import path from "node:path";
 import type { Pool } from "pg";
 import type { PhisAddonManifestV1 } from "@phis/contracts/addon";
@@ -11,6 +12,9 @@ import { createPhisPaymentProvider } from "../lib/payments/provider.ts";
 import { validatePhisPaymentProfileDraft, requirePhisPaymentCurrency, PhisPaymentError } from "../lib/payments/validation.ts";
 import { probePhisPaymentProfileCurrency } from "../lib/payments/profile-features.ts";
 import { reconcilePhisPayments } from "../lib/payments/recovery.ts";
+import { retryPhisPaymentRecordTasks } from "../db/payment-records.mts";
+import { settlePhisPaymentRefund } from "../lib/payments/refund-settle.ts";
+import { formatPhisTaxMinor } from "../lib/taxes/report.ts";
 import { PHIS_PAYMENT_CALL_TIMEOUT_MS, PHIS_PAYMENT_INSTANCE_STALE_SECONDS } from "../lib/constants/payments.ts";
 import { PHIS_ADDON_FLAG_GLOBALLY_ENABLED, PHI_SITE_SERVER_ADDON_FLAG_REQUESTED_ENABLED } from "../lib/constants/server-addons.ts";
 import {
@@ -169,6 +173,47 @@ export async function reprobeUpgradedPhisPaymentProviders(root: string, pool: Po
     }
   }
   return result;
+}
+
+/**
+ * `phis payment settlements retry`: the given-up `settlements` record tasks of one payment, or of the Site,
+ * started again (PAYMENTS.md, records). `payments.records.collect` asks the Provider at its next run.
+ */
+export async function retryPhisPaymentSettlements(pool: Pool, flags: Flags) {
+  const selected = await site(pool, flag(flags, "site").toLowerCase());
+  const paymentId = flags.has("payment") ? flag(flags, "payment") : null;
+  const retried = await retryPhisPaymentRecordTasks(pool, selected.id, paymentId, "settlements");
+  return { site: selected.key, paymentId, retried };
+}
+
+/**
+ * `phis payment refund settle`: without `--apply` it only shows both sides. A write moves what the books say, so it
+ * names who made it: standard error, never into `--json`.
+ */
+export async function settlePhisPaymentRefundCommand(pool: Pool, flags: Flags) {
+  const selected = await site(pool, flag(flags, "site").toLowerCase());
+  const settlement = await settlePhisPaymentRefund(pool, {
+    siteId: selected.id, paymentId: flag(flags, "payment"), failedId: flag(flags, "refund"),
+    byIds: flag(flags, "by").split(",").map(id => id.trim()), apply: flags.has("apply"), acceptDifference: flags.has("accept-difference"),
+  });
+  if (settlement.applied) {
+    console.error(JSON.stringify({ ts: new Date().toISOString(), level: "info", service: "cli", event: "payment.refund.settled", siteKey: selected.key,
+      meta: { paymentId: settlement.paymentId, refundId: settlement.failed.id, by: settlement.by.map(entry => entry.id),
+        differenceMinor: settlement.differenceMinor, byHand: settlement.byHand, osUser: process.env.SUDO_USER || os.userInfo().username } }));
+  }
+  const money = (minor: string) => `${settlement.currency} ${formatPhisTaxMinor(minor, settlement.currency)}`;
+  const line = (label: string, entry: typeof settlement.failed) => `${label} ${entry.id}  ${money(entry.minor)}  succeeded ${entry.succeededAt}  `
+    + (entry.reversal ? `tax reversal ${entry.reversal.id} (tax ${money(entry.reversal.tax)})` : settlement.taxHandling === "stated" ? "no tax reversal of its own" : "no tax reversal in Core");
+  const lines = [
+    `Payment ${settlement.paymentId} (${settlement.reference}), tax ${settlement.taxHandling}.`,
+    line("Failed: ", settlement.failed),
+    ...settlement.by.map(entry => line("Made by:", entry)),
+    settlement.amountsDiffer ? `The amounts differ by ${money(settlement.differenceMinor)}.` : "The amounts match.",
+    ...settlement.byHand,
+    settlement.applied ? "Settled: the failed refund counts as made good; the consumer is told by payment.changed."
+      : `Nothing changed. --apply marks the failed refund as made good${settlement.amountsDiffer ? " (with --accept-difference)" : ""}.`,
+  ];
+  return { data: { site: selected.key, ...settlement }, lines };
 }
 
 /** `phis maintain --task payments`: the shared reconciliation, reaching the Provider the way this process can. */

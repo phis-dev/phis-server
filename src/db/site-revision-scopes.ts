@@ -11,6 +11,7 @@ import {
   pruneSiteRevisionScopeReferencesWithDb,
   setSiteRevisionScopePointersWithDb,
 } from "@/db/site-revision-pointers.mts";
+import { SiteSubmissionChangedError } from "@/db/site-tree-texts";
 import { hasPhiFlag } from "@/lib/helpers/flags";
 import { isPhiRecord, toPhiRecord } from "@/lib/helpers/record";
 import { PhiCmsRevisionFlags } from "@phis/contracts/cms";
@@ -440,6 +441,8 @@ export type SiteKeyedScopeRecord = {
   flags: number;
   publishedRevisionId: number | null;
   workingDraftRevisionId: number | null;
+  /** The revision put forward for release (CONTENT.md, Submission). */
+  submittedRevisionId: number | null;
 };
 
 export type SiteKeyedScopeRow = {
@@ -450,10 +453,11 @@ export type SiteKeyedScopeRow = {
   flags: number;
   published_revision_id: number | null;
   working_draft_revision_id: number | null;
+  submitted_revision_id: number | null;
 };
 
 export const SITE_KEYED_SCOPE_COLUMNS =
-  "id, site_id, key, label, flags, published_revision_id, working_draft_revision_id";
+  "id, site_id, key, label, flags, published_revision_id, working_draft_revision_id, submitted_revision_id";
 
 export function mapSiteKeyedScopeRow(row: SiteKeyedScopeRow): SiteKeyedScopeRecord {
   return {
@@ -464,6 +468,7 @@ export function mapSiteKeyedScopeRow(row: SiteKeyedScopeRow): SiteKeyedScopeReco
     flags: row.flags,
     publishedRevisionId: row.published_revision_id,
     workingDraftRevisionId: row.working_draft_revision_id,
+    submittedRevisionId: row.submitted_revision_id,
   };
 }
 
@@ -583,14 +588,25 @@ export async function selectSiteKeyedRevisionForPublishWithDb<TTable extends Sit
   db: DbQueryable,
   table: TTable,
   siteId: number,
-  input: { key: string; revisionId?: number | null },
+  input: {
+    key: string;
+    revisionId?: number | null;
+    /** The release of a submission: `revisionId` must still be the submitted one. */
+    submitted?: boolean;
+  },
 ) {
   const noun = table.label.toLowerCase();
   const scope = await getSiteKeyedScopeWithDb(db, table, siteId, input.key, { forUpdate: true });
+  if (input.submitted && (input.revisionId == null || input.revisionId !== scope?.submittedRevisionId)) {
+    throw new SiteSubmissionChangedError();
+  }
   if (!scope) {
     throw new Error(`${table.label} scope not found.`);
   }
-  assertPublishesWorkingDraft(input.revisionId, scope, table.label);
+  // What was put forward is released even after the Working Draft moved on (CONTENT.md, Submission).
+  if (input.revisionId == null || input.revisionId !== scope.submittedRevisionId) {
+    assertPublishesWorkingDraft(input.revisionId, scope, table.label);
+  }
   const revisionId = input.revisionId ?? scope.workingDraftRevisionId;
   if (typeof revisionId !== "number" || !Number.isInteger(revisionId) || revisionId <= 0) {
     throw new Error(`No ${noun} draft revision selected for publish.`);
@@ -602,17 +618,24 @@ export async function selectSiteKeyedRevisionForPublishWithDb<TTable extends Sit
   return { scope, revision };
 }
 
-/** Makes the revision the scope's published one and closes the Working Draft. */
+/**
+ * Makes the revision the scope's published one, clears the submission and closes the Working Draft -- which
+ * stays open where the submitted revision is released and the writer kept saving after it.
+ */
 export async function publishSiteKeyedRevisionWithDb(
   db: DbQueryable,
   table: SiteKeyedRevisionTable,
-  scope: Pick<SiteKeyedScopeRecord, "id">,
+  scope: Pick<SiteKeyedScopeRecord, "id" | "workingDraftRevisionId" | "submittedRevisionId">,
   revision: Pick<SiteRevisionRecord, "id" | "flags">,
 ) {
   await markSiteRevisionPublishedWithDb(db, table, revision);
   await setSiteRevisionScopePointersWithDb(db, table, scope.id, {
     publishedRevisionId: revision.id,
-    workingDraftRevisionId: null,
+    workingDraftRevisionId:
+      revision.id === scope.submittedRevisionId && scope.workingDraftRevisionId !== revision.id
+        ? scope.workingDraftRevisionId
+        : null,
+    submittedRevisionId: null,
   });
 }
 
@@ -632,6 +655,7 @@ export async function discardSiteKeyedDraftRevisionWithDb(
   if (!scope?.workingDraftRevisionId) {
     return { deleted: false };
   }
+  // Discarding also withdraws the submission.
   await deleteSiteRevisionsWithDb(db, table, scope.id, [scope.workingDraftRevisionId]);
   if (scope.publishedRevisionId == null) {
     await db.query(`DELETE FROM phis.${table.scopeTable} WHERE id = $1`, [scope.id]);
@@ -640,6 +664,7 @@ export async function discardSiteKeyedDraftRevisionWithDb(
     await setSiteRevisionScopePointersWithDb(db, table, scope.id, {
       publishedRevisionId: scope.publishedRevisionId,
       workingDraftRevisionId: null,
+      submittedRevisionId: null,
     });
   }
   return { deleted: true };

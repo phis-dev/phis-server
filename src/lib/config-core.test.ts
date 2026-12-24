@@ -5,14 +5,11 @@ import { afterEach, beforeEach, describe, expect, it } from "vitest";
 
 import {
   DEFAULT_CONFIG,
-  describePhiSiteUserOverrideIssues,
-  mergePhiConfigLayers,
   PHI_STAGE_CONFIG_FILE_MODES,
   readConfigFileSync,
   readMergedPhiConfigSync,
   readPhiNoticeResolvedRetentionDays,
   readPhiRuntimeMetricsRetentionDays,
-  readPhiSiteHostConfigSync,
   validatePhiConfig,
   writePhiRuntimeConfigSync,
   writePhiStageConfigFileSync,
@@ -159,42 +156,6 @@ describe("reading a configuration file (0.15, H3)", () => {
     expect(() => readMergedPhiConfigSync(paths)).toThrow(/EACCES/u);
   });
 
-  it.runIf(unreadable)("lets a Site's host command go on without a runtime file this account may not read, and says so", () => {
-    writeFileSync(paths.static, JSON.stringify({ sites: { sourcePathRoot: "/srv/elsewhere", overrides: { shop: { source: { path: "/opt/shop" } } } } }));
-    writeFileSync(paths.runtime, JSON.stringify({ api: { internalToken: "operator" } }));
-    chmodSync(paths.runtime, 0o000);
-    const read = readPhiSiteHostConfigSync(paths);
-    expect(read.runtimeRead).toBe(false);
-    expect(read.config.sites?.sourcePathRoot).toBe("/srv/elsewhere");
-    expect(read.config.sites?.overrides?.shop?.source?.path).toBe("/opt/shop");
-    expect(read.config.api?.internalToken).toBeUndefined();
-    // Any other failure of the runtime file still stops it.
-    chmodSync(paths.runtime, 0o600);
-    writeFileSync(paths.runtime, "{");
-    expect(() => readPhiSiteHostConfigSync(paths)).toThrow(/not valid JSON/u);
-  });
-
-  it("refuses a Site with its own account whose paths lie in the runtime file", () => {
-    writeFileSync(paths.static, JSON.stringify({ sites: { overrides: { blog: { user: "phis-blog" } } } }));
-    writeFileSync(paths.runtime, JSON.stringify({
-      sites: {
-        overrides: {
-          shop: { user: "phis-shop", instances: [{ host: "localhost", path: "/srv/x" }] },
-          blog: { source: { host: "localhost", port: 3000, path: "/opt/blog" } },
-          other: { source: { path: "/opt/o" } },
-        },
-      },
-    }));
-    expect(() => readPhiSiteHostConfigSync(paths)).toThrow(
-      /sites\.overrides\.shop sets user, and its instances lie in phis-runtime\.json[\s\S]*sites\.overrides\.blog sets user, and its source/u,
-    );
-    const runtime = JSON.parse(String(readFileSync(paths.runtime))) as PhisConfig;
-    const merged = mergePhiConfigLayers(JSON.parse(String(readFileSync(paths.static))) as PhisConfig, runtime);
-    expect(describePhiSiteUserOverrideIssues(merged, runtime)).toHaveLength(2);
-    // The same overrides in phis-config.json, which every account reads, are what such a Site uses.
-    expect(describePhiSiteUserOverrideIssues(merged, {})).toEqual([]);
-  });
-
   it("validates sites.overrides.<key>.user and .group", () => {
     expect(validatePhiConfig({ sites: { overrides: { shop: { user: "phis-shop", group: "www-data" } } } })).toEqual([]);
     expect(validatePhiConfig({ sites: { overrides: { shop: { user: "Phis Shop" } } } }))
@@ -231,7 +192,6 @@ describe("the files of a stage's config/ (0.15, S4)", () => {
       process.umask(previous);
     }
     expect(PHI_STAGE_CONFIG_FILE_MODES["phis-runtime.json"]).toBe(0o600);
-    expect(PHI_STAGE_CONFIG_FILE_MODES["phis-modules.json"]).toBe(0o644);
     expect(PHI_STAGE_CONFIG_FILE_MODES["phis-addons.json"]).toBe(0o640);
     expect(() => writePhiStageConfigFileSync(path.join(root, "config", "other.json"), "{}")).toThrow(/no stage configuration file/u);
   });

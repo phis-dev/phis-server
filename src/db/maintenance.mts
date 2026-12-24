@@ -630,3 +630,50 @@ export async function forgetSettledPhisQueueRows(
     detail: `${dryRun ? "Would forget" : "Forgot"} ${parts.join(", ")}${more ? "; more may be due, run again" : ""}.`,
   };
 }
+
+/** How long a finished group invitation is kept. */
+const PHI_FINISHED_INVITATION_DAYS = 30;
+
+/**
+ * Deletes finished group invitations (`group-invitations.prune`): joined, approved, declined and revoked ones
+ * 30 days after that was written, sent ones 30 days after they expired. A request that waits for a decision is
+ * not finished. They hold addresses of people who may never have had anything to do with the Site.
+ */
+export async function forgetFinishedPhisGroupInvitations(
+  pool: Pool,
+  { dryRun = false, signal }: PhiMaintenanceStepOptions = {},
+): Promise<PhiMaintenanceOutcome> {
+  // `state` 1 sent, 2 joined, 3 requested, 4 approved, 5 declined, 6 revoked.
+  const finished = `((i.state IN (2, 4, 5, 6) AND i.updated_at < NOW() - make_interval(days => ${PHI_FINISHED_INVITATION_DAYS}))
+    OR (i.state = 1 AND i.expires_at < NOW() - make_interval(days => ${PHI_FINISHED_INVITATION_DAYS})))`;
+  if (dryRun) {
+    const { rows } = await pool.query<{ count: number }>(
+      `SELECT COUNT(*)::int AS count FROM phis.site_group_invitations i WHERE ${finished}`,
+    );
+    return { cleared: 0, detail: `Would delete ${rows[0]?.count ?? 0} finished group invitation(s).` };
+  }
+  let cleared = 0;
+  let more = false;
+  for (let batch = 0; batch < PHI_MAINTENANCE_MAX_BATCHES; batch += 1) {
+    if (signal?.aborted) break;
+    const { rowCount } = await pool.query(
+      `DELETE FROM phis.site_group_invitations
+        WHERE id IN (
+          SELECT i.id FROM phis.site_group_invitations i
+           WHERE ${finished}
+           ORDER BY i.id
+           LIMIT ${PHI_MAINTENANCE_BATCH_ROWS}
+             FOR UPDATE SKIP LOCKED
+        )`,
+    );
+    cleared += rowCount ?? 0;
+    more = (rowCount ?? 0) === PHI_MAINTENANCE_BATCH_ROWS;
+    if (!more) break;
+  }
+  return {
+    cleared,
+    detail: cleared === 0
+      ? "No finished group invitation was due."
+      : `Deleted ${cleared} finished group invitation(s)${more ? "; more are due" : ""}.`,
+  };
+}

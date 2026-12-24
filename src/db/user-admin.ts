@@ -6,6 +6,7 @@ import type { PoolClient } from "pg";
 
 import { getPool } from "@/lib/db";
 import { USER_SITE_FLAG_DISABLED, isUserSiteEnabled } from "@/lib/user-site-flags";
+import { revokePhiMemberTokensOfUserWithDb } from "@/db/user-site-tokens.mts";
 import { PhiGroupMembershipFlags } from "@phis/contracts/site-groups";
 import { phisOfferedLadderLevels } from "@phis/contracts/levels";
 
@@ -362,6 +363,8 @@ export async function setAdminUserEnabled(userId: number, siteId: number, enable
      RETURNING id, user_site_flags`,
     [userId, siteId, enabled, USER_SITE_FLAG_DISABLED],
   );
+  // A disabled membership ends the person's member tokens here; enabling it again brings none back.
+  if (!enabled && rows[0]) await revokePhiMemberTokensOfUserWithDb(pool, { userId, siteId });
 
   return rows[0]
     ? {
@@ -467,11 +470,9 @@ export async function searchSiteGroupMemberCandidates(input: {
   groupId?: number | null;
   /**
    * Whom the search answers (`siteGroupCandidateScope`): `all` the Site's members; `staff` its Staff accounts
-   * (enabled, holding a Core role, their own or a Team's); `contacts` the people who share a group in service
-   * with `actorUserId`, and the one member whose e-mail address is the query exactly. Default `all`.
+   * (enabled, holding a Core role, their own or a Team's). Default `all`.
    */
-  scope?: "all" | "staff" | "contacts";
-  actorUserId?: number | null;
+  scope?: "all" | "staff";
   /** Left out of the answer (a Team's searcher: nobody adds themselves). */
   excludeUserId?: number | null;
 }) {
@@ -510,42 +511,15 @@ export async function searchSiteGroupMemberCandidates(input: {
          AND ${phiEffectiveCoreRoleFlagsSql("usm.site_id", "usm.user_id")} <> 0
          AND (usm.user_site_flags & ${USER_SITE_FLAG_DISABLED}) = 0
        ))
-       AND (
-         ($6 <> 'contacts'
-           AND ($2 = ''
-             OR email.email_normalized ILIKE $3 ESCAPE '\\'
-             OR COALESCE(${userDisplayNameSql("up")}, '') ILIKE $3 ESCAPE '\\'))
-         OR ($6 = 'contacts' AND (
-           -- The member whose address is the query, exactly: somebody the searcher already knows.
-           ($2 <> '' AND EXISTS (
-             SELECT 1 FROM phis.user_emails exact
-             WHERE exact.user_id = ua.id AND exact.email_normalized = LOWER($2)
-           ))
-           -- People who share a group in service with the searcher, both directly: an edge grants reach,
-           -- never acquaintance (owner, 2026-12-13).
-           OR (EXISTS (
-             SELECT 1
-             FROM phis.site_group_members theirs
-             JOIN phis.site_group_members mine
-               ON mine.group_id = theirs.group_id AND mine.site_id = theirs.site_id AND mine.user_id = $8
-             JOIN phis.site_groups shared ON shared.id = theirs.group_id AND shared.site_id = theirs.site_id
-             WHERE theirs.site_id = usm.site_id AND theirs.user_id = ua.id
-               AND shared.retired_at IS NULL
-               AND theirs.source_connection_key <> '${PHI_NESTED_CONNECTION_KEY}'
-               AND mine.source_connection_key <> '${PHI_NESTED_CONNECTION_KEY}'
-               AND (theirs.valid_until IS NULL OR theirs.valid_until > NOW())
-               AND (mine.valid_until IS NULL OR mine.valid_until > NOW())
-           ) AND ($2 = ''
-             OR email.email_normalized ILIKE $3 ESCAPE '\\'
-             OR COALESCE(${userDisplayNameSql("up")}, '') ILIKE $3 ESCAPE '\\'))
-         ))
-       )
+       AND ($2 = ''
+         OR email.email_normalized ILIKE $3 ESCAPE '\\'
+         OR COALESCE(${userDisplayNameSql("up")}, '') ILIKE $3 ESCAPE '\\')
      ORDER BY LOWER(COALESCE(${userDisplayNameSql("up")}, email.email_normalized, '')),
               ua.id
      LIMIT $4`,
     [
       input.siteId, query, pattern, limit, input.groupId ?? 0, scope,
-      input.excludeUserId ?? null, input.actorUserId ?? 0,
+      input.excludeUserId ?? null,
     ],
   );
   return rows.map((row) => ({

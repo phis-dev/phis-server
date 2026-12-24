@@ -10,6 +10,7 @@ import {
 
 import { withPoolTransaction } from "../lib/db-transaction.ts";
 import { bumpPhiAuthorizationRevision } from "./ladder-grants.mts";
+import { revokePhiMemberTokensOfUserWithDb } from "./user-site-tokens.mts";
 import { ensurePhiDefaultSiteMembership } from "./user-site-membership-default.mts";
 import { enqueuePhisUserEvent } from "./user-events.mts";
 
@@ -303,6 +304,9 @@ export async function setPhiCliUserPassword(
          updated_at = NOW()`,
     [userId, input.passwordHash],
   );
+
+  // A changed password ends the account's member tokens, as a change of one's own does.
+  if (replaced) await revokePhiMemberTokensOfUserWithDb(pool, { userId, siteId: null });
 
   const sites = await pool.query<{ site_id: number }>(
     `SELECT site_id FROM phis.user_site_memberships WHERE user_id = $1 ORDER BY site_id`,

@@ -16,6 +16,9 @@ export type SiteAreaScopeRecord = {
   /** The Module selection, drafted and published apart from the structure in Modules revisions. */
   workingModuleDraftRevisionId: number | null;
   publishedModulesRevisionId: number | null;
+  /** What each half has put forward for release (CONTENT.md, Submission). */
+  submittedRevisionId: number | null;
+  submittedModuleRevisionId: number | null;
 };
 
 export type SiteAreaScopeRow = {
@@ -26,10 +29,13 @@ export type SiteAreaScopeRow = {
   working_draft_revision_id: number | null;
   working_module_draft_revision_id: number | null;
   published_modules_revision_id: number | null;
+  submitted_revision_id: number | null;
+  submitted_module_revision_id: number | null;
 };
 
 export const SITE_AREA_SCOPE_COLUMNS = `id, site_id, area_id, published_revision_id, working_draft_revision_id,
-            working_module_draft_revision_id, published_modules_revision_id`;
+            working_module_draft_revision_id, published_modules_revision_id, submitted_revision_id,
+            submitted_module_revision_id`;
 
 export function mapSiteAreaScopeRow(row: SiteAreaScopeRow): SiteAreaScopeRecord {
   return {
@@ -40,6 +46,8 @@ export function mapSiteAreaScopeRow(row: SiteAreaScopeRow): SiteAreaScopeRecord 
     workingDraftRevisionId: row.working_draft_revision_id,
     workingModuleDraftRevisionId: row.working_module_draft_revision_id,
     publishedModulesRevisionId: row.published_modules_revision_id,
+    submittedRevisionId: row.submitted_revision_id,
+    submittedModuleRevisionId: row.submitted_module_revision_id,
   };
 }
 

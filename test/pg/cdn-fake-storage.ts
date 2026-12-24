@@ -22,6 +22,8 @@ export class PhiTestCdnStorage {
   uploads = new Map<string, { key: string; contentType: string; parts: Map<number, Buffer> }>();
   refuseParts = new Set<number>();
   aborted: string[] = [];
+  /** The part numbers each `resumeUploadPlan` signed an address for, one entry per call. */
+  signed: number[][] = [];
   server = http.createServer((request, response) => {
     const chunks: Buffer[] = [];
     request.on("data", (chunk: Buffer) => chunks.push(chunk));
@@ -70,6 +72,7 @@ export class PhiTestCdnStorage {
     this.uploads.clear();
     this.refuseParts.clear();
     this.aborted = [];
+    this.signed = [];
   }
 
   head(key: string): PhisMediaObjectHead | null {
@@ -132,7 +135,9 @@ export class PhiTestCdnStorage {
         const upload = this.uploads.get(input.uploadId);
         if (!upload) return null;
         const count = resolvePhiMediaUploadPartCount(input.sizeBytes);
-        const missing = Array.from({ length: count }, (_unused, index) => index + 1).filter((n) => !upload.parts.has(n));
+        const missing = Array.from({ length: count }, (_unused, index) => index + 1)
+          .filter((n) => !upload.parts.has(n) && (input.partNumbers === undefined || input.partNumbers.includes(n)));
+        this.signed.push(missing);
         return {
           plan: this.partsPlan(input.uploadId, missing, input.partChecksums),
           uploaded: [...upload.parts].map(([partNumber, body]) => ({ partNumber, eTag: `"part-${partNumber}"`, sizeBytes: body.length })),

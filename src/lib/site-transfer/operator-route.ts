@@ -6,9 +6,7 @@ import { getPhiCliSiteByKey } from "@/db/cli-sites.mts";
 import { getPhisConfigSync } from "@/lib/config";
 import { resolvePhiSiteSourceLocale } from "@/lib/config-files";
 import { getPool } from "@/lib/db";
-import { isPhiRecord } from "@/lib/helpers/record";
 import { logRuntimeEvent, normalizeLogThrowable } from "@/lib/log";
-import { buildPhisModulePackages, type PhisSiteTransferModulePackages } from "@/lib/site-transfer/format";
 
 /*
  * What the operator routes under `/api/v1/operator/sites/{siteKey}` share (route class `operator`, API.md).
@@ -33,19 +31,6 @@ export async function resolvePhisOperatorSite(siteKey: string): Promise<PhisOper
   };
 }
 
-/** `{ packages: [{ name, spec }] }`, strictly: the operator's statement of what the Site is built with. */
-export function readPhisModulePackagesBody(value: unknown): PhisSiteTransferModulePackages {
-  if (!isPhiRecord(value) || !Array.isArray(value.packages)) {
-    throw new PhisOperatorRequestError("modulePackages must be { packages: [{ name, spec }] }.");
-  }
-  return buildPhisModulePackages(value.packages.map((entry, index) => {
-    if (!isPhiRecord(entry) || typeof entry.name !== "string" || typeof entry.spec !== "string") {
-      throw new PhisOperatorRequestError(`modulePackages.packages[${index}] must be { name, spec }.`);
-    }
-    return { name: entry.name, spec: entry.spec };
-  }));
-}
-
 export function readPhisBooleanBody(record: Record<string, unknown>, key: string) {
   const value = record[key];
   if (typeof value !== "boolean") throw new PhisOperatorRequestError(`${key} must be true or false.`);
@@ -58,15 +43,18 @@ export class PhisOperatorRequestError extends Error {}
 /** A request the route understood and refuses (409): a plan with blockers, a scope that conflicts. */
 export class PhisOperatorConflictError extends Error {}
 
-export function answerPhisOperatorError(event: string, siteKey: string, error: unknown) {
+/** What a member reads of a fault: its message may name tables or hosts, so it goes to the log alone. */
+export const PHIS_TRANSFER_FAULT_TEXT = "The call failed on the server. The reason is in the server log.";
+
+export function answerPhisOperatorError(event: string, siteKey: string, error: unknown, actorRole: "operator" | "member" = "operator") {
   const message = error instanceof Error ? error.message : String(error);
   if (error instanceof PhisOperatorRequestError) {
     return NextResponse.json({ error: message }, { status: 400 });
   }
   if (error instanceof PhisOperatorConflictError) {
-    logRuntimeEvent("warn", event, { message, siteKey, actorRole: "operator" });
+    logRuntimeEvent("warn", event, { message, siteKey, actorRole });
     return NextResponse.json({ error: message }, { status: 409 });
   }
-  logRuntimeEvent("error", event, { message, siteKey, actorRole: "operator", error: normalizeLogThrowable(error) });
-  return NextResponse.json({ error: message }, { status: 500 });
+  logRuntimeEvent("error", event, { message, siteKey, actorRole, error: normalizeLogThrowable(error) });
+  return NextResponse.json({ error: actorRole === "operator" ? message : PHIS_TRANSFER_FAULT_TEXT }, { status: 500 });
 }

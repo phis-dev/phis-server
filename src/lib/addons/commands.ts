@@ -2,6 +2,8 @@ import "server-only";
 
 import { randomUUID } from "node:crypto";
 
+import type { PhisSiteAddonCommandErrorCode } from "@phis/contracts/addon";
+
 import type { PhisAddonCommandContext } from "./contract.ts";
 import { buildPhisAddonCapabilities } from "./capabilities.ts";
 import { isPhisAddonRuntimeManifestCurrent } from "./installed.ts";
@@ -17,8 +19,8 @@ import { resolvePhiSiteSourceLocale } from "@/lib/config-core";
  * The shell's counterpart of a `site-user` route (SERVER_ADDONS.md, Commands). The operator names the
  * person with `--as`, and everything below is bound to them as a request of theirs would be: the command's
  * Area and `requires` are checked for them, `levels:v1` answers for them, the guarded queries refuse what they may not do, and what they write
- * carries them as its author. Who that person may be is decided by the caller, which is the internal
- * route and therefore the operator -- never a request, which could otherwise act as somebody else.
+ * carries them as its author. Who that person is is decided by the caller: the internal route, where the
+ * operator names them, or a Site route, where it is the signed-in member and nobody else.
  */
 
 export type PhisAddonCommandOutcome =
@@ -26,19 +28,13 @@ export type PhisAddonCommandOutcome =
   | { ok: false; runId: string; error: string };
 
 /**
- * Why a command was refused before it ran, where a caller can act on the reason: the person named does
- * not enter the command's Area, or does not hold the level or duty it `requires`.
- */
-export type PhisAddonCommandErrorCode = "area_not_entered" | "requires_not_held";
-
-/**
  * A command that was refused before it ran: not installed, not declared, not ready, or not this person's
  * to run. The caller's mistake; `code` names the last two.
  */
 export class PhisAddonCommandError extends Error {
-  readonly code: PhisAddonCommandErrorCode | null;
+  readonly code: PhisSiteAddonCommandErrorCode | null;
 
-  constructor(message: string, code: PhisAddonCommandErrorCode | null = null) {
+  constructor(message: string, code: PhisSiteAddonCommandErrorCode | null = null) {
     super(message);
     this.code = code;
   }
@@ -55,6 +51,11 @@ export async function runPhisAddonCommand(input: {
   actorUserId: number;
   input: unknown;
   signal?: AbortSignal;
+  /**
+   * Set by the member route: a command whose manifest states no `requires` is the operator's alone to run,
+   * since nothing says which member may.
+   */
+  member?: boolean;
 }): Promise<PhisAddonCommandOutcome> {
   const { addonId, commandId, site } = input;
   const runId = randomUUID();
@@ -75,6 +76,13 @@ export async function runPhisAddonCommand(input: {
     throw refuse(
       `${addonId} is not ready: the registry does not describe this build. ` +
       "Run `phis addon migrate` and `phis addon reconcile` first.",
+    );
+  }
+
+  if (input.member && !descriptor.requires?.length) {
+    throw new PhisAddonCommandError(
+      `${commandId} states no requires: the operator runs it with \`phis addon command\`.`,
+      "requires_not_held",
     );
   }
 

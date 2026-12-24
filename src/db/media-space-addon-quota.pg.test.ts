@@ -56,9 +56,9 @@ describe("an Add-on Space's quota", () => {
 
     // The Space itself carries no override; the figure that binds comes from the Site.
     expect((await getMediaSpaceById(site.id, space.id))?.quotaBytes).toBeNull();
-    expect(await reserveMediaSpaceQuota({ spaceId: space.id, bytes: 900 })).toBe(true);
+    expect(await reserveMediaSpaceQuota({ spaceId: space.id, bytes: 900 })).toBe("reserved");
     // 900 already reserved, so 200 more does not fit under a default of 1000.
-    expect(await reserveMediaSpaceQuota({ spaceId: space.id, bytes: 200 })).toBe(false);
+    expect(await reserveMediaSpaceQuota({ spaceId: space.id, bytes: 200 })).toBe("space-full");
   });
 
   it("lets one Add-on depart from the Site default", async () => {
@@ -67,7 +67,7 @@ describe("an Add-on Space's quota", () => {
     await setMediaSpaceQuotaBytes(site.id, space.id, 5_000);
 
     // The override wins over the default, in the direction that matters: the Add-on that needs room.
-    expect(await reserveMediaSpaceQuota({ spaceId: space.id, bytes: 4_000 })).toBe(true);
+    expect(await reserveMediaSpaceQuota({ spaceId: space.id, bytes: 4_000 })).toBe("reserved");
   });
 
   it("is unlimited only while the Site says nothing", async () => {
@@ -75,7 +75,7 @@ describe("an Add-on Space's quota", () => {
     await setMediaSpaceQuotaBytes(site.id, space.id, null);
     await updateSiteMediaConfig(site.id, { defaultAddonQuotaBytes: null });
 
-    expect(await reserveMediaSpaceQuota({ spaceId: space.id, bytes: 10_000_000 })).toBe(true);
+    expect(await reserveMediaSpaceQuota({ spaceId: space.id, bytes: 10_000_000 })).toBe("reserved");
   });
 
   it("takes an explicit zero as a revocation and not as absence", async () => {
@@ -83,7 +83,7 @@ describe("an Add-on Space's quota", () => {
     await setMediaSpaceQuotaBytes(site.id, space.id, 0);
 
     // COALESCE would read a NULL override as "ask the Site"; a zero has to mean zero.
-    expect(await reserveMediaSpaceQuota({ spaceId: space.id, bytes: 1 })).toBe(false);
+    expect(await reserveMediaSpaceQuota({ spaceId: space.id, bytes: 1 })).toBe("space-full");
   });
 
   it("is reported to administration, which nothing else does", async () => {

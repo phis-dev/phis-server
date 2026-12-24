@@ -8,7 +8,13 @@ import type {
   PhisProductState,
   PhisProductsCapabilityV1,
 } from "@phis/contracts/addon";
-import { PhisProductText } from "@phis/contracts/products";
+import {
+  PHIS_PRODUCT_SEARCH_MAX,
+  PHIS_PRODUCT_SEARCH_QUERY_MAX,
+  PHIS_PRODUCT_SEARCH_WORDS_MAX,
+  PhisProductText,
+  type PhisProductSearchInput,
+} from "@phis/contracts/products";
 
 import { schedulePhisAddonEventDelivery, schedulePhisGroupRuleAnnouncement } from "./event-trigger.ts";
 import { readPhisInstalledProviders } from "./group-rule-providers.ts";
@@ -32,9 +38,11 @@ import {
   type PhisProductTextField,
   type PhisStoredProduct,
   listProducts,
+  listProductsToTranslate,
   readProduct,
   registerProduct,
   removeProduct,
+  searchProducts,
   setProductState,
 } from "@/db/products.mts";
 
@@ -55,6 +63,12 @@ import {
 
 const LIST_LIMIT_DEFAULT = 50;
 const LIST_LIMIT_MAX = 200;
+/**
+ * The most missing titles and summaries one search has translated. Where more are missing, the answer says
+ * `limited`: it may lack products whose words are only in a translation not made yet. A caller shows what it
+ * got, as one that may be incomplete, and a later search fills the next ones.
+ */
+const SEARCH_FILL_MAX = 200;
 const STATES: readonly PhisProductState[] = ["draft", "active", "withdrawn", "locked"];
 /**
  * The picture's and the icon's Site-relative addresses, as Core addresses its own Media (assets:v1
@@ -298,6 +312,37 @@ export function buildPhisAddonProductsCapability(input: {
       });
       const products = await inLocale(page.products, read);
       return { products: products.map((product) => present(product, siteSourceLocale, publicView)!), nextCursor: page.nextCursor };
+    },
+
+    async search(request: PhisProductSearchInput) {
+      if (typeof request?.query !== "string") throw new PhisProductError("invalid_input", "query is a string.");
+      const query = request.query.trim();
+      const words = query.split(/\s+/u);
+      if (query === "" || query.length > PHIS_PRODUCT_SEARCH_QUERY_MAX || words.length > PHIS_PRODUCT_SEARCH_WORDS_MAX) {
+        throw new PhisProductError("invalid_input",
+          `query is 1 to ${PHIS_PRODUCT_SEARCH_QUERY_MAX} characters of at most ${PHIS_PRODUCT_SEARCH_WORDS_MAX} words.`);
+      }
+      const { ids } = request;
+      if (ids !== undefined && (!Array.isArray(ids) || ids.length > PHIS_PRODUCT_SEARCH_MAX || !ids.every(isPhisProductId))) {
+        throw new PhisProductError("invalid_input", `ids is a list of at most ${PHIS_PRODUCT_SEARCH_MAX} product ids.`);
+      }
+      const limit = request.limit ?? PHIS_PRODUCT_SEARCH_MAX;
+      if (!Number.isInteger(limit) || limit < 1 || limit > PHIS_PRODUCT_SEARCH_MAX) {
+        throw new PhisProductError("invalid_input", `limit is a whole number from 1 to ${PHIS_PRODUCT_SEARCH_MAX}.`);
+      }
+      const locale = await readLocale(request.locale);
+      if (ids !== undefined && ids.length === 0) return { ids: [], limited: false };
+      const scope = { siteId, siteSourceLocale, ids: ids ?? null };
+      const search = () => searchProducts(getPool(), { ...scope, locale, words, limit, maxTexts: SEARCH_FILL_MAX });
+      let found = await search();
+      // Words are translated when they are read, and a product nobody has read yet would not be found by them:
+      // what is missing is translated, and searched again. What the fill had no room for is not searched.
+      const cut = found.fillCut;
+      if (locale && found.fill.length > 0) {
+        await inLocale(await listProductsToTranslate(getPool(), { siteId, locale, rowIds: found.fill }), locale);
+        found = await search();
+      }
+      return { ids: found.ids, limited: found.limited || cut };
     },
 
     async get({ id, locale }) {

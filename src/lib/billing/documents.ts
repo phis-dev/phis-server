@@ -28,7 +28,7 @@ import { retryPhisPaymentRecordTasks } from "@/db/payment-records.mts";
 import { readPhisPaymentSubscription, syncPhisPaymentSubscriptionPeriodDocument } from "@/db/payment-subscriptions.mts";
 import { listEntitlementListenersOf } from "@/lib/addons/commerce-listeners";
 import { getPhisAddonInstalledManifest } from "@/lib/addons/installed";
-import { readPhisTaxTransaction } from "@/db/tax-ledger.mts";
+import { isPhisTaxReversalTakenBack, readPhisTaxTransaction } from "@/db/tax-ledger.mts";
 import { getSiteByKey, getSiteIdentityById } from "@/db/sites";
 import { getPool } from "@/lib/db";
 import { logRuntimeEvent, normalizeLogThrowable } from "@/lib/log";
@@ -436,7 +436,7 @@ async function checkIssue(db: Db, actor: PhisBillingActor, input: PhisBillingDoc
       }
     }
   }
-  if (taxTransactionId !== null) await checkPrintedTax(db, actor.siteId, { kind: input.kind, issuer, consumerAddonId, content, payment, corrected, taxTransactionId });
+  if (taxTransactionId !== null) await checkPrintedTax(db, actor.siteId, { kind: input.kind, issuer, consumerAddonId, content, payment, corrected, taxTransactionId, lock });
   let series: PhisStoredBillingSeries | null = null;
   if (prepared.numbered) {
     series = await readOpenPhisBillingSeriesByKey(db, actor.siteId, input.series!, lock);
@@ -634,17 +634,18 @@ const plainRate = (rate: string) => rate.includes(".") ? rate.replace(/0+$/u, ""
 /**
  * The recorded tax a merchant's document names (`PhisBillingDocumentIssueInput.taxTransactionId`): a sale of
  * this sale's Add-on or of the issuer for an invoice, receipt or confirmation; for a credit note a reversal of
- * the sale its invoice names; for a reminder the sale of its own taxed lines (a fee), never its invoice's -- in
+ * the sale its invoice names that was not taken back (`reinstate`); for a reminder the sale of its own taxed lines (a fee), never its invoice's -- in
  * the document's currency, of the payment
  * the document names where both name one. Its `totals.taxes` equal the transaction's tax per jurisdiction, and
  * per jurisdiction and rate wherever the transaction states a rate (a tax service may state none).
  */
 async function checkPrintedTax(db: Db, siteId: number, input: {
   kind: PhisBillingDocumentKind; issuer: string; consumerAddonId: string; content: NonNullable<PhisBillingDocument["content"]>;
-  payment: PhisBillingDocument["payment"]; corrected: PhisStoredBillingDocument | null; taxTransactionId: string;
+  payment: PhisBillingDocument["payment"]; corrected: PhisStoredBillingDocument | null; taxTransactionId: string; lock: boolean;
 }) {
   const invalid = (message: string) => new PhisBillingError("invalid_input", message);
-  const stored = await readPhisTaxTransaction(db, siteId, input.taxTransactionId, null);
+  // A credit note locks its reversal, so that none is issued on one being taken back at the same time.
+  const stored = await readPhisTaxTransaction(db, siteId, input.taxTransactionId, null, input.lock && input.kind === "credit-note");
   if (!stored || (stored.consumerAddonId !== input.consumerAddonId && stored.consumerAddonId !== input.issuer)) {
     throw invalid("taxTransactionId is not a recorded tax of this sale's Add-on or of the issuer.");
   }
@@ -654,7 +655,8 @@ async function checkPrintedTax(db: Db, siteId: number, input: {
     if (transaction.kind !== "reversal" || !input.corrected?.record.taxTransactionId || transaction.reversesId !== input.corrected.record.taxTransactionId) {
       throw invalid("A credit note prints a reversal of the sale its invoice names.");
     }
-  } else if (transaction.kind !== "sale") throw invalid("Only a credit note prints a reversal.");
+    if (await isPhisTaxReversalTakenBack(db, transaction.id)) throw invalid("A credit note prints no reversal that was taken back.");
+  } else if (transaction.kind !== "sale") throw invalid("Only a credit note prints a reversal; no document prints a reinstatement.");
   if (input.kind === "reminder" && input.corrected?.record.taxTransactionId === transaction.id) throw invalid("A reminder prints the tax of its own lines, never its invoice's.");
   if (input.payment && transaction.payment && (input.payment.paymentId !== transaction.payment.paymentId || input.payment.refundId !== transaction.payment.refundId)) {
     throw invalid("The recorded tax belongs to another payment or refund than the document.");
@@ -940,7 +942,9 @@ export function phisProviderDocumentCollector(listeners: () => readonly string[]
     const timeZone = site.timeZone;
     const subscription = payment.record.subscriptionId ? await readPhisPaymentSubscription(getPool(), payment.siteId, payment.record.subscriptionId) : null;
     const actor: PhisBillingActor = { siteId: payment.siteId, addonId: null, actorUserId: null, billingStaff: async () => false, listeners };
-    let complete = wanted.every(kind => mine.some(document => document.kind === kind));
+    // A payment brought to nothing by a code has documents only where the Provider keeps one.
+    let complete = (task.refundId === null && payment.record.capturedMinor === "0" && mine.length === 0)
+      || wanted.every(kind => mine.some(document => document.kind === kind));
     for (const listedDocument of mine) {
       let stored = await withPoolTransaction(getPool(), async db => {
         const existing = await findPhisProviderBillingDocument(db, payment.siteId, profile.providerAddonId, listedDocument.reference, true);

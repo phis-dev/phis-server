@@ -5,6 +5,13 @@ import {
   type PhisClientPlatform,
 } from "@phis/contracts/addon";
 
+import {
+  PHIS_MEMBER_TOKEN_HEADER,
+  PHIS_RELAY_TOKEN_HEADER,
+  PHIS_TRANSPORT_ADDRESS_HEADER,
+} from "@phis/contracts/http";
+
+import { PHIS_PUBLIC_PROXY_HEADER, PHIS_TRANSPORT_DOOR_HEADER } from "../proxy-cleared-headers.ts";
 import { readPhiClientIp } from "../helpers/request.ts";
 import { parsePhiAcceptLanguage } from "../locale.ts";
 import { readUserAgentOperatingSystem } from "../site-auth/user-agent-summary.ts";
@@ -29,6 +36,18 @@ const CLIENT_HEADERS = new Set([
   "x-real-ip",
 ]);
 
+/**
+ * Headers that are Core's own: a member's token, the Site key a hook is relayed with and the address the
+ * transport host saw, and the marks of the door a request came in by. No Add-on sees them.
+ */
+const CORE_HEADERS = new Set<string>([
+  PHIS_MEMBER_TOKEN_HEADER,
+  PHIS_RELAY_TOKEN_HEADER,
+  PHIS_TRANSPORT_ADDRESS_HEADER,
+  PHIS_PUBLIC_PROXY_HEADER,
+  PHIS_TRANSPORT_DOOR_HEADER,
+]);
+
 /** Whether Core withholds a header from an Add-on's `headers` (client, forwarding and cookie headers). */
 export function isPhisClientHeader(name: string) {
   const lower = name.toLowerCase();
@@ -39,7 +58,7 @@ export function isPhisClientHeader(name: string) {
 export function withoutPhisClientHeaders(headers: Headers) {
   const kept = new Headers();
   headers.forEach((value, name) => {
-    if (!isPhisClientHeader(name)) kept.append(name, value);
+    if (!isPhisClientHeader(name) && !CORE_HEADERS.has(name.toLowerCase())) kept.append(name, value);
   });
   return kept;
 }

@@ -1,6 +1,6 @@
 import { describe, expect, it } from "vitest";
 
-import { orderPhisModuleMediaFolders, parsePhisModuleMediaManifest } from "./module-media";
+import { orderPhisModuleMediaFolders, parsePhisModuleMediaManifest } from "@phis/contracts/module-media";
 
 const PKG = "@acme/pictures";
 

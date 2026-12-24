@@ -28,9 +28,12 @@ Install layout
 - Default stage root: `/srv/phis/stages/prod`
 - Optional stage environment file: `/srv/phis/stages/<stage>/.env`
 - Shared by the stages, created by `phis install` for the `phis` account:
-  `/srv/phis/media` (`media.local.rootDir`, mode 0750), `/srv/phis/sites`
-  (`sites.sourcePathRoot`) and `/srv/phis/instances` (`sites.instancePathRoot`,
-  both 0755). `phis site add` and `phis init` create them as well when missing.
+  `/srv/phis/media` (`media.local.rootDir`, mode 0750) and `/srv/phis/sites`
+  (`sites.sourcePathRoot`, 0755). `phis site add` creates them as well when
+  missing.
+- The package creates, builds and runs no Site. That is `phis-site` (npm package
+  `@phis/site-cli`, `npm install -g @phis/site-cli`) on each Site's host, this
+  one included.
 
 The packaged `systemd` template keeps the application working directory under
 `/usr/lib/phis/server` and reads the mutable stage configuration through
@@ -90,8 +93,8 @@ Taking phis off a host, in this order:
    created are listed too and never removed: every stage shares them.
 2. `apt purge phis`, once no stage is left.
 3. What remains, by hand: whatever step 1 listed, `deluser phis` and
-   `delgroup phis`, and the shared roots `/srv/phis/media`, `/srv/phis/sites`
-   and `/srv/phis/instances` (or the paths the stages named instead).
+   `delgroup phis`, and the shared roots `/srv/phis/media` and
+   `/srv/phis/sites` (or the paths the stages named instead).
 
 Without `phis stage remove` -- a stage set up before it existed has no record
 of its proxy files -- the full list is: the enabled sites `phis.conf` and any
@@ -101,8 +104,8 @@ them; the Let's Encrypt certificate and its renewal (`certbot delete
 --cert-name <domain>`); the site's Apache logs; the database (`DROP DATABASE`
 removes `pg_trgm` with it) and the roles `phis_<stage>_user` and
 `phis_<stage>_migrator`; `/srv/phis/stages/<stage>` with `.env` and `config/`,
-which hold every secret; `/var/www/phis-acme`; `/srv/phis/media`,
-`/srv/phis/sites` and `/srv/phis/instances`; and the `phis` account.
+which hold every secret; `/var/www/phis-acme`; `/srv/phis/media` and
+`/srv/phis/sites`; and the `phis` account.
 
 Server Actions encryption key
 -----------------------------

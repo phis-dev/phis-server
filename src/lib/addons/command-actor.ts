@@ -7,8 +7,9 @@ import { PhiUserAccountFlag } from "@/lib/constants/user-account-flags";
  * The person an operator names for a command (`--as`): an address or an account id, a member of the Site
  * and not disabled -- a person who cannot sign in here could not have done it in the browser either.
  *
- * Asked by the internal routes only (`/api/v1/addons/commands`, `/api/v1/module-products`), which is what
- * makes naming somebody safe: only the operator holds the internal token.
+ * Asked by the internal route `/api/v1/addons/commands`, which is what makes naming somebody safe -- only
+ * the operator holds the internal token -- and by the Site's command route, which names the signed-in member
+ * alone.
  */
 export async function resolvePhisCommandActor(
   site: { id: number; key: string },

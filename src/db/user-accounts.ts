@@ -4,6 +4,9 @@ import type { PoolClient } from "pg";
 
 import { PhiUserEmailFlag, type PhiUserEmailSourceValue } from "@phis/contracts/access";
 
+import { PhiUserAccountFlag } from "@/lib/constants/user-account-flags";
+import { revokePhiMemberTokensOfUserWithDb } from "@/db/user-site-tokens.mts";
+
 import { getPool, withTransaction, withTransactionOn } from "@/lib/db";
 import { normalizePhiEmail } from "@/lib/helpers/normalize";
 import { ensurePhiDefaultSiteMembership } from "@/db/user-site-membership-default.mts";
@@ -239,6 +242,10 @@ async function applyUserAccountFlagDelta(
      RETURNING id, preferred_locale, flags`,
     [userId, delta.clearFlags ?? 0, delta.setFlags ?? 0, delta.preferredLocale ?? null],
   );
+  // A disabled account ends its member tokens on every Site; enabling it again brings none back.
+  if (rows[0] && (delta.setFlags ?? 0) & PhiUserAccountFlag.Disabled) {
+    await revokePhiMemberTokensOfUserWithDb(db, { userId, siteId: null });
+  }
   return rows[0] ?? null;
 }
 

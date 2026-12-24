@@ -75,7 +75,7 @@ vi.mock("@/lib/addons/levels-capability", () => ({
   phisOwnLadderOf: () => undefined,
 }));
 vi.mock("@/lib/addons/capabilities", () => ({ buildPhisAddonCapabilities: () => ({}) }));
-vi.mock("@/lib/api-v1-guard", () => ({ guardApiV1: async () => null }));
+vi.mock("@/lib/api-v1-guard", () => ({ guardApiV1: async () => null, guardPhiTransportRequest: async () => null, guardPhiTransportKey: async () => null, guardPhiTransportHook: async () => null, isPhiSiteOwnServerCall: async () => false }));
 vi.mock("@/lib/rate-limit", () => ({ checkRateLimit: async () => null, getClientIp: () => "127.0.0.1" }));
 
 import { dispatchPhisAddonRequest } from "./dispatcher";

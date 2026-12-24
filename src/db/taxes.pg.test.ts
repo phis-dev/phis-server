@@ -12,11 +12,16 @@ import {
 import { syncPhisTaxRates } from "@/lib/taxes/rate-sync";
 import { buildPhisTaxReport } from "@/lib/taxes/report";
 import { PhisTaxError } from "@/lib/taxes/validation";
+import type { PhisBillingDocumentIssueInput } from "@phis/contracts/billing";
+import { createPhisBillingSeries, issuePhisBillingDocument, type PhisBillingActor } from "@/lib/billing/documents";
+import { PhisBillingError } from "@/lib/billing/validation";
+import { billingContent } from "../../test/billing-fixtures";
+import { allowPhisBillingSource } from "./billing.mts";
 import {
   insertPhisTaxRateSource, listPhisTaxRateChanges, listPhisTaxRates, readPhisTaxProfile, recordPhisTaxProfileFeatures, setPhisTaxProfileState, writePhisTaxGrant,
   writePhisTaxProfile,
 } from "./taxes.mts";
-import { listPhisTaxJournal, readPhisTaxOperation, sumPhisTaxReport, findPhisTaxOperation, prunePhisTaxLedger } from "./tax-ledger.mts";
+import { listPhisTaxAnswers, listPhisTaxJournal, readPhisTaxOperation, sumPhisTaxReport, findPhisTaxOperation, prunePhisTaxLedger } from "./tax-ledger.mts";
 import { closePhiTestPool, createPhiTestSite, dropPhiTestSites, requirePhiTestDatabase, type PhiTestSite } from "../../test/pg/harness";
 
 const SHOP = "@pgtest/tax-shop";
@@ -34,7 +39,10 @@ const sale = (overrides: Partial<PhisTaxCalculateInput> = {}): PhisTaxCalculateI
   lineItems: [item("print", "5000", "general", 2), item("ebook", "3000", "reduced-goods")], shipping: { minor: "1000", taxCategory: "shipping" },
   discounts: [{ reference: "ten", label: "Ten percent", minor: "1400" }], evidence: { ipCountry: "CH" }, ...overrides,
 });
-const code = async (work: Promise<unknown>) => { try { await work; } catch (error) { return error instanceof PhisTaxError ? error.code : String(error); } return "accepted"; };
+const code = async (work: Promise<unknown>) => {
+  try { await work; } catch (error) { return error instanceof PhisTaxError || error instanceof PhisBillingError ? error.code : String(error); }
+  return "accepted";
+};
 const operator = { kind: "operator" as const };
 
 /** A tax service that answers 8 % on every line, recordable for nearly two hours; its first record answer is lost, the recovery finds it. */
@@ -58,7 +66,9 @@ class FakeService implements PhisTaxProviderV1 {
   async reverse(command: Parameters<PhisTaxProviderV1["reverse"]>[0]): Promise<PhisTaxProviderExecution> {
     return { outcome: "applied", binding: { reference: `rev_${command.transactionId}`, data: { mode: command.mode } } };
   }
+  submitted: string[] = [];
   async recover(input: Parameters<PhisTaxProviderV1["recover"]>[0]): Promise<PhisTaxProviderExecution> {
+    this.submitted.push(input.submittedAt);
     const found = this.recorded.get(input.command.providerIdempotencyKey);
     return found ? { outcome: "applied", binding: { reference: found, data: {} } } : { outcome: "unknown" };
   }
@@ -108,8 +118,11 @@ describe("taxes:v1 on Core's rates engine and a tax service", () => {
     const pool = await requirePhiTestDatabase();
     if (site) {
       // Fixture-only teardown; the product keeps its ledger.
+      await pool.query("DELETE FROM phis.billing_documents WHERE site_id = $1 AND corrects_id IS NOT NULL", [site.id]);
+      await pool.query("DELETE FROM phis.billing_documents WHERE site_id = $1", [site.id]);
       await pool.query("DELETE FROM phis.tax_transaction_lines WHERE transaction_id IN (SELECT id FROM phis.tax_transactions WHERE site_id = $1)", [site.id]);
       await pool.query("DELETE FROM phis.tax_operations WHERE site_id = $1", [site.id]);
+      await pool.query("DELETE FROM phis.tax_transactions WHERE site_id = $1 AND kind = 'reinstatement'", [site.id]);
       await pool.query("DELETE FROM phis.tax_transactions WHERE site_id = $1 AND kind = 'reversal'", [site.id]);
       await pool.query("DELETE FROM phis.tax_transactions WHERE site_id = $1", [site.id]);
       for (const table of ["tax_calculations", "tax_id_checks", "tax_rate_changes", "tax_rates", "tax_registrations", "tax_rate_sources", "tax_rate_sync", "tax_profile_grants", "tax_profiles"]) {
@@ -201,6 +214,8 @@ describe("taxes:v1 on Core's rates engine and a tax service", () => {
     const recorded = await engine().record({ calculationId: calculation.id, idempotencyKey: "svc-1" });
     expect(recorded).toMatchObject({ kind: "sale", mode: "test", calculationId: calculation.id });
     expect((await readPhisTaxOperation(pool, open!.id))?.state).toBe("succeeded");
+    // The recovery is told when Core reserved the command.
+    expect(service.submitted).toEqual([open!.createdAt]);
     await engine().reverse({ transactionId: recorded.id, idempotencyKey: "svc-rev-1", reference: "c1", lines: [{ reference: "print", minor: "100" }] });
     expect(await code(engine().reverse({ transactionId: recorded.id, idempotencyKey: "svc-rev-2", reference: "c2", lines: [{ reference: "print", minor: "100" }] }))).toBe("too_many_reversals");
   });
@@ -350,5 +365,79 @@ describe("taxes:v1 on Core's rates engine and a tax service", () => {
     expect((await engine().getCalculation(order.id))?.reference).toBe("prune-order");
     expect(await engine().listTransactions({ reference: "prune-review" })).toEqual([]);
     expect((await engine().listTransactions({ reference: "prune-order" })).map(entry => entry.id)).toEqual([recorded.id]);
+  });
+
+  it("takes a reversal back: the sale stands in full again, the report counts it as sold, and the old key is refused", async () => {
+    const pool = await requirePhiTestDatabase();
+    const calculation = await engine().calculate(sale({ reference: "taken-back" }));
+    const recorded = await engine().record({ calculationId: calculation.id, idempotencyKey: "back-rec" });
+    const today = recorded.postedAt.slice(0, 4);
+    const range = { from: `${today}-01-01`, to: `${Number(today) + 1}-12-31`, profileKey: "rates" };
+    const standard = async () => buildPhisTaxReport(await sumPhisTaxReport(pool, site.id, "Europe/Zurich", range)).find(row => row.rate === "8.1")!;
+    const before = await standard();
+
+    // Two partial reversals of one sale: the second key is a second one, the first's repeat answers the first.
+    const first = await engine().reverse({ transactionId: recorded.id, idempotencyKey: "back-1", reference: "credit-a", lines: [{ reference: "print", minor: "3000" }] });
+    expect((await engine().reverse({ transactionId: recorded.id, idempotencyKey: "back-1", reference: "credit-a", lines: [{ reference: "print", minor: "3000" }] })).id).toBe(first.id);
+    const second = await engine().reverse({ transactionId: recorded.id, idempotencyKey: "back-2", reference: "credit-b", lines: "all" });
+    expect(await code(engine().reverse({ transactionId: recorded.id, idempotencyKey: "back-3", reference: "credit-c", lines: "all" }))).toBe("reversal_exceeds");
+
+    expect(await code(engine().reinstate({ transactionId: recorded.id, idempotencyKey: "in-0", reference: "x" }))).toBe("invalid_state");
+    expect(await code(engine(STRANGER).reinstate({ transactionId: second.id, idempotencyKey: "in-0", reference: "x" }))).toBe("not_found");
+    const taken = await engine().reinstate({ transactionId: second.id, idempotencyKey: "in-1", reference: "credit-b" });
+    expect(taken).toMatchObject({ kind: "reinstatement", reversesId: second.id, calculationId: null, payment: null, total: second.total, tax: second.tax, lines: second.lines });
+    expect((await engine().reinstate({ transactionId: second.id, idempotencyKey: "in-1", reference: "credit-b" })).id).toBe(taken.id);
+    expect(await code(engine().reinstate({ transactionId: first.id, idempotencyKey: "in-1", reference: "credit-b" }))).toBe("idempotency_conflict");
+    expect(await code(engine().reinstate({ transactionId: second.id, idempotencyKey: "in-2", reference: "credit-b" }))).toBe("invalid_state");
+    expect(await code(engine().reverse({ transactionId: taken.id, idempotencyKey: "back-4", reference: "c", lines: "all" }))).toBe("invalid_state");
+    expect((await engine().listTransactions({ reversesId: second.id })).map(entry => entry.id)).toEqual([taken.id]);
+    expect((await listPhisTaxAnswers(pool, site.id, recorded.id)).map(entry => entry.id)).toEqual([first.id, second.id, taken.id]);
+
+    // The taken-back reversal's key is refused; a new one reverses what it had given back.
+    expect(await code(engine().reverse({ transactionId: recorded.id, idempotencyKey: "back-2", reference: "credit-b", lines: "all" }))).toBe("invalid_state");
+    const anew = await engine().reverse({ transactionId: recorded.id, idempotencyKey: "back-5", reference: "credit-b", lines: "all" });
+    expect(anew.lines).toEqual(second.lines);
+
+    // Sales grew by what was sold and by what was taken back, reversals by all three.
+    const after = await standard();
+    const taxOf = (transaction: { lines: readonly { rate: string | null; taxMinor: string }[] }) =>
+      transaction.lines.filter(line => line.rate === "8.1").reduce((sum, line) => sum + BigInt(line.taxMinor), BigInt(0));
+    expect(BigInt(after.sales.taxMinor) - BigInt(before.sales.taxMinor)).toBe(taxOf(second));
+    expect(BigInt(after.reversals.taxMinor) - BigInt(before.reversals.taxMinor)).toBe(taxOf(first) + taxOf(second) + taxOf(anew));
+  });
+
+  it("prints no credit note on a reversal taken back, and takes back none a document names", async () => {
+    const pool = await requirePhiTestDatabase();
+    await allowPhisBillingSource(pool, site.id, SHOP, ["invoice", "credit-note"]);
+    await createPhisBillingSeries(site.id, { key: "invoice", label: "Invoices", template: "TX-{YYYY}-{xxxx}", reset: "yearly", kinds: ["invoice", "credit-note"],
+      sources: [SHOP] }, [SHOP]);
+    const calculation = await engine().calculate(sale({ reference: "on-account" }));
+    const recorded = await engine().record({ calculationId: calculation.id, idempotencyKey: "doc-rec" });
+    const actor: PhisBillingActor = { siteId: site.id, addonId: SHOP, actorUserId: null, billingStaff: async () => false, listeners: () => [] };
+    const content = (transaction: typeof recorded) => billingContent({
+      lines: [{ description: "Order", quantity: "1", unit: null, unitMinor: transaction.total.minor, lineMinor: transaction.total.minor, taxRate: null, taxCategory: "general", servicePeriod: null }],
+      totals: { net: { currency: "CHF", minor: (BigInt(transaction.total.minor) - BigInt(transaction.tax.minor)).toString() },
+        taxes: transaction.additions.map(addition => ({ rate: addition.rate!, jurisdiction: addition.jurisdiction, base: { currency: "CHF", minor: "0" },
+          tax: { currency: "CHF", minor: addition.minor } })), total: transaction.total } }) as PhisBillingDocumentIssueInput["content"];
+    const issue = (transaction: typeof recorded, correctsId: string | null) => issuePhisBillingDocument(actor, { kind: correctsId ? "credit-note" : "invoice",
+      series: "invoice", idempotencyKey: randomUUID(), label: "Order", subject: null, reference: calculation.reference,
+      issuer: { kind: "merchant", name: "Example AG", taxId: calculation.seller.taxId }, content: content(transaction), file: "follows", payment: null,
+      taxTransactionId: transaction.id, ...(correctsId ? { correctsId } : {}) }, { declaredKinds: ["invoice", "credit-note"], mayIssueFor: () => false, payRoutes: [] });
+
+    const invoice = await issue(recorded, null);
+    const orphan = await engine().reverse({ transactionId: recorded.id, idempotencyKey: "doc-rev-1", reference: "cn-1", lines: "all" });
+    const taken = await engine().reinstate({ transactionId: orphan.id, idempotencyKey: "doc-in-1", reference: "cn-1" });
+    expect(await code(issue(orphan, invoice.id))).toBe("invalid_input");
+    expect(await code(issue(taken, invoice.id))).toBe("invalid_input");
+    const reversal = await engine().reverse({ transactionId: recorded.id, idempotencyKey: "doc-rev-2", reference: "cn-2", lines: "all" });
+    await issue(reversal, invoice.id);
+    expect(await code(engine().reinstate({ transactionId: reversal.id, idempotencyKey: "doc-in-2", reference: "cn-2" }))).toBe("invalid_state");
+  });
+
+  it("takes nothing back under a tax service's profile", async () => {
+    const calculation = await engine().calculate(sale({ profileKey: "service", taxDate: null, reference: "service-back" }));
+    const recorded = await engine().record({ calculationId: calculation.id, idempotencyKey: "svc-back" });
+    const reversal = await engine().reverse({ transactionId: recorded.id, idempotencyKey: "svc-back-rev", reference: "c", lines: "all" });
+    expect(await code(engine().reinstate({ transactionId: reversal.id, idempotencyKey: "svc-back-in", reference: "c" }))).toBe("invalid_state");
   });
 });

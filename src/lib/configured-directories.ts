@@ -5,33 +5,34 @@ import process from "node:process";
 import type { PhisConfig } from "./config-core.ts";
 
 /**
- * The three directories the configuration names and the server writes into: the Local media root and the
- * two Site roots.
+ * The two directories the configuration names and the server writes into: the Local media root and the
+ * Site source root.
  *
- * Nothing used to create them. A fresh `phis install` left all three missing, and the first upload or the
- * first `phis init` was where that showed -- as an EACCES or ENOENT that names a path nobody had been told
- * to make. So `phis install`, `phis site add`, `phis init` and the operator UI's "add Site" all go through
+ * Nothing used to create them. A fresh `phis install` left them missing, and the first upload or the
+ * first Site created there was where that showed -- as an EACCES or ENOENT that names a path nobody had been told
+ * to make. So `phis install`, `phis site add` and the operator UI's "add Site" all go through
  * `ensurePhiConfiguredDirectories`, and `phis setup status` reports `checkPhiConfiguredDirectory` for each.
  *
  * The modes:
  * - the media root is 0750: it holds every Site's uploads, including those of Spaces that are not public,
  *   and the server is the only thing that reads them -- media is delivered through phis, never straight
  *   from disk by the web server, so nobody outside the service account and its group needs to look in;
- * - the two Site roots are 0755: they hold Site checkouts and the links to their releases, which carry no
+ * - the Site source root is 0755: it holds Site checkouts and the links to their releases, which carry no
  *   secret of the installation's (a Site's own key, `config/phis-site-credential`, is written 0600 by
- *   `phis init` / `phis site credential issue`, and its `config/site-runtime.json` 0600 by the scaffold), and the
- *   operator's own login, the build and the Sites' processes all read them.
+ *   `phis-site credential generate` / `phis site credential issue`, and its `config/site-runtime.json` 0600 by
+ *   `phis-site init`), and the
+ *   operator's own login, the build and the Sites' processes all read it.
  *
  * A directory that exists is left as it is, mode and owner both: it may be shared with something this
  * cannot know about. The check then says what is wrong with it, and the operator decides.
  */
 
-export type PhiConfiguredDirectoryKey = "media" | "sources" | "instances";
+export type PhiConfiguredDirectoryKey = "media" | "sources";
 
 export type PhiConfiguredDirectory = {
   key: PhiConfiguredDirectoryKey;
   /** The configuration key that names the path, for messages. */
-  setting: "media.local.rootDir" | "sites.sourcePathRoot" | "sites.instancePathRoot";
+  setting: "media.local.rootDir" | "sites.sourcePathRoot";
   path: string;
   mode: number;
 };
@@ -65,14 +66,13 @@ export const PHI_MEDIA_DIRECTORY_MODE = 0o750;
 export const PHI_SITE_ROOT_MODE = 0o755;
 
 /**
- * The three paths from the merged configuration; one that is empty or not absolute is left out, since
+ * Both paths from the merged configuration; one that is empty or not absolute is left out, since
  * there is nothing sensible to create for it (`phis config validate` reports the setting itself).
  */
 export function listPhiConfiguredDirectories(config: PhisConfig): PhiConfiguredDirectory[] {
   const entries: PhiConfiguredDirectory[] = [
     { key: "media", setting: "media.local.rootDir", path: config.media?.local?.rootDir ?? "", mode: PHI_MEDIA_ROOT_MODE },
     { key: "sources", setting: "sites.sourcePathRoot", path: config.sites?.sourcePathRoot ?? "", mode: PHI_SITE_ROOT_MODE },
-    { key: "instances", setting: "sites.instancePathRoot", path: config.sites?.instancePathRoot ?? "", mode: PHI_SITE_ROOT_MODE },
   ];
   return entries
     .map((entry) => ({ ...entry, path: entry.path.trim() }))

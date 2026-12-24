@@ -19,10 +19,14 @@ import {
   parsePhiMediaRangeRequest,
 } from "@/lib/media-delivery";
 import { openPhisMediaStorageForRoute } from "@/lib/media-storage-route";
+import { guardPhiTransportRequest } from "@/lib/api-v1-guard";
 import { resolveSiteFromHeaders } from "@/lib/site-context";
 import { parseStrictPositiveInt } from "@/lib/helpers/request";
 
 async function deliver(request: NextRequest, rawId: string) {
+  // Delivery asks no key of its own; over the transport host it takes the Site's like everything else.
+  const unkeyed = await guardPhiTransportRequest(request);
+  if (unkeyed) return unkeyed;
   const site = await resolveSiteFromHeaders(request.headers);
   const id = parseStrictPositiveInt(rawId);
   if (!site || id == null) return new NextResponse(null, { status: 404 });

@@ -13,14 +13,14 @@ import {
 } from "./setup.mts";
 import { listPhiStageSharedDirectories } from "./stage.mts";
 
-/** A stage in a temporary directory whose three configured directories lie beside it. */
+/** A stage in a temporary directory whose two configured directories lie beside it. */
 function scratchStage() {
   const base = mkdtempSync(path.join(tmpdir(), "phis-setup-"));
   const root = path.join(base, "stage");
   mkdirSync(path.join(root, "config"), { recursive: true });
   writeFileSync(path.join(root, "config", "phis-config.json"), JSON.stringify({
     media: { local: { rootDir: path.join(base, "media") } },
-    sites: { sourcePathRoot: path.join(base, "sites"), instancePathRoot: path.join(base, "instances") },
+    sites: { sourcePathRoot: path.join(base, "sites") },
   }));
   writeFileSync(path.join(root, "config", "phis-runtime.json"), "{}\n");
   return { base, root };
@@ -32,10 +32,9 @@ describe("the stage's directories", () => {
     expect(readPhiDirectorySteps(root).map((step) => [step.key, step.done])).toEqual([
       ["media", false],
       ["sources", false],
-      ["instances", false],
     ]);
     const results = ensurePhiStageDirectories(root);
-    expect(results.map((result) => result.path)).toEqual(["media", "sites", "instances"].map((name) => path.join(base, name)));
+    expect(results.map((result) => result.path)).toEqual(["media", "sites"].map((name) => path.join(base, name)));
     expect(readPhiDirectorySteps(root).every((step) => step.done)).toBe(true);
   });
 
@@ -45,9 +44,8 @@ describe("the stage's directories", () => {
     writeFileSync(path.join(base, "sites", "keep"), "");
     const directories = listPhiConfiguredDirectories({
       media: { local: { rootDir: path.join(base, "media") } },
-      sites: { sourcePathRoot: path.join(base, "sites"), instancePathRoot: path.join(root, "instances") },
+      sites: { sourcePathRoot: path.join(base, "sites") },
     });
-    // The instance root inside the stage directory goes with it and is not listed.
     expect(listPhiStageSharedDirectories(directories, root)).toEqual([
       { path: path.join(base, "media"), setting: "media.local.rootDir", empty: true },
       { path: path.join(base, "sites"), setting: "sites.sourcePathRoot", empty: false },

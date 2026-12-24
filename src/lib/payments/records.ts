@@ -41,6 +41,7 @@ export function phisPaymentRecordRetry(task: Pick<PhisPaymentRecordTask, "attemp
   return { state: "retry" as const, next, counted, error };
 }
 
+const SETTLEMENT_KINDS: readonly PhisPaymentSettlement["kind"][] = ["capture", "refund", "refund-returned", "dispute", "dispute-returned", "adjustment"];
 const ISO = (value: unknown) => typeof value === "string" && Number.isFinite(Date.parse(value));
 
 /**
@@ -69,6 +70,8 @@ export function readPhisPaymentProviderSettlements(payment: PhisStoredPayment, r
       if (record.exchangeRate !== null && (typeof record.exchangeRate !== "string" || !/^[0-9]{1,10}(\.[0-9]{1,10})?$/.test(record.exchangeRate)
         || Number(record.exchangeRate) <= 0)) fail();
       if ((record.availableAt !== null && !ISO(record.availableAt)) || !ISO(record.bookedAt)) fail();
+      // A refund's movement, and only that, names its refund.
+      if (!SETTLEMENT_KINDS.includes(record.kind) || (record.refund !== null) !== (record.kind === "refund" || record.kind === "refund-returned")) fail();
     } catch (error) { if (error instanceof PhisPaymentError && error.code === "provider_unavailable") throw error; fail(); }
     let refundId: string | null = null;
     if (record.refund !== null) {
@@ -76,7 +79,7 @@ export function readPhisPaymentProviderSettlements(payment: PhisStoredPayment, r
       if (!refund) { unknownRefund = true; continue; }
       refundId = refund.id;
     }
-    result.push({ refundId, reference: record.reference, gross: { ...record.gross }, settled: { ...record.settled }, fee: { ...record.fee },
+    result.push({ kind: record.kind, refundId, reference: record.reference, gross: { ...record.gross }, settled: { ...record.settled }, fee: { ...record.fee },
       withheldTax: record.withheldTax ? { ...record.withheldTax } : null, net: { ...record.net }, exchangeRate: record.exchangeRate,
       availableAt: record.availableAt === null ? null : new Date(record.availableAt).toISOString(), bookedAt: new Date(record.bookedAt).toISOString() });
   }

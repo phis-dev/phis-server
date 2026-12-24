@@ -3,6 +3,7 @@ import { NextRequest, NextResponse } from "next/server";
 import { getMediaUploadSessionByToken, renewMediaUploadSessionHeartbeat } from "@/db/media";
 import { requireMediaSpaceWriteContext } from "@/lib/guards/site-media-api";
 import { nextMediaError } from "../../_helpers";
+import { guardPhiTransportKey } from "@/lib/api-v1-guard";
 
 /**
  * Where a page delivering an upload in parts says it still is.
@@ -22,6 +23,8 @@ export async function POST(
   request: NextRequest,
   { params }: { params: Promise<{ token: string }> | { token: string } },
 ) {
+  const unkeyed = await guardPhiTransportKey(request);
+  if (unkeyed) return unkeyed;
   const token = (await Promise.resolve(params)).token?.trim() || "";
   if (!token) {
     return nextMediaError("missing_upload_token", "Missing upload token.", 400);

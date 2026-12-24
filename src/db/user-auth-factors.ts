@@ -52,8 +52,8 @@ function readSecret(row: FactorRow) {
   return Buffer.from(payload.secretHex, "hex");
 }
 
-export async function listUserAuthFactors(userId: number, siteId: number) {
-  const { rows } = await getPool().query<FactorRow>(
+export async function listUserAuthFactors(userId: number, siteId: number, db?: Pick<PoolClient, "query">) {
+  const { rows } = await (db ?? getPool()).query<FactorRow>(
     `SELECT id, factor_type, label, secret_ciphertext, secret_iv, secret_auth_tag,
             confirmed_at, created_at, last_used_at
      FROM phis.user_auth_factors
@@ -98,6 +98,25 @@ export async function listConfirmedSecondFactorMethodKeys(
     }
   }
   return PHI_AUTH_SECOND_FACTOR_METHOD_KEYS.filter((key) => keys.has(key));
+}
+
+/**
+ * The confirmed authenticator apps and passkeys of this person on the session's Site, each with whether it
+ * was confirmed before that session began (`confirmed_at` against the session's `created_at`, the moment
+ * the sign-in presented its credential). A step-up takes only those.
+ */
+export async function listStepUpFactors(input: { userId: number; siteId: number; sessionId: string }) {
+  const { rows } = await getPool().query<{ id: string; factor_type: number; rp_id: string | null; predates: boolean }>(
+    `SELECT factor.id, factor.factor_type, factor.factor_data->>'rpId' AS rp_id,
+            factor.confirmed_at < session.created_at AS predates
+     FROM phis.user_auth_factors AS factor
+     JOIN phis.user_sessions AS session
+       ON session.id = $3::uuid AND session.user_id = factor.user_id AND session.site_id = factor.site_id
+     WHERE factor.user_id = $1 AND factor.site_id = $2 AND factor.factor_type IN ($4, $5)
+       AND factor.confirmed_at IS NOT NULL`,
+    [input.userId, input.siteId, input.sessionId, PHI_AUTH_FACTOR_TYPES.passkey, PHI_AUTH_FACTOR_TYPES.totp],
+  );
+  return rows.map((row) => ({ id: row.id, type: row.factor_type, rpId: row.rp_id, predatesSession: row.predates }));
 }
 
 /** Whether the account holds a passkey on any Site of this Core: the password is the account's, not one Site's. */
@@ -273,6 +292,8 @@ export async function verifyConfirmedTotpFactor(input: {
   userId: number;
   siteId: number;
   code: unknown;
+  /** Judge the code against these factors alone. */
+  factorIds?: readonly string[];
   /** The moment the code is judged at; a test stages a race at a time of its choosing. */
   now?: number;
 }) {
@@ -284,6 +305,7 @@ export async function verifyConfirmedTotpFactor(input: {
     [input.userId, input.siteId, PHI_AUTH_FACTOR_TYPES.totp],
   );
   for (const row of rows) {
+    if (input.factorIds && !input.factorIds.includes(row.id)) continue;
     const step = resolveTotpCodeStep(readSecret(row), input.code, input.now);
     if (step === null) continue;
     /*
@@ -327,8 +349,8 @@ export async function deleteUserAuthFactor(input: {
   factorId: string;
   userId: number;
   siteId: number;
-}) {
-  const { rowCount } = await getPool().query(
+}, db?: Pick<PoolClient, "query">) {
+  const { rowCount } = await (db ?? getPool()).query(
     `DELETE FROM phis.user_auth_factors
      WHERE id = $1 AND user_id = $2 AND site_id = $3 AND factor_type IN ($4, $5)`,
     [input.factorId, input.userId, input.siteId, PHI_AUTH_FACTOR_TYPES.passkey, PHI_AUTH_FACTOR_TYPES.totp],

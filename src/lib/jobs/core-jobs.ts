@@ -13,6 +13,7 @@ import { readPhisInstalledProviders } from "@/lib/addons/group-rule-providers";
 import {
   closePhisSupportTicketsPastRequesterWindow,
   collectOrphanedPhisAddonAssets,
+  forgetFinishedPhisGroupInvitations,
   forgetSettledPhisHookDeliveries,
   forgetExpiredPhisUsersAccessLog,
   pruneExpiredPhisAccessRecords,
@@ -27,6 +28,7 @@ import { listPhisSecretInstanceListenersOf } from "@/lib/secrets/instances";
 import { deleteStaleRegistrationIntents } from "@/db/registration-intents";
 import { deleteExpiredAuthTransactions } from "@/db/site-auth";
 import { deleteExpiredUserSessions } from "@/db/user-sessions";
+import { deleteEndedPhiMemberTokensWithDb } from "@/db/user-site-tokens.mts";
 import {
   PHI_CORE_JOB_OWNER,
   PHI_JOB_RUN_RETENTION_MS,
@@ -39,7 +41,11 @@ import { getPool } from "@/lib/db";
 import { prunePhisCdnUploads } from "@/lib/cdn-publish.mts";
 import { openPhisCdnTarget } from "@/lib/cdn-server";
 import { drainPhiNotifications } from "@/lib/notifications/deliver";
-import { settlePhiAddonEventsStalledNotices, settlePhiNotificationsUndeliverableNotices } from "@/lib/notices/core-conditions";
+import {
+  settlePhiAddonEventsStalledNotices,
+  settlePhiMediaSiteLimitNotices,
+  settlePhiNotificationsUndeliverableNotices,
+} from "@/lib/notices/core-conditions";
 import { collectDuePhisPaymentRecords, reconcileUnresolvedPhisPayments, runDuePhisPaymentSubscriptions } from "@/lib/payments/runtime";
 import { failPhisProviderDocuments, phisProviderDocumentCollector, removeExpiredPhisBillingDocuments, voidIncompletePhisBillingDocuments } from "@/lib/billing/documents";
 import { listPhisBillingListeners } from "@/lib/billing/capability";
@@ -185,13 +191,14 @@ export const PHI_CORE_JOBS: readonly PhiCoreJob[] = Object.freeze([
   {
     id: "auth.prune",
     schedule: { every: "hourly" },
-    summary: "Drops expired sessions, finished sign-in transactions and registrations whose link ran out a week ago.",
+    summary: "Drops expired sessions, ended member tokens, finished sign-in transactions and registrations whose link ran out a week ago.",
     async run() {
       /*
        * This used to run inside every sign-in and every provider start, a housekeeping delete on the
        * request path of the person signing in. It is the clock's work.
        */
       await deleteExpiredUserSessions();
+      await deleteEndedPhiMemberTokensWithDb(getPool());
       await deleteExpiredAuthTransactions();
       await deleteStaleRegistrationIntents();
     },
@@ -217,9 +224,10 @@ export const PHI_CORE_JOBS: readonly PhiCoreJob[] = Object.freeze([
   {
     id: "upload-sessions.prune",
     schedule: { every: "hourly" },
-    summary: "Releases the reservations of upload sessions that ran out.",
+    summary: "Releases the reservations of upload sessions that ran out and judges the Sites' media limits.",
     async run(signal: AbortSignal) {
       await releaseExpiredPhisUploadSessions(getPool(), { signal });
+      if (!signal.aborted) await settlePhiMediaSiteLimitNotices();
     },
   },
   {
@@ -330,6 +338,14 @@ export const PHI_CORE_JOBS: readonly PhiCoreJob[] = Object.freeze([
         listeners: listPhisSecretInstanceListenersOf(getPhisAddonInstalledManifest()),
       });
       for (const siteId of siteIds) schedulePhisAddonEventDelivery(siteId);
+    },
+  },
+  {
+    id: "group-invitations.prune",
+    schedule: { every: "daily", at: "04:25" },
+    summary: "Deletes accepted, declined, revoked and expired group invitations 30 days after they ended.",
+    async run(signal: AbortSignal) {
+      await forgetFinishedPhisGroupInvitations(getPool(), { signal });
     },
   },
   {

@@ -1,5 +1,5 @@
 
-import { ensureSiteMediaConfig, listAddonMediaSpaces } from "@/db/media-spaces";
+import { ensureSiteMediaConfig, listAddonMediaSpaces, readSiteMediaUsage } from "@/db/media-spaces";
 import { readSiteMediaStorageSettings } from "@/db/media-storage-settings";
 import { requirePhisSiteRequest } from "@/lib/api-v1-site-request";
 import { PhiSiteMediaFlags } from "@/lib/constants/media";
@@ -24,13 +24,16 @@ export async function GET(request: Request) {
    * to learn that a store exists, what it is costing, or which Add-on to name when sizing one. What is
    * in them stays the Add-on's business; what they cost is the Site's.
    */
-  const [addonSpaces, storage] = await Promise.all([
+  const [addonSpaces, storage, siteUsage] = await Promise.all([
     listAddonMediaSpaces(site.id),
     // Where the Spaces write, for the storage form's initial values; written on /api/site/admin/media/storage.
     readSiteMediaStorageSettings(site.id),
+    // The operator's limit on the Site and what counts against it; shown, set by `phis site set` alone.
+    readSiteMediaUsage(site.id),
   ]);
   return createJsonResponse(request, {
     storage,
+    siteUsage,
     addonSpaces: addonSpaces.map(({ addonId, space }) => ({
       addonId,
       spaceId: space.id,

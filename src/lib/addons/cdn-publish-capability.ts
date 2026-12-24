@@ -8,8 +8,11 @@ import type {
   PhisCdnPublishCapabilityV1,
   PhisCdnPutRequestV1,
   PhisCdnPutResultV1,
+  PhisCdnWithdrawRequestV1,
+  PhisCdnWithdrawResultV1,
 } from "./contract.ts";
 import type { SiteCdnRecord } from "@/db/site-cdn.mts";
+import { withdrawPhisAddonCdnFile } from "@/lib/cdn-catalogue.mts";
 import { importPhisCdnFile, linkPhisCdnFile, putPhisCdnFile, type PhisCdnAddonCaller } from "@/lib/cdn-publish.mts";
 import { openPhisCdnTarget, readPhisCdnSiteLimits } from "@/lib/cdn-server";
 import { getPool } from "@/lib/db";
@@ -24,7 +27,8 @@ export class PhisAddonCdnPublishError extends Error {
 
 /**
  * `cdn-publish:v1`: putting a file into the Site's CDN catalogue from an address Core fetches itself,
- * recording it as a link, or storing small bytes the Add-on generated (`put`).
+ * recording it as a link, or storing small bytes the Add-on generated (`put`), and withdrawing what the
+ * Add-on put there (`withdraw`).
  *
  * Bound to the Site and to the calling Add-on, which becomes the file's origin -- and which can therefore
  * only publish under a name that is new or holds nothing but its own. Every hop of an import is on the
@@ -114,6 +118,21 @@ export function buildPhisAddonCdnPublishCapability(input: {
           siteKey,
           pluginKey: addonId,
           meta: { addonId, key: result.file.key, sizeBytes: result.file.sizeBytes, sha256: result.file.sha256, storage: "put" },
+        });
+      }
+      return result;
+    },
+
+    async withdraw(request: PhisCdnWithdrawRequestV1): Promise<PhisCdnWithdrawResultV1> {
+      refuseUnverified("withdraw");
+      const target = await openPhisCdnTarget(siteId, siteKey);
+      const result = await withdrawPhisAddonCdnFile(getPool(), target, request, addonId);
+      if (result.ok && !result.already) {
+        logRuntimeEvent("info", "cdn.deleted", {
+          message: `${addonId} withdrew ${request.key} and deleted its bytes.`,
+          siteKey,
+          pluginKey: addonId,
+          meta: { addonId, key: request.key },
         });
       }
       return result;

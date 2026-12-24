@@ -36,6 +36,17 @@ export async function register() {
   const { startPhiJobScheduler } = await import("@/lib/jobs/scheduler");
   startPhiJobScheduler();
 
+  // The port the transport host forwards to, where one is configured (AUTHENTICATION.md).
+  const { getPhisConfigSync } = await import("@/lib/config");
+  const transportPort = getPhisConfigSync().api?.transportPort;
+  if (transportPort !== undefined) {
+    const [{ startPhiTransportListener }, { logRuntimeEvent }] = await Promise.all([
+      import("@/lib/transport-listener"),
+      import("@/lib/log"),
+    ]);
+    startPhiTransportListener(transportPort, (level, event, message) => logRuntimeEvent(level, event, { message }));
+  }
+
   if (process.env.NODE_ENV !== "production") {
     return;
   }

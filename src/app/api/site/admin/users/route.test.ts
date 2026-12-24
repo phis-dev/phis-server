@@ -188,6 +188,24 @@ describe("PUT /api/site/admin/users", () => {
     expect(mocks.notify).not.toHaveBeenCalled();
   });
 
+  it("lets a member token neither move an address nor mail a password link, and keeps the rest", async () => {
+    mocks.guard.mockResolvedValue({
+      context: { site: SITE, session: { userId: 3 }, token: { id: "t", scopeFlags: 16 } }, error: null,
+    });
+    mocks.getById.mockResolvedValue(account([7]));
+    mocks.getByEmail.mockResolvedValue(account([7]));
+    for (const body of [{ ...RECORD, email: "attacker@example.test" }, { ...RECORD, changePassword: true }]) {
+      const response = await PUT(request("PUT", body));
+      expect(response.status).toBe(403);
+      expect(await response.json()).toMatchObject({ code: "member_token_account_access" });
+    }
+    expect(mocks.save).not.toHaveBeenCalled();
+    expect(mocks.notify).not.toHaveBeenCalled();
+    // The record as it is, the address unchanged, with a new name and role.
+    expect((await PUT(request("PUT", { ...RECORD, lastName: "Renamed" }))).status).toBe(200);
+    expect(mocks.save).toHaveBeenCalledTimes(1);
+  });
+
   it("refuses a password reset and a new name for a shared account", async () => {
     mocks.getById.mockResolvedValue(account([2, 7]));
     mocks.getByEmail.mockResolvedValue(account([2, 7]));

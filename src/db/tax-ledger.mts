@@ -9,7 +9,7 @@ import { isPhiPgError } from "../lib/helpers/pg-error.ts";
 
 /**
  * The ledger of `taxes:v1` (TAXES.md section 10): tax id checks, calculations, the recorded transactions with
- * their lines, and the durable `record` and `reverse` operations. Every read a consumer reaches is bound to
+ * their lines, and the durable `record`, `reverse` and `reinstate` operations. Every read a consumer reaches is bound to
  * its Site and consumer; the Accounting reads (journal, report) are the Site's.
  */
 
@@ -126,7 +126,7 @@ export async function readPhisTaxTransaction(db: Db, siteId: number, id: string,
   return rows[0] ? transactionFromRow(rows[0]) : null;
 }
 
-/** The consumer's transactions by its reference or by the sale they reverse, oldest first. */
+/** The consumer's transactions by its reference or by the transaction they answer (`reversesId`), oldest first. */
 export async function listPhisTaxTransactionsOf(db: Db, scope: Pick<PhisTaxScope, "siteId" | "consumerAddonId">, filter: { reference: string } | { reversesId: string }) {
   const byReference = "reference" in filter;
   const { rows } = await db.query<TransactionRow>(`SELECT site_id, consumer_addon_id, reversal_mode, binding, record FROM phis.tax_transactions
@@ -135,20 +135,47 @@ export async function listPhisTaxTransactionsOf(db: Db, scope: Pick<PhisTaxScope
   return rows.map(row => transactionFromRow(row).record);
 }
 
+/**
+ * What answers a transaction, oldest first: the reversals of a sale and the reinstatements of those, or the
+ * reinstatement of one reversal; nothing answers a reinstatement. For Accounting, whoever recorded them.
+ */
+export async function listPhisTaxAnswers(db: Db, siteId: number, id: string): Promise<PhisTaxTransaction[]> {
+  const { rows } = await db.query<TransactionRow>(`SELECT site_id, consumer_addon_id, reversal_mode, binding, record FROM phis.tax_transactions
+    WHERE site_id = $1 AND (reverses_id = $2::uuid OR reverses_id IN (SELECT id FROM phis.tax_transactions WHERE site_id = $1 AND reverses_id = $2::uuid))
+    ORDER BY created_at, id LIMIT 1000`, [siteId, phisUuidParam(id)]);
+  return rows.map(row => transactionFromRow(row).record);
+}
+
+/** Whether a reversal was taken back (`reinstate`): it gives nothing back any more. */
+export async function isPhisTaxReversalTakenBack(db: Db, reversalId: string): Promise<boolean> {
+  const { rowCount } = await db.query("SELECT 1 FROM phis.tax_transactions WHERE reverses_id = $1::uuid AND kind = 'reinstatement' LIMIT 1",
+    [phisUuidParam(reversalId)]);
+  return (rowCount ?? 0) > 0;
+}
+
+/** Whether a document of the Site that was not voided prints this transaction. */
+export async function isPhisTaxTransactionOnDocument(db: Db, siteId: number, transactionId: string): Promise<boolean> {
+  const { rowCount } = await db.query("SELECT 1 FROM phis.billing_documents WHERE site_id = $1 AND tax_transaction_id = $2::uuid AND status <> 'voided' LIMIT 1",
+    [siteId, phisUuidParam(transactionId)]);
+  return (rowCount ?? 0) > 0;
+}
+
 /* Operations */
 
 type OperationRow = {
-  id: string; site_id: number; consumer_addon_id: string; profile_key: string; action: "record" | "reverse"; idempotency_key: string; request: Record<string, unknown>;
+  id: string; site_id: number; consumer_addon_id: string; profile_key: string; action: PhisStoredTaxOperation["action"]; idempotency_key: string; request: Record<string, unknown>;
   transaction_id: string; calculation_id: string | null; reverses_id: string | null; command: PhisStoredTaxOperation["command"]; provider_idempotency_key: string;
-  state: PhisStoredTaxOperation["state"]; error_code: string | null; binding: PhisPaymentProviderBinding | null;
+  state: PhisStoredTaxOperation["state"]; error_code: string | null; binding: PhisPaymentProviderBinding | null; created_at: Date;
 };
 function operationFromRow(row: OperationRow): PhisStoredTaxOperation {
   return { id: row.id, siteId: row.site_id, consumerAddonId: row.consumer_addon_id, profileKey: row.profile_key, action: row.action, idempotencyKey: row.idempotency_key,
     request: row.request, transactionId: row.transaction_id, calculationId: row.calculation_id, reversesId: row.reverses_id, command: row.command,
-    providerIdempotencyKey: row.provider_idempotency_key, state: row.state, errorCode: row.error_code, binding: row.binding };
+    providerIdempotencyKey: row.provider_idempotency_key, state: row.state, errorCode: row.error_code, binding: row.binding,
+    createdAt: row.created_at.toISOString() };
 }
 
-export async function findPhisTaxOperation(db: Db, scope: Pick<PhisTaxScope, "siteId" | "consumerAddonId">, action: "record" | "reverse", key: string, lock = false) {
+export async function findPhisTaxOperation(db: Db, scope: Pick<PhisTaxScope, "siteId" | "consumerAddonId">, action: PhisStoredTaxOperation["action"], key: string,
+  lock = false) {
   const { rows } = await db.query<OperationRow>(`SELECT * FROM phis.tax_operations WHERE site_id = $1 AND consumer_addon_id = $2 AND action = $3 AND idempotency_key = $4
     ${lock ? "FOR UPDATE" : ""}`, [scope.siteId, scope.consumerAddonId, action, key]);
   return rows[0] ? operationFromRow(rows[0]) : null;
@@ -156,6 +183,12 @@ export async function findPhisTaxOperation(db: Db, scope: Pick<PhisTaxScope, "si
 
 export async function readPhisTaxOperation(db: Db, id: string, lock = false) {
   const { rows } = await db.query<OperationRow>(`SELECT * FROM phis.tax_operations WHERE id = $1::uuid ${lock ? "FOR UPDATE" : ""}`, [phisUuidParam(id)]);
+  return rows[0] ? operationFromRow(rows[0]) : null;
+}
+
+/** The operation that wrote, or is writing, a transaction. */
+export async function findPhisTaxOperationOfTransaction(db: Db, transactionId: string) {
+  const { rows } = await db.query<OperationRow>("SELECT * FROM phis.tax_operations WHERE transaction_id = $1::uuid", [phisUuidParam(transactionId)]);
   return rows[0] ? operationFromRow(rows[0]) : null;
 }
 
@@ -185,21 +218,22 @@ export async function isPhisTaxCalculationCarriedByPayment(db: Db, siteId: numbe
   return (rowCount ?? 0) > 0;
 }
 
-/** Every reversal of a sale that succeeded or may still: what is no longer left of its lines. */
+/** Every reversal of a sale that succeeded or may still, and was not taken back: what is no longer left of its lines. */
 export async function listPhisTaxReversalOperations(db: Db, reversesId: string) {
-  const { rows } = await db.query<OperationRow>("SELECT * FROM phis.tax_operations WHERE reverses_id = $1::uuid AND action = 'reverse' AND state <> 'failed' ORDER BY created_at, id",
-    [reversesId]);
+  const { rows } = await db.query<OperationRow>(`SELECT * FROM phis.tax_operations o WHERE o.reverses_id = $1::uuid AND o.action = 'reverse' AND o.state <> 'failed'
+      AND NOT EXISTS (SELECT 1 FROM phis.tax_transactions t WHERE t.reverses_id = o.transaction_id AND t.kind = 'reinstatement')
+    ORDER BY o.created_at, o.id`, [reversesId]);
   return rows.map(operationFromRow);
 }
 
 export async function insertPhisTaxOperation(db: Db, operation: PhisStoredTaxOperation) {
   try {
     await db.query(`INSERT INTO phis.tax_operations (id, site_id, consumer_addon_id, profile_key, action, idempotency_key, request, transaction_id, calculation_id,
-        reverses_id, command, provider_idempotency_key, state, error_code, binding)
-      VALUES ($1, $2, $3, $4, $5, $6, $7::jsonb, $8, $9, $10, $11::jsonb, $12, $13, $14, $15::jsonb)`,
+        reverses_id, command, provider_idempotency_key, state, error_code, binding, created_at)
+      VALUES ($1, $2, $3, $4, $5, $6, $7::jsonb, $8, $9, $10, $11::jsonb, $12, $13, $14, $15::jsonb, $16::timestamptz)`,
     [operation.id, operation.siteId, operation.consumerAddonId, operation.profileKey, operation.action, operation.idempotencyKey, JSON.stringify(operation.request),
       operation.transactionId, operation.calculationId, operation.reversesId, JSON.stringify(operation.command), operation.providerIdempotencyKey, operation.state,
-      operation.errorCode, operation.binding ? JSON.stringify(operation.binding) : null]);
+      operation.errorCode, operation.binding ? JSON.stringify(operation.binding) : null, operation.createdAt]);
   } catch (error) {
     // A concurrent request under the same key or for the same calculation won the reservation.
     if (isPhiPgError(error, "23505")) throw new PhisTaxError("idempotency_conflict", "Another operation holds this key or this calculation.");
@@ -248,7 +282,7 @@ export type PhisTaxReportSum = {
   rateMilli: number | null;
   currency: string;
   taxability: string;
-  kind: "sale" | "reversal";
+  kind: PhisTaxTransaction["kind"];
   /** The taxable base without tax, in minor units of `currency`. */
   baseMinor: string;
   taxMinor: string;
@@ -261,7 +295,7 @@ export type PhisTaxReportSum = {
  * a line's amount holds its tax. No currency is converted (owner, decision 8).
  */
 export async function sumPhisTaxReport(db: Db, siteId: number, timeZone: string, range: { from: string; to: string; profileKey?: string | null }): Promise<PhisTaxReportSum[]> {
-  const { rows } = await db.query<{ profile_key: string; jurisdiction: string | null; rate_milli: number | null; currency: string; taxability: string; kind: "sale" | "reversal";
+  const { rows } = await db.query<{ profile_key: string; jurisdiction: string | null; rate_milli: number | null; currency: string; taxability: string; kind: PhisTaxTransaction["kind"];
     base: string; tax: string; lines: number }>(`SELECT t.profile_key, l.jurisdiction, l.rate_milli, t.currency, l.taxability, t.kind,
       SUM(CASE t.basis WHEN 'final' THEN l.amount_minor - l.tax_minor ELSE l.amount_minor END)::text AS base, SUM(l.tax_minor)::text AS tax, count(*)::int AS lines
     FROM phis.tax_transactions t JOIN phis.tax_transaction_lines l ON l.transaction_id = t.id

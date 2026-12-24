@@ -40,7 +40,7 @@ async function publishedPage(site: PhiTestSite, path: string) {
   });
   if (!validated.ok) throw new Error(validated.error);
   const draft = await saveSitePageDraftRevision(site.id, validated.value, { createOnly: true });
-  await publishSitePageRevision(site.id, { areaMask: 1, address: { kind: "path", path }, revisionId: draft.revisionId });
+  await publishSitePageRevision(site.id, { texts: { mode: "none" }, areaMask: 1, address: { kind: "path", path }, revisionId: draft.revisionId });
   const pool = await requirePhiTestDatabase();
   const { rows } = await pool.query<{ id: number }>(
     `SELECT id FROM phis.site_page_scopes WHERE site_id = $1 AND path = $2`,

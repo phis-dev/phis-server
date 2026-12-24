@@ -1,6 +1,6 @@
 /**
- * Where a host keeps what its stages share, beside its stages: Local media, the Sites' sources and the
- * links to their running releases. One host, one layout -- every stage names the same three unless its
+ * Where a host keeps what its stages share, beside its stages: Local media and the Sites' sources. One
+ * host, one layout -- every stage names the same two unless its
  * configuration says otherwise, which is why `phis stage remove` lists them and never removes them.
  * `phis install` creates them (`src/lib/configured-directories.ts`). A module of their own, with no imports,
  * so code that reaches the browser -- the operator's deployment snippets -- names the same paths.
@@ -16,10 +16,9 @@ export type PhisHostLayout = {
   stagesRoot: string;
   mediaRoot: string;
   siteSourceRoot: string;
-  siteInstanceRoot: string;
   /** Where service wrappers write the processes' output; null where the journal keeps it. */
   logRoot: string | null;
-  /** npm's cache for the service account (`src/lib/site-versions.mts`). */
+  /** npm's cache for the service account, which has no home (`phis-site` uses it on a shared host). */
   npmCacheRoot: string;
 };
 
@@ -36,7 +35,6 @@ export function resolvePhisHostLayout(
       stagesRoot: `${root}\\stages`,
       mediaRoot: `${root}\\media`,
       siteSourceRoot: `${root}\\sites`,
-      siteInstanceRoot: `${root}\\instances`,
       logRoot: `${root}\\logs`,
       npmCacheRoot: `${root}\\npm-cache`,
     };
@@ -46,7 +44,6 @@ export function resolvePhisHostLayout(
     stagesRoot: "/srv/phis/stages",
     mediaRoot: "/srv/phis/media",
     siteSourceRoot: "/srv/phis/sites",
-    siteInstanceRoot: "/srv/phis/instances",
     logRoot: null,
     npmCacheRoot: "/var/cache/phis-npm",
   };
@@ -61,6 +58,4 @@ const PHIS_HOST_LAYOUT = resolvePhisHostLayout();
 export const PHIS_DEFAULT_STAGES_ROOT = PHIS_HOST_LAYOUT.stagesRoot;
 export const PHIS_DEFAULT_MEDIA_ROOT = PHIS_HOST_LAYOUT.mediaRoot;
 export const PHIS_DEFAULT_SITE_SOURCE_ROOT = PHIS_HOST_LAYOUT.siteSourceRoot;
-export const PHIS_DEFAULT_SITE_INSTANCE_ROOT = PHIS_HOST_LAYOUT.siteInstanceRoot;
 export const PHIS_DEFAULT_LOG_ROOT = PHIS_HOST_LAYOUT.logRoot;
-export const PHIS_DEFAULT_NPM_CACHE_ROOT = PHIS_HOST_LAYOUT.npmCacheRoot;

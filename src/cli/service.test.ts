@@ -42,7 +42,6 @@ describe("the host layout", () => {
       stagesRoot: "/srv/phis/stages",
       mediaRoot: "/srv/phis/media",
       siteSourceRoot: "/srv/phis/sites",
-      siteInstanceRoot: "/srv/phis/instances",
       logRoot: null,
       npmCacheRoot: "/var/cache/phis-npm",
     });
@@ -54,7 +53,6 @@ describe("the host layout", () => {
       stagesRoot: "D:\\Data\\phis\\stages",
       mediaRoot: "D:\\Data\\phis\\media",
       siteSourceRoot: "D:\\Data\\phis\\sites",
-      siteInstanceRoot: "D:\\Data\\phis\\instances",
       logRoot: "D:\\Data\\phis\\logs",
       npmCacheRoot: "D:\\Data\\phis\\npm-cache",
     });

@@ -9,6 +9,7 @@ import {
   normalizeOptionalText,
   setSiteContentCurrentVersion,
   upsertSiteContentTextField,
+  SITE_CONTENT_FLAG_WITHDRAWN,
   SITE_CONTENT_STATUS_DRAFT,
   SITE_CONTENT_STATUS_PUBLISHED,
   SITE_CONTENT_TYPE_ASSET,
@@ -22,6 +23,13 @@ import {
   PhiCmsReferenceSourceKind,
   replaceSiteCmsReferencesWithDb,
 } from "@/db/site-cms-references";
+import {
+  readSiteContentPerson,
+  siteContentPersonSql,
+  toSiteContentIso,
+  type SiteContentPerson,
+  type SiteContentPersonColumns,
+} from "@/db/site-content-people";
 import { PhisMediaSpaceKind } from "@/lib/constants/media-space-kinds";
 import { getPool, withTransaction } from "@/lib/db";
 import {
@@ -29,6 +37,7 @@ import {
   deleteOrphanedSiteWidgetContentWithDb,
   isPresetWidgetInstance,
 } from "@/db/site-widget-content-sweep.mts";
+import { normalizeSiteCmsPath } from "@/lib/helpers/cms-path";
 
 export { collectRevisionWidgetInstanceIds, deleteOrphanedSiteWidgetContentWithDb, isPresetWidgetInstance };
 
@@ -60,6 +69,12 @@ const SITE_WIDGET_CONTENT_FIELD_BY_STORAGE = {
 } as const satisfies Record<SiteWidgetContentStorage, string | null>;
 
 export const SITE_WIDGET_CONTENT_TYPES: readonly number[] = Object.values(SITE_WIDGET_CONTENT_TYPE_BY_STORAGE);
+
+/** The storage of a Widget's content row, by its type; `null` for a content type's entry. */
+export function getSiteWidgetContentStorage(type: number): SiteWidgetContentStorage | null {
+  const entry = Object.entries(SITE_WIDGET_CONTENT_TYPE_BY_STORAGE).find(([, value]) => value === type);
+  return entry ? entry[0] as SiteWidgetContentStorage : null;
+}
 
 export function isSiteWidgetContentStorage(value: unknown): value is SiteWidgetContentStorage {
   return typeof value === "string" && Object.hasOwn(SITE_WIDGET_CONTENT_TYPE_BY_STORAGE, value);
@@ -118,6 +133,8 @@ export type SiteWidgetContentRow = {
   currentVersionId: number | null;
   publishedVersionId: number | null;
   submittedVersionId: number | null;
+  /** Taken off the live Site, which only publishing this content puts back. */
+  withdrawn: boolean;
 };
 
 type SiteWidgetContentRowSql = {
@@ -128,6 +145,7 @@ type SiteWidgetContentRowSql = {
   current_version_id: number | null;
   published_version_id: number | null;
   submitted_version_id: number | null;
+  flags: number;
 };
 
 function mapRow(row: SiteWidgetContentRowSql): SiteWidgetContentRow {
@@ -139,6 +157,7 @@ function mapRow(row: SiteWidgetContentRowSql): SiteWidgetContentRow {
     currentVersionId: row.current_version_id,
     publishedVersionId: row.published_version_id,
     submittedVersionId: row.submitted_version_id,
+    withdrawn: (row.flags & SITE_CONTENT_FLAG_WITHDRAWN) !== 0,
   };
 }
 
@@ -152,7 +171,7 @@ export async function readSiteWidgetContentRowsWithDb(
   const ids = [...new Set(instanceIds.filter((id) => typeof id === "string" && id.length > 0))];
   if (ids.length === 0) return new Map();
   const { rows } = await db.query<SiteWidgetContentRowSql>(
-    `SELECT id, instance_id, type, slug, current_version_id, published_version_id, submitted_version_id
+    `SELECT id, instance_id, type, slug, current_version_id, published_version_id, submitted_version_id, flags
      FROM phis.site_content
      WHERE site_id = $1
        AND instance_id = ANY($2::varchar[])
@@ -163,19 +182,23 @@ export async function readSiteWidgetContentRowsWithDb(
   return new Map(rows.map((row) => [row.instance_id, mapRow(row)]));
 }
 
-/** What one version holds for a storage: its source text, or its asset id. */
+/**
+ * What one version of a content holds for a storage: its source text, or its asset id -- `null` for a
+ * version without one. `undefined` where the content has no such version.
+ */
 async function readSiteWidgetContentVersionValueWithDb(
   db: DbQueryable,
+  contentId: number,
   versionId: number,
   storage: SiteWidgetContentStorage,
-): Promise<string | number | null> {
+): Promise<string | number | null | undefined> {
   const field = SITE_WIDGET_CONTENT_FIELD_BY_STORAGE[storage];
   if (field == null) {
     const { rows } = await db.query<{ asset_id: number | null }>(
-      `SELECT asset_id FROM phis.site_content_versions WHERE id = $1`,
-      [versionId],
+      `SELECT asset_id FROM phis.site_content_versions WHERE id = $1 AND content_id = $2`,
+      [versionId, contentId],
     );
-    return rows[0]?.asset_id ?? null;
+    return rows[0] ? rows[0].asset_id : undefined;
   }
   const { rows } = await db.query<{ msg: string }>(
     `SELECT msg.msg
@@ -188,11 +211,13 @@ async function readSiteWidgetContentVersionValueWithDb(
   return rows[0]?.msg ?? null;
 }
 
-function normalizeSiteWidgetContentValue(storage: SiteWidgetContentStorage, value: string | number) {
+function normalizeSiteWidgetContentValue(storage: SiteWidgetContentStorage, value: string | number | null) {
   switch (storage) {
     case "asset": {
+      // `null` is "no image": a version without an asset.
+      if (value === null) return null;
       if (typeof value !== "number" || !Number.isSafeInteger(value) || value <= 0) {
-        throw new Error("An asset content value must be a positive asset id.");
+        throw new Error("An asset content value must be a positive asset id or null.");
       }
       return value;
     }
@@ -211,20 +236,46 @@ function normalizeSiteWidgetContentValue(storage: SiteWidgetContentStorage, valu
 }
 
 /**
- * Where a Widget's content is shown, as the last write that knew it said: a Page by path or by preset, or
- * an Area. It is what a Publisher's queue names, and nothing reads it to render -- the binding is the
- * instance id. A preset node bound through the Editor has no revision a query could find it in, so the
- * place is written down rather than searched for.
+ * Where a Widget's content is shown, as the last write that knew it said: a Site Page by its scope, a
+ * Module's Page by its preset, or an Area. It is what the Editor's lists name, and nothing reads it to
+ * render -- the binding is the instance id. A preset node bound through the Editor has no revision a query
+ * could find it in, so the place is written down rather than searched for. The scope and not the path is
+ * kept, so a Page that moves takes its texts with it.
  */
 export type SiteWidgetContentPlace =
+  | { scope: "page"; area: string; pageScopeId: number | null; ownerModuleId: string | null; presetKey: string | null }
+  | { scope: "area"; area: string };
+
+/** The place as an Editor write states it: the Page it had open by its path or preset, or the Area. */
+export type SiteWidgetContentPlaceInput =
   | { scope: "page"; area: string; path: string | null; ownerModuleId: string | null; presetKey: string | null }
   | { scope: "area"; area: string };
+
+/** The stored form of a stated place; `null` for a path no Page of the Area holds. */
+async function resolveSiteWidgetContentPlaceWithDb(
+  db: DbQueryable,
+  siteId: number,
+  areaMask: number,
+  place: SiteWidgetContentPlaceInput,
+): Promise<SiteWidgetContentPlace | null> {
+  if (place.scope === "area") return place;
+  const { path, ...rest } = place;
+  if (place.ownerModuleId && place.presetKey) {
+    return { ...rest, pageScopeId: null };
+  }
+  const { rows } = await db.query<{ id: number }>(
+    `SELECT id FROM phis.site_page_scopes WHERE site_id = $1 AND area_id = $2 AND path = $3`,
+    [siteId, areaMask, normalizeSiteCmsPath(path ?? "")],
+  );
+  return rows[0] ? { ...rest, pageScopeId: rows[0].id } : null;
+}
 
 export type SiteWidgetContentWriteInput = {
   siteId: number;
   instanceId: string;
   storage: SiteWidgetContentStorage;
-  value: string | number;
+  /** A text, or an asset id; `null` for an `asset` content that shows no image. */
+  value: string | number | null;
   /** The version the writer read; `null` for a Widget that had no content. */
   baseVersionId: number | null;
   /** The slug a new row is created under. */
@@ -249,7 +300,7 @@ export type SiteWidgetContentWriteResult = {
    */
   valueVersionId: number;
   /** The value as stored: HTML sanitised, Markdown and text trimmed. */
-  value: string | number;
+  value: string | number | null;
 };
 
 /**
@@ -265,7 +316,7 @@ export async function writeSiteWidgetContentWithClient(
 ): Promise<SiteWidgetContentWriteResult> {
   const type = SITE_WIDGET_CONTENT_TYPE_BY_STORAGE[input.storage];
   const value = normalizeSiteWidgetContentValue(input.storage, input.value);
-  if (input.storage === "asset") {
+  if (input.storage === "asset" && value !== null) {
     // Asked in the writing transaction, so a file moved meanwhile cannot slip in under the check.
     const { rowCount } = await client.query(
       `SELECT 1 FROM phis.media_assets a
@@ -297,12 +348,12 @@ export async function writeSiteWidgetContentWithClient(
     }
     const currentVersionId = existing.currentVersionId;
     if (currentVersionId != null) {
-      const currentValue = await readSiteWidgetContentVersionValueWithDb(client, currentVersionId, input.storage);
+      const currentValue = await readSiteWidgetContentVersionValueWithDb(client, contentId, currentVersionId, input.storage);
       if (currentValue === value) {
         return { contentId, versionId: currentVersionId, written: false, valueVersionId: currentVersionId, value };
       }
       if (input.baseVersionId != null && input.baseVersionId !== currentVersionId) {
-        const baseValue = await readSiteWidgetContentVersionValueWithDb(client, input.baseVersionId, input.storage);
+        const baseValue = await readSiteWidgetContentVersionValueWithDb(client, contentId, input.baseVersionId, input.storage);
         if (baseValue === value) {
           return {
             contentId,
@@ -339,7 +390,7 @@ export async function writeSiteWidgetContentWithClient(
 
   const versionId = await insertSiteContentVersion(client, {
     contentId,
-    assetId: input.storage === "asset" ? (value as number) : null,
+    assetId: input.storage === "asset" ? (value as number | null) : null,
     meta: input.storage === "asset" ? {} : { format: input.storage },
     createdByUserId: input.createdByUserId ?? null,
   });
@@ -396,44 +447,105 @@ export async function readSiteWidgetContentVersionsWithDb(
   ]));
 }
 
-export type SiteWidgetContentPublishOutcome =
-  | { ok: true; contentId: number; publishedVersionId: number | null }
-  | { ok: false; reason: "missing" | "version_mismatch" };
-
-/**
- * Puts a named version of a Widget's content live and clears the submission (CONTENT.md, Submission).
- *
- * The Publisher names the version they looked at -- normally the submitted one -- rather than "whatever is
- * current", so an Author saving while the Publisher reads cannot slip an unread version live.
- */
-export async function publishSiteWidgetContent(input: {
-  siteId: number;
-  contentId: number;
-  versionId: number;
-}): Promise<SiteWidgetContentPublishOutcome> {
-  const { rows } = await getPool().query<{ id: number; published_version_id: number | null }>(
-    `UPDATE phis.site_content c
-     SET published_version_id = $3,
-         status = $4,
-         published_at = NOW(),
-         submitted_version_id = NULL,
-         updated_at = NOW()
-     WHERE c.site_id = $1
-       AND c.id = $2
-       AND c.type = ANY($5::smallint[])
-       AND EXISTS (SELECT 1 FROM phis.site_content_versions v WHERE v.id = $3 AND v.content_id = c.id)
-     RETURNING c.id, c.published_version_id`,
-    [input.siteId, input.contentId, input.versionId, SITE_CONTENT_STATUS_PUBLISHED, SITE_WIDGET_CONTENT_TYPES],
-  );
-  if (rows[0]) {
-    return { ok: true, contentId: rows[0].id, publishedVersionId: rows[0].published_version_id };
+/** Who wrote each of these versions, and when: what the Editor shows and asks about before publishing. */
+export async function readSiteWidgetContentWriters(versionIds: readonly number[]) {
+  if (versionIds.length === 0) {
+    return new Map<number, { currentWrittenAt: string; currentWrittenBy: SiteContentPerson | null }>();
   }
-  return (await siteWidgetContentExists(input.siteId, input.contentId))
-    ? { ok: false, reason: "version_mismatch" }
-    : { ok: false, reason: "missing" };
+  const writer = siteContentPersonSql("v.created_by_user_id");
+  const { rows } = await getPool().query<SiteContentPersonColumns & { id: number; created_at: Date }>(
+    `SELECT v.id, v.created_at, ${writer.columns}
+     FROM phis.site_content_versions v
+     ${writer.joins}
+     WHERE v.id = ANY($1::int[])`,
+    [versionIds],
+  );
+  return new Map(rows.map((row) => [row.id, {
+    currentWrittenAt: toSiteContentIso(row.created_at),
+    currentWrittenBy: readSiteContentPerson(row),
+  }]));
 }
 
-/** Takes a Widget's content off the live Site; its versions stay, and so does any submission. */
+export type SiteWidgetContentItem = { contentId: number; versionId: number };
+
+export type SiteWidgetContentItemsOutcome =
+  | { ok: true; items: SiteWidgetContentItem[] }
+  /** The first item that refused the act; nothing was written for any of them. */
+  | { ok: false; reason: "missing" | "version_mismatch"; contentId: number };
+
+/**
+ * Holds the rows of the named contents, by ascending id (the order every writer of several content rows
+ * locks in: a structure save and a structure publish do the same, so none of them can deadlock another), and checks each item before anything is written:
+ * `current` asks that the version is the row's current one, `own` that it is one of the row's.
+ */
+async function actOnSiteWidgetContents(
+  input: { siteId: number; items: readonly SiteWidgetContentItem[] },
+  accepts: "own" | "current",
+  write: (client: PoolClient, contentIds: number[], versionIds: number[]) => Promise<void>,
+): Promise<SiteWidgetContentItemsOutcome> {
+  return withTransaction(async (client) => {
+    const contentIds = input.items.map((item) => item.contentId);
+    const versionIds = input.items.map((item) => item.versionId);
+    const { rows } = await client.query<{ id: number; current_version_id: number | null }>(
+      `SELECT id, current_version_id
+       FROM phis.site_content
+       WHERE site_id = $1
+         AND id = ANY($2::int[])
+         AND type = ANY($3::smallint[])
+       ORDER BY id ASC
+       FOR UPDATE`,
+      [input.siteId, contentIds, SITE_WIDGET_CONTENT_TYPES],
+    );
+    const rowsById = new Map(rows.map((row) => [row.id, row]));
+    const { rows: versions } = await client.query<{ id: number; content_id: number }>(
+      `SELECT id, content_id FROM phis.site_content_versions WHERE id = ANY($1::int[])`,
+      [versionIds],
+    );
+    const contentOfVersion = new Map(versions.map((row) => [row.id, row.content_id]));
+    for (const item of input.items) {
+      const row = rowsById.get(item.contentId);
+      if (!row) return { ok: false, reason: "missing", contentId: item.contentId };
+      const fits = accepts === "current"
+        ? row.current_version_id === item.versionId
+        : contentOfVersion.get(item.versionId) === item.contentId;
+      if (!fits) return { ok: false, reason: "version_mismatch", contentId: item.contentId };
+    }
+    await write(client, contentIds, versionIds);
+    return { ok: true, items: input.items.map(({ contentId, versionId }) => ({ contentId, versionId })) };
+  });
+}
+
+/**
+ * Puts named versions of Widgets' content live and clears their submissions (CONTENT.md, Submission), all
+ * or none.
+ *
+ * The Publisher names the versions they looked at -- normally the submitted ones -- rather than "whatever
+ * is current", so an Author saving while the Publisher reads cannot slip an unread version live.
+ */
+export async function publishSiteWidgetContents(input: {
+  siteId: number;
+  items: readonly SiteWidgetContentItem[];
+}): Promise<SiteWidgetContentItemsOutcome> {
+  return actOnSiteWidgetContents(input, "own", async (client, contentIds, versionIds) => {
+    await client.query(
+      `UPDATE phis.site_content c
+       SET published_version_id = x.version_id,
+           status = $3,
+           published_at = NOW(),
+           submitted_version_id = NULL,
+           flags = c.flags & ~$4::int,
+           updated_at = NOW()
+       FROM unnest($1::int[], $2::int[]) AS x(content_id, version_id)
+       WHERE c.id = x.content_id`,
+      [contentIds, versionIds, SITE_CONTENT_STATUS_PUBLISHED, SITE_CONTENT_FLAG_WITHDRAWN],
+    );
+  });
+}
+
+/**
+ * Takes a Widget's content off the live Site; its versions stay, and so does any submission. One that was
+ * live is marked, so that a Page publish does not take it for a text that was never published.
+ */
 export async function withdrawSiteWidgetContent(input: {
   siteId: number;
   contentId: number;
@@ -441,43 +553,94 @@ export async function withdrawSiteWidgetContent(input: {
   const { rowCount } = await getPool().query(
     `UPDATE phis.site_content
      SET published_version_id = NULL,
+         flags = CASE WHEN published_version_id IS NULL THEN flags ELSE flags | $5::int END,
          status = $3,
          published_at = NULL,
          updated_at = NOW()
      WHERE site_id = $1
        AND id = $2
        AND type = ANY($4::smallint[])`,
-    [input.siteId, input.contentId, SITE_CONTENT_STATUS_DRAFT, SITE_WIDGET_CONTENT_TYPES],
+    [
+      input.siteId,
+      input.contentId,
+      SITE_CONTENT_STATUS_DRAFT,
+      SITE_WIDGET_CONTENT_TYPES,
+      SITE_CONTENT_FLAG_WITHDRAWN,
+    ],
   );
   return (rowCount ?? 0) > 0;
 }
 
 /**
- * Puts the current version forward for publication. The writer names it, as with every write, so a
- * submission never covers a version its submitter has not seen.
+ * Marks imported texts the source had withdrawn (CLI.md, Site export and import). With `takeOffLive`, an
+ * import that publishes, one the target shows goes off its live Site as the source's did; without it, an
+ * import into Drafts, what is live stays live and unmarked.
  */
-export async function submitSiteWidgetContent(input: {
+export async function markSiteWidgetContentsWithdrawn(input: {
   siteId: number;
-  contentId: number;
-  versionId: number;
-}): Promise<SiteWidgetContentPublishOutcome> {
-  const { rows } = await getPool().query<{ id: number; published_version_id: number | null }>(
+  instanceIds: readonly string[];
+  takeOffLive: boolean;
+}) {
+  if (input.instanceIds.length === 0) return;
+  await getPool().query(
     `UPDATE phis.site_content
-     SET submitted_version_id = $3,
+     SET flags = flags | $3::int,
+         published_version_id = NULL,
+         status = $4,
+         published_at = NULL,
          updated_at = NOW()
      WHERE site_id = $1
-       AND id = $2
-       AND type = ANY($4::smallint[])
-       AND current_version_id = $3
-     RETURNING id, published_version_id`,
-    [input.siteId, input.contentId, input.versionId, SITE_WIDGET_CONTENT_TYPES],
+       AND instance_id = ANY($2::varchar[])
+       AND type = ANY($5::smallint[])
+       AND ($6::boolean OR published_version_id IS NULL)`,
+    [
+      input.siteId,
+      input.instanceIds,
+      SITE_CONTENT_FLAG_WITHDRAWN,
+      SITE_CONTENT_STATUS_DRAFT,
+      SITE_WIDGET_CONTENT_TYPES,
+      input.takeOffLive,
+    ],
   );
-  if (rows[0]) {
-    return { ok: true, contentId: rows[0].id, publishedVersionId: rows[0].published_version_id };
-  }
-  return (await siteWidgetContentExists(input.siteId, input.contentId))
-    ? { ok: false, reason: "version_mismatch" }
-    : { ok: false, reason: "missing" };
+}
+
+/**
+ * Takes the published and the submitted version off a content that no tree shows, so that neither a Page
+ * publish nor a release can bring them back. No withdrawal mark: the current version goes live with the
+ * next publish of a tree that binds it, as a new text does, and cannot be withheld from it.
+ */
+export async function retireSiteWidgetContentVersionsWithDb(db: DbQueryable, contentId: number) {
+  await db.query(
+    `UPDATE phis.site_content
+     SET published_version_id = NULL,
+         submitted_version_id = NULL,
+         status = $2,
+         published_at = NULL,
+         updated_at = NOW()
+     WHERE id = $1
+       AND (published_version_id IS NOT NULL OR submitted_version_id IS NOT NULL)`,
+    [contentId, SITE_CONTENT_STATUS_DRAFT],
+  );
+}
+
+/**
+ * Puts current versions forward for publication, all or none. The writer names each, as with every write,
+ * so a submission never covers a version its submitter has not seen.
+ */
+export async function submitSiteWidgetContents(input: {
+  siteId: number;
+  items: readonly SiteWidgetContentItem[];
+}): Promise<SiteWidgetContentItemsOutcome> {
+  return actOnSiteWidgetContents(input, "current", async (client, contentIds, versionIds) => {
+    await client.query(
+      `UPDATE phis.site_content c
+       SET submitted_version_id = x.version_id,
+           updated_at = NOW()
+       FROM unnest($1::int[], $2::int[]) AS x(content_id, version_id)
+       WHERE c.id = x.content_id`,
+      [contentIds, versionIds],
+    );
+  });
 }
 
 /** Withdraws a submission without publishing; idempotent. */
@@ -497,19 +660,60 @@ export async function withdrawSiteWidgetContentSubmission(input: {
   return (rowCount ?? 0) > 0;
 }
 
-async function siteWidgetContentExists(siteId: number, contentId: number) {
-  const { rowCount } = await getPool().query(
-    `SELECT 1 FROM phis.site_content WHERE site_id = $1 AND id = $2 AND type = ANY($3::smallint[])`,
-    [siteId, contentId, SITE_WIDGET_CONTENT_TYPES],
-  );
-  return (rowCount ?? 0) > 0;
+/**
+ * Writes the contents an import brings without a tree (CLI.md, Site export and import), all or none: each on
+ * its Widget's instance id, as a new draft version where the value differs from the current one.
+ */
+export async function writeImportedSiteWidgetContents(input: {
+  siteId: number;
+  createdByUserId: number | null;
+  items: ReadonlyArray<{
+    instanceId: string;
+    storage: SiteWidgetContentStorage;
+    value: string | number | null;
+    referenceAreaId: number;
+    place: SiteWidgetContentPlace;
+  }>;
+}) {
+  if (input.items.length === 0) return;
+  await withTransaction(async (client) => {
+    // All at once and by ascending id, the order every writer of several content rows locks in.
+    const rows = await readSiteWidgetContentRowsWithDb(client, input.siteId, input.items.map((item) => item.instanceId), {
+      forUpdate: true,
+    });
+    const assetIds = input.items.flatMap((item) => item.storage === "asset" && item.value !== null ? [item.value] : []);
+    const assets = new Map(assetIds.length === 0 ? [] : (await client.query<{
+      id: number;
+      title: string | null;
+      alt_text: string | null;
+    }>(
+      `SELECT id, title, alt_text FROM phis.media_assets WHERE site_id = $1 AND id = ANY($2::int[])`,
+      [input.siteId, assetIds],
+    )).rows.map((row) => [row.id, { title: row.title, altText: row.alt_text }]));
+    for (const item of input.items) {
+      await writeSiteWidgetContentWithClient(client, {
+        siteId: input.siteId,
+        ...item,
+        baseVersionId: rows.get(item.instanceId)?.currentVersionId ?? null,
+        slug: `cms-widget-${item.instanceId}`,
+        asset: item.storage === "asset" && typeof item.value === "number" ? assets.get(item.value) ?? null : null,
+        createdByUserId: input.createdByUserId,
+      });
+    }
+  });
 }
 
 /** A content write through the editor: one Widget, its own transaction. */
-export async function saveSiteWidgetContent(input: SiteWidgetContentWriteInput) {
+export async function saveSiteWidgetContent(
+  input: Omit<SiteWidgetContentWriteInput, "place"> & { place?: SiteWidgetContentPlaceInput | null },
+) {
   return withTransaction(async (client) => {
+    const place = input.place
+      ? await resolveSiteWidgetContentPlaceWithDb(client, input.siteId, input.referenceAreaId, input.place)
+      : null;
     // The content route answers this as it is; `valueVersionId` is the structure save's alone.
-    const { valueVersionId: _valueVersionId, ...result } = await writeSiteWidgetContentWithClient(client, input);
+    const { valueVersionId: _valueVersionId, ...result } =
+      await writeSiteWidgetContentWithClient(client, { ...input, place });
     return result;
   });
 }

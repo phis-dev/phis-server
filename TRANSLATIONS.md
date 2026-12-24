@@ -593,6 +593,9 @@ global store without `--site`, a Site's with it; `phis translations status` says
   answered for it, so with the quota used up a new text could not be translated at all.
 - `extern` units are not exchanged; their key is a source in another language and they belong to the
   request that made them.
+- Over HTTP (`PATCH /api/site/editor/translations`, `action: "exchange"`) one call takes at most 200
+  translated entries (`translation: null` is not counted), else 400; a longer file is split.
+  `phis translations import` takes a file of any length.
 
 French and Spanish of the global store were filled this way on 14.11.2026, while the DeepL quota was
 spent.

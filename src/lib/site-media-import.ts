@@ -14,6 +14,7 @@ import {
   ensureSiteMediaSpace,
   getMediaStorageProfile,
   isPhiMediaObjectSizeAllowed,
+  isSiteMediaFullFor,
   PhiMediaLifecycleStatus,
 } from "@/db/media-spaces";
 import {
@@ -193,7 +194,10 @@ export async function importSiteMediaFile(site: Site, input: SiteMediaImportFile
   }
   const opened = await openSiteMediaWriteStorage(site, profile);
   if ("reason" in opened) return refuse(opened.reason, opened.detail);
-  // An early answer for a Space that is plainly full; the reservation below is what decides.
+  // Early answers for a Site or Space that is plainly full; the reservation below is what decides.
+  if (await isSiteMediaFullFor(site.id, byteLength)) {
+    return refuse("site_media_quota_exceeded", "The site's media storage is full.");
+  }
   if (space.quotaBytes !== null && space.usedBytes + space.reservedBytes + byteLength > space.quotaBytes) {
     return refuse("media_quota_exceeded", "The Site Space's quota is used up.");
   }
@@ -258,7 +262,8 @@ export async function importSiteMediaFile(site: Site, input: SiteMediaImportFile
         site, space, profile, object, inspection, folderId: input.folderId, originalName,
         title: input.title, altText: input.alt, meta: { source: "cli" },
       });
-      if (!asset) return refuse("media_quota_exceeded", "The Site Space's quota is used up.");
+      if (asset === "site-full") return refuse("site_media_quota_exceeded", "The site's media storage is full.");
+      if (asset === "space-full") return refuse("media_quota_exceeded", "The Site Space's quota is used up.");
       return {
         status: "created",
         assetId: asset.id,

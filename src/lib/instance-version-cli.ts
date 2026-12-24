@@ -64,7 +64,7 @@ export function writePhiInstanceStamp(
   const stampPath = resolvePhiInstanceStampPath(root);
   try {
     const stamp: PhiInstanceStamp = { formatVersion: 1, phisVersion };
-    // 0644: a Site's own account runs `phis update`, which reads the stamp like every command.
+    // 0644: every command reads the stamp, whichever account runs it.
     writePhiStageConfigFileSync(stampPath, `${JSON.stringify(stamp, null, 2)}\n`);
   } catch (error) {
     const cause = error instanceof Error ? error.message : String(error);

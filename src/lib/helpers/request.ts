@@ -56,19 +56,79 @@ export function normalizePositiveIdArray(value: unknown) {
     : [];
 }
 
+/** The most a JSON body is read to where a route names no limit of its own. */
+export const PHI_JSON_BODY_MAX_BYTES = 8 * 1024 * 1024;
+
+/**
+ * The body as bytes, or null where it is longer than `limit`: refused on the declared length before anything
+ * is read, and else while reading, so a body sent without one is never held past the limit.
+ */
+export async function readPhiBoundedBody(request: Request, limit: number): Promise<Uint8Array | null> {
+  const declared = Number(request.headers.get("content-length") ?? "0");
+  if (Number.isFinite(declared) && declared > limit) return null;
+
+  // No stream: an empty body, or an object that only answers `text()`. Then the limit is held to what it answers.
+  if (!request.body) {
+    const whole = new TextEncoder().encode(typeof request.text === "function" ? await request.text() : "");
+    return whole.byteLength > limit ? null : whole;
+  }
+
+  const chunks: Uint8Array[] = [];
+  let length = 0;
+  const reader = request.body.getReader();
+  for (;;) {
+    const { done, value } = await reader.read();
+    if (done) break;
+    length += value.byteLength;
+    if (length > limit) {
+      await reader.cancel().catch(() => undefined);
+      return null;
+    }
+    chunks.push(value);
+  }
+
+  const body = new Uint8Array(length);
+  let offset = 0;
+  for (const chunk of chunks) {
+    body.set(chunk, offset);
+    offset += chunk.byteLength;
+  }
+  return body;
+}
+
+/** A JSON body of at most `limit` bytes: `tooLarge`, else what it holds, null where it is no JSON. */
+export async function readPhiBoundedJson(
+  request: Request,
+  limit: number = PHI_JSON_BODY_MAX_BYTES,
+): Promise<{ tooLarge: true } | { tooLarge: false; value: unknown }> {
+  let bytes: Uint8Array | null;
+  try {
+    bytes = await readPhiBoundedBody(request, limit);
+  } catch {
+    return { tooLarge: false, value: null };
+  }
+  if (!bytes) return { tooLarge: true };
+  try {
+    return { tooLarge: false, value: JSON.parse(new TextDecoder().decode(bytes)) as unknown };
+  } catch {
+    return { tooLarge: false, value: null };
+  }
+}
+
+/** The 413 of a body over its limit. */
+export function refusePhiBodyTooLarge(error = "Request body too large.") {
+  return NextResponse.json({ error }, { status: 413 });
+}
+
 /**
  * Reads a JSON object body, or null for anything else: invalid JSON, an array, a primitive.
  *
  * For the routes that refuse such a body rather than reading it as empty; `readRequestBody` below is
  * the lenient twin for the routes whose every field is optional.
  */
-export async function readJsonObjectBody(request: Request) {
-  try {
-    const body = (await request.json()) as unknown;
-    return isPhiRecord(body) ? body : null;
-  } catch {
-    return null;
-  }
+export async function readJsonObjectBody(request: Request, limit?: number) {
+  const read = await readPhiBoundedJson(request, limit);
+  return !read.tooLarge && isPhiRecord(read.value) ? read.value : null;
 }
 
 /**
@@ -77,8 +137,12 @@ export async function readJsonObjectBody(request: Request) {
  * Nine routes wrote this guard by hand, with the same condition and their own wording; the wording is
  * still theirs to give.
  */
-export async function requireJsonObjectBody(request: Request, error = "Invalid JSON body.") {
-  const body = await readJsonObjectBody(request);
+export async function requireJsonObjectBody(request: Request, error = "Invalid JSON body.", limit?: number) {
+  const read = await readPhiBoundedJson(request, limit);
+  if (read.tooLarge) {
+    return { ok: false as const, response: refusePhiBodyTooLarge() };
+  }
+  const body = isPhiRecord(read.value) ? read.value : null;
   if (!body) {
     return { ok: false as const, response: NextResponse.json({ error }, { status: 400 }) };
   }
@@ -86,8 +150,8 @@ export async function requireJsonObjectBody(request: Request, error = "Invalid J
 }
 
 /** Reads a JSON object body; anything else — invalid JSON, arrays, primitives — yields `{}`. */
-export async function readRequestBody(request: Request) {
-  return (await readJsonObjectBody(request)) ?? {};
+export async function readRequestBody(request: Request, limit?: number) {
+  return (await readJsonObjectBody(request, limit)) ?? {};
 }
 
 /**

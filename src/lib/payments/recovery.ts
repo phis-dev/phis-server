@@ -29,6 +29,8 @@ export async function reconcilePhisPayments(input: {
   signal?: AbortSignal;
   resolveProvider: (profile: PhisPaymentProfile, siteKey: string) => ReturnType<EngineOptions["resolveProvider"]>;
   engine?: Pick<EngineOptions, "providerFailed" | "reconcileRepeated" | "entitlementListeners">;
+  /** What Accounting is told of a Site; absent (the CLI), nobody is. */
+  accountingNotice?: (siteId: number, notice: Parameters<NonNullable<EngineOptions["accountingNotice"]>>[0]) => Promise<void>;
 }) {
   const { pool, dryRun, signal, resolveProvider } = input;
   const candidates = await listPhisPaymentRecoveryCandidates(pool, PHIS_PAYMENT_RECOVERY_LIMIT);
@@ -47,6 +49,7 @@ export async function reconcilePhisPayments(input: {
       const engine = new PhisPaymentEngine({
         ...input.engine,
         activeModuleIds: () => listPhiSiteActiveModuleIdsWithDb(pool, candidate.site_id),
+        accountingNotice: input.accountingNotice ? notice => input.accountingNotice!(candidate.site_id, notice) : undefined,
         pool,
         scope: { siteId: candidate.site_id, siteKey: candidate.key, consumerAddonId: candidate.consumer_addon_id },
         signal: signal

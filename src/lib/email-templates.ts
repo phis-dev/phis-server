@@ -11,15 +11,19 @@ export type SupportedEmailTemplate =
   | "password_reset"
   | "second_factor_limit"
   | "team_invitation"
-  | "team_join_requested";
+  | "group_invitation"
+  | "team_join_requested"
+  | "identity_unlinked";
 
 type TemplateContext = {
   recipientName: string;
   siteName: string;
   verifyUrl: string;
   supportEmail: string;
-  /** The Team an invitation or a join request is about; empty for every other template. */
+  /** The group an invitation is about, or the Team of a join request; empty for every other template. */
   teamName: string;
+  /** The sign-in provider an `identity_unlinked` notice is about. */
+  providerName: string;
 };
 
 type TemplateParamKey = keyof TemplateContext;
@@ -39,6 +43,8 @@ const TEMPLATE_DEFAULTS: Record<
   {
     subject: TemplateText;
     lines: TemplateText[];
+    /** Said after the first two lines only where staff of the Site did it for the recipient. */
+    administratorLine?: TemplateText;
     ctaLabel?: string;
   }
 > = {
@@ -102,6 +108,19 @@ const TEMPLATE_DEFAULTS: Record<
     ],
     ctaLabel: "Accept invitation",
   },
+  // The same for a Company or a Project, which takes only an account that is on the Site already; said to
+  // every address alike.
+  group_invitation: {
+    subject: { text: "You are invited to join %1 at %2", params: ["teamName", "siteName"] },
+    lines: [
+      { text: "Hello," },
+      { text: "You have been invited to join the group %1 at %2. Use the link below to accept the invitation:",
+        params: ["teamName", "siteName"] },
+      { text: "The link is valid for seven days. You need an account at %1 with this email address. If you did not expect this invitation, you can ignore this email.",
+        params: ["siteName"] },
+    ],
+    ctaLabel: "Accept invitation",
+  },
   // To the Site's Admins and Maintainers, when somebody who is not Staff accepted an invitation into a Team.
   team_join_requested: {
     subject: { text: "A request to join %1 waits at %2", params: ["teamName", "siteName"] },
@@ -111,6 +130,15 @@ const TEMPLATE_DEFAULTS: Record<
         params: ["teamName", "siteName"] },
       { text: "The request waits in user administration. The person joins the team only once a maintainer or admin approves it." },
     ],
+  },
+  identity_unlinked: {
+    subject: { text: "A sign-in method was removed from your account at %1", params: ["siteName"] },
+    lines: [
+      { text: "Hello %1,", params: ["recipientName"] },
+      { text: "Signing in with %1 was unlinked from your account at %2.", params: ["providerName", "siteName"] },
+      { text: "If you did not expect this, change your password and check the sign-in methods of your account." },
+    ],
+    administratorLine: { text: "An administrator of %1 did this.", params: ["siteName"] },
   },
 };
 
@@ -169,7 +197,7 @@ export async function resolveEmailTemplate(
   _sourceLocale: string,
   locale: string,
   template: SupportedEmailTemplate,
-  context: TemplateContext,
+  context: TemplateContext & { byAdministrator?: boolean },
 ): Promise<TranslatedTemplate> {
   const defaults = TEMPLATE_DEFAULTS[template];
   const normalizedLocale = normalizeLocale(locale);
@@ -179,6 +207,7 @@ export async function resolveEmailTemplate(
     verifyUrl: escapeHtml(context.verifyUrl),
     supportEmail: escapeHtml(context.supportEmail),
     teamName: escapeHtml(context.teamName),
+    providerName: escapeHtml(context.providerName),
   };
   const subjectRaw = await translateTemplateText(
     defaults.subject,
@@ -198,6 +227,15 @@ export async function resolveEmailTemplate(
       ),
     ),
   );
+  if (context.byAdministrator && defaults.administratorLine) {
+    translatedLines.splice(2, 0, await translateTemplateText(
+      defaults.administratorLine,
+      normalizedLocale,
+      `${template.replaceAll("_", " ")} email administrator line`,
+      safeContext,
+      (value) => value,
+    ));
+  }
   const ctaLabel = defaults.ctaLabel;
   const translatedCtaLabel = ctaLabel
     ? normalizedLocale === PHI_CANONICAL_SOURCE_LOCALE
@@ -214,7 +252,8 @@ export async function resolveEmailTemplate(
 
   let bodyHtml = "";
 
-  if (template === "registration_verify" || template === "password_reset" || template === "team_invitation") {
+  if (template === "registration_verify" || template === "password_reset" || template === "team_invitation"
+    || template === "group_invitation") {
     bodyHtml = [
       `<p>${renderedLines[0] ?? ""}</p>`,
       `<p>${renderedLines[1] ?? ""}</p>`,
@@ -274,6 +313,8 @@ export async function sendTemplatedEmail({
   recipientName,
   verificationUrl = "",
   teamName = "",
+  providerName = "",
+  byAdministrator = false,
   replyTo,
   unsubscribeUrl,
 }: {
@@ -284,8 +325,11 @@ export async function sendTemplatedEmail({
   template: SupportedEmailTemplate;
   recipientName: string;
   verificationUrl?: string;
-  /** The Team a `team_invitation` or `team_join_requested` names. */
+  /** The group a `team_invitation`, `group_invitation` or `team_join_requested` names. */
   teamName?: string;
+  /** The provider an `identity_unlinked` names, and whether staff of the Site unlinked it. */
+  providerName?: string;
+  byAdministrator?: boolean;
   /** Where an answer should go. A circular answers to Support; a system mail answers nowhere. */
   replyTo?: string;
   /**
@@ -308,6 +352,8 @@ export async function sendTemplatedEmail({
     verifyUrl: verificationUrl,
     supportEmail: siteConfig.supportEmail,
     teamName,
+    providerName,
+    byAdministrator,
   });
 
   const footer = unsubscribeUrl

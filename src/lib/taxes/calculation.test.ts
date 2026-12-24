@@ -100,6 +100,18 @@ describe("the rates engine", () => {
     expect(totals.additions[0]!.flags).toBe(0);
   });
 
+  it("spreads a discount that names its lines over these alone, the others over what is left, and refuses one past their cost", () => {
+    const base = { lineItems: [line("a", 1, "1000"), line("b", 1, "3000")], shipping: { minor: "500", taxCategory: "shipping" as const } };
+    const amounts = (discounts: { reference: string; label: string; minor: string; lines?: string[] }[]) =>
+      phisTaxEngineLines({ ...base, discounts }).map(entry => entry.amountMinor);
+    expect(amounts([{ reference: "code", label: "Code", minor: "400", lines: ["a", "shipping"] }])).toEqual(["733", "3000", "367"]);
+    // The general one is stated first and still comes after: 410 over 0, 3000 and 500 is left.
+    expect(amounts([{ reference: "all", label: "All", minor: "350" }, { reference: "code", label: "Code", minor: "1000", lines: ["a"] }])).toEqual(["0", "2700", "450"]);
+    expect(() => amounts([{ reference: "code", label: "Code", minor: "1001", lines: ["a"] }])).toThrow(expect.objectContaining({ code: "invalid_input" }) as unknown as PhisTaxError);
+    expect(() => amounts([{ reference: "one", label: "One", minor: "600", lines: ["a"] }, { reference: "two", label: "Two", minor: "401", lines: ["a"] }]))
+      .toThrow(expect.objectContaining({ code: "invalid_input" }) as unknown as PhisTaxError);
+  });
+
   it("refuses a line no row covers, never a silent zero", () => {
     expect(() => calculatePhisTaxWithRates({ lines: phisTaxEngineLines(input), basis: "final", country: "DE", region: null, date: "2026-06-01",
       rows: [row({ country: "CH", category: "*", rate: "8.1" })], homeCountry: "CH", reverseChargeCountry: null }))

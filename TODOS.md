@@ -52,9 +52,9 @@ login work; the documented path to a served Site does not.
 - **Re-run the fresh path once the fixes are released.** The scaffold's pins now come from `@phis/ui`
   (`phis.testedWith`, newest `@phis/ui` of the Server's line, queried only at runtime), a
   repeated `phis install` keeps a TLS proxy, and `config/site-runtime.json` is written 0600 (2026-11-25).
-  The Server release build is independent of UI releases. Before running `init` or `update`, publish a
+  The Server release build is independent of UI releases. Before running `phis-site init` or `update`, publish a
   matching UI with valid tested versions and ensure registry access; missing runtime data stops the command.
-  Then repeat the phisys path through `phis update` to a release and a running Site.
+  Then repeat the phisys path through `phis-site update` to a release and a running Site.
 - **`sanitize-html` 2.18.2 is not released yet.** The fresh Site's `npm audit` listed moderate advisories
   fixed in 2.18.0 (GHSA-x3q4-9hxx-gx8m, GHSA-374f-7chj-9948, GHSA-cv27-6wvh-8x7j) against the 2.17.7 pin;
   the Server and `@phis/ui` pin 2.18.2 since package update round 1 (2026-11-25). The re-run above checks
@@ -321,12 +321,12 @@ processed.
   `release.yml` (npm trusted publishing needs the package to exist first, so the first publish is by hand)
   once it is decided what a registry install is for.
 - **One first-install flow.** `phis install` registers a first Site and its administrator, but does not run
-  `phis init`, and nothing is rolled back on failure. Provide one transactional flow that registers and
+  `phis-site init`, and nothing is rolled back on failure. Provide one transactional flow that registers and
   validates the Site and then materializes its scaffold, leaving neither a partially registered Site nor a
   partial source tree on failure.
 - **Release-resolved scaffold dependencies.** The framework and toolchain versions come from `@phis/ui`'s
-  `phis.testedWith` since 2026-11-25 (`src/lib/site-versions.mts`); the package-manager versions
-  (`PACKAGE_MANAGER_VERSIONS` in `src/lib/site-scaffold.mts`, written into the Site's `packageManager`)
+  `phis.testedWith` since 2026-11-25 (`@phis/site-cli`, `site-versions.mts`); the package-manager versions
+  (`PACKAGE_MANAGER_VERSIONS` in `@phis/site-cli`, `scaffold.mts`, written into the Site's `packageManager`)
   stay hand-kept for now (owner, 2026-11-25). Open: resolve the selected package manager's version too,
   verify availability, and record the set in the scaffold manifest and the sole lockfile, including the
   Site's installed Modules.
@@ -355,13 +355,6 @@ processed.
   the shape of `phis stage remove`: without `--force` it only lists what it would remove and what it finds
   but did not make; stop and disable the unit before the rows go; `--backup <file.tar.gz>`,
   `--keep-certificate`, `--keep-source`; reload the proxy only after its configuration tests clean.
-- **Release retention.** `phis update` writes a new release under `<site>/.phis/releases/` every run and
-  never removes one: on 14.11.2026 phis held 50 (6.8 GB) and phisys 62 (8.5 GB), about 140 MB each, beside a
-  2.3 GB `.next/cache` in the source tree. Keep the active release and a configurable number of previous
-  ones for rollback (never the one an Instance symlink points at), prune the rest after a successful
-  promotion, and offer `phis release prune --site <key> [--keep <n>]` for what is already there. Whether the
-  build cache stays between updates is part of the same decision: it speeds up the next build and is most of
-  the source tree's size.
 - **Direct Source proxy mode** stays development-only.
 - **Page configs from the CLI.** Owner's decision (2026-11-15): agents change Area and Page trees through
   typed CLI commands, never through SQL. The Area half shipped in 0.15 (`phis area show|set|revert`, built on

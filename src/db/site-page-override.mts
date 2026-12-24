@@ -42,6 +42,8 @@ export async function deleteSitePageOverrideWithDb(
   await setSiteRevisionScopePointersWithDb(client, { scopeTable: "site_page_scopes", referenceSourceKind: PhiCmsReferenceSourceKind.Page }, scope.id, {
     publishedRevisionId: null,
     workingDraftRevisionId: null,
+    // The structure submission goes with the override; text submissions on preset nodes stay.
+    submittedRevisionId: null,
   });
   const removed = await client.query<{ tree_json: Record<string, unknown> }>(
     `DELETE FROM phis.site_page_revisions WHERE page_scope_id = $1 RETURNING tree_json`,
@@ -61,7 +63,8 @@ export async function deleteSitePageOverrideWithDb(
     `DELETE FROM phis.site_page_scopes
      WHERE id = $1
        AND published_revision_id IS NULL
-       AND working_draft_revision_id IS NULL`,
+       AND working_draft_revision_id IS NULL
+       AND submitted_revision_id IS NULL`,
     [scope.id],
   );
   return { deleted: removed.rowCount != null && removed.rowCount > 0 };

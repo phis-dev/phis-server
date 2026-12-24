@@ -396,7 +396,7 @@ What each step is for:
    request. Repeat it per Site; `--disable` withdraws the request.
 
 When the package also has a Module half, add it to the Site and rebuild the Site before step 6
-(`phis module add --site <site key> --package <package>`); `site --enable` refuses otherwise.
+(`phis-site module add --package <package>` on the Site's host); `site --enable` refuses otherwise.
 `--without-module` enables the server half on its own. Settings and storage quotas for the
 Site follow with `phis addon config` and `phis addon storage`; levels and duties are granted with `phis grant`
 (or by the Add-on's Manager in the Site's admin).
@@ -1001,7 +1001,7 @@ phis addon enable  --addon @acme/notes
 phis addon reconcile
 
 # Module + Add-on only: the Site gets the Module half first, then is rebuilt.
-phis module add --site acme --package @acme/notes
+phis-site module add --site acme --package @acme/notes   # on the Site's host; then phis-site update --use
 
 phis addon site --addon @acme/notes --site acme --enable
 

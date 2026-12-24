@@ -90,18 +90,18 @@ describe("publishing a Site Page against PostgreSQL", () => {
     const path = `/pgtest-publish-${Math.random().toString(36).slice(2)}`;
     const address = { kind: "path" as const, path };
     const first = await saveSitePageDraftRevision(site.id, pageInput(path), { createOnly: true });
-    await publishSitePageRevision(site.id, { areaMask: 1, address, revisionId: first.revisionId });
+    await publishSitePageRevision(site.id, { texts: { mode: "none" }, areaMask: 1, address, revisionId: first.revisionId });
     const draft = await saveSitePageDraftRevision(site.id, pageInput(path));
 
     await expect(
-      publishSitePageRevision(site.id, { areaMask: 1, address, revisionId: first.revisionId }),
+      publishSitePageRevision(site.id, { texts: { mode: "none" }, areaMask: 1, address, revisionId: first.revisionId }),
     ).rejects.toBeInstanceOf(SiteCmsDraftConflictError);
     expect(await pointersOf(path)).toEqual({
       published_revision_id: first.revisionId,
       working_draft_revision_id: draft.revisionId,
     });
 
-    await publishSitePageRevision(site.id, { areaMask: 1, address, revisionId: draft.revisionId });
+    await publishSitePageRevision(site.id, { texts: { mode: "none" }, areaMask: 1, address, revisionId: draft.revisionId });
     expect(await pointersOf(path)).toEqual({
       published_revision_id: draft.revisionId,
       working_draft_revision_id: null,

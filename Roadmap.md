@@ -7,7 +7,7 @@ live in [design/](./design/README.md). Nothing here describes current behaviour.
 ## Principles that shape the directions
 
 - `phis` is the control plane and API for every Site of an installation. Sites are separate Next.js
-  applications, scaffolded by `phis init`, built and deployed on their own.
+  applications, scaffolded by `phis-site init`, built and deployed on their own.
 - Explicit contract changes over compatibility shims. Before v1, ABI breaks are acceptable when they keep
   the model coherent, and stored data is swept rather than carried by fallbacks.
 - Privileged host work -- `nginx`, `systemd`, unpacking releases -- stays outside the web process.

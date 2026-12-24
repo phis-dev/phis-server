@@ -37,7 +37,7 @@ import {
   recordModuleProductProposals,
   takeModuleProductProposalsOnActivation,
 } from "@/lib/module-products-apply";
-import { PhisSiteModuleProductFlag } from "@/lib/module-products";
+import { PhisSiteModuleProductFlag } from "@phis/contracts/products";
 import { listSiteModuleProductProposals, listSiteModuleProducts } from "./site-module-products.mts";
 
 const PKG = "@pgtest/site";

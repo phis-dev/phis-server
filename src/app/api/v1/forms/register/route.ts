@@ -19,6 +19,7 @@ import { isSitePasswordMethodEnabled, PASSWORD_METHOD_DISABLED_RESPONSE } from "
 import { isUserAccountEnabled } from "@/lib/user-flags";
 
 import { PhiUserEmailSource } from "@phis/contracts/access";
+import { hasPhiControlCharacters } from "@/lib/helpers/control-characters";
 import { normalizeString } from "@/lib/helpers/request";
 import { isPhiEmailAddress } from "@/lib/helpers/normalize";
 import { normalizeAuthNextPath, phiPasswordTooShortResponse } from "@/lib/site-auth/contracts";
@@ -107,6 +108,10 @@ export async function POST(request: Request) {
 
   if (!isPhiEmailAddress(email)) {
     return NextResponse.json({ error: "Invalid email address." }, { status: 400 });
+  }
+
+  if ([firstName, lastName, company].some((value) => hasPhiControlCharacters(value))) {
+    return NextResponse.json({ error: "A name holds no control characters." }, { status: 400 });
   }
 
   if (countLetters(firstName) < 3) {

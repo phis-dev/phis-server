@@ -3,7 +3,7 @@ import { requirePhisSiteRequest } from "@/lib/api-v1-site-request";
 import { getPool } from "@/lib/db";
 import { listSiteModuleMediaFiles, listSiteModuleMediaFolders } from "@/db/site-module-media";
 import { createJsonResponse } from "@/lib/api-response";
-import type { PhisModuleMediaSiteMapping } from "@/lib/module-media";
+import type { PhisModuleMediaSiteMapping } from "@phis/contracts/module-media";
 
 export const dynamic = "force-dynamic";
 
@@ -11,7 +11,7 @@ export const dynamic = "force-dynamic";
  * Which Asset or Media Folder stands for each name a Module package declares, for the Site's runtime.
  *
  * Ids only (package, key -> id), and only names whose target exists; a name that is gone is absent, which
- * the preset builder reads as `null`. It changes on `phis module media sync` and on a rebind, so the Site
+ * the preset builder reads as `null`. It changes on `phis-site module media sync` and on a rebind, so the Site
  * reads it again after a restart and after a short time. Same access rule as the precedent `@phis/ui` calls
  * the same way, `/api/v1/site/capabilities`: the Site's own key and the Site named by `x-phis-site-key`.
  */

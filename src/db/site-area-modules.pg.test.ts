@@ -171,7 +171,7 @@ describe("an Area's Module selection against PostgreSQL", () => {
 
   it("answers the selection on the live read whatever identity is named, and a named identity's structure only under its own", async () => {
     const structure = await saveSiteAreaDraftRevision(site.id, structureInput({ rootRoute: { mode: "landing" } }));
-    await publishSiteAreaRevision(site.id, { areaMask: APP_AREA, sourcePreset: BASE, revisionId: structure.revisionId });
+    await publishSiteAreaRevision(site.id, { texts: { mode: "none" }, areaMask: APP_AREA, sourcePreset: BASE, revisionId: structure.revisionId });
     const scope = await readScope(site.id);
 
     const underBase = await getSiteAreaLiveRead(site.id, APP_AREA, { sourcePreset: BASE });
@@ -191,7 +191,7 @@ describe("an Area's Module selection against PostgreSQL", () => {
   it("publishes a structure without touching the selection", async () => {
     const before = await readScope(site.id);
     const structure = await saveSiteAreaDraftRevision(site.id, structureInput({}));
-    await publishSiteAreaRevision(site.id, { areaMask: APP_AREA, sourcePreset: BASE, revisionId: structure.revisionId });
+    await publishSiteAreaRevision(site.id, { texts: { mode: "none" }, areaMask: APP_AREA, sourcePreset: BASE, revisionId: structure.revisionId });
 
     const after = await readScope(site.id);
     expect(after!.published_revision_id).toBe(structure.revisionId);
@@ -221,7 +221,7 @@ describe("an Area's Module selection against PostgreSQL", () => {
     const structure = await saveSiteAreaDraftRevision(site.id, structureInput({
       rootRoute: { mode: "redirect", targetLinkTarget: { kind: "page", reference } },
     }));
-    await publishSiteAreaRevision(site.id, { areaMask: APP_AREA, sourcePreset: BASE, revisionId: structure.revisionId });
+    await publishSiteAreaRevision(site.id, { texts: { mode: "none" }, areaMask: APP_AREA, sourcePreset: BASE, revisionId: structure.revisionId });
     expect((await countSiteCmsReferencesToPageWithDb(pool, site.id, pageScopeId)).bySource.area).toBe(1);
 
     await saveSiteAreaModulesDraftRevision(site.id, modulesInput(["@acme/shop/modules/shop"]));

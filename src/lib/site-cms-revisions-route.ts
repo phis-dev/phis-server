@@ -31,6 +31,8 @@ import {
 } from "@/lib/helpers/site-cms-route";
 import { logRuntimeEvent, normalizeLogThrowable } from "@/lib/log";
 import { logSiteCmsAuditEvent } from "@/lib/site-cms-audit";
+import { revertPhisSiteArea } from "@/lib/site-transfer/area";
+import { answerPhisOperatorError } from "@/lib/site-transfer/operator-route";
 
 function readRevisionKind(value: unknown): SiteRevisionListKind | null {
   return value === "area" || value === "modules" || value === "page" || value === "navigation" || value === "theme"
@@ -188,6 +190,22 @@ export async function handleSiteCmsRevisionsRead(request: NextRequest) {
   }
 }
 
+/**
+ * `PhisAreaRevertInput` -> `PhisAreaRevertResult`: restored as the Area's Working Draft and never published
+ * from here. Refused (409) while that half of the Area has an open Draft.
+ */
+async function revertArea(site: { id: number; key: string }, userId: number, area: unknown, revisionIdValue: unknown) {
+  const revisionId = readSiteCmsRevisionId(revisionIdValue);
+  if (typeof area !== "string" || !revisionId) {
+    return NextResponse.json({ error: "area and revisionId must be provided." }, { status: 400 });
+  }
+  try {
+    return NextResponse.json(await revertPhisSiteArea(site, area, revisionId, false, { kind: "member", userId }));
+  } catch (error) {
+    return answerPhisOperatorError("cms.area_revert.failed", site.key, error, "member");
+  }
+}
+
 export async function handleSiteCmsRevisionRestore(request: NextRequest) {
   const { context, error } = await requireSiteBuilderApiContext(request);
   if (error) {
@@ -208,6 +226,11 @@ export async function handleSiteCmsRevisionRestore(request: NextRequest) {
         revisionIds?: unknown;
       }
     | null;
+
+  // Taking an Area back: the revision says whether it is the structure or the Module selection.
+  if (payload?.kind === "revert") {
+    return revertArea(context!.site!, context!.session!.userId, payload.area, payload.revisionId);
+  }
 
   try {
     const scope = resolveRevisionScopeInput({

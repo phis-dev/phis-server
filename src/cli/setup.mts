@@ -116,7 +116,7 @@ function readPhiStageServiceAccount(configRoot: string) {
 
 /**
  * Creates the configured media and Site roots that are missing, for the stage's service account, and
- * checks all three. `phis install`, `phis site add` and `phis init` call it; it changes nothing that is
+ * checks both. `phis install` and `phis site add` call it; it changes nothing that is
  * there.
  */
 export function ensurePhiStageDirectories(configRoot: string) {
@@ -126,7 +126,7 @@ export function ensurePhiStageDirectories(configRoot: string) {
   );
 }
 
-/** The three directories as setup steps: there, a directory, the service account's and writable by it. */
+/** Both directories as setup steps: there, a directory, the service account's and writable by it. */
 export function readPhiDirectorySteps(configRoot: string): PhiSetupStep[] {
   const account = readPhiStageServiceAccount(configRoot);
   return listPhiConfiguredDirectories(readMergedPhiConfigSync(configRoot)).map((directory) => {

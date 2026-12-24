@@ -31,7 +31,7 @@ describe("GET /api/v1/ready", () => {
       throw new Error("Add-on desired state at /srv/phis/stages/prod/config/phis-addons.json is invalid: addons must be an array");
     });
 
-    const response = await GET();
+    const response = await GET(new Request("http://core.test/api/v1/ready"));
 
     expect(response.status).toBe(503);
     expect(response.headers.get("cache-control")).toBe("no-store");
@@ -41,7 +41,7 @@ describe("GET /api/v1/ready", () => {
   it("answers 503 for an instance whose heartbeat has not got through yet", async () => {
     vi.mocked(getPhisAddonInstalledManifest).mockImplementation(() => ({}));
 
-    const response = await GET();
+    const response = await GET(new Request("http://core.test/api/v1/ready"));
 
     expect(response.status).toBe(503);
     expect(await response.json()).toMatchObject({ ready: false });

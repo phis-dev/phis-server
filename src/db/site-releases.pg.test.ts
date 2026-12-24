@@ -2,6 +2,7 @@ import { afterAll, beforeAll, describe, expect, it } from "vitest";
 
 import {
   closePhiTestPool,
+  createPhiTestPageScope,
   createPhiTestSite,
   dropPhiTestSites,
   requirePhiTestDatabase,
@@ -13,16 +14,20 @@ import { validateCmsPageWriteInput } from "@/lib/cms/write-validation";
 import { saveSiteContentEntryDraft, submitSiteContentEntry } from "./site-content-entries";
 import { changeSitePagePath, listSitePageScopes, publishSitePageRevision, saveSitePageDraftRevision } from "./site-pages";
 import { listSiteReleases } from "./site-releases";
-import { submitSiteWidgetContent, writeSiteWidgetContentWithClient } from "./site-widget-content";
+import { submitSiteRevision } from "./site-submissions";
+import { SiteSubmissionChangedError } from "./site-tree-texts";
+import { submitSiteWidgetContents, writeSiteWidgetContentWithClient } from "./site-widget-content";
 
 /** The Publisher's queue: what was submitted, and nothing that was merely saved (CONTENT.md, Submission). */
 describe("the Publisher's queue against PostgreSQL", () => {
   let site: PhiTestSite;
+  let aboutScopeId: number;
 
   beforeAll(async () => {
     await requirePhiTestDatabase();
     await dropPhiTestSites();
     site = await createPhiTestSite("releases");
+    aboutScopeId = await createPhiTestPageScope(site, "/about");
   });
 
   afterAll(async () => {
@@ -41,14 +46,14 @@ describe("the Publisher's queue against PostgreSQL", () => {
         baseVersionId: null,
         slug: `pgtest-${instanceId}`,
         referenceAreaId: 1,
-        place: { scope: "page", area: "public", path: "/about", ownerModuleId: null, presetKey: null },
+        place: { scope: "page", area: "public", pageScopeId: aboutScopeId, ownerModuleId: null, presetKey: null },
       });
       await client.query("COMMIT");
       return result;
     });
   }
 
-  it("lists a Page that only waits with a new address, which publishing its published revision moves", async () => {
+  it("lists a Page that only waits with a new address once it is submitted, and releases it", async () => {
     const validated = validateCmsPageWriteInput({
       area: "public",
       path: "/before",
@@ -61,17 +66,30 @@ describe("the Publisher's queue against PostgreSQL", () => {
     });
     if (!validated.ok) throw new Error(validated.details?.join(" "));
     const saved = await saveSitePageDraftRevision(site.id, validated.value);
-    await publishSitePageRevision(site.id, { areaMask: 1, address: { kind: "path", path: "/before" } });
+    // A Working Draft nobody submitted waits for nobody.
+    expect((await listSiteReleases(site.id)).filter((item) => item.kind === "page")).toEqual([]);
+    const address = { kind: "path" as const, path: "/before" };
+    await publishSitePageRevision(site.id, { areaMask: 1, address, texts: { mode: "none" } });
     const scope = (await listSitePageScopes(site.id, 1)).find((entry) => entry.path === "/before")!;
     await changeSitePagePath(site.id, 1, scope.id, "/after");
+    await submitSiteRevision(site.id, {
+      kind: "page", areaMask: 1, address, revisionId: saved.revisionId, userId: null,
+    });
 
     const page = (await listSiteReleases(site.id)).find((item) => item.kind === "page");
-    expect(page).toMatchObject({ path: "/before", revisionId: saved.revisionId, savedBy: null });
-    await expect(publishSitePageRevision(site.id, {
+    expect(page).toMatchObject({
+      path: "/before", pendingPath: "/after", change: "address", revisionId: saved.revisionId, draftAhead: false,
+    });
+    const release = {
       areaMask: 1,
-      address: { kind: "path", path: "/before" },
+      address,
       revisionId: saved.revisionId,
-    })).resolves.toMatchObject({ moved: { movedFrom: "/before", movedTo: "/after" } });
+      texts: { mode: "submitted" as const, confirmedVersionIds: [] },
+    };
+    await expect(publishSitePageRevision(site.id, { ...release, pendingPath: "/elsewhere" }))
+      .rejects.toBeInstanceOf(SiteSubmissionChangedError);
+    await expect(publishSitePageRevision(site.id, { ...release, pendingPath: "/after" }))
+      .resolves.toMatchObject({ moved: { movedFrom: "/before", movedTo: "/after" } });
     expect((await listSiteReleases(site.id)).filter((item) => item.kind === "page")).toEqual([]);
   });
 
@@ -80,7 +98,7 @@ describe("the Publisher's queue against PostgreSQL", () => {
     const saved = createPhiDraftCmsInstanceId({ domain: "page", draftRevisionId: 9, sequence: 2 });
     const first = await writeText(submitted, "Über uns, neu geschrieben");
     await writeText(saved, "Nur gespeichert");
-    await submitSiteWidgetContent({ siteId: site.id, contentId: first.contentId, versionId: first.versionId });
+    await submitSiteWidgetContents({ siteId: site.id, items: [{ contentId: first.contentId, versionId: first.versionId }] });
 
     const entry = await saveSiteContentEntryDraft({
       kind: "news", siteId: site.id, slug: "queued", title: "Queued entry", content: "Body.",

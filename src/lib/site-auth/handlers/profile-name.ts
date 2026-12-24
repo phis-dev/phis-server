@@ -2,6 +2,7 @@ import { NextRequest, NextResponse } from "next/server";
 
 import { getUserProfileByUserId, upsertUserProfile } from "@/db/user-profiles";
 import { requireAuthenticatedSiteUser } from "@/lib/site-auth/authenticated-site-user";
+import { hasPhiControlCharacters } from "@/lib/helpers/control-characters";
 import { normalizeString } from "@/lib/helpers/request";
 
 /** The column's width; a name shown beside a post is a name, not a sentence. */
@@ -40,6 +41,9 @@ export async function PATCH(request: NextRequest) {
 
   if (!firstName || !lastName) {
     return NextResponse.json({ error: "Missing first name or last name." }, { status: 400 });
+  }
+  if ([firstName, lastName, displayName ?? "", companyName].some((value) => hasPhiControlCharacters(value))) {
+    return NextResponse.json({ error: "A name holds no control characters." }, { status: 400 });
   }
 
   await upsertUserProfile({

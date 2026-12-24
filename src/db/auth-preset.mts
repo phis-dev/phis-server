@@ -235,7 +235,8 @@ export async function restoreFirstPartyAuthPreset(pool: Pool, siteKeyInput: stri
       const draft = scope.working_module_draft_revision_id ? cloned.get(scope.working_module_draft_revision_id)! : null;
       await client.query(
         `UPDATE phis.site_area_scopes
-         SET published_modules_revision_id = $2, working_module_draft_revision_id = $3, updated_at = NOW()
+         SET published_modules_revision_id = $2, working_module_draft_revision_id = $3,
+             submitted_module_revision_id = NULL, updated_at = NOW()
          WHERE id = $1`,
         [scope.id, published?.revisionId ?? null, draft?.revisionId ?? null],
       );
@@ -281,6 +282,7 @@ export async function restoreFirstPartyAuthPreset(pool: Pool, siteKeyInput: stri
           `UPDATE phis.site_page_scopes
            SET published_revision_id = NULL,
                working_draft_revision_id = NULL,
+               submitted_revision_id = NULL,
                tombstoned_at = NULL,
                updated_at = NOW()
            WHERE id = $1`,

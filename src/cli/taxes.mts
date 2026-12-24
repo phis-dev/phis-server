@@ -426,7 +426,7 @@ async function runJournal(pool: Pool, flags: Flags) {
     consumerAddonId: optional(flags, "addon") ?? null, from, to, limit, mode: flags.get("test") === true ? "test" : "live" });
   return { data: { site: selected.key, transactions },
     lines: transactions.length ? transactions.map(t => `${t.postedAt}  ${t.kind}  ${t.profileKey}  ${t.reference}  ${t.id}  base ${formatPhisTaxMinor(t.base.minor, t.currency)} `
-      + `tax ${formatPhisTaxMinor(t.tax.minor, t.currency)} ${t.currency}${t.reversesId ? `  reverses ${t.reversesId}` : ""}`) : ["No transaction."] };
+      + `tax ${formatPhisTaxMinor(t.tax.minor, t.currency)} ${t.currency}${t.reversesId ? `  ${t.kind === "reinstatement" ? "takes back" : "reverses"} ${t.reversesId}` : ""}`) : ["No transaction."] };
 }
 
 async function runReport(pool: Pool, flags: Flags) {

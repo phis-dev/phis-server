@@ -24,6 +24,7 @@ import {
 import { deletePhiSiteRowsAheadOfCascade, insertPhiSite, writePhiSiteLocalesWithDb } from "@/db/cli-sites.mts";
 import { normalizePhiEmail, normalizePhiSiteKey } from "@/lib/helpers/normalize";
 import { phiPrepared } from "@/lib/db-prepared";
+import { readPhiSiteName } from "@/lib/helpers/site-name";
 import { buildMailHost, normalizeHostname } from "@/lib/mail-host.mts";
 
 export type SiteRecord = {
@@ -347,7 +348,7 @@ function readPhiSiteFields(input: {
   availableLocales: string[];
   supportEmail: string;
 }) {
-  const name = input.name.trim();
+  const name = input.name.trim() ? readPhiSiteName(input.name) : "";
   const hostname = normalizeHostname(input.hostname);
   const publicBaseUrl = input.publicBaseUrl.trim();
   const { defaultLocale, availableLocales } = normalizeSiteLocaleCodes(
@@ -504,10 +505,10 @@ export async function updateSiteTransferSettings(input: {
   defaultLocale: string;
   availableLocales: string[];
 }) {
-  const name = input.name.trim();
+  const name = readPhiSiteName(input.name);
   const supportEmail = normalizePhiEmail(input.supportEmail);
-  if (!name || !supportEmail) {
-    throw new Error("A Site needs a name and a support address.");
+  if (!supportEmail) {
+    throw new Error("A Site needs a support address.");
   }
   const key = await withTransaction(async (client) => {
     const { rows } = await client.query<{ key: string }>(

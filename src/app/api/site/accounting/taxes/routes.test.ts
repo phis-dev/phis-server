@@ -43,7 +43,7 @@ vi.mock("@/db/taxes.mts", () => ({
   orderPhisTaxRateSources: mocks.order, claimPhisTaxRateSyncCheck: mocks.claim,
 }));
 vi.mock("@/db/tax-ledger.mts", () => ({
-  listPhisTaxJournal: mocks.journal, readPhisTaxTransaction: mocks.readTransaction, listPhisTaxTransactionsOf: mocks.transactionsOf, sumPhisTaxReport: mocks.report,
+  listPhisTaxJournal: mocks.journal, readPhisTaxTransaction: mocks.readTransaction, listPhisTaxAnswers: mocks.transactionsOf, sumPhisTaxReport: mocks.report,
 }));
 vi.mock("@/db/payment-records.mts", () => ({ listPhisPaymentRecordTasks: mocks.tasks, retryPhisPaymentRecordTasks: mocks.retry }));
 vi.mock("@/lib/taxes/rate-table", () => ({
@@ -315,7 +315,7 @@ describe("Accounting > Taxes routes", () => {
     mocks.readTransaction.mockResolvedValue({ consumerAddonId: "@acme/shop", record: { id: CHANGE_ID, kind: "sale" } });
     mocks.transactionsOf.mockResolvedValue([{ id: OTHER_ID, kind: "reversal" }]);
     expect(await (await call(transaction, "/x", { params: { id: CHANGE_ID } })).json()).toEqual({ transaction: { id: CHANGE_ID, kind: "sale" }, reversals: [{ id: OTHER_ID, kind: "reversal" }] });
-    expect(mocks.transactionsOf).toHaveBeenCalledWith({}, { siteId: 7, consumerAddonId: "@acme/shop" }, { reversesId: CHANGE_ID });
+    expect(mocks.transactionsOf).toHaveBeenCalledWith({}, 7, CHANGE_ID);
     mocks.readTransaction.mockResolvedValue(null);
     expect((await call(transaction, "/x", { params: { id: OTHER_ID } })).status).toBe(404);
   });

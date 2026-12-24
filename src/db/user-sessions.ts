@@ -540,8 +540,12 @@ export async function revokeUserSessions(
 ) {
   const pool = getPool();
   const exceptSessionId = options.exceptSessionId ?? null;
+  // The account's member tokens fall with its sessions, every one of them: none is "the one asking".
   await pool.query(
-    `UPDATE phis.user_sessions
+    `WITH tokens AS (
+       UPDATE phis.user_site_tokens SET revoked_at = NOW() WHERE user_id = $1 AND revoked_at IS NULL
+     )
+     UPDATE phis.user_sessions
      SET revoked_at = NOW()
      WHERE user_id = $1
        AND revoked_at IS NULL
@@ -623,8 +627,13 @@ export async function revokeOtherPendingUserSessionsForSite(input: {
 
 export async function revokeUserSessionsForSite(userId: number, siteId: number, db?: Pick<PoolClient, "query">) {
   const pool = db ?? getPool();
+  // And the person's member tokens on this Site.
   await pool.query(
-    `UPDATE phis.user_sessions
+    `WITH tokens AS (
+       UPDATE phis.user_site_tokens SET revoked_at = NOW()
+       WHERE user_id = $1 AND site_id = $2 AND revoked_at IS NULL
+     )
+     UPDATE phis.user_sessions
      SET revoked_at = NOW()
      WHERE user_id = $1
        AND site_id = $2

@@ -344,7 +344,8 @@ or the Site has recovery codes off;
 the codes themselves are never shown again. `POST account/recovery-codes/regenerate` answers `{
 recoveryCodes: string[] }`, ten new codes, and every earlier code, used or not, stops working in the same
 transaction. It takes a complete session of a person with a confirmed second factor (an authenticator app,
-or a passkey of the Site's current host; `409 second_factor_required` otherwise), CSRF, and at most five a
+or a passkey of the Site's current host; `409 second_factor_required` otherwise), the proof below ("Adding a
+factor needs proof"), CSRF, and at most five a
 minute per session and per account (`429 too_many_attempts` with `Retry-After`). With recovery codes off no
 codes are issued, a recovery code answers no challenge (`403 recovery_codes_disabled`, regeneration alike)
 and `GET workflow` says `recoveryCodes: false`; stored codes count again once the Site switches them back on.
@@ -394,6 +395,64 @@ A person removes their own TOTP or passkey with `DELETE account/factors/:factorI
 enrollment always goes. Where the Site requires a second factor of this person, the last usable one stays
 (`409 last_required_factor`); the last passkey of an account that has neither a password the Site accepts
 nor a linked provider the Site offers stays as well (`409 last_sign_in_method`).
+
+### Adding a factor needs proof
+
+A stolen session must not be able to add a way in of its own. `POST account/passkeys/register/options`,
+`POST workflow/totp/enroll` and `POST account/recovery-codes/regenerate` (new codes stand in for the second
+factor) take one proof in the body; the finishing steps need no second one, since a passkey challenge and an
+authenticator secret exist only for who gave it:
+
+- `{ "password": "..." }`: the account's own password, not one still to be changed (`MustChangePassword`, as an
+  invitation or an Admin leaves it). Counted with the password and e-mail change.
+- `{ "factor": { "method": "totp", "code": "..." } }` or `{ "factor": { "method": "passkey", "response": {...} } }`:
+  a confirmed authenticator app or a passkey of the Site's current host, as `account/tokens` takes it. `POST
+  account/proof/options` answers the passkey challenge. A recovery code does not count. The budget is the
+  second-factor challenge's.
+
+An account with neither (it signs in with a provider only) sends no proof; its session must have been signed in
+by a provider within the last ten minutes (`PHI_ENROLLMENT_FRESH_SIGN_IN_SECONDS`, from
+`user_sessions.created_at`). A sign-in that waits to enroll the second factor its Site requires is asked nothing
+while it has never been complete, is at most as old, and the account has no factor to be challenged with; after
+that, and for a finished session a changed policy sent back to enrollment, the proof above applies.
+
+| Answer | When |
+|---|---|
+| `403 proof_required`, `methods: ["password","totp","passkey"]` (those that count) | no proof, or one of a kind the account does not have |
+| `401 password_refused`, `401 factor_refused` | the proof was wrong |
+| `403 fresh_sign_in_required` | an account without password and factor, and no provider sign-in of the last ten minutes |
+| `403 password_change_required` | the only password has to be changed first |
+| `400 invalid_proof` | a body that is not one of the two shapes |
+| `429 too_many_attempts` | past the limit, with `Retry-After` |
+
+Somebody who has lost the only factor of an account without a password removes it first (`DELETE
+account/factors/:factorId`, where the Site does not require it) and signs in with the provider again; where it
+is required, an Admin or the operator resets the second factor. The rule that a token needs a factor enrolled
+before the session (`409 factor_too_new`, below) stays beside this one.
+
+### Unlinking a sign-in provider
+
+A person unlinks a provider from their account with `DELETE account/identities/:identityId` (ids as
+`GET account/security` lists them), without giving a second factor again. A Site's Admin and Maintainer do it
+for a member of their Site with `DELETE /api/site/admin/users/identities?userId=&identityId=` (never their own
+account; `GET ?userId=` lists the member's providers). No member token opens either route.
+
+An identity belongs to the account, not to a Site. So an Admin or Maintainer reads and unlinks only for an
+account of their Site alone; for one that belongs to another Site too both methods answer `409 account_shared`,
+and the person does it themselves. No Site the account has an enabled membership of may lose its way in by an
+unlink: refused where a Site has one before and none after (a Site that offers the account none as it is does not
+block). A way in is a password the account set itself (stored, and not one to be changed) where the Site takes
+passwords; a passkey of the Site's current host where passkey sign-in is on; or another linked identity whose
+provider the Site offers, with the issuer the Site's installation asks for. "Forgot password" does not count.
+Where one would be lost `409 last_sign_in_method`, which names no Site. An identity that is not the account's is `404
+identity_not_found`. Factor removal and unlinking take the account's row lock, so two removals at once cannot
+both pass.
+
+Unlinking ends the account's sessions, on every Site, that signed in with that provider (the asking session
+stays), logs `auth.identity.unlinked` and mails the account's primary address (`identity_unlinked`); where
+staff did it, the mail says that an administrator of that Site did. It does not block the provider: the next
+sign-in with it links it again where the Site links verified addresses, else after the password. Member
+tokens are not ended by it. Core keeps no provider token, so nothing is revoked at the provider.
 
 For a person who has lost the device and the codes, the Site Admin (`DELETE
 /api/site/admin/users/second-factor?userId=`, never their own account) or the operator (`phis user
@@ -522,8 +581,9 @@ The `/api/v1/auth/*` operations are:
 - `GET workflow`, `POST workflow/verify`, `POST workflow/totp/enroll`, `POST workflow/totp/confirm`,
   `POST workflow/passkey/options`, `POST workflow/passkey/verify`;
 - `POST logout`;
-- `GET account/security`, `DELETE account/factors/:factorId`, `DELETE account/sessions/:sessionId`,
-  `POST account/sessions/revoke-others`, `POST account/recovery-codes/regenerate`;
+- `GET account/security`, `DELETE account/factors/:factorId`, `DELETE account/identities/:identityId`,
+  `DELETE account/sessions/:sessionId`,
+  `POST account/sessions/revoke-others`, `POST account/recovery-codes/regenerate`, `POST account/proof/options`;
 - `GET account/passkeys`, `PATCH account/passkeys/:passkeyId`, `POST account/passkeys/register/options`,
   `POST account/passkeys/register/verify`;
 - `PATCH profile/name`, `PATCH profile/locale`, `PATCH profile/theme`, `PATCH profile/password`,
@@ -542,6 +602,91 @@ require the Site's key. A Site's `/api/auth` door forwards to them. The operator
 
 Unknown method keys, stages, callback origins, and fields are rejected. Redirect destinations are
 normalized relative Site paths; open redirects are forbidden.
+
+### Member tokens
+
+A member's token lets a program act on one Site under that person's own rights, narrowed by scope bits
+(`PhiMemberTokenScope`): `Read`, `Content`, `Structure`, `Publish`, `Members`, `Settings`, `Commands`, `Media`.
+Its text is `phismt_<id>_<secret>`; `phis.user_site_tokens` keeps the SHA-256 of the whole text. It is not a
+session: no cookie reader accepts it, and a session cookie is no token.
+
+- **Who gets one:** a member with at least one Core role on the Site. `POST /api/v1/auth/account/tokens` asks
+  a second factor given for this token alone (TOTP or passkey; a recovery code does not count), with
+  `POST .../tokens/options` for the passkey challenge. That factor must have been enrolled before the session
+  it is given in began (`user_auth_factors.confirmed_at` before `user_sessions.created_at`); one enrolled
+  since is `409 factor_too_new` until the next sign-in. Adding a factor needs proof of its own (above); this
+  rule stays as a second line. The operator issues one with `phis site token issue`,
+  without a factor; such a token is marked. 90 days by default, 365 at most, ten live ones per person and Site.
+  `GET account/security` names the second-factor methods the Site has switched on (`secondFactorMethods`:
+  `"totp"`, `"passkey"`); only those are accepted here, and the dialog offers no other.
+- **Where it works:** only as `x-phis-member-token` on `/api/site/*`, beside the Site's own key, and only on
+  the routes and methods of the table in `src/lib/member-token/routes.ts` (each with its scope). Everything
+  else is `403 member_token_route`. A request with the header never reads its cookie.
+- **What it may:** the scope first (`403 member_token_scope` with `neededScopeFlags`), then the route's own
+  role and level check on the member's rights, as for a session. A member without a Core role is refused.
+  `Structure` includes submitting a draft for release; taking a submission back is a session's act. With
+  `Members`, `PUT /api/site/admin/users` refuses a changed e-mail address and `changePassword` (`403
+  member_token_account_access`), whatever the scope.
+- **Admins and Maintainers are not a token's to change:** through a token, nothing about a member who is Admin
+  or Maintainer changes -- not their record, roles, `enabled` or Staff bit, nor a ladder grant of their own --
+  and nobody is made one, whatever the scope or the holder (`403 member_token_role_reserved`); an Admin does it
+  signed in, in the browser. Reads stay open. The token owner's own record follows the routes' own-account
+  rules. Removing a person, their second factor, sign-in providers and tokens are closed to every token, as
+  are the group routes. A Team's grants are the Team's, not a member's, and carry neither role; a transfer
+  file carries no roles.
+- **How it ends:** expiry (`401 member_token_expired`); revocation by its owner, a Site Admin
+  (`/api/site/admin/member-tokens`), the operator, or itself (`DELETE /api/site/token`); the account's
+  password changed or reset, its sessions ended by an administrator, its second factors reset; the last
+  Core role taken away; the membership removed or disabled; the account disabled. An account told to change
+  its password is refused while it is. "Sign out everywhere else" ends sessions, not tokens. A Page or Area
+  publish, and an import that publishes, put texts live and so ask `Content` beside `Structure` and `Publish`.
+  A label, an Add-on request's note and a person's name take no control characters.
+- **Limits and trail:** 600 requests a minute per token. Every log record of a request carries `meta.via`
+  (`session`, `member-token:<id>`, `operator`); issue, revocation and refusals are
+  `auth.member_token.issued|revoked|refused`.
+
+Whether a caller is local is the Site process's question (the Site's key beside a loopback address); Core
+takes the absence of `X-Forwarded-For` for nothing. The Site's key is the proof. The loopback address holds
+only behind a web server that sets or appends `X-Forwarded-For`, with the Site process listening on loopback:
+a caller that reaches the Site's port directly can state the address itself.
+
+### The transport host
+
+There are three ways to Core, and what each takes differs:
+
+| Way | Who uses it | Site key | Operator token, public token, no token |
+|---|---|---|---|
+| Core's own port, locally or over a tunnel | Sites on the same host, the `phis` CLI | yes | yes |
+| Core's public name (`phis proxy`, the package's web server files) | the operator panel, hooks, mirror readers, public Media | no | yes |
+| The transport host (`phis transport`) | Sites on other hosts | yes, and nothing else opens anything | no |
+
+**The transport port.** `api.transportPort` (1024 to 65535, no default) makes each instance open a second
+listener on `127.0.0.1`, whatever `HOSTNAME` is: the transport web server runs on the Core machine, and nobody
+else may write the sender's address. A port that the instance, or another stage of the host, serves on is
+refused. It forwards `/api/v1/*` and `/api/site/*` without the operator routes
+to the instance's own port and marks each request with a secret of that process, so Core knows the door by the
+port the request came in on. `phis transport nginx|apache|caddy` publishes a name of its own for it and writes
+`x-phis-transport-address` over whatever arrived; a request on the transport port without that address is
+refused, and on every other port the header means nothing. Several instances of one stage on a host share the
+setting: one holds the port, another takes it over when that one stops.
+
+What came in over the transport port is answered for a confirmed Site key alone: the operator's token, the
+public token and no token are refused, on routes that ask no token too. A hook needs the key as
+`x-phis-relay-token`, which says which Site forwards it and nothing about who sends it. Failed keys are
+counted by the sender's address. A key seen from a new address is logged (`site.credential.new_address`).
+
+**Core's public name takes no Site key.** Every web server file that forwards a public name to Core sets
+`x-phis-public-proxy: 1` over whatever arrived, and a request that carries it with a Site key is refused `403`
+with a text naming the transport host. It takes the operator's and the public read token only, and answers every
+other one alike without looking it up, so it does not tell whether a key still works. A hand-written web server file in front of Core has to set it too
+(Apache: with `RequestHeader unset Connection`, else a client can have the header dropped).
+
+**The act limit.** Over the transport host, a stolen Site key could otherwise act without limit, so these are
+counted when no session is signed in: writes to `/api/v1/auth/*` and `/api/v1/forms/*`,
+`POST /api/v1/email/send`, and `GET /api/v1/admin/customers/registration-profile`. The count is per Site key
+**and** sender address (an IPv6 address by its /64), so each of a Site's hosts has its own budget of `api.transportActsPerMinute` requests a
+minute (300 where absent; 1 to 100000; a large Site raises it). A request that carries a live session of the
+named Site is not counted. Reads are not counted otherwise: behind one key stands every visitor's traffic.
 
 ## 12. Auth UI Module, Areas, and Account Widget
 

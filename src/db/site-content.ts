@@ -21,6 +21,9 @@ export const SITE_CONTENT_TYPE_BLOG = 8;
 export const SITE_CONTENT_STATUS_DRAFT = 0;
 export const SITE_CONTENT_STATUS_PUBLISHED = 1;
 
+/** `site_content.flags`: a Widget's content taken off the live Site, which only publishing it puts back. */
+export const SITE_CONTENT_FLAG_WITHDRAWN = 1 << 0;
+
 /**
  * The vocabularies an entry's terms belong to (CONTENT.md, Terms): words it is tagged with, and the
  * category it is filed under. One table holds both, so a later vocabulary is a value and not a schema.

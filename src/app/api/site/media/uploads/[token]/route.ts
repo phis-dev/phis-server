@@ -18,6 +18,7 @@ import {
 } from "@/lib/media-upload-stream";
 import { nextMediaError, requirePhiMediaUploadSession } from "../_helpers";
 import { readPhisMediaRequestArea } from "@/lib/media-request-area";
+import { guardPhiTransportKey } from "@/lib/api-v1-guard";
 
 export const dynamic = "force-dynamic";
 
@@ -25,6 +26,8 @@ export async function PUT(
   request: NextRequest,
   { params }: { params: Promise<{ token: string }> | { token: string } },
 ) {
+  const unkeyed = await guardPhiTransportKey(request);
+  if (unkeyed) return unkeyed;
   const resolvedParams = await Promise.resolve(params);
   const token = resolvedParams.token?.trim() || "";
   if (!token) {

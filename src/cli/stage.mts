@@ -18,9 +18,9 @@ import { resolvePhiServiceManager, resolvePhiStageNameFor, type PhiServiceManage
  * proxy files `phis proxy` recorded, the certificate `phis proxy tls` obtained, the stage directory -- and
  * lists what it finds and did not make, rather than guessing whose it is.
  *
- * The media root and the two Site roots are the exception to "what phis made, it removes": `phis install`
- * creates them, but by default every stage of a host names the same three (`/srv/phis/media`,
- * `/srv/phis/sites`, `/srv/phis/instances`), and they hold the Sites and their uploads rather than anything
+ * The media root and the Site source root are the exception to "what phis made, it removes": `phis install`
+ * creates them, but by default every stage of a host names the same two (`/srv/phis/media`,
+ * `/srv/phis/sites`), and they hold the Sites and their uploads rather than anything
  * of the stage's. So they are listed as left in place, never removed, whether or not another stage is left.
  *
  * On Windows the stages are under `%ProgramData%\phis\stages` and the service is a Windows service

@@ -11,6 +11,8 @@ import type { PhiLogEvent, PhiLogLevel, PhiLoggerContext, PhiLogger } from "@phi
 
 import { AsyncLocalStorage } from "node:async_hooks";
 
+import { readPhiLogVia } from "@/lib/log-via";
+
 /*
  * The Site a request was resolved for, stamped on every record that request writes without naming one.
  *
@@ -139,6 +141,11 @@ function normalizeContext(context: Partial<PhiLoggerContext>): PhiLoggerContext 
   };
 }
 
+function withPhiLogVia(meta: PhiLogEvent["meta"]) {
+  const via = readPhiLogVia();
+  return via ? { ...meta, via } : meta ?? undefined;
+}
+
 function buildRecord(
   context: PhiLoggerContext,
   level: PhiLogLevel,
@@ -164,7 +171,7 @@ function buildRecord(
     targetType: context.targetType ?? null,
     targetId: context.targetId ?? null,
     error: data.error === undefined ? null : serializeError(data.error),
-    meta: data.meta ?? undefined,
+    meta: withPhiLogVia(data.meta),
   };
 }
 

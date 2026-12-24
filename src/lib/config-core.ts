@@ -7,11 +7,17 @@ import { PHIS_ADDON_EVENTS_STALL_MINUTES_MAX, PHIS_ADDON_EVENTS_STALL_MINUTES_MI
 import { PHIS_ADDON_ID_PATTERN } from "./addons/schema-name.ts";
 import {
   PHIS_DEFAULT_MEDIA_ROOT,
-  PHIS_DEFAULT_SITE_INSTANCE_ROOT,
   PHIS_DEFAULT_SITE_SOURCE_ROOT,
   PHIS_DEFAULT_STAGES_ROOT,
 } from "./host-layout.ts";
-import { resolveSiteServiceAccount, resolveSiteStaticPoolReleases } from "./site-deployment-config.ts";
+import {
+  resolveSiteCliPath,
+  resolveSiteLimits,
+  resolveSiteLocalInstanceCount,
+  resolveSiteServiceAccount,
+  resolveSiteStaticPoolReleases,
+  type PhiSiteLimits,
+} from "./site-deployment-config.ts";
 
 export const PHIS_ROOT_ENV = "PHIS_ROOT";
 /**
@@ -20,7 +26,7 @@ export const PHIS_ROOT_ENV = "PHIS_ROOT";
  */
 export const PHIS_DEFAULT_STAGE_ROOT = path.join(PHIS_DEFAULT_STAGES_ROOT, "prod");
 
-export { PHIS_DEFAULT_MEDIA_ROOT, PHIS_DEFAULT_SITE_INSTANCE_ROOT, PHIS_DEFAULT_SITE_SOURCE_ROOT };
+export { PHIS_DEFAULT_MEDIA_ROOT, PHIS_DEFAULT_SITE_SOURCE_ROOT };
 
 export type PlatformSuperUser = {
   email: string;
@@ -54,14 +60,21 @@ export type PhiSiteOverrideConfig = {
    */
   user?: string;
   group?: string;
+  /** How many instances of the Site run on its host (1); `phis site config set instances` writes it. */
+  localInstances?: number;
+  /** Laid over `sites.limits`, field by field; `phis site config set limits --key` writes it. */
+  limits?: PhiSiteLimits;
+  /** Where `phis-site` is on the Site's host, for its build unit; `/usr/bin/phis-site` when unset. */
+  cliPath?: string;
 };
 
 export type PhiSitesConfig = {
   sourcePathRoot?: string;
-  instancePathRoot?: string;
   basePort?: number;
+  /** What every Site's units may take; a value not set is no limit. */
+  limits?: PhiSiteLimits;
   /**
-   * Where each Site's static pool lies (`src/lib/site-static-pool.mts`): `<root>/<site key>`. Unset, the
+   * Where each Site's static pool lies (`phis-site static sync`): `<root>/<site key>`. Unset, the
    * pool is `static-pool` in the Site's source directory.
    */
   staticPoolPathRoot?: string;
@@ -101,6 +114,16 @@ export type PhisConfig = {
     phisCdnPublicToken?: string;
     internalToken?: string;
     disableRateLimit?: boolean;
+    /**
+     * Over the transport host, how many writes to `/api/v1/auth/*` and `/api/v1/forms/*` without a session
+     * one Site key may send in a minute (`PHI_TRANSPORT_ACTS_PER_MINUTE_DEFAULT` where absent).
+     */
+    transportActsPerMinute?: number;
+    /**
+     * The port the transport host forwards to (`phis transport`), opened by the serving process beside its
+     * own. Absent: no transport port, and no request counts as coming over a transport host.
+     */
+    transportPort?: number;
   };
   /**
    * A cache every Core instance shares, where the installation runs one.
@@ -310,7 +333,6 @@ export type PhiConfigPaths = {
 export const DEFAULT_CONFIG: PhisConfig = {
   sites: {
     sourcePathRoot: PHIS_DEFAULT_SITE_SOURCE_ROOT,
-    instancePathRoot: PHIS_DEFAULT_SITE_INSTANCE_ROOT,
     basePort: 52000,
   },
   runtime: {
@@ -536,60 +558,6 @@ export function readMergedPhiConfigSync(configPaths: PhiConfigPaths) {
   return mergePhiConfigLayers(readPhiStaticConfigSync(configPaths), readPhiRuntimeConfigSync(configPaths));
 }
 
-export type PhiSiteHostConfig = {
-  config: PhisConfig;
-  /** False where this account may not read `phis-runtime.json`: a Site's own account, as it should be. */
-  runtimeRead: boolean;
-};
-
-/**
- * The configuration the commands on a Site's host read (`phis update`, `phis reconcile`, `phis site static`,
- * `phis site actions-key`, `phis site drain`): both files where this account may read them, as the operator
- * and the stage's account may; `phis-config.json` alone where `phis-runtime.json` refuses it, which is a
- * Site that runs as its own account (`sites.overrides.<key>.user`) -- the runtime file holds the database
- * passwords and the operator's token and is never theirs to read.
- *
- * Not a fallback for a broken file: only EACCES and EPERM on the runtime file are taken as "not this
- * account's", every other failure stops the command, and the caller says that the runtime file was not
- * read. What a Site's own account would miss is kept out of that file: a Site with a `user` has no
- * `source` or `instances` in `phis-runtime.json` (`describePhiSiteUserOverrideIssues`), so the paths it
- * builds and prunes with are the ones its unit and web server are made from.
- */
-export function readPhiSiteHostConfigSync(configPaths: PhiConfigPaths): PhiSiteHostConfig {
-  const staticConfig = readPhiStaticConfigSync(configPaths);
-  let runtimeConfig: PhisConfig;
-  try {
-    runtimeConfig = readPhiRuntimeConfigSync(configPaths);
-  } catch (error) {
-    const code = ((error as Error).cause as NodeJS.ErrnoException | undefined)?.code;
-    if (code !== "EACCES" && code !== "EPERM") throw error;
-    return { config: mergePhiConfigLayers(staticConfig, {}), runtimeRead: false };
-  }
-  const config = mergePhiConfigLayers(staticConfig, runtimeConfig);
-  const issues = describePhiSiteUserOverrideIssues(config, runtimeConfig);
-  if (issues.length > 0) throw new Error(issues.join(" "));
-  return { config, runtimeRead: true };
-}
-
-/**
- * A Site that runs as its own account (`sites.overrides.<key>.user`) cannot read `phis-runtime.json`, so
- * its paths must not depend on it: a `source` or `instances` override for it there is refused. The same
- * override in `phis-config.json`, which every account reads, is what such a Site uses.
- */
-export function describePhiSiteUserOverrideIssues(merged: PhisConfig, runtimeLayer: PhisConfig) {
-  const issues: string[] = [];
-  for (const [siteKey, override] of Object.entries(runtimeLayer.sites?.overrides ?? {})) {
-    if (!merged.sites?.overrides?.[siteKey]?.user) continue;
-    const paths = (["source", "instances"] as const).filter((field) => override?.[field] !== undefined);
-    if (paths.length === 0) continue;
-    issues.push(
-      `sites.overrides.${siteKey} sets user, and its ${paths.join(" and ")} lie in phis-runtime.json, which the Site's `
-        + `own account cannot read: move ${paths.join(" and ")} to sites.overrides.${siteKey} in phis-config.json.`,
-    );
-  }
-  return issues;
-}
-
 /**
  * The runtime file holds the database passwords and the API tokens, so it is readable by its owner alone.
  * The mode is set where the file is created rather than corrected afterwards: the write replaces the file
@@ -617,13 +585,12 @@ export function writePhiRuntimeConfigSync(configPaths: PhiConfigPaths, config: P
 
 /**
  * The modes of the files the Core keeps in a stage's `config/`, set on every write (S4, 0.15): secret 0600;
- * not secret but read by a Site's own account on the Site's host 0644 (`phis update` reads the Modules,
- * every command the version stamp, and `phis-config.json` is the package's or the operator's own, 0644);
+ * not secret and readable by every account 0644 (every command reads the version stamp, and
+ * `phis-config.json` is the package's or the operator's own, 0644);
  * every other one 0640, the stage's account and its group.
  */
 export const PHI_STAGE_CONFIG_FILE_MODES = {
   "phis-runtime.json": 0o600,
-  "phis-modules.json": 0o644,
   "phis-instance.json": 0o644,
   "phis-addons.json": 0o640,
   "phis-proxy.json": 0o640,
@@ -716,6 +683,32 @@ function describePhiRuntimeMetricsRetentionProblem(config: PhisConfig) {
     || days < PHIS_RUNTIME_METRICS_RETENTION_DAYS_MIN || days > PHIS_RUNTIME_METRICS_RETENTION_DAYS_MAX) {
     return `runtimeMetrics.retentionDays must be an integer from ${PHIS_RUNTIME_METRICS_RETENTION_DAYS_MIN} to `
       + `${PHIS_RUNTIME_METRICS_RETENTION_DAYS_MAX} (days).`;
+  }
+  return null;
+}
+
+/** `api.transportPort`: bounds. */
+export const PHI_TRANSPORT_PORT_MIN = 1_024;
+export const PHI_TRANSPORT_PORT_MAX = 65_535;
+
+function describePhiTransportPortProblem(config: PhisConfig) {
+  const port: unknown = config.api?.transportPort;
+  if (port === undefined) return null;
+  if (typeof port !== "number" || !Number.isInteger(port) || port < PHI_TRANSPORT_PORT_MIN || port > PHI_TRANSPORT_PORT_MAX) {
+    return `api.transportPort must be an integer from ${PHI_TRANSPORT_PORT_MIN} to ${PHI_TRANSPORT_PORT_MAX}.`;
+  }
+  return null;
+}
+
+/** `api.transportActsPerMinute`: default and bounds. */
+export const PHI_TRANSPORT_ACTS_PER_MINUTE_DEFAULT = 300;
+export const PHI_TRANSPORT_ACTS_PER_MINUTE_MAX = 100_000;
+
+function describePhiTransportActsProblem(config: PhisConfig) {
+  const limit: unknown = config.api?.transportActsPerMinute;
+  if (limit === undefined) return null;
+  if (typeof limit !== "number" || !Number.isInteger(limit) || limit < 1 || limit > PHI_TRANSPORT_ACTS_PER_MINUTE_MAX) {
+    return `api.transportActsPerMinute must be an integer from 1 to ${PHI_TRANSPORT_ACTS_PER_MINUTE_MAX}.`;
   }
   return null;
 }
@@ -853,11 +846,8 @@ export function validatePhiConfig(config: PhisConfig) {
     issues.push("sites.sourcePathRoot must be a string.");
   }
 
-  if (
-    config.sites?.instancePathRoot !== undefined &&
-    typeof config.sites.instancePathRoot !== "string"
-  ) {
-    issues.push("sites.instancePathRoot must be a string.");
+  if (config.sites && "instancePathRoot" in config.sites) {
+    issues.push("sites.instancePathRoot is no setting: a Site's release links are current and current@<n> in its source directory. Remove it.");
   }
 
   if (
@@ -880,6 +870,12 @@ export function validatePhiConfig(config: PhisConfig) {
     issues.push((error as Error).message);
   }
 
+  try {
+    resolveSiteLimits({ key: "" }, { limits: config.sites?.limits });
+  } catch (error) {
+    issues.push((error as Error).message);
+  }
+
   if (
     config.sites?.overrides !== undefined &&
     (typeof config.sites.overrides !== "object" ||
@@ -890,10 +886,14 @@ export function validatePhiConfig(config: PhisConfig) {
   }
 
   for (const [siteKey, override] of Object.entries(config.sites?.overrides ?? {})) {
-    try {
-      resolveSiteServiceAccount({ key: siteKey }, config.sites);
-    } catch (error) {
-      issues.push((error as Error).message);
+    for (const read of [resolveSiteServiceAccount, resolveSiteLocalInstanceCount, resolveSiteLimits, resolveSiteCliPath]) {
+      try {
+        read({ key: siteKey }, config.sites);
+      } catch (error) {
+        // A wrong `sites.limits` would be named once per Site; it is named below.
+        const { message } = error as Error;
+        if (!message.startsWith("sites.limits")) issues.push(message);
+      }
     }
     if (override.sourceLocale !== undefined &&
       (typeof override.sourceLocale !== "string" || !override.sourceLocale.trim())) {
@@ -950,6 +950,10 @@ export function validatePhiConfig(config: PhisConfig) {
     issues.push("bootstrap.enabledUntil must be an ISO 8601 moment.");
   }
 
+  const transportPort = describePhiTransportPortProblem(config);
+  if (transportPort) issues.push(transportPort);
+  const transportActs = describePhiTransportActsProblem(config);
+  if (transportActs) issues.push(transportActs);
   issues.push(...describePhiAddonEventsStallProblems(config));
   const noticeRetention = describePhiNoticeRetentionProblem(config);
   if (noticeRetention) issues.push(noticeRetention);

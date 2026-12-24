@@ -1,4 +1,5 @@
 import { randomUUID } from "node:crypto";
+import { settlePhisPaymentRefund } from "@/lib/payments/refund-settle";
 import type { Pool } from "pg";
 import { afterAll, beforeAll, describe, expect, it, vi } from "vitest";
 import type { PhisBillingDocumentIssueInput } from "@phis/contracts/billing";
@@ -12,6 +13,7 @@ import {
 import { PhisPaymentEngine } from "@/lib/payments/engine";
 import { collectPhisPaymentRecords } from "@/lib/payments/records";
 import { phisPaymentTaxRecorder } from "@/lib/payments/tax";
+import type { PhisPaymentAccountingNotice } from "@/lib/payments/types";
 import { PhisTaxEngine } from "@/lib/taxes/engine";
 import { addPhisTaxRegistrations, confirmPhisTaxRateChange, proposePhisTaxRateChange, recordPhisTaxRatesFeatures } from "@/lib/taxes/rate-table";
 import { PhisTaxError } from "@/lib/taxes/validation";
@@ -403,6 +405,198 @@ describe("payments under stated tax", () => {
     expect((await taxes().listTransactions({ reversesId: payment.taxTransactionId! })).map(entry => entry.id)).toEqual([reversal.id, second.id]);
   });
 
+  it("carries a failed refund's reversal over to the refund that replaces it, recording no second one", async () => {
+    const { api, payment, calculation } = await paid();
+    const ebook = calculation.lines.find(line => line.reference === "ebook")!;
+    const minor = (BigInt(ebook.amountMinor) + BigInt(ebook.taxMinor)).toString();
+    const made = await api.refund({ paymentId: payment.id, idempotencyKey: randomUUID(), minor, reason: "Return", tax: [{ reference: "ebook", minor }] });
+    await collect();
+    const first = (await api.getRefund(made.refund!.id))!;
+    remote.states.get(payment.id)!.refunds = remote.states.get(payment.id)!.refunds.map(refund => ({ ...refund, status: "failed" as const }));
+    await api.refresh(payment.id);
+    expect(await api.getRefund(first.id)).toMatchObject({ status: "failed", taxTransactionId: first.taxTransactionId });
+
+    const again = await api.refund({ paymentId: payment.id, idempotencyKey: randomUUID(), minor, reason: "Return again", replaces: first.id });
+    await collect();
+    expect(await api.getRefund(again.refund!.id)).toMatchObject({ replacesId: first.id, taxTransactionId: first.taxTransactionId, additions: first.additions });
+    expect((await taxes().listTransactions({ reversesId: payment.taxTransactionId! })).map(entry => entry.id)).toEqual([first.taxTransactionId]);
+  });
+
+  it("follows a chain of replacements to the reversal, past one that failed before it carried it", async () => {
+    const { api, payment, calculation } = await paid();
+    const ebook = calculation.lines.find(line => line.reference === "ebook")!;
+    const minor = (BigInt(ebook.amountMinor) + BigInt(ebook.taxMinor)).toString();
+    const comesBack = async () => {
+      remote.states.get(payment.id)!.refunds = remote.states.get(payment.id)!.refunds.map(refund => ({ ...refund, status: "failed" as const }));
+      await api.refresh(payment.id);
+    };
+    const made = await api.refund({ paymentId: payment.id, idempotencyKey: randomUUID(), minor, reason: "Return", tax: [{ reference: "ebook", minor }] });
+    await collect();
+    await comesBack();
+    // The replacement comes back before the job ran: its task never linked anything.
+    const again = await api.refund({ paymentId: payment.id, idempotencyKey: randomUUID(), minor, reason: "Return again", replaces: made.refund!.id });
+    await comesBack();
+    const third = await api.refund({ paymentId: payment.id, idempotencyKey: randomUUID(), minor, reason: "Return once more", replaces: again.refund!.id });
+    await collect();
+
+    const reversal = (await api.getRefund(made.refund!.id))!.taxTransactionId;
+    expect(await api.getRefund(again.refund!.id)).toMatchObject({ status: "failed", taxTransactionId: null });
+    expect(await api.getRefund(third.refund!.id)).toMatchObject({ replacesId: again.refund!.id, taxTransactionId: reversal });
+    expect((await taxes().listTransactions({ reversesId: payment.taxTransactionId! })).map(entry => entry.id)).toEqual([reversal]);
+  });
+
+  describe("a refund after a failed, reversed refund", () => {
+    /** A paid order with its refunds of `percent` of the total recorded and reversed; `comesBack` fails them all. */
+    async function refunded(...percents: number[]) {
+      const { calculation, payment } = await paid();
+      const notices: PhisPaymentAccountingNotice[] = [];
+      const api = new PhisPaymentEngine({ pool, scope: { siteId: site.id, siteKey: site.key, consumerAddonId: SHOP }, signal, publicBaseUrl: async () => `https://${site.key}.invalid`,
+        resolveProvider: async () => remote, merchantAuthorized: async () => true, accountingNotice: async notice => { notices.push(notice); } });
+      const share = (percent: number) => (BigInt(calculation.base.minor) * BigInt(percent) / BigInt(100)).toString();
+      const refund = (percent: number, replaces?: string) => api.refund({ paymentId: payment.id, idempotencyKey: randomUUID(), minor: share(percent), reason: "Return",
+        ...(replaces ? { replaces } : {}) });
+      const made: string[] = [];
+      for (const percent of percents) made.push((await refund(percent)).refund!.id);
+      await collect();
+      const comesBack = async () => {
+        remote.states.get(payment.id)!.refunds = remote.states.get(payment.id)!.refunds.map(entry => ({ ...entry, status: "failed" as const }));
+        await api.refresh(payment.id);
+      };
+      await comesBack();
+      /** A refund made in the Provider's dashboard: no operation, nothing to name. */
+      const dashboard = async (percent: number) => {
+        const state = remote.states.get(payment.id)!;
+        state.refunds = [...state.refunds, { operationId: null, minor: share(percent), status: "succeeded", binding: { reference: `re_${randomUUID()}`, data: {} }, additions: null }];
+        await api.refresh(payment.id);
+        await collect();
+        return (await api.listRefunds(payment.id)).at(-1)!;
+      };
+      const reversals = async () => (await taxes().listTransactions({ reversesId: payment.taxTransactionId! })).map(entry => entry.id);
+      /** A dashboard refund Core has seen, its reversal not yet collected. */
+      const unrecorded = async (percent: number) => {
+        const state = remote.states.get(payment.id)!;
+        state.refunds = [...state.refunds, { operationId: null, minor: share(percent), status: "succeeded", binding: { reference: `re_${randomUUID()}`, data: {} }, additions: null }];
+        await api.refresh(payment.id);
+        return (await api.listRefunds(payment.id)).at(-1)!;
+      };
+      const settle = (failedId: string, byIds: string[], apply = true, acceptDifference = false) => settlePhisPaymentRefund(pool, { siteId: site.id,
+        paymentId: payment.id, failedId, byIds, apply, acceptDifference });
+      /** The gross money the live reversals of the sale state. */
+      const reversed = async () => (await taxes().listTransactions({ reversesId: payment.taxTransactionId! })).reduce((sum, entry) => sum + BigInt(entry.total.minor), BigInt(0));
+      return { api, payment, refund, made, dashboard, unrecorded, settle, reversed, share, reversals, notices, comesBack };
+    }
+
+    it("is refused through PhiS without replaces, and reverses once with it", async () => {
+      const { api, payment, refund, made, reversals } = await refunded(30);
+      await expect(refund(30)).rejects.toMatchObject({ code: "invalid_state", message: expect.stringContaining("replaces") });
+      await expect(refund(10)).rejects.toMatchObject({ code: "invalid_state" });
+      const again = await refund(30, made[0]);
+      await collect();
+      expect((await api.getRefund(again.refund!.id))!.taxTransactionId).toBe((await api.getRefund(made[0]!))!.taxTransactionId);
+      expect(await reversals()).toHaveLength(1);
+      // Made good: a plain refund is one again.
+      await refund(10);
+      expect((await api.get(payment.id))!.refundedMinor).not.toBe("0");
+    });
+
+    it("takes over a dashboard refund of the same amount", async () => {
+      const { made, dashboard, reversals, notices, api } = await refunded(30);
+      const external = await dashboard(30);
+      expect(external).toMatchObject({ status: "succeeded", replacesId: made[0], idempotencyKey: null,
+        taxTransactionId: (await api.getRefund(made[0]!))!.taxTransactionId });
+      expect(await reversals()).toHaveLength(1);
+      expect(notices).toEqual([]);
+    });
+
+    it("records a dashboard refund of another amount on its own and tells Accounting", async () => {
+      const { payment, made, dashboard, reversals, notices } = await refunded(30);
+      const external = await dashboard(20);
+      expect(external).toMatchObject({ replacesId: null, taxTransactionId: expect.any(String) });
+      expect(await reversals()).toHaveLength(2);
+      expect(notices).toEqual([{ kind: "refund-unmatched", paymentId: payment.id, reference: payment.reference,
+        refund: { id: external.id, amount: expect.stringMatching(/^CHF \d+\.\d\d$/) }, failed: [{ id: made[0], amount: expect.any(String) }] }]);
+    });
+
+    it("does not guess between two failed refunds of the same amount", async () => {
+      const { made, dashboard, reversals, notices } = await refunded(30, 30);
+      const external = await dashboard(30);
+      expect(external.replacesId).toBeNull();
+      expect(await reversals()).toHaveLength(3);
+      expect(notices).toMatchObject([{ kind: "refund-unmatched", failed: [{ id: made[0] }, { id: made[1] }] }]);
+    });
+
+    it("settles two failed refunds of one amount by hand, and says which reversal is surplus", async () => {
+      const { api, made, dashboard, settle, reversals } = await refunded(30, 30);
+      const first = await dashboard(30);
+      const preview = await settle(made[0]!, [first.id], false);
+      expect(preview).toMatchObject({ applied: false, amountsDiffer: false, differenceMinor: "0" });
+      expect(preview.byHand).toEqual([expect.stringContaining((await api.getRefund(made[0]!))!.taxTransactionId!)]);
+      expect((await api.getRefund(first.id))!.replacesId).toBeNull();
+      await settle(made[0]!, [first.id]);
+      await expect(settle(made[0]!, [first.id])).rejects.toThrow("still to be made good");
+      await expect(settle(made[1]!, [first.id])).rejects.toThrow("already");
+      const second = await dashboard(30);
+      // The one left of its amount is taken over by itself: no surplus.
+      expect(second.replacesId).toBe(made[1]);
+      expect(await reversals()).toHaveLength(3);
+    });
+
+    it("settles a smaller amount not yet reversed: the failed refund's reversal is carried over, and the excess said", async () => {
+      const { api, made, unrecorded, settle, reversals, share } = await refunded(30);
+      const external = await unrecorded(20);
+      await expect(settle(made[0]!, [external.id])).rejects.toThrow("--accept-difference");
+      const done = await settle(made[0]!, [external.id], true, true);
+      expect(done).toMatchObject({ applied: true, differenceMinor: (BigInt(share(20)) - BigInt(share(30))).toString(), byHand: [expect.stringContaining("more than was returned")] });
+      await collect();
+      expect((await api.getRefund(external.id))!.taxTransactionId).toBe((await api.getRefund(made[0]!))!.taxTransactionId);
+      expect(await reversals()).toHaveLength(1);
+    });
+
+    it("settles a refund split in two, both carrying the one reversal", async () => {
+      const { made, unrecorded, settle, reversals, refund } = await refunded(30);
+      const parts = [await unrecorded(10), await unrecorded(20)];
+      expect(await settle(made[0]!, parts.map(part => part.id))).toMatchObject({ applied: true, amountsDiffer: false, byHand: [] });
+      await collect();
+      expect(await reversals()).toHaveLength(1);
+      await refund(10);
+    });
+
+    it("settles a split where one part is reversed already: the other records its own, and the first reversal is the surplus", async () => {
+      const { made, dashboard, unrecorded, settle, reversed, share } = await refunded(30);
+      const one = await dashboard(10);
+      const two = await unrecorded(20);
+      expect((await settle(made[0]!, [one.id, two.id])).byHand).toEqual([expect.stringContaining("is surplus")]);
+      await collect();
+      // What was returned, and the failed refund's reversal once more: exactly the surplus named.
+      expect(await reversed()).toBe(BigInt(share(10)) + BigInt(share(20)) + BigInt(share(30)));
+    });
+
+    it("settles a larger amount, its own reversal standing", async () => {
+      const { api, made, dashboard, settle, share } = await refunded(30);
+      const external = await dashboard(40);
+      expect(await settle(made[0]!, [external.id], true, true)).toMatchObject({ applied: true, differenceMinor: (BigInt(share(40)) - BigInt(share(30))).toString(),
+        byHand: [expect.stringContaining("is surplus")] });
+      expect((await api.getRefund(external.id))!.replacesId).toBe(made[0]);
+    });
+
+    it("makes good a refund that failed before its tax task ran, in the dashboard and only once", async () => {
+      const { payment } = await paid();
+      const api = payments();
+      const failed = (await api.refund({ paymentId: payment.id, idempotencyKey: randomUUID(), minor: "1000", reason: "Return" })).refund!.id;
+      remote.states.get(payment.id)!.refunds = remote.states.get(payment.id)!.refunds.map(entry => ({ ...entry, status: "failed" as const }));
+      await api.refresh(payment.id);
+      await expect(api.refund({ paymentId: payment.id, idempotencyKey: randomUUID(), minor: "500", reason: "Other" })).rejects.toMatchObject({ code: "invalid_state" });
+      const state = remote.states.get(payment.id)!;
+      state.refunds = [...state.refunds, { operationId: null, minor: "1000", status: "succeeded", binding: { reference: `re_${randomUUID()}`, data: {} }, additions: null }];
+      await api.refresh(payment.id);
+      await collect();
+      const external = (await api.listRefunds(payment.id)).at(-1)!;
+      expect(external).toMatchObject({ replacesId: failed, taxTransactionId: expect.any(String) });
+      expect((await api.getRefund(failed))!.taxTransactionId).toBeNull();
+      expect((await taxes().listTransactions({ reversesId: payment.taxTransactionId! })).map(entry => entry.id)).toEqual([external.taxTransactionId]);
+    });
+  });
+
   it("records through a tax service whose answer was lost, by asking it again", async () => {
     service.loseNext = true;
     const calculation = await calculate({ profileKey: "service" });
@@ -466,7 +660,7 @@ describe("payments under stated tax", () => {
       const agreement = { profileKey: "sandbox", reference: `sub-${randomUUID()}`, idempotencyKey: randomUUID(), payerReference: `payer-${randomUUID()}`,
         interval: { unit: "month" as const, count: 1 }, recurring: recurring(), first: { amount: first.base, description: "Plan, first month",
           pricing: { ...stated(first), lineItems: [PLAN], shipping: null, discounts: [] } as PhisPaymentPricing },
-        collection: { mode: "automatic" as const, dunning: { retryAfterDays: [3] } }, graceDays: 10, methodKey: "card", checkoutKind: "redirect" as const, returnPath: "/return" };
+        collection: { mode: "automatic" as const, dunning: { retryAfterDays: [3], unavailableDays: 14 } }, graceDays: 10, methodKey: "card", checkoutKind: "redirect" as const, returnPath: "/return" };
       // Recurring terms leave every period's calculation to Core.
       expect(await code(api.createSubscription({ ...agreement, recurring: { ...recurring(), pricing: { ...recurring().pricing, taxes: { profileKey: "rates", calculationId: first.id,
         businessTaxIds: "charge" } } as PhisPaymentPricing } }))).toBe("invalid_input");
@@ -485,7 +679,7 @@ describe("payments under stated tax", () => {
         const agreement = { profileKey: "sandbox", reference: `sub-${randomUUID()}`, idempotencyKey: randomUUID(), payerReference: `payer-${randomUUID()}`,
           interval: { unit: "month" as const, count: 1 }, recurring: recurring(), first: { amount: first.base, description: "Plan, first month",
             pricing: { ...stated(first), lineItems: [PLAN], shipping: null, discounts: [] } as PhisPaymentPricing },
-          collection: { mode: "automatic" as const, dunning: { retryAfterDays: [3] } }, graceDays: 10, methodKey: "card", checkoutKind: "provider-ui" as const, returnPath: "/return" };
+          collection: { mode: "automatic" as const, dunning: { retryAfterDays: [3], unavailableDays: 14 } }, graceDays: 10, methodKey: "card", checkoutKind: "provider-ui" as const, returnPath: "/return" };
         const created = await api.createSubscription(agreement);
         expect(created.payment!.payment.checkout).toEqual(plan);
         // The plan change's payment is a payment with the same rule.

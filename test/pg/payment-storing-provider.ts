@@ -17,7 +17,8 @@ function features(stored: PhisPaymentFeatures["stored"], currency = TEST_CURRENC
     collection: { automatic: stored ? every : null, paymentRequest: every, providerManaged: null } };
 }
 
-export type ChargeAnswer = "paid" | "declined" | "customer" | "gone" | "pending" | "unknown" | "awaiting";
+/** `unavailable`: refused without a charge; `lost`: the command never arrives and Core learns nothing. */
+export type ChargeAnswer = "paid" | "declined" | "customer" | "gone" | "pending" | "unknown" | "awaiting" | "unavailable" | "lost";
 
 /**
  * A Provider that can store a method with a payment and charge it later, and can be told what the next
@@ -32,6 +33,9 @@ export class StoringProvider implements PhisPaymentProviderV1 {
   charges: PhisPaymentProviderCommand[] = [];
   revoked: string[] = [];
   next: ChargeAnswer = "paid";
+  /** A Provider that lists completely and finds nothing says the command never arrived, whatever its age. */
+  absent = false;
+  recoveries: string[] = [];
   /** What every method declares of currencies and settlements; a test that wants settlement records sets the flag. */
   currency = TEST_CURRENCY_FEATURES;
   /** The intervals every method declares to collect; a test that wants a limit narrows them. */
@@ -73,6 +77,8 @@ export class StoringProvider implements PhisPaymentProviderV1 {
       if (answer === "declined") return { outcome: "rejected", code: "payment_declined" };
       if (answer === "customer") return { outcome: "rejected", code: "customer_action_required" };
       if (answer === "gone") return { outcome: "rejected", code: "stored_method_unavailable" };
+      if (answer === "unavailable") return { outcome: "rejected", code: "provider_unavailable" };
+      if (answer === "lost") return { outcome: "unknown" };
       const state = this.observation(command, answer === "pending" ? "processing" : answer === "awaiting" ? "awaiting_customer" : "captured");
       this.states.set(command.paymentId, state);
       if (answer === "unknown") return { outcome: "unknown" };
@@ -100,13 +106,15 @@ export class StoringProvider implements PhisPaymentProviderV1 {
     return structuredClone(this.settlements.get(binding.data.id!) ?? { records: [], state: "partial" as const });
   }
   async observe({ binding }: Parameters<PhisPaymentProviderV1["observe"]>[0]) { return structuredClone(this.states.get(binding.data.id!)!); }
-  async recover({ command }: Parameters<PhisPaymentProviderV1["recover"]>[0]): Promise<PhisPaymentProviderExecution> {
+  async recover({ command, submittedAt }: Parameters<PhisPaymentProviderV1["recover"]>[0]): Promise<PhisPaymentProviderExecution> {
+    this.recoveries.push(submittedAt);
     const state = this.states.get(command.paymentId);
-    return state ? { outcome: "applied", observation: structuredClone(state) } : { outcome: "unknown" };
+    if (state) return { outcome: "applied", observation: structuredClone(state) };
+    return this.absent ? { outcome: "rejected", code: "provider_unavailable" } : { outcome: "unknown" };
   }
   async verifyNotification(input: Parameters<PhisPaymentProviderV1["verifyNotification"]>[0]) {
-    const body = JSON.parse(Buffer.from(input.body).toString()) as { reference: string; id: string };
-    return { outcome: "verified" as const, reference: body.reference, deliveryId: body.id, subject: "stored-method" as const };
+    const body = JSON.parse(Buffer.from(input.body).toString()) as { reference: string; id: string; subject?: "payment" | "stored-method" };
+    return { outcome: "verified" as const, reference: body.reference, deliveryId: body.id, subject: body.subject ?? "stored-method" };
   }
   async setupStoredMethod(input: Parameters<NonNullable<PhisPaymentProviderV1["setupStoredMethod"]>>[0]) {
     this.setupCalls.push({ storedMethodId: input.storedMethodId, returnUrl: input.returnUrl });

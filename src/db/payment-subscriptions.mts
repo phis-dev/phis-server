@@ -35,6 +35,18 @@ export type PhisStoredPaymentSubscriptionPeriod = {
   attempts: number;
   /** `PHIS_PAYMENT_PERIOD_MOMENT_FLAG`: the moments already said (under `invoice`: passed, unsaid). */
   moments: number;
+  /**
+   * Under `automatic`, the charges that could not be made at all, never the payer's side: on how many days
+   * (UTC) since the last real attempt and the last of them, and how many for the period in all. Above 0 in all,
+   * the grace was moved on once.
+   */
+  unavailableDays: number;
+  unavailableOn: string | null;
+  unavailableAttempts: number;
+  /** When the schedule's latest charge was made; the next retry is the first day of the policy after it. Kept in the stored document. */
+  attemptedAt?: string;
+  /** The one before it, taken up again where the latest charge turns out not to have been made. Kept there too. */
+  previousAttemptedAt?: string;
   /** Under `invoice`, the consumer's idempotency key of the `settlePeriodByDocument` that settled it; `null` otherwise. */
   settlementKey: string | null;
   /**
@@ -108,6 +120,13 @@ export async function writePhisPaymentSubscription(
   }
 }
 
+/** The Site's running subscriptions Core could not even try to charge (`ChargeUnavailable`): what Accounting is told. */
+export async function countPhisPaymentSubscriptionsUnchargeable(db: Db, siteId: number): Promise<number> {
+  const { rows } = await db.query<{ count: number }>(`SELECT count(*)::int AS count FROM phis.payment_subscriptions
+    WHERE site_id = $1 AND record->>'status' <> 'canceled' AND (COALESCE((record->>'flags')::int, 0) & ${PhisPaymentSubscriptionFlag.ChargeUnavailable}) <> 0`, [siteId]);
+  return rows[0]!.count;
+}
+
 /** Whether a subscription that has not ended is charged to this stored method. */
 export async function isPhisPaymentStoredMethodInUse(db: Db, storedMethodId: string): Promise<boolean> {
   const { rowCount } = await db.query(`SELECT 1 FROM phis.payment_subscriptions
@@ -131,35 +150,42 @@ export async function ensurePhisPaymentSubscriptionPeriod(db: Db, period: PhisPa
   return (await readPhisPaymentSubscriptionPeriod(db, period.subscriptionId, period.index, true))!;
 }
 
-type PeriodDocument = PhisPaymentSubscriptionPeriod & { pricing?: PhisPaymentPricing };
-type PeriodRow = { record: PeriodDocument; attempts: number; moments: number; settlement_key: string | null };
+type PeriodDocument = PhisPaymentSubscriptionPeriod & { pricing?: PhisPaymentPricing; attemptedAt?: string; previousAttemptedAt?: string };
+type PeriodRow = { record: PeriodDocument; attempts: number; moments: number; settlement_key: string | null;
+  unavailable_days: number; unavailable_on: string | null; unavailable_attempts: number };
+const PERIOD_COLUMNS = `record, attempts, moments, settlement_key, unavailable_days, to_char(unavailable_on, 'YYYY-MM-DD') AS unavailable_on, unavailable_attempts`;
 function periodFromRow(row: PeriodRow): PhisStoredPaymentSubscriptionPeriod {
-  const { pricing, ...record } = row.record;
-  return { record, attempts: row.attempts, moments: row.moments, settlementKey: row.settlement_key, ...(pricing ? { pricing } : {}) };
+  const { pricing, attemptedAt, previousAttemptedAt, ...record } = row.record;
+  return { record, attempts: row.attempts, moments: row.moments, settlementKey: row.settlement_key, unavailableDays: row.unavailable_days,
+    unavailableOn: row.unavailable_on, unavailableAttempts: row.unavailable_attempts, ...(pricing ? { pricing } : {}), ...(attemptedAt ? { attemptedAt } : {}),
+    ...(previousAttemptedAt ? { previousAttemptedAt } : {}) };
 }
 
 export async function readPhisPaymentSubscriptionPeriod(db: Db, subscriptionId: string, index: number, lock = false): Promise<PhisStoredPaymentSubscriptionPeriod | null> {
-  const { rows } = await db.query<PeriodRow>(`SELECT record, attempts, moments, settlement_key FROM phis.payment_subscription_periods
+  const { rows } = await db.query<PeriodRow>(`SELECT ${PERIOD_COLUMNS} FROM phis.payment_subscription_periods
     WHERE subscription_id = $1::uuid AND period_index = $2 ${lock ? "FOR UPDATE" : ""}`, [phisUuidParam(subscriptionId), index]);
   return rows[0] ? periodFromRow(rows[0]) : null;
 }
 
 /** The period a `settlePeriodByDocument` with this key settled, for its idempotency; `null` where none did. */
 export async function findPhisPaymentSubscriptionPeriodBySettlementKey(db: Db, subscriptionId: string, key: string): Promise<PhisStoredPaymentSubscriptionPeriod | null> {
-  const { rows } = await db.query<PeriodRow>(`SELECT record, attempts, moments, settlement_key FROM phis.payment_subscription_periods
+  const { rows } = await db.query<PeriodRow>(`SELECT ${PERIOD_COLUMNS} FROM phis.payment_subscription_periods
     WHERE subscription_id = $1::uuid AND settlement_key = $2`, [phisUuidParam(subscriptionId), key]);
   return rows[0] ? periodFromRow(rows[0]) : null;
 }
 
 export async function listPhisPaymentSubscriptionPeriods(db: Db, subscriptionId: string): Promise<PhisPaymentSubscriptionPeriod[]> {
-  return (await db.query<PeriodRow>(`SELECT record, attempts, moments, settlement_key FROM phis.payment_subscription_periods
+  return (await db.query<PeriodRow>(`SELECT ${PERIOD_COLUMNS} FROM phis.payment_subscription_periods
     WHERE subscription_id = $1::uuid ORDER BY period_index DESC LIMIT 500`, [phisUuidParam(subscriptionId)])).rows.map(row => periodFromRow(row).record);
 }
 
 export async function writePhisPaymentSubscriptionPeriod(db: Db, period: PhisStoredPaymentSubscriptionPeriod) {
-  await db.query(`UPDATE phis.payment_subscription_periods SET record = $3::jsonb, attempts = $4, moments = $5, settlement_key = $6
+  await db.query(`UPDATE phis.payment_subscription_periods SET record = $3::jsonb, attempts = $4, moments = $5, settlement_key = $6,
+      unavailable_days = $7, unavailable_on = $8::date, unavailable_attempts = $9
     WHERE subscription_id = $1 AND period_index = $2`,
-    [period.record.subscriptionId, period.record.index, JSON.stringify({ ...period.record, pricing: period.pricing }), period.attempts, period.moments, period.settlementKey]);
+    [period.record.subscriptionId, period.record.index, JSON.stringify({ ...period.record, pricing: period.pricing, attemptedAt: period.attemptedAt,
+      previousAttemptedAt: period.previousAttemptedAt }), period.attempts,
+      period.moments, period.settlementKey, period.unavailableDays ?? 0, period.unavailableOn ?? null, period.unavailableAttempts ?? 0]);
 }
 
 const DAY_MS = 86_400_000;

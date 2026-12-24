@@ -212,7 +212,7 @@ The target PostgreSQL schema for `phis` is:
 
 - `id SMALLSERIAL PRIMARY KEY`
 - `key VARCHAR(64) NOT NULL UNIQUE`
-- `name VARCHAR(128) NOT NULL`
+- `name VARCHAR(128) NOT NULL` (one line without control characters, `readPhiSiteName`, in every writer)
 - `hostname VARCHAR(255) NOT NULL UNIQUE`
 - `default_locale VARCHAR(8) NOT NULL DEFAULT 'en'`
 - `available_locales VARCHAR(8)[] NOT NULL DEFAULT ARRAY['en']::VARCHAR(8)[]`
@@ -325,7 +325,7 @@ Contract:
 - The catalogue of the Site's CDN: every file offered under the Site's name, copied into the bucket or linked to its source. Written only by the pipeline (`src/lib/cdn-publish.mts`) -- `phis cdn publish`, `phis cdn check --adopt` and the CDN page's adopt after the object is in the bucket, a Maintainer's upload after it is hashed from the bucket, an Add-on's import (`cdn-publish:v1.import`) after its bytes matched, its link (`cdn-publish:v1.link`) and its put (`cdn-publish:v1.put`) after the bytes are in the bucket -- always together with its `site_cdn_file_origins` row. Read by `@phis/server/cdn:v1` and the CDN page.
 - A key is written once: a row is never deleted while the CDN stays attached, so a withdrawn or deleted key stays taken.
 - `flags`, three parts in one word (`src/lib/cdn-core.ts`):
-  - bits 0-7, the state: `1` Withdrawn (not offered, read as null by `cdn:v1`), `2` Deleted (withdrawn and the bytes removed from the bucket; for a link, withdrawn and the entry kept; always with Withdrawn), `4` Linked (the bytes are not in the bucket and never were: `site_cdn_file_origins.source_url` is where they are), `8` Private (a gated file: the bytes are in the private bucket, `site_cdn_file_requirements` holds at least one product, only a minted address reaches it; never with Linked; the wire's `PhisCdnFileFlag.Private` is mapped to it at the edge; set by `phis cdn publish --private` and a Private `cdn-publish:v1` import or put, never changed after);
+  - bits 0-7, the state: `1` Withdrawn (not offered, read as null by `cdn:v1`), `2` Deleted (withdrawn and the bytes removed from the bucket; for a link, withdrawn and the entry kept; always with Withdrawn), `4` Linked (the bytes are not in the bucket and never were: `site_cdn_file_origins.source_url` is where they are), `8` Private (a gated file: the bytes are in the private bucket, `site_cdn_file_requirements` holds at least one product, only a minted address reaches it; never with Linked; the wire's `PhisCdnFileFlag.Private` is mapped to it at the edge; set by `phis cdn publish --private` and a Private `cdn-publish:v1` import or put, never changed after), `16` RemovalAsked (somebody asked for the bytes to go; set before the storage is asked, so Withdrawn with it and without Deleted is an unfinished removal, without it a file kept on purpose);
   - bits 8-15, the operating systems: `PhisCdnFileOs` of `@phis/contracts` shifted by 8 (Linux `1<<8`, Windows `1<<9`, macOS `1<<10`, Android `1<<11`, iOS `1<<12`, ChromeOS `1<<13`, Other `1<<15`);
   - bits 16-23, the architectures: `PhisCdnFileArch` shifted by 16 (x64 `1<<16`, arm64 `1<<17`, x86 `1<<18`, arm32 `1<<19`, riscv64 `1<<20`);
   - bits 24-30 reserved, bit 31 free. Zero in a part is "not stated". The wire carries `flags`, `os` and `arch` apart, each from bit 0.
@@ -439,6 +439,18 @@ Contract:
 - A group Space is not removed with its group: the deferred foreign key fails, at commit, a transaction that deletes a group whose Space still exists, while a whole-Site delete still succeeds.
 - `quota_bytes` is an explicit Space-level override. `NULL` inherits the Site default for the Space kind from `site_media_config` (User, Group, or Add-on); a `NULL` Site default means no limit. The Site Space has no Site default. `used_bytes` is committed usage and `reserved_bytes` is in-flight upload reservation; both are non-negative.
 - Composite foreign keys on `(user_id, site_id)` and `(group_id, site_id)` make a cross-Site owner unrepresentable rather than merely rejected in code.
+
+Index `media_spaces_site_idx` on `(site_id)`: the sum over a Site's Spaces.
+
+### `phis.site_media_limits`
+
+- `site_id SMALLINT PRIMARY KEY REFERENCES phis.sites(id) ON DELETE CASCADE`
+- `quota_bytes BIGINT NOT NULL CHECK (quota_bytes >= 0)`
+- `updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()`
+
+Contract:
+- The operator's limit on a Site's whole media library, over all its Spaces (`phis site add|set --media-quota-bytes`). No row is no limit; `none` deletes it. No route writes it.
+- A reservation locks the row (`FOR NO KEY UPDATE`) before it sums the Site's `used_bytes` and live `reserved_bytes` and books its Space. Lock order: this row, then the Space's. See [GROUPS_AND_STORAGE.md](./GROUPS_AND_STORAGE.md) section 7.
 
 ### `phis.media_folders`
 
@@ -599,11 +611,11 @@ Contract:
 - `CHECK (package_name <> '')`, `CHECK (key ~ '^[a-z0-9][a-z0-9-]*$')`
 
 Contract (design/MODULE_MEDIA.md):
-- Which Asset or Media Folder of a Site stands for a name a Module package declares in its `package.json` (`phis.media`). A relation, not a stamp on the Asset or Folder: `media_assets` and `media_folders` gain no column, and an operator may point a name at an Asset or Folder of their own. The row outlives its target: deleting the Asset or Folder sets `asset_id` / `folder_id` to `NULL`, which reads as "gone", and the next `phis module media sync` makes it again. Two tables because a Folder has no digest and its own reference column; a package's keys are one namespace across both, which the manifest parser and `bind` keep.
+- Which Asset or Media Folder of a Site stands for a name a Module package declares in its `package.json` (`phis.media`). A relation, not a stamp on the Asset or Folder: `media_assets` and `media_folders` gain no column, and an operator may point a name at an Asset or Folder of their own. The row outlives its target: deleting the Asset or Folder sets `asset_id` / `folder_id` to `NULL`, which reads as "gone", and the next `phis-site module media sync` makes it again. Two tables because a Folder has no digest and its own reference column; a package's keys are one namespace across both, which the manifest parser and `bind` keep.
 - `package_name` and `key` are the package's own names; no foreign key reaches them, the installed packages are the catalogue. A row whose key the package no longer declares is kept and listed as `no longer declared`. `key` is lowercase letters, digits and hyphens.
 - `asset_id` is the Asset of the Site Space of the same Site (the composite foreign key keeps it on the Site; that it lies in the Site Space is checked when a binding is written). `folder_id` carries no Site column of its own; Core writes it only with a Folder of the Site Space.
 - `source_checksum` is the SHA-256 (lowercase hex) of the package file the Asset was last written from, `NULL` while the name is bound by hand. A changed package file follows the package only while the Asset's `checksum_value` (algorithm `sha256`) still equals it, that is while nobody changed the Asset. Core cannot replace an Asset's content under its id, so following means a new Asset and the row moved to it; the old Asset stays in the library.
-- `flags` are `PhisSiteModuleMediaFlag`: `1 = Bound`. A bound row is one an operator pointed at an Asset or Folder by hand (`phis module media bind`); the import leaves it alone, even when its target is gone. There is no "bound by" column: the CLI binds without an acting user. `--reset` deletes the row of a bound name.
+- `flags` are `PhisSiteModuleMediaFlag`: `1 = Bound`. A bound row is one an operator pointed at an Asset or Folder by hand (`phis-site module media bind`); the import leaves it alone, even when its target is gone. There is no "bound by" column: the CLI binds without an acting user. `--reset` deletes the row of a bound name.
 - Written only by Core's Module media routes (`/api/v1/module-media`), under a per-Site advisory lock (`pg_advisory_xact_lock` on `phis.site_module_media:<site id>`), in the transaction that also writes the Asset and books its bytes against the Site Space. Read by the Site's runtime through `GET /api/v1/site/module-media` (ids only).
 - Added before v1 in place, like the entitlement tables: no schema version is raised. An existing database receives the two tables by hand, the `CREATE TABLE IF NOT EXISTS phis.site_module_media (...)` and `CREATE TABLE IF NOT EXISTS phis.site_module_media_folders (...)` statements of `scripts/sql/001_create_phis.pgsql` and nothing else (added 2026-11-16; the development database `phi_server_dev` received them so).
 
@@ -621,7 +633,7 @@ Contract (design/MODULE_MEDIA.md):
 Contract (SERVER_ADDONS.md, `products:v1`, "Products a Site package proposes"):
 - Which product a Site package proposed (`phis.products` in its `package.json`) the Site took, and as which product: `product_key` is the key under `@phis/products` (`phisSitePackageProductKey`: the package name's parts and `key` joined by dots), the product `@phis/products:<product_key>`. A row is the record that the proposal was taken, and nothing undoes it: it is what keeps a product the Site changed, withdrew or removed from being made again. No foreign key reaches `products` for that reason, and none reaches the package, whose installed copy is the catalogue; a row whose proposal the package dropped is kept and listed as `no longer proposed`.
 - `flags` are `PhisSiteModuleProductFlag`: `1 = Found`, the Site had a product of `@phis/products` under `product_key` when the proposal was first taken, so Core made nothing and left that product as it was. Without it, `@phis/products` made the product through `product.add`.
-- Written only by `applyModuleProductProposal` -- from `POST /api/v1/module-products` with a member, and from the Builder's activation (`POST /api/site/cms/area/modules/publish`, `takeModuleProductProposalsOnActivation`) -- under a per-Site advisory lock (`pg_advisory_xact_lock` on `phis.site_module_products:<site id>`) held across the command that makes the product, never updated or deleted by Core. A proposal that waits (the supplier off, a picture of it not imported) or is refused writes no row. Read by `GET /api/v1/module-products` and by `phis module check`.
+- Written only by `applyModuleProductProposal` -- from the Builder's activation (`POST /api/site/cms/area/modules/publish`, `takeModuleProductProposalsOnActivation`) -- under a per-Site advisory lock (`pg_advisory_xact_lock` on `phis.site_module_products:<site id>`) held across the command that makes the product, never updated or deleted by Core. A proposal that waits (the supplier off, a picture of it not imported) or is refused writes no row. Read by `GET /api/v1/module-products`.
 - Added before v1 in place: no schema version is raised. An existing database receives the table by hand, the `CREATE TABLE IF NOT EXISTS phis.site_module_products (...)` statement of `scripts/sql/001_create_phis.pgsql` and nothing else, as the serving role (added 2026-11-24; the development database `phi_server_dev` received it so).
 
 ### `phis.site_module_product_proposals`
@@ -637,15 +649,15 @@ Contract (SERVER_ADDONS.md, `products:v1`, "Products a Site package proposes"):
 - `CHECK (package_name <> '')`, `CHECK (key ~ '^[a-z][a-z0-9-]*$')`, `CHECK (jsonb_typeof(proposal) = 'object')`
 
 Contract (SERVER_ADDONS.md, `products:v1`, "Products a Site package proposes"):
-- What the Site's packages propose, as the CLI last handed it to Core (`phis update`, `phis module products sync`; `POST /api/v1/module-products` with `{ package, proposals }`): one package's whole list per hand-over, which replaces what was kept of that package -- a key it no longer names is deleted, a changed proposal rewritten. Core cannot read a Site's packages itself (the Site's files may be on another host), so this is the copy the Builder's activation works from.
-- `proposal` is the proposal as `readPhisSitePackageProductProposal` read it; it is read again under today's rules before it is taken. It carries `sourceLocale`, the package's `phis.sourceLocale` (`en` where the package states none), which `product.add` is handed. A row kept before that field existed is refused as `invalid_proposal` until the package is handed over again (`phis module products sync`), or swept by hand where the package's language is `en`, as every workspace package's is (2026-11-24; `phi_server_dev` received it so):
+- What the Site's packages propose, as `phis-site` last handed it to Core (`update`, `module products sync`; `POST /api/v1/module-products` with `{ package, proposals }`): one package's whole list per hand-over, which replaces what was kept of that package -- a key it no longer names is deleted, a changed proposal rewritten. Core cannot read a Site's packages itself (the Site's files may be on another host), so this is the copy the Builder's activation works from.
+- `proposal` is the proposal as `readPhisSitePackageProductProposal` read it; it is read again under today's rules before it is taken. It carries `sourceLocale`, the package's `phis.sourceLocale` (`en` where the package states none), which `product.add` is handed. A row kept before that field existed is refused as `invalid_proposal` until the package is handed over again (`phis-site module products sync`), or swept by hand where the package's language is `en`, as every workspace package's is (2026-11-24; `phi_server_dev` received it so):
 
   ```sql
   UPDATE phis.site_module_product_proposals
   SET proposal = proposal || '{"sourceLocale":"en"}'::jsonb
   WHERE NOT proposal ? 'sourceLocale';
   ```
-- `waiting_reason` and `waiting_detail` are what the last attempt on the Builder's activation answered for a proposal it could not take: `supplier_unavailable` (`@phis/products` not on for the Site), `media_missing` (a picture not in the library yet), `supplier_refused` (the admin who activated it may not keep the Site's products). NULL before any attempt, after one that took it, and after a hand-over that changed the proposal. `phis module check` and `phis module products list` say them.
+- `waiting_reason` and `waiting_detail` are what the last attempt on the Builder's activation answered for a proposal it could not take: `supplier_unavailable` (`@phis/products` not on for the Site), `media_missing` (a picture not in the library yet), `supplier_refused` (the admin who activated it may not keep the Site's products). NULL before any attempt, after one that took it, and after a hand-over that changed the proposal. `phis-site module check` and `phis-site module products list` say them.
 - A row stays after its proposal was taken; `site_module_products` is what says it was. Written under the same per-Site advisory lock.
 - Added before v1 in place: no schema version is raised. An existing database receives the table by hand, the `CREATE TABLE IF NOT EXISTS phis.site_module_product_proposals (...)` statement of `scripts/sql/001_create_phis.pgsql`, as the serving role (added 2026-11-24; the development database `phi_server_dev` received it so).
 
@@ -1217,6 +1229,7 @@ Contract:
 - `expires_at TIMESTAMPTZ NULL`
 - `sort_order INT NOT NULL DEFAULT 0`
 - `meta JSONB NOT NULL DEFAULT '{}'::jsonb`
+- `flags INT NOT NULL DEFAULT 0`: `1` a Widget's content taken off the live Site
 - `created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()`
 - `updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()`
 - `UNIQUE (site_id, type, slug)`
@@ -1230,6 +1243,10 @@ Contract:
   `current_version_id`, and only a publish moves `published_version_id`. The live Site reads the
   published version, editors and previews the current one; a structure publish never moves either.
 - `submitted_version_id` is the version put forward for publication; a publish clears it.
+- Withdrawing a published Widget content sets `flags` bit `1`: a Page publish or release leaves it offline,
+  and publishing the content itself clears the bit.
+- `meta.place` is where the Editor's lists say the content is shown: `{ scope: "page", area, pageScopeId,
+  ownerModuleId, presetKey }` or `{ scope: "area", area }`. A Site Page is named by its scope, never by path.
 - `news` states its terms in its own columns as well, and two authorities write them. A save is `PHI_ACCESS_CONTENT_EDITING`: it appends a version, writes `title`, `subtitle` and
   `content` as `site_content_version_text` rows and moves `current_version_id`. A publish is
   `PHI_ACCESS_PUBLISHING`: it sets `status`, points `published_version_id` at `current_version_id` and
@@ -1299,6 +1316,8 @@ Contract:
 - `working_draft_revision_id INT NULL`
 - `working_module_draft_revision_id INT NULL`
 - `published_modules_revision_id INT NULL`
+- `submitted_revision_id INT NULL`
+- `submitted_module_revision_id INT NULL`
 - `created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()`
 - `updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()`
 - `UNIQUE (site_id, area_id)`
@@ -1333,9 +1352,14 @@ Contract:
 - The Page and Area saves answer `contentVersions` beside the draft state: the content version each bound
   Widget's next save builds on (CONTENT.md, Concurrent writers).
 - The Page and Area draft reads answer only `revisionId`, `version`, `nextNodeSequence` and `sourcePreset`
-  for `fields=head`; the Page and Area publish routes answer `revisionId` alone.
+  for `fields=head`, and `submission` beside them; the Page and Area publish routes answer `revisionId` and
+  `contents`.
 - Saving or publishing Modules never creates, changes or freezes a structure revision: an Area that never
   stored a structure keeps resolving to its code-owned shell however often its Modules are published.
+- `submitted_revision_id` and `submitted_module_revision_id` are what each half has put forward for release
+  (CONTENT.md, Submission). A save on the submitted draft writes a new revision. Page, Navigation and Theme
+  scopes carry `submitted_revision_id` the same way. A submitted revision is live: history does not delete it,
+  its reference rows count, and moving a submission does not move the Site read marker.
 - The pointers carry no foreign key, like every other scope pointer: a revision row belongs to its scope
   through `area_scope_id`, and the scope's writers keep the pointers on rows of that scope.
 - Published live reads resolve the structure through `published_revision_id`, only for the `sourcePreset`
@@ -1345,8 +1369,8 @@ Contract:
   (`materializeSiteMediaAvailabilityWithDb`, `materializeSiteThreadKindsWithDb`,
   `materializeSiteModuleSeedsWithDb`, `listPhiSiteActiveModuleIdsWithDb`, `phis auth restore-preset`).
 - Clearing the structure (`DELETE /api/site/cms/area/override`) deletes the structure revisions and nulls
-  both structure pointers; it is refused when the named identity is not the one the structure stands on.
-  The Modules revisions and both Module pointers stay, and the scope row is deleted only when all four
+  both structure pointers and `submitted_revision_id`; it is refused when the named identity is not the one the structure stands on.
+  The Modules revisions and the Module pointers stay, and the scope row is deleted only when all six
   pointers are null. The materializers do not run: nothing they read changed.
 - No separate materialized live shell tables should sit between the published revision pointer and runtime rendering.
 
@@ -1362,6 +1386,7 @@ Contract:
 - `tombstoned_at TIMESTAMPTZ NULL`
 - `published_revision_id INT NULL`
 - `working_draft_revision_id INT NULL`
+- `submitted_revision_id INT NULL`
 - `created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()`
 - `updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()`
 - `CHECK ((path IS NOT NULL AND owner_module_id IS NULL AND preset_key IS NULL) OR (path IS NULL AND owner_module_id IS NOT NULL AND preset_key IS NOT NULL))`
@@ -1444,7 +1469,7 @@ Contract:
 - Because a Widget body is persisted both in the revision `tree_json` and in its `site_content` row, one authored reference legitimately produces one Page-source row and one Content-source row. The per-source breakdown keeps that visible; the sum is a location count, not a distinct-authored-reference count.
 - The Area source is the `tree_json` counterpart to the Page source, written by the Area draft save inside the same transaction. Area-owned trusted bodies reach the index through the Content source; the Area source covers references in Area widget or Region config, which carry no content binding.
 - The Theme source is the Site-wide carrier no CMS tree reaches. One Scope per Site, a key without an Area prefix, and it holds the Root background a Module's ground was taken over into plus the brand logo. A Theme row names no Area, and a Page reference in a Theme is invalid because a Site-wide Scope has no Area to resolve one in. Written by the Theme draft save and rewritten by the Theme publish, which may promote a revision other than the current draft.
-- `source_revision_id` is what makes a row's own liveness readable. Page, Navigation, Area, and Theme sources index the revision that was just written, and a draft save leaves the published revision's rows standing. A row naming a revision its Scope points at from none of its pointers is dead, and every pointer change, restore and history delete drops such rows in its own transaction: under `ON DELETE RESTRICT` a dead row would otherwise refuse the delete of an Asset the guard reports as unreferenced. The readers that would act on a row -- the Asset delete guard and the affected-reference count behind a path change -- still disregard one over the same Scope joins. An Area Scope is reconciled against its two structure pointers, `published_revision_id` and `working_draft_revision_id`: its Module pointers name Modules revisions, which index nothing. The Area structure publish rewrites the set for the tree it published; the Page, Navigation and Theme publish routes do so when they publish a Draft, so a Draft that reached the Scope by a restore is refused there, as by a save, where it names a target that is gone. Publishing the published revision again and a Site transfer do not. Publishing promotes the draft revision rather than creating one, so a published reference keeps matching. Content sources are exempt: their revision is a content version, and the orphan collector already removes their rows when a discarded Draft leaves the content unreferenced.
+- `source_revision_id` is what makes a row's own liveness readable. Page, Navigation, Area, and Theme sources index the revision that was just written, and a draft save leaves the published revision's rows standing. A row naming a revision its Scope points at from none of its pointers is dead, and every pointer change, restore and history delete drops such rows in its own transaction: under `ON DELETE RESTRICT` a dead row would otherwise refuse the delete of an Asset the guard reports as unreferenced. The readers that would act on a row -- the Asset delete guard and the affected-reference count behind a path change -- still disregard one over the same Scope joins. A Scope is reconciled against its published, Working Draft and submitted pointers, an Area Scope against its three structure pointers: its Module pointers name Modules revisions, which index nothing. The Area structure publish rewrites the set for the tree it published; the Page, Navigation and Theme publish routes do so when they publish a Draft, so a Draft that reached the Scope by a restore is refused there, as by a save, where it names a target that is gone. Publishing the published revision again and a Site transfer do not. Publishing promotes the draft revision rather than creating one, so a published reference keeps matching. Content sources are exempt: their revision is a content version, and the orphan collector already removes their rows when a discarded Draft leaves the content unreferenced.
 
 ### CMS node identity target contract
 
@@ -1557,6 +1582,7 @@ Contract:
 - `flags INT NOT NULL DEFAULT 0`
 - `published_revision_id INT NULL`
 - `working_draft_revision_id INT NULL`
+- `submitted_revision_id INT NULL`
 - `created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()`
 - `updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()`
 - `UNIQUE (site_id, key)`
@@ -1618,6 +1644,7 @@ Contract:
 - `flags INT NOT NULL DEFAULT 0`
 - `published_revision_id INT NULL`
 - `working_draft_revision_id INT NULL`
+- `submitted_revision_id INT NULL`
 - `created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()`
 - `updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()`
 - `UNIQUE (site_id, key)`
@@ -2894,7 +2921,7 @@ Contract:
   Core roles, `LEAST(max_level, team_level)` on the ladder, and each duty whose `min_team_level` their Team
   level reaches (`phiLadderStandingRowsSql`). A change moves every member's `authorization_revision`.
 
-### `phis.site_team_invitations`
+### `phis.site_group_invitations`
 
 - `id SERIAL PRIMARY KEY`, `site_id`, `group_id` (FK `(group_id, site_id)` to `site_groups` ON DELETE CASCADE)
 - `token_hash CHAR(64) NOT NULL UNIQUE` (SHA-256 hex of the token, which only the mail carries)
@@ -2905,10 +2932,12 @@ Contract:
 - indexes on `(site_id, state, requested_at)` and `(site_id, group_id, created_at)`
 
 Contract:
-- An invitation into a Team by address (`PhiTeamInvitationInput`). `state`: 1 sent, 2 joined, 3 requested
-  (an existing account that is not Staff accepted; the Site's Maintainer or Admin decides,
+- An invitation into a group by address (`PhiGroupInvitationInput`). `state`: 1 sent, 2 joined, 3 requested
+  (Team only: an existing account that is not Staff accepted; the Site's Maintainer or Admin decides,
   `PhiTeamJoinRequest`), 4 approved, 5 declined, 6 revoked. Expiry is `expires_at`, not a state. The inviter
   is always answered "sent": accounts are the installation's.
+- Finished rows are deleted 30 days after they ended (`group-invitations.prune`): states 2, 4, 5 and 6 by
+  `updated_at`, state 1 by `expires_at`. State 3 waits for its decision.
 
 ### `phis.server_addon_migrations`
 
@@ -3068,6 +3097,9 @@ there is no product purge command. Fixture teardown in database tests is not an 
   development database `phi_server_dev` received it so and held no payment then).
 - `generation SMALLINT NOT NULL DEFAULT 0`, `lease_token UUID NULL`, `lease_until TIMESTAMPTZ NULL`:
   a bounded execution/observation claim. Token/time are either both present or both absent.
+- `dispute VARCHAR(4) NULL` (0.18; `payments_dispute_check`: `open`, `won`, `lost`): the payment's disputes in
+  one word as last observed; `NULL`: none ever reported. The record's `Disputed`/`DisputeLost` flags follow it
+  (PAYMENTS.md section 5).
 - `notified_generation SMALLINT NULL`: a verified Provider notification arrived while another call held the
   lease; the value is the generation it met. A notification is only a knock, so Core remembers it here and
   answers the Provider that it was taken. The holder looks at it under the row lock when it applies its
@@ -3162,7 +3194,14 @@ end belong to Core.
 - Primary key `(subscription_id, period_index)`, which is what makes a period exist once however often
   the schedule tries. `record JSONB` is `PhisPaymentSubscriptionPeriod`: `open`, `paid`, `failed`, `void`.
 - `attempts SMALLINT`: how many charges the schedule made for the period. The dunning policy counts
-  these; a payment the customer makes on a checkout to settle the period is listed and not counted.
+  these; a payment the customer makes on a checkout to settle the period is listed and not counted, and a
+  charge refused for a reason that is not the payer's is taken off again.
+- `unavailable_days SMALLINT`, `unavailable_on DATE NULL`, `unavailable_attempts INTEGER` (all from 0.18):
+  under `automatic`, the charges that could not be made at all -- on how many different days (UTC) since the
+  last real attempt, the last of them, and how many in all for the period. Above 0 in all, `graceEndsAt` was
+  moved on once. The idempotency key of a scheduled charge ends in `attempts + unavailable_attempts + 1`.
+  The stored document also keeps `attemptedAt`, when the latest scheduled charge was made (not part of the
+  record a consumer reads).
 - `moments SMALLINT NOT NULL DEFAULT 0` (0 to 15): under `payment-request`, the moments of the requested
   period already said, each once (1 `requested`, 2 `reminder`, 4 `due`, 8 `grace-ending`); under `invoice` 1
   and 4 mark the period opened and its invoice overdue, and nothing is said for them.
@@ -3245,8 +3284,11 @@ What Core still does after a capture or a succeeded refund (PAYMENTS.md, section
 What one balance movement of a payment did to the merchant's balance at the Provider (`listSettlements`):
 the capture, a refund (also a refund that failed and came back), a dispute.
 
+- `kind VARCHAR(20) NOT NULL` (0.18): `capture`, `refund`, `refund-returned`, `dispute`, `dispute-returned`
+  or `adjustment` (`payment_settlements_kind_check`); `refund_id` is set exactly for `refund` and
+  `refund-returned` (`payment_settlements_refund_kind_check`).
 - `id UUID PRIMARY KEY`; `site_id`, `profile_key` (FK to the profile); `payment_id`, `refund_id NULL`
-  (`ON DELETE RESTRICT`; NULL for the capture and its disputes); `provider_reference`, unique per Site and
+  (`ON DELETE RESTRICT`; NULL for every other kind); `provider_reference`, unique per Site and
   profile. No `direction` (phis-contracts faa7330, owner 2026-11-27): the sign says it.
 - `gross_currency`, `gross_minor BIGINT >= 0` (the payment's or refund's magnitude in its own currency);
   `settled_currency` with `settled_minor`, `fee_minor`, `withheld_tax_minor NULL` and `net_minor`, signed
@@ -3281,9 +3323,14 @@ the capture, a refund (also a refund that failed and came back), a dispute.
 
 - `id UUID PRIMARY KEY`, `payment_id UUID REFERENCES phis.payments ON DELETE RESTRICT`.
 - `operation_id UUID NULL UNIQUE REFERENCES phis.payment_operations ON DELETE RESTRICT`.
-- `remote_reference VARCHAR(255) NULL`, `binding JSONB NULL`, `record JSONB NOT NULL` (`PhisPaymentRefund`).
+- `remote_reference VARCHAR(255) NULL`, `binding JSONB NULL`, `record JSONB NOT NULL` (`PhisPaymentRefund`
+  without `idempotencyKey`, which is read from the refund's operation).
+- `created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()` (0.18): when Core first recorded the refund; `listRefunds`
+  orders by it.
 - Unique `(payment_id, remote_reference)` preserves one identity for each remote refund.
-- Amount is positive and bounded; status is `pending`, `succeeded`, `failed` or `canceled`.
+- Amount is positive and bounded; status is `pending`, `succeeded`, `failed` or `canceled`. `succeeded`
+  may become `failed`; the record's `succeededAt` keeps that it had succeeded, `replacesId` names the failed
+  refund this one makes good.
 - A local reservation has its operation id and no remote binding until confirmed. An observed external
   refund has no local operation and receives a stable Core identity. Pending/indeterminate local
   refunds reserve their amount; only confirmed success increments `refundedMinor`. Failure/cancellation
@@ -3695,7 +3742,7 @@ The secret rows need no schema change for AAD: `phis secret rotate-key` and `ree
 
 Contract:
 - A Site's transport keys (T1, `src/db/site-credentials.mts`): what a Site runtime calls Core with. Core
-  keeps the SHA-256 of the key, never the key; `phis site credential issue|rotate` (and `phis init`) write
+  keeps the SHA-256 of the key, never the key; `phis site credential issue|rotate` (and `phis-site credential generate`) write
   the key once, into a new 0600 file the Site's unit loads as the systemd credential `phis-site-credential`.
 - The guard (`src/lib/api-v1-guard.ts`) takes a key for a route of class `site` only where the Site
   `x-phis-site-key` names is the key's and `Revoked` is not set; a confirmed key is held 30 seconds per
@@ -3708,6 +3755,68 @@ Contract:
 - Several keys of one Site may be active at once, so a rotation overlaps. `Revoked` is set by `phis site
   credential revoke` or `rotate --revoke-previous` and never cleared.
 - `last_used_at` is written at most once an hour per key and instance, never per request.
+
+### `phis.user_site_tokens`
+
+- `id UUID PRIMARY KEY` (the id the token text carries)
+- `user_id INT`, `site_id SMALLINT`, together referencing `phis.user_site_memberships` `ON DELETE CASCADE`
+- `secret_hash BYTEA NOT NULL` (SHA-256 of the whole token text, 32 bytes)
+- `label VARCHAR(128) NOT NULL`
+- `scope_flags INT NOT NULL` (`PhiMemberTokenScope`: 1 Read, 2 Content, 4 Structure, 8 Publish, 16 Members,
+  32 Settings, 64 Commands, 128 Media; at least one)
+- `flags INT NOT NULL DEFAULT 0` (1 = issued by the operator)
+- `created_at`, `expires_at TIMESTAMPTZ NOT NULL`, `last_used_at TIMESTAMPTZ`, `last_used_address INET`,
+  `revoked_at TIMESTAMPTZ`
+- indexes on `(site_id, user_id)` and `(user_id)`
+
+A member's tokens (AUTHENTICATION.md, "Member tokens"). `last_used_at` is written at most once in five minutes
+per token. The hourly `auth.prune` job deletes tokens that ended (revoked or expired) more than 30 days ago.
+
+### `phis.site_addon_requests`
+
+- `id UUID PRIMARY KEY`, `site_id` referencing `phis.sites` `ON DELETE CASCADE`
+- `addon_id VARCHAR(255) NOT NULL` (no reference: the Add-on need not be installed)
+- `requested_by INT` referencing `phis.user_accounts` `ON DELETE SET NULL`
+- `note VARCHAR(500) NOT NULL`, `answer VARCHAR(500)`
+- `flags INT NOT NULL DEFAULT 0` (1 fulfilled, 2 declined, 4 withdrawn; 0 open)
+- `created_at`, `closed_at TIMESTAMPTZ` (set exactly where the request is not open)
+- unique on `(site_id, addon_id)` while open; index on `(site_id, created_at)`
+
+### `phis.site_builds`
+
+- `site_id SMALLINT NOT NULL REFERENCES phis.sites(id) ON DELETE CASCADE`
+- `host_id VARCHAR(128) NOT NULL`, `release_id VARCHAR(128) NOT NULL`, `build_id VARCHAR(255) NOT NULL`
+- `ui_version VARCHAR(64) NOT NULL`, `site_cli_version VARCHAR(64) NOT NULL`
+- `packages_json JSONB NOT NULL` (`[{ name, version }]`, the build's Module packages; CHECK an array)
+- `instance_ids VARCHAR(16)[] NOT NULL` (`single` or numbers; empty: the release is kept and not running)
+- `flags INT NOT NULL DEFAULT 0` (1 = a development server)
+- `built_at TIMESTAMPTZ NOT NULL`, `reported_at TIMESTAMPTZ NOT NULL DEFAULT NOW()`
+- primary key `(site_id, host_id, release_id)`
+
+Contract:
+- What each host of a Site reported it holds (`POST /api/v1/site/build-report`, `src/db/site-builds.mts`).
+  A report replaces its host's rows in one transaction; the Site is the transport key's, never the body's.
+  At most 32 hosts per Site (`PHIS_SITE_BUILD_HOSTS_MAX`); a further host's report is refused.
+- Read by the Module media delete guard (every release; no rows at all means every reference counts), by
+  `phis addon site --enable` and the Site export and import (the releases that run; a development server's
+  count as running), and by `phis site builds`.
+- The Site says this about itself. It decides only what concerns that Site; **no right may ever hang on it.**
+
+### `phis.site_well_known_files`
+
+- `site_id SMALLINT NOT NULL REFERENCES phis.sites(id) ON DELETE CASCADE`
+- `name VARCHAR(128) NOT NULL` (the path below `/.well-known/`, subfolders with `/`)
+- `content_type VARCHAR(64) NOT NULL`
+- `content BYTEA NOT NULL` (CHECK 1 to 131072 bytes)
+- `updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()`
+- primary key `(site_id, name)`
+
+Contract:
+- The Site's `.well-known` files, written by `phis site well-known` and the Site's Maintainer or Admin
+  (`/api/site/admin/well-known`), read by the Site with its own key (`GET /api/v1/site/well-known/{name}`).
+- The name rule, the reserved names, the content types and the 20 files per Site are held by
+  `src/db/site-well-known.mts`, the one writer.
+- Not part of a Site export or import: the files belong to the domain.
 
 ### `phis.site_identities`
 
@@ -4268,21 +4377,22 @@ consumer Add-on goes), a Site's rate sources and its sync schedule.
 ### `phis.tax_transactions`, `phis.tax_transaction_lines`
 
 - A transaction: `id UUID`, `site_id`, `consumer_addon_id`, `(site_id, profile_key)`, `provider_key`, `kind`
-  (`sale`, `reversal`), `mode`, `reference`, `calculation_id UNIQUE NULL` (a sale's), `reverses_id NULL` (a
-  reversal's sale) and `reversal_mode` (`full`, `partial`; both exactly for a reversal:
-  `tax_transactions_subject_check`), `posted_at`, `currency`, `basis`, `base_minor`, `tax_minor`, `total_minor`
+  (`sale`, `reversal`, `reinstatement`), `mode`, `reference`, `calculation_id UNIQUE NULL` (a sale's),
+  `reverses_id NULL` (a reversal's sale, or the reversal a reinstatement takes back; exactly where the kind is
+  no sale) and `reversal_mode` (`full`, `partial`; exactly for a reversal: `tax_transactions_subject_check`), `posted_at`, `currency`, `basis`, `base_minor`, `tax_minor`, `total_minor`
   (`base + tax` under `net`, `base` under `final`: `tax_transactions_total_check`), `flags`, `tax_id_check_id`,
   `payment_id`/`refund_id` (NULL until payments under `stated` are built), `binding`, `record JSONB`
   (`PhisTaxTransaction`), `retain_until DATE` (end of the posted year plus ten), `created_at`. Indexes: by
-  consumer and reference, by `reverses_id`, by `posted_at` (journal and report).
+  consumer and reference, by `reverses_id`, by `posted_at` (journal and report); a partial unique index on
+  `reverses_id` where the kind is `reinstatement` (a reversal is taken back once).
 - A line: `(transaction_id, position)`, `reference` (unique per transaction), `category`, `amount_minor`,
   `tax_minor`, `rate_milli NULL`, `jurisdiction NULL`, `taxability`, `rate_id NULL REFERENCES phis.tax_rates`.
 
 ### `phis.tax_operations`
 
-- `id UUID`, `site_id`, `consumer_addon_id`, `(site_id, profile_key)`, `action` (`record`, `reverse`),
+- `id UUID`, `site_id`, `consumer_addon_id`, `(site_id, profile_key)`, `action` (`record`, `reverse`, `reinstate`),
   `idempotency_key` (unique per Site, consumer and action), `request JSONB`, `transaction_id UNIQUE` (reserved
-  before the engine is asked), `calculation_id` (exactly for `record`) or `reverses_id` (exactly for `reverse`),
+  before the engine is asked), `calculation_id` (exactly for `record`) or `reverses_id` (exactly for `reverse` and `reinstate`),
   `command JSONB` (`{ provider, lines, reference, postedAt, mode, payment }`: the stored provider command
   without its signal, a reversal's split lines, and the payment Core records or reverses for -- `{ paymentId,
   refundId, mode, instrumentCountry }`, `null` for a consumer's own operation; Core's keys are

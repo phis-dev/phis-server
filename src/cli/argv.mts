@@ -103,9 +103,9 @@ export const PHIS_COMMAND_FLAGS: Record<string, FlagSpec> = {
   "site list": { key: S },
   "site add": {
     key: S, name: S, hostname: S, "public-base-url": S, "source-locale": S, "default-locale": S,
-    "available-locales": S, "support-email": S, email: S, "time-zone": S,
+    "available-locales": S, "support-email": S, email: S, "time-zone": S, "media-quota-bytes": S,
   },
-  "site set": { key: S, name: S, hostname: S, "public-base-url": S, "support-email": S, email: S, "time-zone": S, "default-locale": S, "users-access-log-days": S, "billing-quota-bytes": S, "billing-quota-objects": S, "billing-retention-years": S },
+  "site set": { key: S, name: S, hostname: S, "public-base-url": S, "support-email": S, email: S, "time-zone": S, "default-locale": S, "users-access-log-days": S, "billing-quota-bytes": S, "billing-quota-objects": S, "billing-retention-years": S, "media-quota-bytes": S },
   "site enable": { key: S },
   "site disable": { key: S },
   "site del": { key: S, force: B },
@@ -126,42 +126,41 @@ export const PHIS_COMMAND_FLAGS: Record<string, FlagSpec> = {
   "site user": { site: S, email: S, password: S, overwrite: B },
   "user delete": { user: S, site: S },
   "user reset-second-factor": { user: S, site: S },
-  "site check": { key: S, url: S, path: S },
   "site customer-numbers assign": { key: S, "dry-run": B },
   "site credential issue": { site: S, out: S, label: S },
   "site credential rotate": { site: S, out: S, label: S, "revoke-previous": B },
   "site credential revoke": { site: S, id: S },
   "site credential list": { site: S },
-  "site credential generate": { out: S },
   "site credential add": { site: S, sha256: S, label: S },
+  "site token issue": { site: S, user: S, scope: S, expires: S, label: S, out: S },
+  "site token list": { site: S, user: S },
+  "site token revoke": { site: S, id: S },
+  "site builds list": { site: S, "not-reported-since": S },
+  "site builds forget": { site: S, host: S },
+  "site well-known set": { key: S, name: S, file: S, "content-type": S },
+  "site well-known list": { key: S },
+  "site well-known remove": { key: S, name: S },
   "site config set source": { key: S, "source-host": S, "source-port": S, "source-path": S },
   "site config set user": { key: S, user: S, group: S },
+  "site config set limits": {
+    key: S, "memory-max-mb": S, "instance-memory-max-mb": S, "build-memory-max-mb": S, "cpu-quota-percent": S, "tasks-max": S,
+  },
+  "site config set instances": { key: S, count: S },
   "site config add": { key: S, "instance-host": S, "instance-port": S, "instance-path": S },
   "site config del": { key: S, "instance-host": S },
-  "site config nginx": { key: S, source: B, tls: B, instances: S },
-  "site config apache": { key: S, tls: B, instances: S },
-  "site config caddy": { key: S, tls: B, instances: S },
-  "site config systemd": { key: S, instance: S, instances: S },
+  "site config nginx": { key: S, source: B, tls: B },
+  "site config apache": { key: S, tls: B },
+  "site config caddy": { key: S, tls: B },
+  "site config systemd": { key: S, instance: S },
+  "site config slice": { key: S },
+  "site config build": { key: S },
+  "site config polkit": { key: S },
+  "site config host": { key: S },
+  "site config bundle": { key: S, out: S },
   "site config docker-compose": { key: S },
   "site config runtime": { key: S },
-  "site static sync": { key: S, release: L, path: S },
-  "site static list": { key: S },
-  "site actions-key rotate": { key: S, path: S },
-  "site drain": { key: S, instance: S },
-  "site undrain": { key: S, instance: S },
 
-  "init": { path: S, "package-manager": S, "api-base-url": S, install: B },
-  "reconcile": { path: S, "package-manager": S, install: B },
-  "update": { path: S, "package-manager": S, as: S },
 
-  "module list": { site: S },
-  "module add": { site: S, package: S, spec: S, path: S },
-  "module del": { site: S, package: S, force: B, path: S },
-  "module sync": { site: S, path: S },
-  "module check": { site: S, package: S, path: S },
-  "module media sync": { site: S, path: S },
-  "module media list": { site: S, path: S },
-  "module media bind": { site: S, path: S, package: S, key: S, asset: S, folder: S, reset: B },
 
   "addon list": {},
   "addon check": {},
@@ -174,6 +173,9 @@ export const PHIS_COMMAND_FLAGS: Record<string, FlagSpec> = {
   "addon remove": { addon: S },
   "addon purge": { addon: S },
   "addon forget": { addon: S },
+  "addon requests list": { site: S, all: B },
+  "addon requests answer": { id: S, text: S },
+  "addon requests decline": { id: S, text: S },
   "addon site": { addon: S, site: S, enable: B, disable: B, "without-module": B },
   "addon config": { addon: S, site: S, name: S, value: S, clear: B },
   "grant show": { site: S, user: S },
@@ -227,6 +229,10 @@ export const PHIS_COMMAND_FLAGS: Record<string, FlagSpec> = {
   "cdn rotate-secret": { site: S, format: S, "secret-file": S, write: B },
   "api nginx": { site: S, host: S, upstream: S, core: S, tls: B, write: B, format: S },
   "api tls": { site: S, host: S, upstream: S, core: S, email: S },
+  "transport nginx": { host: S, allow: L, tls: B, write: B },
+  "transport apache": { host: S, allow: L, tls: B, write: B },
+  "transport caddy": { host: S, allow: L, tls: B, write: B },
+  "transport tls": { host: S, allow: L, email: S },
 
   "payment profile list": { site: S },
   "payment profile add": { site: S, file: S },
@@ -235,6 +241,8 @@ export const PHIS_COMMAND_FLAGS: Record<string, FlagSpec> = {
   "payment profile probe": { site: S, key: S, currency: S },
   "payment profile enable": { site: S, key: S, currency: S },
   "payment profile retire": { site: S, key: S },
+  "payment settlements retry": { site: S, payment: S },
+  "payment refund settle": { site: S, payment: S, refund: S, by: S, apply: B, "accept-difference": B },
 
   "product list": { site: S, supplier: S, publisher: S, state: S, unreleased: B },
   "product show": { site: S, product: S },
@@ -430,6 +438,14 @@ export function parsePhisArgv(argv: readonly string[]): ParsedArgv & { command: 
     }
     const kind = spec ? spec[token.name] : GLOBAL_FLAGS[token.name];
     if (!kind) {
+      // Gone with 0.18: a command line or script that still numbers instances is told where the number is now.
+      if (spec && token.name === "instances" && command?.startsWith("site config ")) {
+        const count = token.inline ?? argv[index + 1] ?? "<n>";
+        throw new Error(
+          `${label} does not take --instances: the number of a Site's instances is a setting. Run `
+            + `phis site config set instances --key <site key> --count ${count}, then this command without --instances.`,
+        );
+      }
       if (spec) {
         throw new Error(`${label} does not take ${token.raw}. See phis --help.`);
       }

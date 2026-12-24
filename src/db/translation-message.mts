@@ -115,3 +115,35 @@ export async function ensurePhiSiteMessageId(
 
   return insertedRows[0].id;
 }
+
+/**
+ * `ensurePhiGlobalMessageId` for many at once, for `import --add`: inserts the messages a store was just read
+ * not to hold, in one statement. The caller reads them back and compares the text, which is the collision check.
+ */
+export async function ensurePhiGlobalMessageIds(
+  database: TranslationQueryClient,
+  messages: ReadonlyArray<{ msg: string; ctx: string }>,
+) {
+  if (messages.length === 0) return;
+  await database.query(
+    `INSERT INTO phis.tr_msg (msg, msg_hash, ctx)
+     SELECT x.msg, decode(x.hash, 'hex'), x.ctx FROM unnest($1::text[], $2::text[], $3::text[]) AS x(msg, hash, ctx)
+     ON CONFLICT (msg_hash, ctx) DO NOTHING`,
+    [messages.map((entry) => entry.msg), messages.map((entry) => computePhiMessageHash(entry.msg)), messages.map((entry) => entry.ctx)],
+  );
+}
+
+/** As `ensurePhiGlobalMessageIds`, for a Site's store. */
+export async function ensurePhiSiteMessageIds(
+  database: TranslationQueryClient,
+  siteId: number,
+  messages: ReadonlyArray<{ msg: string; ctx: string }>,
+) {
+  if (messages.length === 0) return;
+  await database.query(
+    `INSERT INTO phis.tr_site_msg (site_id, msg, msg_hash, ctx)
+     SELECT $4, x.msg, decode(x.hash, 'hex'), x.ctx FROM unnest($1::text[], $2::text[], $3::text[]) AS x(msg, hash, ctx)
+     ON CONFLICT (site_id, msg_hash, ctx) DO NOTHING`,
+    [messages.map((entry) => entry.msg), messages.map((entry) => computePhiMessageHash(entry.msg)), messages.map((entry) => entry.ctx), siteId],
+  );
+}

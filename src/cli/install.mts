@@ -20,6 +20,7 @@ import {
   detectPhiProxyKind,
   isPhiProxyInstalled,
   readPhiServerProxyRecord,
+  readPhiStageListen,
   readPhiStagePorts,
   renderPhiServerProxyConfig,
   requiredApacheModules,
@@ -332,15 +333,16 @@ async function proxyStep(configRoot: string, flags: FlagMap, prompter: Prompter)
   domain = assertPhiProxyDomain(domain);
   const kind: PhiProxyKind | null = detectPhiProxyKind(flag(flags, "proxy"));
   const ports = readPhiStagePorts(configRoot);
+  const { host } = readPhiStageListen(configRoot);
   if (!kind || !isPhiProxyInstalled(kind)) {
     skip(process.platform === "win32"
       ? "Caddy is not installed (winget install CaddyServer.Caddy); the file it would need:"
       : "none of Apache, nginx and Caddy is installed; the file it would need:");
-    console.log(renderPhiServerProxyConfig({ domain, tls: false, ports, kind: kind ?? (process.platform === "win32" ? "caddy" : "nginx") }));
+    console.log(renderPhiServerProxyConfig({ domain, tls: false, ports, host, kind: kind ?? (process.platform === "win32" ? "caddy" : "nginx") }));
     return null;
   }
   const tls = shouldPhiInstallKeepTls(readPhiServerProxyRecord(configRoot), { kind, domain });
-  const result = applyAndRecordPhiServerProxyConfig(configRoot, { kind, domain, tls, ports });
+  const result = applyAndRecordPhiServerProxyConfig(configRoot, { kind, domain, tls, ports, host });
   for (const done of result.steps) console.log(`   ${done.command}`);
   console.log(`   wrote ${result.path}${tls ? " over HTTPS, as phis proxy tls left it" : ""}${kind === "apache" ? ` (modules: ${requiredApacheModules(tls).join(" ")})` : ""}`);
   if (!tls) {
@@ -398,6 +400,8 @@ async function siteStep(flags: FlagMap, prompter: Prompter, operations: PhiInsta
     ["support-email", flag(flags, "site-support-email") ?? await prompter.ask("Site support email")],
   ]);
   await operations.createSite(siteFlags);
+  console.log("   its files, builds and releases are phis-site's (npm package @phis/site-cli) on the Site's host; "
+    + "see INSTALL.md, step 6");
 
   const adminEmail = flag(flags, "site-admin-email")
     ?? (prompter.interactive ? (await prompter.ask("Site administrator email (empty to skip)", "")) || null : null);

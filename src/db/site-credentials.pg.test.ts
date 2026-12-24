@@ -102,7 +102,7 @@ describe("Site transport keys", () => {
 
   it("registers a key made elsewhere by its SHA-256 alone, for its own Site, once", async () => {
     const pool = await requirePhiTestDatabase();
-    // As the Site's host makes it: phis site credential generate, or openssl and sha256sum.
+    // As the Site's host makes it: phis-site credential generate, or openssl and sha256sum.
     const secret = generatePhisSiteCredentialSecret();
     const sha256 = hashPhisSiteCredentialSecret(secret).toString("hex");
     const credential = await addPhisSiteCredentialHashWithDb(pool, { siteId: alpha.id, sha256: sha256.toUpperCase(), label: "made on the host" });

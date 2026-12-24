@@ -178,7 +178,7 @@ describe("The Theme is a reference source of its own", () => {
   it("is reconciled against the Theme Scope's own pointers where the guard reads", async () => {
     const references = await read("src/db/site-cms-references.ts");
     expect(references).toMatch(/LEFT JOIN phis\.site_theme_scopes theme_scope/u);
-    expect(references).toMatch(/ref\.source_kind = 5 AND ref\.source_revision_id IN \(\s*theme_scope\.published_revision_id, theme_scope\.working_draft_revision_id\)/u);
+    expect(references).toMatch(/ref\.source_kind = 5 AND ref\.source_revision_id IN \(\s*theme_scope\.published_revision_id, theme_scope\.working_draft_revision_id,\s*theme_scope\.submitted_revision_id\)/u);
     // The guard names the source it found, so a blocked deletion says the Theme is what holds it.
     expect(await read("src/lib/media-delete-guard.ts")).toMatch(/"theme"/u);
   });
@@ -191,7 +191,7 @@ describe("The Theme is a reference source of its own", () => {
 describe("An Area's references come from its structure", () => {
   it("is reconciled by both readers of the index against the two structure pointers", async () => {
     const references = await read("src/db/site-cms-references.ts");
-    const clause = /ref\.source_kind = 4 AND ref\.source_revision_id IN \(\s*area_scope\.published_revision_id, area_scope\.working_draft_revision_id\)/gu;
+    const clause = /ref\.source_kind = 4 AND ref\.source_revision_id IN \(\s*area_scope\.published_revision_id, area_scope\.working_draft_revision_id,\s*area_scope\.submitted_revision_id\)/gu;
     expect(references.match(clause) ?? []).toHaveLength(2);
     expect(references).not.toMatch(/working_module_draft_revision_id|published_modules_revision_id/u);
   });

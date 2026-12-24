@@ -75,6 +75,13 @@ export const PHI_ACCESS_CONTENT_EDITING = {
   allowedRoleFlags: PhiBaseRole.Maintainer | PhiBaseRole.Author | PhiBaseRole.Publisher,
 } as const satisfies PhiViewerAccessPolicy;
 
+/** Who may send back or withdraw a submitted Page, shell, Navigation or Theme: its writers and releasers. */
+export const PHI_ACCESS_SUBMISSION_WITHDRAWAL = {
+  access: "roles",
+  providerId: PHI_CORE_ROLE_PROVIDER_ID,
+  allowedRoleFlags: PhiBaseRole.Maintainer | PhiBaseRole.Builder | PhiBaseRole.Publisher,
+} as const satisfies PhiViewerAccessPolicy;
+
 export const PHI_ACCESS_PUBLISHING = {
   access: "roles",
   providerId: PHI_CORE_ROLE_PROVIDER_ID,

@@ -30,6 +30,7 @@ import { getPool } from "@/lib/db";
 import { logRuntimeEvent } from "@/lib/log";
 import { serializeMediaSpace } from "@/lib/media-response";
 import { checkPhisStorageProviderReadiness } from "@/lib/media-storage-readiness";
+import { guardPhiTransportKey } from "@/lib/api-v1-guard";
 
 /**
  * The capacity override of one Media Space, and the Storage Profile a Group or User Space writes to.
@@ -83,6 +84,8 @@ export async function PATCH(
   request: NextRequest,
   context: { params: Promise<{ address: string }> },
 ) {
+  const unkeyed = await guardPhiTransportKey(request);
+  if (unkeyed) return unkeyed;
   const { address } = await context.params;
   const requested = parseRequestedMediaSpace(address);
   if (requested == null || requested === "user") {

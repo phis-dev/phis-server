@@ -12,6 +12,8 @@ import { PhisTaxEngine, type PhisTaxProviderFailure } from "../taxes/engine.ts";
 import { PhisTaxError } from "../taxes/validation.ts";
 import type { PhisTaxProfile } from "../taxes/types.ts";
 import { PhisPaymentTaxRefusal, type PhisPaymentTaxRecorder } from "./records.ts";
+import { readPhisPaymentRecordTaskState } from "../../db/payment-records.mts";
+import { withPoolTransaction } from "../db-transaction.ts";
 import { PhisPaymentError, requirePhisPaymentMinor, requirePhisPaymentReference } from "./validation.ts";
 import type { PhisPaymentScope, PhisStoredPaymentOperation } from "./types.ts";
 
@@ -132,7 +134,7 @@ async function linkPaymentTax(db: PoolClient, siteId: number, paymentId: string,
 }
 
 /** The refund learns its reversal and carries its tax as its additions; the payment's version moves with it. */
-async function linkRefundTax(db: PoolClient, siteId: number, paymentId: string, refundId: string, transaction: PhisTaxTransaction) {
+async function linkRefundTax(db: PoolClient, siteId: number, paymentId: string, refundId: string, transaction: Pick<PhisTaxTransaction, "id" | "additions">) {
   const payment = await readPhisPayment(db, siteId, paymentId, null, true);
   const refund = payment ? (await listPhisPaymentRefunds(db, paymentId)).find(entry => entry.record.id === refundId) : undefined;
   if (!payment || !refund || refund.record.taxTransactionId === transaction.id) return;
@@ -172,9 +174,32 @@ export function phisPaymentTaxRecorder(options: {
       if (payment.record.taxTransactionId === null) return "wait";
       const refund = (await listPhisPaymentRefunds(options.pool, payment.record.id)).find(entry => entry.record.id === task.refundId);
       if (!refund || refund.record.status !== "succeeded") throw new PhisPaymentTaxRefusal("invalid_state", "The refund did not succeed.");
-      const operation = refund.operationId ? (await listPhisPaymentOperations(options.pool, payment.record.id)).find(entry => entry.record.id === refund.operationId) : undefined;
+      // A refund that makes a failed one good records no second reversal: it carries the first one's. That one may
+      // have made another good itself and failed before it carried anything, so the chain is followed down.
+      const all = refund.record.replacesId === null ? [] : await listPhisPaymentRefunds(options.pool, payment.record.id);
+      let stating = refund;
+      while (stating.record.replacesId !== null) {
+        const replaced = all.find(entry => entry.record.id === stating.record.replacesId);
+        if (!replaced) break;
+        if (replaced.record.taxTransactionId) {
+          // Where a refund that makes the same one good has a reversal of its own (settled by hand), the replaced
+          // one's is the surplus: each of the others records its own, so exactly that one is corrected by hand.
+          if (all.some(entry => entry.record.replacesId === replaced.record.id && entry.record.taxTransactionId !== null
+            && entry.record.taxTransactionId !== replaced.record.taxTransactionId)) break;
+          const reversal = { id: replaced.record.taxTransactionId, additions: replaced.record.additions ?? [] };
+          await withPoolTransaction(options.pool, db => linkRefundTax(db, payment.siteId, payment.record.id, refund.record.id, reversal));
+          return "done";
+        }
+        // Where its reversal is still being worked on, its task says first what becomes of it.
+        if (await readPhisPaymentRecordTaskState(options.pool, payment.record.id, replaced.record.id, "tax") === "pending") return "wait";
+        stating = replaced;
+      }
+      // Replaced refunds that were never reversed leave the first one's stated lines to this one.
+      const operation = stating.operationId ? (await listPhisPaymentOperations(options.pool, payment.record.id)).find(entry => entry.record.id === stating.operationId) : undefined;
       // A refund made outside Core names no lines: its money is reversed in proportion, as an absent `tax` is.
-      const lines = ((operation?.request as { tax?: PhisPaymentRefundTax } | undefined)?.tax ?? null);
+      // Lines stated for another amount (settled by hand) say nothing about this one.
+      const lines = stating.record.amount.minor === refund.record.amount.minor
+        ? (operation?.request as { tax?: PhisPaymentRefundTax } | undefined)?.tax ?? null : null;
       await engine.reversePayment({ saleId: payment.record.taxTransactionId, payment: { ...link, refundId: refund.record.id }, refundMinor: refund.record.amount.minor,
         lines: lines === null ? null : lines === "all" ? "all" : [...lines], linked: (db, transaction) => linkRefundTax(db, payment.siteId, payment.record.id, refund.record.id, transaction) });
       return "done";

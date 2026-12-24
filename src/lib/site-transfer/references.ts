@@ -1,3 +1,7 @@
+import type {
+  PhisSiteTransferContentValue,
+  PhisSiteTransferParts,
+} from "@phis/contracts/site-transfer";
 import { createPhiDraftCmsInstanceId, readPhiCmsInstanceIdDescriptor, type PhiCmsInstanceDomain } from "@phis/contracts/cms";
 import { createPhiPageReference, readPhiPageReference } from "@phis/contracts/references";
 
@@ -88,6 +92,35 @@ function visit(node: unknown, visitor: Visitor, parentKey: string | null): unkno
     next[key] = visit(entry, visitor, key);
   }
   return next;
+}
+
+/**
+ * The parts' values a reference can stand in, translations excepted: their texts are the store's. And the
+ * Asset ids the content entries show, which are values and not fields the walk recognises by name.
+ */
+export function collectPhisTransferPartReferences(parts: PhisSiteTransferParts): PhisTransferFoundReferences {
+  const found: PhisTransferFoundReferences = { assetIds: new Set<number>(), pageScopeIds: new Set<number>() };
+  for (const carrier of [
+    parts.theme?.themes,
+    parts.modules?.areas,
+    parts.structure?.areas,
+    parts.structure?.contents,
+    parts.pages?.pages.map((page) => ({ tree: page.tree, content: page.content })),
+    parts.pages?.contents,
+    parts.navigation?.menus,
+  ]) {
+    if (carrier !== undefined) collectPhisTransferReferences(carrier, found);
+  }
+  const contents: PhisSiteTransferContentValue[] = [
+    ...Object.values(parts.structure?.areas ?? {}).flatMap((area) => Object.values(area.content)),
+    ...(parts.structure?.contents ?? []),
+    ...(parts.pages?.pages ?? []).flatMap((page) => Object.values(page.content)),
+    ...(parts.pages?.contents ?? []),
+  ];
+  for (const entry of contents) {
+    if (entry.storage === "asset" && entry.value !== null) found.assetIds.add(entry.value as number);
+  }
+  return found;
 }
 
 /** Every Asset id and Site Page scope id a value carries. */

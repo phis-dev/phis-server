@@ -9,6 +9,8 @@ import {
   PHI_MAX_PAGE_SIZE,
   readPhiClientIp,
   requireJsonObjectBody,
+  readPhiBoundedBody,
+  readPhiBoundedJson,
 } from "./request";
 
 /**
@@ -168,5 +170,50 @@ describe("a list's page", () => {
   it("caps what a caller asks for", () => {
     const params = new URLSearchParams({ page: "3", pageSize: "5000" });
     expect(parsePhiPagination(params)).toEqual({ page: 3, pageSize: PHI_MAX_PAGE_SIZE });
+  });
+});
+
+describe("bounded bodies", () => {
+  /** A body sent without a length, and how much of it was asked for. */
+  function streamed(chunks: number, size: number) {
+    let pulled = 0;
+    const stream = new ReadableStream<Uint8Array>({
+      pull(controller) {
+        if (pulled === chunks) return controller.close();
+        pulled += 1;
+        controller.enqueue(new Uint8Array(size).fill(0x20));
+      },
+    });
+    const request = new Request("https://core.test/x", { method: "POST", body: stream, duplex: "half" } as RequestInit);
+    return { request, pulled: () => pulled };
+  }
+
+  it("stops reading at the limit where no length was declared", async () => {
+    const body = streamed(1_000, 1_024);
+    expect(await readPhiBoundedBody(body.request, 4_096)).toBeNull();
+    expect(body.pulled()).toBeLessThan(10);
+  });
+
+  it("reads a request without a stream, an empty one and a used one", async () => {
+    const bare = new Request("https://core.test/x", { method: "POST" });
+    expect(await readPhiBoundedJson(bare, 7)).toEqual({ tooLarge: false, value: null });
+    const textOnly = { headers: new Headers(), text: async () => '{"a":1}' } as unknown as Request;
+    expect(await readPhiBoundedJson(textOnly, 7)).toEqual({ tooLarge: false, value: { a: 1 } });
+    expect(await readPhiBoundedJson(textOnly, 6)).toEqual({ tooLarge: true });
+    const used = new Request("https://core.test/x", { method: "POST", body: '{"a":1}' });
+    await used.text();
+    expect(await readPhiBoundedJson(used, 7)).toEqual({ tooLarge: false, value: null });
+  });
+
+  it("says too large, no JSON, or the value", async () => {
+    const post = (body: string) => new Request("https://core.test/x", { method: "POST", body });
+    expect(await readPhiBoundedJson(post('{"a":1}'), 7)).toEqual({ tooLarge: false, value: { a: 1 } });
+    expect(await readPhiBoundedJson(post('{"a":12}'), 7)).toEqual({ tooLarge: true });
+    expect(await readPhiBoundedJson(post("{"), 7)).toEqual({ tooLarge: false, value: null });
+  });
+
+  it("refuses an object body past the limit with 413", async () => {
+    const answer = await requireJsonObjectBody(new Request("https://core.test/x", { method: "POST", body: '{"a":1}' }), "no", 3);
+    expect(answer.ok ? 200 : answer.response.status).toBe(413);
   });
 });

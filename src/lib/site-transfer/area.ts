@@ -1,6 +1,7 @@
 import "server-only";
 
 import { PhiCmsAreaRevisionFlags } from "@phis/contracts/cms";
+import type { PhisAreaRevertResult } from "@phis/contracts/site-transfer";
 
 import { publishSiteAreaModulesRevision, publishSiteAreaRevision } from "@/db/site-pages";
 import { restoreSiteRevision } from "@/db/site-revisions";
@@ -11,7 +12,7 @@ import { getPool } from "@/lib/db";
 import { hasPhiFlag } from "@/lib/helpers/flags";
 import { isPhiRecord } from "@/lib/helpers/record";
 import { logRuntimeEvent } from "@/lib/log";
-import type { PhisSiteImportActor } from "@/lib/site-transfer/apply";
+import type { PhisSiteActor } from "@/lib/site-members";
 import { PhisOperatorConflictError, PhisOperatorRequestError } from "@/lib/site-transfer/operator-route";
 
 type PhisOperatorSite = { id: number; key: string };
@@ -31,7 +32,7 @@ export type PhisThemeUseResult = { site: string; key: string; revisionId: number
  * A Module's Theme preset is not a stored Theme: the Builder instantiates it from the Module's package,
  * which the Server does not load. A Theme comes to a Site through the Builder or `phis site import`.
  */
-export async function selectPhisSiteTheme(site: PhisOperatorSite, key: string, actor: PhisSiteImportActor): Promise<PhisThemeUseResult> {
+export async function selectPhisSiteTheme(site: PhisOperatorSite, key: string, actor: PhisSiteActor): Promise<PhisThemeUseResult> {
   const scope = await getSiteThemeScope(site.id, { key });
   if (!scope || scope.publishedRevisionId == null) {
     throw new PhisOperatorRequestError(`The Site has no published Theme "${key}".`);
@@ -53,17 +54,6 @@ export async function selectPhisSiteTheme(site: PhisOperatorSite, key: string, a
   return { site: site.key, key: result.theme.key, revisionId: result.revisionId };
 }
 
-export type PhisAreaRevertResult = {
-  site: string;
-  area: string;
-  /** `structure` or `modules`: which half of the Area the revision belongs to. */
-  part: "structure" | "modules";
-  restoredFromRevisionId: number;
-  /** The Working Draft the old revision was restored into; published when `published` is true. */
-  revisionId: number;
-  published: boolean;
-};
-
 /**
  * Takes an Area back to one of its earlier revisions: restored as its Working Draft through the
  * Builder's restore (`restoreSiteRevision`), and published when asked. Whether the revision is a structure
@@ -75,7 +65,7 @@ export async function revertPhisSiteArea(
   area: string,
   revisionId: number,
   publish: boolean,
-  actor: PhisSiteImportActor,
+  actor: PhisSiteActor,
 ): Promise<PhisAreaRevertResult> {
   if (!isPhisCmsAreaKey(area)) throw new PhisOperatorRequestError(`"${area}" is not an Area.`);
   const areaMask = resolvePhisCmsAreaMask(area);
@@ -100,11 +90,12 @@ export async function revertPhisSiteArea(
       "publish or discard it in the Builder first.",
     );
   }
+  const createdByUserId = actor.kind === "member" ? actor.userId : null;
   let restored;
   try {
     restored = await restoreSiteRevision(site.id, modules
-      ? { kind: "modules", areaMask, revisionId, createdByUserId: null }
-      : { kind: "area", areaMask, sourcePreset: sourcePreset!, revisionId, createdByUserId: null });
+      ? { kind: "modules", areaMask, revisionId, createdByUserId }
+      : { kind: "area", areaMask, sourcePreset: sourcePreset!, revisionId, createdByUserId });
   } catch (error) {
     throw new PhisOperatorConflictError(error instanceof Error ? error.message : String(error));
   }
@@ -113,6 +104,7 @@ export async function revertPhisSiteArea(
     siteKey: site.key,
     area,
     actorRole: actor.kind,
+    ...(actor.kind === "member" ? { userId: actor.userId } : {}),
     targetType: modules ? "cms-area-modules" : "cms-area",
     targetId: area,
     meta: { restoredFromRevisionId: revisionId, revisionId: restored.revisionId, published: publish },
@@ -121,7 +113,12 @@ export async function revertPhisSiteArea(
     if (modules) {
       await publishSiteAreaModulesRevision(site.id, { areaMask, revisionId: restored.revisionId });
     } else {
-      await publishSiteAreaRevision(site.id, { areaMask, sourcePreset: sourcePreset!, revisionId: restored.revisionId });
+      await publishSiteAreaRevision(site.id, {
+        areaMask,
+        sourcePreset: sourcePreset!,
+        revisionId: restored.revisionId,
+        texts: { mode: "none" },
+      });
     }
   }
   logReverted();
@@ -132,5 +129,6 @@ export async function revertPhisSiteArea(
     restoredFromRevisionId: revisionId,
     revisionId: restored.revisionId,
     published: publish,
+    sourcePreset: modules ? null : sourcePreset,
   };
 }

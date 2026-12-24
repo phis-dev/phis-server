@@ -9,11 +9,14 @@ import { PhisMediaSpaceKind, type PhisMediaSpaceKindValue } from "@/lib/constant
 import { PhiGroupMembershipFlags } from "@/lib/constants/site-groups";
 import { getSiteGroupById, readEffectiveGroupMembershipFlags } from "@/db/site-groups";
 import type { RequestedMediaSpace } from "@/lib/guards/site-media-api";
-import { getPool, withTransaction } from "@/lib/db";
+import { getPool, withTransaction, withTransactionOn } from "@/lib/db";
 import {
   liveMediaSpaceReservedBytesSql,
+  readSiteMediaRoomWithDb,
+  readSiteMediaUsageWithDb,
   releaseMediaSpaceReservationWithDb,
   reserveMediaSpaceQuotaWithDb,
+  type PhisMediaReservation,
 } from "@/db/media-space-quota.mts";
 import { hasPhiFlag } from "@/lib/helpers/flags";
 import type { PhisMediaStorageProbe } from "@phis/contracts/addon";
@@ -408,9 +411,28 @@ export async function isEffectiveMediaGroupMember(siteId: number, groupId: numbe
 export async function reserveMediaSpaceQuota(
   input: { spaceId: number; bytes: number },
   /** A caller's open transaction, for a write that books the bytes in the same one (Module media import). */
-  db?: Pick<PoolClient, "query">,
-) {
-  return reserveMediaSpaceQuotaWithDb(db ?? getPool(), input);
+  client?: PoolClient,
+): Promise<PhisMediaReservation> {
+  return withTransactionOn(client, (transaction) => reserveMediaSpaceQuotaWithDb(transaction, input));
+}
+
+/**
+ * Whether `bytes` are more than the operator's limit on the Site leaves (`phis site set
+ * --media-quota-bytes`). Unlocked: an early refusal before a body is written; the reservation decides.
+ */
+export async function isSiteMediaFullFor(siteId: number, bytes: number) {
+  const room = await readSiteMediaRoomFor(siteId);
+  return room !== null && bytes > room;
+}
+
+/** What the operator's limit on the Site leaves; null where it has none. */
+export async function readSiteMediaRoomFor(siteId: number) {
+  return readSiteMediaRoomWithDb(getPool(), siteId);
+}
+
+/** The operator's limit on the Site and what counts against it, per kind of Space. */
+export async function readSiteMediaUsage(siteId: number) {
+  return readSiteMediaUsageWithDb(getPool(), siteId);
 }
 
 export async function releaseMediaSpaceReservation(input: { spaceId: number; bytes: number }) {

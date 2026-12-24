@@ -191,7 +191,7 @@ describe("Site Page addresses against PostgreSQL", () => {
       // Written past the rule on purpose: data that predates it, which a publish must still not promote.
       await createPhiTestPageScope(site, "/pgtest-publish-to/child");
 
-      const error = await refusal(publishSitePageRevision(site.id, {
+      const error = await refusal(publishSitePageRevision(site.id, { texts: { mode: "none" },
         areaMask: 1,
         address: { kind: "path", path: "/pgtest-publish-from" },
         revisionId: created.revisionId,

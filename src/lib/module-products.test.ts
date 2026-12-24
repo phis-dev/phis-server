@@ -11,7 +11,7 @@ import {
 import { buildModuleProductCommandInput } from "./module-products-apply";
 
 /*
- * What a Site package may propose under `phis.products`, read as the CLI and `phis module check` read it
+ * What a Site package may propose under `phis.products`, read as `phis-site module check` reads it
  * (`@phis/contracts/products`), and what `@phis/products`' `product.add` is handed for it.
  */
 

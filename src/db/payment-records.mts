@@ -44,6 +44,28 @@ export async function enqueuePhisPaymentRecordTasks(db: Db, payment: Pick<PhisSt
 }
 
 /**
+ * Asks again for what a fact's task collected, because something moved after it was done (a dispute, a refund
+ * that came back): pending from now, with its 14 days counted anew, and taken from a run that holds it. Nothing
+ * where no such task was written (the method reports no settlements).
+ */
+export async function reopenPhisPaymentRecordTask(db: Db, paymentId: string, refundId: string | null, kind: PhisPaymentRecordKind) {
+  await db.query(`UPDATE phis.payment_record_tasks SET state = 'pending', attempts = 0, next_attempt_at = NOW(), created_at = NOW(),
+      last_error = NULL, lease_token = NULL, lease_until = NULL, updated_at = NOW()
+    WHERE payment_id = $1::uuid AND refund_id IS NOT DISTINCT FROM $2::uuid AND kind = $3`, [phisUuidParam(paymentId), refundId, kind]);
+}
+
+/**
+ * Whether the movements a dispute in this state has made are not all recorded: an open or lost one without a
+ * withdrawal (an inquiry has none until it becomes a chargeback), a won one whose withdrawal has not returned.
+ */
+export async function lacksPhisPaymentDisputeSettlements(db: Db, paymentId: string, state: "open" | "won" | "lost"): Promise<boolean> {
+  const { rows } = await db.query<{ withdrawn: boolean | null; returned: boolean | null }>(`SELECT bool_or(kind = 'dispute') AS withdrawn,
+      bool_or(kind = 'dispute-returned') AS returned FROM phis.payment_settlements WHERE payment_id = $1::uuid`, [phisUuidParam(paymentId)]);
+  const { withdrawn, returned } = rows[0]!;
+  return state === "won" ? !!withdrawn && !returned : !withdrawn;
+}
+
+/**
  * The tasks whose next attempt has come, each taken under a lease so that a second run leaves them alone;
  * `SKIP LOCKED` keeps two Instances from waiting on each other.
  */
@@ -71,6 +93,13 @@ export async function readPhisPaymentRecordTaskState(db: Db, paymentId: string, 
   const { rows } = await db.query<{ state: "pending" | "done" | "failed" }>(`SELECT state FROM phis.payment_record_tasks
     WHERE payment_id = $1::uuid AND refund_id IS NOT DISTINCT FROM $2::uuid AND kind = $3`, [phisUuidParam(paymentId), refundId, kind]);
   return rows[0]?.state ?? null;
+}
+
+/** Whether a run holds the task of a fact now. */
+export async function isPhisPaymentRecordTaskRunning(db: Db, paymentId: string, refundId: string, kind: PhisPaymentRecordKind) {
+  const { rowCount } = await db.query("SELECT 1 FROM phis.payment_record_tasks WHERE payment_id = $1::uuid AND refund_id = $2::uuid AND kind = $3 AND lease_until > NOW()",
+    [paymentId, refundId, kind]);
+  return (rowCount ?? 0) > 0;
 }
 
 export type PhisPaymentRecordTaskRow = {
@@ -116,19 +145,22 @@ export async function finishPhisPaymentRecordTask(db: Db, task: Pick<PhisPayment
 
 /**
  * Starts a task that was given up again from its first retry (`phis billing documents retry`, `phis tax
- * recordings retry`): every failed one of the payment's of this kind, or only the refund's (`null`: the capture's)
- * where `refundId` is given. `fact_at` stays: a retried tax is posted when the fact happened.
+ * recordings retry`, `phis payment settlements retry`): every failed one of the payment's of this kind, or only
+ * the refund's (`null`: the capture's) where `refundId` is given; `paymentId` `null` is every payment of the Site.
+ * `fact_at` stays: a retried tax is posted when the fact happened.
  */
-export async function retryPhisPaymentRecordTasks(db: Db, siteId: number, paymentId: string, kind: PhisPaymentRecordKind, refundId?: string | null): Promise<number> {
+export async function retryPhisPaymentRecordTasks(db: Db, siteId: number, paymentId: string | null, kind: PhisPaymentRecordKind, refundId?: string | null): Promise<number> {
   const { rowCount } = await db.query(`UPDATE phis.payment_record_tasks SET state = 'pending', attempts = 0, next_attempt_at = NOW(), created_at = NOW(),
       last_error = NULL, updated_at = NOW()
-    WHERE site_id = $1 AND payment_id = $2::uuid AND kind = $3 AND state = 'failed' AND ($4::boolean IS FALSE OR refund_id IS NOT DISTINCT FROM $5::uuid)`,
-  [siteId, phisUuidParam(paymentId), kind, refundId !== undefined, refundId ?? null]);
+    WHERE site_id = $1 AND ($6::boolean IS FALSE OR payment_id = $2::uuid) AND kind = $3 AND state = 'failed'
+      AND ($4::boolean IS FALSE OR refund_id IS NOT DISTINCT FROM $5::uuid)`,
+  // A payment id that is not one names no row: that every payment is meant is said apart from it.
+  [siteId, phisUuidParam(paymentId), kind, refundId !== undefined, refundId ?? null, paymentId !== null]);
   return rowCount ?? 0;
 }
 
 type SettlementRow = {
-  id: string; payment_id: string; refund_id: string | null; provider_reference: string;
+  id: string; payment_id: string; kind: PhisPaymentSettlement["kind"]; refund_id: string | null; provider_reference: string;
   gross_currency: string; gross_minor: string; settled_currency: string; settled_minor: string; fee_minor: string;
   withheld_tax_minor: string | null; net_minor: string; exchange_rate: string | null; available_at: Date | null; booked_at: Date; recorded_at: Date;
 };
@@ -136,7 +168,7 @@ type SettlementRow = {
 function settlementFromRow(row: SettlementRow): PhisPaymentSettlement {
   const settled = (minor: string) => ({ currency: row.settled_currency, minor });
   return {
-    id: row.id, paymentId: row.payment_id, refundId: row.refund_id, reference: row.provider_reference,
+    id: row.id, paymentId: row.payment_id, kind: row.kind, refundId: row.refund_id, reference: row.provider_reference,
     gross: { currency: row.gross_currency, minor: row.gross_minor }, settled: settled(row.settled_minor), fee: settled(row.fee_minor),
     withheldTax: row.withheld_tax_minor === null ? null : settled(row.withheld_tax_minor), net: settled(row.net_minor),
     // NUMERIC answers trailing zeros; the Provider's string had none it needed.
@@ -147,7 +179,7 @@ function settlementFromRow(row: SettlementRow): PhisPaymentSettlement {
 
 /** Oldest first, as booked. */
 export async function listPhisPaymentSettlements(db: Db, siteId: number, paymentId: string): Promise<PhisPaymentSettlement[]> {
-  const { rows } = await db.query<SettlementRow>(`SELECT id::text, payment_id::text, refund_id::text, provider_reference, gross_currency,
+  const { rows } = await db.query<SettlementRow>(`SELECT id::text, payment_id::text, kind, refund_id::text, provider_reference, gross_currency,
       gross_minor::text, settled_currency, settled_minor::text, fee_minor::text, withheld_tax_minor::text, net_minor::text, exchange_rate::text,
       available_at, booked_at, recorded_at
     FROM phis.payment_settlements WHERE site_id = $1 AND payment_id = $2::uuid ORDER BY booked_at, recorded_at, id LIMIT 500`, [siteId, phisUuidParam(paymentId)]);
@@ -165,12 +197,12 @@ export async function insertPhisPaymentSettlements(db: Db, input: {
   let inserted = 0;
   for (const record of input.records) {
     const { rowCount } = await db.query(`INSERT INTO phis.payment_settlements (id, site_id, profile_key, payment_id, refund_id, provider_reference,
-        gross_currency, gross_minor, settled_currency, settled_minor, fee_minor, withheld_tax_minor, net_minor, exchange_rate, available_at, booked_at)
-      VALUES ($1, $2, $3, $4, $5, $6, $7, $8::bigint, $9, $10::bigint, $11::bigint, $12::bigint, $13::bigint, $14::numeric, $15, $16)
+        gross_currency, gross_minor, settled_currency, settled_minor, fee_minor, withheld_tax_minor, net_minor, exchange_rate, available_at, booked_at, kind)
+      VALUES ($1, $2, $3, $4, $5, $6, $7, $8::bigint, $9, $10::bigint, $11::bigint, $12::bigint, $13::bigint, $14::numeric, $15, $16, $17)
       ON CONFLICT (site_id, profile_key, provider_reference) DO NOTHING`,
     [randomUUID(), input.siteId, input.profileKey, input.paymentId, record.refundId, record.reference,
       record.gross.currency, record.gross.minor, record.settled.currency, record.settled.minor, record.fee.minor, record.withheldTax?.minor ?? null,
-      record.net.minor, record.exchangeRate, record.availableAt, record.bookedAt]);
+      record.net.minor, record.exchangeRate, record.availableAt, record.bookedAt, record.kind]);
     inserted += rowCount ?? 0;
   }
   return inserted;

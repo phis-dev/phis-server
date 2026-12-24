@@ -27,7 +27,7 @@ export type PhiCaddySiteInput = {
   /**
    * A Site's static pool on this host (`_next/static` in it): `/_next/static/` is then served from disk,
    * cached for good, with `file_server { precompressed br gzip }` sending the `.br` or `.gz` copy
-   * `phis update` wrote beside each file (Caddy sets `Vary` itself). The rest goes to the instances.
+   * `phis-site update` wrote beside each file (Caddy sets `Vary` itself). The rest goes to the instances.
    */
   staticRoot?: string | null;
   /** The `Cache-Control` for the files under `staticRoot`. */
@@ -43,6 +43,10 @@ export type PhiCaddySiteInput = {
    * loses no request while another one answers.
    */
   tryDuration?: string | null;
+  /** Request headers removed before the upstream sees them (`proxy-cleared-headers.ts`). */
+  clearedHeaders?: readonly string[];
+  /** Request headers written over whatever arrived, name and value. */
+  setHeaders?: readonly (readonly [string, string])[];
   /** A path answered only to this host (403 to everyone else), with the comment that says why. */
   localOnly?: { path: string; note: readonly string[] } | null;
 };
@@ -79,6 +83,8 @@ export function renderCaddySiteBlock(input: PhiCaddySiteInput) {
     ...(input.tryDuration ? [`\tlb_try_duration ${input.tryDuration}`] : []),
     ...(input.healthUri ? [`\thealth_uri ${input.healthUri}`, "\thealth_interval 5s", "\thealth_status 2xx"] : []),
     ...(input.compress ? ["\theader_up -Accept-Encoding"] : []),
+    ...(input.clearedHeaders ?? []).map((header) => `\theader_up -${header}`),
+    ...(input.setHeaders ?? []).map(([header, value]) => `\theader_up ${header} ${value}`),
     "\ttransport http {",
     ...(input.compress ? ["\t\tcompression off"] : []),
     "\t\t# Idle connections closed below Node's keep-alive timeout of 5 s, so a POST never goes down one",
@@ -89,7 +95,7 @@ export function renderCaddySiteBlock(input: PhiCaddySiteInput) {
   ];
   if (input.staticRoot) {
     lines.push(
-      "\t# Next's build files, from the static pool with the compressed copies `phis update` wrote beside",
+      "\t# Next's build files, from the static pool with the compressed copies `phis-site update` wrote beside",
       "\t# them: the files of the last releases side by side, so the instances below may run different ones.",
       "\thandle_path /_next/static/* {",
       `\t\troot * ${input.staticRoot}`,

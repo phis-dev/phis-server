@@ -17,6 +17,11 @@ export async function resetPhiSecondFactor(
        DELETE FROM phis.user_auth_factors
        WHERE user_id = $1 AND ($2::smallint IS NULL OR site_id = $2::smallint)
        RETURNING 1
+     ), tokens AS (
+       -- Issued for a factor that is gone now.
+       UPDATE phis.user_site_tokens
+       SET revoked_at = NOW()
+       WHERE user_id = $1 AND ($2::smallint IS NULL OR site_id = $2::smallint) AND revoked_at IS NULL
      ), ended AS (
        UPDATE phis.user_sessions
        SET revoked_at = NOW()

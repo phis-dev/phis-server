@@ -4,6 +4,7 @@ import type { PoolClient } from "pg";
 
 import { PhisMediaSpaceKind } from "@/lib/constants/media-space-kinds";
 import { getPool } from "@/lib/db";
+import { SITE_CONTENT_FLAG_WITHDRAWN } from "@/db/site-content";
 
 /*
  * The reads behind `phis site export|import` (src/lib/site-transfer): one statement per kind of scope,
@@ -186,41 +187,103 @@ export async function readSiteTransferOriginSourceWithDb(db: DbQueryable, siteId
 
 /**
  * The value of each bound Widget's content: the source text for text, HTML and Markdown, the Asset id for
- * an asset. The published version where there is one, else the current one, marked as not published.
+ * an asset, `null` for one that shows no image. The published version where there is one, else the current one, marked as not published -- and as
+ * withdrawn where a Publisher took it off the live Site.
  */
 export async function readSiteTransferContentWithDb(
   db: DbQueryable,
   siteId: number,
   bindings: ReadonlyArray<{ instanceId: string; storage: "text" | "html" | "markdown" | "asset" }>,
 ) {
-  const values = new Map<string, { value: string | number; published: boolean }>();
+  const values = new Map<string, { value: string | number | null; published: boolean; withdrawn: boolean }>();
   if (bindings.length === 0) return values;
   const storageById = new Map(bindings.map((binding) => [binding.instanceId, binding.storage]));
   const { rows } = await db.query<{
     instance_id: string;
     published: boolean;
+    withdrawn: boolean;
     asset_id: number | null;
     field_name: string | null;
     msg: string | null;
   }>(
-    `SELECT c.instance_id, c.published_version_id IS NOT NULL AS published, v.asset_id, xt.field_name, msg.msg
+    `SELECT c.instance_id, c.published_version_id IS NOT NULL AS published,
+            c.published_version_id IS NULL AND (c.flags & $3::int) <> 0 AS withdrawn, v.asset_id, xt.field_name, msg.msg
      FROM phis.site_content c
      JOIN phis.site_content_versions v ON v.id = COALESCE(c.published_version_id, c.current_version_id)
      LEFT JOIN phis.site_content_version_text xt ON xt.version_id = v.id
      LEFT JOIN phis.tr_site_msg msg ON msg.id = xt.msg_id
      WHERE c.site_id = $1
        AND c.instance_id = ANY($2::varchar[])`,
-    [siteId, [...storageById.keys()]],
+    [siteId, [...storageById.keys()], SITE_CONTENT_FLAG_WITHDRAWN],
   );
   for (const row of rows) {
     const storage = storageById.get(row.instance_id);
     if (storage === "asset") {
-      if (row.asset_id != null) values.set(row.instance_id, { value: row.asset_id, published: row.published });
+      values.set(row.instance_id, { value: row.asset_id, published: row.published, withdrawn: row.withdrawn });
     } else if (storage && row.field_name === storage && row.msg != null) {
-      values.set(row.instance_id, { value: row.msg, published: row.published });
+      values.set(row.instance_id, { value: row.msg, published: row.published, withdrawn: row.withdrawn });
     }
   }
   return values;
+}
+
+export type SiteTransferPlacedContentRow = {
+  instanceId: string;
+  /** `site_content.type`, which says how the value is stored. */
+  type: number;
+  meta: unknown;
+  published: boolean;
+  withdrawn: boolean;
+  assetId: number | null;
+  /** The text fields of the version by name; empty for an asset. */
+  texts: Record<string, string>;
+};
+
+/**
+ * The content of the Site's Widgets with its value and where it is shown, in one statement: of these
+ * instances, or (`null`) every one filed under a Module's Page or an Area. The version is the published
+ * one where there is one, else the current one, as for the content of a tree.
+ */
+export async function readSiteTransferPlacedContentWithDb(
+  db: DbQueryable,
+  siteId: number,
+  types: readonly number[],
+  instanceIds: readonly string[] | null,
+) {
+  if (instanceIds != null && instanceIds.length === 0) return [] as SiteTransferPlacedContentRow[];
+  const { rows } = await db.query<{
+    instance_id: string;
+    type: number;
+    meta: unknown;
+    published: boolean;
+    withdrawn: boolean;
+    asset_id: number | null;
+    texts: Record<string, string> | null;
+  }>(
+    `SELECT c.instance_id, c.type, c.meta, c.published_version_id IS NOT NULL AS published,
+            c.published_version_id IS NULL AND (c.flags & $2::int) <> 0 AS withdrawn, v.asset_id,
+            (SELECT jsonb_object_agg(xt.field_name, msg.msg)
+             FROM phis.site_content_version_text xt
+             JOIN phis.tr_site_msg msg ON msg.id = xt.msg_id
+             WHERE xt.version_id = v.id) AS texts
+     FROM phis.site_content c
+     JOIN phis.site_content_versions v ON v.id = COALESCE(c.published_version_id, c.current_version_id)
+     WHERE c.site_id = $1
+       AND c.instance_id IS NOT NULL
+       AND c.type = ANY($3::smallint[])
+       AND (c.instance_id = ANY($4::varchar[])
+         OR ($4::varchar[] IS NULL AND (c.meta->'place'->>'scope' = 'area' OR c.meta->'place'->>'ownerModuleId' IS NOT NULL)))`,
+    [siteId, SITE_CONTENT_FLAG_WITHDRAWN, types, instanceIds],
+  );
+  return rows.map((row): SiteTransferPlacedContentRow => ({
+    instanceId: row.instance_id,
+    type: row.type,
+    meta: row.meta,
+    published: row.published,
+    withdrawn: row.withdrawn,
+    assetId: row.asset_id,
+    texts: row.texts ?? {},
+  }));
 }
 
 /** The source text of Site messages, by id: a Page's title and description. */

@@ -28,10 +28,15 @@ describe("the phis command line", () => {
   it("refuses a flag the command does not read", () => {
     expect(() => parsePhisArgv(["site", "add", "--key", "acme", "--hostnmae", "x"]))
       .toThrow(/phis site add does not take --hostnmae/);
-    // `reconcile` never writes the Site's runtime config, so it has no use for Core's address.
-    expect(() => parsePhisArgv(["reconcile", "acme", "--api-base-url", "http://127.0.0.1:5301"]))
+    // `page list` reads the database itself, so it has no use for Core's address.
+    expect(() => parsePhisArgv(["page", "list", "--site", "acme", "--api-base-url", "http://127.0.0.1:5301"]))
       .toThrow(/does not take --api-base-url/);
     expect(() => parsePhisArgv(["site", "list", "-x"])).toThrow(/Unknown flag: -x/);
+  });
+
+  it("says where the number of instances is now, for --instances", () => {
+    expect(() => parsePhisArgv(["site", "config", "nginx", "--key", "shop", "--instances", "3"]))
+      .toThrow(/phis site config set instances --key <site key> --count 3/);
   });
 
   it("refuses a flag given twice rather than keeping one of the two", () => {
@@ -64,14 +69,20 @@ describe("the phis command line", () => {
   });
 
   it("keeps a word after a switch as a positional, and refuses a value on a switch", () => {
-    const parsed = parsePhisArgv(["init", "--install", "acme", "--api-base-url", "http://127.0.0.1:5301"]);
-    expect(parsed.positionals).toEqual(["init", "acme"]);
-    expect(parsed.flags.get("install")).toBe(true);
+    const parsed = parsePhisArgv(["cdn", "check", "--adopt", "acme", "--site", "s"]);
+    expect(parsed.positionals).toEqual(["cdn", "check", "acme"]);
+    expect(parsed.flags.get("adopt")).toBe(true);
     expect(() => parsePhisArgv(["schema", "drop", "--force=yes"])).toThrow(/switch and takes no value/);
   });
 
   it("refuses a value flag with nothing after it", () => {
     expect(() => parsePhisArgv(["site", "list", "--key"])).toThrow(/--key needs a value/);
+  });
+
+  it("knows no command of a Site's host: those are phis-site's", () => {
+    for (const line of [["init", "acme"], ["update", "acme"], ["module", "list"], ["site", "check"], ["site", "drain"]]) {
+      expect(parsePhisArgv(line).command).toBeNull();
+    }
   });
 
   it("accepts the global flags before the command", () => {

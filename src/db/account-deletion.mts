@@ -341,7 +341,7 @@ export async function deletePhisAccount(pool: Pool, input: {
         [userId],
       );
       await client.query(
-        `DELETE FROM phis.site_team_invitations
+        `DELETE FROM phis.site_group_invitations
           WHERE accepted_user_id = $1 OR email_normalized IN (SELECT email_normalized FROM phis.user_emails WHERE user_id = $1)`,
         [userId],
       );

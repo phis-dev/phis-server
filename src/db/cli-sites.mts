@@ -5,8 +5,10 @@ import type { Pool, PoolClient } from "pg";
 import { PHIS_BILLING_CUSTOMER_NUMBER_SERIES_KEY } from "@phis/contracts/billing";
 
 import { withPoolTransaction } from "../lib/db-transaction.ts";
+import { readPhiSiteName } from "../lib/helpers/site-name.ts";
 import { resolvePhiSupportedLocaleCode } from "../lib/locale.ts";
 import { insertPhisBillingSeries } from "./billing.mts";
+import { setSiteMediaLimitWithDb } from "./media-space-quota.mts";
 import { SITE_FLAG_ACTIVE } from "../lib/site-flags.ts";
 
 export type PhiCliSiteRecord = {
@@ -93,6 +95,7 @@ export type PhiSiteInsertInput = {
  * times. The caller normalizes and validates its input and owns the transaction; this owns the row.
  */
 export async function insertPhiSite(db: Pick<PoolClient, "query">, input: PhiSiteInsertInput) {
+  const name = readPhiSiteName(input.name);
   const { rows } = await db.query<SiteRow>(
     `INSERT INTO phis.sites (
        key,
@@ -115,14 +118,14 @@ export async function insertPhiSite(db: Pick<PoolClient, "query">, input: PhiSit
                available_locales, time_zone, users_access_log_days, mail_from, contact_recipient`,
     [
       input.key,
-      input.name,
+      name,
       input.hostname,
       input.defaultLocale,
       input.availableLocales,
       SITE_FLAG_ACTIVE,
       input.publicBaseUrl,
       `no-reply@${input.mailHost}`,
-      input.name,
+      name,
       input.supportEmail,
       randomBytes(32).toString("hex"),
       input.timeZone ?? "UTC",
@@ -143,8 +146,13 @@ export async function insertPhiSite(db: Pick<PoolClient, "query">, input: PhiSit
   return mapSiteRow(created);
 }
 
-export async function createPhiCliSite(pool: Pool, input: PhiSiteInsertInput) {
-  return withPoolTransaction(pool, (client) => insertPhiSite(client, input));
+/** `mediaQuotaBytes` is the operator's limit on the Site's media library (`phis site add --media-quota-bytes`). */
+export async function createPhiCliSite(pool: Pool, input: PhiSiteInsertInput & { mediaQuotaBytes?: number | null }) {
+  return withPoolTransaction(pool, async (client) => {
+    const site = await insertPhiSite(client, input);
+    if (input.mediaQuotaBytes != null) await setSiteMediaLimitWithDb(client, site.id, input.mediaQuotaBytes);
+    return site;
+  });
 }
 
 /**
@@ -279,6 +287,8 @@ export async function updatePhiCliSite(pool: Pool, input: {
   mailFromName: string;
   contactRecipient: string;
 }) {
+  // A name that is given is the sender's name too; one that is not stays as stored.
+  const name = input.name === undefined ? null : readPhiSiteName(input.name);
   const { rows } = await pool.query<SiteRow>(
     `UPDATE phis.sites
      SET name = COALESCE($2, name),
@@ -296,12 +306,12 @@ export async function updatePhiCliSite(pool: Pool, input: {
                available_locales, time_zone, users_access_log_days, mail_from, contact_recipient`,
     [
       input.siteKey,
-      input.name ?? null,
+      name,
       input.hostname ?? null,
       input.publicBaseUrl ?? null,
       input.supportEmail ?? null,
       input.mailFrom,
-      input.mailFromName,
+      name ?? input.mailFromName,
       input.contactRecipient,
       input.timeZone ?? null,
       input.usersAccessLogDays ?? null,

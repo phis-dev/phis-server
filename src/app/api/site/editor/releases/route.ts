@@ -5,10 +5,11 @@ import { requireSiteReviewApiContext } from "@/lib/guards/site-admin-api";
 
 export const dynamic = "force-dynamic";
 
-/*
- * What waits for a Publisher (CONTENT.md, Submission): submitted Widget content, submitted entries, and the
- * Working Drafts of Pages and Areas. Readable by everybody who reads drafts -- an Author sees what they
- * submitted waiting -- and acted on through the publish endpoints, which are the Publisher's.
+/**
+ * What waits for a Publisher (CONTENT.md, Submission): submitted Pages, Areas, Navigations and Themes with
+ * the texts of each, submitted Widget content outside them, and submitted entries. Readable by everybody
+ * who reads drafts -- an Author sees what they submitted waiting -- and acted on through the publish
+ * endpoints, which are the Publisher's.
  */
 export async function GET(request: NextRequest) {
   const { context, error } = await requireSiteReviewApiContext(request);

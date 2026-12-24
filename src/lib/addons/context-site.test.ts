@@ -51,7 +51,7 @@ vi.mock("@/lib/addons/levels-capability", () => ({
   decidePhisAreaAdmission: () => ({ admitted: true }),
   phisOwnLadderOf: () => undefined,
 }));
-vi.mock("@/lib/api-v1-guard", () => ({ guardApiV1: async () => null }));
+vi.mock("@/lib/api-v1-guard", () => ({ guardApiV1: async () => null, guardPhiTransportRequest: async () => null, guardPhiTransportKey: async () => null, guardPhiTransportHook: async () => null, isPhiSiteOwnServerCall: async () => false }));
 vi.mock("@/lib/rate-limit", () => ({ checkRateLimit: async () => null, getClientIp: () => "127.0.0.1" }));
 vi.mock("@/lib/site-context", () => ({ resolveSiteFromHeaders: async () => state.site }));
 

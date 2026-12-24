@@ -4,7 +4,6 @@
   },
   "sites": {
     "sourcePathRoot": "/srv/phis/sites",
-    "instancePathRoot": "/srv/phis/instances",
     "basePort": 52000
   },
   "forms": {

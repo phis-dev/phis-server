@@ -430,10 +430,11 @@ export async function POST(request: NextRequest) {
     });
   }
 
-  if (!await reserveMediaSpaceQuota({ spaceId: space.id, bytes: size })) {
+  const reservation = await reserveMediaSpaceQuota({ spaceId: space.id, bytes: size });
+  if (reservation !== "reserved") {
     return refuseUpload(request, actor, {
-      reason: "media_quota_exceeded",
-      message: "Media Space quota exceeded.",
+      reason: reservation === "site-full" ? "site_media_quota_exceeded" : "media_quota_exceeded",
+      message: reservation === "site-full" ? "The site's media storage is full." : "Media Space quota exceeded.",
       status: 413,
       meta: { spaceId: space.id, spaceKind: space.kind, requestedBytes: size },
     });

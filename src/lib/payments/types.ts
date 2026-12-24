@@ -1,6 +1,6 @@
 import type {
   PhisPayment, PhisPaymentFeatures, PhisPaymentOperation, PhisPaymentProfileDraft, PhisPaymentProfileFeatures, PhisPaymentProviderBinding,
-  PhisPaymentProviderCommand, PhisPaymentRefund, PhisPaymentStoredMethod, PhisPaymentSubscription, PhisPaymentSubscriptionChange,
+  PhisPaymentProviderCommand, PhisPaymentRefund, PhisPaymentStoredMethod, PhisPaymentSubscription, PhisPaymentSubscriptionChange, PhisPaymentDisputeState
 } from "@phis/contracts/payments";
 import type { PhisEntitlementSubject } from "@phis/contracts/entitlements";
 
@@ -38,6 +38,11 @@ export type PhisStoredPayment = {
    * claimed after it has observed the Provider. Null when no notification waits.
    */
   notifiedGeneration: number | null;
+  /**
+   * The payment's disputes in one word as last observed; `null`: none ever reported. Core's own, beside the
+   * record: it tells a first `won`, and `lost` -> `won`, apart, which the record's flags cannot.
+   */
+  dispute: PhisPaymentDisputeState | null;
   /** Whose documents this payment's are (`billing:v1`) and their list line; Core's own, never in the record. */
   documentSubject: PhisEntitlementSubject | null;
   documentLabel: string | null;
@@ -50,7 +55,14 @@ export type PhisStoredPaymentOperation = {
   record: PhisPaymentOperation;
   command: PhisStoredPaymentCommand;
   request: Record<string, unknown>;
+  /** When Core reserved the command (`payment_operations.first_possible_submission_at`): `recover`'s `submittedAt`. */
+  submittedAt: string;
+  /** The key its consumer asked for it with. */
+  idempotencyKey: string;
 };
+
+/** An operation as it is made; the database dates it. */
+export type PhisNewPaymentOperation = Omit<PhisStoredPaymentOperation, "submittedAt" | "idempotencyKey">;
 
 export type PhisStoredPaymentRefund = {
   record: PhisPaymentRefund;
@@ -105,6 +117,18 @@ export type PhisPaymentScope = {
   siteKey: string;
   consumerAddonId: string;
 };
+
+/** What Core tells Accounting about payments (`src/lib/payments/notice.ts`), after the fact was committed. */
+export type PhisPaymentAccountingNotice =
+  /** Subscriptions Core cannot charge at all appeared, or are gone: counted anew. */
+  | { kind: "subscription-charges" }
+  /** A payment's dispute moved from `previous`: `won` also where the Provider no longer reports an open one. */
+  | { kind: "dispute"; paymentId: string; reference: string; state: PhisPaymentDisputeState; previous: PhisPaymentDisputeState | null }
+  /**
+   * A refund made at the Provider while failed refunds' tax reversals stood, which Core could not match to one
+   * of them: `refund` is the new one, `failed` the ones it may have made good. Amounts are written out.
+   */
+  | { kind: "refund-unmatched"; paymentId: string; reference: string; refund: { id: string; amount: string }; failed: { id: string; amount: string }[] };
 
 export type PhisPaymentReceipt = {
   profileKey: string;

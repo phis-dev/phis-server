@@ -72,7 +72,9 @@ import { POST as verify } from "./verify/route";
 const request = () =>
   new NextRequest("https://server.test/api", { method: "POST", body: JSON.stringify({ code: "000000" }) });
 
-const session = (authState: number, id = "session") => ({ id, userId: 42, siteId: 7, authState });
+// A sign-in of a moment ago that never was complete: it enrolls without proof.
+const session = (authState: number, id = "session") =>
+  ({ id, userId: 42, siteId: 7, authState, assuranceLevel: 0, createdAt: new Date().toISOString() });
 
 beforeEach(() => {
   vi.clearAllMocks();

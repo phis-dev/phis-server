@@ -366,21 +366,22 @@ CREATE TABLE IF NOT EXISTS phis.site_team_ladder_duties (
   CONSTRAINT site_team_ladder_duties_min_level_check CHECK (min_team_level IN (1, 3, 7, 15))
 );
 
--- An invitation into a Team, by e-mail address (`PhiTeamInvitationInput`). The token is handed out once,
--- in the mail, and kept only as its SHA-256 (hex). The inviter is always answered "sent", whether or not
--- an account has the address (no enumeration: accounts are the installation's, not the Site's).
+-- An invitation into a group of any kind, by e-mail address (`PhiGroupInvitationInput`). The token is handed
+-- out once, in the mail, and kept only as its SHA-256 (hex). The inviter is always answered "sent", whether or
+-- not an account has the address (no enumeration: accounts are the installation's, not the Site's).
 --
--- `state`: 1 sent (waiting for the person), 2 joined (accepted and in the Team), 3 requested (an existing
--- account that is not Staff accepted; the Site's Maintainer or Admin decides -- `PhiTeamJoinRequest`),
--- 4 approved (that request granted), 5 declined (that request refused), 6 revoked (withdrawn before it was
--- accepted). Expiry is `expires_at`, not a state: an invitation past it is not accepted any more.
-CREATE TABLE IF NOT EXISTS phis.site_team_invitations (
+-- `state`: 1 sent (waiting for the person), 2 joined (accepted and in the group), 3 requested (Team only: an
+-- existing account that is not Staff accepted; the Site's Maintainer or Admin decides --
+-- `PhiTeamJoinRequest`), 4 approved (that request granted), 5 declined (that request refused), 6 revoked
+-- (withdrawn before it was accepted). Expiry is `expires_at`, not a state: an invitation past it is not
+-- accepted any more. Finished rows are deleted after 30 days (`group-invitations.prune`).
+CREATE TABLE IF NOT EXISTS phis.site_group_invitations (
   id SERIAL PRIMARY KEY,
   site_id SMALLINT NOT NULL,
   group_id INT NOT NULL,
   token_hash CHAR(64) NOT NULL,
   email_normalized VARCHAR(254) NOT NULL,
-  -- The Team level the person joins at: Member 1, Author 3 or Editor 7.
+  -- The group level the person joins at: Member 1, Author 3 or Editor 7.
   level SMALLINT NOT NULL,
   invited_by_user_id INT NULL REFERENCES phis.user_accounts(id) ON DELETE SET NULL,
   state SMALLINT NOT NULL DEFAULT 1,
@@ -392,22 +393,22 @@ CREATE TABLE IF NOT EXISTS phis.site_team_invitations (
   expires_at TIMESTAMPTZ NOT NULL,
   created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
   updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
-  CONSTRAINT site_team_invitations_token_hash_unique UNIQUE (token_hash),
-  CONSTRAINT site_team_invitations_group_fk
+  CONSTRAINT site_group_invitations_token_hash_unique UNIQUE (token_hash),
+  CONSTRAINT site_group_invitations_group_fk
     FOREIGN KEY (group_id, site_id)
     REFERENCES phis.site_groups (id, site_id)
     ON DELETE CASCADE,
-  CONSTRAINT site_team_invitations_token_hash_check CHECK (token_hash ~ '^[0-9a-f]{64}$'),
-  CONSTRAINT site_team_invitations_level_check CHECK (level IN (1, 3, 7)),
-  CONSTRAINT site_team_invitations_state_check CHECK (state BETWEEN 1 AND 6)
+  CONSTRAINT site_group_invitations_token_hash_check CHECK (token_hash ~ '^[0-9a-f]{64}$'),
+  CONSTRAINT site_group_invitations_level_check CHECK (level IN (1, 3, 7)),
+  CONSTRAINT site_group_invitations_state_check CHECK (state BETWEEN 1 AND 6)
 );
 
 -- The open requests of a Site, which its Maintainer and Admin decide.
-CREATE INDEX IF NOT EXISTS site_team_invitations_site_state_idx
-  ON phis.site_team_invitations (site_id, state, requested_at);
+CREATE INDEX IF NOT EXISTS site_group_invitations_site_state_idx
+  ON phis.site_group_invitations (site_id, state, requested_at);
 
-CREATE INDEX IF NOT EXISTS site_team_invitations_group_idx
-  ON phis.site_team_invitations (site_id, group_id, created_at);
+CREATE INDEX IF NOT EXISTS site_group_invitations_group_idx
+  ON phis.site_group_invitations (site_id, group_id, created_at);
 
 CREATE TABLE IF NOT EXISTS phis.directory_connections (
   id SERIAL PRIMARY KEY,
@@ -750,6 +751,17 @@ CREATE UNIQUE INDEX IF NOT EXISTS media_spaces_group_unique_idx
 CREATE UNIQUE INDEX IF NOT EXISTS media_spaces_addon_unique_idx
   ON phis.media_spaces (site_id, addon_id) WHERE kind = 4;
 
+-- The operator's limit on a Site's whole media library, over all its Spaces
+-- (`phis site set --media-quota-bytes`). No row: no limit. No route writes it.
+-- A reservation locks the row, so two uploads cannot both take the last room.
+CREATE TABLE IF NOT EXISTS phis.site_media_limits (
+  site_id SMALLINT PRIMARY KEY REFERENCES phis.sites(id) ON DELETE CASCADE,
+  quota_bytes BIGINT NOT NULL CHECK (quota_bytes >= 0),
+  updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+);
+
+CREATE INDEX IF NOT EXISTS media_spaces_site_idx ON phis.media_spaces (site_id);
+
 CREATE TABLE IF NOT EXISTS phis.media_folders (
   id SERIAL PRIMARY KEY,
   site_id SMALLINT NOT NULL REFERENCES phis.sites(id) ON DELETE CASCADE,
@@ -921,13 +933,13 @@ CREATE TABLE IF NOT EXISTS phis.site_module_products (
   CONSTRAINT site_module_products_product_key_check CHECK (product_key ~ '^[a-z][a-z0-9.-]*$')
 );
 
--- What the Site's packages propose, as the CLI last handed it to Core (`phis update`, `phis module products
+-- What the Site's packages propose, as `phis-site` last handed it to Core (`update`, `module products
 -- sync`): the package's whole list, replaced on every hand-over, so a proposal the package dropped goes.
 -- Core takes these when a Site Admin activates one of the package's Modules in the Builder (publishes an
 -- Area's Module selection holding it), as that admin; a row stays after its proposal was taken, which
 -- `site_module_products` records. `waiting_reason` and `waiting_detail` are what the last attempt there
 -- answered for a proposal it could not take (`supplier_unavailable`, `media_missing`, `supplier_refused`),
--- NULL before any attempt and after a hand-over that changed the proposal; `phis module check` says them.
+-- NULL before any attempt and after a hand-over that changed the proposal; `phis-site module check` says them.
 CREATE TABLE IF NOT EXISTS phis.site_module_product_proposals (
   site_id SMALLINT NOT NULL REFERENCES phis.sites(id) ON DELETE CASCADE,
   package_name VARCHAR(255) NOT NULL,
@@ -1327,6 +1339,60 @@ CREATE INDEX IF NOT EXISTS user_sessions_site_id_idx
 
 CREATE INDEX IF NOT EXISTS user_sessions_expires_at_idx
   ON phis.user_sessions (expires_at);
+
+-- A member's tokens (AUTHENTICATION.md, "Member tokens"): one Site, one person, scope bits
+-- (PhiMemberTokenScope), never more than the person may. secret_hash: SHA-256 over the whole token text, so
+-- no session cookie matches it. flags: 1 = issued by the operator.
+CREATE TABLE IF NOT EXISTS phis.user_site_tokens (
+  id UUID PRIMARY KEY,
+  user_id INT NOT NULL,
+  site_id SMALLINT NOT NULL,
+  secret_hash BYTEA NOT NULL,
+  label VARCHAR(128) NOT NULL,
+  scope_flags INT NOT NULL,
+  flags INT NOT NULL DEFAULT 0,
+  created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+  expires_at TIMESTAMPTZ NOT NULL,
+  last_used_at TIMESTAMPTZ NULL,
+  last_used_address INET NULL,
+  revoked_at TIMESTAMPTZ NULL,
+  CONSTRAINT user_site_tokens_membership_fk
+    FOREIGN KEY (user_id, site_id)
+    REFERENCES phis.user_site_memberships (user_id, site_id)
+    ON DELETE CASCADE,
+  CONSTRAINT user_site_tokens_secret_hash_check CHECK (octet_length(secret_hash) = 32),
+  CONSTRAINT user_site_tokens_scope_check CHECK (scope_flags > 0 AND (scope_flags & ~255) = 0),
+  CONSTRAINT user_site_tokens_flags_check CHECK (flags >= 0 AND (flags & ~1) = 0),
+  CONSTRAINT user_site_tokens_expiry_check CHECK (expires_at > created_at)
+);
+
+CREATE INDEX IF NOT EXISTS user_site_tokens_member_idx
+  ON phis.user_site_tokens (site_id, user_id);
+
+CREATE INDEX IF NOT EXISTS user_site_tokens_user_idx
+  ON phis.user_site_tokens (user_id);
+
+-- Add-ons a Site Admin asked the operator for. No reference to server_addons: it may not be installed yet.
+-- flags (PhisSiteAddonRequestFlag): 1 fulfilled, 2 declined, 4 withdrawn; none: open.
+CREATE TABLE IF NOT EXISTS phis.site_addon_requests (
+  id UUID PRIMARY KEY,
+  site_id SMALLINT NOT NULL REFERENCES phis.sites(id) ON DELETE CASCADE,
+  addon_id VARCHAR(255) NOT NULL,
+  requested_by INT NULL REFERENCES phis.user_accounts(id) ON DELETE SET NULL,
+  note VARCHAR(500) NOT NULL DEFAULT '',
+  answer VARCHAR(500) NULL,
+  flags INT NOT NULL DEFAULT 0,
+  created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+  closed_at TIMESTAMPTZ NULL,
+  CONSTRAINT site_addon_requests_flags_check CHECK (flags IN (0, 1, 2, 4)),
+  CONSTRAINT site_addon_requests_closed_check CHECK ((flags = 0) = (closed_at IS NULL))
+);
+
+CREATE UNIQUE INDEX IF NOT EXISTS site_addon_requests_open_unique
+  ON phis.site_addon_requests (site_id, addon_id) WHERE closed_at IS NULL;
+
+CREATE INDEX IF NOT EXISTS site_addon_requests_site_idx
+  ON phis.site_addon_requests (site_id, created_at);
 
 CREATE TABLE IF NOT EXISTS phis.user_password_reset_tokens (
   id SERIAL PRIMARY KEY,
@@ -2247,6 +2313,9 @@ CREATE TABLE IF NOT EXISTS phis.site_content (
   published_at TIMESTAMPTZ NULL,
   expires_at TIMESTAMPTZ NULL,
   sort_order INT NOT NULL DEFAULT 0,
+  -- Bit 1: a Widget's content taken off the live Site. A Page publish and a release leave it offline;
+  -- publishing the text itself clears the bit (CONTENT.md, Publishing with texts).
+  flags INT NOT NULL DEFAULT 0,
   meta JSONB NOT NULL DEFAULT '{}'::jsonb,
   -- Who the entry is attributed to (CONTENT.md, Curation). The creator until a Publisher names somebody
   -- else or nobody; a member of this Site, so leaving it clears the byline and keeps the entry.
@@ -2342,6 +2411,10 @@ CREATE TABLE IF NOT EXISTS phis.site_area_scopes (
   -- site_area_revisions flagged Modules; clearing the structure leaves both of these pointers standing.
   working_module_draft_revision_id INT NULL,
   published_modules_revision_id INT NULL,
+  -- The revision put forward for release, per half (CONTENT.md, Submission). A save after it writes a new
+  -- revision.
+  submitted_revision_id INT NULL,
+  submitted_module_revision_id INT NULL,
   created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
   updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
   CONSTRAINT site_area_scopes_site_area_unique UNIQUE (site_id, area_id)
@@ -2360,6 +2433,8 @@ CREATE TABLE IF NOT EXISTS phis.site_page_scopes (
   tombstoned_at TIMESTAMPTZ NULL,
   published_revision_id INT NULL,
   working_draft_revision_id INT NULL,
+  -- The revision put forward for release (CONTENT.md, Submission). A save after it writes a new revision.
+  submitted_revision_id INT NULL,
   created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
   updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
   CONSTRAINT site_page_scopes_identity_check CHECK (
@@ -2460,6 +2535,8 @@ CREATE TABLE IF NOT EXISTS phis.site_nav_scopes (
   flags INT NOT NULL DEFAULT 0,
   published_revision_id INT NULL,
   working_draft_revision_id INT NULL,
+  -- The revision put forward for release, as on a Page.
+  submitted_revision_id INT NULL,
   created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
   updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
   CONSTRAINT site_nav_scopes_site_key_unique UNIQUE (site_id, key)
@@ -2529,6 +2606,8 @@ CREATE TABLE IF NOT EXISTS phis.site_theme_scopes (
   flags INT NOT NULL DEFAULT 0,
   published_revision_id INT NULL,
   working_draft_revision_id INT NULL,
+  -- The revision put forward for release, as on a Page.
+  submitted_revision_id INT NULL,
   created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
   updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
   CONSTRAINT site_theme_scopes_site_key_unique UNIQUE (site_id, key)
@@ -3002,6 +3081,8 @@ CREATE TABLE IF NOT EXISTS phis.payments (
   -- A verified notification arrived while another call held the lease: the generation it met. Cleared by the
   -- reconciliation that claimed after it and asked the Provider; until then the maintenance run selects the payment.
   notified_generation INTEGER NULL,
+  -- The payment's disputes in one word as last observed (PAYMENTS.md, disputes); NULL: none ever reported.
+  dispute VARCHAR(4) NULL CONSTRAINT payments_dispute_check CHECK (dispute IN ('open','won','lost')),
   -- Whose documents this payment's are (`billing:v1`): the buyer's entitlement subject, and the list line of
   -- its documents; NULL for a guest's and for the payment's description. Core's own, never in `record`.
   document_subject VARCHAR(255) NULL,
@@ -3098,6 +3179,8 @@ CREATE TABLE IF NOT EXISTS phis.payment_refunds (
   remote_reference VARCHAR(255) NULL,
   binding JSONB NULL,
   record JSONB NOT NULL,
+  -- When Core first recorded the refund: what `listRefunds` orders by.
+  created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
   UNIQUE (payment_id, remote_reference),
   CHECK ((record->'amount'->>'minor') ~ '^[1-9][0-9]{0,15}$'),
   CHECK (record->>'status' IN ('pending','succeeded','failed','canceled'))
@@ -3163,6 +3246,12 @@ CREATE TABLE IF NOT EXISTS phis.payment_subscription_periods (
   period_index INT NOT NULL CHECK (period_index >= 0),
   -- How many charges the schedule has made for this period; what the dunning policy counts.
   attempts SMALLINT NOT NULL DEFAULT 0 CHECK (attempts >= 0),
+  -- Under `automatic`, what kept Core from charging at all (never the payer's side, which `attempts` counts):
+  -- on how many different days (UTC) since the last real attempt, the last such day, and how many charges
+  -- were not made for this period in all. `unavailable_attempts` above 0 says the grace was moved on once.
+  unavailable_days SMALLINT NOT NULL DEFAULT 0 CHECK (unavailable_days >= 0),
+  unavailable_on DATE NULL,
+  unavailable_attempts INTEGER NOT NULL DEFAULT 0 CHECK (unavailable_attempts >= 0),
   -- Under `payment-request`, the moments of the requested period already said, each once:
   -- 1 = requested, 2 = reminder, 4 = due, 8 = grace-ending. Under `invoice`, 1 and 4 mark the period opened
   -- and its invoice overdue; nothing is said for them.
@@ -3248,6 +3337,9 @@ CREATE TABLE IF NOT EXISTS phis.payment_settlements (
   site_id SMALLINT NOT NULL REFERENCES phis.sites(id) ON DELETE RESTRICT,
   profile_key VARCHAR(64) NOT NULL,
   payment_id UUID NOT NULL REFERENCES phis.payments(id) ON DELETE RESTRICT,
+  -- What the movement was; `refund_id` is set exactly for a refund and a refund coming back.
+  kind VARCHAR(20) NOT NULL CONSTRAINT payment_settlements_kind_check
+    CHECK (kind IN ('capture','refund','refund-returned','dispute','dispute-returned','adjustment')),
   refund_id UUID NULL REFERENCES phis.payment_refunds(id) ON DELETE RESTRICT,
   provider_reference VARCHAR(255) NOT NULL,
   gross_currency CHAR(3) NOT NULL,
@@ -3263,7 +3355,8 @@ CREATE TABLE IF NOT EXISTS phis.payment_settlements (
   recorded_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
   FOREIGN KEY (site_id, profile_key) REFERENCES phis.payment_profiles(site_id, key) ON DELETE RESTRICT,
   UNIQUE (site_id, profile_key, provider_reference),
-  CONSTRAINT payment_settlements_balanced_check CHECK (net_minor = settled_minor - fee_minor - COALESCE(withheld_tax_minor, 0))
+  CONSTRAINT payment_settlements_balanced_check CHECK (net_minor = settled_minor - fee_minor - COALESCE(withheld_tax_minor, 0)),
+  CONSTRAINT payment_settlements_refund_kind_check CHECK ((refund_id IS NOT NULL) = (kind IN ('refund','refund-returned')))
 );
 CREATE INDEX IF NOT EXISTS payment_settlements_payment_idx ON phis.payment_settlements (payment_id, booked_at);
 
@@ -3457,8 +3550,8 @@ CREATE INDEX IF NOT EXISTS tax_calculations_reuse_idx
   ON phis.tax_calculations (site_id, consumer_addon_id, profile_key, fingerprint, created_at DESC);
 CREATE INDEX IF NOT EXISTS tax_calculations_expiry_idx ON phis.tax_calculations (expires_at);
 
--- The ledger: every recorded sale and reversal (`PhisTaxTransaction` in `record`), whatever engine computed
--- it. `mode` `test` never reaches the report. Amounts are magnitudes; the kind says the direction. Kept ten
+-- The ledger: every recorded sale, reversal and reinstatement (`PhisTaxTransaction` in `record`), whatever engine
+-- computed it. `mode` `test` never reaches the report. Amounts are magnitudes; the kind says the direction. Kept ten
 -- years after the end of the year posted (`retain_until`, MWSTG art. 70, art. 369k VAT Directive). It names no
 -- account, so deleting a person's account leaves nothing to detach.
 CREATE TABLE IF NOT EXISTS phis.tax_transactions (
@@ -3467,7 +3560,8 @@ CREATE TABLE IF NOT EXISTS phis.tax_transactions (
   consumer_addon_id VARCHAR(255) NOT NULL REFERENCES phis.server_addons(addon_id) ON DELETE RESTRICT,
   profile_key VARCHAR(64) NOT NULL,
   provider_key VARCHAR(255) NOT NULL,
-  kind VARCHAR(8) NOT NULL CHECK (kind IN ('sale','reversal')),
+  -- A `reinstatement` takes one reversal back whole (`reverses_id`); it counts like a sale.
+  kind VARCHAR(16) NOT NULL CHECK (kind IN ('sale','reversal','reinstatement')),
   mode VARCHAR(4) NOT NULL CHECK (mode IN ('test','live')),
   reference VARCHAR(255) NOT NULL,
   calculation_id UUID NULL UNIQUE REFERENCES phis.tax_calculations(id) ON DELETE RESTRICT,
@@ -3491,13 +3585,16 @@ CREATE TABLE IF NOT EXISTS phis.tax_transactions (
   FOREIGN KEY (site_id, profile_key) REFERENCES phis.tax_profiles(site_id, key) ON DELETE RESTRICT,
   CHECK (record->>'id' = id::text),
   CONSTRAINT tax_transactions_subject_check CHECK ((kind = 'sale') = (calculation_id IS NOT NULL)
-    AND (kind = 'reversal') = (reverses_id IS NOT NULL) AND (kind = 'reversal') = (reversal_mode IS NOT NULL)),
+    AND (kind <> 'sale') = (reverses_id IS NOT NULL) AND (kind = 'reversal') = (reversal_mode IS NOT NULL)),
   CONSTRAINT tax_transactions_total_check CHECK (total_minor = base_minor + CASE basis WHEN 'net' THEN tax_minor ELSE 0 END),
   CONSTRAINT tax_transactions_refund_check CHECK (refund_id IS NULL OR (payment_id IS NOT NULL AND kind = 'reversal'))
 );
 CREATE INDEX IF NOT EXISTS tax_transactions_reference_idx ON phis.tax_transactions (site_id, consumer_addon_id, reference, created_at);
 CREATE INDEX IF NOT EXISTS tax_transactions_reverses_idx ON phis.tax_transactions (reverses_id) WHERE reverses_id IS NOT NULL;
 CREATE INDEX IF NOT EXISTS tax_transactions_posted_idx ON phis.tax_transactions (site_id, posted_at, id);
+-- A reversal is taken back once.
+CREATE UNIQUE INDEX IF NOT EXISTS tax_transactions_reinstated_once_idx
+  ON phis.tax_transactions (reverses_id) WHERE kind = 'reinstatement';
 
 -- A transaction's lines, what the report sums: per line its amount in the transaction's basis, tax, rate
 -- (times 1000), jurisdiction and taxability, and for the rates engine the row it took. A reversal's line
@@ -3517,7 +3614,7 @@ CREATE TABLE IF NOT EXISTS phis.tax_transaction_lines (
   UNIQUE (transaction_id, reference)
 );
 
--- Durable `record` and `reverse` operations (TAXES.md, idempotency): the request under the consumer's key, the
+-- Durable `record`, `reverse` and `reinstate` operations (TAXES.md, idempotency): the request under the consumer's key, the
 -- reserved transaction id, the command sent to a tax service with its one provider idempotency key, and the
 -- outcome. The rates engine records inside Core's own transaction, so its operations are never indeterminate.
 -- `command` of a reversal holds Core's split per line, which the next reversal counts while this one is open.
@@ -3526,7 +3623,7 @@ CREATE TABLE IF NOT EXISTS phis.tax_operations (
   site_id SMALLINT NOT NULL REFERENCES phis.sites(id) ON DELETE RESTRICT,
   consumer_addon_id VARCHAR(255) NOT NULL REFERENCES phis.server_addons(addon_id) ON DELETE RESTRICT,
   profile_key VARCHAR(64) NOT NULL,
-  action VARCHAR(8) NOT NULL CHECK (action IN ('record','reverse')),
+  action VARCHAR(16) NOT NULL CHECK (action IN ('record','reverse','reinstate')),
   idempotency_key VARCHAR(255) NOT NULL,
   request JSONB NOT NULL,
   transaction_id UUID NOT NULL UNIQUE,
@@ -3542,7 +3639,7 @@ CREATE TABLE IF NOT EXISTS phis.tax_operations (
   FOREIGN KEY (site_id, profile_key) REFERENCES phis.tax_profiles(site_id, key) ON DELETE RESTRICT,
   UNIQUE (site_id, consumer_addon_id, action, idempotency_key),
   CONSTRAINT tax_operations_subject_check CHECK ((action = 'record') = (calculation_id IS NOT NULL)
-    AND (action = 'reverse') = (reverses_id IS NOT NULL))
+    AND (action <> 'record') = (reverses_id IS NOT NULL))
 );
 -- One calculation records once: one operation that has not failed.
 CREATE UNIQUE INDEX IF NOT EXISTS tax_operations_record_once_idx
@@ -4186,7 +4283,7 @@ CREATE UNIQUE INDEX IF NOT EXISTS site_identity_keys_current_unique
 -- A Site's transport keys (T1): what a Site runtime proves itself with when it calls Core on its own
 -- behalf -- `x-phis-token` (or `Authorization: Bearer`) beside `x-phis-site-key`. Core keeps the SHA-256
 -- of the key, never the key; the key itself exists once, in the file `phis site credential issue`
--- (or `phis init`) wrote 0600 and the Site's systemd unit loads as a credential. A key is good for its own
+-- (or `phis-site credential generate`) wrote 0600 and the Site's systemd unit loads as a credential. A key is good for its own
 -- Site only. Several may be active at once, so a rotation overlaps; `flags` bit 1 is Revoked, after
 -- which the key is refused. `last_used_at` is written at most once an hour per key and instance, not per
 -- request. The operator's `api.internalToken` is not here and opens none of a Site's routes.
@@ -4207,6 +4304,40 @@ CREATE UNIQUE INDEX IF NOT EXISTS site_credentials_secret_hash_unique
 
 CREATE INDEX IF NOT EXISTS site_credentials_site_id_idx
   ON phis.site_credentials (site_id);
+
+-- What a Site's hosts hold of it: the releases each keeps, their Module packages and the instances that run
+-- them (`POST /api/v1/site/build-report`). A report replaces its host's rows. flags: 1 = a development server.
+-- The Site says this about itself: no right may ever hang on it (DB.md).
+CREATE TABLE IF NOT EXISTS phis.site_builds (
+  site_id SMALLINT NOT NULL REFERENCES phis.sites(id) ON DELETE CASCADE,
+  host_id VARCHAR(128) NOT NULL,
+  release_id VARCHAR(128) NOT NULL,
+  build_id VARCHAR(255) NOT NULL,
+  ui_version VARCHAR(64) NOT NULL,
+  site_cli_version VARCHAR(64) NOT NULL,
+  packages_json JSONB NOT NULL DEFAULT '[]'::jsonb,
+  instance_ids VARCHAR(16)[] NOT NULL DEFAULT ARRAY[]::VARCHAR(16)[],
+  flags INT NOT NULL DEFAULT 0,
+  built_at TIMESTAMPTZ NOT NULL,
+  reported_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+  CONSTRAINT site_builds_pk PRIMARY KEY (site_id, host_id, release_id),
+  CONSTRAINT site_builds_packages_check CHECK (jsonb_typeof(packages_json) = 'array'),
+  CONSTRAINT site_builds_flags_check CHECK (flags >= 0 AND (flags & ~1) = 0)
+);
+
+-- A Site's `.well-known` files: what it answers under `/.well-known/<name>` on every hostname it is served on.
+-- They prove control of the domain (app association, password autofill, domain verification). Written by
+-- `phis site well-known` and the Site's Maintainer or Admin, read by the Site with its own key. The name rules,
+-- the 128 KiB and the 20 files per Site are held by `src/db/site-well-known.mts`. Not part of a Site export.
+CREATE TABLE IF NOT EXISTS phis.site_well_known_files (
+  site_id SMALLINT NOT NULL REFERENCES phis.sites(id) ON DELETE CASCADE,
+  name VARCHAR(128) NOT NULL,
+  content_type VARCHAR(64) NOT NULL,
+  content BYTEA NOT NULL,
+  updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+  CONSTRAINT site_well_known_files_pk PRIMARY KEY (site_id, name),
+  CONSTRAINT site_well_known_files_content_check CHECK (octet_length(content) BETWEEN 1 AND 131072)
+);
 
 CREATE TABLE IF NOT EXISTS phis.server_instances (
   instance_id VARCHAR(255) PRIMARY KEY,

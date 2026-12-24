@@ -1,16 +1,28 @@
 import { isPhiRecord } from "../helpers/record.ts";
 import { normalizePhiTimeZone } from "../helpers/time-zone.ts";
+import { hasPhiControlCharacters } from "../helpers/control-characters.ts";
+import { PHI_SITE_NAME_CONTROL_CHARACTERS } from "../helpers/site-name.ts";
 import {
+  formatPhisSiteTransferContentScope,
+  formatPhisSiteTransferPageScope,
+  computePhisModulePackagesFingerprint,
   listPhisSiteTransferParts,
   sortPhisJsonKeys,
+  type PhisSiteImportAction,
+  type PhisSiteImportPlanReport,
+  type PhisSiteImportUnresolved,
+  type PhisSiteTransferAreaContent,
+  type PhisSiteTransferPageContent,
   type PhisSiteTransferAssetIdentity,
+  type PhisSiteTransferContentValue,
   type PhisSiteTransferFile,
-  type PhisSiteTransferPage,
+  type PhisSiteTransferModulePackages,
   type PhisSiteTransferPart,
   type PhisSiteTransferParts,
-} from "./format.ts";
+  type PhisSiteTransferScopeName,
+} from "@phis/contracts/site-transfer";
 import {
-  collectPhisTransferReferences,
+  collectPhisTransferPartReferences,
   collectPhisTreeDraftInstanceIds,
   readPhisDraftInstanceRevision,
   remapPhisTransferReferences,
@@ -45,8 +57,8 @@ export type PhisSiteImportTarget = {
   sourceLocale: string;
   /** Whether the file was read from this very Site (`origin`): a restore keeps the ids minted on it. */
   sameOrigin: boolean;
-  /** The packages the target is built with, as the operator states them. */
-  modulePackages: { fingerprint: string; packages: Array<{ name: string; spec: string }> };
+  /** The packages the releases the target runs are built with, as its hosts reported them; null where none has. */
+  modulePackages: PhisSiteTransferModulePackages | null;
   /** The locales the target offers now, and those the installation supports at all (`translation.supportedLocales`). */
   locales: { available: string[]; supported: string[] };
   /** The target's own published state for the parts being imported, in the file's shape. */
@@ -62,58 +74,12 @@ export type PhisSiteImportTarget = {
     presetKey: string | null;
     workingDraftRevisionId: number | null;
   }>;
-  /** Open Working Drafts per scope label (`area:<key>`, `modules:<key>`, `page:…`, `navigation:<key>`, `theme:<key>`). */
-  openDrafts: string[];
+  /** The scopes with an open Working Draft, by the names `--only` takes (`structure:<area>`, `pages:…`). */
+  openDrafts: PhisSiteTransferScopeName[];
   /** Per scope label, the Draft revision ids in the file's tree whose ids the import keeps (`sameOrigin`). */
   ownedDraftRevisions: Record<string, number[]>;
-};
-
-export type PhisSiteImportAction = "create" | "update" | "unchanged";
-
-/** The scope label of the switch of the live Theme (`theme.live`), planned only with `publish`. */
-export const PHIS_SITE_IMPORT_LIVE_THEME_SCOPE = "live-theme";
-
-export type PhisSiteImportUnresolved =
-  | {
-      kind: "asset";
-      sourceId: number;
-      identity: PhisSiteTransferAssetIdentity | null;
-      reason: "missing" | "ambiguous" | "personal" | "unknown";
-      candidates?: number[];
-    }
-  | {
-      kind: "page";
-      sourceId: number;
-      identity: { area: string; path: string } | null;
-      reason: "missing" | "unknown";
-    };
-
-/**
- * The plan as `--json` prints it and a future route answers it. Every field is always present; lists are
- * sorted. Stable from 0.15 on (CLI.md, "Site export and import").
- */
-export type PhisSiteImportPlanReport = {
-  site: string;
-  parts: PhisSiteTransferPart[];
-  dryRun: boolean;
-  publish: boolean;
-  force: boolean;
-  ignoreModuleFingerprint: boolean;
-  modulePackages: { file: string; target: string; matches: boolean };
-  missingModules: string[];
-  unresolved: PhisSiteImportUnresolved[];
-  /** Scopes whose tree the Builder's validation refuses, with its words; sorted by scope. */
-  invalid: Array<{ scope: string; error: string }>;
-  openDrafts: string[];
-  scopes: Array<{ part: PhisSiteTransferPart; scope: string; action: PhisSiteImportAction }>;
-  translations: {
-    messages: number;
-    newMessages: number;
-    newTranslations: number;
-    changedTranslations: number;
-  } | null;
-  blockers: string[];
-  ready: boolean;
+  /** What the target holds for the instances of the file's contents without a tree. */
+  heldContents: ReadonlyMap<string, PhisSiteTransferContentValue>;
 };
 
 export type PhisSiteImportPlan = {
@@ -129,11 +95,6 @@ export type PhisSiteImportPlan = {
   /** As in the target: per scope label, the Draft revisions named in the file whose ids the import keeps. */
   ownedDraftRevisions: Record<string, number[]>;
 };
-
-/** `pages` entries are addressed as `page:<area><path>` or `page:<area>@<module>#<preset>`. */
-export function formatPhisSiteTransferPageScope(page: Pick<PhisSiteTransferPage, "area" | "path" | "ownerModuleId" | "presetKey">) {
-  return page.path != null ? `page:${page.area}${page.path}` : `page:${page.area}@${page.ownerModuleId}#${page.presetKey}`;
-}
 
 /** The package a Module id, Widget type or preset owner belongs to: `@scope/name` or `name`. */
 function readModulePackage(id: string) {
@@ -172,6 +133,7 @@ function collectModuleIds(parts: PhisSiteTransferParts) {
     add(page.ownerModuleId);
     addTree(page.tree);
   }
+  (parts.pages?.contents ?? []).forEach((entry) => add(entry.ownerModuleId));
   return ids;
 }
 
@@ -227,9 +189,11 @@ export function planPhisSiteImport(
     );
   }
 
-  // Modules the trees run that no package of the target provides.
-  const available = new Set([CORE_MODULE_PACKAGE, ...target.modulePackages.packages.map((entry) => entry.name)]);
-  const missingModules = [...collectModuleIds(parts)]
+  // Modules the trees run that no package of the target provides. Unknown without a build report, which only
+  // `ignoreModuleFingerprint` lets an import past (the route refuses it otherwise).
+  const targetPackages = target.modulePackages;
+  const available = new Set([CORE_MODULE_PACKAGE, ...(targetPackages?.packages.map((entry) => entry.name) ?? [])]);
+  const missingModules = (targetPackages ? [...collectModuleIds(parts)] : [])
     .filter((id) => {
       const pkg = readModulePackage(id);
       return pkg != null && !available.has(pkg);
@@ -239,7 +203,8 @@ export function planPhisSiteImport(
     blockers.push(`The target is not built with the packages of ${missingModules.length} Module(s): ${missingModules.join(", ")}.`);
   }
 
-  const matches = file.modulePackages.fingerprint === target.modulePackages.fingerprint;
+  const targetFingerprint = targetPackages?.fingerprint ?? computePhisModulePackagesFingerprint([]);
+  const matches = targetPackages != null && file.modulePackages.fingerprint === targetFingerprint;
   if (!matches && !options.ignoreModuleFingerprint) {
     blockers.push(
       "The target is built from a different Module package set than the source; the Server cannot check " +
@@ -254,6 +219,7 @@ export function planPhisSiteImport(
     const incoming = parts.settings;
     if (!normalizePhiTimeZone(incoming.timeZone)) blockers.push(`settings: "${incoming.timeZone}" is not a time zone.`);
     if (!incoming.name.trim()) blockers.push("settings: the Site's name is empty.");
+    else if (hasPhiControlCharacters(incoming.name.trim())) blockers.push(`settings: ${PHI_SITE_NAME_CONTROL_CHARACTERS}`);
     if (!incoming.supportEmail.trim()) blockers.push("settings: the support address is empty.");
     const locales = [...new Set([incoming.defaultLocale, ...incoming.availableLocales])];
     const unsupported = locales.filter((locale) => !supported.has(locale)).sort();
@@ -278,23 +244,7 @@ export function planPhisSiteImport(
   }
 
   // References: Assets by Space, folder and name; Site Pages by Area and path.
-  const found = { assetIds: new Set<number>(), pageScopeIds: new Set<number>() };
-  const carriers: unknown[] = [
-    parts.theme?.themes,
-    parts.modules?.areas,
-    parts.structure?.areas,
-    parts.pages?.pages.map((page) => ({ tree: page.tree, content: page.content })),
-    parts.navigation?.menus,
-  ].filter((value) => value !== undefined);
-  carriers.forEach((carrier) => collectPhisTransferReferences(carrier, found));
-  for (const content of [
-    ...Object.values(parts.structure?.areas ?? {}).map((area) => area.content),
-    ...(parts.pages?.pages ?? []).map((page) => page.content),
-  ]) {
-    for (const entry of Object.values(content)) {
-      if (entry.storage === "asset") found.assetIds.add(entry.value as number);
-    }
-  }
+  const found = collectPhisTransferPartReferences(parts);
 
   const unresolved: PhisSiteImportUnresolved[] = [];
   const assetMap = new Map<number, number>();
@@ -355,7 +305,7 @@ export function planPhisSiteImport(
     scopes.push({ part: "modules", scope: `modules:${area}`, action: decide(Boolean(current), sameJson(mapForCompare(entry), current)) });
   }
   for (const [area, entry] of Object.entries(parts.structure?.areas ?? {}).sort(([a], [b]) => a.localeCompare(b))) {
-    const label = `area:${area}`;
+    const label = `structure:${area}` as const;
     const current = target.current.structure?.areas[area];
     const same = !hasForeignIds(label, entry.tree, "area") && sameJson(mapForCompare(entry), current);
     scopes.push({ part: "structure", scope: label, action: decide(Boolean(current), same) });
@@ -371,11 +321,36 @@ export function planPhisSiteImport(
     scopes.push({ part: "pages", scope: label, action: decide(held, same) });
   }
   for (const [key, entry] of Object.entries(parts.navigation?.menus ?? {}).sort(([a], [b]) => a.localeCompare(b))) {
-    const label = `navigation:${key}`;
+    const label = `navigation:${key}` as const;
     const current = target.current.navigation?.menus[key];
     const same = !hasForeignIds(label, entry.overlay, "navigation") && sameJson(mapForCompare(entry), current);
     scopes.push({ part: "navigation", scope: label, action: decide(Boolean(current), same) });
   }
+  // Content without a tree: a preset node's id is the same everywhere, so it is compared and written as it is.
+  const contents: PhisSiteImportPlanReport["contents"] = [];
+  const standalone: Array<PhisSiteTransferAreaContent | PhisSiteTransferPageContent> = [
+    ...(parts.structure?.contents ?? []),
+    ...(parts.pages?.contents ?? []),
+  ];
+  for (const entry of standalone) {
+    const scope = formatPhisSiteTransferContentScope(entry);
+    const held = target.heldContents.get(entry.instanceId);
+    if (held && held.storage !== entry.storage) {
+      blockers.push(
+        `${scope}: Widget ${entry.instanceId} holds ${held.storage} content on the target, the file brings ${entry.storage}.`,
+      );
+    }
+    const value = entry.storage === "asset" && entry.value !== null
+      ? assetMap.get(entry.value as number) ?? entry.value
+      : unmappable ? entry.value : mapForCompare(entry.value);
+    const same = held != null
+      && held.value === value
+      && held.published === entry.published
+      && held.withdrawn === entry.withdrawn;
+    contents.push({ instanceId: entry.instanceId, scope, action: decide(held != null, same), published: entry.published });
+  }
+  contents.sort((left, right) => left.scope.localeCompare(right.scope) || left.instanceId.localeCompare(right.instanceId));
+
   if (parts.settings) {
     const incoming = parts.settings;
     const current = target.current.settings;
@@ -386,7 +361,7 @@ export function planPhisSiteImport(
       && incoming.timeZone === current.timeZone
       && incoming.defaultLocale === current.defaultLocale
       && incoming.availableLocales.every((locale) => current.availableLocales.includes(locale));
-    scopes.push({ part: "settings", scope: "settings", action: same ? "unchanged" : "update" });
+    scopes.push({ part: "settings", scope: null, action: same ? "unchanged" : "update" });
   }
 
   // With publish the file's live Theme becomes the target's, through a publish of that Theme.
@@ -396,14 +371,14 @@ export function planPhisSiteImport(
     const themeWritten = scopes.some((scope) => scope.scope === `theme:${liveKey}` && scope.action !== "unchanged");
     scopes.push({
       part: "theme",
-      scope: PHIS_SITE_IMPORT_LIVE_THEME_SCOPE,
+      scope: null,
       action: currentLive === liveKey && !themeWritten ? "unchanged" : currentLive == null ? "create" : "update",
     });
   }
 
   // The Working Drafts the written scopes would replace; a live switch publishes its Theme's.
-  const written = new Set(scopes.filter((scope) => scope.action !== "unchanged").map((scope) =>
-    scope.scope === PHIS_SITE_IMPORT_LIVE_THEME_SCOPE ? `theme:${liveKey}` : scope.scope));
+  const written = new Set<string>(scopes.filter((scope) => scope.action !== "unchanged").flatMap((scope) =>
+    scope.scope ?? (scope.part === "theme" ? [`theme:${liveKey}`] : [])));
   const openDrafts = target.openDrafts.filter((label) => written.has(label)).sort();
   if (openDrafts.length > 0 && !options.force) {
     blockers.push(
@@ -436,12 +411,13 @@ export function planPhisSiteImport(
       publish: options.publish,
       force: options.force,
       ignoreModuleFingerprint: options.ignoreModuleFingerprint,
-      modulePackages: { file: file.modulePackages.fingerprint, target: target.modulePackages.fingerprint, matches },
+      modulePackages: { file: file.modulePackages.fingerprint, target: targetFingerprint, matches },
       missingModules,
       unresolved,
       invalid: [],
       openDrafts,
       scopes,
+      contents,
       translations,
       blockers,
       ready: blockers.length === 0,

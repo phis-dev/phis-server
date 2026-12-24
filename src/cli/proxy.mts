@@ -13,6 +13,7 @@ import {
   renderNginxSslLines,
 } from "../lib/proxy-tls-blocks.ts";
 import { renderCaddySiteBlock } from "../lib/caddy-blocks.ts";
+import { PHIS_PROXY_CLEARED_HEADERS, PHIS_PUBLIC_PROXY_HEADER } from "../lib/proxy-cleared-headers.ts";
 import { writePhiStageConfigFileSync } from "../lib/config-core.ts";
 import {
   type PhiServerProxyRecord,
@@ -65,6 +66,8 @@ export type PhiServerProxyInput = {
   tls: boolean;
   /** The loopback ports of the instances of this stage. */
   ports: readonly number[];
+  /** The address they listen on (`readPhiStageListen`); 127.0.0.1 where absent. */
+  host?: string;
   /** Caddy only: the ACME account's email, as the site's `tls` directive. */
   email?: string | null;
 };
@@ -102,8 +105,13 @@ const HEADER = (input: PhiServerProxyInput, tool: string) => `# Written by \`phi
 # than this file, or keep a copy of your edits.
 `;
 
+function upstream(input: PhiServerProxyInput, port: number) {
+  const host = input.host ?? "127.0.0.1";
+  return `${host.includes(":") ? `[${host}]` : host}:${port}`;
+}
+
 function renderApache(input: PhiServerProxyInput) {
-  const members = input.ports.map((port) => `  BalancerMember http://127.0.0.1:${port} ttl=4`).join("\n");
+  const members = input.ports.map((port) => `  BalancerMember http://${upstream(input, port)} ttl=4`).join("\n");
   const challenge = renderApacheAcmeChallenge("phis proxy tls");
   const proxy = (scheme: "http" | "https") => `  # The original Host reaches the runtime with its port, which the form relay compares against the
   # browser's Referer.
@@ -111,7 +119,13 @@ function renderApache(input: PhiServerProxyInput) {
   ProxyPass /.well-known/acme-challenge/ !
   ProxyPass / balancer://phis/
   ProxyPassReverse / balancer://phis/
-  RequestHeader set X-Forwarded-Proto "${scheme}"`;
+  RequestHeader set X-Forwarded-Proto "${scheme}"
+${PHIS_PROXY_CLEARED_HEADERS.map((header) => `  RequestHeader unset ${header}`).join("\n")}
+  # mod_proxy_http drops every header a client names in \`Connection:\`, after RequestHeader has set it: without
+  # this line a client could take the next one off again.
+  RequestHeader unset Connection
+  # Core takes no Site key through its public name.
+  RequestHeader set ${PHIS_PUBLIC_PROXY_HEADER} "1"`;
   const pool = `# \`ttl\` below Node's keep-alive timeout of 5 s, so a pooled connection Node has closed is never handed to
 # a POST (phis-host README.md, "Web server in front of several instances").
 <Proxy balancer://phis>
@@ -156,11 +170,11 @@ function renderCaddy(input: PhiServerProxyInput) {
   const layout = resolvePhiCaddyLayout();
   return `${HEADER(input, input.tls ? "tls" : "config")}# A Caddyfile site block, taken in by ${layout.main} (${layout.directory}/*.caddyfile).${input.tls ? "\n# Caddy obtains and renews the certificate itself and redirects port 80 to HTTPS." : ""}
 
-${renderCaddySiteBlock({ host: input.domain, tls: input.tls, email: input.email, upstreams: input.ports.map((port) => `127.0.0.1:${port}`) })}`;
+${renderCaddySiteBlock({ host: input.domain, tls: input.tls, email: input.email, upstreams: input.ports.map((port) => upstream(input, port)), clearedHeaders: PHIS_PROXY_CLEARED_HEADERS, setHeaders: [[PHIS_PUBLIC_PROXY_HEADER, "1"]] })}`;
 }
 
 function renderNginx(input: PhiServerProxyInput) {
-  const servers = input.ports.map((port) => `  server 127.0.0.1:${port};`).join("\n");
+  const servers = input.ports.map((port) => `  server ${upstream(input, port)};`).join("\n");
   const location = `  location / {
     proxy_pass http://phis;
     proxy_http_version 1.1;
@@ -172,6 +186,9 @@ function renderNginx(input: PhiServerProxyInput) {
     proxy_set_header X-Forwarded-Host $http_host;
     proxy_set_header X-Forwarded-Proto $scheme;
     proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
+${PHIS_PROXY_CLEARED_HEADERS.map((header) => `    proxy_set_header ${header} "";`).join("\n")}
+    # Core takes no Site key through its public name.
+    proxy_set_header ${PHIS_PUBLIC_PROXY_HEADER} 1;
   }`;
   const challenge = renderNginxAcmeChallenge("phis proxy tls");
   const head = `${HEADER(input, input.tls ? "tls" : "config")}# In nginx's http context (Debian's sites-enabled/*), where \`map\` and \`upstream\` are allowed.
@@ -216,6 +233,25 @@ ${renderNginxSslLines(input.domain)}
 ${location}
 }
 `;
+}
+
+/**
+ * Where this stage's instance listens: `PORT` and `HOSTNAME` of the stage's `.env` (which overrides what the
+ * unit sets), else 127.0.0.1:5301. Next listens on one address: with a tunnel's address here, local Sites
+ * and the web server use that one too.
+ */
+export function readPhiStageListen(root: string): { host: string; port: number } {
+  const envPath = path.join(root, ".env");
+  const env = existsSync(envPath) ? readFileSync(envPath, "utf8") : "";
+  const host = /^HOSTNAME=(.*)$/mu.exec(env)?.[1]?.trim().replace(/^(["'])(.*)\1$/u, "$2").trim();
+  // A wildcard is reached over the loopback of its family.
+  const reachable = !host || host === "0.0.0.0" ? "127.0.0.1" : host === "::" ? "::1" : host;
+  return { host: reachable, port: readPhiStagePorts(root)[0]! };
+}
+
+/** `http://host:port`, an IPv6 address in brackets. */
+export function formatPhiStageOrigin(listen: { host: string; port: number }) {
+  return `http://${listen.host.includes(":") ? `[${listen.host}]` : listen.host}:${listen.port}`;
 }
 
 /** The loopback ports this stage's instances listen on: `PORT` of the stage's `.env`, else the package's 5301. */

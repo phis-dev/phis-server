@@ -33,7 +33,7 @@ const state = vi.hoisted(() => ({
   manifests: {} as Record<string, { manifest: unknown; flags: number }>,
 }));
 
-vi.mock("@/lib/api-v1-guard", () => ({ guardApiV1: async () => null, readApiV1TokenMode: async () => null }));
+vi.mock("@/lib/api-v1-guard", () => ({ guardPhiTransportKey: async () => null, guardPhiTransportRequest: async () => null, guardApiV1: async () => null, readApiV1TokenMode: async () => null }));
 vi.mock("@/lib/site-context", () => ({ resolveSiteFromHeaders: async () => state.site }));
 vi.mock("@/lib/site-auth/authenticated-site-user", () => ({
   requireCsrfCheckedSite: async () => ({ ok: true, site: state.site }),
@@ -193,8 +193,12 @@ describe.skipIf(!configured)("delegated member administration and nested groups 
 
     it("accepts a members:\"site\" runtime group's members from Admin and from whoever meets groupWriter.requires", async () => {
       expect((await put(people.admin, firmA, people.customerA)).status).toBe(200);
+      // A delegate adds nobody directly (they invite); Maintainer and Admin do.
+      expect((await put(people.shopManager, firmA, people.firmManager, Manager)).body.error).toBe("invite_only");
+      expect((await put(people.admin, firmA, people.firmManager)).status).toBe(200);
       expect((await put(people.shopManager, firmA, people.firmManager, Manager)).status).toBe(200);
-      expect((await put(people.shopManager, firmB, people.customerB)).status).toBe(200);
+      expect((await put(people.admin, firmB, people.customerB)).status).toBe(200);
+      expect((await put(people.admin, firmB, people.outsider)).status).toBe(200);
       // The same on the provider-neutral route.
       expect((await call(putMemberV1, people.shopManager, "/x", {
         method: "PUT", body: { membershipFlags: Author }, params: { groupId: String(firmB), userId: String(people.outsider) },
@@ -204,7 +208,16 @@ describe.skipIf(!configured)("delegated member administration and nested groups 
       expect((await put(people.staff, firmA, people.outsider)).status).toBe(403);
     });
 
-    it("lets the group's own Manager write below Manager, as for Core's groups", async () => {
+    it("lets the group's own Manager change and remove below Manager, and add nobody", async () => {
+      // The same refusal for a customer's id, a colleague's id and an id nobody has, on both routes.
+      for (const userId of [people.outsider, people.staff, 2_000_000_000]) {
+        const refused = await put(people.firmManager, firmA, userId);
+        expect(refused).toMatchObject({ status: 403, body: { error: "invite_only" } });
+        expect((await call(putMemberV1, people.firmManager, "/x", {
+          method: "PUT", body: { membershipFlags: Member }, params: { groupId: String(firmA), userId: String(userId) },
+        })).body).toEqual(refused.body);
+      }
+      expect((await put(people.admin, firmA, people.outsider)).status).toBe(200);
       expect((await put(people.firmManager, firmA, people.outsider, Author)).status).toBe(200);
       expect((await put(people.firmManager, firmA, people.outsider, Manager)).body.error).toBe("manager_level_forbidden");
       expect((await call(deleteMember, people.firmManager, `/x?groupId=${firmA}&userId=${people.outsider}`, { method: "DELETE" })).status).toBe(200);
@@ -266,7 +279,7 @@ describe.skipIf(!configured)("delegated member administration and nested groups 
         .rejects.toThrow(/does not meet the policy/u);
     });
 
-    it("never makes a derived member anybody's colleague: rosters, members(), user(), scope=mine, contacts", async () => {
+    it("never makes a derived member anybody's colleague: rosters, members(), user(), scope=mine", async () => {
       // The roster of `customers` to somebody in it only through their firm: nobody.
       const roster = await call(groups, people.customerA, `/x?groupId=${customers}`);
       expect(roster.status).toBe(200);
@@ -283,10 +296,9 @@ describe.skipIf(!configured)("delegated member administration and nested groups 
       // "Mine" is the groups one is in directly.
       const mine = await call(groups, people.customerA, "/x?scope=mine");
       expect(mine.body.rows.map((row: { id: number }) => row.id)).toEqual([firmA]);
-      // A firm's Manager finds contacts through direct groups only: not the other firm's customer.
-      const found = await call(candidates, people.firmManager, `/x?groupId=${firmA}&q=`);
-      expect(found.status).toBe(200);
-      expect(found.body.rows.map((row: { userId: number }) => row.userId)).not.toContain(people.customerB);
+      // A firm's Manager searches nobody.
+      expect(await call(candidates, people.firmManager, `/x?groupId=${firmA}&q=`))
+        .toMatchObject({ status: 403, body: { error: "invite_only" } });
       // Administration sees everybody, the derived rows with where they came from.
       const administered = await call(groups, people.maintainer, `/x?groupId=${customers}`);
       expect(administered.body.members).toEqual(expect.arrayContaining([

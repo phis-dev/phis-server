@@ -24,6 +24,6 @@ describe("the phis CLI", () => {
       { encoding: "utf8", timeout: 60_000 },
     );
     expect(output).toMatch(/phis grant set/);
-    expect(output).toMatch(/phis module check/);
+    expect(output).toMatch(/phis addon check/);
   });
 });

@@ -88,7 +88,7 @@ describe("the Site Page tombstone against PostgreSQL", () => {
     const created = await saveSitePageDraftRevision(site.id, pageInput(path, PhiCmsStatus.Published), {
       createOnly: true,
     });
-    await publishSitePageRevision(site.id, {
+    await publishSitePageRevision(site.id, { texts: { mode: "none" },
       areaMask: 1,
       address: { kind: "path", path },
       revisionId: created.revisionId,
@@ -131,7 +131,7 @@ describe("the Site Page tombstone against PostgreSQL", () => {
     const draft = await saveSitePageDraftRevision(site.id, pageInput(path, PhiCmsStatus.Deleted));
     const marker = await readMarker();
 
-    await publishSitePageRevision(site.id, {
+    await publishSitePageRevision(site.id, { texts: { mode: "none" },
       areaMask: 1,
       address: { kind: "path", path },
       revisionId: draft.revisionId,
@@ -167,7 +167,7 @@ describe("the Site Page tombstone against PostgreSQL", () => {
     const path = "/pgtest-tombstone-restore";
     const scopeId = await publishedPage(path);
     const deletion = await saveSitePageDraftRevision(site.id, pageInput(path, PhiCmsStatus.Deleted));
-    await publishSitePageRevision(site.id, {
+    await publishSitePageRevision(site.id, { texts: { mode: "none" },
       areaMask: 1,
       address: { kind: "path", path },
       revisionId: deletion.revisionId,
@@ -180,7 +180,7 @@ describe("the Site Page tombstone against PostgreSQL", () => {
     expect((await tombstoneOf(scopeId)).tombstoned_at).toEqual(deletedAt);
     expect(await getResolvedSitePageTree(site.id, 1, { kind: "path", path })).toBeNull();
 
-    await publishSitePageRevision(site.id, {
+    await publishSitePageRevision(site.id, { texts: { mode: "none" },
       areaMask: 1,
       address: { kind: "path", path },
       revisionId: restore.revisionId,
@@ -195,14 +195,14 @@ describe("the Site Page tombstone against PostgreSQL", () => {
     const path = "/pgtest-tombstone-republish";
     const scopeId = await publishedPage(path);
     const deletion = await saveSitePageDraftRevision(site.id, pageInput(path, PhiCmsStatus.Deleted));
-    await publishSitePageRevision(site.id, {
+    await publishSitePageRevision(site.id, { texts: { mode: "none" },
       areaMask: 1,
       address: { kind: "path", path },
       revisionId: deletion.revisionId,
     });
     const deletedAt = (await tombstoneOf(scopeId)).tombstoned_at;
 
-    await publishSitePageRevision(site.id, {
+    await publishSitePageRevision(site.id, { texts: { mode: "none" },
       areaMask: 1,
       address: { kind: "path", path },
       revisionId: deletion.revisionId,

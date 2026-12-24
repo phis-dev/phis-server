@@ -32,11 +32,19 @@ import {
 } from "@/db/addon-hook-deliveries";
 import {
   } from "@/lib/addons/manifest";
-import { guardApiV1 } from "@/lib/api-v1-guard";
+import {
+  guardApiV1,
+  guardPhiTransportHook,
+  guardPhiTransportKey,
+  guardPhiTransportRequest,
+  isPhiSiteOwnServerCall,
+  isPhiTransportRequest,
+} from "@/lib/api-v1-guard";
 import { decidePhisAreaAdmission, phisActingSubjectWithLadder, phisOwnLadderOf } from "@/lib/addons/levels-capability";
 import { getEffectiveUserSiteAuthorization } from "@/db/user-site-memberships";
 import { isPhiCmsStaffAreaKey } from "@phis/contracts/cms";
 import { createLogger } from "@/lib/log";
+import { readPhiBoundedBody, refusePhiBodyTooLarge } from "@/lib/helpers/request";
 import { getPhisConfigSync } from "@/lib/config";
 import { resolvePhiSiteSourceLocale } from "@/lib/config-core";
 import { resolveRequestLocale, resolveSiteLocale } from "@/lib/locale";
@@ -120,36 +128,10 @@ function findDescriptor<T extends { method: string; path: string }>(
  * before comparing would let a public hook be handed as much memory as a caller cares to send.
  */
 async function readRequestBody(request: Request, limit: number) {
-  const tooLarge = () => ({
-    body: null,
-    error: NextResponse.json({ error: "Request body too large." }, { status: 413 }),
-  });
-  const declaredLength = Number(request.headers.get("content-length") ?? "0");
-  if (Number.isFinite(declaredLength) && declaredLength > limit) {
-    return tooLarge();
-  }
-
-  const chunks: Uint8Array[] = [];
-  let length = 0;
-  const reader = request.body?.getReader();
-  while (reader) {
-    const { done, value } = await reader.read();
-    if (done) break;
-    length += value.byteLength;
-    if (length > limit) {
-      await reader.cancel().catch(() => undefined);
-      return tooLarge();
-    }
-    chunks.push(value);
-  }
-
-  const body = new Uint8Array(length);
-  let offset = 0;
-  for (const chunk of chunks) {
-    body.set(chunk, offset);
-    offset += chunk.byteLength;
-  }
-  return { body, error: null };
+  const body = await readPhiBoundedBody(request, limit);
+  return body
+    ? { body, error: null }
+    : { body: null, error: refusePhiBodyTooLarge() };
 }
 
 async function resolveApiIdentity(
@@ -159,6 +141,11 @@ async function resolveApiIdentity(
   ownManifest: Pick<PhisAddonManifestV1, "addonId" | "packageName" | "duties" | "sourceLocale">,
 ) {
   if (descriptor.auth === "operator") {
+    const transport = await guardPhiTransportRequest(request);
+    // An operator's session is never enough over the transport host, and a Site's key opens no operator route.
+    if (transport || isPhiTransportRequest(request)) {
+      return { error: transport ?? NextResponse.json({ error: "Forbidden." }, { status: 403 }), site: null, actor: null };
+    }
     const operator = getOperatorSessionFromRequest(request);
     if (!operator) {
       return {
@@ -460,6 +447,11 @@ async function resolveHookIdentity(
   request: NextRequest,
   descriptor: PhisAddonHookDescriptor,
 ) {
+  // Over the transport host a hook is relayed by a Site or refused (`x-phis-relay-token`).
+  const transportError = await guardPhiTransportHook(request);
+  if (transportError) {
+    return { error: transportError, site: null, actor: null };
+  }
   if (!descriptor.siteScoped) {
     return { error: null, site: null, actor: null };
   }
@@ -560,6 +552,9 @@ async function dispatchAddonRequest(
   kind: AddonRouteKind,
   params: AddonRouteParams,
 ) {
+  // Before anything is looked up: over the transport host an unknown Add-on is not told apart for a keyless caller.
+  const unkeyed = await (kind === "hook" ? guardPhiTransportHook(request) : guardPhiTransportKey(request));
+  if (unkeyed) return unkeyed;
   const requestId = request.headers.get("x-request-id")?.trim() || randomUUID();
   const addonId = `@${params.scope}/${params.name}`;
   const path = normalizeRoutePath(params.path);
@@ -617,8 +612,13 @@ async function dispatchAddonRequest(
     return identity.error;
   }
 
+  /*
+   * A class counts by the visitor's address. A Site rendering a page reads hooks with its own key and names no
+   * visitor; counted, every such read of a Core would share one bucket that a few visitors paging or searching
+   * use up. As the guard does for `/api/v1`, that call alone is not counted.
+   */
   const rateLimitClass = match.descriptor.rateLimitClass;
-  if (rateLimitClass) {
+  if (rateLimitClass && !(kind === "hook" && await isPhiSiteOwnServerCall(request))) {
     const retryAfter = await checkRateLimit(
       `${addonId}:${rateLimitClass}:${getClientIp(request)}`,
     );

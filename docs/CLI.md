@@ -1,9 +1,12 @@
 # `phis` command reference
 
-`phis` is the operator CLI of `@phis/server`. It edits the configuration files of one PhiS root,
-writes to the PostgreSQL database that root names, scaffolds and builds Site repositories, and
-manages server Add-ons and Site Modules. This file lists every command the dispatcher in
-`src/cli/phis.mts` accepts.
+`phis` is the operator CLI of `@phis/server`, run on the Core host. It edits the configuration files of one
+PhiS root, writes to the PostgreSQL database that root names and manages server Add-ons. This file lists
+every command the dispatcher in `src/cli/phis.mts` accepts.
+
+A Site's files, builds, releases, instances and Modules are not its business: they are the commands of
+`phis-site` (package `@phis/site-cli`), run on the Site's host and documented in that package's
+`docs/CLI.md`.
 
 For a first installation, read [INSTALL.md](./INSTALL.md) instead; it runs these commands in order.
 
@@ -22,8 +25,6 @@ until every ready instance serves the change (120 seconds by default, `--timeout
 - [db](#db)
 - [schema](#schema)
 - [site](#site)
-- [init, reconcile, update (Site scaffold)](#init-reconcile-update-site-scaffold)
-- [module (Site Modules)](#module-site-modules)
 - [addon (server Add-ons)](#addon-server-add-ons)
 - [storage (Storage Profiles)](#storage-storage-profiles)
 - [secret](#secret)
@@ -79,9 +80,9 @@ Flag parsing rules. Every command has a fixed list of flags (`PHIS_COMMAND_FLAGS
   `-x1`. `--name=value` works as well, and is the clearer form for such values.
 - An empty string is a value: `--value ""` and `--value=` pass `""`.
 - A value flag at the end of the line fails with `--<flag> needs a value.`
-- A switch (`--force`, `--json`, `--install`, ...) takes no value; `--force=yes` is refused.
+- A switch (`--force`, `--json`, `--write`, ...) takes no value; `--force=yes` is refused.
 - A flag the command does not read is refused: `phis <command> does not take --<flag>.` This includes
-  flags that belong to another command, e.g. `--api-base-url` on `reconcile`.
+  flags that belong to another command, e.g. `--api-base-url` on `page list`.
 - The same name can differ between commands: `site admin --revoke` is a switch, `--remove-ladder
   <ladder>` of `grant team` takes a value.
 - Short aliases: `-e --email`, `-u --public-base-url`, `-h --hostname`, `-k --key`, `-l --locale`,
@@ -96,7 +97,7 @@ Output and exit codes:
   (`{"level":"error","service":"cli","event":"cli.command.failed",...}`), and exits `1`. With
   `--json` stderr also carries `{"ok": false, "error": "<message>"}`.
 - Some commands finish without throwing but still exit `1` because they found a problem; each is
-  noted below (`config validate`, `schema check`, `site check`, `module add|check`, `addon list|check`,
+  noted below (`config validate`, `schema check`, `addon list|check`,
   `addon job`, `addon command`, `secret check`, `media check`, `maintain`, `mail drain`, `email test`, `licenses check`, and
   `instance list` when the instances have not converged on one release and one Add-on set).
 
@@ -108,8 +109,6 @@ Output and exit codes:
 | `PHIS_APP_ROOT` | CLI, server | The application root, where `scripts/sql/001_create_phis.pgsql` is read from (`schema check`, `schema apply`). Default: two directories above the CLI module. The wrapper sets it; set it yourself when running `dist/phis.mjs` directly, because the bundle lives one directory below the application root. |
 | `PHIS_INSTANCE_ID` | CLI, server | Identity of a server instance in `phis.server_instances`. Default: `<hostname>:<root>`. `instance drain` uses it when `--id` is not given. |
 | `PHIS_SKIP_VERSION_CHECK` | CLI | Any non-empty value skips the root version check (below). |
-
-`update` passes the environment to the package manager and adds `NEXT_TELEMETRY_DISABLED=1`.
 
 ### Root version check
 
@@ -134,16 +133,13 @@ All paths are relative to the root.
 | `config/phis-runtime.json` | the operator, `/setup`, and the CLI | Deployment values and secrets: `database.uri`, `database.migrationUri`, `api.internalToken`, `secrets.encryptionKey`, `auth.transactionEncryptionKey`, `registration.intentEncryptionKey`, `operator.sessionSecret`, `platformSuperUsers`, `sites.overrides`, `bootstrap.enabledUntil` (the setup window). Values here override `phis-config.json`. |
 | `config/phis-instance.json` | the CLI | The version stamp above. |
 | `config/phis-addons.json` | `addon` commands | Desired state of server Add-ons. Absent means none. |
-| `config/phis-modules.json` | `module add|del` | Desired state of Site Modules per Site. Absent means none. |
 | `config/phis-email-test.json` | `email test`, the operator's "Send test email" | The last test email a target accepted: when, to whom, from which sender, which target, its answer and queue id. Read by `setup status`. Absent means none was sent. |
 | `addons/<scope>/<name>/<version>/addon.mjs` | `addon install|upgrade` | Installed Add-on artifacts. |
 
 Each of these is written through a temporary file and a rename, with a fixed mode whoever writes it, and
 as root handed to the owner of the file it replaces (else of `config/`): `phis-runtime.json` `0600` (it
-holds the secrets), `phis-modules.json` and `phis-instance.json` `0644` (a Site's own account reads them
-for `update`), `phis-addons.json`, `phis-email-test.json` and `phis-proxy.json` `0640`. `phis-config.json`
-is the package's (a link to `/usr/share/phis/phis-config.json`) or the operator's own and stays `0644`: the
-commands on a Site's host read it. A file the CLI or the server cannot read is an error naming the file and
+holds the secrets), `phis-instance.json` `0644`, `phis-addons.json`, `phis-email-test.json` and `phis-proxy.json` `0640`. `phis-config.json`
+is the package's (a link to `/usr/share/phis/phis-config.json`) or the operator's own and stays `0644`. A file the CLI or the server cannot read is an error naming the file and
 the account; only a missing file counts as empty.
 
 The CLI writes `phis-runtime.json` through a temporary file and a rename. A running server checks the
@@ -157,29 +153,25 @@ changed, so a CLI command that changes `phis-runtime.json` (`db bootstrap`, `ins
 | Needs | Commands |
 | --- | --- |
 | An administrative database connection, passed in | `db bootstrap` — it creates what every row below already expects to exist |
-| Configuration files only | `config`, `operator`, `secret init-key`, `reconcile` and `update` (the Site's key and the configuration give its paths; `update --as` also `api.internalToken`), `site static|actions-key|drain|undrain`, `module list`, `module media sync|list|bind` and `module products sync|list` with `--path` (the Site's files and a running Core, no database), `addon list|check|install|upgrade|enable|disable|remove|forget`, `site config set|add|del` (also read the Site row, so a database), `licenses check` |
-| `database.uri` (serving role) | `schema check|apply`, all `site` commands except `config set|add|del`, `static`, `actions-key`, `drain|undrain` and `credential generate`, `init`, `module add|del|sync|check` (`check` reads the taken product proposals), `module media sync|list|bind` and `module products sync|list` without `--path` (only to find the Site's directory), `addon reconcile|site|config|role|owner|storage|job`, `storage`, `secret set|check|list|del`, `auth`, `media check`, `page list|reset`, `translations usage|status|export|import`, `maintain`, `payment profile`, `tax`, `instance` |
+| Configuration files only | `config`, `operator`, `secret init-key`, `addon list|check|install|upgrade|enable|disable|remove|forget`, `site config set|add|del` (also read the Site row, so a database), `transport`, `licenses check` |
+| `database.uri` (serving role) | `schema check|apply`, all `site` commands except `config set|add|del`, `addon reconcile|site|config|role|owner|storage|job`, `storage`, `secret set|check|list|del`, `auth`, `media check`, `page list|reset`, `translations usage|status|export|import`, `maintain`, `payment profile`, `tax`, `instance` |
 | `database.migrationUri` (migration role) | `schema drop --force`, `addon migrate`, `addon purge` |
 | `secrets.encryptionKey` | `secret set|check`, `auth import-secrets`, `auth provider add|set` with `--secret-file`, `storage` commands that reach a Provider credential, `addon purge` and `addon storage --sweep|--recount` on a Site with an external store, `payment profile probe|enable`, `tax profile probe|enable`, `tax sources add|probe|sync` and `tax rates import` of an Add-on that needs credentials, and `maintain --task payments` (they reach the Provider's credential) |
-| `api.internalToken` (the operator's token; route class `operator`) | `addon job`, `addon command`, `mail drain`, `media import`, `site export|import|member add|role set`, `area`, `theme use` (running server), and `module products sync|update --as` (taking a proposal as a member). Never copied into a Site, and refused by every route of a Site's own |
-| The Site's key, `config/phis-site-credential` in its source root (route class `site`) | `site check` (running Site), and with `config/site-runtime.json` (`phis.apiBaseUrl`) and a running Core: `module media sync|list|bind`, `module products sync|list`, and `update` when an installed package declares media or proposes products |
+| `api.internalToken` (the operator's token; route class `operator`) | `addon job`, `addon command`, `mail drain`, `media import`, `site export|import|member add|role set`, `area`, `theme use` (running server). Never copied into a Site, and refused by every route of a Site's own |
 
 There is no fallback from `database.migrationUri` to `database.uri`.
 
 ## Commands by host
 
 Where each command runs, from the table `phis <command> --help` prints from (`src/cli/help.mts`):
-**core** needs the Core host (database, stage configuration, secrets), **site** the Site host (the
-Site's source, build and Modules), **edge** the web server that answers the public names. A command
-marked *(site)* is one a Site's own administrator may run through a later Site CLI; every other stays
-the operator's. `phis <command> --help` prints the command's usage, its host and its flags.
+**core** needs the Core host (database, stage configuration, secrets), **edge** the web server that answers
+the public names. A command marked *(site)* concerns one Site's own administration; every other is the
+operator's alone. What runs on a Site's host is `phis-site`'s. `phis <command> --help` prints the command's usage, its host and its flags.
 
 <!-- commands-by-host:start -->
-**core** (194): `config`, `config paths`, `config validate`, `config init-keys`, `setup enable`, `setup disable`, `setup status`, `install`, `schema check`, `schema apply`, `schema drop`, `db drop`, `stage remove`, `db bootstrap`, `site list`, `site add`, `site set`, `site enable`, `site disable`, `site del`, `site locale add` (site), `site locale del` (site), `site member add` (site), `site role set` (site), `site export` (site), `site import` (site), `area show` (site), `area modules` (site), `area set` (site), `area revert` (site), `theme use` (site), `site admin` (site), `site user`, `user delete` (site), `user reset-second-factor` (site), `site customer-numbers assign`, `site credential issue`, `site credential rotate`, `site credential revoke`, `site credential list`, `site credential add`, `site config set source`, `site config set user`, `site config add`, `site config del`, `site config systemd`, `site config docker-compose`, `site config runtime`, `addon list`, `addon check`, `addon install`, `addon upgrade`, `addon migrate`, `addon enable`, `addon disable`, `addon reconcile`, `addon remove`, `addon purge`, `addon forget`, `addon site`, `addon config` (site), `grant show` (site), `grant set` (site), `grant remove` (site), `grant team` (site), `addon owner`, `addon storage`, `addon job`, `addon jobs`, `addon commands`, `addon command`, `addon users`, `addon access-log`, `mail drain`, `email test`, `storage list`, `storage add`, `storage set`, `storage use`, `storage disable`, `storage enable`, `storage del`, `storage cors`, `storage probe`, `cdn attach`, `cdn detach`, `cdn publish`, `cdn list`, `cdn withdraw`, `cdn check`, `cdn access`, `cdn grants`, `cdn import-hosts list`, `cdn import-hosts add`, `cdn import-hosts remove`, `payment profile list`, `payment profile add`, `payment profile set`, `payment profile probe`, `payment profile enable`, `payment profile retire`, `product list` (site), `product show` (site), `product release`, `product lock`, `product unlock`, `product withdraw`, `product deliverer release`, `billing source list`, `billing source allow`, `billing source deny`, `billing series list`, `billing series preview`, `billing series add`, `billing series edit`, `billing series close`, `billing documents list`, `billing documents retry`, `tax profile list`, `tax profile add`, `tax profile set`, `tax profile probe`, `tax profile enable`, `tax profile disable`, `tax profile retire`, `tax profile grant`, `tax profile revoke`, `tax registrations list`, `tax registrations add`, `tax registrations end`, `tax rates list`, `tax rates propose`, `tax rates changes`, `tax rates confirm`, `tax rates reject`, `tax rates import`, `tax sources list`, `tax sources add`, `tax sources remove`, `tax sources order`, `tax sources probe`, `tax sources sync`, `tax sources schedule`, `tax journal`, `tax report`, `entitlement source list`, `entitlement source allow`, `entitlement source deny`, `entitlement list` (site), `entitlement grant` (site), `entitlement revoke` (site), `entitlement delivery` (site), `entitlement group-rule list` (site), `entitlement group-rule set` (site), `entitlement group-rule remove` (site), `secret init-key`, `secret set`, `secret check`, `secret list`, `secret del`, `secret export`, `secret rotate-key`, `secret reencrypt`, `secret drop-previous-keys`, `secret instance list`, `secret instance create`, `secret instance replace`, `secret instance withdraw`, `secret instance delete`, `secret instance grant`, `secret instance revoke`, `auth restore-preset` (site), `auth import-secrets`, `auth provider add` (site), `auth provider set` (site), `operator list`, `operator add`, `operator passwd`, `operator enable`, `operator disable`, `operator del`, `media check`, `media import` (site), `page list` (site), `page reset` (site), `translations usage`, `translations status` (site), `translations export` (site), `translations import` (site), `maintain`, `licenses check` (site), `instance list`, `instance drain`, `instance prune`
+**core** (214): `config`, `config paths`, `config validate`, `config init-keys`, `setup enable`, `setup disable`, `setup status`, `install`, `schema check`, `schema apply`, `schema drop`, `db drop`, `stage remove`, `db bootstrap`, `site list`, `site add`, `site set`, `site enable`, `site disable`, `site del`, `site locale add` (site), `site locale del` (site), `site member add` (site), `site role set` (site), `site export` (site), `site import` (site), `area show` (site), `area modules` (site), `area set` (site), `area revert` (site), `theme use` (site), `site admin` (site), `site user`, `user delete` (site), `user reset-second-factor` (site), `site customer-numbers assign`, `site credential issue`, `site credential rotate`, `site credential revoke`, `site credential list`, `site credential add`, `site token issue`, `site token list`, `site token revoke`, `site builds list`, `site builds forget`, `site well-known set` (site), `site well-known list` (site), `site well-known remove` (site), `site config set source`, `site config set user`, `site config set limits`, `site config set instances`, `site config add`, `site config del`, `site config systemd`, `site config slice`, `site config build`, `site config polkit`, `site config host`, `site config bundle`, `site config docker-compose`, `site config runtime`, `addon list`, `addon check`, `addon install`, `addon upgrade`, `addon migrate`, `addon enable`, `addon disable`, `addon reconcile`, `addon remove`, `addon purge`, `addon forget`, `addon requests list`, `addon requests answer`, `addon requests decline`, `addon site`, `addon config` (site), `grant show` (site), `grant set` (site), `grant remove` (site), `grant team` (site), `addon owner`, `addon storage`, `addon job`, `addon jobs`, `addon commands`, `addon command`, `addon users`, `addon access-log`, `mail drain`, `email test`, `storage list`, `storage add`, `storage set`, `storage use`, `storage disable`, `storage enable`, `storage del`, `storage cors`, `storage probe`, `cdn attach`, `cdn detach`, `cdn publish`, `cdn list`, `cdn withdraw`, `cdn check`, `cdn access`, `cdn grants`, `cdn import-hosts list`, `cdn import-hosts add`, `cdn import-hosts remove`, `payment profile list`, `payment profile add`, `payment profile set`, `payment profile probe`, `payment profile enable`, `payment profile retire`, `payment settlements retry`, `payment refund settle`, `product list` (site), `product show` (site), `product release`, `product lock`, `product unlock`, `product withdraw`, `product deliverer release`, `billing source list`, `billing source allow`, `billing source deny`, `billing series list`, `billing series preview`, `billing series add`, `billing series edit`, `billing series close`, `billing documents list`, `billing documents retry`, `tax profile list`, `tax profile add`, `tax profile set`, `tax profile probe`, `tax profile enable`, `tax profile disable`, `tax profile retire`, `tax profile grant`, `tax profile revoke`, `tax registrations list`, `tax registrations add`, `tax registrations end`, `tax rates list`, `tax rates propose`, `tax rates changes`, `tax rates confirm`, `tax rates reject`, `tax rates import`, `tax sources list`, `tax sources add`, `tax sources remove`, `tax sources order`, `tax sources probe`, `tax sources sync`, `tax sources schedule`, `tax journal`, `tax report`, `entitlement source list`, `entitlement source allow`, `entitlement source deny`, `entitlement list` (site), `entitlement grant` (site), `entitlement revoke` (site), `entitlement delivery` (site), `entitlement group-rule list` (site), `entitlement group-rule set` (site), `entitlement group-rule remove` (site), `secret init-key`, `secret set`, `secret check`, `secret list`, `secret del`, `secret export`, `secret rotate-key`, `secret reencrypt`, `secret drop-previous-keys`, `secret instance list`, `secret instance create`, `secret instance replace`, `secret instance withdraw`, `secret instance delete`, `secret instance grant`, `secret instance revoke`, `auth restore-preset` (site), `auth import-secrets`, `auth provider add` (site), `auth provider set` (site), `operator list`, `operator add`, `operator passwd`, `operator enable`, `operator disable`, `operator del`, `media check`, `media import` (site), `page list` (site), `page reset` (site), `translations usage`, `translations status` (site), `translations export` (site), `translations import` (site), `maintain`, `licenses check` (site), `instance list`, `instance drain`, `instance prune`
 
-**site** (18): `site check` (site), `site credential generate`, `site static sync`, `site static list`, `site actions-key rotate`, `site drain`, `site undrain`, `init` (site), `reconcile` (site), `update` (site), `module list` (site), `module add` (site), `module del` (site), `module sync` (site), `module check` (site), `module media sync` (site), `module media list` (site), `module media bind` (site)
-
-**edge** (10): `proxy config`, `proxy tls`, `site config nginx`, `site config apache`, `site config caddy`, `cdn nginx`, `cdn tls`, `cdn rotate-secret`, `api nginx`, `api tls`
+**edge** (14): `proxy config`, `proxy tls`, `site config nginx`, `site config apache`, `site config caddy`, `cdn nginx`, `cdn tls`, `cdn rotate-secret`, `api nginx`, `api tls`, `transport nginx`, `transport apache`, `transport caddy`, `transport tls`
 <!-- commands-by-host:end -->
 
 ## install
@@ -223,14 +215,12 @@ question has a flag; without a terminal, a missing required answer stops the com
      outcome; a failed test is printed and does not stop the command. Without a terminal the command to
      run is printed. The browser mode prints the command too.
 
-The directories are the three the configuration names and the server writes into: `media.local.rootDir`
-(default `/srv/phis/media`), `sites.sourcePathRoot` (`/srv/phis/sites`) and `sites.instancePathRoot`
-(`/srv/phis/instances`). A missing one is created and handed to the stage's service account -- the owner of
-its `config/` directory, `phis:phis` from the package -- with mode `0750` for the media root (uploads,
-served only through PhiS) and `0755` for the Site roots (checkouts and release links, read by the
-operator's login and the Sites' processes). One that exists is left as it is; what is wrong with it is
-printed and does not stop the command. `phis site add`, `phis init` and adding a Site in the operator UI
-do the same.
+The directories are the two the configuration names and the server writes into: `media.local.rootDir`
+(default `/srv/phis/media`) and `sites.sourcePathRoot` (`/srv/phis/sites`). A missing one is created and
+handed to the stage's service account -- the owner of its `config/` directory, `phis:phis` from the package --
+with mode `0750` for the media root (uploads, served only through PhiS) and `0755` for the Site root
+(checkouts and release links, read by the operator's login and the Sites' processes). One that exists is left as it is; what is wrong with it is
+printed and does not stop the command. `phis site add` and adding a Site in the operator UI do the same.
 ## setup
 
 The setup pages (`/setup`) are served only while a window is open: until the moment in
@@ -251,8 +241,8 @@ Closes it now. Finishing the setup in the browser does the same.
 ### `phis setup status`
 
 The window and what is still missing, in the order the setup does it: database (`database.uri`), schema
-and Sites (read from the database), keys, operator; then the three configured directories (`media`,
-`sources`, `instances`), each done when it exists, is a directory, belongs to the stage's service account
+and Sites (read from the database), keys, operator; then the two configured directories (`media`,
+`sources`), each done when it exists, is a directory, belongs to the stage's service account
 (the owner of `config/`) and is writable by it -- otherwise the line says what is wrong and how to fix it.
 Then `email`: the last test email a target accepted (`phis email test`, or "Send test email" in the
 operator console) -- when, to whom, which target and queue id -- or that none was sent yet. A warning
@@ -422,6 +412,34 @@ the one of `/etc/apache2`, `/etc/nginx` and `/etc/caddy` that exists, none when 
 proxy is removed by taking its file out and reloading; the import line, Caddy's own certificates and, on
 Windows, the `phis.caddy` service stay.
 
+The stage's `.env` says where the server listens (`HOSTNAME`, `PORT`; without them `127.0.0.1:5301`), and
+`proxy`, `api` and `transport` send there. Next listens on one address: with a tunnel's address in `HOSTNAME`,
+the Sites on this host use that address too.
+
+## transport
+
+The web server name Site hosts elsewhere reach this Core by. See
+[AUTHENTICATION.md](../AUTHENTICATION.md#the-transport-host).
+
+```text
+phis transport nginx  --host <name> [--allow <address|cidr>]... [--tls] [--write]
+phis transport apache --host <name> [--allow <address|cidr>]... [--tls]
+phis transport caddy  --host <name> [--allow <address|cidr>]... [--tls]
+phis transport tls    --host <name> --email <address> [--allow <address|cidr>]...
+```
+
+The file forwards `/api/v1/*` and `/api/site/*`, never `/api/v1/operator/*`, to Core's transport port and
+answers 404 for the rest. Set `api.transportPort` in `config/phis-runtime.json` first (a free port from 1024
+to 65535, as 5311) and restart the instance; without it, or with a port the instance or another stage of
+the host serves on, the command stops. Core opens that port on `127.0.0.1` alone, so the web server runs on
+the Core machine.
+Without `--tls` only the certificate challenge is served (port 80), since keys never cross in plain HTTP.
+`transport tls` writes nginx's file, obtains the certificate and writes it again with HTTPS. Give `--allow`
+the addresses of the Site hosts; Apache and Caddy have no request limit of their own here. The remote Site
+takes `https://<name>` as its Core address. Over a tunnel, use the tunnel's address instead; no transport
+host is needed. A Site key is not accepted through the name `phis proxy` sets up, so no remote Site takes
+that one as its Core address.
+
 ## schema
 
 ### `phis schema check`
@@ -457,15 +475,16 @@ the key becomes part of; `site add` refuses any other key.
 
 ### `phis site list [--key <site key>]`
 
-Lists Sites (`key`, `enabled`, `hostname`, `name`), optionally one. JSON includes every column the
-CLI reads and the resolved `sourceLocale`.
+Lists Sites (`key`, `enabled`, `hostname`, `name`, `media-quota-bytes`, `media-used-bytes`), optionally one.
+JSON includes every column the CLI reads, the resolved `sourceLocale`, `mediaQuotaBytes` (number or `null`),
+`mediaUsedBytes` and `mediaReservedBytes` (held for running uploads).
 
 ### `phis site add`
 
 ```text
 phis site add --key <site key> --name <site name> --hostname <hostname> --public-base-url <url>
               --source-locale <locale> --default-locale <locale> [--available-locales <csv>]
-              --support-email <email> [--time-zone <iana zone>]
+              --support-email <email> [--time-zone <iana zone>] [--media-quota-bytes <n|none>]
 ```
 
 Creates a Site.
@@ -473,7 +492,7 @@ Creates a Site.
 | Flag | Required | Notes |
 | --- | --- | --- |
 | `--key`, `-k` | yes | Unique Site key. |
-| `--name`, `-n` | yes | Display name; also the mail sender name. |
+| `--name`, `-n` | yes | Display name; also the mail sender name. One line: control characters and line breaks are refused, here, in `site set`, the Site Admin's settings, the operator console and a settings import. |
 | `--hostname`, `-h` | yes | The host the Site answers on. |
 | `--public-base-url`, `-u` | yes | Absolute URL, e.g. `https://www.example.com`. |
 | `--source-locale` | yes | The locale content is authored in. Immutable once written. |
@@ -481,6 +500,7 @@ Creates a Site.
 | `--available-locales` | no | Comma-separated additional locales. |
 | `--support-email`, `-e` | yes | `--email` is accepted as an alias. |
 | `--time-zone` | no | The IANA zone the Site's dates and times are shown in, e.g. `Europe/Berlin`; `UTC` when absent. Stored in its canonical spelling. |
+| `--media-quota-bytes` | no | The operator's limit on the Site's whole media library in bytes (see `site set`); none when absent. JSON `mediaQuotaBytes`. |
 
 Every locale must be listed in `translation.supportedLocales` (default: `["en"]`).
 
@@ -494,7 +514,7 @@ the runtime file is restored. Refuses when an override with a `sourceLocale` alr
 key. Then creates the configured directories that are missing, as `phis install` does; one that cannot
 be made or is wrong is a warning (JSON `directoryProblems`), and the Site stays created.
 
-### `phis site set --key <site key> [--name] [--hostname] [--public-base-url] [--support-email] [--time-zone] [--default-locale] [--users-access-log-days] [--billing-quota-bytes] [--billing-quota-objects] [--billing-retention-years]`
+### `phis site set --key <site key> [--name] [--hostname] [--public-base-url] [--support-email] [--time-zone] [--default-locale] [--users-access-log-days] [--billing-quota-bytes] [--billing-quota-objects] [--billing-retention-years] [--media-quota-bytes]`
 
 Updates the given fields; at least one is required. `--default-locale <l>` makes `l` the default locale
 and adds it to the available ones (it must be in `translation.supportedLocales`); the source language
@@ -508,6 +528,14 @@ period of billing documents (default 10; 8 for a German Site): a document is kep
 year plus this period, both in the Site's time zone (`--time-zone`), fixed when it is issued, so a change applies to documents issued afterwards. The Site-wide `--entitlement-grace-days` is gone with
 phis-contracts 0.9: every subscription carries its own grace. Also rewrites the mail sender
 (`no-reply@<hostname>`), the sender name and the contact recipient from the resulting values.
+
+`--media-quota-bytes <n|none>` limits the Site's whole media library in bytes: every Space of every kind,
+copied CDN files and open CDN uploads included ([GROUPS_AND_STORAGE.md](../GROUPS_AND_STORAGE.md), section 7).
+It counts bytes, not files, because Core keeps no file count per Space; CDN links, Add-on `storage:v1`
+stores and billing documents are not in it, and image variants, font subsets and staging files take disk
+space beyond it. A limit below current use is allowed and warned about on stderr: nothing is deleted, new
+files are refused until use falls below it. `0` takes nothing new, `none` lifts it. `phis cdn publish` and CDN
+adopt are not bound by it. JSON adds `mediaQuotaBytes`, `mediaUsedBytes` and `mediaReservedBytes`.
 
 ### `phis site enable|disable --key <site key>`
 
@@ -562,7 +590,10 @@ phis site import --site <site key> --file <file.json> [--parts <part,...>] [--dr
 A Site's published Builder state as one file, and the way back onto the same Site or another one --
 on this installation or another. Both are carried out by Core (the Builder's save and publish run in
 the server process), so both need `--api-base-url` and `api.internalToken`; the CLI reads and writes the
-file and states the Site's Module packages from `config/phis-modules.json`.
+file. The Site's Module packages are those of the releases it runs, as its hosts reported them
+([`site builds`](#phis-site-builds-listforget)); where none has, both are refused (409 `no_build_report`),
+which `--ignore-module-fingerprint` lifts for an import. A member does the same through
+`/api/site/cms/export` and `/api/site/cms/import*` ([API.md](./API.md)).
 
 **Parts.** `settings`, `theme`, `modules`, `structure`, `pages`, `navigation`, `translations`. Without
 `--parts` an export holds every part but `settings`; an import applies every part the file holds.
@@ -573,8 +604,8 @@ file and states the Site's Module packages from `config/phis-modules.json`.
 | `settings` | Name, support address, time zone, default and available locales. Never the hostname, the public URL, the sender address derived from them or a secret. Only with `--parts settings`. Written at once, in one transaction; locales are only added. |
 | `theme` | Every stored Theme (`site_theme_scopes`), published revision: label and Theme; and `live`, the key of the stored Theme the Site shows (`null` when it shows none of them). |
 | `modules` | Per Area, the published Module selection (`{ modules }` of the Modules revision). |
-| `structure` | Per Area, the published structure revision (the shell tree) and the content bound to its Widgets. |
-| `pages` | Every published, not deleted Page the Site stored: its own Pages by path, Module Page overrides by Module and preset; tree, bound content, title and description in the source language. |
+| `structure` | Per Area, the published structure revision (the shell tree) and the content bound to its Widgets; and the header and footer content that no tree of the file binds. |
+| `pages` | Every published, not deleted Page the Site stored: its own Pages by path, Module Page overrides by Module and preset; tree, bound content, title and description in the source language; and the content written on Module Pages that no tree of the file binds. |
 | `navigation` | Every Navigation's published overlay (custom items, overrides, hidden items). |
 | `translations` | The Site's own translation store (`tr_site_msg`/`tr_site_lang`): every message with its answers per locale. Never the global store. |
 
@@ -585,10 +616,10 @@ Site id and no path on disk. Its outline:
 ```json
 {
   "format": "phis-site-transfer",
-  "version": 1,
+  "version": 2,
   "origin": "sha256:…",
   "sourceLocale": "en",
-  "modulePackages": { "fingerprint": "sha256:…", "packages": [{ "name": "@phis/shop", "spec": "^0.15.0" }] },
+  "modulePackages": { "fingerprint": "sha256:…", "packages": [{ "name": "@phis/shop", "version": "0.18.0" }] },
   "references": {
     "assets": { "<asset id>": { "space": "site", "folder": "Brand", "name": "logo.svg", "checksum": "sha256:…" } },
     "pages": { "<page scope id>": { "area": "public", "path": "/contact" } }
@@ -596,9 +627,12 @@ Site id and no path on disk. Its outline:
   "parts": {
     "theme": { "version": 1, "themes": { "default": { "label": "default", "theme": {} } }, "live": "default" },
     "modules": { "version": 1, "areas": { "public": { "config": { "modules": {} } } } },
-    "structure": { "version": 1, "areas": { "app": { "tree": {}, "content": {} } } },
-    "pages": { "version": 1, "pages": [{ "area": "public", "path": "/about", "ownerModuleId": null, "presetKey": null,
-      "meta": { "title": "About", "description": null }, "tree": {}, "content": {} }] },
+    "structure": { "version": 2, "areas": { "app": { "tree": {}, "content": {} } },
+      "contents": [{ "instanceId": "…", "area": "public", "storage": "asset", "value": 12, "published": true }] },
+    "pages": { "version": 2, "pages": [{ "area": "public", "path": "/about", "ownerModuleId": null, "presetKey": null,
+      "meta": { "title": "About", "description": null }, "tree": {}, "content": {} }],
+      "contents": [{ "instanceId": "…", "area": "public", "ownerModuleId": "@phis/ui/modules/public", "presetKey": "…",
+        "storage": "text", "value": "Welcome", "published": true }] },
     "navigation": { "version": 1, "menus": { "public:header": { "overlay": {} } } },
     "translations": { "version": 1, "entries": [{ "ctx": "", "msg": "Hello", "translations": { "de": "Hallo" } }] },
     "settings": { "version": 1, "name": "…", "supportEmail": "…", "timeZone": "UTC", "defaultLocale": "en", "availableLocales": ["en"] }
@@ -606,13 +640,29 @@ Site id and no path on disk. Its outline:
 }
 ```
 
-Every part carries its own `version`; a reader refuses a version it does not know. `content` maps a bound
+Every part carries its own `version`; a reader refuses a version it does not know, of the file or of a part. A
+file of version 1 is refused (`version is 1; this PhiS reads version 2. Export the Site again …`). `content` maps a bound
 Widget's instance id to `{ storage, value, published }`: the published text (or Asset id), else the
-current one with `published: false`. Asset and Page ids stay in the trees as the source had them and are
+current one with `published: false`. An `asset` value is `null` where the content shows no image. A text a Publisher took off the source's live Site also says
+`withdrawn: true`; the import marks it so, a Page publish on the target leaves it offline, and only publishing
+the text itself puts it live. An import that publishes also takes such a text off the target's live Site; one
+into Drafts leaves a text the target shows live and unmarked. Asset and Page ids stay in the trees as the source had them and are
 listed once in `references`; `origin` is an opaque mark of the source Site, not its id. Page paths are read
 as the Builder stores them (one leading slash, none trailing); two entries for one Page are refused. An
 export reads every part from one snapshot of the database (read-only `REPEATABLE READ`), so a publish
 meanwhile cannot leave a Navigation pointing at a Page the file does not hold.
+
+**Content on no stored tree.** Text and images an Author wrote on a Module's Page, or on a header or footer,
+that the Site has never saved as a tree hang on the preset Widget's instance id, which is the same on every
+Site. They travel in `contents` of the `pages` part (with `area`, `ownerModuleId`, `presetKey`) and of the
+`structure` part (with `area`), one entry per Widget with the same `storage`, `value`, `published` and
+`withdrawn` as in a tree's `content`; an image is listed in `references.assets`. No writer is named. Not
+carried: content of a Site's own nodes that no published tree binds. An import writes them on the same ids, as
+drafts, in one transaction, and with `--publish` puts live what was live on the source; a Module Page whose
+Module the target is not built with is a `missingModules` blocker. A draft of such a content has no Page Draft
+to publish: publish it in the Editor, or import with `--publish`. `--only pages:<area>@<module>#<preset>` takes
+a Module Page's override and these contents, `--only structure:<area>` the Area's tree and these; naming a Site
+Page takes none of them. An entry never deletes: content the target holds gets a new version.
 
 **Import.** Three steps, the same with and without `--dry-run`: Core reads the target, plans, and --
 unless it is a dry run -- applies.
@@ -638,7 +688,7 @@ unless it is a dry run -- applies.
   published on the source -- so a failure among the Drafts leaves the live Site as it was. Of the Themes,
   only the file's `live` one becomes the Site's; the others are published as stored Themes. An import
   deletes nothing the file does not hold.
-- **A failure stops the import** and answers `{ error, failedScope, applied }`: the scope it stopped at
+- **A failure stops the import** and answers `{ error, failedScope, applied, contentsApplied }`: the scope it stopped at
   and what stayed written (as Drafts, or published where publishing had begun). A placeholder Draft whose
   tree was not written is discarded again, and a Page scope the import created with it removed unless
   something written meanwhile points at it. A conflict with another write -- a Working Draft opened on a
@@ -673,34 +723,36 @@ target has checked. One never comes with the other.
   "unresolved": [{ "kind": "asset", "sourceId": 12, "identity": { "space": "site", "folder": "Brand", "name": "logo.svg", "checksum": null }, "reason": "missing" }],
   "invalid": [],
   "openDrafts": [],
-  "scopes": [{ "part": "pages", "scope": "page:public/about", "action": "create" }],
+  "scopes": [{ "part": "pages", "scope": "pages:public/about", "action": "create" }],
+  "contents": [{ "instanceId": "…", "scope": "pages:public@@phis/ui/modules/public#home", "action": "create", "published": true }],
   "translations": null,
   "blockers": ["1 reference(s) have no counterpart on the target; see unresolved."],
   "ready": false
 }
 ```
 
-Applied, the answer adds `applied` (`[{ part, scope, revisionId, published }]`) and
-`translationsWritten`. `scope` is `theme:<key>`, `modules:<area>`, `area:<area>`, `page:<area><path>`,
-`page:<area>@<module>#<preset>`, `navigation:<key>`, `settings`, `translations`, or `live-theme` (with
-`--publish`, the switch of the Site's Theme to the file's `live` one); `action` is
+Applied, the answer adds `applied` (`[{ part, scope, revisionId, published }]`),
+`contentsApplied` (`[{ instanceId, scope, published }]`, the content on no stored tree) and
+`translationsWritten`. A failed import answers `contentsApplied` beside `applied`. `scope` is `theme:<key>`, `modules:<area>`, `structure:<area>`, `pages:<area><path>`,
+`pages:<area>@<module>#<preset>` or `navigation:<key>`; it is `null` for the settings, the translations and
+the switch of the Site's Theme to the file's `live` one (part `theme`, with `--publish`), which `part` then
+tells apart; `action` is
 `create`, `update` or `unchanged`, and an unchanged scope is not written. `unresolved[].reason` is
 `missing`, `ambiguous` (with `candidates`), `personal` (a file of someone's own Space) or `unknown`.
 `phis site export --json` prints `{ ok, action: "site.export", site, file, bytes, parts, modulePackages,
-references: { assets, pages } }`. These shapes are stable; a later Site route answers the same.
+references: { assets, pages } }`. The Site routes answer the same shapes (`@phis/contracts/site-transfer`).
 
 Not a database backup: revision history, Drafts, Media files, people, groups, grants and Add-on data
 are not in the file.
 
-### `phis site credential issue|rotate|revoke|list|generate|add`
+### `phis site credential issue|rotate|revoke|list|add`
 
 ```text
 phis site credential issue    --site <site key> --out <file> [--label <text>]
 phis site credential rotate   --site <site key> --out <file> [--label <text>] [--revoke-previous]
 phis site credential revoke   --site <site key> --id <key id>
 phis site credential list     --site <site key>
-phis site credential generate --out <file>
-phis site credential add      --site <site key> --sha256 <hex> [--label <text>]
+phis site credential add           --site <site key> --sha256 <hex> [--label <text>]
 ```
 
 A Site's transport keys (`phis.site_credentials`, [DB.md](../DB.md#phissite_credentials)): what the Site
@@ -715,9 +767,8 @@ authorizes the caller itself.
   without a newline. Never standard output; `--json` prints `{ ok, action, site, credential, file, revoked }`
   with `credential` as `list` shows it, never the key. Core keeps only its SHA-256. The Site's unit loads
   the file: `LoadCredential=phis-site-credential:<file>`; restart the Site. Run as root, the file goes to
-  the owner of the directory it is written into (the Site's `config/`, so its account's, as after `init`);
-  `phis update` and `phis site check` read `config/phis-site-credential` in the Site's source root, so put
-  it there for the Site's account.
+  the owner of the directory it is written into (the Site's `config/`, so its account's); `phis-site` reads
+  `config/phis-site-credential` in the Site's source root, so put it there for the Site's account.
 - `rotate` issues the next key the same way. The previous keys stay active, so the Site keeps working until
   it restarts on the new one; then `revoke --id` them -- or pass `--revoke-previous` to revoke every other
   active key of the Site at once, for a Site that already runs on the new file.
@@ -725,13 +776,8 @@ authorizes the caller itself.
   that long per instance). A revoked key is never active again; issue another.
 - `list` prints every key of the Site: `id`, `label`, `flags`, `state` (`active` or `revoked`),
   `createdAt`, `lastUsedAt` (to within an hour). `--json`: `{ ok, action, site, credentials: [...] }`.
-- `generate` runs on the Site's host and makes a key there, for a Site whose host is not the Core host: it
-  writes the key into `--out` exactly as `issue` does (a new file, `0600`, the key alone without a newline,
-  `phisk_` and 32 random bytes in base64url) and prints only its SHA-256, 64 hexadecimal digits. It needs
-  neither the database nor the Site row. `--json`: `{ ok, action: "site.credential.generate", file, sha256 }`.
-  Run it as root for a file only systemd reads (`/etc/phis/sites/<key>/core.credential`, say), or as the
-  Site's account for the file `phis update` reads (`<source path>/config/phis-site-credential`).
-- `add` registers a key made elsewhere by its SHA-256 alone: the key never leaves the Site's host and
+- `add` registers a key made elsewhere -- on the Site's host with `phis-site credential generate`, which
+  prints only the digest -- by its SHA-256 alone: the key never leaves the Site's host and
   never passes through Core, which stores only the digest anyway. `--sha256` takes exactly 64 hexadecimal
   digits (either case); a digest registered already, for any Site, is refused. The key is active at once,
   like an issued one, and rotation works the same way: `add` the next, restart the Site on it, `revoke`
@@ -746,9 +792,70 @@ authorizes the caller itself.
   sha256sum /etc/phis/sites/acme/core.credential | cut -d' ' -f1   # for --sha256 on the Core host
   ```
 
-  `generate` is the one to prefer where `phis` is installed: the same format as an issued key (the
-  prefix makes a leaked key recognisable as one), no newline to forget, and a file that cannot overwrite
-  another.
+  `phis-site credential generate` is the one to prefer where `phis-site` is installed: the same format as an
+  issued key (the prefix makes a leaked key recognisable as one), no newline to forget, and a file that cannot
+  overwrite another.
+
+### `phis site builds list|forget`
+
+```text
+phis site builds list   --site <site key> [--not-reported-since <time>]
+phis site builds forget --site <site key> --host <host id>
+```
+
+What each host of the Site reported it holds (`POST /api/v1/site/build-report`): its releases, their Module
+packages and the instances that run them. Core decides from it which Module pictures may be deleted, whether
+[`addon site --enable`](#phis-addon-site---addon-id---site-key---enable----disable) finds a Module half, and
+what an export states as the Site's packages. A report replaces what its host reported before; `forget`
+removes the report of a host that was retired.
+
+A host reports when it builds or switches releases, not on a clock, and what it last said counts until it
+reports again or is forgotten. `list` marks a host without a report since `--not-reported-since`
+(a date or time; else 30 days ago; `--json`: `hosts[].silent`). Once any host has reported, a host that
+never did counts for nothing. A Site holds the reports of at most 32 hosts; a further one is refused (409).
+
+### `phis site well-known set|list|remove`
+
+```text
+phis site well-known set    --key|-k <site key> --name <name> --file <path|-> [--content-type <type>]
+phis site well-known list   --key|-k <site key>
+phis site well-known remove --key|-k <site key> --name <name>
+```
+
+The files a Site answers under `/.well-known/<name>`: app associations (`apple-app-site-association`,
+`assetlinks.json`), password autofill, domain verifications, `security.txt`. They are kept in the database, so
+every instance and every host of the Site serves the same, and the web server needs no location of its own.
+The same files are served on every hostname the Site answers on; there is no setting per hostname. The
+Site's Maintainer and Admin keep them too (`/api/site/admin/well-known`).
+
+- **Name:** one or more segments separated by `/` (`pki-validation/file.txt`), at most 4 segments and 128
+  characters; a segment starts with a letter or digit and holds letters, digits, `.`, `_` and `-`.
+  `acme-challenge` (the web server's) and `change-password` (the Site redirects it to the account's security
+  page) are reserved as the first segment.
+- **Size:** 1 byte to 128 KiB per file, 20 files per Site.
+- **Content type:** `apple-app-site-association` and `*.json` are `application/json` and must parse (UTF-8,
+  no byte order mark), `*.txt` is `text/plain; charset=utf-8`, `*.xml` is `application/xml`. Any other name
+  needs `--content-type`, one of those or `application/octet-stream`. HTML, script and SVG are refused.
+- `--file -` reads standard input. `set` replaces a file of the same name.
+
+These files prove control of the domain: a write is logged with who made it -- the administration routes in
+the Site's log (`site.well_known.set|removed`), the command as a JSON line on standard error. They are not
+part of a Site export or import. `security.txt` carries an `Expires` line that nobody renews for you.
+
+### `phis site token issue|list|revoke`
+
+```text
+phis site token issue  --site <site key> --user <email|user id> --scope <names> --label <text> --out <file> [--expires <days>]
+phis site token list   --site <site key> [--user <email|user id>]
+phis site token revoke --site <site key> --id <token id>
+```
+
+[Member tokens](../AUTHENTICATION.md#member-tokens) for staff, over the database. `--scope` is a comma list of
+`read`, `content`, `structure`, `publish`, `members`, `settings`, `commands`, `media`. `issue` writes the token
+to `<file>` (must not exist, 0600) and never prints it; no second factor is asked, and the Site Admin sees the
+token marked as issued by the operator. `--label` is one line without control characters. 90 days without
+`--expires`, 365 at most. A token with `members` can
+give roles that outlast it: not one for an agent.
 
 ### `phis site customer-numbers assign --key|-k <site key> [--dry-run]`
 
@@ -846,23 +953,6 @@ with `--site` on that one. For somebody who lost the device and the codes: they 
 provider and enrol anew where the Site requires a second factor. A Site Admin does the same for one of their
 users on the Users page (Reset second factor). An empty `--site` value is refused.
 
-### `phis site check --key <site key> [--url <base url>] [--path <site source path>]`
-
-Asks a running Site which of its Modules are deactivated because a server capability is missing:
-`GET <base url>/api/site/module-diagnostics` with the Site's own key in `x-phis-token`, read from
-`<path>/config/phis-site-credential` (the file its unit loads; `--path` defaults to the Site's configured
-source directory). The Site answers its own key only, never the operator's token. The base URL
-defaults to `http://<host>:<port>` of the Site's first configured instance (see
-[`site config`](#phis-site-config)). Exits `1` when a Module is deactivated. Requires the key file and a
-reachable Site. Run it after server or Site updates.
-
-Also reads the installed packages in the Site's configured source directory and the Module media mapping
-from the Core in `config/site-runtime.json`. Warns once per declared file or folder without an Asset or
-Folder, including a hand binding whose target was deleted. Each warning names the package and key and
-gives `phis module media sync --site <site key>` as the remedy. This check is read-only and does not repair
-media. Media inspection or Core connection failures are warnings; they do not change the capability
-diagnostic's exit status. No media request is made when no installed package declares media.
-
 ### `phis site config`
 
 Instance locations are derived from `phis-config.json` unless overridden in
@@ -871,13 +961,16 @@ Instance locations are derived from `phis-config.json` unless overridden in
 | Value | Default |
 | --- | --- |
 | Source path | `<sites.sourcePathRoot>/<key>`, `sites.sourcePathRoot` defaults to `/srv/phis/sites` |
-| Instance path | `<sites.instancePathRoot>/<key>`, default root `/srv/phis/instances` |
+| Instance path | `<source path>/current`; numbered instances `<source path>/current@<n>` |
+| Instances on the Site's host | `sites.overrides.<key>.localInstances`, `1` (1 to 16) |
+| Limits | `sites.limits` and `sites.overrides.<key>.limits`; none unless set |
+| `phis-site` for the build unit | `sites.overrides.<key>.cliPath`, `/usr/bin/phis-site` |
 | Port | `<sites.basePort> + <site id>`, `sites.basePort` defaults to `52000` |
 | Host | `localhost` |
 | Static pool | `<source path>/static-pool`, or `<sites.staticPoolPathRoot>/<key>` where that is set |
 | Releases the static pool keeps | `sites.staticPoolReleases`, `3` (an integer from 1 to 50; anything else is an error) |
 
-The source path is also the default `--path` of `init`, `reconcile`, `update` and `module`.
+`phis-site` on the Site's host takes the source path from the host file `site config host` writes.
 
 #### `phis site config set source --key <site key> [--source-host <host> --source-port <port> --source-path <path>]`
 
@@ -891,10 +984,57 @@ unit runs as, and its group. What is given is set and what is left out removed; 
 and the unit runs as `phis` with that account's own group again, as every Site did before 0.15. A name is
 read strictly, here and wherever the unit is made: a lower-case letter or `_`, then lower-case letters,
 digits, `_` or `-`, at most 32; anything else, and `root`, is an error (`config validate` reports it too).
-Refused while the Site's `source` or `instances` override lies in `phis-runtime.json`, which the Site's
-own account cannot read (see [Running a Site as its own user](#running-a-site-as-its-own-user));
-`set source` and `add` refuse the same for a Site that has a `user`. `--json`: `{ ok, action:
-"site.config.set.user", key, user, group, account: { user, group } }`. Render the unit again afterwards.
+`--json`: `{ ok, action: "site.config.set.user", key, user, group, account: { user, group } }`. Render the
+unit again afterwards.
+
+#### `phis site config set limits [--key <site key>]` and `set instances --key <site key> --count <n>`
+
+```text
+phis site config set limits [--key <site key>] [--memory-max-mb <n>] [--instance-memory-max-mb <n>]
+                            [--build-memory-max-mb <n>] [--cpu-quota-percent <n>] [--tasks-max <n>]
+phis site config set instances --key <site key> --count <n>
+```
+
+`set limits` writes `sites.limits`, or with `--key` `sites.overrides.<key>.limits`, which is laid over it field
+by field. What is given is set and what is left out removed. `memoryMaxMb`, `cpuQuotaPercent` and `tasksMax`
+bound the Site's slice (every instance and the build together), `instanceMemoryMaxMb` each instance,
+`buildMemoryMaxMb` the build. An instance past its own limit is killed alone and restarted. No limit is
+preset: a build's need depends on the host, and too small a figure ends builds.
+
+`set instances` writes `sites.overrides.<key>.localInstances` (1 removes it) and refuses a port something else
+on that host takes. The number was `--instances <n>` on each render until 0.18; the flag is refused with this
+command, and `site config nginx|apache|caddy|systemd|host|bundle` refuse to render one instance while the
+host's `phis-site-<key>@.service` numbers several. `--json`: `{ ok, action, site, limits }` and `{ ok, action, site, count }`.
+
+#### `phis site config slice|build|polkit|host|bundle`
+
+```text
+phis site config slice|build|polkit|host --key <site key>
+phis site config bundle --key <site key> --out <directory>
+```
+
+What root puts on a Site's host, made from the operator's configuration alone and never from a file the
+Site's account writes:
+
+- `slice`: `phis-site-<key>.slice`, with a `-` of the key written `\x2d` (a `-` is a level of systemd's slice
+  hierarchy); the Site's units name it (`Slice=`).
+- `build`: `phis-site-<key>@build.service`, the unit that builds: `Type=oneshot` as the Site's account, in its
+  slice, hardened like the Site's units, `npm_config_cache` in the Site's tree,
+  `ExecStart=<cliPath> build-run <key>`, `TimeoutStartSec=10400` (the up to 5000 s `phis-site` waits for a
+  free build slot of the host, plus 5400 s for the build itself).
+- `polkit`: `/etc/polkit-1/rules.d/60-phis-site-<key>.rules`: the Site's account may `restart` its own units and
+  `start` and `stop` its build, nothing else. Needs the package `polkitd`.
+- `host`: `/etc/phis/sites/<key>.json` (`PhisSiteHostFile`): source, static pool, build unit, and per instance
+  id, port, link, unit and runtime directory. A development host removes `buildUnit` from it.
+- `bundle`: all of these, the unit, and the configuration of the stage's web server (nginx where the stage
+  names none) as files in a new or empty directory, with `install.sh`, which root runs on the Site's host and
+  which puts each at its path. It reloads and enables nothing. Root runs what lies there, so a directory that
+  exists is refused where the caller does not own it, another account can write it, or it is a link; name one
+  of `mktemp -d`, not a fixed name under `/tmp`.
+
+A unit is refused where the Site's source or instance path holds a blank, a quote, a backslash, `%` or `$`;
+control characters and backslashes of the Site's name are blanks in `Description=`. In nginx's names a key
+without `.` and `_` is `phis_site_<key>` (`-` as `_`), one with either `phis_sitex_<key>_<separators>`.
 
 #### `phis site config add --key <site key> --instance-host <host> [--instance-port <port>] --instance-path <path>`
 
@@ -908,10 +1048,10 @@ Removes every listed instance on that host.
 #### `phis site config nginx|apache|caddy|systemd|docker-compose|runtime --key <site key>`
 
 ```text
-phis site config nginx   --key <site key> [--source] [--tls] [--instances <n>]
-phis site config apache  --key <site key> [--tls] [--instances <n>]
-phis site config caddy   --key <site key> [--tls] [--instances <n>]
-phis site config systemd --key <site key> [--instance <n> | --instances <n>]
+phis site config nginx   --key <site key> [--source] [--tls]
+phis site config apache  --key <site key> [--tls]
+phis site config caddy   --key <site key> [--tls]
+phis site config systemd --key <site key> [--instance <n>]
 ```
 
 Prints a configuration snippet to stdout. Nothing is written or installed. `--tls` for Caddy makes the
@@ -926,13 +1066,13 @@ snippet is in `config` next to the Site record; `runtime --json` prints the stru
   - `map $http_upgrade $phis_site_<key>_connection`: `upgrade` when the request asks for a protocol
     upgrade, else empty;
   - `upstream phis_site_<key>` with a `server` line for **every** instance (`127.0.0.1:<port>` for a
-    local host, `<host>:<port>` otherwise; with `--instances` the numbered instances), each with
+    local host, `<host>:<port>` otherwise; with `localInstances` above 1 the numbered instances), each with
     `max_fails=1 fail_timeout=10s`, and `keepalive 64` and `keepalive_timeout 4s`;
   - a `server` block for `server_name <hostname>` on port 80 with `client_max_body_size 2g`;
     `gzip` for pages, RSC payloads, JSON, scripts and styles (`gzip_proxied any`, 1 kB and up) and the
     include of `/etc/nginx/snippets/phis-brotli[.]conf`, the Brotli settings the file's header lists,
     which nginx skips while the file does not exist; `location ^~ /_next/static/` aliased to
-    `<static pool>/_next/static/` (see [`site static`](#phis-site-static-synclist)) when an instance is on
+    `<static pool>/_next/static/` (`phis-site static`) when an instance is on
     this host, with `gzip_static on` and `Cache-Control: public, max-age=31536000, immutable`;
     `location = /api/site/ready` proxied like the rest but `allow 127.0.0.1; allow ::1; deny all;` (see
     below); and `location /` proxied to the upstream with `proxy_http_version 1.1`, `Host $http_host`,
@@ -947,13 +1087,13 @@ snippet is in `config` next to the Site record; `runtime --json` prints the stru
   together. With `--source`, the upstream is the source override instead and a `/_next/webpack-hmr`
   location for a development server is added, and `/_next/static/` is proxied like the rest. No TLS.
 - `apache`: a `VirtualHost *:80` with `ProxyPass / http://127.0.0.1:<port>/ ttl=4` for the primary
-  instance (the first local one, else the first); with `--instances` a `balancer://phis_site_<key>` over
+  instance (the first local one, else the first); with `localInstances` above 1 a `balancer://phis_site_<key>` over
   the numbered instances instead, each `BalancerMember ... ttl=4 hcmethod=GET hcuri=/api/site/ready
   hcinterval=5 hcpasses=1 hcfails=1`, so `mod_proxy_hcheck` takes a drained or starting instance out
   within 5 s and back once it answers 200; `/_next/static/` served from the static pool's
   `_next/static` with a rewrite to the `.br` or `.gz` copy the browser accepts; `BROTLI_COMPRESS;DEFLATE`
   (or `DEFLATE` without `mod_brotli`) for the proxied answers, whose request loses `Accept-Encoding`.
-  Needs `proxy proxy_http headers rewrite deflate` (and `brotli`); with `--instances` also
+  Needs `proxy proxy_http headers rewrite deflate` (and `brotli`); with several instances also
   `proxy_balancer lbmethod_byrequests proxy_hcheck`. `ttl=4` closes idle backend connections below Node's
   keep-alive timeout of 5 s, as nginx's `keepalive_timeout 4s`. `<Location "/api/site/ready">` has
   `Require local`.
@@ -975,20 +1115,16 @@ web server: Apache's `mod_proxy_hcheck` and Caddy's `health_uri` probe each inst
 rollout script asks `127.0.0.1:<port>`, and nginx does not probe. A load balancer in front of several hosts
 that has to probe through the web server is let in by adding its address beside the loopback ones.
 
-When an instance of the Site on this host runs a release the static pool holds no manifest of,
-`nginx`, `apache` and `caddy` print a warning on stderr (the snippet on stdout is unchanged): from that
-configuration its `/_next/static/` answers 404 until `site static sync` adds it. A warning, not a refusal:
-nothing is installed, and the pool is commonly filled between writing the file and reloading the server.
-
-The copies the web servers send are written by `phis update` ([INSTALL.md](./INSTALL.md), steps 7 and 8).
+The copies the web servers send are written by `phis-site update` ([INSTALL.md](./INSTALL.md), steps 7 and 8).
 - `systemd`: a unit for one instance, running `/usr/bin/node server.js` as `User=<account>` --
   `sites.overrides.<key>.user`, else `phis` -- with `Group=<group>` where `sites.overrides.<key>.group` is
   set ([`site config set user`](#phis-site-config-set-user---key-site-key---user-account---group-group)) in the
-  instance path, with `NODE_ENV=production`, `HOSTNAME=127.0.0.1`, `PORT=<port>`, `Restart=always`,
+  instance path, in the Site's slice (`Slice=`), with `MemoryMax=` where `instanceMemoryMaxMb` is set,
+  `StartLimitIntervalSec=60`, `StartLimitBurst=10`, `RestartSec=2`, with `NODE_ENV=production`, `HOSTNAME=127.0.0.1`, `PORT=<port>`, `Restart=always`,
   and a commented `Environment=PHIS_RENDER_CACHE_MB=128` (the per-process memory bound of the render
   cache), and `LoadCredential=phis-site-credential:<source path>/config/phis-site-credential`: the Site's
   key, which the Site reads from `$CREDENTIALS_DIRECTORY/phis-site-credential` and nowhere else
-  ([`site credential`](#phis-site-credential-issuerotaterevokelistgenerateadd)). `HOSTNAME` keeps the Site bound to loopback so only the proxy reaches it.
+  ([`site credential`](#phis-site-credential-issuerotaterevokelistadd)). `HOSTNAME` keeps the Site bound to loopback so only the proxy reaches it.
   Both kinds of unit are hardened: `NoNewPrivileges=yes`, `PrivateTmp=yes`, and one
   `InaccessiblePaths=-<path>` each for this stage's root (its `config/`, Add-ons and secrets), the
   configured media root (`media.local.rootDir`) and every Local Storage Profile's `rootDir` -- read from
@@ -999,111 +1135,23 @@ The copies the web servers send are written by `phis update` ([INSTALL.md](./INS
   static pool lies inside one of those directories is refused (move it out). The operator's Sites panel
   shows the same unit. Without
   `--instance` the unit is for the primary instance and has `RuntimeDirectory=phis-site-<key>`, where
-  [`site drain`](#phis-site-drainundrain---key-site-key---instance-n) leaves its file; `--instance <n>`
+  `phis-site drain` leaves its file; `--instance <n>`
   picks the n-th (from 0) as `site config runtime` lists them, so a Site with several instances gets one
   unit each (without a drain directory). Every unit stops gracefully: on `SIGTERM` Next closes its
   listener, finishes the requests it has and exits with 143 (`SuccessExitStatus=143`,
   `TimeoutStopSec=30`). There is no `ExecStop`; an instance is drained before it stops.
 
-  `--instances <n>` prints one template unit, `phis-site-<key>@.service`, for n instances on this host
+  With `localInstances` above 1 it prints one template unit, `phis-site-<key>@.service`, for those instances
   ([Several instances of a Site on one host](#several-instances-of-a-site-on-one-host)): instance i
-  runs from `<instance path>@<i>`, listens on the Site's port plus `100 * (i - 1)` (the unit lists
+  runs from `<source path>/current@<i>`, listens on the Site's port plus `100 * (i - 1)` (the unit lists
   `PHIS_SITE_PORT_<i>=<port>` and starts `node` with `PORT=${PHIS_SITE_PORT_%i}`; a number not listed
   refuses to start), sets `PHIS_SITE_INSTANCE=%i` and has `RuntimeDirectory=phis-site-<key>@%i` (`@`,
   which no site key holds, so instance 2 of `shop` and a Site keyed `shop-2` never share one). `nginx`,
-  `apache` and `caddy` with the same `--instances` pool those instances. 1 to 16 instances; a port that
-  something else on this host takes is refused: another Site's configured instance, another Site's
-  numbered instance (its `<instance path>@<n>` link exists here), or Core (`PORT` in the `.env` of this
-  stage and of every stage under `/srv/phis/stages`).
+  `apache` and `caddy` pool those instances. A port that something else on the same host takes is refused:
+  another Site's configured or numbered instance, or Core (`PORT` in the `.env` of this stage and of every
+  stage under `/srv/phis/stages`).
 - `docker-compose`: a service skeleton with a placeholder image.
 - `runtime`: the Site row and its resolved source and instance locations.
-
-### `phis site static sync|list`
-
-```text
-phis site static sync --key <site key> [--release <release id>]... [--path <site source path>]
-phis site static list --key <site key>
-```
-
-A Site's **static pool**: Next's build files (`.next/static`) of several releases side by side, which
-`site config nginx|apache|caddy` serve `/_next/static/` from. So instances on different releases can stand
-behind one web server: a page an instance still on the previous release rendered names that release's
-files, a browser that loaded a page before the switch asks for them after it, and both find them.
-
-```text
-<static pool>/                      <source path>/static-pool, or <sites.staticPoolPathRoot>/<key>
-  _next/static/...                  the files, as /_next/static/... addresses them, .br and .gz copies included
-  releases/<release id>.json        one manifest per release: { version, releaseId, buildId, files: [{ path, size, sha256 }] }
-```
-
-- `phis update` adds every release it builds, then prunes. Nothing else has to run for a Site that is
-  updated with it.
-- A file is only ever added, never replaced: names under `.next/static` carry a content hash or sit under
-  the build's id, so a name that comes again with other bytes is refused (exit 1). A `.br` or `.gz` copy
-  that differs from the pool's is another compression of the same original; the pool's stays. A file that
-  appears while it is being added is accepted with the same bytes and refused with others.
-- Adding and pruning hold an exclusive `flock` on `<static pool>/.lock` (util-linux `flock(1)`, waiting up
-  to 300 s), so two `update` or `sync` runs never meet; a rollout script can hold the same lock
-  (`flock <static pool>/.lock ...`). A release's manifest is written after its files, so the pool never
-  names files it lacks. Hosts without `flock(1)` (Windows) are refused.
-- Written by the Site's account, never root (refused): root writing in a tree that account owns follows
-  the links it placed there, and leaves files that account can no longer prune. Run it as the owner of the
-  Site's source (`sudo -u phis phis site static sync ...`, or the Site's own account).
-- Modes are set, not taken from the umask or the release: directories `2750`, files `0640` (manifests and
-  `.lock` too), each file written afresh so it takes the group of the directory it is made in. The web
-  server reads the pool through that group, never through "other": make the pool's directory
-  `<Site account>:www-data` (`www-data` on Debian and Ubuntu) with `2750`, and the setgid bit hands
-  `www-data` to everything below it, without the Site's account being in that group. A pool directory
-  `update` makes itself gets the Site account's own group. A pool made before 0.15 keeps its modes until
-  the commands in [Running a Site as its own user](#running-a-site-as-its-own-user) set them.
-- `appDirectory` in a release's `release.json` is read strictly: `""`, or a relative path below the release
-  without `.`, `..` or empty segments; anything else is an error.
-- Pruning keeps the newest `sites.staticPoolReleases` releases (default 3) and **every release an
-  instance on this host runs** -- what `<instance path>` and the numbered `<instance path>@<n>` link to --
-  and removes every other manifest and every file no kept manifest names. A release an instance runs is
-  never pruned, however old.
-- `sync` adds the releases `--release` names (directories under `<source>/.phis/releases`), or without
-  it the releases the Site's instances here run -- the directories their links lead to now -- and prunes.
-  An instance link that leads nowhere, or to a directory without `release.json`, is an error naming it.
-  Neither `sync` nor `list` needs the database: the Site's paths come from the configuration and its key. Run it once before a web server serves a Site
-  from its pool for the first time (a release built before the pool existed is not in it), and before an
-  instance goes back to a release the pool no longer holds (a rollback past the newest N).
-  `--json`: `{ ok, action: "site.static.sync", site, pool, keepReleases, added: [{ releaseId, buildId,
-  files, copied }], running, kept, removedReleases, removedFiles }`.
-- `list` prints the releases in the pool and which of them run here. `--json`: `{ ok, action:
-  "site.static.list", site, pool, keepReleases, releases: [{ releaseId, buildId, files, running }] }`.
-
-The pool's root is laid out as an asset prefix's origin is (`<prefix>/_next/static/...`). Several hosts
-serve the files from object storage behind a CDN instead (PHIS-SITE-HOST-ARCHITECTURE, Owner 15.12.): the
-same tree copied to a bucket, the Site built with `assetPrefix` pointing there, and the web server
-templates leave `/_next/static/` out. That step is not built in 0.15; the templates take the static
-source from one place (`resolveStaticSource`, `src/lib/site-deployment-config.ts`) so it is a switch there.
-
-### `phis site actions-key rotate --key <site key> [--path <site source path>]`
-
-Replaces the Site's Server Actions key, `<path>/config/next-server-actions-key` (`--path` defaults to the
-Site's source path from the configuration; no database), with 32 new random bytes in base64: written
-beside the old file with mode `0600` and the old file's owner, then renamed over it. Never printed;
-`--json`: `{ ok, action: "site.actions-key.rotate", site, file }`. Refused where the file does not exist
-(`update` makes the first key) or holds no key, and for an account that neither owns it nor is root.
-
-Nothing running changes: every release carries the key it was built with (see
-[`update`](#phis-update-site-key)). The next `update` builds with the new key, and it **takes effect with
-the next full rollout**, once every instance runs a release built after the rotation. While instances on
-releases from before and after run side by side, they do not know each other's Server Actions -- `@phis/ui`
-reloads the page once, as for any changed action. Rotate when a release or its build output may have been
-read by someone else.
-
-### `phis site drain|undrain --key <site key> [--instance <n>]`
-
-Takes one Site instance on this host out of rotation, or back. The Site answers its readiness itself
-(`@phis/ui`, below): `GET /api/site/ready` turns `503` while the file `drain` lies in the instance's runtime
-directory, `/run/phis-site-<key>` for the single unit, `/run/phis-site-<key>@<n>` for instance n of the
-template unit (`site config systemd`, `RuntimeDirectory=`). systemd removes that directory when the
-instance stops, so a restart is ready again by itself; `undrain` takes the file away earlier. Neither
-needs the database. Fails when the directory does not exist (the instance is not running, or its unit
-predates `RuntimeDirectory=`). `--json`: `{ ok, action: "site.drain"|"site.undrain", site, instance,
-file, changed }`.
 
 ### Several instances of a Site on one host
 
@@ -1123,17 +1171,10 @@ transport key. `instance` is the unit's instance number (`PHIS_SITE_INSTANCE`, `
 unit), `release` the release id from the `release.json` the instance runs (`null` for a development
 server). It does not ask Core: an unreachable Core would otherwise take every instance out at once.
 
-**Setting it up**, for a Site now running as the single unit `phis-site-<key>`:
-
-1. `sudo -u phis phis site static sync --key <key>` -- the pool, with the release the instance runs (as the
-   Site's account; root is refused).
-2. `phis site config systemd --key <key> --instances 2` into `/etc/systemd/system/phis-site-<key>@.service`;
-   `systemctl daemon-reload`.
-3. The links: `ln -sfn "$(readlink -f /srv/phis/instances/<key>)" /srv/phis/instances/<key>@1`, the same for
-   `@2`.
-4. `systemctl start phis-site-<key>@2` (its own port), then the web server's config with `--instances 2`
-   and a reload -- instance 1's port is the single unit's, which still answers on it -- then
-   `systemctl disable --now phis-site-<key>` and `systemctl enable --now phis-site-<key>@1 phis-site-<key>@2`.
+**Setting it up**, for a Site now running as the single unit `phis-site-<key>`: `phis site config set
+instances --key <key> --count 2`, then render the unit, the host file, the polkit rule and the web server's
+configuration again (`phis site config bundle`), install them as root, and switch the instances to a release
+with `phis-site release use` on the Site's host.
 
 **How the web server sees a drained or stopping instance.**
 
@@ -1143,8 +1184,8 @@ server). It does not ask Core: an unreachable Core would otherwise take every in
   failures: on `SIGTERM` the instance closes its listener and finishes the requests it has; a new
   connection is refused, and nginx sends that request to the other instance -- a `POST` as well, since
   nothing reached the stopping one -- and leaves the refusing one alone for `fail_timeout` (10 s); after
-  that it tries it again, by then started on the new release. A drain has no effect on nginx itself; the
-  script below still waits a grace period after it, for the balancers that probe. What nginx cannot avoid
+  that it tries it again, by then started on the new release. A drain has no effect on nginx itself;
+  `release use` still waits `--drain-wait` after it, for the balancers that probe. What nginx cannot avoid
   is the moment a stopping instance closes an idle pooled connection just as nginx sends on it: a `GET`
   is retried, a `POST` in that instant fails. To take even that out, take the instance out of nginx's
   upstream (`down`) and reload before stopping it.
@@ -1158,7 +1199,7 @@ behind one web server:
   the RSC payload carries the build id, Next 16 compares it with the page's and loads the target as a
   whole document instead (one hard navigation, no broken page).
 - Server Actions are encrypted and their ids salted with one key per Site, `config/next-server-actions-key`
-  (`phis update` makes it once and builds every release with it, `NEXT_SERVER_ACTIONS_ENCRYPTION_KEY`), so
+  (`phis-site update` makes it once and builds every release with it, `NEXT_SERVER_ACTIONS_ENCRYPTION_KEY`), so
   an action that did not change is the same action on both releases. One that changed or went is
   unknown to the other release; `@phis/ui` then reloads the page once.
 - `deploymentId` is not set: it only adds `?dpl=` to asset addresses for a CDN that keeps old
@@ -1171,64 +1212,25 @@ one release to a browser of the other, which Next answers with the hard navigati
 on one host each instance renders a page once after it starts, which is cheaper than that. A cache shared
 across hosts is object storage's, with the release in its keys -- not in 0.15.
 
-**Updating, one instance at a time** -- an example for one host, run as root; not something `phis` runs:
-
-```bash
-#!/usr/bin/env bash
-# Rolls the Site's instances on this host over to a release, one at a time. Run as root.
-set -euo pipefail
-SITE=acme
-RELEASE="$1"                          # a release id from `phis update`, under $SOURCE/.phis/releases
-SOURCE=/srv/phis/sites/$SITE
-INSTANCES=("1 53001" "2 53101")       # instance number and port, as `phis site config systemd --instances 2` lists them
-GRACE=10                              # the balancer's probe interval (5 s) plus the longest request
-
-ready_on() {                          # instance answers ready, on the release
-  curl -fsS "http://127.0.0.1:$1/api/site/ready" 2>/dev/null | grep -q "\"release\":\"$RELEASE\""
-}
-
-test -f "$SOURCE/.phis/releases/$RELEASE/release.json"
-sudo -u phis phis site static sync --key "$SITE" --release "$RELEASE"   # its files are served before it runs
-for entry in "${INSTANCES[@]}"; do
-  read -r n port <<<"$entry"
-  phis site drain --key "$SITE" --instance "$n"                          # /api/site/ready answers 503
-  sleep "$GRACE"
-  ln -sfn "$SOURCE/.phis/releases/$RELEASE" "/srv/phis/instances/$SITE@$n.next"
-  mv -T "/srv/phis/instances/$SITE@$n.next" "/srv/phis/instances/$SITE@$n"
-  systemctl restart "phis-site-$SITE@$n"     # finishes its requests, starts on the release, no longer drained
-  for _ in $(seq 60); do ready_on "$port" && break; sleep 2; done
-  ready_on "$port" || { echo "instance $n is not ready on $RELEASE; the others still run the previous release" >&2; exit 1; }
-done
-sudo -u phis phis site static sync --key "$SITE"   # keeps the newest releases and the running one, drops the rest
-```
-
-A rollback is the same script with the previous release id: `site static sync --release` puts its files
-back where the pool has dropped them.
+**Updating, one instance at a time** is `phis-site release use <id>` on the Site's host: it adds the release's
+files to the static pool, then per instance drains it, switches its link, restarts it and waits until it is
+ready on the new release, and goes back where it is not. `phis-site release rollback` puts every instance back
+to what it ran before the last `release use` or `rollback`. One lock per Site keeps `release use`, `rollback`,
+`restart` and `prune` from running at once.
 
 ### Running a Site as its own user
 
 A Site can run under a Linux account of its own instead of `phis` (0.15: one account per Site, which both
-builds and runs it). The account owns the Site's tree, builds it with `phis update` and runs it through
+builds and runs it). The account owns the Site's tree, builds it with `phis-site update` and runs it through
 its unit; it reads none of the Core's secrets, no other Site's files and no media. Rules:
 
 - **A Site's account is never in the group `phis`**, nor in `www-data`. The Core's `config/`, its
   Add-ons and the media are `phis`'s and its group's; the web server reads the Site's static pool through
   the pool directory's group.
-- **As the Site's account:** `phis update`, `phis reconcile` (no database: the Site's key and
-  `phis-config.json` give its paths), `phis site static sync|list`, `phis site actions-key rotate`,
-  `phis site drain|undrain`, `phis site credential generate`. They read `phis-runtime.json` only where
-  the account may, which a Site's own account may not; then they say so (`Note: ... is not this account's
-  to read`) and take the Site's settings from `phis-config.json` alone. Any other failure to read a
-  configuration file stops them.
-- **As the operator (root or `phis`):** everything with the database or the Core's files -- `phis init`
-  (registers the Site's key), `phis site config set|add|del|systemd|nginx|apache|caddy`, `phis site
-  credential issue|rotate|revoke|add`, `phis module add|del|sync|check` (they change `phis-modules.json`;
-  run as root they hand what they write in the Site's tree to its owner), `phis update --as` (it needs
-  `api.internalToken` and says so when it cannot read it), and the web server and the unit themselves.
-- **A Site with a `user` keeps its path overrides out of `phis-runtime.json`.** Its account cannot read
-  that file, so `sites.overrides.<key>.source` and `.instances` for it there are refused (by `site config
-  set user`, `set source`, `add`, `config validate` and by every command on the Site's host that can read
-  the file); put them under `sites.overrides.<key>` in `phis-config.json`, or use the derived paths.
+- **As the Site's account:** `phis-site` on the Site's host. It reads the host file and the files of the Site,
+  never this stage's configuration or database.
+- **As the operator (root or `phis`):** `phis` -- `site add`, `site config set|add|del|systemd|slice|build|polkit|host|bundle|nginx|apache|caddy`,
+  `site credential issue|rotate|revoke|add` -- and installing what these render.
 
 Steps, as root, for a Site `acme` (account `phis-acme`):
 
@@ -1239,33 +1241,34 @@ adduser --system --group --home /var/lib/phis-sites/acme --shell /usr/sbin/nolog
 # 2. The Site's tree is the account's: source, releases, build output, config/ with its key.
 install -d -o phis-acme -g phis-acme -m 0750 /srv/phis/sites/acme
 #    an existing Site: chown -R phis-acme:phis-acme /srv/phis/sites/acme
-#    phis init acme --api-base-url <core url>   (as root: every file it writes goes to phis-acme)
 
-# 3. The unit runs as the account.
+# 3. The units run as the account.
 phis site config set user --key acme --user phis-acme --group phis-acme
 
 # 4. The static pool outside the Site's tree, read by the web server through its group.
-#    In phis-config.json: "sites": { "staticPoolPathRoot": "/srv/phis/static", ... }
+#    In phis-runtime.json, inside "sites": "staticPoolPathRoot": "/srv/phis/static"
+#    (on Debian phis-config.json is the packaged file, which an upgrade replaces).
 install -d -o root -g root -m 0755 /srv/phis/static
 install -d -o phis-acme -g www-data -m 2750 /srv/phis/static/acme
-#    The instance links stay under sites.instancePathRoot (/srv/phis/instances, root- or phis-owned);
-#    the operator switches them (ln -sfn) as before.
+#    The release links are current (current@<n>) in the Site's tree.
 
 # 5. The Site's key, written as the account (0600), and its digest registered with the Core.
-sudo -u phis-acme phis site credential generate --out /srv/phis/sites/acme/config/phis-site-credential
+sudo -u phis-acme phis-site credential generate acme --path /srv/phis/sites/acme
 phis site credential add --site acme --sha256 <digest printed above> --label "own user"
-#    (phis init does both itself; phis site credential issue --site acme --out <file>, run as root,
-#    writes a new key and hands the file to the owner of its directory.)
 
-# 6. Build as the account, then fill the pool before the web server reads from it.
-sudo -u phis-acme -H phis update acme
-sudo -u phis-acme -H phis site static sync --key acme
+# 6. Units, polkit rule, host file and web server, installed as root.
+#    Into a new directory only root can write, since root runs what lies in it.
+out=$(mktemp -d /root/phis-bundle.XXXXXX)
+phis site config bundle --key acme --out "$out" && sh "$out/install.sh"
+#    Enable the web server file the bundle installed (nginx; Apache: a2ensite phis-site-acme).
+ln -s /etc/nginx/sites-available/phis-site-acme /etc/nginx/sites-enabled/
+nginx -t && systemctl reload nginx && systemctl daemon-reload
 
-# 7. The web server and the unit, rendered again.
-phis site config nginx --key acme --tls > /etc/nginx/sites-available/acme.conf   # alias <pool>/_next/static
-nginx -t && systemctl reload nginx
-phis site config systemd --key acme > /etc/systemd/system/phis-site-acme.service
-systemctl daemon-reload && systemctl restart phis-site-acme
+# 7. Scaffold (a new Site), build and switch, as the account, from a directory it can enter.
+cd /srv/phis/sites/acme
+sudo -u phis-acme -H phis-site init acme --api-base-url <core url> --install
+sudo -u phis-acme -H phis-site update acme --use
+systemctl enable phis-site-acme.service
 ```
 
 The web server reaches the pool only through `/srv/phis/static` (`0755`) and the Site's directory there
@@ -1273,12 +1276,6 @@ The web server reaches the pool only through `/srv/phis/static` (`0755`) and the
 the Site's `0750` directories and answers 403. The web server never reads a release: everything but
 `/_next/static/` is proxied, so releases stay `0750`. Media is delivered by the Core alone; its files are
 `0640` and its directories `0750`, the service account's group (`phis`), which no Site's account is in.
-
-Not in 0.15, planned for 0.16: the Modules a Site was built with recorded in the database instead of
-`phis-modules.json` (H4); two accounts per Site, one that builds and owns the source and one that only runs
-it (H6), with `phis-site`, a Site CLI of its own; `phis-site check` on the Site's host (H8); a `current` link
-in the Site's own tree instead of the instance link under `/srv/phis/instances` (H12); and
-`sites.overrides` out of `phis-runtime.json`, so a Site's account reads its own settings.
 
 ## area and theme
 
@@ -1323,393 +1320,6 @@ writes it as the Site's Theme. Refused while that Theme has an open Working Draf
 is not a stored Theme -- the Builder makes one from it -- so a Theme reaches a Site through the Builder or
 `site import --parts theme`. `--json`: `{ site, key, revisionId }`.
 
-## init, reconcile, update (Site scaffold)
-
-```text
-phis init      <site key> --api-base-url <url> [--path <dir>] [--package-manager pnpm|npm|yarn|bun] [--install]
-phis reconcile <site key> [--path <dir>] [--package-manager pnpm|npm|yarn|bun] [--install]
-phis update    <site key> [--path <dir>] [--package-manager pnpm|npm|yarn|bun]
-```
-
-The Site row must exist (`phis site add`). The site key is positional.
-
-| Flag | Default | Notes |
-| --- | --- | --- |
-| `--path` | `<sites.sourcePathRoot>/<key>` (or the source override path) | The Site repository. |
-| `--package-manager` | the Site's own | See [Package manager](#package-manager). |
-| `--api-base-url` | none, required | `init` only. The address the Site's server-side code uses to reach `@phis/server`, written to `config/site-runtime.json`. The PhiS root does not record where the server listens (that is `PORT` and `HOSTNAME` in its environment), so there is no default: the Debian package serves on `http://127.0.0.1:5301`, the development server on `http://127.0.0.1:3101`. |
-| `--install` | off | Runs the package manager's install after `init` or `reconcile`. `update` always installs. |
-
-The scaffold (version 3) is generated by `src/lib/site-scaffold.mts`.
-
-#### Package manager
-
-Without `--package-manager`, `init` uses npm, and `reconcile` and `update` use the Site's own
-manager: the name in `package.json` `packageManager`, else the manager whose lockfile the Site has
-(`pnpm-lock.yaml`, `package-lock.json`, `yarn.lock`, `bun.lock`/`bun.lockb`). A Site with neither,
-or with lockfiles of several managers, is refused until `--package-manager` names one. No lockfile
-is deleted.
-
-With `--package-manager`, that manager is used, the lockfiles of the other managers are deleted,
-and `packageManager` is set to `<manager>@<version>` when it named a different manager.
-
-### `phis init <site key> --api-base-url <url>`
-
-Creates a new Site repository. Fails when the target exists and is not an empty directory
-(`Site target ... already exists; use phis reconcile`), when `--api-base-url` is missing or not an
-http(s) URL. Writes every scaffold file and
-`.phis/scaffold-manifest.json` (scaffold version, site key, SHA-256 of every file written). Before that it
-creates the configured directories that are missing, as `phis install` does, and warns about one that is
-wrong (JSON `directoryProblems`). See
-[INSTALL.md](./INSTALL.md#6-scaffold-the-site) for the file list.
-
-`config/site-runtime.json` gets `site.key`, `site.publicUrl` (the Site's public base URL, else
-`https://<hostname>`), `phis.apiBaseUrl` and `network.internalApiTimeoutMs` (`8000`) -- no token. Only
-`init` writes this file, with mode `0600`; run as root, it gives the file the owner of the nearest directory
-that existed before `init` (the Sites root `phis install` made for the service account), so the Site can read
-it and nobody else can.
-
-Then `init` issues the Site its own transport key, as
-[`phis site credential issue`](#phis-site-credential-issuerotaterevokelistgenerateadd) does, into
-`config/phis-site-credential` (mode `0600`, the owner of `config/`, ignored by the scaffolded `.gitignore`).
-The Site's unit loads it (`LoadCredential=phis-site-credential:<that file>`, see
-[`site config systemd`](#phis-site-config)); the Site reads it from `$CREDENTIALS_DIRECTORY`. The
-operator's `api.internalToken` is never copied into a Site. `--json` names the key as `credential`
-(`id`, `file`), never its value.
-
-`package.json` pins exact versions, none of them kept by the CLI. `@phis/ui` is the newest release
-published in the Server's Major.Minor line; beside it stand the versions that `@phis/ui` states in
-`package.json#phis.testedWith`, the ones it is built and tested with (`next`, `react`, `react-dom`,
-`antd`, `@ant-design/icons`, `typescript`, `@types/node`, `@types/react`, `@types/react-dom`). Both come
-from `npm view` run in the Site's directory, so the npm configuration (registry, auth, proxy) applies;
-one try with a bounded wait. Without `npm_config_cache` in the environment, `npm view` caches in
-`/var/cache/phis-npm` when that directory exists and is writable -- the `phis` account has no home for
-npm's default `~/.npm` -- and in npm's default otherwise. Registry access is required at runtime.
-If the registry cannot answer, no UI release exists in the Server's line, or the selected version lacks
-valid `phis.testedWith`, the command stops with an English error and an operator action. Restore registry
-access or publish a matching UI release with exact tested package versions, then retry. Server builds
-never query the UI registry, inspect a UI checkout or record replacement versions. `init` reports JSON
-`siteVersions` with `uiVersion`, `packages` and `source: "registry"`.
-
-### `phis reconcile <site key>`
-
-Brings an existing Site repository to the current scaffold:
-
-- Canonical files that are missing are created, files that differ are overwritten (`repaired`).
-  Site edits to those files are lost.
-- The Site root must hold a `package.json` (`No Site at ...` otherwise).
-- `package.json` is merged by adding, not resetting: a dependency (in `dependencies` or
-  `devDependencies`), script or top-level field the scaffold needs and the Site lacks is added with
-  the scaffold's value; everything the Site already has keeps the Site's value, including version
-  ranges such as `@phis/ui`. An added dependency takes the version the Site's own `@phis/ui` states in
-  `phis.testedWith` when the Site pins `@phis/ui` exactly, else the version `init` would choose. Two exceptions: `engines.node` is set to the scaffold's `>=24.21.0`
-  (other `engines` keys stay), and `packageManager` changes only with an explicit
-  `--package-manager` (see above).
-- Site-owned files (`PHI_SITE_OWNED_AFTER_INIT`) are left alone when they exist: `.gitignore`, the
-  Module projection `src/generated/site-modules.ts`, `site-modules-client-<area>.ts` (one per Area),
-  `site-modules-authoring-client.ts`, `site-modules-fonts.ts`, `site-module-packages.json`, and
-  `config/site-runtime.json`. A
-  missing `.gitignore` or projection file is recreated with its initial content. A missing
-  `config/site-runtime.json` is not: `reconcile` knows neither the server address nor the token.
-  Create it from `config/site-runtime.example.json`.
-- Files the previous scaffold wrote (per the old manifest) that the current one no longer writes are
-  deleted when their content is unchanged (`removed`), and left in place when the Site edited them
-  (`kept`). Directories emptied by a removal are removed. Site-owned files are never removed this way.
-- The manifest is rewritten.
-
-JSON output lists every file with its action: `created`, `repaired`, `unchanged`, `removed`, `kept`.
-Review `kept` entries by hand; a kept route file can collide with its new location.
-
-### `phis update <site key>`
-
-`reconcile` (with the same `package.json` rule: versions are kept), then in the Site directory:
-install (`pnpm install --no-frozen-lockfile`, `npm install`, `yarn install`, `bun install`),
-the Module media import (`phis module media sync`, below; skipped when no installed package declares
-media), `run typecheck`, `run build`, and then packages a release into `.phis/releases/<release id>/`.
-A refused media item, an invalid declaration or a Core that cannot be reached prints a warning and a
-`phis module media sync --site <site key>` remedy, then continues with the build. Media import is
-idempotent and uses the same logic as the explicit command. Because product proposals may name missing
-pictures, an incomplete media import defers the product synchronization for this update and prints a
-`phis module products sync --site <site key>` remedy; no product proposals are changed in that case.
-This lets the operator build the Site and repair its media after fixing Core or the declaration.
-After a successful media import it hands the products the installed packages propose to Core, which takes them when a Site Admin
-activates the package in the Builder (`phis module products sync`, below); with `--as <email|user id>` it takes
-them now, as that member. A proposal that waits or is refused is printed and does not stop it.
-Product synchronization errors after successful media import retain their existing failure behavior and
-can stop the update. Warnings are printed to stderr, including with `--json`.
-`update` does not raise dependency versions; change them in the Site first (e.g. `npm install @phis/ui@<version>`),
-then run `update`.
-`reconcile` and `update` need no database: they take the Site from its key and the configuration (its source
-path, instance links and static pool), as `site static` does, so the Site's own account runs them
-([Running a Site as its own user](#running-a-site-as-its-own-user)); a key that is none is refused, one
-the Core does not know fails at the first Core request. `--as` is the operator's: it reads
-`api.internalToken` from `phis-runtime.json` before anything is built and stops with the file and the
-account named when it cannot.
-
-The release:
-
-- is a copy of `.next/standalone`. Links inside it are copied as links, so a release does not depend
-  on `.next/standalone`, which the next build replaces.
-- finds `server.js` where Next put it: at the top of `.next/standalone` for a Site that is its own
-  tracing root, or nested under the Site's path relative to the tracing root (a Site inside a pnpm
-  workspace: `.next/standalone/<site dir>/server.js`, with `node_modules` at the top). Fails when
-  there is none. For a nested build a `server.js` at the release top starts the nested one, so every
-  release starts with `node server.js` in its directory.
-- gets `.next/static` and `public/` next to that `server.js`. Every file in `.next/static` of 1 kB or
-  more whose type compresses gets a `.br` (Brotli, quality 11) and a `.gz` (gzip, level 9) copy beside
-  it, written only where it comes out smaller, for the web server to send as they are
-  (`site config nginx|apache|caddy`). A nested build also gets `.next/static` at the release top, a
-  relative link to the nested one, so the web server reads `<instance path>/.next/static` either way.
-- contains no `config/site-runtime.json`. Next's file tracer copies the file into
-  `.next/standalone`; the copy leaves out every file of that name. In its place the app directory
-  gets `config/site-runtime.json` as a relative link to the Site root's
-  `config/site-runtime.json`. The standalone server changes into its own directory before it reads
-  the file, so a release run where `update` built it reads the Site's current file. A release copied
-  to another host needs that host's file at `<release>/config/site-runtime.json` (replace the link).
-- holds `release.json` (`releaseId`, `scaffoldVersion`, `buildId`, `uiVersion`, `appDirectory`, `createdAt`; `uiVersion` is the `@phis/ui` version the Site resolved at build, read from `node_modules/@phis/ui/package.json` in the Site root or above, an error when there is none -- a release carries no `@phis/ui/package.json` of its own); a nested
-  build also has it beside the nested `server.js`, as a relative link, where the Site reads its release
-  for `/api/site/ready`.
-- leaves out the file `config/next-server-actions-key`, as it leaves out the transport key -- but not the
-  key: Next writes it into `.next/server/server-reference-manifest.json` (`encryptionKey`), which the release
-  carries, and into the build cache's `.next/cache/.rscinfo` in the Site's `.next`. Whoever reads either
-  can forge the encrypted arguments of the Site's Server Actions. So every directory of the release is
-  `0750` -- `.next/static` and `public` excepted, whose files are public anyway -- and its `.next/cache`,
-  made empty for the server's own cache, `0700`; the Site's `.next` is `0750` and its `.next/cache` `0700`.
-  Owner is the account that ran `update` (the Site's), group that account's own group, whatever group a
-  setgid directory above would hand down. The web server needs none of it -- it serves `/_next/static/`
-  from the static pool and proxies the rest -- so its account must not be in that group.
-
-The build gets the Site's Server Actions key, `config/next-server-actions-key` (32 random bytes in base64,
-mode `0600`, ignored by the scaffolded `.gitignore`), as `NEXT_SERVER_ACTIONS_ENCRYPTION_KEY`. `update`
-makes the file the first time and reads it every time after; a file that holds no such key stops the
-update. Next writes that key into the build (above) and salts every Server Action's id with it, so every
-release of the Site shares both: a page from one release calls its actions on an instance running another
-([Several instances of a Site on one host](#several-instances-of-a-site-on-one-host)). Left to Next, the
-key changes every 14 days. Never printed; `--json` names the file as `serverActionsKey: { file, created }`.
-[`site actions-key rotate`](#phis-site-actions-key-rotate---key-site-key---path-site-source-path) replaces it.
-
-Before it installs and builds, `update` checks what would otherwise stop it after the build: it refuses root
-(the static pool is the Site's account's, see [`site static`](#phis-site-static-synclist)) and a host without
-`flock(1)`, and every instance link of the Site on this host must lead to a release.
-
-Then `update` adds the release's `.next/static` to the Site's static pool and prunes it
-([`site static`](#phis-site-static-synclist)); `--json` reports it as `staticPool`, the shape of
-`site static sync`. The web server serves `/_next/static/` from there.
-
-`update` prints a note when the Site root has no `config/site-runtime.json`. Nothing is deployed or
-restarted; the release directory is what an instance path points at. The scaffold's `.gitignore`
-ignores `.phis/releases/`; a Site created before that entry was added needs it added by hand, because
-`reconcile` does not rewrite `.gitignore`.
-
-A running Site reads `config/site-runtime.json` once per process; restart it after changing that file.
-
-## module (Site Modules)
-
-A Site Module is a package the Site build imports through the generated projection
-`src/generated/site-modules*.ts`. The desired state is `config/phis-modules.json` in the PhiS root.
-`module` commands never fetch packages and never build.
-
-The projection is written together: `site-modules.ts` (Server), one `site-modules-client-<area>.ts` per
-Area, `site-modules-authoring-client.ts`, `site-modules-fonts.ts`, and `site-module-packages.json`, the
-installed package names the scaffold's `next.config.ts` spreads into `transpilePackages` -- a package from
-a tarball or a registry is compiled only when named there, and its `./fonts` boundary loads nothing
-otherwise. Everything that is not in the
-desired state is read from each package's manifest in the Site's `node_modules`, because no command runs
-a Module: the Areas in its `package.json#phis` (`modules[].eligibleAreas`) are written into the Server
-file as placements and decide which Area files carry the package's Client door. A door is not an
-import: the Area file writes it as `{ moduleIds, Door: dynamic(() => import("<pkg>/client").then(openPhiSiteModuleClientDoor)) }`,
-and the Site opens it where a rendered Page or shell uses one of those Modules, so a Page that uses none of
-them loads none of the package's code (phis-ui MODULES.md, "Client code loads only where the Page uses the
-Module"); the Builder and the Editor open every door of their Area. Its `exports` decide
-whether the fonts file imports `./fonts` — that boundary calls `next/font/local` and throws outside a
-Next build. A package that is not installed yet has neither answer: it stays in the Server file, where
-the Site's build refuses it by name, and `add` and `sync` say to run `sync` once it is installed.
-
-`--path` (default: the Site source path as for `init`) selects the Site repository for every command
-except `list`. Those commands refuse to run when the directory holds no `package.json`
-(`No Site at <path>`), so a wrong `--path` does not record a Module for a directory no build reads.
-
-### `phis module list [--site <site key>]`
-
-Lists installed Modules per Site (`packageName`, `origin`, `spec`). Reads only the desired state.
-
-### `phis module add --site <site key> --package <@scope/name> [--spec <spec>] [--path <dir>]`
-
-Records the Module and rewrites the projection. With `--spec` (a version range or `workspace:*`) the
-package is also added to the Site's `package.json` dependencies (origin `resolved`); without it the
-package must already be resolvable (origin `local`). Then inspects the installed package and prints
-its issues, or `not installed yet` before the package manager ran. Exits `1` when the inspection
-finds issues. Next: install dependencies, rebuild the Site, activate the Module for an Area in the
-Builder. When the package was not installed yet, run `phis module sync` after the install as well:
-the font projection is read from the installed package, and without it a Module's typefaces stay out
-of the build.
-
-If the package is already installed, also imports its declared media through the same idempotent logic
-as `phis module media sync`, using the running Core in the Site's runtime configuration. Media failures
-warn with the package/key where available and a sync command to retry; they do not undo or abort the
-addition. If the package is not installed yet, the existing installation hint remains; run
-`phis module media sync --site <site key>` after installing, or use `phis update <site key>`.
-
-### `phis module del --site <site key> --package <@scope/name> [--force] [--path <dir>]`
-
-Removes the Module from the desired state, its dependency from `package.json` and rewrites the
-projection. Refuses when blocks owned by the package are still drawn on published pages, and lists
-them per Area; `--force` removes it anyway (the blocks stay in their pages and stop being drawn).
-Rebuild the Site afterwards.
-
-### `phis module sync --site <site key> [--path <dir>]`
-
-Rewrites the projection from the desired state, for example after a scaffold, a hand edit, or the
-install that followed an `add`. The installed packages are read again, so a `./fonts` boundary that
-arrived with the install reaches `site-modules-fonts.ts` here. Rebuild afterwards.
-
-### `phis module check --site <site key> [--package <@scope/name>] [--path <dir>]`
-
-Inspects the installed Module packages in the Site's `node_modules` against the Module contract, the
-products a package proposes (`phis.products`, issue `products_invalid`) among it. Fails when the path has no
-`package.json`; exits `1` when a package has issues. It then lists each proposed product with what it came to
-on the Site -- `created`, `found`, `waiting` or `no longer proposed` (see `phis module products list`) -- and
-why the waiting ones wait: `@phis/products` is not enabled for the Site, or nobody synced yet. A waiting
-proposal fails nothing.
-
-### `phis module media sync|list|bind`
-
-A Module package can bring its own pictures: it declares them under `phis.media` in its `package.json`
-(design/MODULE_MEDIA.md, section 3) and Core puts each into the Site's Media library once, as an ordinary
-Asset in the Site Space, remembering which Asset stands for which declared name on this Site. The running
-Core writes the files; the CLI reads the packages and posts to Core's Site routes
-(`/api/v1/module-media`, the Site's own `config/site-runtime.json` for `phis.apiBaseUrl` and its key from
-`config/phis-site-credential`, the Site named by `x-phis-site-key`). It needs no database when `--path` names the
-Site's directory; without `--path` the directory is resolved as the other `module` commands do, which reads
-the Site's row and the stage settings. The packages are the Site's installed Modules
-(`config/phis-modules.json`), read from its `node_modules`; nothing of a package is run.
-
-```json
-"phis": { "media": {
-  "folders": [{ "key": "acme", "name": "Acme" }, { "key": "acme-shots", "name": "Screenshots", "parent": "acme" }],
-  "files":   [{ "key": "acme-icon", "file": "dist/media/icon.png", "folder": "acme", "alt": "Acme app icon" }]
-} }
-```
-
-`key` is lowercase letters, digits and hyphens (at most 64), unique across the package's folders and files,
-and never changes once published. `file` is relative, inside the package after every symlink is resolved,
-and an existing regular file. `alt` is required (at most 255 characters), `title` optional. Every violation
-is reported with the package and the key, and stops the command before any request.
-
-#### `phis module media sync --site <site key> [--path <dir>]`
-
-Reads the mapping from Core and posts, folders first (parents before children), only what is missing: a name
-without a row or whose Asset or Folder is gone, and a file whose SHA-256 differs from the one its row
-recorded. Core applies the rules itself and answers per item `unchanged`, `created`, `repaired`,
-`replaced`, `bound-left` or `refused` (with the reason):
-
-- a row with `Bound` (see `bind`) and an existing target is left alone (`bound-left`);
-- a row whose target is there stands; a changed file follows the package only while the Asset still carries
-  the digest the import wrote. Core cannot replace an Asset's content under its id, so a changed file is a
-  new Asset, the name moved to it, and the old Asset left in the library (`replaced`; a stored Page keeps the
-  old picture);
-- a missing target is made again (`repaired`), including a hand binding whose target was deleted: Core
-  clears `Bound` and restores the package file or folder. An existing Folder of the same name under the
-  same parent is used instead of duplicated;
-- a file is written into the Storage Profile the Site Space writes new uploads to, with an upload's content
-  checks (what the bytes are, SVG rules, image size) and quota, under a lock per Site.
-
-Nothing is ever deleted: removing a package leaves its Assets and rows. Exits `1` when an item is refused,
-the declaration is invalid or Core cannot be reached.
-`update` and an already-installed `module add` use this same import automatically, but report media
-failures as warnings so those commands can continue. The explicit `module media sync` command remains
-strict. `site check` only reads the mapping and warns about missing targets; it never imports them.
-
-#### `phis module media list --site <site key> [--path <dir>]`
-
-Every declared name and every stored row: kind, package, key, Asset or Folder id, and the state `package
-file`, `hand binding`, `missing` or `no longer declared`. Exits `1` when a declaration is invalid.
-
-#### `phis module media bind --site <site key> --package <name> --key <key> (--asset <id> | --folder <id> | --reset)`
-
-Points a declared name at an Asset (`--asset`) or Folder (`--folder`) of the Site Space of the Site, for
-example the pictures that already lie in the library as uploads. Core validates the target; the name must be
-one the package declares. It sets `Bound`, so `sync` leaves the name alone while its target exists and the
-Site follows the binding. If the target disappears externally, the binding ends; the next `sync` restores the package file
-or folder and clears `Bound`.
-`--reset` ends a binding by removing its row, so the next `sync` writes the package's file again; it refuses a
-name that is not bound.
-
-Automatic Add-on `media-release:v1` keeps Assets referenced by any Module media name of the same Site,
-including hand bindings and mappings left after package removal. Manual Media library deletion refuses
-an Asset while a same-Site mapping names it and that package remains in the Site's CLI desired state
-(`config/phis-modules.json`). The refusal names the package and key. Folder deletion applies the same
-installed-package rule to the entire branch, including mapped descendants. Rebind the name to another
-Asset/Folder, or remove the package with `phis module del`, before deleting; a removed package's leftover
-mapping does not block manual deletion. Core reads the running stage's desired state on each check,
-without caching it or inferring installation from Add-on activation. These checks use the existing
-manual pre-delete flow; they do not serialize concurrent hand bindings. An external deletion still
-leaves an orphan target that the next `sync` repairs from the package.
-
-### `phis module products sync|list`
-
-A Site package (Module) may propose products for the Site to keep as its own. It declares them under
-`phis.products` in its `package.json`, with what `@phis/products`' command `product.add` takes; Core makes
-each one once per Site through that command and records that it did (SERVER_ADDONS.md, `products:v1`,
-"Products a Site package proposes"; DB.md `site_module_products`, `site_module_product_proposals`). As with
-media, the CLI reads the packages and posts them to Core's internal route (`/api/v1/module-products`, the
-Site's own `config/site-runtime.json`, the Site named by `x-phis-site-key`); no package code runs. Core keeps
-each package's list and takes it when a Site Admin activates the package in the Builder -- publishes an Area's
-Module selection holding one of its Modules -- as that admin.
-
-```json
-"phis": {
-  "media": { "files": [{ "key": "acme-icon", "file": "dist/media/icon.png", "alt": "Acme app icon" }] },
-  "products": [{ "key": "acme-pro", "title": "Acme Pro", "summary": "Everything Acme does.",
-                 "description": "## Features\n\n- Fast\n- Small", "kind": "app", "state": "active", "flags": 2,
-                 "picture": "acme-icon", "icon": "acme-icon", "gallery": ["acme-shot-1", "acme-shot-2"] }]
-}
-```
-
-- `key`: lowercase letters, digits and hyphens, starting with a letter, at most 48; unique in the package.
-  The product's key at the Site is the package name's parts and this key joined by dots
-  (`@acme/site` and `acme-pro` are `acme.site.acme-pro`, the product `@phis/products:acme.site.acme-pro`), so
-  two packages cannot collide. A package name with a dot, an underscore or a leading digit cannot propose.
-- `title` (required, at most 200), `summary` (at most 1000) and `description` (Markdown, at most 20000), in the
-  package's `sourceLocale`; `kind` (a
-  lower-case word or words joined by dashes, `product` where none is said); `state` `draft` (the default) or
-  `active`; `flags` the bits of `PhisSitePackageProductFlag` (`Counted` 1, `AccountRequired` 2), which Core hands
-  `product.add` as the product's own `flags` (`PhisProductFlag`, the same two bits), never as booleans.
-- `picture` and `icon` name one of the package's own `phis.media.files` by its key, `gallery` a list of such
-  keys in order (at most 20, none twice). Core hands `product.add` the Asset each name stands for on the Site,
-  so the media are imported first (`phis module media sync`, which `update` runs before); a proposal waits
-  until every one of them is there.
-
-Every violation is reported with the package and the key, and stops the command before any request.
-
-#### `phis module products sync --site <site key> [--as <email|user id>] [--path <dir>]`
-
-Hands every installed package's proposals to Core (`{ package, proposals }`, the package's whole list, so a
-proposal the package dropped is no longer kept; a package that proposes none any more but had proposals kept
-is handed over empty). Without `--as` that is all: each proposal not taken answers `waiting` for the Builder's
-activation. With `--as` it also reads the taken proposals and posts every other one, to be taken now. `--as`
-names the member the product is made as, as for `phis addon command`: a member of the Site, not disabled, who may keep the Site's products
-(Editor on the `@phis/products` ladder, which the Admin holds and which is granted with `phis grant`). Core answers
-per proposal:
-
-- `created`: `@phis/products` made it now;
-- `found`: the Site had a product under the key already; it is recorded as taken and left as it is;
-- `taken`: recorded before, so nothing is asked -- a product the Site changed, withdrew or removed since is
-  never made or changed again;
-- `waiting`: not taken yet -- waiting for the Builder's activation (without `--as`), `@phis/products` is not on
-  for the Site, or a picture is not in the library yet; nothing is recorded and the next sync asks again;
-- `refused`: `@phis/products` said no (the member may not keep products, Core's refusal); nothing is
-  recorded. Exits `1`.
-
-#### `phis module products list --site <site key> [--path <dir>]`
-
-Every proposal and every recorded row: state (`created`, `found`, `waiting`, or `no longer proposed` for a
-row whose proposal the package dropped, which changes nothing), package, key and the product's id, and for a
-waiting one why: not handed to Core yet, waiting for a Site Admin to activate the package in the Builder, or
-what the last activation answered (`supplier_unavailable`, `media_missing`, `supplier_refused` -- the admin
-lacks Editor on the `@phis/products` ladder). `phis module check` lists the same. Exits `1` when a declaration is
-invalid.
-
 ## addon (server Add-ons)
 
 A server Add-on is one `addon.mjs` artifact. `config/phis-addons.json` is the desired state, the
@@ -1749,8 +1359,10 @@ package name that is already installed. Next steps: `reconcile`, `migrate`, `ena
 Installs a newer (or same-version, different-bytes) artifact beside the old one and repoints the
 entry; the enabled state is kept. Then waits, as `addon enable` does, until every ready instance serves
 the new Add-on set. Refuses a different Add-on id, a lower schema version, the
-identical artifact, and a changed package name unless `--repackage`. Until the next `reconcile`
-(and `migrate`, when the schema version rose) the Add-on answers `503`. Rolling back is `upgrade`
+identical artifact, and a changed package name unless `--repackage`. It says to run `addon migrate`
+first (`schemaChanged` in `--json`) where the tables the new manifest declares are not the applied ones --
+the comparison `migrate` makes, so an added column at an unchanged schema version counts. Until the next
+`reconcile` (and `migrate`, where named) the Add-on answers `503` or fails on what is missing. Rolling back is `upgrade`
 with the older artifact.
 
 The command also reads, without writing, what the new manifest makes of each Site's stored
@@ -1824,8 +1436,9 @@ phis addon site --addon <@scope/name> --site <site key> --disable
   configuration status, effective status).
 - `--enable`: requests the Add-on for the Site, computes the configuration status from its declared
   settings, and creates the groups it declares. If the Add-on has a Module half (the same package
-  name) that the Site does not have in `phis-modules.json`, it refuses; run `phis module add` and
-  rebuild first, or pass `--without-module` to enable only the server half. It also registers the
+  name) that no running release of the Site is reported to hold
+  ([`site builds`](#phis-site-builds-listforget)), it refuses; run `phis-site module add` on the Site's host, rebuild, switch to the
+  release and let its host report it first, or pass `--without-module` to enable only the server half. It also registers the
   products the manifest declares at the Site (new ones `active`), and puts back the products Core
   withdrew when the Add-on was switched off. Names the required secrets that are not set for the Site
   (JSON `missingSecrets`), with the `phis secret set` to run; it enables all the same. Creates the Add-on's
@@ -2067,6 +1680,20 @@ Run it after changing a Site's public base URL.
 
 Tests each external Profile (writability, verified checksum algorithms) and records the result and the
 checksum algorithm on the Profile. The Local Provider is not probed.
+
+### `phis addon requests list|answer|decline`
+
+```text
+phis addon requests list    [--site <site key>] [--all]
+phis addon requests answer  --id <request id> --text <text>
+phis addon requests decline --id <request id> [--text <text>]
+```
+
+What Site Admins asked for (`/api/site/admin/addon-requests`); the active operator accounts get a mail, at most
+one per Site and hour. `answer` leaves the request open with a text the Admin reads, `decline` closes it.
+`phis addon site --enable` closes the open request of that Add-on as fulfilled. A Site holds at most 10 open
+requests and makes at most 20 within 24 hours; `list` shows the newest 500, a Site Admin the newest 100.
+`--text` takes no control characters but line breaks and tabs.
 
 ## cdn
 
@@ -2594,7 +2221,7 @@ the serving instance with `api.internalToken`, as `phis addon command`: Core wri
 Storage Service of the Profile the Site Space writes new uploads to, with the checks an upload meets (the
 content sniffed, an unsafe SVG refused, the Site's `max_object_bytes`, the Space's quota). Each Asset is
 `Ready` and delivered as the Site Space delivers, publicly; nothing is mapped to a package
-(`phis module media` is the import with a mapping).
+(`phis-site module media` is the import with a mapping).
 
 - `--file` names one file and is given once per file; paths are relative to the working directory. Every
   file is checked first (it exists, is a regular file, is not empty, is not named twice) and nothing is sent
@@ -2649,7 +2276,7 @@ Runs the cleanup tasks by hand, now, in the order below. `--list` prints them.
 
 The server does this on its own: every task except `addon-storage` is also a Core job that the server's
 clock runs (`payments.recover`, `upload-sessions.prune`, `cdn-uploads.prune` and `access-records.prune` hourly; `queues.prune`, `hook-deliveries.prune`,
-`addon-assets.collect`, `support-tickets.close`, `addresses.prune` and `secret-instances.purge` nightly, see
+`addon-assets.collect`, `support-tickets.close`, `addresses.prune`, `group-invitations.prune` and `secret-instances.purge` nightly, see
 [SERVER_ADDONS.md](../SERVER_ADDONS.md#maintenance-without-a-timer)). **You need no timer for it.** The
 job and the task call one function, so this command does what the job does -- it is for running a step
 out of turn, for `--dry-run`, and for `addon-storage`, which lists every store in full and so is the one
@@ -2666,6 +2293,7 @@ step left out of the clock. Tasks are bounded and idempotent:
 | `addon-storage` | Lists every Add-on store of every Site and rewrites its byte and object counters from what is really stored, the same as `phis addon storage --recount` for all of them. Costs a full listing per store; stores this process cannot reach are named and skipped. With `--dry-run` it only reports how many stores it would list. |
 | `access-records` | Deletes the access records (`phis.access_records`) and batch ids past their source's retention (7 days unless the Site's admin set another, 30 at most) and the visitor salts of days before yesterday. Up to 1000 rows per statement and 50 statements per table per run, rows locked `SKIP LOCKED`. The same step as the Core job `access-records.prune` (hourly). With `--dry-run` it only counts. |
 | `addresses` | Deletes the `Removed` addresses and the guests' addresses older than 30 days that no billing document within its retention and no Add-on share names. At most 1000 per run, rows locked `SKIP LOCKED`. The same step as the Core job `addresses.prune` (daily 03:35). With `--dry-run` it only counts. |
+| `group-invitations` | Deletes joined, approved, declined, revoked and expired group invitations 30 days after they ended. The same step as the Core job `group-invitations.prune` (daily 04:25). With `--dry-run` it only counts. |
 | `secret-instances` | Deletes the secret instances that were never bound (`bindInstance`) and never read within 7 days of their creation -- a credential form that was abandoned -- with their sealed values, an audit row each (action 7, no actor) and `secret-instance.changed` (`deleted`) owed to the owner where it listens. At most 100 per statement and 20 statements per run, rows locked `SKIP LOCKED`. The same step as the Core job `secret-instances.purge` (daily 03:50). With `--dry-run` it only counts. |
 | `support-requester-window` | Closes resolved support tickets whose requester did not answer within the window (the ticket type's, else the Site's; `0` switches it off), recording a close event. At most 500 per run, oldest resolution first; tickets locked by another writer are left to the next run. Reads already show such tickets as closed, so this only brings the stored row in line. |
 
@@ -2784,16 +2412,16 @@ Deletes rows of instances silent for longer than `--forget-after` seconds (defau
 | Task | Commands |
 | --- | --- |
 | First installation | [INSTALL.md](./INSTALL.md) |
-| Upgrade the server | install the new release, `phis schema apply`, `phis addon check`, `phis addon migrate`, `phis addon reconcile`, restart, `phis site check --key <site>` |
-| Create a Site | `phis site add`, `phis site admin`, `phis init`, `phis update` ([INSTALL.md](./INSTALL.md#5-create-a-site)) |
-| Update a Site to a new scaffold or `@phis/ui` | raise the version in the Site (`npm install @phis/ui@<version>`), `phis update <site>`, deploy the new release, restart ([INSTALL.md](./INSTALL.md#11-updating-later)) |
-| Add a Module to a Site | `phis module add`, `phis update <site>`, deploy, activate in the Builder ([INSTALL.md](./INSTALL.md#9-add-modules)) |
+| Upgrade the server | install the new release, `phis schema apply`, `phis addon check`, `phis addon migrate`, `phis addon reconcile`, restart, `phis-site check` on each Site's host |
+| Create a Site | `phis site add`, `phis site admin`; on the Site's host `phis-site init`, `phis-site update` ([INSTALL.md](./INSTALL.md#5-create-a-site)) |
+| Update a Site to a new scaffold or `@phis/ui` | raise `@phis/ui` (and, for a new Major.Minor, `@phis/site-cli`) in the Site, `phis-site update <key> --use` ([INSTALL.md](./INSTALL.md#11-updating-later)) |
+| Add a Module to a Site | `phis-site module add`, `phis-site update <key> --use`, activate in the Builder ([INSTALL.md](./INSTALL.md#9-add-modules)) |
 | Install an Add-on | `phis addon install`, `reconcile`, `migrate`, `enable`, `reconcile`, `phis addon site --enable` ([INSTALL.md](./INSTALL.md#10-add-add-ons)) |
 | Remove an Add-on | `phis addon site --disable` per Site, `addon disable`, `addon reconcile`, `addon remove`, then `addon purge` to discard data |
 | Reset a forgotten Site admin password | `phis site user --site <site> --email <email> --password <pw> --overwrite` |
 | Reset an operator password | `phis operator passwd --email <email> --password <pw>` |
 | Take a server instance out of rotation | `phis instance drain --id <id>` |
-| Roll out a release on one host with several instances | [Rolling out on one host](#rolling-out-on-one-host) |
+| Roll out a release on one host with several instances | [Several instances of a Site on one host](#several-instances-of-a-site-on-one-host) |
 | Remove a stage | `phis stage remove --local-db --backup <file>` to see the plan, then again with `--force`; `apt purge phis` once no stage is left ([README.Debian](../debian/README.Debian)) |
 
 ## Payment profiles
@@ -2816,9 +2444,26 @@ phis payment profile set --site demo --file /protected/path/stripe-sandbox.json
 phis payment profile probe --site demo --key stripe-sandbox --currency CHF,EUR
 phis payment profile enable --site demo --key stripe-sandbox --currency CHF,EUR
 phis payment profile retire --site demo --key stripe-sandbox
+# Settlement records given up after 14 days are asked for again: one payment's, or all of the Site's.
+phis payment settlements retry --site demo [--payment <payment id>]
+# A failed refund made good by refunds made at the Provider: first shown, then settled.
+phis payment refund settle --site demo --payment <payment id> --refund <failed refund id> --by <refund id>[,<refund id>...]
+phis payment refund settle --site demo --payment <payment id> --refund <failed refund id> --by <refund id> --apply [--accept-difference]
 phis maintain --task payments --dry-run
 phis maintain --task payments
 ```
+
+**Settling a failed refund** (operator). When a refund that had succeeded fails and is then paid back in the
+Provider's dashboard with another amount, in parts, or while two failed refunds of that amount are open, Core
+cannot tell what it made good: the failed refund stays open (PhiS refuses further plain refunds of the payment) and
+Accounting gets the notice `payment-refund-unmatched`. `phis payment refund settle` says it
+([PAYMENTS.md](../PAYMENTS.md#5-operations-idempotency-and-recovery)). `--by` names succeeded refunds of the same
+payment made at the Provider that replace nothing yet. Without `--apply` nothing changes. `--accept-difference` is
+needed where the amounts differ. What Core cannot correct in the books is printed (`byHand`) and is booked by hand.
+With `--json`: `{ ok, action: "payment.refund.settle", site, paymentId, reference, consumerAddonId, currency,
+taxHandling, failed: { id, minor, succeededAt, reversal: { id, tax, total } | null }, by: [ the same per refund ],
+differenceMinor, amountsDiffer, byHand: [ text ], applied }`. Who ran it is logged (`payment.refund.settled`,
+standard error).
 
 Add/set file (references only; its policy names must exist in the installed consumer manifest):
 

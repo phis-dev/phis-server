@@ -1,6 +1,6 @@
 import type { Pool, PoolClient } from "pg";
 
-import type { PhisModuleProductRow } from "../lib/module-products.ts";
+import type { PhisModuleProductRow } from "@phis/contracts/products";
 
 /**
  * Which products a Site package proposed and the Site took (DB.md `site_module_products`).
@@ -8,7 +8,7 @@ import type { PhisModuleProductRow } from "../lib/module-products.ts";
  * A row says "this proposal was taken on this Site" and nothing else may ever undo that: it is what keeps a
  * product the Site changed or removed from being made again. Written only under
  * `lockSiteModuleProducts`, in the transaction that read it, so two syncs cannot both find it missing.
- * Plain module rather than `server-only`, because `phis module check` reads the rows from the shell.
+ * A plain module rather than `server-only`.
  */
 
 type Queryable = Pick<Pool | PoolClient, "query">;

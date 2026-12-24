@@ -21,8 +21,10 @@ export type PhisTaxEngineLine = {
 
 /**
  * The lines an engine taxes: every line item at `quantity x unitMinor`, then shipping as a line of its own
- * (`shipping`), with the stated discounts spread over all of them in proportion to their amounts (largest
- * remainder), so every engine taxes the same discounted amounts.
+ * (`shipping`), with the stated discounts taken off in proportion to their amounts (largest remainder), so
+ * every engine taxes the same discounted amounts. A discount naming its `lines` is spread over these alone,
+ * those first and in the order stated, and refused where it is more than what is left of them; the others
+ * are then spread together over every line and the shipping.
  */
 export function phisTaxEngineLines(input: Pick<PhisTaxNormalizedCalculateInput, "lineItems" | "shipping" | "discounts">): PhisTaxEngineLine[] {
   const lines: PhisTaxEngineLine[] = input.lineItems.map(line => ({
@@ -30,10 +32,23 @@ export function phisTaxEngineLines(input: Pick<PhisTaxNormalizedCalculateInput, 
     amountMinor: (BigInt(line.quantity) * BigInt(line.unitMinor)).toString(),
   }));
   if (input.shipping) lines.push({ reference: "shipping", quantity: 1, taxCategory: "shipping", providerTaxCodes: null, amountMinor: input.shipping.minor });
-  const discount = input.discounts.reduce((sum, entry) => sum + BigInt(entry.minor), BigInt(0));
-  if (discount === BigInt(0)) return lines;
-  const shares = spreadPhisTaxAmount(discount, lines.map(line => BigInt(line.amountMinor)));
-  return lines.map((line, index) => ({ ...line, amountMinor: (BigInt(line.amountMinor) - shares[index]!).toString() }));
+  const left = lines.map(line => BigInt(line.amountMinor));
+  const take = (total: bigint, over: readonly number[]) => {
+    const shares = spreadPhisTaxAmount(total, over.map(index => left[index]!));
+    over.forEach((index, position) => { left[index]! -= shares[position]!; });
+  };
+  let general = BigInt(0);
+  for (const discount of input.discounts) {
+    if (discount.lines === undefined) { general += BigInt(discount.minor); continue; }
+    const named = new Set(discount.lines);
+    const over = lines.flatMap((line, index) => (named.has(line.reference) ? [index] : []));
+    if (BigInt(discount.minor) > over.reduce((sum, index) => sum + left[index]!, BigInt(0))) {
+      throw new PhisTaxError("invalid_input", `The discount ${discount.reference} is more than the lines it names cost.`);
+    }
+    take(BigInt(discount.minor), over);
+  }
+  if (general > BigInt(0)) take(general, lines.map((_, index) => index));
+  return lines.map((line, index) => ({ ...line, amountMinor: left[index]!.toString() }));
 }
 
 /**

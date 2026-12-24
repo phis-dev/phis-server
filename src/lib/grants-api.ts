@@ -29,7 +29,8 @@ export async function requirePhiGrantContext(request: NextRequest) {
   const ladders: Map<string, PhiCountingLadder> = listPhiCountingLadders(
     siteRole.availableProviderIds ?? await readAvailablePhisProviderIds(site.id),
   );
-  return { error: null, context: { site, session, siteRole, subject, ladders } } as const;
+  const { token } = guarded.context;
+  return { error: null, context: { site, session, siteRole, token, subject, ladders } } as const;
 }
 
 /** The refusals that are about what is granted to whom, not about the actor's standing: 409. */

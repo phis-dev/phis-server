@@ -99,7 +99,7 @@ export async function siteModuleMediaReferencesAsset(db: DbQueryable, siteId: nu
   return rows[0]!.referenced;
 }
 
-/** Mapping sources, irrespective of installation state; the caller reads the operator's desired state. */
+/** Mapping sources, irrespective of installation state; the caller reads what the Site's hosts reported. */
 export async function listSiteModuleMediaAssetReferences(db: DbQueryable, siteId: number, assetId: number) {
   const { rows } = await db.query<{ site_key: string; package_name: string; key: string }>(
     `SELECT s.key AS site_key, m.package_name, m.key FROM phis.site_module_media m

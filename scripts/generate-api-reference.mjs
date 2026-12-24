@@ -146,7 +146,6 @@ function accessOf(handlerCode, method, guardPolicies) {
     if (/token:\s*"site"/.test(options)) access.push("Site key");
     else if (/token:\s*"operator"/.test(options)) access.push("operator token");
     else if (/token:\s*operator\s*\?/.test(options)) access.push("Site key, or operator token");
-    else if (/token:\s*body\?\.as/.test(options)) access.push("Site key; with `as` operator token");
     else if (/allowMissingToken:\s*true/.test(options)) access.push("API token optional");
     else access.push("API token (public, Site key or operator)");
   }

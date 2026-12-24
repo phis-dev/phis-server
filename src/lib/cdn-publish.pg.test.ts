@@ -31,7 +31,8 @@ import { buildPhisAddonCdnCapability } from "@/lib/addons/cdn-capability";
 import { buildPhisAddonCdnPublishCapability } from "@/lib/addons/cdn-publish-capability";
 import { PhisCdnUploadStatusCode } from "@/lib/cdn-core";
 import { PhiMediaStorageProfileFlags } from "@/lib/constants/media";
-import { adoptPhisCdnObjects, checkPhisCdnBucket } from "@/lib/cdn-catalogue.mts";
+import { adoptPhisCdnObjects, checkPhisCdnBucket, withdrawPhisAddonCdnFile, withdrawPhisCdnFile } from "@/lib/cdn-catalogue.mts";
+import { setSiteMediaLimitWithDb } from "@/db/media-space-quota.mts";
 import {
   abortPhisCdnUpload,
   importPhisCdnFile,
@@ -462,5 +463,70 @@ describe.skipIf(!configured)("cdn-publish:v1 and the CDN pipeline", () => {
       from: [PhisCdnUploadStatusCode.Pending, PhisCdnUploadStatusCode.Uploading],
     })).toBe(false);
     expect(storage.objects.has(key)).toBe(true);
+  });
+
+  it("refuses at the operator's limit on the Site as quota-exceeded, naming the limit, and counts links as nothing", async () => {
+    const bytes = Buffer.from("manifest");
+    await setSiteMediaLimitWithDb(pool, site.id, bytes.length);
+    expect(await linkPhisCdnFile(pool, target, { ...request("/linked.zip", Buffer.from("x".repeat(100))), sha256: sha("x".repeat(100)) }, caller()))
+      .toMatchObject({ ok: true });
+    const put = { name: "feeds", version: "1", fileName: "m.json", body: bytes };
+    expect(await putPhisCdnFile(pool, target, put, caller())).toMatchObject({ ok: true });
+    const refused = await putPhisCdnFile(pool, target, { ...put, version: "2", body: "1" }, caller());
+    expect(refused).toMatchObject({ ok: false, refusal: "quota-exceeded" });
+    expect(!refused.ok && refused.message).toMatch(/limit on the Site's whole media library/u);
+    expect(await readPhiTestSpaceBytes(site.siteSpaceId)).toEqual({ used: bytes.length, reserved: 0 });
+    source.files.set("/y.zip", { body: Buffer.from("y") });
+    expect(await importPhisCdnFile(pool, target, request("/y.zip", Buffer.from("y")), caller()))
+      .toMatchObject({ refusal: "quota-exceeded" });
+    expect(source.requests).toEqual([]);
+  });
+
+  it("withdraws only the caller's own files, deletes their bytes and credits the Site Space; again is already", async () => {
+    const { rows } = await pool.query<{ flags: number }>(`SELECT flags FROM phis.site_cdn_files WHERE site_id = $1`, [site.id]);
+    expect(rows).toEqual([]);
+    const put = { name: "feeds", version: "1", fileName: "m.json", body: "{}" };
+    expect(await putPhisCdnFile(pool, target, put, caller())).toMatchObject({ ok: true });
+    expect(await linkPhisCdnFile(pool, target, { ...request("/linked.zip", Buffer.from("x")), sha256: sha("x") }, caller())).toMatchObject({ ok: true });
+    const linked = "phis/0.8.1-1/linked.zip";
+    const withdraw = (key: string, addonId = ADDON, from: PhisCdnTarget | null = target) =>
+      withdrawPhisAddonCdnFile(pool, from, { key }, addonId);
+
+    expect(await withdraw("feeds/1/m.json", ADDON, null)).toMatchObject({ ok: false, refusal: "not-configured" });
+    expect(await withdraw("feeds/9/m.json")).toMatchObject({ ok: false, refusal: "not-found" });
+    expect(await withdraw("nonsense")).toMatchObject({ ok: false, refusal: "not-found" });
+    expect(await withdraw("feeds/1/m.json", "@pgtest/other")).toMatchObject({ ok: false, refusal: "not-yours" });
+    await expect(withdraw(7 as unknown as string)).rejects.toThrow(/key/u);
+
+    // A storage that does not delete leaves the file withdrawn and its bytes counted; asking again finishes it.
+    const broken: PhisCdnTarget = {
+      ...target, storage: { ...target.storage, deleteObject: async () => { throw new Error("storage down"); } },
+    };
+    expect(await withdraw("feeds/1/m.json", ADDON, broken)).toMatchObject({ ok: false, refusal: "storage-failed" });
+    expect(await buildPhisAddonCdnCapability({ siteId: site.id, addonId: ADDON, readsPrivate: false }).file("feeds/1/m.json")).toBeNull();
+    expect(await readPhiTestSpaceBytes(site.siteSpaceId)).toEqual({ used: 2, reserved: 0 });
+    expect(await withdraw("feeds/1/m.json")).toEqual({ ok: true, already: false });
+    expect(storage.objects.has("feeds/1/m.json")).toBe(false);
+    expect(await readPhiTestSpaceBytes(site.siteSpaceId)).toEqual({ used: 0, reserved: 0 });
+    expect(await withdraw("feeds/1/m.json")).toEqual({ ok: true, already: true });
+
+    expect(await withdraw(linked)).toEqual({ ok: true, already: false });
+    expect(await withdraw(linked)).toEqual({ ok: true, already: true });
+    // The key stays taken.
+    expect(await putPhisCdnFile(pool, target, put, caller())).toMatchObject({ refusal: "key-taken" });
+  });
+
+  it("leaves a file the operator withdrew and kept alone", async () => {
+    const put = { name: "kept", version: "1", fileName: "m.json", body: "{}" };
+    expect(await putPhisCdnFile(pool, target, put, caller())).toMatchObject({ ok: true });
+    await withdrawPhisCdnFile(pool, target, "kept/1/m.json", { remove: false });
+    expect(await withdrawPhisAddonCdnFile(pool, target, { key: "kept/1/m.json" }, ADDON))
+      .toMatchObject({ ok: false, refusal: "not-yours" });
+    expect(storage.objects.has("kept/1/m.json")).toBe(true);
+  });
+
+  it("does not withdraw from an unverified hook", async () => {
+    const capability = buildPhisAddonCdnPublishCapability({ addonId: ADDON, siteId: site.id, siteKey: site.key, unauthenticated: true });
+    await expect(capability.withdraw({ key: "feeds/1/m.json" })).rejects.toThrow(/unverified hook/u);
   });
 });

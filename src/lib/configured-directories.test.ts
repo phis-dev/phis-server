@@ -18,7 +18,6 @@ import {
 import {
   DEFAULT_CONFIG,
   PHIS_DEFAULT_MEDIA_ROOT,
-  PHIS_DEFAULT_SITE_INSTANCE_ROOT,
   PHIS_DEFAULT_SITE_SOURCE_ROOT,
 } from "./config-core.ts";
 import { resolvePhisHostLayout } from "./host-layout.ts";
@@ -36,16 +35,16 @@ function scratch() {
 function configFor(root: string) {
   return {
     media: { local: { rootDir: path.join(root, "media") } },
-    sites: { sourcePathRoot: path.join(root, "sites"), instancePathRoot: path.join(root, "nested", "instances") },
+    sites: { sourcePathRoot: path.join(root, "sites") },
   };
 }
 
 describe("the configured directories", () => {
   it("default to the host layout, in the code and in the shipped static file alike", () => {
     const layout = resolvePhisHostLayout();
-    const defaults = [layout.mediaRoot, layout.siteSourceRoot, layout.siteInstanceRoot];
-    expect([PHIS_DEFAULT_MEDIA_ROOT, PHIS_DEFAULT_SITE_SOURCE_ROOT, PHIS_DEFAULT_SITE_INSTANCE_ROOT]).toEqual(defaults);
-    expect(process.platform === "win32" || defaults.join() === "/srv/phis/media,/srv/phis/sites,/srv/phis/instances")
+    const defaults = [layout.mediaRoot, layout.siteSourceRoot];
+    expect([PHIS_DEFAULT_MEDIA_ROOT, PHIS_DEFAULT_SITE_SOURCE_ROOT]).toEqual(defaults);
+    expect(process.platform === "win32" || defaults.join() === "/srv/phis/media,/srv/phis/sites")
       .toBe(true);
     expect(listPhiConfiguredDirectories(DEFAULT_CONFIG).map((entry) => entry.path))
       .toEqual(defaults.map((entry) => path.resolve(entry)));
@@ -53,17 +52,17 @@ describe("the configured directories", () => {
     const linux = resolvePhisHostLayout("linux", {});
     expect(staticConfig.media.local.rootDir).toBe(linux.mediaRoot);
     expect(staticConfig.sites.sourcePathRoot).toBe(linux.siteSourceRoot);
-    expect(staticConfig.sites.instancePathRoot).toBe(linux.siteInstanceRoot);
   });
 
   it("leaves out a path that is empty or relative", () => {
     const listed = listPhiConfiguredDirectories({
       media: { local: { rootDir: " " } },
-      sites: { sourcePathRoot: "relative/sites", instancePathRoot: "/srv/x/../phis/instances/" },
+      sites: { sourcePathRoot: "/srv/x/../phis/sites/" },
     });
     expect(listed).toEqual([
-      { key: "instances", setting: "sites.instancePathRoot", path: path.resolve("/srv/phis/instances"), mode: PHI_SITE_ROOT_MODE },
+      { key: "sources", setting: "sites.sourcePathRoot", path: path.resolve("/srv/phis/sites"), mode: PHI_SITE_ROOT_MODE },
     ]);
+    expect(listPhiConfiguredDirectories({ sites: { sourcePathRoot: "relative/sites" } })).toEqual([]);
   });
 
   it("are created with their modes when missing, and only checked the next time", () => {
@@ -73,13 +72,11 @@ describe("the configured directories", () => {
     expect(first.map((result) => [result.key, result.created, result.ok])).toEqual([
       ["media", true, true],
       ["sources", true, true],
-      ["instances", true, true],
     ]);
     if (posix) {
       expect(statSync(path.join(root, "media")).mode & 0o777).toBe(PHI_MEDIA_ROOT_MODE);
       expect(statSync(path.join(root, "sites")).mode & 0o777).toBe(PHI_SITE_ROOT_MODE);
     }
-    expect(statSync(path.join(root, "nested", "instances")).isDirectory()).toBe(true);
 
     const second = ensurePhiConfiguredDirectories(directories, self);
     expect(second.every((result) => !result.created && result.ok)).toBe(true);

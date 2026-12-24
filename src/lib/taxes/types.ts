@@ -129,7 +129,7 @@ export type PhisStoredTaxOperation = {
   siteId: number;
   consumerAddonId: string;
   profileKey: string;
-  action: "record" | "reverse";
+  action: "record" | "reverse" | "reinstate";
   idempotencyKey: string;
   request: Record<string, unknown>;
   transactionId: string;
@@ -145,4 +145,6 @@ export type PhisStoredTaxOperation = {
   state: "reserved" | "pending" | "succeeded" | "failed" | "indeterminate";
   errorCode: string | null;
   binding: PhisPaymentProviderBinding | null;
+  /** When Core reserved it, before anything was sent: a recovery's `submittedAt`. */
+  createdAt: string;
 };

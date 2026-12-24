@@ -6,7 +6,7 @@ import { getPool } from "../db";
 import { listPhiSiteActiveModuleIdsWithDb } from "../../db/site-active-module-ids.mts";
 import { getSiteByKey } from "../../db/sites";
 import {
-  claimPhisPaymentReceipt, findPhisPaymentForNotification, findPhisPaymentStoredMethodsForNotification, readPhisPaymentProfile,
+  claimPhisPaymentReceipt, findPhisPaymentForNotification, findPhisPaymentStoredMethodsForNotification, hasUnboundUnresolvedPhisPayment, readPhisPaymentProfile,
   releasePhisPaymentReceipt,
 } from "../../db/payments.mts";
 import { claimDuePhisPaymentSubscriptions, releasePhisPaymentSubscription } from "../../db/payment-subscriptions.mts";
@@ -19,11 +19,13 @@ import { schedulePhisAddonEventDelivery } from "../addons/event-trigger.ts";
 import { resolvePhiSecret } from "../secrets/resolver";
 import { logRuntimeEvent, normalizeLogThrowable } from "../log";
 import { PHIS_SERVICE_KINDS } from "@phis/contracts/addon";
+import { phisUuidParam } from "../../db/uuid-param.mts";
 import { PhisPaymentEngine, type PhisPaymentProviderFailure } from "./engine.ts";
 import { createPhisPaymentProvider } from "./provider.ts";
 import { reconcilePhisPayments } from "./recovery.ts";
 import { collectPhisPaymentRecords, type PhisPaymentRecordCollector } from "./records.ts";
 import { phisPaymentTaxRecorder } from "./tax.ts";
+import { notifyPhisPaymentAccounting } from "./notice.ts";
 import { logPhisTaxProviderFailure, resolvePhisTaxProvider } from "../taxes/runtime.ts";
 import { PhisPaymentError, requirePhisPaymentReference } from "./validation.ts";
 import type { PhisPaymentAuthority, PhisPaymentProfile, PhisPaymentScope } from "./types.ts";
@@ -34,6 +36,8 @@ async function provider(profile: PhisPaymentProfile, siteKey: string) {
   return createPhisPaymentProvider(resolved.factory, profile, siteKey,
     reference => resolvePhiSecret({ kind: "addon", addonId: profile.providerAddonId }, reference));
 }
+
+const accountingNotice = (siteId: number) => (notice: Parameters<typeof notifyPhisPaymentAccounting>[1]) => notifyPhisPaymentAccounting(siteId, notice);
 
 function afterPaymentCommit<Args extends unknown[], Result>(siteId: number, action: (...args: Args) => Promise<Result>) {
   return async (...args: Args): Promise<Result> => {
@@ -71,7 +75,7 @@ export function buildPhisPaymentsCapability(input: {
 }) {
   const { scope, manifest, authority } = input;
   const engine = new PhisPaymentEngine({ providerFailed: logPhisPaymentProviderFailure, reconcileRepeated: logPhisPaymentReconcileRepeated, activeModuleIds: () => listPhiSiteActiveModuleIdsWithDb(getPool(), scope.siteId), entitlementListeners: listPhisEntitlementListeners,
-    pool: getPool(), scope, signal: input.signal,
+    accountingNotice: accountingNotice(scope.siteId), pool: getPool(), scope, signal: input.signal,
     publicBaseUrl: async () => { const site = await getSiteByKey(scope.siteKey); if (!site) throw new PhisPaymentError("not_found"); return site.publicBaseUrl; },
     resolveProvider: profile => provider(profile, scope.siteKey),
     resolveTaxProvider: profile => resolvePhisTaxProvider(profile, scope.siteKey), taxProviderFailed: logPhisTaxProviderFailure,
@@ -94,7 +98,8 @@ export function buildPhisPaymentsCapability(input: {
     profileFeatures: engine.profileFeatures.bind(engine), refreshProfileFeatures: engine.refreshProfileFeatures.bind(engine),
     chooseCollection: engine.chooseCollection.bind(engine),
     create: afterPaymentCommit(scope.siteId, engine.create.bind(engine)), get: engine.get.bind(engine), listPayments: engine.listPayments.bind(engine),
-    getOperation: engine.getOperation.bind(engine), getRefund: engine.getRefund.bind(engine), complete: afterPaymentCommit(scope.siteId, engine.complete.bind(engine)),
+    getOperation: engine.getOperation.bind(engine), getRefund: engine.getRefund.bind(engine), listRefunds: engine.listRefunds.bind(engine),
+    complete: afterPaymentCommit(scope.siteId, engine.complete.bind(engine)),
     refresh: afterPaymentCommit(scope.siteId, engine.refresh.bind(engine)), capture: afterPaymentCommit(scope.siteId, engine.capture.bind(engine)),
     cancel: afterPaymentCommit(scope.siteId, engine.cancel.bind(engine)), refund: afterPaymentCommit(scope.siteId, engine.refund.bind(engine)),
     getStoredMethod: engine.getStoredMethod.bind(engine), listStoredMethods: engine.listStoredMethods.bind(engine),
@@ -133,7 +138,7 @@ export async function runDuePhisPaymentSubscriptions(limit = 50, signal: AbortSi
     if (signal.aborted) break;
     const scope = { siteId: subscription.siteId, siteKey: subscription.siteKey, consumerAddonId: subscription.consumerAddonId };
     try {
-      const engine = new PhisPaymentEngine({ providerFailed: logPhisPaymentProviderFailure, reconcileRepeated: logPhisPaymentReconcileRepeated, activeModuleIds: () => listPhiSiteActiveModuleIdsWithDb(getPool(), scope.siteId), entitlementListeners: listPhisEntitlementListeners, pool, scope, signal,
+      const engine = new PhisPaymentEngine({ providerFailed: logPhisPaymentProviderFailure, reconcileRepeated: logPhisPaymentReconcileRepeated, activeModuleIds: () => listPhiSiteActiveModuleIdsWithDb(getPool(), scope.siteId), entitlementListeners: listPhisEntitlementListeners, accountingNotice: accountingNotice(scope.siteId), pool, scope, signal,
         publicBaseUrl: async () => { const site = await getSiteByKey(scope.siteKey); if (!site) throw new PhisPaymentError("not_found"); return site.publicBaseUrl; },
         resolveProvider: profile => provider(profile, scope.siteKey), merchantAuthorized: async () => false,
         resolveTaxProvider: profile => resolvePhisTaxProvider(profile, scope.siteKey), taxProviderFailed: logPhisTaxProviderFailure });
@@ -178,6 +183,7 @@ export async function reconcileUnresolvedPhisPayments(signal: AbortSignal = new 
     pool: getPool(), dryRun: false, signal,
     resolveProvider: (profile, siteKey) => provider(profile, siteKey),
     engine: { providerFailed: logPhisPaymentProviderFailure, reconcileRepeated: logPhisPaymentReconcileRepeated, entitlementListeners: listPhisEntitlementListeners },
+    accountingNotice: notifyPhisPaymentAccounting,
   });
   for (const siteId of result.siteIds) schedulePhisAddonEventDelivery(siteId);
   return { cleared: result.cleared, detail: result.detail };
@@ -192,7 +198,16 @@ export async function collectDuePhisPaymentRecords(signal: AbortSignal = new Abo
 }) {
   const result = await collectPhisPaymentRecords({
     pool: getPool(), signal, resolveProvider: (profile, siteKey) => provider(profile, siteKey), collectDocuments: archive?.collectDocuments,
-    gaveUp: archive?.gaveUp,
+    // Given-up settlements are listed nowhere else; the log names what to start again.
+    gaveUp: async (task) => {
+      logRuntimeEvent("warn", "payment.records.given_up", {
+        message: `Collecting the ${task.kind} of a payment was given up after its 14 days.`,
+        siteKey: task.siteKey,
+        pluginKey: task.consumerAddonId,
+        meta: { paymentId: task.paymentId, refundId: task.refundId, kind: task.kind },
+      });
+      await archive?.gaveUp(task);
+    },
     // Under `stated` the tax: reached through `taxes:v1`'s engine, never the payment Provider.
     recordTax: phisPaymentTaxRecorder({ pool: getPool(), resolveProvider: resolvePhisTaxProvider, providerFailed: logPhisTaxProviderFailure }),
     failed: (task, error) => logRuntimeEvent("warn", "payment.records.attempt_failed", {
@@ -266,7 +281,20 @@ export function buildPhisPaymentNotificationsCapability(input: {
         return { outcome: "processed" as const };
       }
       const payment = await findPhisPaymentForNotification(getPool(), profile.siteId, profileKey, verified.reference);
-      if (!payment) throw refused("provider_unavailable", "no payment of this profile has the reference it names", { reference: verified.reference, subject: verified.subject });
+      if (payment === "several") throw refused("provider_unavailable", "more than one payment of this profile answers to the reference it names", { reference: verified.reference, subject: verified.subject });
+      if (!payment) {
+        // A Provider's own reference may be faster than Core's answer to the creation that yields it.
+        if (phisUuidParam(verified.reference) === null && await hasUnboundUnresolvedPhisPayment(getPool(), profile.siteId, profileKey)) {
+          throw refused("provider_unavailable", "no payment has this reference yet, and a creation is unresolved", { reference: verified.reference, subject: verified.subject });
+        }
+        // Another Site, environment or integration on the same merchant account: taken, and nothing to do.
+        logRuntimeEvent("info", "payment.notification.ignored", {
+          message: "A payment notification names a payment this profile does not have.",
+          siteKey: input.scope.siteKey,
+          meta: { profileKey: profile.key, reference: verified.reference, subject: verified.subject },
+        });
+        return { outcome: "ignored" as const };
+      }
       let receipt;
       if (verified.outcome === "verified") {
         requirePhisPaymentReference(verified.deliveryId);
@@ -278,7 +306,7 @@ export function buildPhisPaymentNotificationsCapability(input: {
         if (claim === "busy") throw refused("provider_unavailable", "the same delivery is being processed by another call", { reference: verified.reference, deliveryId: verified.deliveryId });
         receipt = claim;
       }
-      const engine = new PhisPaymentEngine({ providerFailed: logPhisPaymentProviderFailure, reconcileRepeated: logPhisPaymentReconcileRepeated, activeModuleIds: () => listPhiSiteActiveModuleIdsWithDb(getPool(), input.scope.siteId), entitlementListeners: listPhisEntitlementListeners, pool: getPool(), scope: { ...input.scope, consumerAddonId: payment.consumerAddonId }, signal: input.signal,
+      const engine = new PhisPaymentEngine({ providerFailed: logPhisPaymentProviderFailure, reconcileRepeated: logPhisPaymentReconcileRepeated, activeModuleIds: () => listPhiSiteActiveModuleIdsWithDb(getPool(), input.scope.siteId), entitlementListeners: listPhisEntitlementListeners, accountingNotice: accountingNotice(input.scope.siteId), pool: getPool(), scope: { ...input.scope, consumerAddonId: payment.consumerAddonId }, signal: input.signal,
         publicBaseUrl: async () => { throw new PhisPaymentError("forbidden"); }, resolveProvider: async () => adapter!, merchantAuthorized: async () => false });
       let reconciled;
       try { reconciled = await engine.reconcileNotified(payment, profile, receipt); }

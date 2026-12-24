@@ -125,8 +125,8 @@ script (Support's seed group Team, the Marketplace's Company, Core's own groups 
 The group level reaches an Add-on's rows of that group for every kind. Who administers which kind is
 [section 6, "Who administers a group"](#who-administers-a-group): a Team carries rights, so its members are
 the Admin's and its Manager's; a Company or Project carries none and is administered as every group was
-before 0.12. A Team's Manager also invites people by address ([AUTHORIZATION.md](./AUTHORIZATION.md),
-"Team invitations").
+before 0.12. Managers also invite people by address ([AUTHORIZATION.md](./AUTHORIZATION.md),
+"Group invitations").
 
 ### Groups are flat, deliberately
 
@@ -178,7 +178,7 @@ an Add-on (groups:v1 nest)     its own group in service: a runtime       its own
 
 A Team is never A: a Team's rights reach its direct members only, and its ladder grants count only rows of
 its own provider. Nobody writes an edge into an Add-on's group but that Add-on, and a group's Manager writes
-none -- they would reach people outside their `contacts`. An edge is kept by the provider that wrote it; an
+none -- they would reach people outside the group. An edge is kept by the provider that wrote it; an
 Add-on's edges are listed in administration and not editable there.
 
 **Limits**, checked at the write under an exclusive advisory lock per Site (409s on the route): no cycle
@@ -205,7 +205,7 @@ A leaves the rows they hold in A through B.
 Space, threads the group takes part in. It never makes anybody a colleague. The "who may see whom" readers
 count direct rows only, on both sides: the roster a member reads (`GET /api/site/groups?groupId=` lists the
 direct members, and only to somebody who is in the group directly), `?scope=mine` (the groups one is in
-directly), `groups:v1` `members` and `user`, the candidates' `contacts` scope and the `member` marker, and the
+directly), `groups:v1` `members` and `user`, the candidates' `member` marker, and the
 staff selection and author disclosure in threads. Administration -- Maintainer, Admin, the group's Manager,
 and whoever its members are delegated to -- reads every row, a derived one with `via: { groupId, name }`, the
 immediate member group; the nesting route explains a longer path. A group's `memberCount` counts people.
@@ -239,18 +239,17 @@ group's Manager can make -- for a Project. A Team and a Company always show it: 
 answers 409 `group_flag_fixed`, and `setSiteGroupFlags` keeps the bit), so only a Project's Manager can switch
 it off. When it is off the field is absent from the answer rather than hidden in the interface.
 
-A Manager finds people to add through `GET /api/site/groups/candidates?groupId=`, not through the Site's
-user list, which stays Maintainer-only. It is the narrow middle: matched on name or address, capped, and
-answering with the name and company rather than the address that may have been searched by. Whom it
-answers is the group's kind's question (`siteGroupCandidateScope`), so the group is named:
+Direct adding finds people through `GET /api/site/groups/candidates?groupId=`, not through the Site's user
+list, which stays Maintainer-only. It is matched on name or address, capped, and answering with the name and
+company rather than the address that may have been searched by. Whom it answers is the group's kind's question
+(`siteGroupCandidateScope`), so the group is named:
 
 - **Team**: its Manager finds Staff accounts only (enabled, holding a Core role, their own or a Team's) --
   the only people they may admit -- never themselves; the Admin finds every member; a Maintainer, who
   administers no Team's members, is refused.
-- **Company and Project**: Maintainer and Admin find every member. The group's own Manager does not walk
-  the Site's members -- a vendor's contact has no business browsing the Site's customers -- and finds only
-  the people who already share a group in service with them, plus the one member whose e-mail address is
-  the query exactly (somebody they already know). Anybody else joins through Site administration.
+- **Company and Project**: Maintainer and Admin find every member. The group's Manager and a delegate add
+  nobody directly, so they are answered `403 invite_only`; they invite by address
+  ([AUTHORIZATION.md](./AUTHORIZATION.md), "Group invitations").
 
 Without a group only Maintainer and Admin search, every member.
 
@@ -573,13 +572,13 @@ reactivate                                Admin; Maintainer only while  Maintain
 display and conversation flags            Admin, the Team's Manager     that group's Manager, Maintainer | Admin
 grant or revoke the Manager level         Admin                         Maintainer | Admin
 set Member, Author and Editor levels      Admin, the Team's Manager     that group's Manager, Maintainer | Admin
-admit somebody new                        Admin (anybody); the Team's   that group's Manager, Maintainer | Admin
+add somebody new directly                 Admin (anybody); the Team's   Maintainer | Admin
                                           Manager (Staff accounts only,
-                                          Maintainers included);
-                                          an accepted invitation
+                                          Maintainers included)
 add or change oneself                     nobody                        as above
-leave (remove oneself)                    every member, Manager too     as above
-invite by e-mail address                  Admin, the Team's Manager     --
+leave (remove oneself)                    every member, Manager too     every member below Manager
+invite by e-mail address                  Admin, the Team's Manager     that group's Manager, Maintainer | Admin,
+                                                                        a delegate
 give a Team Core roles                    Admin                         --
 give a Team a ladder's level or duties    Admin, or that ladder's       --
                                           Manager (up to Editor)
@@ -605,19 +604,21 @@ Reactivating a Team that carries Core roles or ladder grants gives those rights 
 once, so it is the Admin's alone (`403 reactivate_admin_only` to a Maintainer); a Team that carries nothing
 a Maintainer may put back as any other group.
 
-A Manager admits existing Site users only. Every member needs a matching `user_site_memberships` row. A
+Every member needs a matching `user_site_memberships` row. A Company's or Project's Manager (and a delegate)
+changes and removes members but adds nobody: `PUT` for somebody not directly in the group answers
+`403 invite_only`, whatever the id is, and they invite instead. A
 Team's Manager admits Staff accounts only; somebody who is not Staff yet reaches a Team by invitation, whose
 acceptance becomes a request the Site's Maintainer or Admin decides ([AUTHORIZATION.md](./AUTHORIZATION.md),
-"Team invitations").
+"Group invitations").
 
 **Who writes an Add-on group's members.** The Site's group administration writes the members of a group
 when the group is Core's own, when it is a group an Add-on's manifest declares (`groups` -- the Site's to fill,
 as it always said), or when it is one of the groups an Add-on makes at runtime and the manifest says
 `groupWriter.members: "site"` -- and for an Add-on's group only while the Add-on is available on the Site
 (owner, 2026-12-13). There, besides Maintainer, Admin and the group's Manager, whoever meets the manifest's
-`groupWriter.requires` (a Shop Manager for the Shop's groups) administers the members, at any level, as the
-Add-on's writer could; members only -- the name, the flags and retirement are not delegated, and their
-candidate search is the `contacts` scope. A delegated write carries the group's own provider and connection
+`groupWriter.requires` (a Shop Manager for the Shop's groups) administers the members: a direct member's level
+at any value, removal, and invitations; members only -- the name, the flags and retirement are not delegated,
+and they add nobody directly. A delegated write carries the group's own provider and connection
 `'local'`, the very row `addMember` wrote, so nothing written before needs moving. With `members: "site"` the
 Add-on's `addMember` and `removeMember` refuse: one membership has one writer. Every other group of an Add-on
 is read here, `can.members` is false and a write answers `409 membership_refused` naming its provider.
@@ -858,6 +859,43 @@ Quota enforcement is transactional:
    that Space is waiting for it; a Space nobody uploads into needs no sweep. Staging objects are not
    chased from there: what no request can reach belongs to a bucket lifecycle rule for S3 and to a
    deliberate operator command for Local, to the maintenance contract in `AGENTS.md`.
+
+### The operator's limit on a Site
+
+`phis site add` and `phis site set --media-quota-bytes <n|none>` limit a Site's whole media library. No
+route and no configuration file sets it; a Site has none until the operator gives it one. It is a row of
+`phis.site_media_limits`, and no row is no limit.
+
+The total covers exactly what a Space quota covers, over all four Space kinds: `used_bytes` and the live
+`reserved_bytes`, copied CDN files and open CDN uploads included, since they are booked in the Site Space.
+Not in it: CDN links (no bytes), an Add-on's `storage:v1` store and Core's billing documents (each has an
+operator limit of its own, and a full picture library must never stop an invoice), and image variants and
+font subsets (booked in no Space). It counts bytes only and no files: Core keeps no file count per Space,
+so an object limit would need a new counter on every write path. Real disk use is therefore higher than the
+total, by variants, subsets, staging files and objects waiting for removal.
+
+It is checked where every quota-checked write already reserves (`reserveMediaSpaceQuotaWithDb`), in the
+reserving transaction: the Site's limit row is locked (`FOR NO KEY UPDATE`), the Spaces are summed by a
+second statement, then the Space's conditional `UPDATE` runs. So two uploads into different Spaces cannot
+both take the last room, and a Site without a limit takes no Site lock. The Site's answer comes before the
+Space's. Nothing may wait for a Provider inside that transaction: a writer of bytes it holds writes the
+object first, then books it, and discards it on a refusal.
+
+A refused upload or import answers `413 site_media_quota_exceeded` (`reason` in Module media and media
+import), "The site's media storage is full." -- `media_quota_exceeded` keeps meaning that the Space is full.
+The CDN's routes answer their `quota_exceeded`, and `cdn-publish:v1` `quota-exceeded`, with a message naming
+the Site's limit. `usage().availableBytes` of `assets:v1` is the smaller of what the Space and the Site leave.
+
+A limit below what is held is allowed: nothing is deleted or hidden, running uploads finish, and new
+reservations are refused until use falls below it. `0` takes nothing new. Space quotas and defaults may add
+up to more than the limit. `phis cdn publish`, CDN adopt and the Support attachments account deletion moves
+into the Site Space are counted without a check, as against a Space quota, and may pass it.
+
+`GET /api/v1/site/media/settings` and `GET /api/site/admin/media` report `siteUsage`
+(`{ quotaBytes, usedBytes, reservedBytes, spaces: { site, user, group, addon } }`, each space
+`{ usedBytes, reservedBytes }`); `phis site list` shows the limit and the use. The Admins get the notice
+`media-site-limit-near` (a thread of kind Notice, mailed on opening) once 90 % of the limit is stored,
+resolved below 85 % or when the limit is lifted; the hourly job `upload-sessions.prune` judges it.
 
 ### When a body stops arriving
 
@@ -1149,8 +1187,9 @@ or a Maintainer publishes under a name is never mixed with an Add-on's versions.
 
 **Limits come from the Site's Media settings**, not from a CDN setting of their own. One file of an upload,
 an import or a link may be at most `site_media_config.max_object_bytes` (`too-large`). Copies count in the
-Site Space's `used_bytes`: an upload and an import reserve their size against the Space's quota when they
-start (`quota-exceeded` where it does not fit, no refusal without a quota), the reservation moves to used
+Site Space's `used_bytes`: an upload and an import reserve their size against the Space's quota and the
+operator's limit on the Site when they start (`quota-exceeded` where it does not fit, the message naming
+which; no refusal where neither is set), the reservation moves to used
 when the file is recorded and is given back when it is not. Links count nothing. The operator's
 `phis cdn publish` and an adopted object are counted without a quota check -- the bytes are stored either
 way -- and are not bound by `max_object_bytes`. A delete gives a copy's bytes back; a detach gives back

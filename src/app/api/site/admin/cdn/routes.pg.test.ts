@@ -209,6 +209,8 @@ describe.skipIf(!configured)("the CDN page's routes", () => {
     expect(started).toMatchObject({ status: 201, body: { partCount: 2, partSizeBytes: PHIS_MEDIA_UPLOAD_PART_SIZE_BYTES } });
     const token = started.body.token as string;
     expect(await put(token, 2, bytes.subarray(PHIS_MEDIA_UPLOAD_PART_SIZE_BYTES))).toMatchObject({ status: 200 });
+    // Relaying one part signs that part's address alone; asking what is held signs nothing.
+    expect(storage.signed.filter((parts) => parts.length > 0)).toEqual([[2]]);
     expect(await complete(token)).toMatchObject({ status: 409, body: { error: "parts_missing", uploaded: [2] } });
 
     // The page is reloaded and the same file chosen: the open upload carries on with what is there.

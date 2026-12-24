@@ -12,6 +12,7 @@ import {
   type MediaSpaceRecord,
   type MediaStorageProfileRecord,
 } from "@/db/media-spaces";
+import type { PhisMediaReservation } from "@/db/media-space-quota.mts";
 import { commitMediaSpaceBytes } from "@/db/site-module-media";
 import { PhiServiceProviderUnavailableError } from "@/lib/addons/services";
 import type { PhiMediaObjectInspection } from "@/lib/media-content-check";
@@ -20,17 +21,18 @@ import { createPhisMediaStorageServiceForProfile, type PhisMediaStorageService }
 /**
  * Writing one object into a Site's Media library on the server's own behalf, as an ordinary Asset.
  *
- * Three writers do this without an upload session: a Module package's media (`module-media-import.ts`), an
- * item of a media source (`media-sources.ts`) and `phis media import` (`site-media-import.ts`). Each decides
- * on its own what it writes and under which lock; what writing is, is here, once:
+ * Four writers do this without an upload session: a Module package's media (`module-media-import.ts`), an
+ * item of a media source (`media-sources.ts`), `phis media import` (`site-media-import.ts`) and a Provider's
+ * profile picture (`site-auth/external-profile-apply.ts`). Each decides on its own what it writes and under
+ * which lock; what writing is, is here, once:
  *
  * - the Storage Service of the Profile the Space writes new files to, refused while the Profile is disabled
  *   or its Provider cannot be opened on this Instance;
  * - the object put through it, from bytes in hand or streamed, its SHA-256 taken from what was written;
  * - the Asset row and the quota booked in the caller's transaction: reserved and committed together, so a
- *   refusal or a rollback books nothing. The three importers write the object first and book it after
- *   (`recordSiteMediaAsset`), so no transaction or pool connection is held while the Provider takes it;
- *   `writeSiteMediaAsset` reserves before it writes, for a small body inside its caller's transaction.
+ *   refusal or a rollback books nothing. The object is written first and booked after
+ *   (`recordSiteMediaAsset`), so no transaction, lock or pool connection is held while the Provider takes it
+ *   -- the reservation locks the Site's media limit, which every upload of the Site takes.
  *
  * The object is written before the row and outlives a failure of the transaction, so the caller keeps the
  * `discard` of what was written and calls it on every path that does not end in a committed Asset.
@@ -147,35 +149,15 @@ export type SiteMediaAssetFields = {
 };
 
 /**
- * Bytes in hand into the Site's library, in `db`'s transaction: the quota reserved first, so a Space with no
- * room is refused before anything is written, then the object, then the Asset with the bytes committed.
- * Null where the quota has no room; nothing is written or booked then.
- */
-export async function writeSiteMediaAsset(db: PoolClient, input: SiteMediaAssetFields & {
-  storage: PhisMediaStorageService;
-  body: Buffer;
-  written: { discard?: () => Promise<void> };
-}): Promise<MediaAssetRecord | null> {
-  if (!await reserveMediaSpaceQuota({ spaceId: input.space.id, bytes: input.body.byteLength }, db)) return null;
-  const object = await putSiteMediaObject({
-    site: input.site,
-    storage: input.storage,
-    source: { body: input.body },
-    contentType: input.inspection.contentType,
-    originalName: input.originalName,
-    written: input.written,
-  });
-  return insertSiteMediaAsset(db, input, object);
-}
-
-/**
- * The Asset for an object already written outside any transaction -- as the three importers do -- with its bytes reserved and committed in `db`'s. Null where the quota has no room: nothing is booked
- * then, and the caller discards the object.
+ * The Asset for an object already written outside any transaction, with its bytes reserved and committed in
+ * `db`'s. Answers `space-full` or `site-full` where there is no room (the Space's quota, or the operator's
+ * limit on the Site): nothing is booked then, and the caller discards the object.
  */
 export async function recordSiteMediaAsset(db: PoolClient, input: SiteMediaAssetFields & {
   object: SiteMediaStoredObject;
-}): Promise<MediaAssetRecord | null> {
-  if (!await reserveMediaSpaceQuota({ spaceId: input.space.id, bytes: input.object.byteSize }, db)) return null;
+}): Promise<MediaAssetRecord | Exclude<PhisMediaReservation, "reserved">> {
+  const reservation = await reserveMediaSpaceQuota({ spaceId: input.space.id, bytes: input.object.byteSize }, db);
+  if (reservation !== "reserved") return reservation;
   return insertSiteMediaAsset(db, input, input.object);
 }
 

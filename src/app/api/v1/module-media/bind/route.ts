@@ -2,7 +2,7 @@ import { NextResponse } from "next/server";
 
 import { guardApiV1 } from "@/lib/api-v1-guard";
 import { logRuntimeEvent } from "@/lib/log";
-import { isPhisModuleMediaKey, isPhisModuleMediaPackageName } from "@/lib/module-media";
+import { isPhisModuleMediaKey, isPhisModuleMediaPackageName } from "@phis/contracts/module-media";
 import { bindModuleMedia, type PhisModuleMediaBindInput } from "@/lib/module-media-import";
 import { resolveSiteFromHeaders } from "@/lib/site-context";
 

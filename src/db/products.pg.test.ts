@@ -37,7 +37,9 @@ import {
   removeProduct,
   setProductState,
   syncManifestProducts,
+  searchProducts,
 } from "./products.mts";
+import { buildPhisAddonProductsCapability } from "../lib/addons/products-capability.ts";
 
 const configured = process.env.PHIS_PG_TEST === "1";
 
@@ -990,5 +992,49 @@ describe.skipIf(!configured)("products", () => {
     expect(await count()).toBe(expected + 2);
     const rows = (await outbox()).filter((row) => row.payload.productId === productId);
     expect(rows.every((row) => row.addon_id === READY && row.subject_kind === "product")).toBe(true);
+  });
+
+  it("searches title and summary as written and as a language reads them, title matches first, without case and accents", async () => {
+    const words = async (key: string, title: string, summary: string, sourceLocale: string | null = null) => {
+      await register(key, { title, summary, sourceLocale });
+      await state(key, "active");
+      return id(SUPPLIER, key);
+    };
+    const summaryOnly = await words("search-a", "Alpha tool", "The Zebrafink editor");
+    const inTitle = await words("search-b", "Zébrafink Editor", "A tool");
+    const german = await words("search-c", "Zebrafink viewer", "Reads files");
+    const french = await words("search-d", "Outil zebrafink", "Rapide", "fr");
+    await register("search-draft", { title: "Zebrafink draft" });
+    const rowId = async (key: string) => (await pool.query<{ id: number }>(
+      `SELECT id FROM phis.products WHERE site_id = $1 AND supplier_addon_id = $2 AND key = $3`, [site.id, SUPPLIER, key])).rows[0]!.id;
+    const hold = async (key: string, field: string, translation: string) => pool.query(
+      `INSERT INTO phis.tr_site_lang (msg_id, locale, translation)
+       SELECT msg_id, 'de', $3 FROM phis.product_texts WHERE product_id = $1 AND field = $2
+       ON CONFLICT (msg_id, locale) DO UPDATE SET translation = EXCLUDED.translation`, [await rowId(key), field, translation]);
+    // Every text a German search reads is held, so no provider is asked.
+    for (const key of ["search-a", "search-b", "search-d"]) { await hold(key, "title", `Titel ${key}`); await hold(key, "summary", "Kurz"); }
+    await hold("search-c", "title", "Zebrafink Betrachter");
+    await hold("search-c", "summary", "Liest Dateien über Nacht");
+
+    const products = buildPhisAddonProductsCapability({ addonId: SHOP, siteId: site.id, siteSourceLocale: "en", availableLocales: ["en", "de"] });
+    expect(await products.search({ query: "ZEBRAFINK" })).toEqual({ ids: [inTitle, german, french, summaryOnly], limited: false });
+    // Every word must occur, in either text.
+    expect((await products.search({ query: "zebrafink editor" })).ids).toEqual([inTitle, summaryOnly]);
+    expect((await products.search({ query: "uber betrachter", locale: "de" })).ids).toEqual([german]);
+    expect((await products.search({ query: "über" })).ids).toEqual([]);
+    expect((await products.search({ query: "reads betrachter", locale: "de" })).ids).toEqual([german]);
+    expect((await products.search({ query: "zebrafink", ids: [summaryOnly, german] })).ids).toEqual([german, summaryOnly]);
+    expect((await products.search({ query: "zebrafink", ids: [] })).ids).toEqual([]);
+    expect(await products.search({ query: "zebrafink", limit: 2 })).toEqual({ ids: [inTitle, german], limited: true });
+    // Two texts without a translation: a fill that takes one takes neither, and says it was cut.
+    const untranslated = await words("search-e", "Zebrafink reader", "Reads more");
+    const fill = (maxTexts: number) => searchProducts(pool, { siteId: site.id, siteSourceLocale: "en", ids: [untranslated], locale: "de",
+      words: ["zebrafink"], limit: 10, maxTexts });
+    expect(await fill(1)).toEqual({ ids: [untranslated], limited: false, fill: [], fillCut: true });
+    expect(await fill(2)).toEqual({ ids: [untranslated], limited: false, fill: [await rowId("search-e")], fillCut: false });
+    await state("search-e", "withdrawn");
+    for (const wrong of [{ query: " " }, { query: "a".repeat(101) }, { query: "a b c d e f g h i" }, { query: "a", limit: 1001 }, { query: "a", ids: ["x" as never] }]) {
+      await expect(products.search(wrong)).rejects.toMatchObject({ code: "invalid_input" });
+    }
   });
 });

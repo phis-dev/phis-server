@@ -4,6 +4,8 @@ import { createHash } from "node:crypto";
 
 import { getMediaAssetBySiteAndChecksum, updateMediaAsset } from "@/db/media";
 import {
+  isSiteMediaFullFor,
+  resolveEffectiveMediaQuotaBytes,
   getMediaStorageProfile,
   PhiMediaDeliveryPolicy,
   PhiMediaLifecycleStatus,
@@ -22,7 +24,7 @@ import {
   namesFromGraphMe,
   type ExternalProfile,
 } from "@/lib/site-auth/external-profile";
-import { openSiteMediaWriteStorage, writeSiteMediaAsset } from "@/lib/site-media-write";
+import { openSiteMediaWriteStorage, putSiteMediaObject, recordSiteMediaAsset } from "@/lib/site-media-write";
 
 /*
  * What a provider sign-in does with the profile the provider handed over: fills EMPTY names and, where
@@ -157,23 +159,33 @@ async function storeAndBindPicture(input: Parameters<PictureDeps["store"]>[0]): 
   let asset = await getMediaAssetBySiteAndChecksum(site.id, space.id, { algorithm: "sha256", value: sha256 });
   if (asset && asset.lifecycleStatus !== PhiMediaLifecycleStatus.Ready) asset = null;
   if (!asset) {
+    // Early answers so a picture is not written just to be refused; the reservation below decides.
+    const quota = resolveEffectiveMediaQuotaBytes(space, config);
+    if (await isSiteMediaFullFor(site.id, body.byteLength)) return { refused: "site_media_quota_exceeded" };
+    if (quota !== null && space.usedBytes + space.reservedBytes + body.byteLength > quota) {
+      return { refused: "media_quota_exceeded" };
+    }
+    const originalName = `${input.providerKey}-profile-picture`;
     const written: { discard?: () => Promise<void> } = {};
     try {
+      // Written first: no transaction or Site lock is held while the Provider takes the bytes.
+      const object = await putSiteMediaObject({
+        site, storage: opened.storage, source: { body }, contentType: inspection.contentType, originalName, written,
+      });
       // Quota and the Storage Profile apply as for any upload: a full Space refuses and nothing is booked.
-      asset = await withTransaction((db) => writeSiteMediaAsset(db, {
-        site, space, profile, inspection, folderId: null,
-        originalName: `${input.providerKey}-profile-picture`,
+      const recorded = await withTransaction((db) => recordSiteMediaAsset(db, {
+        site, space, profile, inspection, object, folderId: null, originalName,
         title: null, altText: null, actorUserId: userId,
         meta: { source: "provider-profile-picture", provider: input.providerKey },
-        storage: opened.storage, body, written,
       }));
+      if (typeof recorded === "string") {
+        await written.discard?.();
+        return { refused: recorded === "site-full" ? "site_media_quota_exceeded" : "media_quota_exceeded" };
+      }
+      asset = recorded;
     } catch (error) {
       await written.discard?.();
       throw error;
-    }
-    if (!asset) {
-      await written.discard?.();
-      return { refused: "media_quota_exceeded" };
     }
   }
   // Someone may have chosen a picture while the bytes came in; theirs stands.

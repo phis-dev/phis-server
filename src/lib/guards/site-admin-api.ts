@@ -1,10 +1,13 @@
 import "server-only";
 
 import { NextRequest, NextResponse } from "next/server";
+import { PHIS_MEMBER_TOKEN_HEADER } from "@phis/contracts/http";
 
 import { getSiteRequestActorFromRequest } from "@/db/site-request-actor";
 import { touchSession } from "@/db/user-sessions";
 import { requirePhisSiteRequest } from "@/lib/api-v1-site-request";
+import { resolvePhiMemberTokenRequest } from "@/lib/member-token/request";
+import { notePhiLogVia } from "@/lib/log-via";
 import { PhiBaseRole } from "@/lib/constants/phi-base-roles";
 import {
   canPhiManageAccounting,
@@ -19,6 +22,7 @@ import {
   PHI_ACCESS_SITE_ADMIN,
   PHI_ACCESS_SITE_MEDIA,
   PHI_ACCESS_STRUCTURE_AUTHORING,
+  PHI_ACCESS_SUBMISSION_WITHDRAWAL,
   PHI_ACCESS_STAFF,
   PHI_ACCESS_SUPPORT,
   PHI_CORE_ROLE_PROVIDER_ID,
@@ -34,6 +38,8 @@ export type SiteAdminApiContext = {
   siteRole:
     | NonNullable<Awaited<ReturnType<typeof getSiteRequestActorFromRequest>>>["siteRole"]
     | null;
+  /** The member token the request acts through, or null for a session. */
+  token: { id: string; scopeFlags: number } | null;
 };
 
 /** A context the guard let through: the Site, the session and the authorization are all present. */
@@ -83,8 +89,14 @@ export async function resolveSiteRoleApiContext(
     return refuse(siteError);
   }
 
+  // A request with a member token acts through it alone: its cookie, if any, is not read.
+  const withToken = request.headers.get(PHIS_MEMBER_TOKEN_HEADER) !== null;
+  const tokenRequest = withToken ? await resolvePhiMemberTokenRequest(request, site) : null;
+  if (tokenRequest?.response) {
+    return refuse(tokenRequest.response);
+  }
   // Session and authorization from one statement (`getSiteRequestActorFromRequest`).
-  const actor = await getSiteRequestActorFromRequest(request, site.id);
+  const actor = tokenRequest ? tokenRequest.actor : await getSiteRequestActorFromRequest(request, site.id);
   if (!actor) {
     return refuse(NextResponse.json({ error: "Authentication required." }, { status: 401 }));
   }
@@ -94,8 +106,17 @@ export async function resolveSiteRoleApiContext(
     return refuse(NextResponse.json({ error: "Site access disabled." }, { status: 403 }));
   }
 
-  await touchSession(session);
-  const context = { site, session, siteRole };
+  // A token's use is written by its own resolution; there is no session row to touch.
+  if (!tokenRequest) {
+    notePhiLogVia("session");
+    await touchSession(session);
+  }
+  const context = {
+    site,
+    session,
+    siteRole,
+    token: tokenRequest ? { id: tokenRequest.actor.token.id, scopeFlags: tokenRequest.actor.token.scopeFlags } : null,
+  };
 
   if (!canPhiViewerAccess({
     authenticated: true,
@@ -246,6 +267,14 @@ export async function requireSitePublisherApiContext(request: NextRequest): Prom
   return requireSiteRoleApiContext(request, {
     policy: PHI_ACCESS_PUBLISHING,
     missingRoleMessage: "Site publisher, maintainer, or admin role required.",
+  });
+}
+
+/** A Builder, who submitted it or could, or a Publisher, who sends it back. */
+export async function requireSiteSubmissionWithdrawalApiContext(request: NextRequest): Promise<SiteAdminApiGuard> {
+  return requireSiteRoleApiContext(request, {
+    policy: PHI_ACCESS_SUBMISSION_WITHDRAWAL,
+    missingRoleMessage: "Site builder, publisher, maintainer, or admin role required.",
   });
 }
 

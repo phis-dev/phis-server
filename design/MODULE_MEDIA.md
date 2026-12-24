@@ -2,8 +2,8 @@
 
 A design, not a contract. Built (Core, 2026-11-16): sections 3, 4, 5, 7 and the read route of section 6 -- the
 `phis.media` declaration and its validation, the tables `site_module_media` and `site_module_media_folders`
-(DB.md), the import in the running Core (`/api/v1/module-media`) with `phis module media sync|list|bind`, the
-step in `phis update`, and `GET /api/v1/site/module-media` (see docs/CLI.md). Core has no way to replace an
+(DB.md), the import in the running Core (`/api/v1/module-media`) with `phis-site module media sync|list|bind`, the
+step in `phis-site update`, and `GET /api/v1/site/module-media` (see docs/CLI.md of `@phis/site-cli`). Core has no way to replace an
 Asset's content under its id, so a changed package file is a new Asset with the name moved to it (section 9,
 point 2). Not built: everything of section 8, and section 10's steps 2 and 3 (the `@phis/ui` resolver and Page
 check, the `@phis/phisys` package files). It describes how a Site Module (an npm package with
@@ -108,7 +108,7 @@ service -- key, content check, quota, the Site Space's Storage Profile -- and th
 server process: a CLI process cannot load it, and for Local storage on another host could not reach the
 files at all.
 
-`phis module media sync --site <site key>`, which `phis update <site key>` runs as well, reads the
+`phis-site module media sync --site <site key>`, which `phis-site update <site key>` runs as well, reads the
 manifests of the Site's installed packages and posts each folder and file to an internal route of Core
 (`/api/v1/...`, the internal token, as `phis addon job` does). The Core it talks to is the one in the
 Site's own `config/site-runtime.json` (`phis.apiBaseUrl`, `phis.internalToken`): the Core the Site is
@@ -122,25 +122,25 @@ twice. For every declared folder, then every file:
    file into the Site Space's Storage Profile -- Local or S3, through the Provider, as an upload's
    finalize does -- create the Asset in its folder with `alt`, record the id. A missing target also ends
    a hand binding: clear `Bound` and report `repaired` for its existing row.
-3. A row whose key the package no longer declares: left alone, and listed by `phis module media list`.
+3. A row whose key the package no longer declares: left alone, and listed by `phis-site module media list`.
 
 It is idempotent, writes nothing when nothing is missing, and never deletes an Asset. Removing the
-package leaves the Assets and the rows; `phis module del` says so.
+package leaves the Assets and the rows; `phis-site module del` says so.
 
-`phis update` invokes the same sync logic after dependency installation and before typecheck/build.
-`phis module add` invokes it for the added package when that package is already installed; otherwise
+`phis-site update` invokes the same sync logic after dependency installation and before typecheck/build.
+`phis-site module add` invokes it for the added package when that package is already installed; otherwise
 the command keeps its installation hint. A refused item, invalid declaration or unreachable Core is a
 warning in these automatic imports, with package/key context where available and a sync command to
 retry. The Site update or addition continues, so an unavailable media service does not prevent building
-the Site. The explicit `phis module media sync` command still fails on these conditions.
+the Site. The explicit `phis-site module media sync` command still fails on these conditions.
 
 Product proposals can refer to these pictures. An update whose media sync failed or refused an item
-therefore defers product synchronization, warns with `phis module products sync --site <site key>` as
+therefore defers product synchronization, warns with `phis-site module products sync --site <site key>` as
 the remedy, and continues the build. After successful media sync, product errors retain their existing
 failure policy. Warnings remain visible on stderr with `--json`.
 
-`phis site check --key <site key>` reads the installed declarations and uses the same missing-target
-semantics as `phis module media list`. It warns once per declared file or folder without an Asset or
+`phis-site check --site <site key>` reads the installed declarations and uses the same missing-target
+semantics as `phis-site module media list`. It warns once per declared file or folder without an Asset or
 Folder, including a `Bound` row with a `NULL` target, naming package/key and the media sync command.
 This is a read-only check: it never repairs rows or imports objects. Media inspection failures warn
 without changing the existing capability diagnostic's exit status, and no Core request is needed when
@@ -170,9 +170,9 @@ the Pages that still come from the preset.
 
 CLI first, as for entitlements:
 
-- `phis module media list --site <site key>`: every declared name, its Asset, and whether it is the
+- `phis-site module media list --site <site key>`: every declared name, its Asset, and whether it is the
   package's file, a hand binding, or missing.
-- `phis module media bind --site <site key> --package <name> --key <key> --asset <id>` and `--reset`.
+- `phis-site module media bind --site <site key> --package <name> --key <key> --asset <id>` and `--reset`.
 
 An admin page for it is a later step.
 
@@ -188,20 +188,21 @@ An admin page for it is a later step.
 
 ## 9. Decided (operator, 2026-11-16)
 
-1. **The import runs on `phis update`** (and by hand), for every installed package of the Site, whether
+1. **The import runs on `phis-site update`** (and by hand), for every installed package of the Site, whether
    or not a Module of it is enabled in an Area.
 2. **A changed file follows the package while the Asset is still what the import wrote** (its checksum
    equals `source_checksum`); an Asset somebody changed is left. Where Core cannot replace an Asset's
    content under its id, following means a new Asset and the row moved to it; a stored Page keeps the old
    picture.
 3. **Installed package media is protected from manual deletion.** An Asset referenced by a same-Site
-   Module media row cannot be deleted in the Media library while its package remains in that Site's
-   CLI desired state (`config/phis-modules.json`). This includes package imports and hand bindings.
+   Module media row cannot be deleted in the Media library while a release the Site's hosts reported
+   (`phis.site_builds`) holds its package, running or kept; while no host has reported, every mapping
+   counts. This includes package imports and hand bindings.
    Folder deletion checks every mapped Folder in the deleted branch, including descendants. The 409
-   response names the package and key; rebind the name or remove the package before deleting. Once a
-   package is removed, its leftover mapping no longer blocks manual deletion; rebinding also frees the
-   old target. Core uses the shared CLI file reader against the running stage's configuration root on
-   every check, without caching installation state or inferring it from Add-on activation.
+   response names the package and key; rebind the name or remove the package before deleting. Once no
+   reported release holds a package, its leftover mapping no longer blocks manual deletion; rebinding also
+   frees the old target. Core reads the reports on every check, without caching them or inferring
+   installation from Add-on activation.
    Automatic Add-on `media-release:v1` still keeps every Asset referenced by any Module media name of
    the same Site, even after package removal, under the Asset lock in the release transaction.
    The manual guards retain the existing pre-delete flow and do not serialize concurrent bindings.

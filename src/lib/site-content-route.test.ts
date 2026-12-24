@@ -37,11 +37,12 @@ vi.mock("@/db/site-widget-content", async () => {
     SiteContentPrivateAssetError,
     isSiteWidgetContentStorage: (value: unknown) => ["text", "html", "markdown", "asset"].includes(value as string),
     saveSiteWidgetContent: mocks.save,
-    publishSiteWidgetContent: mocks.publish,
-    submitSiteWidgetContent: mocks.submit,
+    publishSiteWidgetContents: mocks.publish,
+    submitSiteWidgetContents: mocks.submit,
     withdrawSiteWidgetContent: vi.fn(),
     withdrawSiteWidgetContentSubmission: vi.fn(),
     readSiteWidgetContentRowsWithDb: vi.fn(),
+    readSiteWidgetContentWriters: vi.fn(),
   };
 });
 
@@ -112,6 +113,18 @@ describe("Widget content routes", () => {
     expect(response.status).toBe(409);
   });
 
+  it("saves \"no image\" for a null asset, and refuses an asset left out", async () => {
+    mocks.save.mockResolvedValue({ contentId: 3, versionId: 11, written: true, value: null });
+    const write = (body: Record<string, unknown>) => handleSiteEditorContentWrite(
+      request("PUT", "/api/site/editor/content", { instanceId: INSTANCE_ID, storage: "asset", ...body }),
+    );
+    expect((await write({ value: null, baseVersionId: 10 })).status).toBe(200);
+    expect(mocks.save).toHaveBeenCalledWith(expect.objectContaining({ storage: "asset", value: null, asset: null }));
+    mocks.save.mockClear();
+    expect((await write({})).status).toBe(400);
+    expect(mocks.save).not.toHaveBeenCalled();
+  });
+
   it("refuses an instance id that is not one, and a storage that is not one", async () => {
     for (const body of [
       { instanceId: "nope", storage: "text", value: "x" },
@@ -128,29 +141,39 @@ describe("Widget content routes", () => {
       error: NextResponse.json({ error: "Site publisher, maintainer, or admin role required." }, { status: 403 }),
     });
     const response = await handleSiteEditorContentPublish(request("POST", "/api/site/editor/content/publish", {
-      contentId: 3,
-      versionId: 11,
+      items: [{ contentId: 3, versionId: 11 }],
     }));
     expect(response.status).toBe(403);
     expect(mocks.publish).not.toHaveBeenCalled();
   });
 
-  it("publishes the named version", async () => {
-    mocks.publish.mockResolvedValue({ ok: true, contentId: 3, publishedVersionId: 11 });
-    const response = await handleSiteEditorContentPublish(request("POST", "/api/site/editor/content/publish", {
-      contentId: 3,
-      versionId: 11,
-    }));
+  it("publishes the named versions", async () => {
+    const items = [{ contentId: 3, versionId: 11 }, { contentId: 4, versionId: 12 }];
+    mocks.publish.mockResolvedValue({ ok: true, items });
+    const response = await handleSiteEditorContentPublish(request("POST", "/api/site/editor/content/publish", { items }));
     expect(response.status).toBe(200);
-    expect(mocks.publish).toHaveBeenCalledWith({ siteId: 1, contentId: 3, versionId: 11 });
+    expect(await response.json()).toEqual({ items });
+    expect(mocks.publish).toHaveBeenCalledWith({ siteId: 1, items });
   });
 
-  it("answers 409 for a version that is not the content's", async () => {
-    mocks.publish.mockResolvedValue({ ok: false, reason: "version_mismatch" });
+  it("answers 409 naming the content that moved on", async () => {
+    mocks.publish.mockResolvedValue({ ok: false, reason: "version_mismatch", contentId: 3 });
     const response = await handleSiteEditorContentPublish(request("POST", "/api/site/editor/content/publish", {
-      contentId: 3,
-      versionId: 99,
+      items: [{ contentId: 3, versionId: 99 }],
     }));
     expect(response.status).toBe(409);
+    expect(await response.json()).toMatchObject({ code: "content_version_mismatch", contentId: 3 });
+  });
+
+  it("refuses a list that names nothing, or a content twice", async () => {
+    for (const body of [
+      { contentId: 3, versionId: 11 },
+      { items: [] },
+      { items: [{ contentId: 3, versionId: 11 }, { contentId: 3, versionId: 12 }] },
+    ]) {
+      const response = await handleSiteEditorContentPublish(request("POST", "/api/site/editor/content/publish", body));
+      expect(response.status).toBe(400);
+    }
+    expect(mocks.publish).not.toHaveBeenCalled();
   });
 });

@@ -46,7 +46,9 @@ const CORE_OCCASION_TEMPLATES: Record<string, SupportedEmailTemplate> = {
   password_reset: "password_reset",
   second_factor_limit: "second_factor_limit",
   team_invitation: "team_invitation",
+  group_invitation: "group_invitation",
   team_join_requested: "team_join_requested",
+  identity_unlinked: "identity_unlinked",
 };
 
 /**
@@ -365,6 +367,8 @@ export async function deliverPhiNotification(row: PhiNotificationRow): Promise<D
       recipientName: recipient.name,
       verificationUrl: readStringParam(row.params, "verificationUrl"),
       teamName: readStringParam(row.params, "teamName"),
+      providerName: readStringParam(row.params, "providerName"),
+      byAdministrator: row.params.byAdministrator === true,
       // A circular answers to Support. A system mail answers nowhere, which is what a no-reply is for.
       replyTo: isSentClass ? siteConfig.supportEmail : undefined,
       unsubscribeUrl,

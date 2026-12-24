@@ -10,11 +10,14 @@ import {
 } from "@/lib/site-auth/attempt-limit";
 import { requirePhisAuthSession } from "@/lib/site-auth/auth-request";
 import { RECOVERY_CODES_DISABLED_RESPONSE } from "@/lib/site-auth/contracts";
+import { refusePhiEnrollmentWithoutProof } from "@/lib/site-auth/enrollment-proof";
 
 export const dynamic = "force-dynamic";
 
 /**
- * Replaces the signed-in account's recovery codes on this Site with ten new ones. No body. Answers
+ * Replaces the signed-in account's recovery codes on this Site with ten new ones, which stand in for the
+ * second factor, so the body is the proof a new factor needs (`refusePhiEnrollmentWithoutProof`):
+ * `{ password }` or `{ factor }`. Answers
  * `{ recoveryCodes: string[] }` in position order (the first is code 1), shown once and never again;
  * every earlier code, used or not, stops working in the same transaction. Only for a complete session of a
  * person with a confirmed second factor (an authenticator app, or a passkey of the Site's host):
@@ -34,6 +37,8 @@ export async function POST(request: NextRequest) {
   if (!(await getSiteAuthLimits(site.id)).recoveryCodes) {
     return NextResponse.json(RECOVERY_CODES_DISABLED_RESPONSE, { status: 403 });
   }
+  const unproven = await refusePhiEnrollmentWithoutProof(request, site, session);
+  if (unproven) return unproven;
   const recoveryCodes = await regenerateRecoveryCodes({ userId: session.userId, siteId: session.siteId });
   if (!recoveryCodes) {
     return NextResponse.json(

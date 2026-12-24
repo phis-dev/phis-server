@@ -5,10 +5,11 @@ import {
   PhisProductFlag,
   PhisSitePackageProductFlag,
   phisSitePackageProductKey,
+  PhisSiteModuleProductFlag,
+  readPhisSitePackageProductProposal,
+  type PhisModuleProductOutcome,
   type PhisSitePackageProductProposal,
 } from "@phis/contracts/products";
-
-import { readPhisSitePackageProductProposal } from "@phis/contracts/products";
 
 import { listPhiSiteActiveModuleIdsWithDb } from "@/db/site-active-modules";
 import { getSiteModuleMediaFile } from "@/db/site-module-media";
@@ -25,7 +26,6 @@ import {
 import { PhisAddonCommandError, runPhisAddonCommand } from "@/lib/addons/commands";
 import { getPool, withTransaction } from "@/lib/db";
 import { logRuntimeEvent } from "@/lib/log";
-import { PhisSiteModuleProductFlag, type PhisModuleProductOutcome } from "@/lib/module-products";
 
 /**
  * Taking one product a Site package proposes (SERVER_ADDONS.md, `products:v1`, "Products a Site package
@@ -38,9 +38,9 @@ import { PhisSiteModuleProductFlag, type PhisModuleProductOutcome } from "@/lib/
  * - a product of `@phis/products` the Site has under the derived key already is `found`: recorded as
  *   taken and left as it is;
  * - a `picture`, an `icon` or a picture of the `gallery` names the package's Media file, which has to stand
- *   in the Site's library (`phis module media sync`); until every one does the proposal is `waiting`, so
+ *   in the Site's library (`phis-site module media sync`); until every one does the proposal is `waiting`, so
  *   the product is not made without a picture it would then never get;
- * - otherwise `@phis/products` makes it with `product.add`, as the person the operator named, and the
+ * - otherwise `@phis/products` makes it with `product.add`, as the person who activated the package, and the
  *   proposal is recorded `created`. Where the Add-on is not on for the Site the proposal is `waiting`; where
  *   it refuses (that person may not keep products, Core's refusal) it is `refused`. Neither is recorded.
  *
@@ -118,7 +118,7 @@ export async function applyModuleProductProposal(site: Site, input: {
       if (!row || row.assetId === null) {
         return outcome("waiting", {
           reason: "media_missing",
-          detail: `The ${name === "gallery" ? "gallery picture" : name} "${mediaKey}" is not in the Site's Media library yet; run phis module media sync first.`,
+          detail: `The ${name === "gallery" ? "gallery picture" : name} "${mediaKey}" is not in the Site's Media library yet; run phis-site module media sync on the Site's host first.`,
         });
       }
       if (name === "gallery") pictures.gallery.push(row.assetId);
@@ -148,11 +148,11 @@ export async function applyModuleProductProposal(site: Site, input: {
 }
 
 /**
- * Keeps what one package proposes, as the CLI hands it over (`phis update`, `phis module products sync`):
+ * Keeps what one package proposes, as `phis-site` hands it over (`update`, `module products sync`):
  * the package's whole list replaces the one stored, under the Site's lock. Nothing is made here -- making a
  * product needs a person, and the person is the Site Admin who activates the package in the Builder
- * (`takeModuleProductProposalsOnActivation`) or the member `--as` names. The answer says, per proposal,
- * `taken` or `waiting` for that activation.
+ * (`takeModuleProductProposalsOnActivation`). The answer says, per proposal, `taken` or `waiting` for that
+ * activation.
  */
 export async function recordModuleProductProposals(site: Pick<Site, "id">, input: {
   packageName: string;
@@ -171,7 +171,7 @@ export async function recordModuleProductProposals(site: Pick<Site, "id">, input
         ? { packageName: input.packageName, key: proposal.key, productKey, status: "taken" }
         : {
             packageName: input.packageName, key: proposal.key, productKey, status: "waiting", reason: "activation",
-            detail: `Taken when a Site Admin activates ${input.packageName} in the Builder, or with phis module products sync --as.`,
+            detail: `Taken when a Site Admin activates ${input.packageName} in the Builder.`,
           };
     });
   });
@@ -186,7 +186,7 @@ const isModuleOfPackage = (moduleId: string, packageName: string) => moduleId.st
  * /api/site/cms/area/modules/publish`). A proposal taken before is left alone, as everywhere.
  *
  * Nothing here fails the publish. A proposal that cannot be taken keeps waiting, and why is noted on its
- * stored row for `phis module check`: `@phis/products` not on for the Site (`supplier_unavailable`), a
+ * stored row for `phis-site module check`: `@phis/products` not on for the Site (`supplier_unavailable`), a
  * picture not imported (`media_missing`), or the person may not keep the Site's products
  * (`supplier_refused` -- `@phis/products`' `editor` role). Answers what each one came to.
  */

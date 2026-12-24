@@ -24,7 +24,7 @@ vi.mock("@/lib/db", () => ({ withTransaction: vi.fn() }));
 vi.mock("@/lib/log", () => ({ logRuntimeEvent: mocks.log }));
 vi.mock("@/lib/media-content-check", () => ({ inspectPhiMediaObject: vi.fn() }));
 vi.mock("@/lib/outbound-fetch", () => ({ fetchPhisOutbound: vi.fn() }));
-vi.mock("@/lib/site-media-write", () => ({ openSiteMediaWriteStorage: vi.fn(), writeSiteMediaAsset: vi.fn() }));
+vi.mock("@/lib/site-media-write", () => ({ openSiteMediaWriteStorage: vi.fn(), putSiteMediaObject: vi.fn(), recordSiteMediaAsset: vi.fn() }));
 
 import {
   adoptExternalNames,

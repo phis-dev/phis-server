@@ -6,7 +6,11 @@ import {
   PhisCdnCheckReportFlags,
   PhisCdnFileOrigin,
 } from "@phis/contracts/addon";
-import type { PhisCdnCheckReportV1 } from "@phis/contracts/addon";
+import type {
+  PhisCdnCheckReportV1,
+  PhisCdnWithdrawRequestV1,
+  PhisCdnWithdrawResultV1,
+} from "@phis/contracts/addon";
 
 import { changeMediaSpaceUsedBytesWithDb, readSiteMediaSpaceIdWithDb } from "../db/media-space-quota.mts";
 import {
@@ -45,14 +49,24 @@ export class PhisCdnUnknownFileError extends Error {
  * and the Site Space, a link keeps its entry. The key stays taken either way. `flags` carries
  * `AlreadyWithdrawn` where the file was withdrawn before this call.
  */
-export async function withdrawPhisCdnFile(pool: Pool, target: PhisCdnTarget, key: string, options: { remove: boolean }) {
+export async function withdrawPhisCdnFile(pool: Pool, target: PhisCdnTarget, key: string, options: {
+  remove: boolean;
+  /** What a storage that does not delete the bytes is thrown as; its own error where unstated. */
+  storageError?: (error: unknown) => Error;
+}) {
   const row = await readSiteCdnFile(pool, target.siteId, key, { includeWithdrawn: true });
   if (!row) throw new PhisCdnUnknownFileError(key, target.siteKey);
-  const withdrawn = await withdrawSiteCdnFile(pool, target.siteId, key);
+  const withdrawn = await withdrawSiteCdnFile(pool, target.siteId, key, { removalAsked: options.remove });
   let deleted = false;
   if (options.remove && (row.flags & PhisCdnFileFlags.Deleted) === 0) {
     // The bytes first, from the bucket that holds them: a file is never marked deleted while its bytes are still served.
-    if (!isPhisCdnFileLinked(row)) await phisCdnBucketOf(target, row.flags).storage.deleteObject(key);
+    if (!isPhisCdnFileLinked(row)) {
+      try {
+        await phisCdnBucketOf(target, row.flags).storage.deleteObject(key);
+      } catch (error) {
+        throw options.storageError?.(error) ?? error;
+      }
+    }
     deleted = await withPoolTransaction(pool, async (client) => {
       const marked = await markSiteCdnFileDeleted(client, target.siteId, key);
       if (marked && marked.storedBytes > 0) {
@@ -68,6 +82,50 @@ export async function withdrawPhisCdnFile(pool: Pool, target: PhisCdnTarget, key
     flags: withdrawn ? 0 : PhisCdnAdminWithdrawResultFlags.AlreadyWithdrawn,
     deleted,
   };
+}
+
+class PhisCdnBytesKeptError extends Error {}
+
+/**
+ * `cdn-publish:v1.withdraw`: one file the Add-on imported, linked or put itself, withdrawn and its bytes
+ * deleted, as `phis cdn withdraw --delete` does. A file of another origin is `not-yours`, and so is one
+ * withdrawn without its bytes being asked to go (`RemovalAsked`). `already`: it was
+ * withdrawn and its bytes gone before this call (a withdrawn link has none), and nothing changed. A storage
+ * that does not delete, or a private bucket that is not attached, leaves it withdrawn; asking again
+ * finishes it.
+ */
+export async function withdrawPhisAddonCdnFile(
+  pool: Pool,
+  target: PhisCdnTarget | null,
+  request: PhisCdnWithdrawRequestV1,
+  addonId: string,
+): Promise<PhisCdnWithdrawResultV1> {
+  if (typeof request?.key !== "string") throw new TypeError("cdn-publish: `key` must be a string.");
+  const { key } = request;
+  if (!target) return { ok: false, refusal: "not-configured", message: "This Site has no CDN." };
+  const row = await readSiteCdnFile(pool, target.siteId, key, { includeWithdrawn: true });
+  if (!row) return { ok: false, refusal: "not-found", message: `${key} is not in the Site's CDN catalogue.` };
+  if (row.origin !== PhisCdnFileOrigin.Addon || row.origin_addon_id !== addonId) {
+    return { ok: false, refusal: "not-yours", message: `${key} has another origin; ${addonId} withdraws only files it published itself.` };
+  }
+  if ((row.flags & PhisCdnFileFlags.Deleted) !== 0
+    || (isPhisCdnFileLinked(row) && (row.flags & PhisCdnFileFlags.Withdrawn) !== 0)) {
+    return { ok: true, already: true };
+  }
+  // Withdrawn and nobody asked for the bytes to go: the operator kept them, and that stands.
+  if ((row.flags & PhisCdnFileFlags.Withdrawn) !== 0 && (row.flags & PhisCdnFileFlags.RemovalAsked) === 0) {
+    return { ok: false, refusal: "not-yours", message: `${key} was withdrawn and its bytes kept; ${addonId} can no longer remove it.` };
+  }
+  try {
+    await withdrawPhisCdnFile(pool, target, key, {
+      remove: true,
+      storageError: (error) => new PhisCdnBytesKeptError(error instanceof Error ? error.message : String(error)),
+    });
+  } catch (error) {
+    if (!(error instanceof PhisCdnBytesKeptError)) throw error;
+    return { ok: false, refusal: "storage-failed", message: `${key} is withdrawn, but its bytes were not removed: ${error.message}` };
+  }
+  return { ok: true, already: false };
 }
 
 /** An object of an open upload is not yet compared and recorded; its upload does both. */

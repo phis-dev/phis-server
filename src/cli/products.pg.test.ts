@@ -218,7 +218,7 @@ describe.skipIf(!configured)("phis product and phis entitlement", () => {
     await pool.query(`INSERT INTO phis.payment_profiles (site_id, key, provider_addon_id, draft) VALUES ($1, 'sub', $2, '{}'::jsonb)`, [site.id, SHOP]);
     await pool.query(`INSERT INTO phis.payment_subscriptions (id, site_id, consumer_addon_id, profile_key, idempotency_key, request, record)
       VALUES ($1::uuid, $2, $3, 'sub', 'k', '{}'::jsonb, $4::jsonb)`, [subscriptionId, site.id, SHOP, JSON.stringify({ id: subscriptionId, status: "active", period: null, endedAt: null,
-        collection: { mode: "automatic", dunning: { retryAfterDays: [] } }, graceDays: 14, flags: 0 })]);
+        collection: { mode: "automatic", dunning: { retryAfterDays: [], unavailableDays: 14 } }, graceDays: 14, flags: 0 })]);
     const subject = await pool.query<{ id: number }>(`SELECT s.id FROM phis.entitlement_subjects s WHERE s.site_id = $1 AND s.user_id = $2`, [site.id, userId]);
     await pool.query(`INSERT INTO phis.entitlements (site_id, subject_id, product, source, reference, subscription_id) VALUES ($1, $2, $3, $4, 'bound', $5::uuid)`,
       [site.id, subject.rows[0]!.id, id("subbed"), SHOP, subscriptionId]);

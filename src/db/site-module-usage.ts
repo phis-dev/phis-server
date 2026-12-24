@@ -1,10 +1,13 @@
+import type { PhisSiteModuleUsage } from "@phis/contracts/site-host";
 import type { PoolClient } from "pg";
+
+import { PHIS_CMS_AREA_KEYS, resolvePhisCmsAreaMask } from "../lib/constants/cms-areas.ts";
 
 /**
  * Where a Module's blocks stand on a Site's published trees.
  *
  * Asked twice, from two sides: the Builder asks before switching a Module off for one Area, and
- * `phis module del` asks before taking the package out of the build entirely. Both are the moment
+ * `phis-site module del` asks before taking the package out of the build entirely. Both are the moment
  * the answer changes something -- the blocks stay in their pages and stop being drawn -- so the
  * query lives here, alone, rather than once per caller.
  *
@@ -114,4 +117,40 @@ export async function listSiteModuleBlockUsageWithDb(
       blocks: Number(row.blocks),
     })),
   ];
+}
+
+/**
+ * What a package still draws on this Site, Area by Area (`phis-site module del`, and `GET
+ * /api/v1/site/module-usage`).
+ *
+ * Asked with the package name rather than a Module id: one package carries one product, so every
+ * block any of its Modules owns begins with that name, and the declaration -- which a package that
+ * has already been uninstalled no longer has -- is not needed to ask.
+ */
+export async function readSiteModulePackageUsageWithDb(db: DbQueryable, siteId: number, packageName: string) {
+  const areas: Array<{ area: string; entries: SiteModuleBlockUsageRecord[]; blocks: number }> = [];
+  for (const area of PHIS_CMS_AREA_KEYS) {
+    const entries = await listSiteModuleBlockUsageWithDb(db, siteId, resolvePhisCmsAreaMask(area), packageName);
+    if (entries.length > 0) {
+      areas.push({ area, entries, blocks: entries.reduce((total, entry) => total + entry.blocks, 0) });
+    }
+  }
+  return { areas, blocks: areas.reduce((total, entry) => total + entry.blocks, 0) };
+}
+
+/** The same as the route answers it: without the Page scope ids, which mean nothing to a Site. */
+export function describePhisSiteModuleUsage(
+  packageName: string,
+  usage: Awaited<ReturnType<typeof readSiteModulePackageUsageWithDb>>,
+): PhisSiteModuleUsage {
+  return {
+    packageName,
+    blocks: usage.blocks,
+    areas: usage.areas.map((area) => ({
+      area: area.area,
+      blocks: area.blocks,
+      entries: area.entries.map(({ kind, path, ownerModuleId, presetKey, blocks }) =>
+        ({ kind, path, ownerModuleId, presetKey, blocks })),
+    })),
+  };
 }

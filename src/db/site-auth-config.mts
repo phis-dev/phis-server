@@ -284,7 +284,8 @@ export function parseSiteAuthConfiguration(siteId: number, value: unknown): Site
   };
 }
 
-function mapConfigRow(row: ConfigRow) {
+/** A `site_auth_config` row as the configuration it holds; for a read that fetches several Sites at once. */
+export function parseSiteAuthConfigurationRow(row: ConfigRow) {
   if (row.config_version !== 1) {
     throw new Error(`Unsupported Site Auth config version ${row.config_version}.`);
   }
@@ -302,7 +303,7 @@ export async function readSiteAuthConfigurationWithDb(db: Pick<Pool, "query">, s
      LIMIT 1`,
     [siteId],
   );
-  return rows[0] ? mapConfigRow(rows[0]) : null;
+  return rows[0] ? parseSiteAuthConfigurationRow(rows[0]) : null;
 }
 
 /** What a running session is judged by: the factor policy and the second-factor methods switched on. */
@@ -335,7 +336,7 @@ export async function updateSiteAuthConfigurationWithDb(
      FOR UPDATE`,
     [siteId],
   );
-  const current = rows[0] ? mapConfigRow(rows[0]) : createDefaultSiteAuthConfiguration();
+  const current = rows[0] ? parseSiteAuthConfigurationRow(rows[0]) : createDefaultSiteAuthConfiguration();
   const before = sessionRelevantAuthConfiguration(current);
   const next = update(current);
   const validated = parseSiteAuthConfiguration(siteId, {

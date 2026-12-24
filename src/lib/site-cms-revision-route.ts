@@ -6,6 +6,8 @@ import { NextResponse } from "next/server";
 import { SiteCmsDeadReferenceError } from "@/db/site-cms-references";
 import { SitePagePathChangeError } from "@/db/site-pages";
 import { SiteCmsDraftConflictError } from "@/db/site-revision-scopes";
+import type { SiteSubmission } from "@/db/site-submissions";
+import { SiteSubmissionChangedError, SiteTextsByOthersError, SiteTextWithheldError } from "@/db/site-tree-texts";
 import {
   SiteContentConflictError,
   SiteContentPrivateAssetError,
@@ -69,27 +71,42 @@ function siteCmsErrorStatus(error: unknown, pathChangeConflicts: boolean) {
     error instanceof SiteCmsDraftConflictError ||
     error instanceof SiteContentConflictError ||
     error instanceof SiteCmsDeadReferenceError ||
+    error instanceof SiteTextsByOthersError ||
+    error instanceof SiteSubmissionChangedError ||
     (pathChangeConflicts && error instanceof SitePagePathChangeError)
   ) {
     return 409;
   }
-  return error instanceof SiteContentPrivateAssetError || error instanceof SiteWidgetContentMissingError ? 400 : 500;
+  return error instanceof SiteContentPrivateAssetError ||
+      error instanceof SiteWidgetContentMissingError ||
+      error instanceof SiteTextWithheldError
+    ? 400
+    : 500;
 }
 
-/** What tells a client the two refusals it words itself apart, beside the sentence. */
+/** What tells a client the refusals it words or asks about itself apart, beside the sentence. */
 function siteCmsErrorCode(error: unknown) {
   if (error instanceof SiteWidgetContentMissingError) {
     return { code: error.code, field: error.field };
   }
-  return error instanceof SiteCmsDeadReferenceError ? { code: error.code } : null;
+  if (error instanceof SiteTextsByOthersError) {
+    return { code: error.code, texts: error.texts };
+  }
+  if (error instanceof SiteTextWithheldError) {
+    return { code: error.code, contentId: error.contentId };
+  }
+  return error instanceof SiteCmsDeadReferenceError || error instanceof SiteSubmissionChangedError
+    ? { code: error.code }
+    : null;
 }
 
 /**
  * What a draft read answers where no draft is open. That is the normal state of most targets, so it is
- * not a 404: a 404 here would be a route or a proxy that is not there.
+ * not a 404: a 404 here would be a route or a proxy that is not there. A submission can stand without one: a
+ * Page submitted with a new address alone.
  */
-export function noSiteCmsDraft() {
-  return NextResponse.json({ revisionId: null });
+export function noSiteCmsDraft(submission: SiteSubmission | null) {
+  return NextResponse.json({ revisionId: null, submission });
 }
 
 /** Runs one CMS route action and turns what it throws into the logged error answer. */

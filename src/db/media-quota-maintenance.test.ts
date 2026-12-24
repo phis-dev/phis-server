@@ -23,6 +23,21 @@ vi.mock("@/lib/db", () => ({
       client.release();
     }
   },
+  withTransactionOn: async <T>(client: PoolClient | undefined, body: (client: PoolClient) => Promise<T>): Promise<T> => {
+    if (client) return body(client);
+    const own = await mocks.getPool().connect();
+    try {
+      await own.query("BEGIN");
+      const result = await body(own);
+      await own.query("COMMIT");
+      return result;
+    } catch (error) {
+      await own.query("ROLLBACK").catch(() => {});
+      throw error;
+    } finally {
+      own.release();
+    }
+  },
 }));
 
 import { commitMediaUploadSessionByToken, releaseExpiredMediaUploadSessions } from "./media";
@@ -182,7 +197,9 @@ describe("What a reader is told is reserved", () => {
   it("is the same amount the next reservation is measured against", async () => {
     const db = pool(() => []);
     await reserveMediaSpaceQuota({ spaceId: 5, bytes: 1024 });
-    const statement = db.statements[0].text;
+    // The Site's limit row is read and locked first; a Site without one is not summed.
+    expect(db.texts()).toEqual(["BEGIN", "SELECT l.site_id, l.quota_bytes::text", "WITH effective AS", "COMMIT"]);
+    const statement = db.find("UPDATE phis.media_spaces")!.text;
     expect(statement).toMatch(/s\.used_bytes \+ GREATEST\(0, s\.reserved_bytes - COALESCE\(/u);
     expect(statement).toMatch(/u\.expires_at < NOW\(\)/u);
     // The counter is still raised by the raw amount: releasing dead bytes belongs to the statement
