@@ -18,6 +18,8 @@ vi.mock("@/db/site-pages", async (importOriginal) => ({
   // A new path has neither a draft nor a published tree to take the meta from.
   getSiteCurrentPageDraft: vi.fn(async () => null),
   getResolvedSitePageTree: vi.fn(async () => null),
+  // Nor stored message ids; unmocked, this read asks the database, which a machine without a configuration has not.
+  readSitePageMetaMessageIds: vi.fn(async () => ({ titleMsgId: null, descriptionMsgId: null })),
 }));
 vi.mock("@/lib/site-cms-audit", () => ({ logSiteCmsAuditEvent: mocks.audit }));
 
