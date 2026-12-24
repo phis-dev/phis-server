@@ -1,3 +1,62 @@
+phis (0.18.0-1) unstable; urgency=medium
+
+  * Upgrade: an existing database needs the hand statements of 0.18, run
+    before phis schema apply (before v1 there are no migrations).
+  * Upgrade: phis-site is a separate package (@phis/site-cli 0.18) to
+    install on every Site host; phis no longer builds or runs Sites.
+  * Upgrade: every Add-on and Module package must be upgraded to its
+    0.18-compatible release; export files written by 0.17 are refused.
+  * Upgrade: render every Site's units again to get the memory lines, and
+    rewrite Core's public proxy files, through which Core takes Site keys
+    until then.
+  * Upgrade: subscribe Stripe's charge.dispute.* events and add
+    settlement-read to the Shop's payment grants.
+  * Sites and hosts: the Site's host commands move from phis to phis-site,
+    without aliases; Sites report their builds and Modules to Core. Core
+    serves remote Sites on a separate transport port (api.transportPort).
+  * Member tokens with scopes (phis site token issue|list|revoke) act
+    through the Site's door; they never change an Admin or Maintainer or
+    make anybody one.
+  * Sign-in: a code by e-mail can be a second factor; it rests while an
+    authenticator app or passkey exists. A Site sets a level for Staff and
+    Customers, and authenticator apps added earlier are now asked for. An
+    existing requirement stays app or passkey only.
+  * Sign-in: a provider can be unlinked; identity is proved before a factor
+    or token is added; a lapsed sign-in answers sign_in_lapsed. An account
+    with a passkey on any Site proves itself by passkey or linked provider
+    before a password reset. Admins and operators can reset a second factor
+    (phis user reset-second-factor). New Site settings for password length,
+    session lifetime and recovery codes.
+  * Payments: a refund paid outside the Provider can be recorded in the
+    ledger; disputes and settlement kinds; refunds that replace a failed
+    one. A merchant action with an empty requires is the Site Admin's and
+    the operator's again.
+  * Content: Publish puts structure and texts live together and asks about
+    texts others changed; without the publish right a member submits, and a
+    Publisher publishes or sends back. A text can be taken off the live
+    Site. Texts of Pages a Module ships are content rows; export and import
+    carry contents, and a transfer keeps unpublished edits of untouched
+    Widgets.
+  * CDN and media: interrupted imports resume; CDN files can be withdrawn;
+    an operator's ceiling for a Site's media (phis site set
+    --media-quota-bytes). The User and Add-on quota ceilings are removed.
+  * Add-ons: capability @phis/server/email-proof:v1 (Core sends and confirms
+    codes, limited per address, visitor and Site); Site Admins ask the
+    operator for an Add-on (phis addon requests).
+  * Limits: a memory limit also forbids swap; instances get a soft limit at
+    97 % of it; a process killed for lack of memory is journalled and raises
+    the notice site-memory-killed.
+  * CLI: phis auth provider add|set; phis site well-known for a Site's
+    .well-known files (its public/.well-known is no longer served); the
+    instance count is set with phis site config set instances instead of
+    --instances.
+  * Fixes and hardening from a security audit: Site texts, media and support
+    tickets are held to their own Site and rules; next paths starting with
+    // are refused; Navigation and Theme saves answer 409 on a stale base; a
+    job run fails after three take-overs.
+
+ -- Marius Schumacher <marius.schumacher@phisys.com>  Thu, 24 Dec 2026 22:14:28 +0000
+
 phis (0.17.0-1) unstable; urgency=medium
 
   * Payments: every customer payment flow can use the Provider's own module
