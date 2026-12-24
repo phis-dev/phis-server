@@ -89,3 +89,55 @@ describe("the unsubscribe footer", () => {
     expect(message).toBe("<id>");
   });
 });
+
+describe("the confirmation code mail of email-proof:v1", () => {
+  const site = { id: 1, key: "site", name: "A <b> Site", sourceLocale: "en" };
+  const siteConfig = { supportEmail: "support@example.test", mailFrom: "no-reply@example.test", mailFromName: "Example" };
+
+  beforeEach(() => {
+    mocks.send.mockReset().mockResolvedValue("<id>");
+    mocks.translate.mockReset().mockImplementation(async ({ msg }: { msg: string }) => msg);
+  });
+
+  async function send(locale: string, afterCodeLine?: { text: string; ctx: string }) {
+    await sendTemplatedEmail({
+      to: "visitor@example.invalid", site, siteConfig, locale, template: "address_proof_code",
+      recipientName: "", code: "012345", afterCodeLine,
+    });
+    return mocks.send.mock.calls[0]![0] as { subject: string; html: string; text: string };
+  }
+
+  it("says the code after the second line, with no link, no name and no code in the subject", async () => {
+    const message = await send("en");
+
+    expect(message.subject).toBe("Confirm your email address for A <b> Site");
+    expect(message.html).toMatch(/yours:<\/p><p style="[^"]*">012345<\/p><p>It is valid for 15 minutes/u);
+    expect(message.html).not.toContain("<a ");
+    expect(message.html).not.toContain("<b>");
+    expect(message.text).toContain("Hello, Enter this code at");
+  });
+
+  it("puts the Add-on's sentence after the code, translated and escaped", async () => {
+    const message = await send("de", { text: "You need <it> to finish.", ctx: "@a/b email proof checkout line" });
+
+    expect(message.html).toMatch(/012345<\/p><p>You need &lt;it&gt; to finish\.<\/p><p>It is valid/u);
+    expect(mocks.translate).toHaveBeenCalledWith({ locale: "de", msg: "You need <it> to finish.", ctx: "@a/b email proof checkout line" });
+  });
+
+  it("says in plain text what the HTML says, with no entities", async () => {
+    const message = await send("en", { text: "You'll need \"it\" & <more>.", ctx: "c" });
+
+    expect(message.text).toContain("You'll need \"it\" & <more>.");
+    expect(message.text).toContain("A <b> Site");
+    expect(message.text).not.toMatch(/&(?:amp|lt|gt|quot|#39);/u);
+  });
+
+  it("takes the source where a translation reads as a link", async () => {
+    mocks.translate.mockImplementation(async ({ msg }: { msg: string }) => msg === "Finish." ? "Fertig: evil.example" : msg);
+
+    const message = await send("de", { text: "Finish.", ctx: "c" });
+
+    expect(message.html).toContain("<p>Finish.</p>");
+    expect(message.html).not.toContain("evil.example");
+  });
+});

@@ -4,6 +4,7 @@ import { randomBytes, randomUUID } from "node:crypto";
 
 import type { PoolClient } from "pg";
 
+import { deleteAuthEmailCode } from "@/db/auth-email-codes";
 import { getSiteAuthLimits } from "@/db/site-auth";
 import { getPool, withTransaction } from "@/lib/db";
 import { sha256Hex } from "@/lib/auth";
@@ -23,6 +24,7 @@ export const PHI_AUTH_FACTOR_TYPES = {
   passkey: 1,
   totp: 2,
   recoveryCode: 3,
+  emailCode: 4,
 } as const;
 
 type FactorRow = {
@@ -73,8 +75,9 @@ export async function listUserAuthFactors(userId: number, siteId: number, db?: P
 
 /**
  * The second-factor methods this person can be challenged with on this Site: `totp` for a confirmed
- * authenticator app, `passkey` for a passkey registered for the host the Site answers on now. A passkey
- * of a host the Site has left cannot answer a challenge, so it does not count.
+ * authenticator app, `passkey` for a passkey registered for the host the Site answers on now, `email-otp`
+ * where the e-mail code is turned on. A passkey of a host the Site has left cannot answer a challenge, so it
+ * does not count. Which of them a sign-in asks is `usableSecondFactorMethodKeys`.
  */
 export async function listConfirmedSecondFactorMethodKeys(
   userId: number,
@@ -85,14 +88,16 @@ export async function listConfirmedSecondFactorMethodKeys(
     `SELECT factor.factor_type, factor.factor_data->>'rpId' AS rp_id, site.public_base_url
      FROM phis.user_auth_factors AS factor
      JOIN phis.sites AS site ON site.id = factor.site_id
-     WHERE factor.user_id = $1 AND factor.site_id = $2 AND factor.factor_type IN ($3, $4)
+     WHERE factor.user_id = $1 AND factor.site_id = $2 AND factor.factor_type IN ($3, $4, $5)
        AND factor.confirmed_at IS NOT NULL`,
-    [userId, siteId, PHI_AUTH_FACTOR_TYPES.passkey, PHI_AUTH_FACTOR_TYPES.totp],
+    [userId, siteId, PHI_AUTH_FACTOR_TYPES.passkey, PHI_AUTH_FACTOR_TYPES.totp, PHI_AUTH_FACTOR_TYPES.emailCode],
   );
   const keys = new Set<PhiAuthSecondFactorMethodKey>();
   for (const row of rows) {
     if (row.factor_type === PHI_AUTH_FACTOR_TYPES.totp) {
       keys.add("totp");
+    } else if (row.factor_type === PHI_AUTH_FACTOR_TYPES.emailCode) {
+      keys.add("email-otp");
     } else if (row.rp_id === resolvePasskeyRelyingParty(row.public_base_url).rpId) {
       keys.add("passkey");
     }
@@ -249,7 +254,7 @@ export async function replaceRecoveryCodes(client: Pick<PoolClient, "query">, us
 
 /**
  * A new set of recovery codes for a person who has a second factor to recover: a confirmed authenticator
- * app or a passkey of the Site's current host. Every earlier code stops working in the same transaction.
+ * app, a passkey of the Site's current host or the e-mail code. Every earlier code stops working in the same transaction.
  * `null` where the person has no such factor -- codes stand in for a second factor and are nothing without one.
  */
 export async function regenerateRecoveryCodes(input: { userId: number; siteId: number }) {
@@ -345,6 +350,50 @@ export async function consumeRecoveryCode(input: {
   );
   return (rowCount ?? 0) > 0;
 }
+/**
+ * Turns the e-mail code on for a person who typed a code that was sent to their address: the code is spent,
+ * the factor stored and, where the account has no unused recovery code, a set issued -- one transaction.
+ * `null` where another request spent the code first.
+ */
+export async function confirmEmailCodeFactor(input: { codeId: string; userId: number; siteId: number }) {
+  const { recoveryCodes: issuesCodes } = await getSiteAuthLimits(input.siteId);
+  return withTransaction(async (client) => {
+    // Locked first, as for every write of recovery codes (`replaceRecoveryCodes`).
+    await client.query(
+      `SELECT 1 FROM phis.user_site_memberships WHERE user_id = $1 AND site_id = $2 FOR UPDATE`,
+      [input.userId, input.siteId],
+    );
+    if (!(await deleteAuthEmailCode(input.codeId, client))) return null;
+    const { rowCount } = await client.query(
+      `INSERT INTO phis.user_auth_factors (id, user_id, site_id, factor_type, label, confirmed_at, last_used_at)
+       VALUES ($1, $2, $3, $4, $5, NOW(), NOW())
+       ON CONFLICT DO NOTHING`,
+      [randomUUID(), input.userId, input.siteId, PHI_AUTH_FACTOR_TYPES.emailCode, "Email code"],
+    );
+    let recoveryCodes: string[] | null = null;
+    if ((rowCount ?? 0) > 0 && issuesCodes) {
+      const { rows } = await client.query<{ unused: boolean }>(
+        `SELECT EXISTS (
+           SELECT 1 FROM phis.user_auth_factors
+           WHERE user_id = $1 AND site_id = $2 AND factor_type = $3 AND consumed_at IS NULL
+         ) AS unused`,
+        [input.userId, input.siteId, PHI_AUTH_FACTOR_TYPES.recoveryCode],
+      );
+      if (!rows[0]?.unused) recoveryCodes = await replaceRecoveryCodes(client, input.userId, input.siteId);
+    }
+    return { added: (rowCount ?? 0) > 0, recoveryCodes };
+  });
+}
+
+/** Marks the e-mail factor as used, after one of its codes answered a sign-in. */
+export async function recordEmailCodeFactorUse(userId: number, siteId: number) {
+  await getPool().query(
+    `UPDATE phis.user_auth_factors SET last_used_at = NOW(), updated_at = NOW()
+     WHERE user_id = $1 AND site_id = $2 AND factor_type = $3`,
+    [userId, siteId, PHI_AUTH_FACTOR_TYPES.emailCode],
+  );
+}
+
 export async function deleteUserAuthFactor(input: {
   factorId: string;
   userId: number;
@@ -352,8 +401,15 @@ export async function deleteUserAuthFactor(input: {
 }, db?: Pick<PoolClient, "query">) {
   const { rowCount } = await (db ?? getPool()).query(
     `DELETE FROM phis.user_auth_factors
-     WHERE id = $1 AND user_id = $2 AND site_id = $3 AND factor_type IN ($4, $5)`,
-    [input.factorId, input.userId, input.siteId, PHI_AUTH_FACTOR_TYPES.passkey, PHI_AUTH_FACTOR_TYPES.totp],
+     WHERE id = $1 AND user_id = $2 AND site_id = $3 AND factor_type IN ($4, $5, $6)`,
+    [
+      input.factorId,
+      input.userId,
+      input.siteId,
+      PHI_AUTH_FACTOR_TYPES.passkey,
+      PHI_AUTH_FACTOR_TYPES.totp,
+      PHI_AUTH_FACTOR_TYPES.emailCode,
+    ],
   );
   return (rowCount ?? 0) > 0;
 }

@@ -1,20 +1,22 @@
 # Authentication: Planned Parts
 
 **Status: design.** Nothing in this document is implemented. The contract that holds today is
-[AUTHENTICATION.md](../AUTHENTICATION.md); section numbers below refer to it. The method keys
-`email-otp` and `sms-otp` already exist in the Site authentication policy vocabulary
-(`src/lib/site-auth/contracts.ts`), but no enrollment, challenge, or verification flow exists for them.
+[AUTHENTICATION.md](../AUTHENTICATION.md); section numbers below refer to it. The method key `sms-otp`
+already exists in the Site authentication policy vocabulary (`src/lib/site-auth/contracts.ts`), but no
+enrollment, challenge, or verification flow exists for it. E-mail codes are a second factor
+(AUTHENTICATION.md, "Email codes").
 Passkeys were planned here as section 1 and are implemented (AUTHENTICATION.md section 8); a passkey
 proof for account linking (section 7) is still open.
 
-## 2. Email and SMS one-time codes
+## 2. SMS one-time codes
 
-Email and SMS delivery are transports, not trust authorities. Core creates and validates the one-time
-challenge while the configured mail/SMS service only delivers it. Codes are short-lived, attempt-limited,
-single-use, and bound to Site, user/workflow, and intended stage.
+Delivery is a transport, not a trust authority. Core creates and validates the one-time challenge while the
+configured SMS service only delivers it. Codes are short-lived, attempt-limited, single-use, and bound to
+Site, user/workflow, and intended stage, as e-mail codes are. SMS OTP is normally second-factor or recovery
+(section 5).
 
-Email OTP may be enabled as primary, second-factor, or recovery according to Site policy; SMS OTP is
-normally second-factor or recovery (section 5).
+Still open for e-mail codes: as proof for adding another factor, as primary or recovery method, and a notice to
+the old address after a member's address change.
 
 ## 3. Setup token for the first Site Admin
 

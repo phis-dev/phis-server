@@ -15,7 +15,7 @@ const policy = {
   existingAccountLinking: "verified-email-confirm" as const,
   allowPrivilegedAutoLink: false,
   passwordPolicy: { minLength: 10 },
-  factorPolicy: { requirement: null, graceUntil: null, audienceFlags: 0 },
+  factorPolicy: { rules: [] },
   recoveryPolicy: { recoveryCodes: true },
   sessionPolicy: { lifetimeDays: 14 },
   allowedCallbackOrigins: [],
@@ -37,7 +37,7 @@ describe("the Site Auth policy revision", () => {
     const saved = await upsertSiteAuthPolicy({
       siteId: 1,
       ...policy,
-      factorPolicy: { requirement: "second-factor", graceUntil: null, audienceFlags: 1 },
+      factorPolicy: { rules: [{ audienceFlags: 1, requirement: "second-factor", interim: null, graceUntil: null }] },
     });
     expect(saved.revision).toBe(5);
   });

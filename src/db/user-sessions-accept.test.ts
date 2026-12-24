@@ -31,7 +31,11 @@ const row = (factorGraceUntil: string | null) => ({
   ip_address: null,
   user_agent: null,
   current_policy_revision: 4,
-  factor_grace_until: factorGraceUntil,
+  factor_policy: {
+    rules: factorGraceUntil === null
+      ? []
+      : [{ audienceFlags: 3, requirement: "second-factor", interim: null, graceUntil: factorGraceUntil }],
+  },
 });
 
 const accept = (graceUntil: string | null) =>

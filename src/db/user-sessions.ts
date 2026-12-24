@@ -11,6 +11,7 @@ import {
   PHI_AUTH_SESSION_LIFETIME_DAYS_RANGE,
   PHI_AUTH_SESSION_STATES,
   isPhiAuthSessionState,
+  readPhiFactorDemand,
   type PhiAuthSessionState,
 } from "@/lib/site-auth/contracts";
 import {
@@ -27,6 +28,7 @@ import { toPhiIsoString } from "@/lib/helpers/timestamp";
 import { summarizeUserAgent } from "@/lib/site-auth/user-agent-summary";
 import { phiPrepared } from "@/lib/db-prepared";
 import { phiEffectiveCoreRoleFlagsSql } from "@/db/ladder-grants.mts";
+import { parseSiteAuthFactorPolicy } from "@/db/site-auth-config.mts";
 
 export type UserSessionRecord = {
   id: string;
@@ -49,7 +51,8 @@ export type UserSessionRecord = {
   user_site_flags?: number;
   core_role_flags?: number;
   current_policy_revision?: number;
-  factor_grace_until?: string | null;
+  /** `policy.factorPolicy` of the Site's auth configuration, where the read joins it. */
+  factor_policy?: unknown;
 };
 
 // Only this file writes the column, from the same list; a state it cannot read is a broken row. Reading
@@ -83,7 +86,10 @@ export function mapSessionRow(row: UserSessionRecord) {
     siteFlags: row.user_site_flags ?? 0,
     coreRoleFlags: row.core_role_flags ?? 0,
     currentPolicyRevision: row.current_policy_revision ?? row.auth_policy_revision,
-    factorGraceUntil: row.factor_grace_until ?? null,
+    // The date of the person's own audience: a date for staff must not excuse a customer.
+    factorGraceUntil: row.factor_policy === undefined
+      ? null
+      : readPhiFactorDemand(parseSiteAuthFactorPolicy(row.factor_policy), row.core_role_flags ?? 0).graceUntil,
   };
 }
 
@@ -184,7 +190,7 @@ export const PHI_SESSION_ROW_COLUMNS = `session.id,
             membership.user_site_flags,
             ${phiEffectiveCoreRoleFlagsSql("session.site_id", "session.user_id")} AS core_role_flags,
             auth_config.policy_revision AS current_policy_revision,
-            auth_config.config->'policy'->'factorPolicy'->>'graceUntil' AS factor_grace_until`;
+            auth_config.config->'policy'->'factorPolicy' AS factor_policy`;
 
 export const PHI_SESSION_ROW_FROM = `phis.user_sessions AS session
      JOIN phis.user_accounts AS account

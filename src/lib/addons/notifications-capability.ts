@@ -24,8 +24,8 @@ import { PHIS_ADDON_DEDUPE_KEY_MAX_LENGTH } from "@/lib/constants/server-addons"
  * A `contact` recipient is the one place an Add-on hands Core an address, and the conditions are
  * narrow: the person gave the Add-on that address for this purpose and has no account to resolve, the
  * occasion is one their own action asked for, and the locale is stated because there is no profile.
- * The address is kept on the outbox row for as long as the message is owed and is cleared with the
- * other parameters once it is settled.
+ * The address stays on the outbox row after the message is settled, so that it can be checked afterwards
+ * what was sent to whom; only the parameters are cleared then. The row leaves after 90 days.
  *
  * A `subject` recipient is the person an event handler knows by their entitlement subject: Core turns it
  * into the member it stands for and writes to them as to a `user`, so the Add-on never learns who that is.
@@ -34,7 +34,7 @@ import { PHIS_ADDON_DEDUPE_KEY_MAX_LENGTH } from "@/lib/constants/server-addons"
  */
 
 const ADDRESS_PATTERN = /^[^\s@<>"]+@[^\s@<>"]+\.[^\s@<>"]+$/;
-const LOCALE_PATTERN = /^[a-z]{2,3}(?:[-_][A-Za-z0-9]{2,8})*$/;
+export const LOCALE_PATTERN = /^[a-z]{2,3}(?:[-_][A-Za-z0-9]{2,8})*$/;
 const TEXT_MAX_LENGTH = 2000;
 const PATH_MAX_LENGTH = 1024;
 const NAME_MAX_LENGTH = 200;

@@ -53,7 +53,7 @@ export async function POST(request: NextRequest) {
       return phiMemberTokenAccountRefusal("factor_too_new", 409, PHI_FACTOR_TOO_NEW_MESSAGE);
     }
     return stepUp.reason === "second_factor_required"
-      ? phiMemberTokenAccountRefusal("second_factor_required", 409, "Set up a second factor first.")
+      ? phiMemberTokenAccountRefusal("second_factor_required", 409, "Set up an authenticator app or a passkey first.")
       : phiMemberTokenAccountRefusal("factor_refused", 401, "The second factor was not accepted.");
   }
   const created = await withTransaction((client) => createPhiMemberTokenWithDb(client, {

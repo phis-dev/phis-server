@@ -48,6 +48,7 @@ import { readPhiBoundedBody, refusePhiBodyTooLarge } from "@/lib/helpers/request
 import { getPhisConfigSync } from "@/lib/config";
 import { resolvePhiSiteSourceLocale } from "@/lib/config-core";
 import { resolveRequestLocale, resolveSiteLocale } from "@/lib/locale";
+import { readPhiEmailProofVisitorAddress } from "@/lib/email-proofs/visitor";
 import { getOperatorSessionFromRequest } from "@/lib/operator-auth";
 import { checkRateLimit, getClientIp } from "@/lib/rate-limit";
 import { readPhisAddonClient, withoutPhisClientHeaders } from "@/lib/addons/client-context";
@@ -831,6 +832,10 @@ async function dispatchAddonRequest(
           },
           paymentHook: kind === "hook" ? { method: request.method, headers: Object.fromEntries(withoutPhisClientHeaders(request.headers).entries()), body: bodyResult.body } : undefined,
           unauthenticated: identity.actor === null,
+          // A route has a visitor, whose address limits count by; `email-proof:v1` needs both.
+          visitor: kind === "api"
+            ? { address: readPhiEmailProofVisitorAddress(request, identity.actor?.kind !== "operator") }
+            : undefined,
           availableLocales: siteLocales,
           actorAuthorization: "authorization" in identity ? identity.authorization : undefined,
         }),

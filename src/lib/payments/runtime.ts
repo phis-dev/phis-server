@@ -13,8 +13,6 @@ import { claimDuePhisPaymentSubscriptions, releasePhisPaymentSubscription } from
 import { withPoolTransaction } from "../db-transaction.ts";
 import { resolvePhisServiceProvider } from "../addons/services.ts";
 import { holdsPhisBillingRole } from "../addons/site-access.ts";
-import { phisOwnLadderOf, readPhisActingSubject } from "../addons/levels-capability.ts";
-import { meetsPhisLevelRequirement } from "@phis/contracts/levels";
 import { schedulePhisAddonEventDelivery } from "../addons/event-trigger.ts";
 import { resolvePhiSecret } from "../secrets/resolver";
 import { logRuntimeEvent, normalizeLogThrowable } from "../log";
@@ -25,6 +23,7 @@ import { createPhisPaymentProvider } from "./provider.ts";
 import { reconcilePhisPayments } from "./recovery.ts";
 import { collectPhisPaymentRecords, type PhisPaymentRecordCollector } from "./records.ts";
 import { phisPaymentTaxRecorder } from "./tax.ts";
+import { authorizesPhisMerchantAction } from "./merchant-authority.ts";
 import { notifyPhisPaymentAccounting } from "./notice.ts";
 import { logPhisTaxProviderFailure, resolvePhisTaxProvider } from "../taxes/runtime.ts";
 import { PhisPaymentError, requirePhisPaymentReference } from "./validation.ts";
@@ -82,15 +81,7 @@ export function buildPhisPaymentsCapability(input: {
     unauthenticated: authority.kind === "hook",
     // The Site role, never the Site access `accounting`, and only of a person acting (owner, 2026-11-27).
     billingStaff: async () => authority.kind === "request" && authority.actorUserId !== null && holdsPhisBillingRole(scope.siteId, authority.actorUserId),
-    merchantAuthorized: async (_action, policy) => {
-      if (authority.kind === "hook") return false;
-      if (authority.kind === "job") return manifest.jobs.some(j => j.id === authority.id) && policy.jobs.includes(authority.id);
-      if (authority.kind === "event") return !!manifest.eventHandlers?.some(e => e.event === authority.id) && policy.events.includes(authority.id);
-      if (authority.operator) return true;
-      if (authority.actorUserId === null) return false;
-      // The Admin meets every requirement; anybody else one condition of `requires` on the consumer's ladder.
-      return meetsPhisLevelRequirement(await readPhisActingSubject(scope.siteId, authority.actorUserId, phisOwnLadderOf(manifest)), policy.requires);
-    },
+    merchantAuthorized: async (_action, policy) => authorizesPhisMerchantAction({ siteId: scope.siteId, manifest, authority }, policy),
   });
   return Object.freeze({
     listProfiles: engine.listProfiles.bind(engine), listMethods: engine.listMethods.bind(engine),

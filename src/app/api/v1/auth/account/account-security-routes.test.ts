@@ -19,6 +19,7 @@ const mocks = vi.hoisted(() => ({
   issuesCodes: vi.fn(),
   lock: vi.fn(),
   unproven: vi.fn(),
+  enrolled: vi.fn(),
 }));
 
 vi.mock("server-only", () => ({}));
@@ -48,7 +49,8 @@ vi.mock("@/db/user-accounts", () => ({ getUserAccountById: mocks.user }));
 vi.mock("@/lib/db", () => ({ withTransaction: async (body: (client: object) => unknown) => body({}) }));
 vi.mock("@/db/user-auth-identities", () => ({ lockPhiAccountForSignInRemoval: mocks.lock }));
 vi.mock("@/db/user-auth-factors", () => ({
-  PHI_AUTH_FACTOR_TYPES: { passkey: 1, totp: 2, recoveryCode: 3 },
+  PHI_AUTH_FACTOR_TYPES: { passkey: 1, totp: 2, recoveryCode: 3, emailCode: 4 },
+  listConfirmedSecondFactorMethodKeys: mocks.enrolled,
   listUserAuthFactors: mocks.factors,
   deleteUserAuthFactor: mocks.deleteFactor,
   regenerateRecoveryCodes: mocks.regenerate,
@@ -68,20 +70,16 @@ vi.mock("@/lib/site-auth/attempt-limit", () => ({
     { status: 429, headers: { "Retry-After": String(retryAfter) } },
   ),
 }));
-vi.mock("@/lib/site-auth/assurance", () => ({
-  enabledSecondFactorMethodKeys: (methods: Array<{ methodKey: string; stage: string; enabled: boolean }>) =>
-    methods.filter((method) => method.stage === "second-factor" && method.enabled).map((method) => method.methodKey),
-  siteFactorPolicyRequiresSecondFactor: (policy: { requirement: string | null }) =>
-    policy.requirement === "second-factor",
-}));
-
 import { DELETE as deleteFactor } from "./factors/[factorId]/route";
 import { POST as revokeOthers } from "./sessions/revoke-others/route";
 import { POST as regenerateCodes } from "./recovery-codes/regenerate/route";
 import { GET as readSecurity } from "./security/route";
 
-const requiredPolicy = { factorPolicy: { requirement: "second-factor", audienceFlags: 3 } };
-const noPolicy = { recoveryPolicy: { recoveryCodes: true }, factorPolicy: { requirement: null, audienceFlags: 3 } };
+const ruled = (requirement: string, audienceFlags = 3, graceUntil: string | null = null) =>
+  ({ recoveryPolicy: { recoveryCodes: true }, factorPolicy: { rules: [{ audienceFlags, requirement, interim: null, graceUntil }] } });
+const requiredPolicy = ruled("second-factor");
+const noPolicy = { recoveryPolicy: { recoveryCodes: true }, factorPolicy: { rules: [] } };
+const emailMethod = { methodKey: "email-otp", stage: "second-factor", enabled: true };
 const passwordMethod = { methodKey: "password", stage: "primary", enabled: true };
 const githubMethod = { methodKey: "github", stage: "primary", enabled: true };
 
@@ -116,6 +114,7 @@ beforeEach(() => {
   mocks.attemptLimit.mockResolvedValue(null);
   mocks.issuesCodes.mockReturnValue(true);
   mocks.unproven.mockResolvedValue(null);
+  mocks.enrolled.mockResolvedValue([]);
 });
 
 describe("DELETE account/factors/:id", () => {
@@ -174,6 +173,21 @@ describe("DELETE account/factors/:id", () => {
     expect((await remove("passkey")).status).toBe(200);
   });
 
+  it("removes the e-mail code like the others, and judges it by the level", async () => {
+    mocks.settings.mockResolvedValue({ policy: noPolicy, methods: [passwordMethod, emailMethod] });
+    mocks.factors.mockResolvedValue([factor("email", 4)]);
+    expect((await remove("email")).status).toBe(200);
+
+    mocks.settings.mockResolvedValue({ policy: requiredPolicy, methods: [passwordMethod, emailMethod] });
+    expect((await remove("email")).status).toBe(409);
+
+    mocks.factors.mockResolvedValue([factor("email", 4), factor("totp", 2)]);
+    expect((await remove("totp")).status).toBe(200);
+    mocks.settings.mockResolvedValue({ policy: ruled("strong-second-factor"), methods: [passwordMethod, emailMethod] });
+    expect((await remove("totp")).status).toBe(409);
+    expect((await remove("email")).status).toBe(200);
+  });
+
   it("answers 404 for a factor that is not the account's, or a recovery code", async () => {
     mocks.factors.mockResolvedValue([factor("recovery", 3)]);
     expect((await remove("recovery")).status).toBe(404);
@@ -214,6 +228,28 @@ describe("GET account/security", () => {
     });
     const body = await (await readSecurity(new NextRequest("https://server.test/api/v1/auth/account/security"))).json();
     expect(body.secondFactorMethods).toEqual(["passkey"]);
+  });
+
+  it("answers what the rule asks of this account, without bits, and what its next sign-in asks", async () => {
+    const methods = [passwordMethod, { methodKey: "totp", stage: "second-factor", enabled: true }, emailMethod];
+    const read = async () =>
+      (await readSecurity(new NextRequest("https://server.test/api/v1/auth/account/security"))).json();
+    // A rule for staff alone asks this customer nothing.
+    mocks.settings.mockResolvedValue({ policy: ruled("strong-second-factor", 1), methods });
+    mocks.enrolled.mockResolvedValue(["email-otp"]);
+    expect(await read()).toMatchObject({
+      policy: { factor: { requirement: null, graceUntil: null } },
+      secondFactorMethods: ["totp", "email-otp"],
+      signInFactorMethods: ["email-otp"],
+    });
+
+    const date = "2027-02-01T00:00:00.000Z";
+    mocks.settings.mockResolvedValue({ policy: ruled("strong-second-factor", 2, date), methods });
+    mocks.enrolled.mockResolvedValue(["totp", "email-otp"]);
+    expect(await read()).toMatchObject({
+      policy: { factor: { requirement: "strong-second-factor", graceUntil: date } },
+      signInFactorMethods: ["totp"],
+    });
   });
 
   it("carries the recovery-code status, never the codes, and null without any", async () => {

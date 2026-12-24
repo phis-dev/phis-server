@@ -11,6 +11,7 @@ import { validatePhiConfig, type PhisConfig } from "@/lib/config-core";
 import {
   judgePhiAddonEventsStalled,
   judgePhiBillingDunningFailed,
+  judgePhiEmailProofsLimit,
   judgePhiMediaSiteLimit,
   judgePhiNotificationsUndeliverable,
   phiAddonNoticeKey,
@@ -191,5 +192,30 @@ describe("media-site-limit-near", () => {
   it("counts a limit of 0 as full and resolves where the limit is lifted", () => {
     expect(judge(0, false, 0)).toEqual([{ siteId: 1, key: null, raise: { percent: "100", limit: "0 B" } }]);
     expect(judgePhiMediaSiteLimit({ sites: [], open: [open(2)] })).toEqual([{ siteId: 2, key: null, resolve: {} }]);
+  });
+});
+
+describe("email-proofs-limit-near", () => {
+  const open = (siteId: number) => ({ siteId, key: null }) as PhisStoredNotice;
+  const judge = (sent: number, isOpen: boolean, limit = 500) =>
+    judgePhiEmailProofsLimit({ sites: [{ siteId: 1, sent, limit }], open: isOpen ? [open(1)] : [] });
+  const raised = (sent: string, limit = "500") => [{ siteId: 1, key: null, raise: { sent, limit } }];
+
+  it("raises at 80 % and tells the number rounded down to a tenth of the limit", () => {
+    expect(judge(399, false)).toEqual([]);
+    expect(judge(400, false)).toEqual(raised("400"));
+    expect(judge(449, false)).toEqual(raised("400"));
+    expect(judge(5, false, 5)).toEqual(raised("5", "5"));
+  });
+
+  it("follows an open notice down to 60 % and resolves below", () => {
+    expect(judge(300, true)).toEqual(raised("300"));
+    expect(judge(299, true)).toEqual([{ siteId: 1, key: null, resolve: {} }]);
+  });
+
+  it("tells nothing of a limit of 0 and resolves where nothing was sent", () => {
+    expect(judge(3, false, 0)).toEqual([]);
+    expect(judge(3, true, 0)).toEqual([{ siteId: 1, key: null, resolve: {} }]);
+    expect(judgePhiEmailProofsLimit({ sites: [], open: [open(2)] })).toEqual([{ siteId: 2, key: null, resolve: {} }]);
   });
 });

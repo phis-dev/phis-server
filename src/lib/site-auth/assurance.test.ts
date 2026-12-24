@@ -39,23 +39,32 @@ import { NextRequest } from "next/server";
 
 import {
   beginSiteAuthenticationSession,
-  completeSiteAuthenticationSession,
+  pendingSessionMayEnrollFactor,
+  settleSiteAuthenticationSession,
   reevaluateCompleteSession,
   resolveRequiredSessionState,
   resolveWorkflowMethodKeys,
-  siteFactorPolicyRequiresSecondFactor,
 } from "./assurance";
-import { PHI_AUTH_FACTOR_AUDIENCE, PHI_AUTH_SESSION_STATES } from "./contracts";
+import {
+  PHI_AUTH_FACTOR_AUDIENCE,
+  PHI_AUTH_SESSION_STATES,
+  readPhiFactorDemand,
+  type PhiAuthFactorRule,
+} from "./contracts";
 
-const requiredPolicy = {
-  revision: 4,
-  factorPolicy: {
-    requirement: "second-factor",
-    graceUntil: null,
-    // Staff and customers.
-    audienceFlags: 3,
-  },
+const rule: PhiAuthFactorRule = {
+  // Staff and customers.
+  audienceFlags: 3,
+  requirement: "second-factor",
+  interim: null,
+  graceUntil: null,
 };
+const ruled = (change: Partial<PhiAuthFactorRule> = {}) =>
+  ({ revision: 4, factorPolicy: { rules: [{ ...rule, ...change }] } });
+const requiredPolicy = ruled();
+const unruled = { revision: 4, factorPolicy: { rules: [] } };
+const tomorrow = () => new Date(Date.now() + 86_400_000).toISOString();
+const justPassed = () => new Date(Date.now() - 1_000).toISOString();
 
 beforeEach(() => {
   mocks.policy.mockReset().mockResolvedValue(requiredPolicy);
@@ -175,15 +184,14 @@ describe("Site authentication assurance", () => {
     expect(mocks.revokeSession).not.toHaveBeenCalled();
   });
 
-  it("asks the audience the policy names: staff with a Core role, customers without", () => {
-    const staff = { requirement: "second-factor" as const, audienceFlags: PHI_AUTH_FACTOR_AUDIENCE.staff };
-    const customers = { requirement: "second-factor" as const, audienceFlags: PHI_AUTH_FACTOR_AUDIENCE.customers };
-    expect(siteFactorPolicyRequiresSecondFactor(staff, 0b0100)).toBe(true);
-    expect(siteFactorPolicyRequiresSecondFactor(staff, 0)).toBe(false);
-    expect(siteFactorPolicyRequiresSecondFactor(customers, 0)).toBe(true);
-    expect(siteFactorPolicyRequiresSecondFactor(customers, 0b0001)).toBe(false);
-    expect(siteFactorPolicyRequiresSecondFactor({ requirement: "second-factor", audienceFlags: 0 }, 0)).toBe(false);
-    expect(siteFactorPolicyRequiresSecondFactor({ requirement: null, audienceFlags: 3 }, 0b0100)).toBe(false);
+  it("asks the audience a rule names: staff with a Core role, customers without", () => {
+    const only = (audienceFlags: number) => ruled({ audienceFlags }).factorPolicy;
+    const staff = only(PHI_AUTH_FACTOR_AUDIENCE.staff);
+    const customers = only(PHI_AUTH_FACTOR_AUDIENCE.customers);
+    expect(readPhiFactorDemand(staff, 0b0100).requirement).toBe("second-factor");
+    expect(readPhiFactorDemand(staff, 0).requirement).toBeNull();
+    expect(readPhiFactorDemand(customers, 0).requirement).toBe("second-factor");
+    expect(readPhiFactorDemand(customers, 0b0001).requirement).toBeNull();
   });
 
   it("does not interrupt an existing session without a deadline", async () => {
@@ -199,10 +207,7 @@ describe("Site authentication assurance", () => {
   });
 
   it("lets a sign-in under a running deadline complete, and asks its session again", async () => {
-    mocks.policy.mockResolvedValue({
-      ...requiredPolicy,
-      factorPolicy: { ...requiredPolicy.factorPolicy, graceUntil: new Date(Date.now() + 86_400_000).toISOString() },
-    });
+    mocks.policy.mockResolvedValue(ruled({ graceUntil: tomorrow() }));
     const session = await beginSiteAuthenticationSession({
       request: loginRequest(),
       userId: 42,
@@ -221,10 +226,7 @@ describe("Site authentication assurance", () => {
   });
 
   it("asks a sign-in for the factor at once where the deadline is today or past", async () => {
-    mocks.policy.mockResolvedValue({
-      ...requiredPolicy,
-      factorPolicy: { ...requiredPolicy.factorPolicy, graceUntil: new Date(Date.now() - 1_000).toISOString() },
-    });
+    mocks.policy.mockResolvedValue(ruled({ graceUntil: justPassed() }));
     const result = await resolveRequiredSessionState({
       siteId: 7,
       userId: 42,
@@ -241,20 +243,12 @@ describe("Site authentication assurance", () => {
       sessionId: "session-id", siteId: 7, userId: 42, coreRoleFlags: 0,
       authMethodKeys: ["password"], authPolicyRevision: 3,
     };
-    mocks.policy.mockResolvedValue({
-      ...requiredPolicy,
-      factorPolicy: { ...requiredPolicy.factorPolicy,
-        graceUntil: new Date(Date.now() + 86_400_000).toISOString() },
-    });
+    mocks.policy.mockResolvedValue(ruled({ graceUntil: tomorrow() }));
     expect(await reevaluateCompleteSession(stale)).toBe(PHI_AUTH_SESSION_STATES.complete);
     // The revision is not recorded: recording it is what made the deadline unreachable.
     expect(mocks.updateSession).not.toHaveBeenCalled();
 
-    mocks.policy.mockResolvedValue({
-      ...requiredPolicy,
-      factorPolicy: { ...requiredPolicy.factorPolicy,
-        graceUntil: new Date(Date.now() - 1_000).toISOString() },
-    });
+    mocks.policy.mockResolvedValue(ruled({ graceUntil: justPassed() }));
     expect(await reevaluateCompleteSession(stale))
       .toBe(PHI_AUTH_SESSION_STATES.factorEnrollmentRequired);
     expect(mocks.updateSession).toHaveBeenCalledWith(expect.objectContaining({
@@ -272,10 +266,7 @@ describe("Site authentication assurance", () => {
   });
 
   it("reads the Site's auth settings once for a reevaluation", async () => {
-    mocks.policy.mockResolvedValue({
-      ...requiredPolicy,
-      factorPolicy: { ...requiredPolicy.factorPolicy, graceUntil: new Date(Date.now() - 1_000).toISOString() },
-    });
+    mocks.policy.mockResolvedValue(ruled({ graceUntil: justPassed() }));
     await reevaluateCompleteSession({
       sessionId: "session-id", siteId: 7, userId: 42, coreRoleFlags: 0,
       authMethodKeys: ["password"], authPolicyRevision: 3,
@@ -298,19 +289,16 @@ describe("a second factor, either kind", () => {
     methodKey === "totp" || methodKey === "passkey" ? { enabled: true } : null);
 
   beforeEach(() => {
-    mocks.policy.mockResolvedValue({
-      ...requiredPolicy,
-      factorPolicy: { ...requiredPolicy.factorPolicy, graceUntil: new Date(Date.now() - 1_000).toISOString() },
-    });
+    mocks.policy.mockResolvedValue(ruled({ graceUntil: justPassed() }));
   });
 
   it("is met by a session signed in with a passkey alone", async () => {
+    bothEnabled();
     for (const keys of [["passkey"], ["password", "passkey"], ["password", "totp"], ["google", "recovery-code"]]) {
       const result = await resolve(keys);
       expect(result.state).toBe(PHI_AUTH_SESSION_STATES.complete);
       expect(result.methodKeys).toEqual([]);
     }
-    expect(mocks.enrolled).not.toHaveBeenCalled();
   });
 
   it("is not met by a password or a provider sign-in alone", async () => {
@@ -344,12 +332,18 @@ describe("a second factor, either kind", () => {
     });
   });
 
-  it("does not challenge with a passkey the Site does not accept as a second factor", async () => {
+  it("asks a switched-off passkey only as the way to set up a method that is on", async () => {
     mocks.enrolled.mockResolvedValue(["passkey"]);
     expect(await resolve(["password"])).toMatchObject({
+      state: PHI_AUTH_SESSION_STATES.factorChallengeRequired,
+      methodKeys: ["passkey"],
+    });
+    expect(await resolve(["password", "passkey"])).toMatchObject({
       state: PHI_AUTH_SESSION_STATES.factorEnrollmentRequired,
       methodKeys: ["totp"],
     });
+    // A passkey sign-in stands for itself.
+    expect((await resolve(["passkey"])).state).toBe(PHI_AUTH_SESSION_STATES.complete);
   });
 
   it("fails closed when no second-factor method is enabled", async () => {
@@ -377,7 +371,7 @@ describe("a second factor, either kind", () => {
   it("names the methods of a waiting workflow afresh", async () => {
     bothEnabled();
     mocks.enrolled.mockResolvedValue(["passkey"]);
-    const read = (authState: 1 | 2 | 3) => resolveWorkflowMethodKeys({ siteId: 7, userId: 42, authState });
+    const read = (authState: 1 | 2 | 3) => resolveWorkflowMethodKeys({ siteId: 7, userId: 42, coreRoleFlags: 0, authState });
     expect(await read(PHI_AUTH_SESSION_STATES.factorChallengeRequired)).toEqual(["passkey"]);
     expect(await read(PHI_AUTH_SESSION_STATES.factorEnrollmentRequired)).toEqual(["totp", "passkey"]);
     expect(await read(PHI_AUTH_SESSION_STATES.complete)).toEqual([]);
@@ -446,7 +440,7 @@ describe("one session per browser", () => {
 
   it("revokes the browser's other sessions when the factor workflow completes", async () => {
     mocks.policy.mockResolvedValue(requiredPolicy);
-    await completeSiteAuthenticationSession({
+    await settleSiteAuthenticationSession({
       sessionId: "waiting-session",
       siteId: 7,
       userId: 42,
@@ -470,10 +464,7 @@ describe("a factor set up without the Site requiring one", () => {
   });
 
   beforeEach(() => {
-    mocks.policy.mockResolvedValue({
-      ...requiredPolicy,
-      factorPolicy: { ...requiredPolicy.factorPolicy, requirement: null },
-    });
+    mocks.policy.mockResolvedValue(unruled);
     mocks.enrolled.mockResolvedValue(["totp"]);
   });
 
@@ -487,10 +478,7 @@ describe("a factor set up without the Site requiring one", () => {
   });
 
   it("is challenged under a running deadline too", async () => {
-    mocks.policy.mockResolvedValue({
-      ...requiredPolicy,
-      factorPolicy: { ...requiredPolicy.factorPolicy, graceUntil: new Date(Date.now() + 86_400_000).toISOString() },
-    });
+    mocks.policy.mockResolvedValue(ruled({ graceUntil: tomorrow() }));
     expect((await resolve(true)).state).toBe(PHI_AUTH_SESSION_STATES.factorChallengeRequired);
   });
 
@@ -502,5 +490,157 @@ describe("a factor set up without the Site requiring one", () => {
   it("asks nothing where the person has no factor of an enabled method", async () => {
     mocks.enrolled.mockResolvedValue(["passkey"]);
     expect((await resolve(true)).state).toBe(PHI_AUTH_SESSION_STATES.complete);
+  });
+});
+
+/**
+ * The decision as a table (AUTHENTICATION.md, "Factor levels"): level, what the account has, what the
+ * session's sign-in carried, sign-in or running session, and the rule's date.
+ */
+describe("factor levels", () => {
+  type Level = "none" | "second" | "strong";
+  type When = "no date" | "date ahead" | "date passed";
+  const requirements = { second: "second-factor", strong: "strong-second-factor" } as const;
+  const resolve = async (input: {
+    level: Level;
+    enrolled: string[];
+    keys: string[];
+    login: boolean;
+    when?: When;
+    interim?: boolean;
+    /** Second-factor methods the Site has switched off. */
+    off?: string[];
+  }) => {
+    mocks.method.mockImplementation((methodKey: string) => ({ enabled: !input.off?.includes(methodKey) }));
+    mocks.enrolled.mockResolvedValue(input.enrolled);
+    mocks.policy.mockResolvedValue(input.level === "none" ? unruled : ruled({
+      requirement: requirements[input.level],
+      interim: input.interim ? "second-factor" : null,
+      graceUntil: input.when === "date ahead" ? tomorrow() : input.when === "date passed" ? justPassed() : null,
+    }));
+    const result = await resolveRequiredSessionState({
+      siteId: 7, userId: 42, coreRoleFlags: 0, authMethodKeys: input.keys, login: input.login,
+    });
+    const state = result.state === PHI_AUTH_SESSION_STATES.complete
+      ? (result.deferred ? "deferred" : "complete")
+      : result.state === PHI_AUTH_SESSION_STATES.factorChallengeRequired ? "challenge" : "enrolment";
+    return [state, result.methodKeys.join(" ")];
+  };
+  const all = "totp passkey email-otp";
+  const strong = "totp passkey";
+
+  it.each<[Level, string, string, "sign-in" | "session", When, string, string]>([
+    ["none", "", "password", "sign-in", "no date", "complete", ""],
+    ["none", "email-otp", "password", "sign-in", "no date", "challenge", "email-otp"],
+    ["none", "email-otp", "password", "session", "no date", "complete", ""],
+    ["none", "totp email-otp", "password", "sign-in", "no date", "challenge", "totp"],
+    ["second", "", "password", "sign-in", "no date", "enrolment", all],
+    ["second", "", "password", "session", "no date", "complete", ""],
+    ["second", "", "password", "sign-in", "date ahead", "deferred", ""],
+    ["second", "", "password", "session", "date passed", "enrolment", all],
+    ["second", "email-otp", "password", "sign-in", "no date", "challenge", "email-otp"],
+    ["second", "email-otp", "password email-otp", "sign-in", "no date", "complete", ""],
+    ["second", "email-otp", "password email-otp", "session", "date passed", "complete", ""],
+    ["second", "totp email-otp", "password email-otp", "sign-in", "no date", "challenge", "totp"],
+    ["second", "totp", "password recovery-code", "sign-in", "no date", "complete", ""],
+    ["second", "email-otp", "password recovery-code", "sign-in", "no date", "complete", ""],
+    ["strong", "", "password", "sign-in", "no date", "enrolment", strong],
+    ["strong", "email-otp", "password", "sign-in", "no date", "challenge", "email-otp"],
+    ["strong", "email-otp", "password email-otp", "sign-in", "no date", "enrolment", strong],
+    ["strong", "email-otp", "password email-otp", "session", "no date", "complete", ""],
+    ["strong", "email-otp", "password email-otp", "session", "date passed", "enrolment", strong],
+    ["strong", "email-otp", "password", "session", "date passed", "challenge", "email-otp"],
+    ["strong", "email-otp", "password email-otp", "sign-in", "date ahead", "deferred", ""],
+    ["strong", "email-otp", "password email-otp", "session", "date ahead", "deferred", ""],
+    ["strong", "email-otp", "password recovery-code", "sign-in", "no date", "enrolment", strong],
+    ["strong", "totp", "password recovery-code", "sign-in", "no date", "complete", ""],
+    ["strong", "totp", "password recovery-code", "session", "date passed", "complete", ""],
+    ["strong", "totp", "password recovery-code", "session", "date ahead", "complete", ""],
+    ["strong", "totp email-otp", "password", "sign-in", "date passed", "challenge", "totp"],
+    ["strong", "passkey", "passkey", "sign-in", "no date", "complete", ""],
+  ])("level %s, has [%s], carries [%s], %s, %s: %s %s", async (level, enrolled, keys, kind, when, state, methodKeys) => {
+    expect(await resolve({
+      level,
+      enrolled: enrolled ? enrolled.split(" ") : [],
+      keys: keys.split(" "),
+      login: kind === "sign-in",
+      when,
+    })).toEqual([state, methodKeys]);
+  });
+
+  it.each<[string, string, string, "sign-in" | "session", When, Level, string, string]>([
+    ["email-otp", "password", "nothing required", "sign-in", "no date", "none", "complete", ""],
+    ["email-otp", "password", "level 2", "sign-in", "no date", "second", "challenge", "email-otp"],
+    ["email-otp", "password", "level 3", "sign-in", "no date", "strong", "challenge", "email-otp"],
+    ["email-otp", "password", "level 2 passed", "session", "date passed", "second", "challenge", "email-otp"],
+    ["email-otp", "password email-otp", "level 2", "sign-in", "no date", "second", "enrolment", "totp passkey"],
+    ["email-otp", "password recovery-code", "level 2", "sign-in", "no date", "second", "enrolment", "totp passkey"],
+    ["email-otp", "password email-otp", "level 2 running", "session", "date passed", "second", "enrolment", "totp passkey"],
+    ["totp email-otp", "password", "level 2", "sign-in", "no date", "second", "challenge", "totp"],
+  ])("with the e-mail code switched off, has [%s], carries [%s], %s, %s", async (
+    enrolled, keys, _name, kind, when, level, state, methodKeys,
+  ) => {
+    expect(await resolve({
+      level,
+      enrolled: enrolled.split(" "),
+      keys: keys.split(" "),
+      login: kind === "sign-in",
+      when,
+      off: ["email-otp"],
+    })).toEqual([state, methodKeys]);
+  });
+
+  it("lets nobody set up a factor on the password alone while the account holds a switched-off one", async () => {
+    mocks.method.mockImplementation((methodKey: string) => ({ enabled: methodKey === "totp" }));
+    const may = (authMethodKeys: string[]) => pendingSessionMayEnrollFactor({
+      siteId: 7, userId: 42, authMethodKeys, authState: PHI_AUTH_SESSION_STATES.factorEnrollmentRequired,
+    });
+    for (const [held, answer] of [["email-otp", "email-otp"], ["passkey", "passkey"]] as const) {
+      mocks.enrolled.mockResolvedValue([held]);
+      expect(await may(["password"])).toBe(false);
+      expect(await may(["password", answer])).toBe(true);
+    }
+  });
+
+  it("keeps level 2 for a sign-in until the date of a raise to level 3", async () => {
+    const raised = { level: "strong" as const, when: "date ahead" as const, interim: true, keys: ["password"] };
+    expect(await resolve({ ...raised, enrolled: [], login: true })).toEqual(["enrolment", all]);
+    expect(await resolve({ ...raised, enrolled: ["email-otp"], login: true })).toEqual(["challenge", "email-otp"]);
+    expect(await resolve({ ...raised, keys: ["password", "email-otp"], enrolled: ["email-otp"], login: true }))
+      .toEqual(["deferred", ""]);
+    expect(await resolve({ ...raised, enrolled: [], login: false })).toEqual(["deferred", ""]);
+  });
+
+  it("settles a sign-in by e-mail code under level 3 into setting up a strong factor, and ends no session", async () => {
+    mocks.method.mockImplementation(() => ({ enabled: true }));
+    mocks.enrolled.mockResolvedValue(["email-otp"]);
+    mocks.policy.mockResolvedValue(ruled({ requirement: "strong-second-factor" }));
+    const settled = await settleSiteAuthenticationSession({
+      sessionId: "waiting", siteId: 7, userId: 42, coreRoleFlags: 0,
+      authMethodKeys: ["password"], completedMethodKey: "email-otp",
+    });
+    expect(settled.state).toBe(PHI_AUTH_SESSION_STATES.factorEnrollmentRequired);
+    expect(mocks.updateSession).toHaveBeenCalledWith({
+      sessionId: "waiting",
+      authState: PHI_AUTH_SESSION_STATES.factorEnrollmentRequired,
+      authPolicyRevision: 4,
+      authMethodKey: "email-otp",
+    });
+    expect(mocks.revokeDevice).not.toHaveBeenCalled();
+  });
+
+  it("lets a waiting sign-in enroll with the e-mail code only after it answered it", async () => {
+    mocks.method.mockImplementation(() => ({ enabled: true }));
+    const may = (authMethodKeys: string[]) => pendingSessionMayEnrollFactor({
+      siteId: 7, userId: 42, authMethodKeys, authState: PHI_AUTH_SESSION_STATES.factorEnrollmentRequired,
+    });
+    mocks.enrolled.mockResolvedValue(["email-otp"]);
+    expect(await may(["password"])).toBe(false);
+    expect(await may(["password", "email-otp"])).toBe(true);
+    expect(await may(["password", "recovery-code"])).toBe(true);
+    mocks.enrolled.mockResolvedValue(["totp", "email-otp"]);
+    expect(await may(["password", "email-otp"])).toBe(false);
+    mocks.enrolled.mockResolvedValue([]);
+    expect(await may(["password"])).toBe(true);
   });
 });

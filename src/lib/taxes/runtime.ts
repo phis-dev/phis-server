@@ -6,8 +6,7 @@ import { getPool } from "../db";
 import { listDuePhisTaxRateSyncSites, readPhisTaxRateSource } from "../../db/taxes.mts";
 import { listUnresolvedPhisTaxOperations, prunePhisTaxLedger } from "../../db/tax-ledger.mts";
 import { resolvePhisServiceProvider } from "../addons/services.ts";
-import { phisOwnLadderOf, readPhisActingSubject } from "../addons/levels-capability.ts";
-import { meetsPhisLevelRequirement } from "@phis/contracts/levels";
+import { authorizesPhisMerchantAction } from "../payments/merchant-authority.ts";
 import { resolvePhiSecret } from "../secrets/resolver";
 import { logRuntimeEvent, normalizeLogThrowable } from "../log";
 import { PHIS_TAX_CALL_TIMEOUT_MS, PHIS_TAX_ID_CHECK_KEEP_DAYS, PHIS_TAX_RECOVERY_LIMIT } from "../constants/taxes.ts";
@@ -53,15 +52,7 @@ export function buildPhisTaxesCapability(input: { scope: PhisTaxScope; manifest:
     pool: getPool(), scope, signal: input.signal, providerFailed: logPhisTaxProviderFailure,
     resolveProvider: profile => resolvePhisTaxProvider(profile, scope.siteKey),
     unauthenticated: authority.kind === "hook",
-    merchantAuthorized: async (_action, policy) => {
-      if (authority.kind === "hook") return false;
-      if (authority.kind === "job") return manifest.jobs.some(job => job.id === authority.id) && policy.jobs.includes(authority.id);
-      if (authority.kind === "event") return !!manifest.eventHandlers?.some(handler => handler.event === authority.id) && policy.events.includes(authority.id);
-      if (authority.operator) return true;
-      if (authority.actorUserId === null) return false;
-      // The Admin meets every requirement; anybody else one condition of `requires` on the consumer's ladder.
-      return meetsPhisLevelRequirement(await readPhisActingSubject(scope.siteId, authority.actorUserId, phisOwnLadderOf(manifest)), policy.requires);
-    },
+    merchantAuthorized: async (_action, policy) => authorizesPhisMerchantAction({ siteId: scope.siteId, manifest, authority }, policy),
   });
   return Object.freeze({
     listTaxProfiles: engine.listTaxProfiles.bind(engine),

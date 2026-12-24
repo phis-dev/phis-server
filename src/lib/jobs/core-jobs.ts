@@ -25,6 +25,8 @@ import { drainPhiDiscardedMediaObjects } from "@/lib/media-asset-delete";
 import { prunePhiJobRuns } from "@/db/job-runs.mts";
 import { purgeUnusedPhisSecretInstancesWithDb } from "@/db/server-secret-instances.mts";
 import { listPhisSecretInstanceListenersOf } from "@/lib/secrets/instances";
+import { deleteExpiredAuthEmailCodes } from "@/db/auth-email-codes";
+import { prunePhiEmailProofs } from "@/db/email-proofs";
 import { deleteStaleRegistrationIntents } from "@/db/registration-intents";
 import { deleteExpiredAuthTransactions } from "@/db/site-auth";
 import { deleteExpiredUserSessions } from "@/db/user-sessions";
@@ -43,6 +45,7 @@ import { openPhisCdnTarget } from "@/lib/cdn-server";
 import { drainPhiNotifications } from "@/lib/notifications/deliver";
 import {
   settlePhiAddonEventsStalledNotices,
+  settlePhiEmailProofsLimitNotices,
   settlePhiMediaSiteLimitNotices,
   settlePhiNotificationsUndeliverableNotices,
 } from "@/lib/notices/core-conditions";
@@ -182,16 +185,17 @@ export const PHI_CORE_JOBS: readonly PhiCoreJob[] = Object.freeze([
   {
     id: "notifications.deliver",
     schedule: { every: "5m" },
-    summary: "Sends what the notification outbox still owes, and tells the Admins where a Site's mails are given up.",
+    summary: "Sends what the notification outbox still owes, and tells the Admins where a Site's mails are given up or its confirmation codes are close to their daily limit.",
     async run() {
       await drainPhiNotifications(500);
       await settlePhiNotificationsUndeliverableNotices();
+      await settlePhiEmailProofsLimitNotices();
     },
   },
   {
     id: "auth.prune",
     schedule: { every: "hourly" },
-    summary: "Drops expired sessions, ended member tokens, finished sign-in transactions and registrations whose link ran out a week ago.",
+    summary: "Drops expired sessions and email codes, ended member tokens, finished sign-in transactions, registrations whose link ran out a week ago, and email proofs older than a day.",
     async run() {
       /*
        * This used to run inside every sign-in and every provider start, a housekeeping delete on the
@@ -200,7 +204,9 @@ export const PHI_CORE_JOBS: readonly PhiCoreJob[] = Object.freeze([
       await deleteExpiredUserSessions();
       await deleteEndedPhiMemberTokensWithDb(getPool());
       await deleteExpiredAuthTransactions();
+      await deleteExpiredAuthEmailCodes();
       await deleteStaleRegistrationIntents();
+      await prunePhiEmailProofs();
     },
   },
   {

@@ -24,10 +24,11 @@ export const PHI_AUTH_LINKING_MODES = [
 export type PhiAuthLinkingMode = (typeof PHI_AUTH_LINKING_MODES)[number];
 
 /**
- * What a Site's factor policy can ask for. `second-factor` is met by any method in
- * `PHI_AUTH_SECOND_FACTOR_METHOD_KEYS`: an authenticator app or a passkey, whichever the person has.
+ * What a Site's factor policy can ask for, beyond nothing (`AUTHENTICATION.md`, "Factor levels").
+ * `second-factor` is met by any method in `PHI_AUTH_SECOND_FACTOR_METHOD_KEYS`; `strong-second-factor`
+ * only by an authenticator app or a passkey.
  */
-export const PHI_AUTH_FACTOR_REQUIREMENTS = ["second-factor"] as const;
+export const PHI_AUTH_FACTOR_REQUIREMENTS = ["second-factor", "strong-second-factor"] as const;
 
 export type PhiAuthFactorRequirement = (typeof PHI_AUTH_FACTOR_REQUIREMENTS)[number];
 
@@ -48,34 +49,79 @@ export const PHI_AUTH_FACTOR_AUDIENCE_KEYS = Object.keys(PHI_AUTH_FACTOR_AUDIENC
 /** Every audience bit Core knows; a stored policy with any other bit is invalid. */
 export const PHI_AUTH_FACTOR_AUDIENCE_MASK = PHI_AUTH_FACTOR_AUDIENCE.staff | PHI_AUTH_FACTOR_AUDIENCE.customers;
 
-export type PhiAuthFactorPolicy = {
-  /** `null`: the Site asks for no second factor. */
-  requirement: PhiAuthFactorRequirement | null;
+/** The audience an account falls in: staff where it holds any Core role, a customer where it holds none. */
+export function readPhiAuthFactorAudience(coreRoleFlags: number) {
+  return coreRoleFlags !== 0 ? PHI_AUTH_FACTOR_AUDIENCE.staff : PHI_AUTH_FACTOR_AUDIENCE.customers;
+}
+
+export type PhiAuthFactorRule = {
+  /** `PHI_AUTH_FACTOR_AUDIENCE` bits, 1 to 3; no bit is in two rules. */
+  audienceFlags: number;
+  requirement: PhiAuthFactorRequirement;
+  /** What holds until `graceUntil`: a lower level already in force when the higher one was announced. */
+  interim: "second-factor" | null;
   /**
    * `null`: the requirement holds from each person's next sign-in, and a session that is already
-   * complete stays so. An instant: until then a sign-in without the second factor is still complete;
-   * from then on every sign-in and every running session needs it. An instant already passed asks it of
-   * every sign-in at once, and of every running session.
+   * complete stays so. An instant: until then only `interim` is asked, of a sign-in; from then on every
+   * sign-in and every running session needs `requirement`. An instant already passed asks it at once.
    */
   graceUntil: string | null;
-  /** `PHI_AUTH_FACTOR_AUDIENCE` bits; `0` asks nobody, whatever `requirement` says. */
-  audienceFlags: number;
+};
+
+/** An audience without a rule is asked for no second factor. */
+export type PhiAuthFactorPolicy = { rules: PhiAuthFactorRule[] };
+
+/** What the policy asks of one person, and whether its date is still ahead. */
+export type PhiAuthFactorDemand = {
+  requirement: PhiAuthFactorRequirement | null;
+  interim: "second-factor" | null;
+  graceUntil: string | null;
+  running: boolean;
 };
 
 /**
- * The methods a person enrolls and is challenged with when the policy asks for a second factor. A
- * passkey proves possession and, with user verification, the person too -- so a passkey sign-in on its
- * own meets the requirement, and a passkey after a password does as well.
+ * The person's rule, picked by their audience. Every place that enforces or protects a factor asks this
+ * one question, so a rule for staff cannot bind a customer in one place and free a Supporter in another.
  */
-export const PHI_AUTH_SECOND_FACTOR_METHOD_KEYS = ["totp", "passkey"] as const;
+export function readPhiFactorDemand(
+  policy: PhiAuthFactorPolicy,
+  coreRoleFlags: number,
+  now = Date.now(),
+): PhiAuthFactorDemand {
+  const audience = readPhiAuthFactorAudience(coreRoleFlags);
+  const rule = policy.rules.find((entry) => (entry.audienceFlags & audience) !== 0);
+  return rule
+    ? {
+        requirement: rule.requirement,
+        interim: rule.interim,
+        graceUntil: rule.graceUntil,
+        running: rule.graceUntil !== null && new Date(rule.graceUntil).getTime() > now,
+      }
+    : { requirement: null, interim: null, graceUntil: null, running: false };
+}
+
+/**
+ * The methods a person enrolls and is challenged with as a second factor. A passkey proves possession
+ * and, with user verification, the person too -- so a passkey sign-in on its own meets the requirement,
+ * and a passkey after a password does as well. An e-mail code counts only while the account has neither
+ * an authenticator app nor a passkey the Site can check ("strong" factors).
+ */
+export const PHI_AUTH_SECOND_FACTOR_METHOD_KEYS = ["totp", "passkey", "email-otp"] as const;
 
 export type PhiAuthSecondFactorMethodKey = (typeof PHI_AUTH_SECOND_FACTOR_METHOD_KEYS)[number];
 
+/** The methods that meet `strong-second-factor`. */
+export const PHI_AUTH_STRONG_FACTOR_METHOD_KEYS = ["totp", "passkey"] as const;
+
+export function isPhiAuthStrongFactorMethodKey(key: string) {
+  return (PHI_AUTH_STRONG_FACTOR_METHOD_KEYS as readonly string[]).includes(key);
+}
+
 /**
- * The method keys that, recorded on a session, mean it carries a second factor: the two enrollable
+ * The method keys that, recorded on a session, mean it carries a second factor: the enrollable
  * methods, and a recovery code, which stands in for them.
  */
-export const PHI_AUTH_SECOND_FACTOR_SESSION_METHOD_KEYS = ["totp", "passkey", "recovery-code"] as const;
+export const PHI_AUTH_SECOND_FACTOR_SESSION_METHOD_KEYS = ["totp", "passkey", "email-otp", "recovery-code"] as const;
 
 /**
  * What a passkey says about itself. `backupEligible` and `backedUp` are the authenticator's BE and BS
@@ -284,6 +330,16 @@ export function phiPasswordTooShortResponse(minLength: number) {
 export const RECOVERY_CODES_DISABLED_RESPONSE = {
   code: "recovery_codes_disabled",
   error: "Recovery codes are not available on this site.",
+} as const;
+
+export const EMAIL_CODE_METHOD_DISABLED_RESPONSE = {
+  code: "method_disabled",
+  error: "Email codes are not available on this site.",
+} as const;
+
+export const EMAIL_CODE_NOT_AVAILABLE_RESPONSE = {
+  code: "email_code_not_available",
+  error: "An email code is not available here.",
 } as const;
 
 export const TOTP_METHOD_DISABLED_RESPONSE = {

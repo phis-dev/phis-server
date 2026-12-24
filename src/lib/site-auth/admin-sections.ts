@@ -11,7 +11,6 @@ import { requireSiteAdminOnlyApiContext } from "@/lib/guards/site-admin-api";
 import { requireJsonObjectBody } from "@/lib/helpers/request";
 import {
   PHI_AUTH_FACTOR_AUDIENCE,
-  PHI_AUTH_FACTOR_AUDIENCE_KEYS,
   PHI_AUTH_PASSWORD_MIN_LENGTH_RANGE,
   PHI_AUTH_SESSION_LIFETIME_DAYS_RANGE,
 } from "@/lib/site-auth/contracts";
@@ -107,11 +106,7 @@ export async function updateSiteAuthPolicySections(
       change.allowPrivilegedAutoLink ?? current?.allowPrivilegedAutoLink ?? false,
     passwordPolicy: change.passwordPolicy ?? current?.passwordPolicy ??
       { minLength: PHI_AUTH_PASSWORD_MIN_LENGTH_RANGE.default },
-    factorPolicy: change.factorPolicy ?? current?.factorPolicy ?? {
-      requirement: null,
-      graceUntil: null,
-      audienceFlags: 0,
-    },
+    factorPolicy: change.factorPolicy ?? current?.factorPolicy ?? { rules: [] },
     recoveryPolicy: change.recoveryPolicy ?? current?.recoveryPolicy ?? { recoveryCodes: true },
     sessionPolicy: change.sessionPolicy ?? current?.sessionPolicy ??
       { lifetimeDays: PHI_AUTH_SESSION_LIFETIME_DAYS_RANGE.default },
@@ -126,7 +121,14 @@ export async function buildAuthAdminSectionSettings(siteId: number) {
   );
   const passkeyEnabled = (stage: "primary" | "second-factor") =>
     methods.find((method) => method.methodKey === "passkey" && method.stage === stage)?.enabled === true;
-  const factorPolicy = policy?.factorPolicy ?? null;
+  const emailCode = methods.find(
+    (method) => method.methodKey === "email-otp" && method.stage === "second-factor",
+  )?.enabled === true;
+  // One rule per audience is stored; one rule may name both.
+  const ruleFor = (audience: number) =>
+    policy?.factorPolicy.rules.find((rule) => (rule.audienceFlags & audience) !== 0) ?? null;
+  const staff = ruleFor(PHI_AUTH_FACTOR_AUDIENCE.staff);
+  const customers = ruleFor(PHI_AUTH_FACTOR_AUDIENCE.customers);
   return {
     policy: {
       registrationMode: policy?.registrationMode ?? "disabled",
@@ -143,11 +145,11 @@ export async function buildAuthAdminSectionSettings(siteId: number) {
       secondFactor: passkeyEnabled("second-factor"),
     },
     factorPolicy: {
-      required: factorPolicy?.requirement === "second-factor",
-      audience: PHI_AUTH_FACTOR_AUDIENCE_KEYS.filter(
-        (key) => ((factorPolicy?.audienceFlags ?? 0) & PHI_AUTH_FACTOR_AUDIENCE[key]) !== 0,
-      ),
-      graceUntil: factorPolicy?.graceUntil ?? null,
+      staffRequirement: staff?.requirement ?? null,
+      staffGraceUntil: staff?.graceUntil ?? null,
+      customersRequirement: customers?.requirement ?? null,
+      customersGraceUntil: customers?.graceUntil ?? null,
+      emailCode,
       recoveryCodes: policy?.recoveryPolicy.recoveryCodes ?? true,
     },
     sessionPolicy: {

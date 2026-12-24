@@ -70,11 +70,14 @@ import { POST as enrollTotp } from "./totp/enroll/route";
 import { POST as verify } from "./verify/route";
 
 const request = () =>
-  new NextRequest("https://server.test/api", { method: "POST", body: JSON.stringify({ code: "000000" }) });
+  new NextRequest("https://server.test/api", { method: "POST", body: JSON.stringify({ methodKey: "totp", code: "000000" }) });
 
 // A sign-in of a moment ago that never was complete: it enrolls without proof.
 const session = (authState: number, id = "session") =>
-  ({ id, userId: 42, siteId: 7, authState, assuranceLevel: 0, createdAt: new Date().toISOString() });
+  ({
+    id, userId: 42, siteId: 7, authState, assuranceLevel: 0, coreRoleFlags: 0, authMethodKeys: ["password"],
+    createdAt: new Date().toISOString(),
+  });
 
 beforeEach(() => {
   vi.clearAllMocks();
@@ -172,5 +175,36 @@ describe("enrolling from a sign-in that waits", () => {
     mocks.session.mockResolvedValue(session(PHI_AUTH_SESSION_STATES.factorChallengeRequired));
     expect((await route(request())).status).toBe(status);
     expect(mocks.confirmPending).not.toHaveBeenCalled();
+  });
+});
+
+describe("the method a code answers", () => {
+  it("is named, and one Core does not know is refused", async () => {
+    mocks.session.mockResolvedValue(session(PHI_AUTH_SESSION_STATES.factorChallengeRequired));
+    for (const methodKey of [undefined, "sms-otp", "passkey"]) {
+      const response = await verify(new NextRequest("https://server.test/api", {
+        method: "POST",
+        body: JSON.stringify({ methodKey, code: "000000" }),
+      }));
+      expect(response.status).toBe(400);
+      expect(await response.json()).toMatchObject({ code: "unknown_method" });
+    }
+    expect(mocks.verifyTotp).not.toHaveBeenCalled();
+  });
+
+  it("takes no e-mail code where the Site has it off, or beside an authenticator app", async () => {
+    const answer = () => verify(new NextRequest("https://server.test/api", {
+      method: "POST",
+      body: JSON.stringify({ methodKey: "email-otp", code: "000000" }),
+    }));
+    mocks.session.mockResolvedValue(session(PHI_AUTH_SESSION_STATES.factorChallengeRequired));
+    mocks.enrolled.mockResolvedValue(["email-otp"]);
+    expect((await answer()).status).toBe(403);
+
+    mocks.methods.push({ methodKey: "email-otp", stage: "second-factor", enabled: true });
+    mocks.enrolled.mockResolvedValue(["totp", "email-otp"]);
+    const beside = await answer();
+    expect(beside.status).toBe(409);
+    expect(await beside.json()).toMatchObject({ code: "email_code_not_available" });
   });
 });

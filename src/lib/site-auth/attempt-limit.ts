@@ -36,7 +36,7 @@ export async function checkAuthAttemptLimit(
 export const SECOND_FACTOR_ATTEMPTS_PER_HOUR = 30;
 
 /**
- * The second-factor challenge. Counted per account, because whoever has the password gets a fresh
+ * The second-factor challenge. App, passkey and e-mail code share one budget, counted per account, because whoever has the password gets a fresh
  * session with every sign-in; a minute's window alone still adds up to thousands of codes a day, so an
  * hour's window stands beside it.
  *
@@ -45,7 +45,7 @@ export const SECOND_FACTOR_ATTEMPTS_PER_HOUR = 30;
  */
 export async function checkSecondFactorAttemptLimit(
   session: { id: string; siteId: number; userId: number },
-  methodKey: "totp" | "passkey" | "recovery-code",
+  methodKey: "totp" | "passkey" | "email-otp" | "recovery-code",
 ) {
   const budget = methodKey === "recovery-code" ? "verify-recovery" : "verify";
   const account = `${budget}:${session.siteId}:${session.userId}`;
@@ -55,29 +55,37 @@ export async function checkSecondFactorAttemptLimit(
   }
   const hourly = await checkRateLimit(`auth-attempt:hour:${account}`, SECOND_FACTOR_ATTEMPTS_PER_HOUR, 3_600_000);
   if (hourly !== null) {
-    await noticeSecondFactorLimit(session);
+    await noticeLimit(session, "second_factor_limit");
   }
   return hourly;
 }
 
-async function noticeSecondFactorLimit({ siteId, userId }: { siteId: number; userId: number }) {
-  if (await checkRateLimit(`second-factor-limit-mail:${siteId}:${userId}`, 1, 3_600_000) !== null) {
+async function noticeLimit(
+  { siteId, userId }: { siteId: number; userId: number },
+  occasion: "second_factor_limit" | "email_code_limit",
+) {
+  if (await checkRateLimit(`${occasion}-mail:${siteId}:${userId}`, 1, 3_600_000) !== null) {
     return;
   }
   // After the answer: the refusal does not wait for a mail server.
   after(async () => {
     try {
       const { notifyPhiPerson } = await import("@/lib/notifications/enqueue");
-      await notifyPhiPerson({ siteId, occasion: "second_factor_limit", recipient: { userId } });
+      await notifyPhiPerson({ siteId, occasion, recipient: { userId } });
     } catch (error) {
       logRuntimeEvent("error", "auth.second_factor.limit_notice_failed", {
         message: "The second-factor limit notice could not be queued.",
         userId,
-        meta: { siteId },
+        meta: { siteId, occasion },
         error,
       });
     }
   });
+}
+
+/** An account that asked for more e-mail codes than are sent in an hour is told so by mail, once an hour. */
+export async function noticeEmailCodeLimit(session: { siteId: number; userId: number }) {
+  await noticeLimit(session, "email_code_limit");
 }
 
 export function tooManyAttemptsResponse(retryAfter: number) {

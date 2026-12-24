@@ -64,6 +64,36 @@ describe("Core-bound Payment merchant authority", () => {
     await expect(tryRefund({ kind: "request", operator: true, actorUserId: null })).rejects.toMatchObject({ code: "not_found" });
     expect(dependencies.transaction).not.toHaveBeenCalled();
   });
+  it.each(["capture", "cancel", "refund", "profileRefresh"] as const)("admits the Site Admin and the operator, and no member, under an empty %s policy", async action => {
+    const empty = { requires: [], jobs: [], events: [] };
+    const grant = (dependencies.profile as PhisPaymentProfile).grants[0]!;
+    (dependencies.profile as { grants: unknown[] }).grants = [{ ...grant, operations: ["read", "refund", "capture", "cancel"],
+      merchantActions: { capture: empty, cancel: empty, refund: empty, profileRefresh: empty } }];
+    const call = (authority: PhisPaymentAuthority) => {
+      const api = capability(authority), mutation = { paymentId: "payment-1", idempotencyKey: "key-1" };
+      if (action === "capture") return api.capture({ ...mutation, minor: "500" });
+      if (action === "cancel") return api.cancel(mutation);
+      // Past the policy each of these fails on something the mocks do not supply; only `forbidden` is the policy's answer.
+      if (action === "profileRefresh") return api.refreshProfileFeatures({ profileKey: "sandbox", currencies: ["CHF"] });
+      return tryRefund(authority);
+    };
+    dependencies.role = true;
+    await expect(call({ kind: "request", operator: false, actorUserId: 7 })).rejects.toMatchObject({ code: "forbidden" });
+    for (const authority of [{ kind: "job", id: "settle" }, { kind: "event", id: "payment.changed" }, { kind: "hook" }] as PhisPaymentAuthority[]) {
+      await expect(call(authority)).rejects.toMatchObject({ code: "forbidden" });
+    }
+    dependencies.role = false; dependencies.admin = true;
+    for (const authority of [{ kind: "request", operator: false, actorUserId: 7 }, { kind: "request", operator: true, actorUserId: null }] as PhisPaymentAuthority[]) {
+      await expect(call(authority)).rejects.not.toMatchObject({ code: "forbidden" });
+    }
+  });
+
+  it("admits nobody, the Site Admin and the operator included, to an action the grant leaves out", async () => {
+    dependencies.admin = true;
+    for (const authority of [{ kind: "request", operator: false, actorUserId: 7 }, { kind: "request", operator: true, actorUserId: null }] as PhisPaymentAuthority[]) {
+      await expect(capability(authority).refreshProfileFeatures({ profileKey: "sandbox", currencies: ["CHF"] })).rejects.toMatchObject({ code: "forbidden" });
+    }
+  });
 });
 
 describe("a profile's recorded features, the two operations a hook may call", () => {

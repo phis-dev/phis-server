@@ -14,7 +14,7 @@ const policy = {
   existingAccountLinking: "verified-email-confirm",
   allowPrivilegedAutoLink: false,
   passwordPolicy: {},
-  factorPolicy: {},
+  factorPolicy: { rules: [] },
   recoveryPolicy: {},
   sessionPolicy: {},
   allowedCallbackOrigins: [],
@@ -79,64 +79,38 @@ describe("Site Auth JSON configuration", () => {
     })).toThrow("Duplicate Auth method/stage");
   });
 
-  it("normalizes the required-factor policy", () => {
-    const config = parseSiteAuthConfiguration(7, {
-      policy: {
-        ...policy,
-        factorPolicy: {
-          requirement: "second-factor",
-          graceUntil: "2026-12-31T23:00:00.000Z",
-          audienceFlags: 1,
-        },
-      },
-      providers: [],
-      methods: [{
-        methodKey: "totp",
-        stage: "second-factor",
-        installationKey: null,
-        enabled: true,
-        sortOrder: 10,
-        presentation: {},
-      }],
-    });
+  const read = (factorPolicy: unknown) =>
+    parseSiteAuthConfiguration(7, { policy: { ...policy, factorPolicy }, providers: [], methods: [] }).policy.factorPolicy;
+  const rule = { audienceFlags: 1, requirement: "strong-second-factor", interim: null, graceUntil: null };
+  const date = "2027-02-01T00:00:00.000Z";
 
-    expect(config.policy.factorPolicy).toEqual({
-      requirement: "second-factor",
-      graceUntil: "2026-12-31T23:00:00.000Z",
-      audienceFlags: 1,
-    });
+  it("reads one rule per audience as stored", () => {
+    const rules = [
+      { ...rule, interim: "second-factor", graceUntil: date },
+      { audienceFlags: 2, requirement: "second-factor", interim: null, graceUntil: null },
+    ];
+    expect(read({ rules })).toEqual({ rules });
+    expect(read({ rules: [{ ...rule, audienceFlags: 3 }] })).toEqual({ rules: [{ ...rule, audienceFlags: 3 }] });
   });
 
-  it("reads an absent audience as nobody and ignores fields the policy no longer has", () => {
-    const config = parseSiteAuthConfiguration(7, {
-      policy: {
-        ...policy,
-        factorPolicy: { requirement: "second-factor", enforcement: "immediate", roleFlags: 4 },
-      },
-      providers: [],
-      methods: [],
-    });
-
-    expect(config.policy.factorPolicy).toEqual({
-      requirement: "second-factor",
-      graceUntil: null,
-      audienceFlags: 0,
-    });
-  });
-
-  it("rejects an audience bit Core does not know, and a deadline that is no instant", () => {
-    for (const factorPolicy of [
-      { requirement: "second-factor", audienceFlags: 4 },
-      { requirement: "second-factor", audienceFlags: -1 },
-      { requirement: "second-factor", audienceFlags: "3" },
-      { requirement: "second-factor", audienceFlags: 1, graceUntil: "soon" },
-    ]) {
-      expect(() => parseSiteAuthConfiguration(7, {
-        policy: { ...policy, factorPolicy },
-        providers: [],
-        methods: [],
-      })).toThrow("Invalid Site Auth factor policy.");
-    }
+  it.each([
+    ["the old shape", { requirement: "second-factor", graceUntil: null, audienceFlags: 1 }],
+    ["no rules at all", {}],
+    ["rules that are no list", { rules: {} }],
+    ["a field beside the rules", { rules: [], requirement: null }],
+    ["an unknown field in a rule", { rules: [{ ...rule, roleFlags: 4 }] }],
+    ["a missing field", { rules: [{ audienceFlags: 1, requirement: "second-factor", graceUntil: null }] }],
+    ["an audience Core does not know", { rules: [{ ...rule, audienceFlags: 4 }] }],
+    ["no audience", { rules: [{ ...rule, audienceFlags: 0 }] }],
+    ["an audience as text", { rules: [{ ...rule, audienceFlags: "1" }] }],
+    ["one audience in two rules", { rules: [rule, { ...rule, audienceFlags: 3 }] }],
+    ["an unknown requirement", { rules: [{ ...rule, requirement: null }] }],
+    ["a date that is no instant", { rules: [{ ...rule, graceUntil: "soon" }] }],
+    ["an interim without a date", { rules: [{ ...rule, interim: "second-factor" }] }],
+    ["an interim on level 2", { rules: [{ ...rule, requirement: "second-factor", interim: "second-factor", graceUntil: date }] }],
+    ["an interim of another level", { rules: [{ ...rule, interim: "strong-second-factor", graceUntil: date }] }],
+  ])("rejects %s", (_name, factorPolicy) => {
+    expect(() => read(factorPolicy)).toThrow("Invalid Site Auth factor policy.");
   });
 });
 

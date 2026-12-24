@@ -475,9 +475,10 @@ the key becomes part of; `site add` refuses any other key.
 
 ### `phis site list [--key <site key>]`
 
-Lists Sites (`key`, `enabled`, `hostname`, `name`, `media-quota-bytes`, `media-used-bytes`), optionally one.
+Lists Sites (`key`, `enabled`, `hostname`, `name`, `media-quota-bytes`, `media-used-bytes`,
+`email-proofs-per-day`, `email-proofs-24h`), optionally one.
 JSON includes every column the CLI reads, the resolved `sourceLocale`, `mediaQuotaBytes` (number or `null`),
-`mediaUsedBytes` and `mediaReservedBytes` (held for running uploads).
+`mediaUsedBytes`, `mediaReservedBytes` (held for running uploads), `emailProofsPerDay` and `emailProofs24h`.
 
 ### `phis site add`
 
@@ -514,7 +515,7 @@ the runtime file is restored. Refuses when an override with a `sourceLocale` alr
 key. Then creates the configured directories that are missing, as `phis install` does; one that cannot
 be made or is wrong is a warning (JSON `directoryProblems`), and the Site stays created.
 
-### `phis site set --key <site key> [--name] [--hostname] [--public-base-url] [--support-email] [--time-zone] [--default-locale] [--users-access-log-days] [--billing-quota-bytes] [--billing-quota-objects] [--billing-retention-years] [--media-quota-bytes]`
+### `phis site set --key <site key> [--name] [--hostname] [--public-base-url] [--support-email] [--time-zone] [--default-locale] [--users-access-log-days] [--billing-quota-bytes] [--billing-quota-objects] [--billing-retention-years] [--media-quota-bytes] [--email-proofs-per-day]`
 
 Updates the given fields; at least one is required. `--default-locale <l>` makes `l` the default locale
 and adds it to the available ones (it must be in `translation.supportedLocales`); the source language
@@ -536,6 +537,11 @@ stores and billing documents are not in it, and image variants, font subsets and
 space beyond it. A limit below current use is allowed and warned about on stderr: nothing is deleted, new
 files are refused until use falls below it. `0` takes nothing new, `none` lifts it. `phis cdn publish` and CDN
 adopt are not bound by it. JSON adds `mediaQuotaBytes`, `mediaUsedBytes` and `mediaReservedBytes`.
+
+`--email-proofs-per-day <0-100000|default>` limits the mails with a confirmation code (`email-proof:v1`,
+[SERVER_ADDONS.md](../SERVER_ADDONS.md#email-proofv1)) the Site sends in 24 hours: 500 unless set, `default`
+takes it back, `0` sends none (visitors are answered "limited"). No route and no page sets it. JSON adds
+`emailProofsPerDay` and `emailProofs24h` (numbers).
 
 ### `phis site enable|disable --key <site key>`
 
@@ -948,7 +954,7 @@ value is refused, so that an unset variable does not turn the removal from one S
 
 ### `phis user reset-second-factor --user <user id> [--site <site key>]`
 
-Removes a person's authenticator apps, passkeys and recovery codes and ends their sessions, on every Site or
+Removes a person's authenticator apps, passkeys, e-mail code and recovery codes and ends their sessions, on every Site or
 with `--site` on that one. For somebody who lost the device and the codes: they sign in again with password or
 provider and enrol anew where the Site requires a second factor. A Site Admin does the same for one of their
 users on the Users page (Reset second factor). An empty `--site` value is refused.
@@ -1352,7 +1358,8 @@ secret declared `PhisAddonSecretFlag.Generated` is never reported: Core creates 
 
 Imports the artifact once to read and validate its manifest, copies it to
 `addons/<scope>/<name>/<version>/addon.mjs` and records it **disabled**. Refuses an Add-on id or
-package name that is already installed. Next steps: `reconcile`, `migrate`, `enable`, `reconcile`.
+package name that is already installed. Like `upgrade` and `check` it lists what the Add-on has visitors
+confirm an e-mail address for (`email-proof:v1`; JSON `emailProofs`). Next steps: `reconcile`, `migrate`, `enable`, `reconcile`.
 
 ### `phis addon upgrade --addon <@scope/name> --artifact <path> [--repackage] [--timeout <seconds> | --no-wait]`
 
@@ -2289,7 +2296,7 @@ step left out of the clock. Tasks are bounded and idempotent:
 | `upload-sessions` | Deletes expired upload sessions and gives their reserved bytes back to their Media Spaces. Up to 1000 sessions per statement and 50 statements per run (the next run continues). |
 | `addon-assets` | Deletes the rows of Media Assets in Add-on Spaces that nothing links to any more. The stored objects are noted in the database; the server removes them with later deletions on the Site and with the job `addon-assets.collect`. With `--dry-run` it only reports how many Spaces it would examine. |
 | `hook-deliveries` | Deletes the records of verified hook deliveries (`phis.addon_hook_deliveries`, used to recognise a retried webhook) older than 30 days, far past any sender's retry window. Up to 1000 rows per statement and 50 statements per run. |
-| `queue-retention` | Deletes settled rows of the queues and resolved notices: `phis.notification_outbox` rows with `sent_at` older than 90 days and mails given up after their eight attempts whose last attempt was more than 90 days ago (`next_attempt_at`), `phis.payment_notification_receipts` rows that are `processed` with `processed_at` older than 90 days, `phis.addon_event_outbox` rows with `delivered_at` older than 30 days, `phis.site_cdn_grants` rows minted more than 396 days ago, and the threads of notices that are `Resolved` with `resolved_at` older than `notices.resolvedRetentionDays` (stage configuration, 7 to 3650 days, 180 by default; with their `phis.thread_notices` row and messages; an open notice never). Rows still owed are never deleted, however old; neither are mails dropped without sending. Removes up to 1000 rows per statement and 50 statements per table per run (the next run continues), and reports one line with the counts per table. With `--dry-run` it only counts. |
+| `queue-retention` | Deletes settled rows of the queues and resolved notices: `phis.notification_outbox` rows with `sent_at` older than 90 days and mails given up after their eight attempts whose last attempt was more than 90 days ago (`next_attempt_at`), mails dropped without sending whose `next_attempt_at` is more than 90 days ago, `phis.payment_notification_receipts` rows that are `processed` with `processed_at` older than 90 days, `phis.addon_event_outbox` rows with `delivered_at` older than 30 days, `phis.site_cdn_grants` rows minted more than 396 days ago, and the threads of notices that are `Resolved` with `resolved_at` older than `notices.resolvedRetentionDays` (stage configuration, 7 to 3650 days, 180 by default; with their `phis.thread_notices` row and messages; an open notice never). Rows still owed are never deleted, however old. Removes up to 1000 rows per statement and 50 statements per table per run (the next run continues), and reports one line with the counts per table. With `--dry-run` it only counts. |
 | `addon-storage` | Lists every Add-on store of every Site and rewrites its byte and object counters from what is really stored, the same as `phis addon storage --recount` for all of them. Costs a full listing per store; stores this process cannot reach are named and skipped. With `--dry-run` it only reports how many stores it would list. |
 | `access-records` | Deletes the access records (`phis.access_records`) and batch ids past their source's retention (7 days unless the Site's admin set another, 30 at most) and the visitor salts of days before yesterday. Up to 1000 rows per statement and 50 statements per table per run, rows locked `SKIP LOCKED`. The same step as the Core job `access-records.prune` (hourly). With `--dry-run` it only counts. |
 | `addresses` | Deletes the `Removed` addresses and the guests' addresses older than 30 days that no billing document within its retention and no Add-on share names. At most 1000 per run, rows locked `SKIP LOCKED`. The same step as the Core job `addresses.prune` (daily 03:35). With `--dry-run` it only counts. |

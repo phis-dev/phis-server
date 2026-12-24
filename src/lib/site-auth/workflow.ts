@@ -6,7 +6,7 @@ import { getSiteAuthLimits } from "@/db/site-auth";
 import { getEffectiveUserSiteAuthorization, recordUserSiteLogin } from "@/db/user-site-memberships";
 import type { getSessionFromRequest } from "@/db/user-sessions";
 import { setAreaCookie } from "@/lib/auth";
-import { completeSiteAuthenticationSession, resolveWorkflowMethodKeys } from "@/lib/site-auth/assurance";
+import { resolveWorkflowMethodKeys, settleSiteAuthenticationSession } from "@/lib/site-auth/assurance";
 import { PHI_AUTH_SESSION_STATES, type PhiAuthSecondFactorMethodKey } from "@/lib/site-auth/contracts";
 import { resolvePhiUserArea } from "@/lib/user-area";
 
@@ -47,6 +47,7 @@ export async function serializeAuthWorkflow(session: AuthWorkflowSession) {
     methodKeys: await resolveWorkflowMethodKeys({
       siteId: session.siteId,
       userId: session.userId,
+      coreRoleFlags: session.coreRoleFlags,
       authState: session.authState,
     }),
     next: session.nextPath,
@@ -67,7 +68,7 @@ export async function createCompletedAuthWorkflowResponse(input: {
   if (!authorization.enabled) {
     return NextResponse.json({ error: "Site access disabled." }, { status: 403 });
   }
-  await completeSiteAuthenticationSession({
+  const settled = await settleSiteAuthenticationSession({
     sessionId: input.session.id,
     siteId: input.session.siteId,
     userId: input.session.userId,
@@ -75,6 +76,20 @@ export async function createCompletedAuthWorkflowResponse(input: {
     authMethodKeys: input.session.authMethodKeys,
     completedMethodKey: input.methodKey,
   });
+  if (settled.state !== PHI_AUTH_SESSION_STATES.complete) {
+    // The factor given does not meet the rule: the sign-in goes on with setting up one that does.
+    return NextResponse.json({
+      complete: false,
+      workflow: await buildAuthWorkflow({
+        siteId: input.session.siteId,
+        authState: settled.state,
+        methodKeys: settled.methodKeys,
+        next: input.session.nextPath,
+      }),
+      ...(input.recoveryCodes ? { recoveryCodes: input.recoveryCodes } : {}),
+      ...input.extra,
+    });
+  }
   await recordUserSiteLogin(input.session.userId, input.session.siteId);
   const area = resolvePhiUserArea({
     authenticated: true,

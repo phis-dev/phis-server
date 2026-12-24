@@ -1343,6 +1343,7 @@ dispatch, by the job runner, and when its service factory is resolved.
 | `@phis/server/payments:v1` | yes -- [PAYMENTS.md](./PAYMENTS.md) §4 | checkout, capture, refunds, subscriptions |
 | `@phis/server/payment-notifications:v1` | yes -- [PAYMENTS.md](./PAYMENTS.md) §7 and [External hooks](#external-hooks) | a Provider's notifications, in a bound hook |
 | `@phis/server/notifications:v1` | yes -- [`notifications:v1`](#notificationsv1) | writing to a person; Core addresses and sends |
+| `@phis/server/email-proof:v1` | yes -- [`email-proof:v1`](#email-proofv1) | having a visitor confirm an e-mail address by a code Core sends |
 | `@phis/server/notices:v1` | yes -- [`notices:v1`](#noticesv1) | telling the Add-on's own staff, by a declared topic, that something needs a person |
 | `@phis/server/events:v1` | yes -- [Events an Add-on emits](#events-an-add-on-emits) | announcing the Add-on's own events to the Site's Add-ons |
 | `@phis/server/entitlements:v1` | yes -- [`entitlements:v1`](#entitlementsv1) | who holds which product, from when until when |
@@ -3182,8 +3183,9 @@ written. `{ kind: "contact", address, locale, name? }` is a person who has no ac
 Add-on their address for exactly this purpose -- a guest who placed an order, somebody who filled in a
 form. It is the one place an Add-on hands Core an address, and the rule of [ADDON_HOWTO.md](./ADDON_HOWTO.md)
 §4 still holds in the direction that matters: the Add-on never *obtains* an address from Core. The
-address sits on the outbox row only while the message is owed and is cleared with the other parameters
-once it is settled; `locale` is required because there is no profile to ask. `{ kind: "subject", subject,
+recipient's address is kept on the outbox row for 90 days, so that it can be checked afterwards what was
+sent to whom; only `params` is cleared when a mail is settled (sent, dropped or given up), and the row then
+leaves 90 days later (the job `queues.prune`). `locale` is required because there is no profile to ask. `{ kind: "subject", subject,
 locale? }` is a person named by their entitlement subject (`entitlements:v1`), which is all an event handler
 knows of a buyer: Core turns it into the member it stands for and writes to them as to a `user`, so the
 Add-on never learns the user id or the address. A subject that stands for nobody on this Site any more --
@@ -3195,6 +3197,9 @@ written, escaped where it lands. A `path` parameter is a Site-relative path (`/s
 Core turns into an absolute link on the Site's public address in the recipient's locale -- an occasion
 cannot put another host into a Site's outgoing mail. A call must bring exactly the declared parameters.
 
+Having a visitor confirm that an address is theirs is not an occasion: that is
+[`email-proof:v1`](#email-proofv1), never a code of your own through this capability.
+
 `dedupeKey` is unique within the Site for this Add-on; a second call with the same key writes nothing and
 answers `notificationId: null`, which is what makes a repeated job run safe. The key is remembered until the
 sent row is removed, 90 days after the send (the job `queues.prune`). The request that wrote the
@@ -3205,6 +3210,74 @@ a request with no actor may change nothing.
 An occasion is rendered from the manifest installed at the moment of sending, so a reconciled manifest
 speaks with its current words, an occasion that was withdrawn settles the row without sending, and an
 Add-on that is disabled keeps its message owed until it is enabled again.
+
+### `email-proof:v1`
+
+Confirming that a visitor reads an e-mail address: Core mails a six-digit code to the address the visitor
+typed and judges the code typed back. A right code gives a **proof**, an opaque text the Add-on hands to the
+browser and shows Core again later, to learn that this address was confirmed for this purpose and this one
+undertaking. It signs nobody in, is no second factor, confirms no account's address and is no consent. Core
+never looks up whether the address has an account. Types: `@phis/contracts/email-proof`.
+
+**Declared.** The manifest states `emailProofs` exactly with the capability: at most 16 entries of
+`{ purpose, description, mailLine? }`. `description` is what the operator reads at `addon install`, `upgrade`
+and `check`. `mailLine` is one sentence for the mail ("You need it to finish your order."): English, at most
+300 characters, no line break and no `%`, and nothing a mail program reads as a link: no `://`, `www.`, `@`,
+domain name, IP address or scheme (Core is stricter here than the contract's reader). Core translates it under
+`<addonId> email proof <purpose> line`.
+
+**The calls.** Every call names `{ purpose, subject, address }`; the Site and the Add-on are Core's.
+`subject` is the one undertaking the address is confirmed for, 1 to 200 characters; make it something nobody
+can guess (a random UUID the visitor's browser holds), else whoever knows the address can use up its tries or
+replace its code.
+
+**The address.** Core makes one canonical address of what was typed and uses it for everything: the limits, the
+code, the proof and the recipient of the mail. It is trimmed, normalised (NFKC) and lower-cased, and its domain
+is written in ASCII (`bücher.example` and `xn--bcher-kva.example` are one). Refused as no address: an
+invisible, format, control or space character anywhere; a quoted local part, or one that is not dot-separated
+atoms of at most 64 characters, holds `=?` or a compatibility form (fullwidth letters); a domain that is not at
+least two host name labels, the last one no number. Keep the address as typed for your own records; the check
+normalises it the same way. `+tag` variants count against one budget; variants a provider takes to one mailbox
+and Core cannot know of (dots at some providers, other sub-address separators, catch-all domains) count apart.
+
+| Call | Adds | Answers | Where |
+| --- | --- | --- | --- |
+| `send` | `locale` | `sent` (`expiresAt`, `resendAfterSeconds` 60), `wait` (`expiresAt`, `retryAfterSeconds`), `limited` (`retryAfterSeconds`), `invalid_address`, `failed` | while handling a route |
+| `confirm` | `code` | `confirmed` (`proof`, `expiresAt`), `wrong`, `expired`, `too_many_tries`, `limited` | while handling a route |
+| `check` | `proof` | `{ confirmedAt, expiresAt }` or `null` | route, job, command, event handler, verified hook |
+
+A visitor reaches `send` and `confirm` through an `internal` route of the Add-on, which the Site relays.
+What a visitor can cause is an answer. `PhisEmailProofError` (`isPhisEmailProofError`) is what only the
+Add-on's author can cause: `invalid_input` (an undeclared purpose, an argument that is no string, an empty or
+over-long subject, a `locale` that is no language tag) and `forbidden` (any call from an unverified hook;
+`send` or `confirm` where no route is being handled). A malformed `code` is `wrong` and counts as a try; a
+malformed `proof` is `null`. What is no address answers `invalid_address` (`send`), `expired` (`confirm`) or
+`null` (`check`).
+
+**Numbers**, fixed: a code lives 15 minutes and takes five tries, counted before the comparison; the next
+mail of the same target after 60 seconds, and it replaces the code; a proof lives 60 minutes from the first
+right code, the same code gives the same proof again, `check` does not use it up, and a new code leaves it
+standing. A mail that did not go out leaves no code and no wait, and counts against neither the address nor the
+Site's mails; it does count against the visitor, and the Site may have as many failed mails a day as its limit
+allows mails.
+
+**Limits**, per Site over the last 24 hours: 12 mails to one address (`+tag` variants count as one), 6 that
+one visitor caused to one address, 20 an hour and 100 a day that one visitor caused, and 500 in all, which
+the operator changes (`phis site set --email-proofs-per-day`, [docs/CLI.md](./docs/CLI.md)); besides, 10
+`send` and 30 `confirm` per visitor and minute. A visitor is the address Core knows the route's request by
+(IPv6 by its /64). It is the one `X-Forwarded-For` entry the Site sends, so the Site's web server has to write
+that header and the Site's `TRUST_PROXY` has to count its proxies; where no address can be told, all such
+visitors of a Site share every per-visitor limit, and the log says so once an hour
+(`email_proof.visitor_unknown`). `limited` does not say
+which limit; its time is rounded up to a full quarter of an hour, and the log names the limit
+(`email_proof.limited`). At 80 % of the Site's limit its Admins get the notice `email-proofs-limit-near`,
+resolved below 60 %.
+
+**The mail** is Core's: the Site's name, the code (never in the subject), how long it lasts, not to pass it
+on, what to do if one did not ask, and the purpose's `mailLine`. No link and no greeting by name.
+
+Core keeps the code sealed and the address and subject as keyed digests in `phis.email_proofs` for 24 hours
+([DB.md](./DB.md#phisemail_proofs)); the mail's outbox row holds the recipient's address as every mail's does.
 
 ### `notices:v1`
 
@@ -3315,7 +3388,7 @@ installed one is left out of the serving process's state -- the Add-on is offlin
 logged as `addon.build_manifest.invalid`) until `phis addon upgrade` installs a build of the current contract.
 
 **Merchant actions.** A payment profile's merchant action policy names `requires` on the consumer's ladder
-(empty: no person), beside its jobs and events (`PhisPaymentMerchantActionPolicy`).
+(empty: no member; the Site's Admin and the operator need none), beside its jobs and events (`PhisPaymentMerchantActionPolicy`).
 
 ### Capabilities an Add-on supplies
 

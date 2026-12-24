@@ -24,8 +24,8 @@ refreshed, and ends eight hours after the sign-in at the latest.
   account linking, and session creation or revocation;
 - CSRF protection, OAuth state, nonce, PKCE, redirect validation, rate limiting, and audit events;
 - the common first-party adapters for password, passkeys, Google, Apple, GitHub, Microsoft identity
-  platform, TOTP, and recovery codes. Email OTP and SMS OTP are reserved method keys with policy fields
-  but no adapter; their design is in [AUTHENTICATION_PLANNED.md](./design/AUTHENTICATION_PLANNED.md).
+  platform, TOTP, e-mail codes, and recovery codes. SMS OTP is a reserved method key with policy fields
+  but no adapter; the design of what is missing is in [AUTHENTICATION_PLANNED.md](./design/AUTHENTICATION_PLANNED.md).
 
 The first-party Site/client Auth Module is `@phis/ui/auth`. It owns presentation and browser
 orchestration only. It may render login, registration, challenge, enrollment, recovery, and Site Auth
@@ -105,8 +105,9 @@ Authentication uses these relations:
 - `user_site_role_claims`: Site- and provider-scoped authorization claims;
 - `site_auth_config`: one versioned Site JSON document containing policy, enabled method/stage
   combinations, order, presentation, and non-secret provider installation configuration;
-- `user_auth_factors`: Site-scoped passkey, TOTP and recovery-code enrollments with a compact numeric
-  factor type;
+- `user_auth_factors`: Site-scoped passkey, TOTP, recovery-code and e-mail-code enrollments with a compact
+  numeric factor type;
+- `auth_email_codes`: the one live e-mail code of a session and purpose, encrypted;
 - `user_sessions`: Site membership, hashed session secret, authentication time, assurance level,
   workflow state (`auth_state`), the accepted Site policy revision, method keys, preserved `next` path,
   expiry, revocation, and request metadata;
@@ -137,8 +138,9 @@ installation key where applicable. The supported stages are:
 Method and stage are separate. The allowed stages per method key are fixed by `PHI_CORE_AUTH_METHODS`
 (`src/lib/site-auth/contracts.ts`): password and Google/Apple/GitHub/Microsoft login are `primary` or
 `step-up`; a passkey is `primary` (passwordless sign-in), `second-factor` or `step-up`; TOTP is
-`second-factor` or `step-up`; recovery codes are `recovery` only. The reserved keys `email-otp` and
-`sms-otp` carry stage definitions but no adapter.
+`second-factor` or `step-up`; recovery codes are `recovery` only. `email-otp` is implemented at
+`second-factor` ("Email codes"); its other stages and the reserved key `sms-otp` carry stage definitions but no
+adapter. A new Site has `totp`, `passkey` and `email-otp` on at `second-factor`.
 
 The public Auth manifest exposes the Site's `passwordMinLength` and only currently usable method keys, stages, order, presentation metadata,
 and same-origin start actions. It exposes no client secret, secret reference, raw provider-installation id,
@@ -153,7 +155,7 @@ Site policy also owns:
   sign-in lasts (`sessionPolicy.lifetimeDays`, 1 to 90, default 14) and whether recovery codes are issued and
   accepted (`recoveryPolicy.recoveryCodes`, default on). A stored value of the wrong type or out of range is
   an error. There is no passkey policy: user verification is always required;
-- the required factor's audience (staff, customers) and optional grace deadline;
+- the factor rules: per audience (staff, customers) a level and an optional grace deadline ("Factor levels");
 - provider restrictions such as Google hosted domains or GitHub organizations;
 - approved callback origins and relative post-authentication destinations.
 
@@ -344,7 +346,8 @@ or the Site has recovery codes off;
 the codes themselves are never shown again. `POST account/recovery-codes/regenerate` answers `{
 recoveryCodes: string[] }`, ten new codes, and every earlier code, used or not, stops working in the same
 transaction. It takes a complete session of a person with a confirmed second factor (an authenticator app,
-or a passkey of the Site's current host; `409 second_factor_required` otherwise), the proof below ("Adding a
+a passkey of the Site's current host or the e-mail code; `409 second_factor_required` otherwise), the proof
+below ("Adding a
 factor needs proof"), CSRF, and at most five a
 minute per session and per account (`429 too_many_attempts` with `Retry-After`). With recovery codes off no
 codes are issued, a recovery code answers no challenge (`403 recovery_codes_disabled`, regeneration alike)
@@ -375,8 +378,8 @@ against. A passwordless sign-in names no account up front (no `allowCredentials`
 works); the authenticator's user handle has to match the credential's.
 
 A second-factor challenge takes at most ten attempts a minute and thirty an hour per account (`429
-too_many_attempts` with `Retry-After`); authenticator codes and passkeys share that budget, recovery codes
-have one of their own. An account that reaches the hourly limit is told by mail (occasion
+too_many_attempts` with `Retry-After`); authenticator codes, passkeys and e-mail codes share that budget,
+recovery codes have one of their own. An account that reaches the hourly limit is told by mail (occasion
 `second_factor_limit`), at most once an hour.
 
 A passkey verified with user verification is a second factor on its own: a passkey sign-in completes
@@ -391,16 +394,53 @@ passkey they have lost answers with a recovery code (`workflow/verify`, `methodK
 `passkey/login/options` and `passkey/login/verify` are limited per client address (30 and 10 a minute;
 `429 too_many_attempts` with `Retry-After`), never per Site: nobody is known at that door yet.
 
-A person removes their own TOTP or passkey with `DELETE account/factors/:factorId`. An unfinished TOTP
-enrollment always goes. Where the Site requires a second factor of this person, the last usable one stays
-(`409 last_required_factor`); the last passkey of an account that has neither a password the Site accepts
+A person removes their own TOTP, passkey or e-mail code with `DELETE account/factors/:factorId`. An
+unfinished TOTP enrollment always goes. Where the Site requires a second factor of this person, the last
+usable one that meets the level stays (`409 last_required_factor`; an e-mail code the Site has switched off
+is not usable, and none meets `strong-second-factor`); the last passkey of an account that has neither a password the Site accepts
 nor a linked provider the Site offers stays as well (`409 last_sign_in_method`).
+
+### Email codes
+
+The codes an Add-on has visitors confirm an address with (`email-proof:v1`, SERVER_ADDONS.md) are another
+table and no way to sign in.
+
+Method `email-otp` at `second-factor`: a member turns it on once per Site, and a code sent to the account's
+primary address then answers the second step. A code is six digits, lives ten minutes (for a sign-in at most
+until its challenge lapses), takes five tries, counted before the comparison, and works once. It belongs to
+one session and purpose (sign-in, enrolment) and to the address it was sent to: another browser cannot use
+it, and after an address change it is dead. The factor itself follows the new address. A new code replaces
+the old one. `phis.auth_email_codes` holds it encrypted under the runtime key; the outbox row names that row
+and never the code, no subject carries it, and a mail whose code expired, was used or replaced is dropped.
+
+**The code rests** while the account has an authenticator app or a passkey the Site can check: it is neither
+offered nor accepted, on every level. The mailbox can reset the password, so accepting it beside an app would
+make the mailbox alone enough. Losing the app or passkey is answered by a recovery code or a reset, as before.
+
+| Route (`POST`, under `/api/v1/auth`) | Body | Answer |
+|---|---|---|
+| `workflow/email/send` | `{ purpose: "sign-in" \| "enrolment" \| "proof", resend }` | `{ sentTo, expiresAt, resendAfter }` |
+| `workflow/email/enroll` | the proof below | as `send` |
+| `workflow/email/confirm` | `{ code }` | `{ complete: false, recoveryCodes? }` signed in; `{ complete: true, area, next, recoveryCodes? }` for a waiting sign-in |
+
+`resend: false` answers a live code without a second mail; while a mail is still being sent, a request that
+would send another is answered `429` with the wait. `sentTo` is masked (first character and domain).
+`sign-in` is for a challenge that asks for `email-otp`, `enrolment` for a session `enroll` started one for;
+`proof` is not built and answers `409`. A sign-in is answered with `workflow/verify`, `methodKey: "email-otp"`.
+Refusals: `400 invalid_email_code_request`, `400 email_code_refused`, `400 email_code_expired`, `403
+method_disabled`, `409 email_code_not_available`, `429 too_many_attempts`, `503 email_code_not_sent` (the mail
+did not go out; the next request may send at once). Limits: a new mail no sooner than 60 seconds after the
+last, five mails an hour per account and Site (then also the `email_code_limit` notice), ten sends a
+minute per client address, and the second-factor budget for the tries. The first confirmed code turns the
+factor on and brings recovery codes where the account has no unused one. A new enrolment does not count as
+proof for adding another factor. No member token reaches these routes, and issuing a token still takes an
+authenticator app or a passkey.
 
 ### Adding a factor needs proof
 
 A stolen session must not be able to add a way in of its own. `POST account/passkeys/register/options`,
-`POST workflow/totp/enroll` and `POST account/recovery-codes/regenerate` (new codes stand in for the second
-factor) take one proof in the body; the finishing steps need no second one, since a passkey challenge and an
+`POST workflow/totp/enroll`, `POST workflow/email/enroll` and `POST account/recovery-codes/regenerate` (new
+codes stand in for the second factor) take one proof in the body; the finishing steps need no second one, since a passkey challenge and an
 authenticator secret exist only for who gave it:
 
 - `{ "password": "..." }`: the account's own password, not one still to be changed (`MustChangePassword`, as an
@@ -413,8 +453,8 @@ authenticator secret exist only for who gave it:
 An account with neither (it signs in with a provider only) sends no proof; its session must have been signed in
 by a provider within the last ten minutes (`PHI_ENROLLMENT_FRESH_SIGN_IN_SECONDS`, from
 `user_sessions.created_at`). A sign-in that waits to enroll the second factor its Site requires is asked nothing
-while it has never been complete, is at most as old, and the account has no factor to be challenged with; after
-that, and for a finished session a changed policy sent back to enrollment, the proof above applies.
+while it has never been complete, is at most as old, and the account has no factor to be challenged with -- or
+only the e-mail code, and this session has answered it or a recovery code; after that, and for a finished session a changed policy sent back to enrollment, the proof above applies.
 
 | Answer | When |
 |---|---|
@@ -456,15 +496,15 @@ tokens are not ended by it. Core keeps no provider token, so nothing is revoked 
 
 For a person who has lost the device and the codes, the Site Admin (`DELETE
 /api/site/admin/users/second-factor?userId=`, never their own account) or the operator (`phis user
-reset-second-factor`) removes their authenticator apps, passkeys and recovery codes on the Site and ends
+reset-second-factor`) removes their authenticator apps, passkeys, e-mail code and recovery codes on the Site and ends
 their sessions there. They sign in again and enrol anew where the Site requires a second factor.
 
-Email or SMS one-time codes are not implemented; see
+SMS one-time codes are not implemented; see
 [AUTHENTICATION_PLANNED.md](./design/AUTHENTICATION_PLANNED.md).
 
 The server chooses the next step. `GET /api/v1/auth/workflow` returns the session's workflow state
 (`factor-enrollment-required`, `factor-challenge-required`, or `complete`), the second-factor method keys
-the state may use (`methodKeys`: `totp`, `passkey`; empty once complete), whether a recovery code may stand in
+the state may use (`methodKeys`: `totp`, `passkey`, `email-otp`; empty once complete), whether a recovery code may stand in
 (`recoveryCodes`), and the preserved `next` path. The client renders that state; it must not reconstruct the authentication state
 machine from enabled buttons or decide that MFA can be skipped.
 
@@ -486,15 +526,57 @@ whose `auth_state` is not complete. That state authorizes the current Auth workf
 approved recovery/support escape paths, and Core logout only. It never authorizes App, Admin, Builder,
 Editor, Accounting, their APIs, or another protected resource.
 
-The factor policy's `requirement` is `"second-factor"` or `null`. A second factor is a confirmed TOTP or a
-passkey of the Site's current host, among the second-factor methods the Site has enabled. Confirming a factor
-revokes the account's other sessions on the Site that still wait for a second factor. When policy
-requires one and the user has none, Core returns a mandatory enrollment workflow (`methodKeys`: every
-enabled second-factor method) instead of issuing the complete session: a TOTP is activated only after the
-six-digit confirmation, a passkey by its verified registration. A user with an acceptable active factor
-receives the challenge for the methods they have. A session whose recorded methods include `totp`,
-`passkey` or `recovery-code` meets the requirement.
-Only Core may mark enrollment, challenge, achieved assurance, and the Site session complete.
+A second factor is a confirmed TOTP, a passkey of the Site's current host or the e-mail code, among the
+second-factor methods the Site has enabled; app and passkey are the **strong** ones, and the e-mail code counts
+only where the account has neither ("Email codes"). Confirming a factor revokes the account's other sessions on
+the Site that still wait for a second factor.
+
+### Factor levels
+
+The factor policy is `{ rules: [{ audienceFlags, requirement, interim, graceUntil }] }`. The audience is
+`PHI_AUTH_FACTOR_AUDIENCE`: staff (`1`), an account with at least one effective Core role, and customers (`2`),
+an account with none; no bit is in two rules, and an audience without a rule is asked for nothing. A policy of
+another shape is an error.
+
+| Level | `requirement` | Met by |
+|---|---|---|
+| The member decides | no rule (`null` in routes) | -- |
+| Required, an e-mail code is enough | `second-factor` | a session carrying `totp`, `passkey`, `email-otp` or `recovery-code` |
+| Required, app or passkey only | `strong-second-factor` | `totp` or `passkey`, or `recovery-code` where the account has a strong factor |
+
+Without `graceUntil` a requirement binds from each person's next sign-in, and a session that is already
+complete stays so. With one ahead only `interim` binds, and only a sign-in: it is `second-factor` where a
+level 3 rule with a date is saved over a rule in force, else `null`; Core sets it, nobody types it. For the
+same reason a level 2 saved over a rule in force takes no date. Once the
+date has passed -- or where it was set in the past -- every sign-in and every running session needs the factor.
+A session that does not meet an announced requirement is complete for now and is asked again on each request.
+None of this spares a person with a confirmed factor the challenge at sign-in.
+
+**A switched-off factor.** It is not asked while nothing is required, a second step by it counts for no level,
+and it still is not nothing: where a factor is required and the account holds only factors of switched-off
+methods, the sign-in asks one of them (app or passkey first, else the e-mail code), and answering it, or a
+recovery code, leads to setting up a method that is on -- the same path as under level 3 with an e-mail code
+alone. It completes no sign-in, gives no token and no proof. So the password alone never sets up a factor for
+an account that has a confirmed one. (A passkey of a host the Site has left can answer nothing and does not
+count here.) A passkey sign-in is unaffected: it stands for itself.
+
+When a sign-in or session is judged, in this order: a strong factor the account has is challenged unless the
+session carries one or a recovery code; else the e-mail code unless it carries any second factor; else, where
+what binds is not met, the person enrolls one of the enabled methods that meet it (`methodKeys`); else the
+session is complete. Completing a factor asks again: under level 3 a sign-in answered by e-mail code is not
+complete but waits to set up an app or a passkey (`{ complete: false, workflow }`), ends no other session and
+records no sign-in. A TOTP is activated only after the six-digit confirmation, a passkey by its verified
+registration, the e-mail code by a typed code. Only Core may mark enrollment, challenge, achieved assurance,
+and the Site session complete.
+
+`GET account/security` answers `policy.factor` as `{ requirement, graceUntil }` for that person (the announced
+requirement while the date is ahead), `secondFactorMethods` as the methods the Site has on and
+`signInFactorMethods` as those the next sign-in asks. The public manifest names no rule.
+
+The Admin's section is `PATCH admin/factor-policy` with `{ staffRequirement, staffGraceUntil,
+customersRequirement, customersGraceUntil, emailCode, recoveryCodes }`, all six and nothing else; the settings
+read answers the same six. It writes rule, recovery switch and method switches at once, and switches the
+authenticator app on.
 
 Once complete, Core issues or upgrades the Site session and resolves the preserved, validated `next`
 destination inside the server-selected Area. If that destination is not present in the access-filtered
@@ -502,20 +584,13 @@ Site route catalog, navigation falls back to that Area's root.
 
 The same assurance result is mandatory at every protected Area route and API boundary. Client redirects,
 navigation visibility, and UI state are not enforcement. Sessions record the Site Auth policy revision
-under which they were accepted. The factor policy names its audience in `audienceFlags`
-(`PHI_AUTH_FACTOR_AUDIENCE`): staff (`1`), an account with at least one effective Core role, and customers
-(`2`), an account with none; `0` asks nobody. Its `graceUntil` decides when the requirement binds. Without
-one it binds from each person's next sign-in, and a session that is already complete stays so. With one
-ahead, a sign-in without a second factor to challenge still completes and so does a running session, and
-both are asked again on each request until the deadline. Once it has passed -- or where it was set in the past --
-every sign-in and every running session needs the factor. None of this spares a person with a confirmed
-factor the challenge at sign-in. A change of a person's Core roles makes their
-sessions look at the policy again, since it may move them from one audience to the other. An insufficient
-session becomes restricted to the required Auth workflow until policy is satisfied.
+under which they were accepted. A change of a person's Core roles makes their sessions look at the policy
+again, since it may move them from one audience to the other. An insufficient session becomes restricted to the
+required Auth workflow until policy is satisfied.
 
 External-provider MFA may satisfy policy only when Core validates an explicit provider assurance signal,
 such as configured OIDC `amr`/`acr` semantics, against a Site-owned trust mapping. Generic external MFA
-never satisfies a policy that requires a second factor enrolled on the Site (TOTP or passkey).
+never satisfies a policy that requires a second factor enrolled on the Site (TOTP, passkey or e-mail code).
 
 A required-factor policy cannot become effective unless the active Auth UI provider set declares the
 necessary enrollment and challenge presentation capabilities and at least one compliant recovery or
@@ -579,7 +654,8 @@ The `/api/v1/auth/*` operations are:
   (form-post providers only, answered with a `303` to the GET), `POST providers/link/confirm`;
 - `POST passkey/login/options`, `POST passkey/login/verify`;
 - `GET workflow`, `POST workflow/verify`, `POST workflow/totp/enroll`, `POST workflow/totp/confirm`,
-  `POST workflow/passkey/options`, `POST workflow/passkey/verify`;
+  `POST workflow/passkey/options`, `POST workflow/passkey/verify`, `POST workflow/email/send`,
+  `POST workflow/email/enroll`, `POST workflow/email/confirm`;
 - `POST logout`;
 - `GET account/security`, `DELETE account/factors/:factorId`, `DELETE account/identities/:identityId`,
   `DELETE account/sessions/:sessionId`,

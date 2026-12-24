@@ -9,6 +9,7 @@ import {
 import { PHIS_NOTICE_KEY_PATTERN } from "@phis/contracts/notices";
 
 import { readPhiAddonEventBacklog, type PhiAddonEventBacklog } from "@/db/addon-events";
+import { readPhisSiteEmailProofUseWithDb } from "@/db/email-proof-limits.mts";
 import { readLimitedSiteMediaUseWithDb } from "@/db/media-space-quota.mts";
 import { readPhiGivenUpMailCounts } from "@/db/notifications";
 import { PHIS_NOTICE_CORE_PROVIDER_ID, listOpenPhisNoticesOfTopic, type PhisStoredNotice } from "@/db/thread-notices";
@@ -248,6 +249,62 @@ export async function settlePhiNotificationsUndeliverableNotices() {
       message: "The notices of undeliverable mails could not be judged.",
       error: normalizeLogThrowable(error),
       meta: { topic: PHI_NOTIFICATIONS_UNDELIVERABLE_NOTICE },
+    });
+    return { raised: 0, resolved: 0 };
+  }
+}
+
+/* ------------------------------------------------------------------------------------------------ */
+/* email-proofs-limit-near                                                                           */
+/* ------------------------------------------------------------------------------------------------ */
+
+export const PHI_EMAIL_PROOFS_LIMIT_NOTICE = "email-proofs-limit-near";
+/** The percentage of the daily limit that opens the notice; open, it follows the number down to the second. */
+export const PHI_EMAIL_PROOFS_LIMIT_RAISE_PERCENT = 80;
+export const PHI_EMAIL_PROOFS_LIMIT_RESOLVE_PERCENT = 60;
+
+/**
+ * The decisions for `email-proofs-limit-near`, pure: the Sites that sent codes in the last 24 hours. `sent` is
+ * told rounded down to a tenth of the limit, so an open notice is rewritten a few times at most. No notice for a
+ * limit of 0; an open one of a Site that sent nothing or takes nothing is resolved.
+ */
+export function judgePhiEmailProofsLimit(input: {
+  sites: readonly { siteId: number; sent: number; limit: number }[];
+  open: Iterable<PhisStoredNotice>;
+}): PhiCoreNoticeCellDecision[] {
+  const open = new Set([...input.open].map((notice) => notice.siteId));
+  const decisions: PhiCoreNoticeCellDecision[] = [];
+  const judged = new Set<number>();
+  for (const { siteId, sent, limit } of input.sites) {
+    judged.add(siteId);
+    const percent = open.has(siteId) ? PHI_EMAIL_PROOFS_LIMIT_RESOLVE_PERCENT : PHI_EMAIL_PROOFS_LIMIT_RAISE_PERCENT;
+    if (limit > 0 && sent * 100 >= limit * percent) {
+      const step = Math.max(1, Math.floor(limit / 10));
+      decisions.push({ siteId, key: null, raise: { sent: String(Math.floor(sent / step) * step), limit: String(limit) } });
+    } else if (open.has(siteId)) {
+      decisions.push({ siteId, key: null, resolve: {} });
+    }
+  }
+  for (const siteId of open) {
+    if (!judged.has(siteId)) decisions.push({ siteId, key: null, resolve: {} });
+  }
+  return decisions;
+}
+
+/** After `notifications.deliver`: raises or resolves `email-proofs-limit-near` where that changed. Never throws. */
+export async function settlePhiEmailProofsLimitNotices() {
+  try {
+    const [sites, open] = await Promise.all([
+      readPhisSiteEmailProofUseWithDb(getPool()), readOpenPhiCoreNoticeCells(PHI_EMAIL_PROOFS_LIMIT_NOTICE),
+    ]);
+    return await applyPhiCoreNoticeDecisions(
+      PHI_EMAIL_PROOFS_LIMIT_NOTICE, open, judgePhiEmailProofsLimit({ sites, open: open.values() }),
+    );
+  } catch (error) {
+    logRuntimeEvent("error", "notice.core_failed", {
+      message: "The notices of Sites close to their limit of confirmation codes could not be judged.",
+      error: normalizeLogThrowable(error),
+      meta: { topic: PHI_EMAIL_PROOFS_LIMIT_NOTICE },
     });
     return { raised: 0, resolved: 0 };
   }

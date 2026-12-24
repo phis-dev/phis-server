@@ -6,6 +6,7 @@ import { getPool, withTransaction } from "@/lib/db";
 import {
   isPhiAuthStage,
   PHI_AUTH_PASSWORD_MIN_LENGTH_RANGE,
+  type PhiAuthFactorPolicy,
   type PhiAuthStage,
 } from "@/lib/site-auth/contracts";
 import {
@@ -55,6 +56,47 @@ export async function upsertSiteAuthPolicy(
   void _revision;
   const config = await updateSiteAuthConfiguration(siteId, (current) => ({ ...current, policy }));
   return { siteId, revision: config.revision, ...config.policy };
+}
+
+/**
+ * The factor section in one write: the rule, the recovery switch and the second-factor switches change
+ * together, so no sign-in between two writes sees half of it. `rules` is asked under the row lock, with the
+ * policy in force, which the new one is derived from.
+ */
+export async function saveSiteAuthFactorSection(siteId: number, input: {
+  factorPolicy: (current: PhiAuthFactorPolicy) => PhiAuthFactorPolicy;
+  recoveryCodes: boolean;
+  emailCode: boolean;
+}) {
+  await updateSiteAuthConfiguration(siteId, (current) => {
+    const switched = (
+      config: SiteAuthConfiguration,
+      methodKey: "totp" | "email-otp",
+      enabled: boolean,
+      sortOrder: number,
+      label: string,
+    ) => {
+      const stored = config.methods.find((method) => method.methodKey === methodKey && method.stage === "second-factor");
+      return withSiteAuthMethod(config, {
+        methodKey,
+        stage: "second-factor",
+        providerInstallationKey: null,
+        enabled,
+        sortOrder: stored?.sortOrder ?? sortOrder,
+        presentation: stored?.presentation ?? { label },
+      });
+    };
+    const next: SiteAuthConfiguration = {
+      ...current,
+      policy: {
+        ...current.policy,
+        factorPolicy: input.factorPolicy(current.policy.factorPolicy),
+        recoveryPolicy: { recoveryCodes: input.recoveryCodes },
+      },
+    };
+    // The authenticator app is on for every Site; only the e-mail code has a switch.
+    return switched(switched(next, "totp", true, 10, "Authenticator app"), "email-otp", input.emailCode, 30, "Email code");
+  });
 }
 
 export async function listSiteAuthMethods(siteId: number, stage?: PhiAuthStage) {

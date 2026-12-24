@@ -1,30 +1,86 @@
 import { NextRequest, NextResponse } from "next/server";
 
+import { saveSiteAuthFactorSection } from "@/db/site-auth";
+import { buildAuthAdminSectionSettings, requireAuthAdminSectionWrite } from "@/lib/site-auth/admin-sections";
 import {
-  listSiteAuthMethods,
-  parseSiteAuthFactorPolicy,
-  upsertSiteAuthMethod,
-} from "@/db/site-auth";
-import {
-  buildAuthAdminSectionSettings,
-  requireAuthAdminSectionWrite,
-  updateSiteAuthPolicySections,
-} from "@/lib/site-auth/admin-sections";
-import { PHI_AUTH_FACTOR_AUDIENCE, type PhiAuthFactorAudienceKey } from "@/lib/site-auth/contracts";
+  isPhiAuthFactorRequirement,
+  PHI_AUTH_FACTOR_AUDIENCE,
+  readPhiFactorDemand,
+  type PhiAuthFactorPolicy,
+  type PhiAuthFactorRequirement,
+} from "@/lib/site-auth/contracts";
 import { logRuntimeEvent } from "@/lib/log";
 
 export const dynamic = "force-dynamic";
 
+const FIELDS = [
+  "staffRequirement",
+  "staffGraceUntil",
+  "customersRequirement",
+  "customersGraceUntil",
+  "emailCode",
+  "recoveryCodes",
+] as const;
+
+/** Staff first, as the rules are stored; any role flag other than 0 reads as staff. */
+const AUDIENCES = [
+  { key: "staff", flags: PHI_AUTH_FACTOR_AUDIENCE.staff, coreRoleFlags: 1 },
+  { key: "customers", flags: PHI_AUTH_FACTOR_AUDIENCE.customers, coreRoleFlags: 0 },
+] as const;
+
+type AudienceRule = { requirement: PhiAuthFactorRequirement | null; graceUntil: string | null };
+
+function readAudienceRule(body: Record<string, unknown>, key: "staff" | "customers"): AudienceRule | string {
+  const requirement = body[`${key}Requirement`];
+  const graceUntil = body[`${key}GraceUntil`];
+  if (requirement !== null && !isPhiAuthFactorRequirement(requirement)) {
+    return `${key}Requirement must be null, "second-factor" or "strong-second-factor".`;
+  }
+  if (graceUntil !== null && (typeof graceUntil !== "string" || !Number.isFinite(new Date(graceUntil).getTime()))) {
+    return `${key}GraceUntil must be an instant or null.`;
+  }
+  if (requirement === null && graceUntil !== null) {
+    return `${key}GraceUntil needs a requirement.`;
+  }
+  return { requirement, graceUntil };
+}
+
 /**
- * Flat section endpoint for the second-factor policy: `{ required, audience, graceUntil, recoveryCodes }`.
- * `recoveryCodes` says whether recovery codes are issued and accepted. `audience`
- * names whom it asks, `"staff"` (an account with a Core role) and `"customers"` (one without); a
- * requirement needs at least one. Without `graceUntil` it binds from each person's next sign-in; with
- * one, a sign-in without the second factor stays possible until then, and from then on every sign-in and
- * every running session needs it -- a deadline already passed asks it at once. A required second factor
- * is met by an authenticator app or a passkey. Requiring it switches the authenticator app on as a second
- * factor, so every person can enroll one whatever device they have; passkeys follow their own section
- * (`admin/passkey-method`). Answers `{ factorPolicy }`.
+ * The rules as stored. Saving never weakens what is in force without saying so: a level 3 rule with a date
+ * ahead keeps level 2 until that date where a rule was in force, and a level 2 saved over a rule in force
+ * takes no date, which would suspend it until then. `interim` is nobody's input.
+ */
+function buildFactorPolicy(current: PhiAuthFactorPolicy, wanted: readonly AudienceRule[]): PhiAuthFactorPolicy {
+  return {
+    rules: AUDIENCES.flatMap((audience, index) => {
+      const { requirement, graceUntil } = wanted[index]!;
+      if (requirement === null) return [];
+      const before = readPhiFactorDemand(current, audience.coreRoleFlags);
+      const inForce = before.running ? before.interim : before.requirement;
+      const ahead = graceUntil !== null && new Date(graceUntil).getTime() > Date.now();
+      const interim = requirement === "strong-second-factor" && ahead && inForce !== null
+        ? "second-factor" as const
+        : null;
+      return [{
+        audienceFlags: audience.flags,
+        requirement,
+        interim,
+        graceUntil: requirement === "second-factor" && ahead && inForce !== null ? null : graceUntil,
+      }];
+    }),
+  };
+}
+
+/**
+ * Flat section endpoint for the second-factor policy: `{ staffRequirement, staffGraceUntil,
+ * customersRequirement, customersGraceUntil, emailCode, recoveryCodes }`, all six, nothing else. A
+ * requirement is `null` (the member decides), `"second-factor"` (app, passkey or e-mail code) or
+ * `"strong-second-factor"` (app or passkey); staff is an account with a Core role, a customer one without.
+ * Without a date a requirement binds from each person's next sign-in; with one, from then on every sign-in
+ * and every running session needs it -- a date already passed asks it at once. `emailCode` switches the
+ * e-mail code on the Site, `recoveryCodes` says whether recovery codes are issued and accepted; the
+ * authenticator app is switched on by every save, passkeys follow their own section
+ * (`admin/passkey-method`). Answers `{ factorPolicy }`, the same six fields.
  */
 export async function PATCH(request: NextRequest) {
   const guarded = await requireAuthAdminSectionWrite(request, "Invalid factor policy payload.");
@@ -32,51 +88,23 @@ export async function PATCH(request: NextRequest) {
     return guarded.response;
   }
   const { context, body } = guarded;
-  if (typeof body.required !== "boolean") {
-    return NextResponse.json({ error: "required must be a boolean." }, { status: 400 });
+  const refused = (error: string) => NextResponse.json({ error }, { status: 400 });
+  const unknown = Object.keys(body).filter((key) => !(FIELDS as readonly string[]).includes(key));
+  if (unknown.length > 0) {
+    return refused(`Unknown field: ${unknown[0]}.`);
   }
-  if (!Array.isArray(body.audience) || body.audience.some((key) => !Object.hasOwn(PHI_AUTH_FACTOR_AUDIENCE, key))) {
-    return NextResponse.json({ error: "audience must be a list of \"staff\" and \"customers\"." }, { status: 400 });
-  }
-  const audienceFlags = (body.audience as PhiAuthFactorAudienceKey[])
-    .reduce((flags, key) => flags | PHI_AUTH_FACTOR_AUDIENCE[key], 0);
-  if (body.required && audienceFlags === 0) {
-    return NextResponse.json({ error: "A required second factor needs an audience." }, { status: 400 });
-  }
-  if (typeof body.recoveryCodes !== "boolean") {
-    return NextResponse.json({ error: "recoveryCodes must be a boolean." }, { status: 400 });
-  }
-  if (body.graceUntil !== null && typeof body.graceUntil !== "string") {
-    return NextResponse.json({ error: "graceUntil must be an instant or null." }, { status: 400 });
-  }
+  const staff = readAudienceRule(body, "staff");
+  if (typeof staff === "string") return refused(staff);
+  const customers = readAudienceRule(body, "customers");
+  if (typeof customers === "string") return refused(customers);
+  const { emailCode, recoveryCodes } = body;
+  if (typeof emailCode !== "boolean") return refused("emailCode must be a boolean.");
+  if (typeof recoveryCodes !== "boolean") return refused("recoveryCodes must be a boolean.");
 
-  let factorPolicy;
-  try {
-    factorPolicy = parseSiteAuthFactorPolicy({
-      requirement: body.required ? "second-factor" : null,
-      graceUntil: body.graceUntil,
-      audienceFlags,
-    });
-  } catch (caught) {
-    const message = caught instanceof Error ? caught.message : "Invalid factor policy.";
-    return NextResponse.json({ error: message }, { status: 400 });
-  }
-
-  const currentTotp = (await listSiteAuthMethods(context.siteId)).find(
-    (method) => method.methodKey === "totp" && method.stage === "second-factor",
-  );
-  await upsertSiteAuthMethod({
-    siteId: context.siteId,
-    methodKey: "totp",
-    stage: "second-factor",
-    providerInstallationKey: null,
-    enabled: body.required || currentTotp?.enabled === true,
-    sortOrder: currentTotp?.sortOrder ?? 10,
-    presentation: currentTotp?.presentation ?? { label: "Authenticator app" },
-  });
-  await updateSiteAuthPolicySections(context.siteId, {
-    factorPolicy,
-    recoveryPolicy: { recoveryCodes: body.recoveryCodes },
+  await saveSiteAuthFactorSection(context.siteId, {
+    factorPolicy: (current) => buildFactorPolicy(current, [staff, customers]),
+    recoveryCodes,
+    emailCode,
   });
   logRuntimeEvent("info", "auth.admin.factor-policy.updated", {
     siteKey: context.siteKey,

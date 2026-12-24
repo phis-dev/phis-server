@@ -105,7 +105,7 @@ export const PHIS_COMMAND_FLAGS: Record<string, FlagSpec> = {
     key: S, name: S, hostname: S, "public-base-url": S, "source-locale": S, "default-locale": S,
     "available-locales": S, "support-email": S, email: S, "time-zone": S, "media-quota-bytes": S,
   },
-  "site set": { key: S, name: S, hostname: S, "public-base-url": S, "support-email": S, email: S, "time-zone": S, "default-locale": S, "users-access-log-days": S, "billing-quota-bytes": S, "billing-quota-objects": S, "billing-retention-years": S, "media-quota-bytes": S },
+  "site set": { key: S, name: S, hostname: S, "public-base-url": S, "support-email": S, email: S, "time-zone": S, "default-locale": S, "users-access-log-days": S, "billing-quota-bytes": S, "billing-quota-objects": S, "billing-retention-years": S, "media-quota-bytes": S, "email-proofs-per-day": S },
   "site enable": { key: S },
   "site disable": { key: S },
   "site del": { key: S, force: B },

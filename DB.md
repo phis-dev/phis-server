@@ -40,7 +40,8 @@ initialization vector 12 and its tag 16, a notification link salt 16; each colum
 `octet_length` CHECK, and the code passes `Buffer` values to and from the driver. This covers
 `user_sessions.session_secret_hash`, `auth_transactions` (`state_hash`, `nonce_hash`, `payload_*`),
 `user_password_reset_tokens.token_hash`, `registration_intents` (`verification_token_hash`, `password_*`),
-`user_auth_factors.secret_*`, `notification_link_salts.link_salt` and `server_secrets`
+`user_auth_factors.secret_*`, `auth_email_codes.payload_*`, `email_proofs` (`code_*` and the three digests),
+`notification_link_salts.link_salt` and `server_secrets`
 (`ciphertext`, `iv`, `auth_tag`). Cryptography is unchanged: a value stored before the conversion means
 exactly the bytes `decode(hex, 'hex')` gives. Added 2026-11-17 in place, with no schema version raised; an
 existing database converts each column with
@@ -969,8 +970,8 @@ Contract:
 - Policy contains registration, linking, password, passkey, factor, recovery, session, and callback-origin
   settings.
 - Methods contain the enabled method/stage combinations, order, installation key, and public
-  presentation metadata. The column default enables `password/primary`, `passkey/primary` and
-  `passkey/second-factor`.
+  presentation metadata. The column default enables `password/primary`, `passkey/primary` and, at
+  `second-factor`, `totp`, `passkey` and `email-otp`; its factor policy is `{ "rules": [] }`.
 - Providers contain installation key, provider key, issuer, client id, opaque secret reference,
   non-secret adapter configuration, and enabled state.
 - Provider secret values never enter the JSON. The deployment secret store is authoritative.
@@ -982,7 +983,7 @@ Contract:
 - `id UUID PRIMARY KEY`
 - `user_id INT NOT NULL`
 - `site_id SMALLINT NOT NULL`
-- `factor_type SMALLINT NOT NULL` (CHECK `IN (1, 2, 3)`)
+- `factor_type SMALLINT NOT NULL` (CHECK `IN (1, 2, 3, 4)`)
 - `factor_key BYTEA NULL`
 - `factor_data JSONB NOT NULL DEFAULT '{}'::jsonb`
 - `secret_ciphertext BYTEA NULL` -- the AES-256-GCM ciphertext of the TOTP seed (`transaction-crypto.ts`)
@@ -996,10 +997,12 @@ Contract:
 - `consumed_at TIMESTAMPTZ NULL`
 - `FOREIGN KEY (user_id, site_id) REFERENCES phis.user_site_memberships(user_id, site_id) ON DELETE CASCADE`
 - `UNIQUE (user_id, site_id, factor_type, factor_key)`; partial unique index on `factor_key` where `factor_type = 1`;
-  partial unique index on `(user_id, site_id, factor_data->'position')` where `factor_type = 3`
+  partial unique index on `(user_id, site_id, factor_data->'position')` where `factor_type = 3`; partial
+  unique index on `(user_id, site_id)` where `factor_type = 4`
 
 Contract:
-- Factor types are closed and numeric: `1 = passkey`, `2 = TOTP`, `3 = recovery code`.
+- Factor types are closed and numeric: `1 = passkey`, `2 = TOTP`, `3 = recovery code`, `4 = e-mail code`
+  (a confirmed switch: no key, no secret, never consumed).
 - A CHECK enforces the storage shape per type: TOTP rows carry the encrypted secret triple, no
   `factor_key`, and are never consumed; passkey and recovery-code rows carry `factor_key` and no secret.
 - `factor_key` is raw binary WebAuthn credential-id material for passkeys and the raw hash for recovery
@@ -1018,6 +1021,20 @@ Contract:
   database receives the CHECK and the index by hand, after its codes stored before then were given their
   positions in one statement (numbered by id per person and Site). The development database
   `phi_server_dev` received it so.
+
+### `phis.auth_email_codes`
+
+- `id UUID PRIMARY KEY` -- what the outbox row of its mail names; a new code has a new id
+- `session_id UUID NOT NULL REFERENCES phis.user_sessions(id) ON DELETE CASCADE`
+- `purpose SMALLINT NOT NULL` (CHECK `IN (1, 2, 3)`: 1 sign-in, 2 enrolment, 3 proof)
+- `payload_ciphertext BYTEA NOT NULL`, `payload_iv BYTEA NOT NULL`, `payload_auth_tag BYTEA NOT NULL` --
+  `{ code, address }`, AES-256-GCM (`transaction-crypto.ts`)
+- `attempts SMALLINT NOT NULL DEFAULT 0` (CHECK `BETWEEN 0 AND 5`), counted before a comparison
+- `created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()`, `sent_at TIMESTAMPTZ NULL`, `expires_at TIMESTAMPTZ NOT NULL`
+- `UNIQUE (session_id, purpose)`; index on `expires_at`
+
+Contract (AUTHENTICATION.md, "Email codes"): one live code per session and purpose, deleted in the statement
+that accepts it; expired rows go with the hourly job `auth.prune`.
 
 ### `phis.auth_transactions`
 
@@ -3963,6 +3980,34 @@ Contract:
 `visitor_key`, shared by every instance, never derived from a persistent secret, deleted by `access-records.prune` after the next day, so a key
 cannot be linked across days.
 
+### `phis.email_proofs`
+
+One row per confirmation code `email-proof:v1` mailed (SERVER_ADDONS.md): the state of the code and its proof,
+and the ledger its limits count. No account and no address in clear; the proof is derived from `id` and never
+stored.
+
+- `id UUID PRIMARY KEY`, `site_id SMALLINT NOT NULL REFERENCES phis.sites(id) ON DELETE CASCADE`
+- `addon_id VARCHAR(255) NOT NULL`, `purpose VARCHAR(64) NOT NULL`
+- `slot_digest BYTEA NOT NULL` (Site, Add-on, purpose, subject and address), `address_digest BYTEA NOT NULL`,
+  `client_digest BYTEA NULL` (the visitor, or one value for all of the Site that cannot be told): HMAC-SHA256, 32 bytes, under a key derived
+  from `auth.transactionEncryptionKey`
+- `code_ciphertext BYTEA NOT NULL`, `code_iv BYTEA NOT NULL`, `code_auth_tag BYTEA NOT NULL` -- AES-256-GCM
+- `attempts SMALLINT NOT NULL DEFAULT 0` (0 to 5)
+- `flags SMALLINT NOT NULL DEFAULT 0` -- bit 0: the mail did not go out; such a row counts against the visitor
+  and among the Site's failed mails only
+- `created_at`, `code_expires_at`, `superseded_at` (a newer code of the slot took its place), `confirmed_at`,
+  `proof_expires_at` (both set or neither)
+- partial unique index `(slot_digest) WHERE superseded_at IS NULL`; indexes `(slot_digest)` and
+  `(site_id, created_at)`
+- The hourly Core job `auth.prune` deletes rows older than 24 hours.
+
+### `phis.site_email_proof_limits`
+
+- `site_id SMALLINT PRIMARY KEY REFERENCES phis.sites(id) ON DELETE CASCADE`
+- `mails_per_day INT NOT NULL` (0 to 100000), `updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()`
+- The operator's (`phis site set --email-proofs-per-day`); a Site without a row sends at most 500 such mails in
+  24 hours.
+
 ### `phis.notification_outbox`
 
 - `id BIGSERIAL PRIMARY KEY`
@@ -3988,7 +4033,7 @@ cannot be linked across days.
 - partial index `(site_id, next_attempt_at, id) WHERE sent_at IS NULL AND (flags & 2) = 0`
 - partial unique index `(site_id, dedupe_key) WHERE dedupe_key IS NOT NULL`
 - partial index `notification_outbox_sent_idx` on `(sent_at) WHERE sent_at IS NOT NULL`, for the retention delete
-- Retention: the Core job `queues.prune` (daily; by hand `phis maintain`, `queue-retention`) deletes rows with `sent_at IS NOT NULL AND sent_at < NOW() - 90 days`, and rows given up after their attempts (`sent_at IS NULL AND (flags & 2) = 0 AND attempts >= 8`) whose `next_attempt_at` -- set by their last claim, half an hour after it at most -- is older than 90 days, in batches of 1000 (at most 50 per run). Other unsent rows stay however old, including rows dropped without sending (`flags & 2`). A `dedupe_key` is therefore only recognised for 90 days after the send or the last attempt.
+- Retention: the Core job `queues.prune` (daily; by hand `phis maintain`, `queue-retention`) deletes rows with `sent_at IS NOT NULL AND sent_at < NOW() - 90 days`, and rows given up after their attempts (`sent_at IS NULL AND (flags & 2) = 0 AND attempts >= 8`) whose `next_attempt_at` -- set by their last claim, half an hour after it at most -- is older than 90 days, and rows dropped without sending (`flags & 2`) whose `next_attempt_at` is older than 90 days, in batches of 1000 (at most 50 per run). Unsent rows still owed stay however old. A `dedupe_key` is therefore only recognised for 90 days after the send or the last attempt.
 
 Contract:
 - Every message Core sends is written here first, and nothing sends without a row. There is one path:
@@ -4001,16 +4046,19 @@ Contract:
   copy. `recipient_address` is only for messages to a person without an account: a registration that
   precedes one, or an Add-on's contact recipient -- a guest who gave the Add-on their address for this
   very message (`notifications:v1`, SERVER_ADDONS.md section 13). Carrying both recipient forms at once
-  is refused by CHECK, and the address is cleared with `params` once the row is settled.
+  is refused by CHECK.
+- **The recipient's address is kept for 90 days**, so that it can be checked afterwards what was sent to whom;
+  only `params` is cleared when a mail is settled (sent, dropped or given up).
 - `flags & 1` means the message was **sent** rather than asked for: the sender had to hold consent for the
   row to be written at all, and the rendered mail owes an unsubscribe footer. No row carries it today:
   Core keeps no consent for circulars (owner, 2026-11-24), so `notifyPhiPerson` refuses the class until a
   sending Add-on can name the recipients it holds consent for ([design/NOTIFICATIONS.md](./design/NOTIFICATIONS.md) section 9). A message the person's own action
   asked for carries no such footer, because offering to withdraw what cannot be withdrawn is the
   misrepresentation `design/CONSENT.md` documents for banners.
-- `flags & 2` means the row was **settled without being sent**: by the time it was due, its recipient had
-  left its occasion (`phis.notification_opt_outs`). That is the expected outcome of somebody unsubscribing
-  between the enqueue and the drain, not a delivery failure, and conflating the two would make an operator chase a broken address
+- `flags & 2` means the row was **settled without being sent**: by the time it was due, nobody wanted it --
+  its recipient had left its occasion (`phis.notification_opt_outs`) or the account, its code was used up,
+  replaced or never went out, or its sender no longer declares it (`last_error` says which). Such an end is
+  expected, not a delivery failure, and conflating the two would make an operator chase a broken address
   that never existed. A dropped row is never claimed again, which is why the flag is in the index
   predicate as well as in the claim.
 - `locale` is the language the message is written in, and it outranks the profile. An address has no

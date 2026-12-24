@@ -486,8 +486,9 @@ export async function prunePhisSiteAddresses(
  * and a mail given up after its attempts ran out: unsent, not dropped, at `PHI_NOTIFICATION_MAX_ATTEMPTS`,
  * counted from `next_attempt_at`, which its last claim set (within half an hour of the last attempt) and
  * nothing moves after. `notifications-undeliverable` counts those of the last day, far inside the window. A
- * mail dropped because consent was withdrawn (`flags & 2`) and an event that keeps failing are not in that
- * list and are left for an operator to look at.
+ * mail dropped unsent (`flags & 2`) is settled too and counted the same way, so no outbox row holds its
+ * recipient's address longer than the window. An event that keeps failing is not in that list and is left for
+ * an operator to look at.
  *
  * What an old row still does is remember a key: a `dedupeKey` of the same Site, or a Provider's delivery
  * id, is only recognised while its row exists. A sender retries for days, and a job repeats within
@@ -495,6 +496,7 @@ export async function prunePhisSiteAddresses(
  */
 const PHI_NOTIFICATION_SENT_RETENTION_DAYS = 90;
 const PHI_NOTIFICATION_GIVEN_UP_RETENTION_DAYS = 90;
+const PHI_NOTIFICATION_DROPPED_RETENTION_DAYS = 90;
 const PHI_PAYMENT_RECEIPT_RETENTION_DAYS = 90;
 const PHI_ADDON_EVENT_DELIVERED_RETENTION_DAYS = 30;
 
@@ -528,6 +530,17 @@ const PHI_RETENTION_TARGETS: readonly PhiRetentionTarget[] = [
     days: PHI_NOTIFICATION_GIVEN_UP_RETENTION_DAYS,
     key: "id",
     expired: `sent_at IS NULL AND (flags & ${PHI_NOTIFICATION_FLAG_DROPPED}) = 0 AND attempts >= ${PHI_NOTIFICATION_MAX_ATTEMPTS} `
+      + "AND next_attempt_at < NOW() - make_interval(days => $1::int)",
+    order: "next_attempt_at",
+  },
+  {
+    // Dropped unsent: it holds its recipient like any other mail, so it leaves after the same time. A row is
+    // dropped by the attempt that claimed it, and that claim set `next_attempt_at` half an hour ahead at most.
+    table: "notification_outbox",
+    label: "notification_outbox dropped",
+    days: PHI_NOTIFICATION_DROPPED_RETENTION_DAYS,
+    key: "id",
+    expired: `sent_at IS NULL AND (flags & ${PHI_NOTIFICATION_FLAG_DROPPED}) <> 0 `
       + "AND next_attempt_at < NOW() - make_interval(days => $1::int)",
     order: "next_attempt_at",
   },

@@ -41,6 +41,8 @@ usually not looked in every one of these places:
 Search by what the thing does, not by your word for it: a cover, an icon, a logo and a screenshot are all
 Media Assets. Some that are easy to miss:
 
+- Having a visitor confirm an e-mail address -- a guest's order, a form without an account:
+  `email-proof:v1`, never a code of your own through `notifications:v1`. Core mails it, judges it and limits it.
 - An Asset of the Media library by id, with whether a visitor is served it, its address and what a media
   tile draws (name, title, thumbnail, preview): `media:v1`.
 - Deleting a Media library Asset the Add-on no longer uses: `media-release:v1`.

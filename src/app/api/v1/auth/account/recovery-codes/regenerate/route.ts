@@ -20,7 +20,8 @@ export const dynamic = "force-dynamic";
  * `{ password }` or `{ factor }`. Answers
  * `{ recoveryCodes: string[] }` in position order (the first is code 1), shown once and never again;
  * every earlier code, used or not, stops working in the same transaction. Only for a complete session of a
- * person with a confirmed second factor (an authenticator app, or a passkey of the Site's host):
+ * person with a confirmed second factor (an authenticator app, a passkey of the Site's host or the e-mail
+ * code):
  * `409` with `code` `second_factor_required` otherwise, `403` `recovery_codes_disabled` where the Site has them off. `429 too_many_attempts` (with `Retry-After`) past
  * five a minute per session and per account.
  */
@@ -42,7 +43,7 @@ export async function POST(request: NextRequest) {
   const recoveryCodes = await regenerateRecoveryCodes({ userId: session.userId, siteId: session.siteId });
   if (!recoveryCodes) {
     return NextResponse.json(
-      { code: "second_factor_required", error: "Recovery codes need an authenticator app or a passkey first." },
+      { code: "second_factor_required", error: "Recovery codes need a second factor first." },
       { status: 409 },
     );
   }

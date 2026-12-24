@@ -112,6 +112,23 @@ export const PHI_CORE_NOTICE_TOPICS: readonly PhiCoreNoticeTopicDescriptor[] = [
     parameters: [{ name: "percent", type: "text" }, { name: "limit", type: "text" }],
   },
   /*
+   * The confirmation codes of `email-proof:v1` in the last 24 hours reach the Site's daily limit: raised at 80 %
+   * of it, resolved below 60 %. Once it is reached visitors get no code. No notice for a limit of 0.
+   */
+  {
+    name: "email-proofs-limit-near",
+    severity: "warning",
+    audience: "admins",
+    subject: { text: "Many email confirmation codes were sent" },
+    lines: [
+      { text: "%1 of at most %2 confirmation codes were sent to visitors in the last 24 hours.", parameters: ["sent", "limit"] },
+      { text: "Once the limit is reached, visitors get no code, and for example cannot order without an account. If this is not your usual traffic, somebody may be abusing a form; the server log names the Add-on (email_proof.sent)." },
+      { text: "The operator can change the limit (phis site set --email-proofs-per-day)." },
+    ],
+    resolved: [{ text: "The number of confirmation codes is well below the limit again." }],
+    parameters: [{ name: "sent", type: "text" }, { name: "limit", type: "text" }],
+  },
+  /*
    * Subscriptions whose open period Core could not even try to charge on two days (PAYMENTS.md, dunning): the
    * profile is disabled or its grant withdrawn, or the Provider or the tax engine does not answer. One notice
    * per Site with their number; resolved once none is left. To the Managers of `core:accounting`.

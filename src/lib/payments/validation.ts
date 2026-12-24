@@ -140,7 +140,8 @@ export function validatePhisPaymentProfileDraft(
     for (const action of ["capture", "cancel", "refund", ...OPTIONAL_MERCHANT_ACTIONS.filter(optional => grant.merchantActions[optional] !== undefined)] as const) {
       const policy = grant.merchantActions[action];
       if (!policy || Object.keys(policy).some(k => !["requires", "jobs", "events"].includes(k))) return fail();
-      // `requires`: conditions on the consumer's own ladder, any one admits a person; empty admits nobody.
+      // `requires`: conditions on the consumer's own ladder, any one admits a person; empty admits the Admin and
+      // the operator alone (`authorizesPhisMerchantAction`).
       const ladders = phisAddonKnownLadders(manifest);
       if (!Array.isArray(policy.requires) || policy.requires.length > 100
         || (policy.requires.length > 0 && !readPhisLevelRequirement(policy.requires, ladders, "requires").requirement)) return fail();

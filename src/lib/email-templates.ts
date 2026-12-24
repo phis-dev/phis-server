@@ -1,6 +1,7 @@
 import "server-only";
 
 import { sendEmail } from "@/lib/email";
+import { phiMailLineReadsAsLink } from "@/lib/email-proofs/mail-line";
 import { PHI_CANONICAL_SOURCE_LOCALE, normalizeLocale } from "@/lib/locale";
 import { translateWithCache } from "@/lib/translations";
 
@@ -10,10 +11,14 @@ export type SupportedEmailTemplate =
   | "registration_account_exists"
   | "password_reset"
   | "second_factor_limit"
+  | "email_code_limit"
   | "team_invitation"
   | "group_invitation"
   | "team_join_requested"
-  | "identity_unlinked";
+  | "identity_unlinked"
+  | "sign_in_code"
+  | "confirmation_code"
+  | "address_proof_code";
 
 type TemplateContext = {
   recipientName: string;
@@ -46,6 +51,8 @@ const TEMPLATE_DEFAULTS: Record<
     /** Said after the first two lines only where staff of the Site did it for the recipient. */
     administratorLine?: TemplateText;
     ctaLabel?: string;
+    /** The line the code of an e-mail code mail stands after: drawn large, never sent to translation. */
+    codeAfterLine?: number;
   }
 > = {
   registration_verify: {
@@ -96,6 +103,15 @@ const TEMPLATE_DEFAULTS: Record<
       { text: "If this was not you, somebody else can pass the first sign-in step of your account. Change your password now." },
     ],
   },
+  email_code_limit: {
+    subject: { text: "Too many email codes requested at %1", params: ["siteName"] },
+    lines: [
+      { text: "Hello %1,", params: ["recipientName"] },
+      { text: "More email codes were requested for your account at %1 than are sent in an hour, so no further code is sent for up to an hour.",
+        params: ["siteName"] },
+      { text: "If you asked for them yourself, you need not do anything." },
+    ],
+  },
   // To an address a Team's Manager invited (AUTHORIZATION.md, "Team invitations"); the same words whether or
   // not the address has an account, so the mail tells nobody but its reader which it is.
   team_invitation: {
@@ -139,6 +155,39 @@ const TEMPLATE_DEFAULTS: Record<
       { text: "If you did not expect this, change your password and check the sign-in methods of your account." },
     ],
     administratorLine: { text: "An administrator of %1 did this.", params: ["siteName"] },
+  },
+  // The e-mail codes (AUTHENTICATION.md, "Email codes"). No code in a subject: subjects show on locked screens.
+  sign_in_code: {
+    subject: { text: "Your sign-in code for %1", params: ["siteName"] },
+    lines: [
+      { text: "Hello %1,", params: ["recipientName"] },
+      { text: "Enter this code to finish signing in at %1:", params: ["siteName"] },
+      { text: "It is valid for 10 minutes at most, and only for the sign-in that asked for it. Never pass it on." },
+      { text: "If you did not just sign in, somebody else can pass the first sign-in step of your account. Change your password now." },
+    ],
+    codeAfterLine: 1,
+  },
+  confirmation_code: {
+    subject: { text: "Your confirmation code for %1", params: ["siteName"] },
+    lines: [
+      { text: "Hello %1,", params: ["recipientName"] },
+      { text: "Enter this code to confirm a change to how you sign in at %1:", params: ["siteName"] },
+      { text: "It is valid for 10 minutes at most. Never pass it on." },
+      { text: "If this was not you, somebody else is signed in to your account. Change your password now." },
+    ],
+    codeAfterLine: 1,
+  },
+  // A visitor's confirmation code for an Add-on (`email-proof:v1`). No link, which a mail scanner would open,
+  // no name and no word of an account: the mail is the same whether the address has one or not.
+  address_proof_code: {
+    subject: { text: "Confirm your email address for %1", params: ["siteName"] },
+    lines: [
+      { text: "Hello," },
+      { text: "Enter this code at %1 to confirm that this email address is yours:", params: ["siteName"] },
+      { text: "It is valid for 15 minutes. Never pass it on: nobody from %1 will ask you for it.", params: ["siteName"] },
+      { text: "If you did not ask for this code, you can ignore this email. Without the code nothing happens." },
+    ],
+    codeAfterLine: 1,
   },
 };
 
@@ -192,12 +241,23 @@ export function stripHtml(value: string) {
     .trim();
 }
 
+/** The five entities `escapeHtml` writes, back as characters: what a plain-text mail says. */
+function decodeHtmlEntities(value: string) {
+  return value.replace(/&lt;/g, "<").replace(/&gt;/g, ">").replace(/&quot;/g, '"').replace(/&#39;/g, "'")
+    .replace(/&amp;/g, "&");
+}
+
 export async function resolveEmailTemplate(
   _siteId: number,
   _sourceLocale: string,
   locale: string,
   template: SupportedEmailTemplate,
-  context: TemplateContext & { byAdministrator?: boolean },
+  context: TemplateContext & {
+    byAdministrator?: boolean;
+    code?: string;
+    /** A sentence that is not Core's, such as an Add-on's `mailLine`: said after the code, translated under `ctx`. */
+    afterCodeLine?: { text: string; ctx: string };
+  },
 ): Promise<TranslatedTemplate> {
   const defaults = TEMPLATE_DEFAULTS[template];
   const normalizedLocale = normalizeLocale(locale);
@@ -236,6 +296,14 @@ export async function resolveEmailTemplate(
       (value) => value,
     ));
   }
+  if (context.afterCodeLine) {
+    const { text, ctx } = context.afterCodeLine;
+    const translated = await translateTemplateText({ text }, normalizedLocale, ctx, safeContext, (value) => value);
+    // A translation is held to what the source was: no link. Else the source, else nothing.
+    const line = [translated, text].find((candidate) => !phiMailLineReadsAsLink(candidate));
+    // Somebody else's words, so escaped; the code is drawn between the second line and this one.
+    if (line !== undefined) translatedLines.splice(2, 0, escapeHtml(line));
+  }
   const ctaLabel = defaults.ctaLabel;
   const translatedCtaLabel = ctaLabel
     ? normalizedLocale === PHI_CANONICAL_SOURCE_LOCALE
@@ -261,7 +329,12 @@ export async function resolveEmailTemplate(
       `<p>${renderedLines[2] ?? ""}</p>`,
     ].join("");
   } else {
-    bodyHtml = renderedLines.map((line) => `<p>${line}</p>`).join("");
+    const paragraphs = renderedLines.map((line) => `<p>${line}</p>`);
+    if (defaults.codeAfterLine !== undefined) {
+      paragraphs.splice(defaults.codeAfterLine + 1, 0,
+        `<p style="font-size:28px;font-weight:bold;letter-spacing:4px">${escapeHtml(context.code ?? "")}</p>`);
+    }
+    bodyHtml = paragraphs.join("");
   }
 
   return {
@@ -315,6 +388,8 @@ export async function sendTemplatedEmail({
   teamName = "",
   providerName = "",
   byAdministrator = false,
+  code,
+  afterCodeLine,
   replyTo,
   unsubscribeUrl,
 }: {
@@ -330,6 +405,10 @@ export async function sendTemplatedEmail({
   /** The provider an `identity_unlinked` names, and whether staff of the Site unlinked it. */
   providerName?: string;
   byAdministrator?: boolean;
+  /** The code a `sign_in_code`, `confirmation_code` or `address_proof_code` mail carries. */
+  code?: string;
+  /** The sentence an `address_proof_code` mail says after the code, from the Add-on that asked for it. */
+  afterCodeLine?: { text: string; ctx: string };
   /** Where an answer should go. A circular answers to Support; a system mail answers nowhere. */
   replyTo?: string;
   /**
@@ -354,15 +433,17 @@ export async function sendTemplatedEmail({
     teamName,
     providerName,
     byAdministrator,
+    code,
+    afterCodeLine,
   });
 
   const footer = unsubscribeUrl
     ? await renderUnsubscribeFooter(locale, site.name, unsubscribeUrl)
     : null;
   const bodyHtml = footer ? content.bodyHtml + footer.html : content.bodyHtml;
-  const bodyText = footer
-    ? `${stripHtml(content.bodyHtml)}\n\n${footer.text}`
-    : stripHtml(content.bodyHtml);
+  // Tags first, entities after: nothing a value holds is read as markup on the way.
+  const plain = decodeHtmlEntities(stripHtml(content.bodyHtml));
+  const bodyText = footer ? `${plain}\n\n${footer.text}` : plain;
 
   return sendEmail({
     to,

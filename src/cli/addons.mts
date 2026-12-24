@@ -355,12 +355,14 @@ function loadDesiredAddons(root: string) {
  * the Add-on alone decides which row of the Site a caller's request removes, and that is the one outcome
  * a later request cannot take back.
  */
-function describeAddonAuthority(addonId: string, manifest: Pick<PhisAddonManifestV1, "queries">) {
+function describeAddonAuthority(addonId: string, manifest: Pick<PhisAddonManifestV1, "queries" | "emailProofs">) {
   const queries = manifest.queries ? phisAddonAuthorityBypasses(manifest.queries) : [];
   // The inserts that hand their row to a member the caller names, with the role that may: agreed to alike.
   const handovers = manifest.queries ? phisAddonOwnerHandovers(manifest.queries) : [];
   return {
     addonAuthorityQueries: queries.map((entry) => ({ addonId, ...entry })),
+    // What it has visitors confirm an e-mail address for (`email-proof:v1`), with why, in its own words.
+    emailProofs: (manifest.emailProofs ?? []).map((entry) => ({ addonId, purpose: entry.purpose, description: entry.description })),
     ownerHandoverQueries: handovers.map((entry) => ({ addonId, ...entry })),
     warnings: queries
       .filter((entry) => entry.kind === "delete")
@@ -403,6 +405,7 @@ export async function checkAddons(root: string) {
     unindexedSearches,
     addonAuthorityQueries: authority.flatMap((entry) => entry.addonAuthorityQueries),
     ownerHandoverQueries: authority.flatMap((entry) => entry.ownerHandoverQueries),
+    emailProofs: authority.flatMap((entry) => entry.emailProofs),
     warnings: authority.flatMap((entry) => entry.warnings),
     addons: loaded.map(({ desired, manifest }) => ({
       ...desired,

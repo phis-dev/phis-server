@@ -5,6 +5,7 @@ import {
   isPhiAuthLinkingMode,
   isPhiAuthRegistrationMode,
   isPhiAuthStage,
+  PHI_AUTH_FACTOR_AUDIENCE,
   PHI_AUTH_FACTOR_AUDIENCE_MASK,
   PHI_AUTH_PASSWORD_MIN_LENGTH_RANGE,
   PHI_AUTH_SESSION_LIFETIME_DAYS_RANGE,
@@ -14,6 +15,8 @@ import {
   type PhiAuthSessionPolicy,
   type PhiAuthLinkingMode,
   type PhiAuthFactorPolicy,
+  type PhiAuthFactorRequirement,
+  type PhiAuthFactorRule,
   type PhiAuthMethodPresentation,
   type PhiAuthRegistrationMode,
   type PhiAuthStage,
@@ -90,62 +93,92 @@ function createDefaultSiteAuthConfiguration(): SiteAuthConfiguration {
       existingAccountLinking: "verified-email-confirm",
       allowPrivilegedAutoLink: false,
       passwordPolicy: { minLength: PHI_AUTH_PASSWORD_MIN_LENGTH_RANGE.default },
-      factorPolicy: {
-        requirement: null,
-        graceUntil: null,
-        audienceFlags: 0,
-      },
+      factorPolicy: { rules: [] },
       recoveryPolicy: { recoveryCodes: true },
       sessionPolicy: { lifetimeDays: PHI_AUTH_SESSION_LIFETIME_DAYS_RANGE.default },
       allowedCallbackOrigins: [],
     },
-    // Passkeys are on from the start, for sign-in and as a second factor (owner, 2026-12-09).
-    methods: [{
-      methodKey: "password",
-      stage: "primary",
-      providerInstallationKey: null,
-      enabled: true,
-      sortOrder: 10,
-      presentation: { label: "Email and password" },
-    }, ...(["primary", "second-factor"] as const).map((stage) => ({
-      methodKey: "passkey",
-      stage,
-      providerInstallationKey: null,
-      enabled: true,
-      sortOrder: 20,
-      presentation: { label: "Passkey" },
-    }))],
+    // Passkeys are on from the start, for sign-in and as a second factor (owner, 2026-12-09); the
+    // authenticator app and the e-mail code as second factors too (owner, 2026-12-24).
+    methods: [
+      {
+        methodKey: "password",
+        stage: "primary",
+        providerInstallationKey: null,
+        enabled: true,
+        sortOrder: 10,
+        presentation: { label: "Email and password" },
+      },
+      ...([
+        ["totp", "second-factor", 10, "Authenticator app"],
+        ["passkey", "primary", 20, "Passkey"],
+        ["passkey", "second-factor", 20, "Passkey"],
+        ["email-otp", "second-factor", 30, "Email code"],
+      ] as const).map(([methodKey, stage, sortOrder, label]) => ({
+        methodKey,
+        stage,
+        providerInstallationKey: null,
+        enabled: true,
+        sortOrder,
+        presentation: { label },
+      })),
+    ],
     providers: [],
   };
 }
 
+const FACTOR_RULE_FIELDS = ["audienceFlags", "requirement", "interim", "graceUntil"];
+
+function parseSiteAuthFactorRule(value: unknown): PhiAuthFactorRule | null {
+  if (typeof value !== "object" || value === null || Array.isArray(value)) return null;
+  const rule = value as Record<string, unknown>;
+  if (
+    Object.keys(rule).length !== FACTOR_RULE_FIELDS.length ||
+    !FACTOR_RULE_FIELDS.every((field) => Object.hasOwn(rule, field))
+  ) {
+    return null;
+  }
+  const { audienceFlags, requirement, interim, graceUntil } = rule;
+  if (
+    typeof audienceFlags !== "number" ||
+    !Number.isInteger(audienceFlags) ||
+    audienceFlags < PHI_AUTH_FACTOR_AUDIENCE.staff ||
+    audienceFlags > PHI_AUTH_FACTOR_AUDIENCE_MASK ||
+    !isPhiAuthFactorRequirement(requirement) ||
+    (graceUntil !== null && (typeof graceUntil !== "string" || !Number.isFinite(new Date(graceUntil).getTime()))) ||
+    (interim !== null && (interim !== "second-factor" || graceUntil === null || requirement === "second-factor"))
+  ) {
+    return null;
+  }
+  return {
+    audienceFlags,
+    requirement: requirement as PhiAuthFactorRequirement,
+    interim: interim as PhiAuthFactorRule["interim"],
+    graceUntil: graceUntil as string | null,
+  };
+}
+
 /**
- * The stored factor policy, strictly: `requirement`, `graceUntil` and `audienceFlags`, each absent as its
- * neutral value (`null`, `null`, `0`) and wrong as an error. Fields the policy no longer has are not read.
+ * The stored factor policy, strictly: `{ rules }` and nothing else, each rule with all four of its fields,
+ * no audience bit in two rules. A policy of another shape is an error, never read as "no rule".
  */
 export function parseSiteAuthFactorPolicy(value: unknown): PhiAuthFactorPolicy {
   const policy = toPhiRecord(value);
-  const requirement = policy.requirement == null ? null : policy.requirement;
-  const graceUntil = policy.graceUntil == null ? null : policy.graceUntil;
-  const audienceFlags = policy.audienceFlags ?? 0;
+  const rules = Array.isArray(policy.rules) && Object.keys(policy).length === 1
+    ? policy.rules.map(parseSiteAuthFactorRule)
+    : null;
+  let seen = 0;
   if (
-    (requirement !== null && !isPhiAuthFactorRequirement(requirement)) ||
-    (graceUntil !== null && (
-      typeof graceUntil !== "string" ||
-      !Number.isFinite(new Date(graceUntil).getTime())
-    )) ||
-    typeof audienceFlags !== "number" ||
-    !Number.isInteger(audienceFlags) ||
-    audienceFlags < 0 ||
-    (audienceFlags & ~PHI_AUTH_FACTOR_AUDIENCE_MASK) !== 0
+    !rules ||
+    rules.some((rule) => {
+      if (!rule || (rule.audienceFlags & seen) !== 0) return true;
+      seen |= rule.audienceFlags;
+      return false;
+    })
   ) {
     throw new Error("Invalid Site Auth factor policy.");
   }
-  return {
-    requirement: requirement as PhiAuthFactorPolicy["requirement"],
-    graceUntil: graceUntil as string | null,
-    audienceFlags,
-  };
+  return { rules: rules as PhiAuthFactorRule[] };
 }
 
 /** A policy section: an absent one is empty, anything but an object is an error. */

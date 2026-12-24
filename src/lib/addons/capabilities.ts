@@ -39,6 +39,7 @@ import { buildPhisAddonSupportCapability } from "./support-capability.ts";
 import { buildPhisAddonThreadsCapability } from "./threads-capability.ts";
 import { buildPhisAddonUsersCapability } from "./users-capability.ts";
 import { buildPhisAddonAccessLogCapability } from "./access-log-capability.ts";
+import { buildPhisAddonEmailProofCapability } from "./email-proof-capability.ts";
 import { buildPhisAddonSecretsCapability } from "./secrets-capability.ts";
 import { getPhisAddonInstalledManifest } from "./installed.ts";
 import { findPhisSecretKind } from "@/lib/secrets/instances";
@@ -307,6 +308,11 @@ export function buildPhisAddonCapabilities(input: {
    * while being anything but anonymous.
    */
   unauthenticated?: boolean;
+  /**
+   * The visitor of the route being handled, set by the dispatcher's route call alone; `address` null where no
+   * proxy vouches for one. Absent: no route. `email-proof:v1` sends and judges codes only with it.
+   */
+  visitor?: { address: string | null };
   /** The Site's locales where the caller has read them already; the text capabilities read them on first need otherwise. */
   availableLocales?: readonly string[];
   /** The actor's authorization on this Site where the caller has read it in this request (route admission). */
@@ -592,6 +598,17 @@ export function buildPhisAddonCapabilities(input: {
       siteId,
       manifest: input.manifest,
       unauthenticated: unverified,
+    });
+  }
+  if (required.includes(PHIS_CORE_CAPABILITIES.emailProof)) {
+    // Bound to the Site, to the Add-on and its declared purposes, and to the visitor of the route being handled.
+    capabilities.emailProof = buildPhisAddonEmailProofCapability({
+      addonId: input.manifest.addonId,
+      siteId,
+      siteKey: input.siteKey ?? null,
+      declared: input.manifest.emailProofs ?? [],
+      unauthenticated: unverified,
+      visitor: input.visitor,
     });
   }
   if (required.includes(PHIS_CORE_CAPABILITIES.resourceLinks)) {

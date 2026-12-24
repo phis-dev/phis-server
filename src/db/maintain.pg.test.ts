@@ -197,7 +197,7 @@ describe("maintenance", () => {
       );
     }
 
-    it("removes expired rows, keeps fresh ones, and never removes what is still owed", async () => {
+    it("removes a mail 90 days after it was sent, given up or dropped, keeps fresher ones, and never one still owed", async () => {
       const pool = await requirePhiTestDatabase();
       await mail("expired", 91);
       await mail("fresh", 89);
@@ -205,27 +205,31 @@ describe("maintenance", () => {
       // Given up after eight attempts: gone 90 days after the last claim, like a sent mail after its send.
       await mail("exhausted-old", null, 0, 8, 91);
       await mail("exhausted-fresh", null, 0, 8, 89);
-      await mail("dropped-old", null, 2, 8, 400);
+      // Dropped unsent: counted from the claim that dropped it, not from when the row was written (400 days ago).
+      await mail("dropped-old", null, 2, 1, 91);
+      await mail("dropped-fresh", null, 2, 1, 89);
       await event("expired", 31);
       await event("fresh", 29);
       await event("open-old", null);
 
       const dry = await runPhiMaintenance(pool, { only: "queue-retention", dryRun: true, resolvedNoticeRetentionDays: 180 });
       expect(dry[0]!.error).toBeNull();
-      expect(dry[0]!.cleared).toBeGreaterThanOrEqual(3);
+      expect(dry[0]!.cleared).toBeGreaterThanOrEqual(4);
       const before = await pool.query(`SELECT 1 FROM phis.notification_outbox WHERE site_id = $1`, [site.id]);
-      expect(before.rowCount).toBe(6);
+      expect(before.rowCount).toBe(7);
 
       const [report] = await runPhiMaintenance(pool, { only: "queue-retention", resolvedNoticeRetentionDays: 180 });
       expect(report!.error).toBeNull();
-      expect(report!.cleared).toBeGreaterThanOrEqual(3);
-      expect(report!.detail).toMatch(/notification_outbox \d+ .*notification_outbox given up \d+ .*addon_event_outbox \d+/);
+      expect(report!.cleared).toBeGreaterThanOrEqual(4);
+      expect(report!.detail).toMatch(
+        /notification_outbox \d+ .*notification_outbox given up \d+ .*notification_outbox dropped \d+ .*addon_event_outbox \d+/,
+      );
 
       const mails = await pool.query<{ occasion: string }>(
         `SELECT occasion FROM phis.notification_outbox WHERE site_id = $1 ORDER BY occasion`, [site.id],
       );
       expect(mails.rows.map((row) => row.occasion)).toEqual(
-        ["pgtest.dropped-old", "pgtest.exhausted-fresh", "pgtest.fresh", "pgtest.open-old"],
+        ["pgtest.dropped-fresh", "pgtest.exhausted-fresh", "pgtest.fresh", "pgtest.open-old"],
       );
       const events = await pool.query<{ owner: string }>(
         `SELECT payload->>'ownerId' AS owner FROM phis.addon_event_outbox

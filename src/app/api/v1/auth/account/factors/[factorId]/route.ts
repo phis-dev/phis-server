@@ -6,8 +6,9 @@ import { lockPhiAccountForSignInRemoval } from "@/db/user-auth-identities";
 import { deleteUserAuthFactor, listUserAuthFactors, PHI_AUTH_FACTOR_TYPES } from "@/db/user-auth-factors";
 import { listUserPasskeys } from "@/db/user-passkeys";
 import { withTransaction } from "@/lib/db";
-import { siteFactorPolicyRequiresSecondFactor } from "@/lib/site-auth/assurance";
+import { enabledSecondFactorMethodKeys } from "@/lib/site-auth/assurance";
 import { requirePhisAuthSession } from "@/lib/site-auth/auth-request";
+import { readPhiFactorDemand } from "@/lib/site-auth/contracts";
 import { decideFactorRemoval, type RemovableFactor } from "@/lib/site-auth/factor-removal";
 import { resolvePasskeyRelyingParty } from "@/lib/site-auth/passkey-scope";
 
@@ -21,9 +22,9 @@ const REFUSALS = {
 } as const;
 
 /**
- * Removes one of the account's own authenticator apps or passkeys. `409` with `code`
- * `last_required_factor` where the Site asks this person for a second factor and this is the last usable
- * one, and `last_sign_in_method` for the last passkey of an account with no password the Site accepts
+ * Removes one of the account's own factors: authenticator app, passkey or e-mail code. `409` with `code`
+ * `last_required_factor` where the Site asks this person for a second factor and no other usable one
+ * that meets the level is left, and `last_sign_in_method` for the last passkey of an account with no password the Site accepts
  * and no linked provider it offers. An unfinished TOTP enrollment always goes. Answers `{ ok }`.
  */
 export async function DELETE(request: NextRequest, context: Context) {
@@ -42,11 +43,19 @@ export async function DELETE(request: NextRequest, context: Context) {
     const passkeys = await listUserPasskeys(session.userId, session.siteId, client);
     const identities = await listUserAuthIdentities(session.userId, client);
     const passkeyHosts = new Map(passkeys.map((passkey) => [passkey.id, passkey.rpId]));
-    const removable: RemovableFactor[] = factors
-      .filter((entry) => entry.type === PHI_AUTH_FACTOR_TYPES.totp || entry.type === PHI_AUTH_FACTOR_TYPES.passkey)
-      .map((entry) => entry.type === PHI_AUTH_FACTOR_TYPES.totp
-        ? { id: entry.id, kind: "totp", confirmed: Boolean(entry.confirmedAt), usable: Boolean(entry.confirmedAt) }
-        : { id: entry.id, kind: "passkey", confirmed: true, usable: passkeyHosts.get(entry.id) === relyingParty.rpId });
+    const emailCodeOn = enabledSecondFactorMethodKeys(settings.methods).includes("email-otp");
+    const removable = factors.flatMap((entry): RemovableFactor[] => {
+      const confirmed = Boolean(entry.confirmedAt);
+      if (entry.type === PHI_AUTH_FACTOR_TYPES.totp) {
+        return [{ id: entry.id, kind: "totp", confirmed, usable: confirmed }];
+      }
+      if (entry.type === PHI_AUTH_FACTOR_TYPES.passkey) {
+        return [{ id: entry.id, kind: "passkey", confirmed: true, usable: passkeyHosts.get(entry.id) === relyingParty.rpId }];
+      }
+      return entry.type === PHI_AUTH_FACTOR_TYPES.emailCode
+        ? [{ id: entry.id, kind: "email-otp", confirmed, usable: emailCodeOn }]
+        : [];
+    });
     const factor = removable.find((entry) => entry.id === factorId);
     if (!factor) {
       return NextResponse.json({ error: "Authentication factor not found." }, { status: 404 });
@@ -56,8 +65,9 @@ export async function DELETE(request: NextRequest, context: Context) {
     const refusal = decideFactorRemoval({
       factor,
       factors: removable,
-      secondFactorRequired: settings.policy != null &&
-        siteFactorPolicyRequiresSecondFactor(settings.policy.factorPolicy, session.coreRoleFlags),
+      requirement: settings.policy
+        ? readPhiFactorDemand(settings.policy.factorPolicy, session.coreRoleFlags).requirement
+        : null,
       otherSignInMethod: Boolean(user?.passwordHash && primaryEnabled("password")) ||
         identities.some((identity) => primaryEnabled(identity.providerKey)),
     });

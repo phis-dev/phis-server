@@ -182,6 +182,11 @@ import { PHIS_TAX_USAGE, runPhisTaxCommand } from "./taxes.mts";
 import { PHIS_GRANT_USAGE, runPhisGrantCommand } from "./grants.mts";
 import { setPhisBillingRetentionYears, setPhisBillingStorageQuota } from "../db/billing.mts";
 import { readSiteMediaFiguresWithDb, setSiteMediaLimitWithDb } from "../db/media-space-quota.mts";
+import {
+  PHI_EMAIL_PROOFS_PER_DAY_MAX,
+  readPhisSiteEmailProofFiguresWithDb,
+  setPhisSiteEmailProofLimitWithDb,
+} from "../db/email-proof-limits.mts";
 import { runPhisAddonAccessLogCommand } from "./access-log.mts";
 import { runPhisAddonUsersCommand } from "./users.mts";
 import { listBillingListenersOf, listEntitlementListenersOf, listUserListenersOf, listUserRemovedListenersOf } from "../lib/addons/commerce-listeners.ts";
@@ -544,9 +549,12 @@ Usage:
                  [--default-locale <locale>]
                  [--users-access-log-days <1-3650>] [--billing-quota-bytes <n|none>] [--billing-quota-objects <n|none>]
                  [--billing-retention-years <1-30>] [--media-quota-bytes <n|none>]
+                 [--email-proofs-per-day <0-100000|default>]
                          --media-quota-bytes limits the Site's whole media library in bytes, over all its Spaces
                          with the CDN's copies; new files are refused at it. Image variants, font subsets and
                          staging files take disk space beyond it, and no number of files is limited.
+                         --email-proofs-per-day limits the mails with a confirmation code (email-proof:v1) the
+                         Site sends in 24 hours: 500 unless set, 0 sends none.
   phis site enable --key|-k <site key>
   phis site disable --key|-k <site key>
   phis site del --key|-k <site key> [--force]
@@ -585,7 +593,7 @@ Usage:
   phis site admin --site <site key> --email <email> --revoke
   phis site user --site <site key> --email <email> --password <pw> [--overwrite]
   phis user delete --user <user id> [--site <site key>]   deletes the account on every Site, or removes the person from one
-  phis user reset-second-factor --user <user id> [--site <site key>]   removes authenticators, passkeys and recovery codes, ends sessions
+  phis user reset-second-factor --user <user id> [--site <site key>]   removes authenticators, passkeys, email code and recovery codes, ends sessions
   phis site credential issue --site <site key> --out <file> [--label <text>]
                          A new transport key for the Site, written to <file> (must not exist, 0600), never to
                          standard output; the Site's unit loads it: LoadCredential=phis-site-credential:<file>.
@@ -1675,8 +1683,12 @@ function reportPaymentReprobe(reprobe: PhisPaymentReprobe) {
 function reportAddonAuthority(result: {
   addonAuthorityQueries: readonly { addonId: string; query: string; kind: string; table: string }[];
   ownerHandoverQueries: readonly { addonId: string; query: string; table: string; ownerParameter: string; ownerDuty: { ladder: string; duty: number } }[];
+  emailProofs: readonly { addonId: string; purpose: string; description: string }[];
   warnings: readonly { message: string; addonId: string }[];
 }) {
+  for (const entry of result.emailProofs) {
+    console.log(`  ${entry.addonId}: has visitors confirm an email address by a code ("${entry.purpose}"): ${entry.description}`);
+  }
   for (const entry of result.addonAuthorityQueries) {
     console.log(
       `  ${entry.addonId}: query "${entry.query}" (${entry.kind} on ${entry.table}) bypasses the ` +
@@ -2569,10 +2581,12 @@ async function printSites(flags: FlagMap, json: boolean) {
     .filter((site) => (keyFilter ? site.key.toLowerCase() === keyFilter : true));
   // One query for all of them: the operator's media limit and what counts against it.
   const media = await readSiteMediaFiguresWithDb(getPool(), keyFilter && listed.length === 1 ? listed[0]!.id : null);
+  const emailProofs = await readPhisSiteEmailProofFiguresWithDb(getPool(), keyFilter && listed.length === 1 ? listed[0]!.id : null);
   const sites = listed.map((site) => ({
     ...site,
     sourceLocale: resolvePhiSiteSourceLocale(readCliMergedConfig(), site.key),
     ...media.get(site.id)!,
+    ...emailProofs.get(site.id)!,
   }));
 
   if (json) {
@@ -2588,7 +2602,8 @@ async function printSites(flags: FlagMap, json: boolean) {
   for (const site of sites) {
     console.log(
       `${site.key}  enabled=${site.enabled ? "true" : "false"}  hostname=${site.hostname}  users-access-log-days=${site.usersAccessLogDays}  ` +
-      `media-quota-bytes=${site.mediaQuotaBytes ?? "none"}  media-used-bytes=${site.mediaUsedBytes}  name=${site.name}`,
+      `media-quota-bytes=${site.mediaQuotaBytes ?? "none"}  media-used-bytes=${site.mediaUsedBytes}  ` +
+      `email-proofs-per-day=${site.emailProofsPerDay}  email-proofs-24h=${site.emailProofs24h}  name=${site.name}`,
     );
   }
 }
@@ -2793,11 +2808,21 @@ async function updateSiteFields(flags: FlagMap, json: boolean) {
   }
   const billingRetentionYears = retentionFlag === undefined ? undefined : Number(retentionFlag);
 
+  // How many confirmation code mails (`email-proof:v1`) the Site sends in 24 hours; no route sets it.
+  const emailProofsFlag = getOptionalFlag(flags, "email-proofs-per-day");
+  if (emailProofsFlag !== undefined && emailProofsFlag !== "default"
+    && (!/^\d{1,6}$/.test(emailProofsFlag) || Number(emailProofsFlag) > PHI_EMAIL_PROOFS_PER_DAY_MAX)) {
+    throw new Error(`--email-proofs-per-day is a whole number from 0 to ${PHI_EMAIL_PROOFS_PER_DAY_MAX}, or default.`);
+  }
+  const emailProofsPerDay = emailProofsFlag === undefined
+    ? undefined
+    : emailProofsFlag === "default" ? null : Number(emailProofsFlag);
+
   if (!name && !supportEmail && !hostname && !publicBaseUrl && !timeZone && usersAccessLogDays === undefined
     && billingQuotaBytes === undefined && billingQuotaObjects === undefined && billingRetentionYears === undefined
-    && defaultLocaleFlag === undefined && mediaQuotaBytes === undefined) {
+    && defaultLocaleFlag === undefined && mediaQuotaBytes === undefined && emailProofsPerDay === undefined) {
     throw new Error(
-      "Nothing to set. Provide at least --name, --hostname, --public-base-url, --support-email, --time-zone, --default-locale, --users-access-log-days, --billing-quota-bytes, --billing-quota-objects, --billing-retention-years or --media-quota-bytes.",
+      "Nothing to set. Provide at least --name, --hostname, --public-base-url, --support-email, --time-zone, --default-locale, --users-access-log-days, --billing-quota-bytes, --billing-quota-objects, --billing-retention-years, --media-quota-bytes or --email-proofs-per-day.",
     );
   }
 
@@ -2834,6 +2859,10 @@ async function updateSiteFields(flags: FlagMap, json: boolean) {
   if (mediaQuotaBytes !== undefined) {
     await setSiteMediaLimitWithDb(getPool(), updated.id, mediaQuotaBytes);
   }
+  if (emailProofsPerDay !== undefined) {
+    await setPhisSiteEmailProofLimitWithDb(getPool(), updated.id, emailProofsPerDay);
+  }
+  const emailProofs = (await readPhisSiteEmailProofFiguresWithDb(getPool(), updated.id)).get(updated.id)!;
   const media = (await readSiteMediaFiguresWithDb(getPool(), updated.id)).get(updated.id)!;
   // A limit below what is held is allowed: nothing is deleted, new files are refused until use falls below it.
   if (mediaQuotaBytes != null && media.mediaUsedBytes + media.mediaReservedBytes > mediaQuotaBytes) {
@@ -2866,6 +2895,7 @@ async function updateSiteFields(flags: FlagMap, json: boolean) {
       defaultLocale: locales.defaultLocale,
       availableLocales: locales.availableLocales,
       ...media,
+      ...emailProofs,
     });
     return;
   }

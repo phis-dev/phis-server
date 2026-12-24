@@ -1,6 +1,7 @@
 import "server-only";
 import { PhisAddonInstallationFlag } from "@phis/contracts/addon";
 
+import { markAuthEmailCodeSent, openAuthEmailCode, PHI_AUTH_EMAIL_CODE_ATTEMPTS, readAuthEmailCodeById } from "@/db/auth-email-codes";
 import {
   claimDuePhiNotifications,
   claimPhiNotificationById,
@@ -19,6 +20,7 @@ import { getUserAccountById } from "@/db/user-accounts";
 import { getUserProfileByUserId } from "@/db/user-profiles";
 import { getUserSiteMembership } from "@/db/user-site-memberships";
 import { getPhisAddonInstalledManifest } from "@/lib/addons/installed";
+import { openPhiEmailProofCode, readPhiEmailProofForMail } from "@/db/email-proofs";
 import { sendEmail } from "@/lib/email";
 import { sendTemplatedEmail, type SupportedEmailTemplate } from "@/lib/email-templates";
 import { logRuntimeEvent } from "@/lib/log";
@@ -45,10 +47,14 @@ const CORE_OCCASION_TEMPLATES: Record<string, SupportedEmailTemplate> = {
   registration_account_exists: "registration_account_exists",
   password_reset: "password_reset",
   second_factor_limit: "second_factor_limit",
+  email_code_limit: "email_code_limit",
   team_invitation: "team_invitation",
   group_invitation: "group_invitation",
   team_join_requested: "team_join_requested",
   identity_unlinked: "identity_unlinked",
+  sign_in_code: "sign_in_code",
+  confirmation_code: "confirmation_code",
+  address_proof_code: "address_proof_code",
 };
 
 /**
@@ -328,6 +334,81 @@ export async function deliverPhiNotification(row: PhiNotificationRow): Promise<D
       return "sent";
     }
 
+    if (row.occasion === "sign_in_code" || row.occasion === "confirmation_code") {
+      /*
+       * An e-mail code (AUTHENTICATION.md, "Email codes"): the row names the code's row, never the code.
+       * One that has expired, been used or been replaced is not sent any more, nor one whose address the
+       * account has left.
+       */
+      const codeId = readStringParam(row.params, "emailCodeId");
+      const stored = codeId ? await readAuthEmailCodeById(codeId) : null;
+      if (!stored || stored.expired || stored.attempts >= PHI_AUTH_EMAIL_CODE_ATTEMPTS) {
+        throw new DropError("The code this message was for is no longer valid.");
+      }
+      const recipient = await resolveRecipient(row, site);
+      const secret = openAuthEmailCode(stored.payload);
+      if (secret.address !== recipient.address) {
+        throw new DropError("The account's address changed since the code was asked for.");
+      }
+      const codeMessageId = await sendTemplatedEmail({
+        to: recipient.address,
+        site,
+        siteConfig,
+        locale: recipient.locale,
+        template: row.occasion,
+        recipientName: recipient.name,
+        code: secret.code,
+      });
+      await markAuthEmailCodeSent(stored.id);
+      await markPhiNotificationSent(row.id, codeMessageId);
+      logRuntimeEvent("info", "mail.sent", {
+        message: "Email code sent.",
+        siteKey: site.key,
+        userId: recipient.userId ?? undefined,
+        meta: { occasion: row.occasion, notificationId: row.id, messageId: codeMessageId, attempts: row.attempts },
+      });
+      return "sent";
+    }
+
+    if (row.occasion === "address_proof_code") {
+      /*
+       * A confirmation code of `email-proof:v1`: the row names the code's row, never the code. One that is gone,
+       * expired, used up or replaced is not sent, nor one whose Add-on no longer declares the purpose. The
+       * Add-on's sentence is read from the installed manifest now, as an occasion's words are.
+       */
+      const proofId = readStringParam(row.params, "emailProofId");
+      const stored = proofId ? await readPhiEmailProofForMail(proofId) : null;
+      if (!stored || stored.over) {
+        throw new DropError("The code this message was for is no longer valid.");
+      }
+      const declared = getPhisAddonInstalledManifest()[stored.addonId]?.manifest.emailProofs
+        ?.find((entry) => entry.purpose === stored.purpose);
+      if (!declared) {
+        throw new DropError(`${stored.addonId} no longer declares the e-mail proof purpose ${stored.purpose}.`);
+      }
+      const recipient = await resolveRecipient(row, site);
+      const proofMessageId = await sendTemplatedEmail({
+        to: recipient.address,
+        site,
+        siteConfig,
+        locale: recipient.locale,
+        template: row.occasion,
+        // The mail greets nobody by name.
+        recipientName: "",
+        code: openPhiEmailProofCode(stored.code),
+        afterCodeLine: declared.mailLine
+          ? { text: declared.mailLine, ctx: `${stored.addonId} email proof ${stored.purpose} line` }
+          : undefined,
+      });
+      await markPhiNotificationSent(row.id, proofMessageId);
+      logRuntimeEvent("info", "mail.sent", {
+        message: "Confirmation code sent.",
+        siteKey: site.key,
+        meta: { occasion: row.occasion, notificationId: row.id, messageId: proofMessageId, attempts: row.attempts },
+      });
+      return "sent";
+    }
+
     const template = CORE_OCCASION_TEMPLATES[row.occasion];
     if (!template) {
       throw new Error(`Occasion ${row.occasion} of ${row.providerId} has no words here.`);
@@ -395,10 +476,17 @@ export async function deliverPhiNotification(row: PhiNotificationRow): Promise<D
     }
 
     await markPhiNotificationFailed(row.id, reason);
+    // A mail server's answer names the recipient, and the log of a confirmation code never holds the address:
+    // there only its code is said, and the whole answer stays on the outbox row.
+    const unnamed = row.occasion === "address_proof_code";
+    const answered = error as { code?: unknown; responseCode?: unknown };
     logRuntimeEvent("error", "mail.failed", {
       message: "Notification could not be sent.",
-      meta: { occasion: row.occasion, notificationId: row.id, attempts: row.attempts },
-      error: error instanceof Error ? error : new Error(reason),
+      meta: {
+        occasion: row.occasion, notificationId: row.id, attempts: row.attempts,
+        ...(unnamed ? { smtpCode: answered.responseCode, errorCode: answered.code } : {}),
+      },
+      error: unnamed ? undefined : error instanceof Error ? error : new Error(reason),
     });
     return "failed";
   }
@@ -430,20 +518,20 @@ export async function drainPhiNotifications(limit = 100) {
  * The one attempt the request that wrote a row makes itself, so an expected mail is not waiting for the
  * next maintenance run.
  *
- * Best effort by construction: it answers nothing and throws nothing, because the row is already the
- * record. A failure here is a row that stays due, which is exactly what the drain is for.
+ * Best effort by construction: it throws nothing, because the row is already the record. A failure here is
+ * a row that stays due, which is exactly what the drain is for. Answers what happened, or `null` where the
+ * attempt did not run.
  */
-export async function attemptPhiNotificationNow(id: string) {
+export async function attemptPhiNotificationNow(id: string): Promise<DeliveryOutcome | null> {
   try {
     const row = await claimPhiNotificationById(id);
-    if (row) {
-      await deliverPhiNotification(row);
-    }
+    return row ? await deliverPhiNotification(row) : null;
   } catch (error) {
     logRuntimeEvent("warn", "mail.immediate_attempt_failed", {
       message: "The immediate attempt at a notification did not run.",
       meta: { notificationId: id },
       error: error instanceof Error ? error : undefined,
     });
+    return null;
   }
 }

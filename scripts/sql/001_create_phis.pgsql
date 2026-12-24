@@ -1149,11 +1149,7 @@ CREATE TABLE IF NOT EXISTS phis.site_auth_config (
       "existingAccountLinking": "verified-email-confirm",
       "allowPrivilegedAutoLink": false,
       "passwordPolicy": {"minLength": 10},
-      "factorPolicy": {
-        "requirement": null,
-        "graceUntil": null,
-        "audienceFlags": 0
-      },
+      "factorPolicy": {"rules": []},
       "recoveryPolicy": {"recoveryCodes": true},
       "sessionPolicy": {"lifetimeDays": 14},
       "allowedCallbackOrigins": []
@@ -1179,6 +1175,20 @@ CREATE TABLE IF NOT EXISTS phis.site_auth_config (
       "enabled": true,
       "sortOrder": 20,
       "presentation": {"label": "Passkey"}
+    }, {
+      "methodKey": "totp",
+      "stage": "second-factor",
+      "installationKey": null,
+      "enabled": true,
+      "sortOrder": 10,
+      "presentation": {"label": "Authenticator app"}
+    }, {
+      "methodKey": "email-otp",
+      "stage": "second-factor",
+      "installationKey": null,
+      "enabled": true,
+      "sortOrder": 30,
+      "presentation": {"label": "Email code"}
     }],
     "providers": []
   }'::jsonb,
@@ -1209,7 +1219,7 @@ CREATE TABLE IF NOT EXISTS phis.user_auth_factors (
     REFERENCES phis.user_site_memberships (user_id, site_id)
     ON DELETE CASCADE,
   CONSTRAINT user_auth_factors_type_check
-    CHECK (factor_type IN (1, 2, 3)),
+    CHECK (factor_type IN (1, 2, 3, 4)),
   CONSTRAINT user_auth_factors_data_check CHECK (jsonb_typeof(factor_data) = 'object'),
   CONSTRAINT user_auth_factors_secret_check CHECK (
     (factor_type = 2
@@ -1224,6 +1234,15 @@ CREATE TABLE IF NOT EXISTS phis.user_auth_factors (
       AND secret_ciphertext IS NULL
       AND secret_iv IS NULL
       AND secret_auth_tag IS NULL)
+    OR
+    -- The e-mail code: a switch, no secret. Its codes are `auth_email_codes`; it goes to the primary address.
+    (factor_type = 4
+      AND factor_key IS NULL
+      AND secret_ciphertext IS NULL
+      AND secret_iv IS NULL
+      AND secret_auth_tag IS NULL
+      AND consumed_at IS NULL
+      AND confirmed_at IS NOT NULL)
   ),
   -- AES-256-GCM as `transaction-crypto.ts` writes it: a 12-byte initialization vector, a 16-byte tag.
   CONSTRAINT user_auth_factors_secret_size_check CHECK (
@@ -1266,6 +1285,10 @@ CREATE UNIQUE INDEX IF NOT EXISTS user_auth_factors_passkey_key_unique_idx
 CREATE UNIQUE INDEX IF NOT EXISTS user_auth_factors_recovery_code_position_unique_idx
   ON phis.user_auth_factors (user_id, site_id, (factor_data->'position'))
   WHERE factor_type = 3;
+
+CREATE UNIQUE INDEX IF NOT EXISTS user_auth_factors_email_code_unique_idx
+  ON phis.user_auth_factors (user_id, site_id)
+  WHERE factor_type = 4;
 
 CREATE TABLE IF NOT EXISTS phis.auth_transactions (
   id UUID PRIMARY KEY,
@@ -1339,6 +1362,31 @@ CREATE INDEX IF NOT EXISTS user_sessions_site_id_idx
 
 CREATE INDEX IF NOT EXISTS user_sessions_expires_at_idx
   ON phis.user_sessions (expires_at);
+
+-- One live e-mail code per session and purpose (AUTHENTICATION.md, "Email codes"). purpose: 1 sign-in,
+-- 2 enrolment, 3 proof. The payload is `{ code, address }`, AES-256-GCM as `transaction-crypto.ts` writes it.
+CREATE TABLE IF NOT EXISTS phis.auth_email_codes (
+  id UUID PRIMARY KEY,
+  session_id UUID NOT NULL REFERENCES phis.user_sessions(id) ON DELETE CASCADE,
+  purpose SMALLINT NOT NULL,
+  payload_ciphertext BYTEA NOT NULL,
+  payload_iv BYTEA NOT NULL,
+  payload_auth_tag BYTEA NOT NULL,
+  attempts SMALLINT NOT NULL DEFAULT 0,
+  created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+  sent_at TIMESTAMPTZ NULL,
+  expires_at TIMESTAMPTZ NOT NULL,
+  CONSTRAINT auth_email_codes_session_purpose_unique UNIQUE (session_id, purpose),
+  CONSTRAINT auth_email_codes_purpose_check CHECK (purpose IN (1, 2, 3)),
+  CONSTRAINT auth_email_codes_attempts_check CHECK (attempts BETWEEN 0 AND 5),
+  CONSTRAINT auth_email_codes_payload_size_check CHECK (
+    octet_length(payload_iv) = 12 AND octet_length(payload_auth_tag) = 16
+  ),
+  CONSTRAINT auth_email_codes_expiry_check CHECK (expires_at > created_at)
+);
+
+CREATE INDEX IF NOT EXISTS auth_email_codes_expires_at_idx
+  ON phis.auth_email_codes (expires_at);
 
 -- A member's tokens (AUTHENTICATION.md, "Member tokens"): one Site, one person, scope bits
 -- (PhiMemberTokenScope), never more than the person may. secret_hash: SHA-256 over the whole token text, so
@@ -4552,6 +4600,57 @@ CREATE INDEX IF NOT EXISTS notification_outbox_sent_idx
 CREATE UNIQUE INDEX IF NOT EXISTS notification_outbox_dedupe_idx
   ON phis.notification_outbox (site_id, dedupe_key)
   WHERE dedupe_key IS NOT NULL;
+
+-- E-mail proofs for Add-ons (`email-proof:v1`, SERVER_ADDONS.md): one row per code that was mailed, and the ledger
+-- the limits count, so rows stay for a day. No account and no address in clear: the digests are HMAC-SHA256
+-- under a key derived from the runtime key. The proof is derived from `id` and never stored.
+CREATE TABLE IF NOT EXISTS phis.email_proofs (
+  id UUID PRIMARY KEY,
+  site_id SMALLINT NOT NULL REFERENCES phis.sites(id) ON DELETE CASCADE,
+  addon_id VARCHAR(255) NOT NULL,
+  purpose VARCHAR(64) NOT NULL,
+  -- Site, Add-on, purpose, subject and address together.
+  slot_digest BYTEA NOT NULL,
+  address_digest BYTEA NOT NULL,
+  -- Whom the mail counts against: the visitor's address, or one value for all of the Site that cannot be told.
+  client_digest BYTEA NULL,
+  code_ciphertext BYTEA NOT NULL,
+  code_iv BYTEA NOT NULL,
+  code_auth_tag BYTEA NOT NULL,
+  attempts SMALLINT NOT NULL DEFAULT 0,
+  -- Bit 0: the mail did not go out. The row counts against the visitor and the Site's failed mails only.
+  flags SMALLINT NOT NULL DEFAULT 0,
+  created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+  code_expires_at TIMESTAMPTZ NOT NULL,
+  -- A newer code of the same slot took its place. A proof it gave stands until its own end.
+  superseded_at TIMESTAMPTZ NULL,
+  confirmed_at TIMESTAMPTZ NULL,
+  proof_expires_at TIMESTAMPTZ NULL,
+  CONSTRAINT email_proofs_attempts_check CHECK (attempts BETWEEN 0 AND 5),
+  CONSTRAINT email_proofs_digest_size_check CHECK (
+    octet_length(slot_digest) = 32 AND octet_length(address_digest) = 32
+    AND (client_digest IS NULL OR octet_length(client_digest) = 32)
+  ),
+  CONSTRAINT email_proofs_code_size_check CHECK (
+    octet_length(code_iv) = 12 AND octet_length(code_auth_tag) = 16
+  ),
+  CONSTRAINT email_proofs_expiry_check CHECK (code_expires_at > created_at),
+  CONSTRAINT email_proofs_confirmed_check CHECK ((confirmed_at IS NULL) = (proof_expires_at IS NULL))
+);
+
+-- One code at a time per slot.
+CREATE UNIQUE INDEX IF NOT EXISTS email_proofs_current_idx
+  ON phis.email_proofs (slot_digest) WHERE superseded_at IS NULL;
+-- `check` reads replaced rows as well.
+CREATE INDEX IF NOT EXISTS email_proofs_slot_idx ON phis.email_proofs (slot_digest);
+CREATE INDEX IF NOT EXISTS email_proofs_site_created_idx ON phis.email_proofs (site_id, created_at);
+
+-- The operator's limit of e-mail proofs a day (`phis site set --email-proofs-per-day`). No row: 500.
+CREATE TABLE IF NOT EXISTS phis.site_email_proof_limits (
+  site_id SMALLINT PRIMARY KEY REFERENCES phis.sites(id) ON DELETE CASCADE,
+  mails_per_day INT NOT NULL CHECK (mails_per_day BETWEEN 0 AND 100000),
+  updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+);
 
 /*
  * The public half of every unsubscribe link, one row per membership.

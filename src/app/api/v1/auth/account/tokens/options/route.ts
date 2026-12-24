@@ -22,7 +22,7 @@ export async function POST(request: NextRequest) {
   if (!enrolled.ok) {
     return enrolled.reason === "factor_too_new"
       ? phiMemberTokenAccountRefusal("factor_too_new", 409, PHI_FACTOR_TOO_NEW_MESSAGE)
-      : phiMemberTokenAccountRefusal("second_factor_required", 409, "This account has no passkey to confirm with.");
+      : phiMemberTokenAccountRefusal("second_factor_required", 409, "Set up an authenticator app or a passkey first.");
   }
   const options = await createPasskeyAuthenticationOptions({ site, ceremony: "second-factor", session });
   return NextResponse.json({ options });

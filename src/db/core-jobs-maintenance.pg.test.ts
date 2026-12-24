@@ -130,6 +130,15 @@ describe("housekeeping through the clock and through `phis maintain`", () => {
         await mail("pgtest.old", 91);
         await mail("pgtest.fresh", 89);
         await mail("pgtest.owed", null);
+        // Dropped unsent: it leaves after the same time, counted from the attempt that dropped it.
+        const dropped = (occasion: string, daysAgo: number) => pool.query(
+          `INSERT INTO phis.notification_outbox
+             (site_id, occasion, flags, recipient_address, locale, attempts, created_at, next_attempt_at)
+           VALUES ($1, $2, 2, 'who@example.invalid', 'en', 1, NOW() - interval '400 days', NOW() - make_interval(days => $3::int))`,
+          [site.id, occasion, daysAgo],
+        );
+        await dropped("pgtest.dropped-old", 91);
+        await dropped("pgtest.dropped-fresh", 89);
 
         await run("queues.prune", "queue-retention");
 
@@ -137,7 +146,7 @@ describe("housekeeping through the clock and through `phis maintain`", () => {
           `SELECT occasion FROM phis.notification_outbox WHERE site_id = $1 AND occasion LIKE 'pgtest.%' ORDER BY occasion`,
           [site.id],
         );
-        expect(rows.map((row) => row.occasion)).toEqual(["pgtest.fresh", "pgtest.owed"]);
+        expect(rows.map((row) => row.occasion)).toEqual(["pgtest.dropped-fresh", "pgtest.fresh", "pgtest.owed"]);
         await pool.query(`DELETE FROM phis.notification_outbox WHERE site_id = $1`, [site.id]);
       });
 

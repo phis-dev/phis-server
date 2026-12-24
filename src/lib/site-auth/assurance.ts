@@ -3,7 +3,6 @@ import "server-only";
 import type { NextRequest } from "next/server";
 
 import {
-  getSiteAuthPolicy,
   pickSiteAuthMethod,
   readSiteAuthSettings,
   type SiteAuthMethod,
@@ -19,38 +18,16 @@ import {
 import { createDeviceId, DEVICE_COOKIE_NAME, parseDeviceCookieValue } from "@/lib/auth";
 import { logRuntimeEvent } from "@/lib/log";
 import {
-  PHI_AUTH_FACTOR_AUDIENCE,
+  isPhiAuthStrongFactorMethodKey,
   PHI_AUTH_SECOND_FACTOR_METHOD_KEYS,
   PHI_AUTH_SECOND_FACTOR_SESSION_METHOD_KEYS,
   PHI_AUTH_SESSION_LIFETIME_DAYS_RANGE,
   PHI_AUTH_SESSION_STATES,
-  type PhiAuthFactorPolicy,
+  readPhiFactorDemand,
+  type PhiAuthFactorRequirement,
   type PhiAuthSecondFactorMethodKey,
   type PhiAuthSessionState,
 } from "@/lib/site-auth/contracts";
-
-/** The audience an account falls in: staff where it holds any Core role, a customer where it holds none. */
-export function readPhiAuthFactorAudience(coreRoleFlags: number) {
-  return coreRoleFlags !== 0 ? PHI_AUTH_FACTOR_AUDIENCE.staff : PHI_AUTH_FACTOR_AUDIENCE.customers;
-}
-
-/**
- * Whether the Site's factor policy asks this person for a second factor at all.
- *
- * The policy names its audience, staff and customers (`PHI_AUTH_FACTOR_AUDIENCE`); the person's
- * effective Core role flags say which one they are. Every place that enforces or protects the required
- * factor asks this one question, so a policy for staff cannot bind a customer in one place and leave a
- * Supporter free in another.
- */
-export function siteFactorPolicyRequiresSecondFactor(
-  factorPolicy: Pick<PhiAuthFactorPolicy, "requirement" | "audienceFlags">,
-  coreRoleFlags: number,
-) {
-  return (
-    factorPolicy.requirement === "second-factor" &&
-    (factorPolicy.audienceFlags & readPhiAuthFactorAudience(coreRoleFlags)) !== 0
-  );
-}
 
 /** Whether a session's recorded methods already include a second factor (or a recovery code for one). */
 export function sessionHasSecondFactor(authMethodKeys: readonly string[]) {
@@ -72,72 +49,121 @@ export async function isSecondFactorMethodEnabled(siteId: number, methodKey: Phi
 }
 
 /**
- * The methods the workflow offers in a state that waits for a second factor: in a challenge, the
- * enabled ones the person has a factor for; in an enrollment, every enabled one.
+ * What a sign-in asks of this account: its authenticator app and passkeys the Site has on, and only where
+ * it has neither, the e-mail code. The code rests beside a strong factor on every level: the mailbox can
+ * reset the password, so accepting it there would make the account weaker than the factor it added.
  */
-function pickWorkflowMethodKeys(
+export function usableSecondFactorMethodKeys(
   available: readonly PhiAuthSecondFactorMethodKey[],
   enrolled: readonly PhiAuthSecondFactorMethodKey[],
-) {
+): PhiAuthSecondFactorMethodKey[] {
   const usable = available.filter((key) => enrolled.includes(key));
-  return usable.length > 0
-    ? { state: PHI_AUTH_SESSION_STATES.factorChallengeRequired, methodKeys: usable }
-    : { state: PHI_AUTH_SESSION_STATES.factorEnrollmentRequired, methodKeys: [...available] };
+  const strong = usable.filter(isPhiAuthStrongFactorMethodKey);
+  return strong.length > 0 ? strong : usable;
+}
+
+/**
+ * What a sign-in is asked where a factor is required: the usable methods, and where the account holds
+ * factors of switched-off methods only, those. Such a factor serves one purpose, to reach the set-up of one
+ * that counts: without it the password alone would set up a factor of its holder's choosing.
+ */
+function askedSecondFactorMethodKeys(
+  available: readonly PhiAuthSecondFactorMethodKey[],
+  held: readonly PhiAuthSecondFactorMethodKey[],
+) {
+  const usable = usableSecondFactorMethodKeys(available, held);
+  return usable.length > 0 ? usable : usableSecondFactorMethodKeys(PHI_AUTH_SECOND_FACTOR_METHOD_KEYS, held);
+}
+
+/** The methods of `available` that meet a level. */
+function methodKeysMeeting(
+  requirement: PhiAuthFactorRequirement | null,
+  available: readonly PhiAuthSecondFactorMethodKey[],
+) {
+  return requirement === "strong-second-factor" ? available.filter(isPhiAuthStrongFactorMethodKey) : [...available];
+}
+
+/**
+ * Whether a session with these method keys meets a level. A recovery code stands in for the factor the
+ * account has, so it is a strong one only where the account has a strong factor.
+ */
+function meetsFactorRequirement(
+  requirement: PhiAuthFactorRequirement,
+  authMethodKeys: readonly string[],
+  accountHasStrongFactor: boolean,
+) {
+  if (requirement === "second-factor") return sessionHasSecondFactor(authMethodKeys);
+  return authMethodKeys.some(isPhiAuthStrongFactorMethodKey) ||
+    (accountHasStrongFactor && authMethodKeys.includes("recovery-code"));
 }
 
 /**
  * What a session that waits for its second factor may use, asked afresh -- the workflow read and the
- * sign-in answers name the methods, the session row only the state.
+ * sign-in answers name the methods, the session row only the state. In a challenge, what the account is
+ * asked for; in an enrollment, every enabled method that meets what binds now.
  */
 export async function resolveWorkflowMethodKeys(input: {
   siteId: number;
   userId: number;
+  coreRoleFlags: number;
   authState: PhiAuthSessionState;
 }): Promise<PhiAuthSecondFactorMethodKey[]> {
   if (input.authState === PHI_AUTH_SESSION_STATES.complete) {
     return [];
+  }
+  const challenge = input.authState === PHI_AUTH_SESSION_STATES.factorChallengeRequired;
+  const [settings, enrolled] = await Promise.all([
+    readSiteAuthSettings(input.siteId),
+    challenge ? listConfirmedSecondFactorMethodKeys(input.userId, input.siteId) : [],
+  ]);
+  const available = enabledSecondFactorMethodKeys(settings.methods);
+  const demand = settings.policy ? readPhiFactorDemand(settings.policy.factorPolicy, input.coreRoleFlags) : null;
+  const binding = demand ? (demand.running ? demand.interim : demand.requirement) : null;
+  if (challenge) {
+    return binding
+      ? askedSecondFactorMethodKeys(available, enrolled)
+      : usableSecondFactorMethodKeys(available, enrolled);
+  }
+  return methodKeysMeeting(binding, available);
+}
+
+/**
+ * Whether a sign-in that waits for its second factor may enroll one now. Its state was fixed at sign-in
+ * and lives as long as the session, so it is asked again: never while the account has a strong factor the
+ * Site has on, and where it holds any other factor, switched on or not, only once this session has answered
+ * it (or a recovery code) -- else the password alone would be enough to enroll an authenticator of one's own.
+ */
+export async function pendingSessionMayEnrollFactor(input: {
+  siteId: number;
+  userId: number;
+  authState: PhiAuthSessionState;
+  authMethodKeys: readonly string[];
+}) {
+  if (input.authState !== PHI_AUTH_SESSION_STATES.factorEnrollmentRequired) {
+    return false;
   }
   const [settings, enrolled] = await Promise.all([
     readSiteAuthSettings(input.siteId),
     listConfirmedSecondFactorMethodKeys(input.userId, input.siteId),
   ]);
   const available = enabledSecondFactorMethodKeys(settings.methods);
-  return input.authState === PHI_AUTH_SESSION_STATES.factorChallengeRequired
-    ? available.filter((key) => enrolled.includes(key))
-    : available;
+  const asked = askedSecondFactorMethodKeys(available, enrolled);
+  if (asked.length === 0) return true;
+  if (usableSecondFactorMethodKeys(available, enrolled).some(isPhiAuthStrongFactorMethodKey)) return false;
+  return input.authMethodKeys.some((key) =>
+    key === "recovery-code" || (asked as readonly string[]).includes(key));
 }
 
 /**
- * Whether a sign-in that waits for its second factor may enroll one now. Its state was fixed at sign-in
- * and lives as long as the session, so it is asked again: a factor enrolled since then must be answered,
- * not joined by another.
+ * The state a session with these method keys is in (AUTHENTICATION.md, "Factor levels"). `login` is a
+ * sign-in; without it, a session that was complete is judged again.
+ *
+ * What binds now: while the rule's date is ahead only its `interim`, of a sign-in; once passed the
+ * requirement, of everybody; without a date the requirement of each next sign-in, while a running session
+ * stays. A session under a running date that does not meet the announced requirement is complete for now
+ * and not for good (`deferred`): it records no policy revision, or the revisions would be equal the moment
+ * the date passes and nothing would look at it again until its owner signs in anew.
  */
-export async function pendingSessionMayEnrollFactor(input: {
-  siteId: number;
-  userId: number;
-  authState: PhiAuthSessionState;
-}) {
-  if (input.authState !== PHI_AUTH_SESSION_STATES.factorEnrollmentRequired) {
-    return false;
-  }
-  const usable = await resolveWorkflowMethodKeys({
-    ...input,
-    authState: PHI_AUTH_SESSION_STATES.factorChallengeRequired,
-  });
-  return usable.length === 0;
-}
-
-/**
- * A grace deadline that has not passed yet: the requirement is announced and not in force. A sign-in
- * without the second factor is complete, and so is a running session -- complete for now and not for
- * good. Neither may record the policy revision it was checked against, or the revisions are equal the
- * moment the deadline passes and nothing looks at the session again until its owner signs in anew -- up
- * to the session's full lifetime.
- */
-function graceIsRunning(graceUntil: string | null) {
-  return graceUntil !== null && new Date(graceUntil).getTime() > Date.now();
-}
-
 export async function resolveRequiredSessionState(input: {
   siteId: number;
   userId: number;
@@ -159,43 +185,70 @@ export async function resolveRequiredSessionState(input: {
   if (!policy) {
     return complete(1, false);
   }
-  if (sessionHasSecondFactor(input.authMethodKeys)) {
-    return complete(policy.revision, false);
-  }
-  // Without a deadline the requirement binds from the next sign-in, and a session that is already
-  // complete stays so. A deadline ahead binds nobody yet; one passed -- or set in the past -- binds every
-  // sign-in and every running session.
-  const required = siteFactorPolicyRequiresSecondFactor(policy.factorPolicy, input.coreRoleFlags);
-  const deferred = required && graceIsRunning(policy.factorPolicy.graceUntil);
-  const binds = required && !deferred && (policy.factorPolicy.graceUntil !== null || input.login);
+  const demand = readPhiFactorDemand(policy.factorPolicy, input.coreRoleFlags);
+  const binding = demand.running
+    ? (input.login ? demand.interim : null)
+    : demand.graceUntil !== null || input.login ? demand.requirement : null;
   const available = enabledSecondFactorMethodKeys(settings.methods);
-  if (!binds) {
-    // A sign-in asks whoever has a factor the Site can check, whether the policy demands one or not:
-    // somebody who set one up counts on it.
-    if (input.login && available.length > 0) {
-      const enrolled = await listConfirmedSecondFactorMethodKeys(input.userId, input.siteId);
-      const usable = available.filter((key) => enrolled.includes(key));
-      if (usable.length > 0) {
-        return {
-          state: PHI_AUTH_SESSION_STATES.factorChallengeRequired as PhiAuthSessionState,
-          policyRevision: policy.revision,
-          deferred: false,
-          methodKeys: usable,
-        };
-      }
-    }
-    // `0` is older than every revision: a session begun or kept under the deadline is asked again.
-    return complete(deferred ? 0 : policy.revision, deferred);
+  /*
+   * A second step of a method the Site has switched off counts for nothing. The first key is the sign-in
+   * itself: a passkey sign-in stands for itself.
+   */
+  const counted = input.authMethodKeys.filter((key, index) =>
+    index === 0 ||
+    !(PHI_AUTH_SECOND_FACTOR_METHOD_KEYS as readonly string[]).includes(key) ||
+    (available as readonly string[]).includes(key));
+  // A session that carries a strong factor meets every level and is challenged with nothing.
+  const sessionStrong = counted.some(isPhiAuthStrongFactorMethodKey);
+  const askAccount = !sessionStrong && available.length > 0 && (
+    input.login || binding !== null || (demand.running && counted.includes("recovery-code"))
+  );
+  const enrolled = askAccount ? await listConfirmedSecondFactorMethodKeys(input.userId, input.siteId) : [];
+  const usable = usableSecondFactorMethodKeys(available, enrolled);
+  const usableStrong = usable.some(isPhiAuthStrongFactorMethodKey);
+  // The account holds factors of switched-off methods only: a recovery code has nothing to stand in for.
+  const switchedOffOnly = usable.length === 0 && enrolled.length > 0;
+  const keys = switchedOffOnly ? counted.filter((key) => key !== "recovery-code") : counted;
+  const hasStrong = sessionStrong || usableStrong;
+  const deferred = demand.running && !meetsFactorRequirement(demand.requirement!, keys, hasStrong);
+  // `0` is older than every revision: a session begun or kept under the date is asked again.
+  const settled = () => complete(deferred ? 0 : policy.revision, deferred);
+  if (!input.login && binding === null) {
+    return settled();
   }
-  if (available.length === 0) {
-    throw new Error("AUTH_REQUIRED_FACTOR_UNAVAILABLE");
-  }
-  const enrolled = await listConfirmedSecondFactorMethodKeys(input.userId, input.siteId);
-  return {
-    ...pickWorkflowMethodKeys(available, enrolled),
+  const unmet = binding !== null && !meetsFactorRequirement(binding, keys, hasStrong);
+  const waiting = (state: PhiAuthSessionState, methodKeys: PhiAuthSecondFactorMethodKey[]) => ({
+    state,
     policyRevision: policy.revision,
     deferred: false,
-  };
+    methodKeys,
+  });
+  /*
+   * A sign-in asks whoever has a factor the Site can check, whether the policy demands one or not:
+   * somebody who set one up counts on it. A strong factor is asked unless the session carries one (or a
+   * recovery code); the e-mail code unless it carries any second factor.
+   */
+  const answered = usableStrong
+    ? sessionStrong || keys.includes("recovery-code")
+    : sessionHasSecondFactor(keys);
+  if (usable.length > 0 && !answered && (input.login || unmet)) {
+    return waiting(PHI_AUTH_SESSION_STATES.factorChallengeRequired, usable);
+  }
+  // Required and only switched-off factors held: one of them is answered before another is set up.
+  if (unmet && switchedOffOnly) {
+    const asked = askedSecondFactorMethodKeys(available, enrolled);
+    if (!input.authMethodKeys.some((key) => key === "recovery-code" || (asked as readonly string[]).includes(key))) {
+      return waiting(PHI_AUTH_SESSION_STATES.factorChallengeRequired, asked);
+    }
+  }
+  if (unmet) {
+    const methodKeys = methodKeysMeeting(binding, available);
+    if (methodKeys.length === 0) {
+      throw new Error("AUTH_REQUIRED_FACTOR_UNAVAILABLE");
+    }
+    return waiting(PHI_AUTH_SESSION_STATES.factorEnrollmentRequired, methodKeys);
+  }
+  return settled();
 }
 
 /**
@@ -291,7 +344,12 @@ export async function beginSiteAuthenticationSession(input: {
   };
 }
 
-export async function completeSiteAuthenticationSession(input: {
+/**
+ * Records the factor a waiting sign-in just gave, and asks the policy again: a factor that does not meet
+ * what binds (an e-mail code under `strong-second-factor`) leaves the session waiting to enroll one that
+ * does. Only a complete answer ends the browser's other sessions.
+ */
+export async function settleSiteAuthenticationSession(input: {
   sessionId: string;
   siteId: number;
   userId: number;
@@ -299,17 +357,25 @@ export async function completeSiteAuthenticationSession(input: {
   authMethodKeys: readonly string[];
   completedMethodKey: PhiAuthSecondFactorMethodKey | "recovery-code";
 }) {
-  const policy = await getSiteAuthPolicy(input.siteId);
-  const policyRevision = policy?.revision ?? 1;
+  const required = await resolveRequiredSessionState({
+    siteId: input.siteId,
+    userId: input.userId,
+    coreRoleFlags: input.coreRoleFlags,
+    authMethodKeys: [...new Set([...input.authMethodKeys, input.completedMethodKey])],
+    login: true,
+  });
+  const done = required.state === PHI_AUTH_SESSION_STATES.complete;
   await updateUserSessionAuthState({
     sessionId: input.sessionId,
-    authState: PHI_AUTH_SESSION_STATES.complete,
-    authPolicyRevision: policyRevision,
-    assuranceLevel: 2,
+    authState: required.state,
+    authPolicyRevision: required.policyRevision,
+    ...(done ? { assuranceLevel: 2 } : {}),
     authMethodKey: input.completedMethodKey,
   });
-  await supersedeDeviceSessions({ sessionId: input.sessionId, userId: input.userId, siteId: input.siteId });
-  return { state: PHI_AUTH_SESSION_STATES.complete, policyRevision } as const;
+  if (done) {
+    await supersedeDeviceSessions({ sessionId: input.sessionId, userId: input.userId, siteId: input.siteId });
+  }
+  return required;
 }
 
 export async function reevaluateCompleteSession(input: {
