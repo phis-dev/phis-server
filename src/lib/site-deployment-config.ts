@@ -860,7 +860,8 @@ ${lines.map((line) => `${line}\n`).join("")}`;
 
 /**
  * The unit `phis-site update` starts to build: as the Site's account, in its slice, one build at a time per
- * host (`build-run` waits for its turn), with an npm cache of the Site's own.
+ * host (`build-run` waits for its turn), with an npm cache of the Site's own. It loads the Site's key as the
+ * Site's units do: `next build` evaluates the Site's routes and asks Core for what it renders.
  */
 export function buildSystemdBuildUnit(
   site: SiteDeploymentRecord,
@@ -878,7 +879,7 @@ Type=oneshot
 ${renderSystemdAccountLines(site, settings)}WorkingDirectory=${source}
 Slice=${resolveSiteSliceName(site.key)}
 ${buildMemoryMaxMb === undefined ? "" : renderSystemdMemoryMaxLines(buildMemoryMaxMb)}OOMScoreAdjust=500
-${renderSystemdHardeningLines(options)}Environment=npm_config_cache=${source}/.phis/npm-cache
+${renderSystemdCredentialLines(site, settings)}${renderSystemdHardeningLines(options)}Environment=npm_config_cache=${source}/.phis/npm-cache
 ExecStart=${resolveSiteCliPath(site, settings)} build-run ${site.key}
 ${renderSystemdMemoryKillLines(site, settings, "build")}# Up to ${SITE_BUILD_LOCK_WAIT_SECONDS} s waiting for a free build slot of the host, plus ${SITE_BUILD_RUN_SECONDS} s for the build.
 TimeoutStartSec=${SITE_BUILD_TIMEOUT_SECONDS}
@@ -967,11 +968,16 @@ PrivateTmp=yes
 ${options.inaccessiblePaths.map((value) => `InaccessiblePaths=-${value}`).join("\n")}${options.inaccessiblePaths.length ? "\n" : ""}`;
 }
 
-function renderSystemdServiceCommon(site: SiteDeploymentRecord, settings: SiteDeploymentSettings | undefined, options: SiteRenderOptions | undefined) {
+/** The Site's key as a systemd credential, for every unit that runs the Site's code: its instances and its build. */
+function renderSystemdCredentialLines(site: SiteDeploymentRecord, settings?: SiteDeploymentSettings) {
   const credentialFile = `${requireUnitSourcePath(site, settings)}/${PHIS_SITE_CREDENTIAL_FILE}`;
   return `# The Site's transport key (phis site credential), read by the Site from $CREDENTIALS_DIRECTORY/${PHIS_SITE_CREDENTIAL_NAME}.
 LoadCredential=${PHIS_SITE_CREDENTIAL_NAME}:${credentialFile}
-${renderSystemdHardeningLines(options)}# Rendered Public pages are kept in this process's memory, 128 MB unless set here. Every instance holds
+`;
+}
+
+function renderSystemdServiceCommon(site: SiteDeploymentRecord, settings: SiteDeploymentSettings | undefined, options: SiteRenderOptions | undefined) {
+  return `${renderSystemdCredentialLines(site, settings)}${renderSystemdHardeningLines(options)}# Rendered Public pages are kept in this process's memory, 128 MB unless set here. Every instance holds
 # its own, so size the host for all of them.
 #Environment=PHIS_RENDER_CACHE_MB=128
 `;

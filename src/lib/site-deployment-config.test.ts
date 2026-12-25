@@ -105,6 +105,15 @@ describe("the generated systemd unit", () => {
     expect(second?.[1]).toBe(first?.[1]);
     expect(buildSystemdUnit(site, settings, hidden)).not.toMatch(/internalToken|PHIS_TOKEN/);
   });
+
+  it("loads the same credential file into the build unit as into the Site's units", () => {
+    // `next build` runs the Site's code, which reads its key from $CREDENTIALS_DIRECTORY as the running Site does.
+    const credentialLines = (unit: string) => unit.match(/^LoadCredential=.*$/gmu);
+    const build = credentialLines(buildSystemdBuildUnit(site, settings, hidden));
+    expect(build).toHaveLength(1);
+    expect(credentialLines(buildSystemdUnit(site, settings, hidden))).toEqual(build);
+    expect(credentialLines(buildSystemdUnit(site, numbered(settings, site.key, 2), hidden))).toEqual(build);
+  });
 });
 
 describe("the account a Site's unit runs as (0.15)", () => {
@@ -467,6 +476,8 @@ Slice=phis-site-acme.slice
 MemoryMax=2048M
 MemorySwapMax=0
 OOMScoreAdjust=500
+# The Site's transport key (phis site credential), read by the Site from $CREDENTIALS_DIRECTORY/phis-site-credential.
+LoadCredential=phis-site-credential:/srv/phis/sites/acme/config/phis-site-credential
 # The Site gains no privileges, has its own /tmp and sees none of the Core's directories.
 NoNewPrivileges=yes
 PrivateTmp=yes

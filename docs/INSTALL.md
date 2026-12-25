@@ -506,7 +506,7 @@ root's, and run its `install.sh` there. It holds `/etc/phis/sites/acme.json`, fr
 Site's paths, static pool, instances and build unit.
 
 An installed Site keeps its old units. What a later release changes in them (0.18: the soft memory limit, no
-swap under a limit, and the record of a kill for lack of memory) arrives only when the bundle is rendered again:
+swap under a limit, and the record of a kill for lack of memory; 0.18.1: the Site's key in the build unit) arrives only when the bundle is rendered again:
 
 ```sh
 phis site config bundle --key acme --out "$out"      # a new, empty directory, as above
@@ -529,7 +529,7 @@ sudo -u phis phis-site init acme --path /srv/phis/sites/acme --api-base-url http
 - The Site row must exist, and the target must not exist or hold nothing but the Site's secret files;
   otherwise use `phis-site reconcile`.
 - The key lies in `config/phis-site-credential` (mode `0600`); the Site's unit loads it as a systemd
-  credential (`LoadCredential=phis-site-credential:<file>`), and the Site reads it from
+  credential (`LoadCredential=phis-site-credential:<file>`), as does its build unit, and the Site reads it from
   `$CREDENTIALS_DIRECTORY` only. Without the credential the Site does not start. `phis site credential issue
   --out` makes and registers the key in one step on a single host.
 - `--path` defaults to the host file's source path; inside the Site's directory `<key>` may be left out.
@@ -705,7 +705,9 @@ The systemd unit runs `/usr/bin/node server.js` as `phis` in the instance path w
 `#Environment=PHIS_RENDER_CACHE_MB=128` commented out; uncomment and change it if the default does not
 fit. `LoadCredential=phis-site-credential:/srv/phis/sites/acme/config/phis-site-credential` hands the
 Site its key (step 6); systemd reads the file as root and gives the process a copy under
-`$CREDENTIALS_DIRECTORY`, so the file itself may stay root's. Check the Node path, then:
+`$CREDENTIALS_DIRECTORY`, so the file itself may stay root's. The build unit,
+`phis-site-acme@build.service`, carries the same line: `phis-site update` builds there, and the build runs
+the Site's code. Check the Node path, then:
 
 ```sh
 systemctl daemon-reload

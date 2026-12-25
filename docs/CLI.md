@@ -1058,7 +1058,10 @@ Site's account writes:
 - `build`: `phis-site-<key>@build.service`, the unit that builds: `Type=oneshot` as the Site's account, in its
   slice, hardened like the Site's units, `npm_config_cache` in the Site's tree,
   `ExecStart=<cliPath> build-run <key>`, `TimeoutStartSec=10400` (the up to 5000 s `phis-site` waits for a
-  free build slot of the host, plus 5400 s for the build itself).
+  free build slot of the host, plus 5400 s for the build itself). It loads the Site's key as the Site's units
+  do (`LoadCredential=phis-site-credential:<source path>/config/phis-site-credential`): the build runs the
+  Site's code, which asks Core. A build outside this unit (a host file without `buildUnit`, or none) gets no
+  `$CREDENTIALS_DIRECTORY` from `phis-site`.
 - `polkit`: `/etc/polkit-1/rules.d/60-phis-site-<key>.rules`: the Site's account may `restart` its own units and
   `start` and `stop` its build, nothing else. Needs the package `polkitd`.
 - `host`: `/etc/phis/sites/<key>.json` (`PhisSiteHostFile`): source, static pool, build unit, and per instance

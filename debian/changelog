@@ -1,3 +1,10 @@
+phis (0.18.1-1) unstable; urgency=medium
+
+  * Fix: the rendered build unit of a Site loads the Site's key, so
+    phis-site update builds; render and install every Site's units again.
+
+ -- Marius Schumacher <marius.schumacher@phisys.com>  Fri, 25 Dec 2026 01:32:38 +0000
+
 phis (0.18.0-1) unstable; urgency=medium
 
   * Upgrade: an existing database needs the hand statements of 0.18, run
