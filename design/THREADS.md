@@ -179,8 +179,10 @@ the recipient's language, and a link to the conversation in the first of Account
 enters (their effective Core roles) and whose published Modules run the threads Module, otherwise in the
 App (`/app/conversations`). Decided per recipient when the mail is written: the roles come with the
 addressees, the Areas running the threads Module are read once. On opening, reopening and escalating to a
-Warning or an Error -- a reopening at most once a day, an escalation at once -- and on resolving where the
-opening was mailed; never for a repeat, never for an Info.
+Warning or an Error -- a reopening at most once a day, an escalation at once --, again once a day while it stays
+open, and on resolving where the opening was mailed; never for a repeat, never for an Info. The daily mail
+("Still open: ...") goes to those the notice addresses that day, shows the current message, writes none and
+moves nobody's unread; `notifications.deliver` sends it (`remindOpenPhisNotices`).
 
 **Limits.** At most 50 unresolved notices per sender and Site and 20 keys per topic; values of at most 500
 characters. A raise beyond a limit is refused and logged (`notice.refused`). A repeat costs one write, so a

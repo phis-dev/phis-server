@@ -477,6 +477,11 @@ front of is infrastructure work, and belongs with
 
 ## Server Add-ons
 
+- **What the daily notice mail and the event order leave open (2026-12-29).** Not decided: a copy of a notice
+  mail to the operator after some days (Core knows no operator address today); an operator command that sets a
+  stuck event aside instead of hand SQL; in `@phis/shop`, whether an event for a subscription it does not know is
+  acknowledged and reported rather than refused.
+
 - **`users:v1` phone search across spellings.** The member picker matches a telephone number as a substring
   of the stored digits with the query's leading zeros dropped, so `079 555 01 02` finds `+41 79 555 01 02`
   and the national spelling, but `+41 79 555 01 02` does not find `079 555 01 02`: the digits do not say

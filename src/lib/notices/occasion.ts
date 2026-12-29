@@ -17,7 +17,7 @@ import { findPhisNoticeTopic } from "./topics";
 import { renderPhisNoticeEscalationLine } from "./words";
 
 /**
- * Core's occasion `staff_notice`: the mail that tells a notice's audience it was opened, reopened or
+ * Core's occasion `staff_notice`: the mail that tells a notice's audience it was opened, reopened, is still open or
  * resolved (design/NOTIFICATIONS.md; design/THREADS.md, "Notices"). The outbox row names the thread, the
  * message and the Area the link opens for its recipient; the words are read when the mail is sent -- Core's
  * frame in Core's words, the topic's subject and the lines of that message in the reader's language, and a
@@ -62,11 +62,13 @@ function readMailArea(value: unknown): PhisStaffNoticeMailArea | null {
 const WORDS = {
   subjectResolved: "Resolved: %1",
   subjectEscalated: "Escalated: %1",
+  subjectReminder: "Still open: %1",
   salutation: "Hello %1,",
   opened: "Something at %1 needs a person:",
   reopened: "This needs a person at %1 again:",
   escalated: "This became more urgent at %1:",
   resolved: "This was resolved at %1:",
+  reminder: "This still needs a person at %1:",
   link: "The conversation: %1",
 };
 
@@ -103,6 +105,8 @@ export async function composePhisStaffNoticeMail(input: {
   ]);
   if (!notice || !message) return { drop: "The notice is gone." };
   const event = message.meta.event;
+  // The daily mail of a notice still open: the current message again, in a frame that says so.
+  const reminder = input.params.reminder === true;
   if (event !== "resolved" && (notice.flags & PhisNoticeFlag.Resolved) !== 0) {
     return { drop: "The notice was resolved before its mail went out." };
   }
@@ -115,10 +119,11 @@ export async function composePhisStaffNoticeMail(input: {
   const [[subject], topicLines, frameSubject, salutation, intro, link, escalation] = await Promise.all([
     translatePhisNoticeLines(topic, "subject", locale),
     translatePhisNoticeLines(topic, event === "resolved" ? "resolved" : "lines", locale),
-    event === "resolved" ? translate(WORDS.subjectResolved, "staff notice email subject resolved")
+    reminder ? translate(WORDS.subjectReminder, "staff notice email subject reminder")
+      : event === "resolved" ? translate(WORDS.subjectResolved, "staff notice email subject resolved")
       : event === "escalated" ? translate(WORDS.subjectEscalated, "staff notice email subject escalated") : Promise.resolve("%1"),
     translate(WORDS.salutation, "email salutation"),
-    translate(WORDS[event], `staff notice email ${event}`),
+    translate(WORDS[reminder ? "reminder" : event], `staff notice email ${reminder ? "reminder" : event}`),
     translate(WORDS.link, "staff notice email conversation link"),
     event === "escalated" && message.meta.severity !== undefined ? renderPhisNoticeEscalationLine(message.meta.severity, locale) : Promise.resolve(null),
   ]);

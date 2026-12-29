@@ -50,6 +50,7 @@ import {
   settlePhiNotificationsUndeliverableNotices,
   settlePhiSiteMemoryKilledNotices,
 } from "@/lib/notices/core-conditions";
+import { remindOpenPhisNotices } from "@/lib/notices/raise";
 import { collectDuePhisPaymentRecords, reconcileUnresolvedPhisPayments, runDuePhisPaymentSubscriptions } from "@/lib/payments/runtime";
 import { failPhisProviderDocuments, phisProviderDocumentCollector, removeExpiredPhisBillingDocuments, voidIncompletePhisBillingDocuments } from "@/lib/billing/documents";
 import { listPhisBillingListeners } from "@/lib/billing/capability";
@@ -186,8 +187,9 @@ export const PHI_CORE_JOBS: readonly PhiCoreJob[] = Object.freeze([
   {
     id: "notifications.deliver",
     schedule: { every: "5m" },
-    summary: "Sends what the notification outbox still owes, and tells the Admins where a Site's mails are given up or its confirmation codes are close to their daily limit.",
+    summary: "Mails open notices again once a day, sends what the notification outbox still owes, and tells the Admins where a Site's mails are given up or its confirmation codes are close to their daily limit.",
     async run() {
+      await remindOpenPhisNotices();
       await drainPhiNotifications(500);
       await settlePhiNotificationsUndeliverableNotices();
       await settlePhiEmailProofsLimitNotices();

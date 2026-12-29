@@ -16,10 +16,13 @@ import { enqueuePhiNotificationWithDb } from "@/db/notifications";
 import {
   countOpenPhisNotices,
   escalatePhisNotice,
+  claimPhisNoticeReminder,
   insertPhisNotice,
   listOpenPhisNotices,
   listPhisNoticeAddressees,
+  listPhisNoticesDueForReminder,
   lockPhisNoticeSender,
+  PHIS_NOTICE_MAIL_INTERVAL_HOURS,
   projectPhisNoticeState,
   readPhisNoticeForUpdate,
   reopenPhisNotice,
@@ -31,7 +34,7 @@ import {
 import { readAvailablePhisProviderIds } from "@/lib/addons/capability-snapshot";
 import { listPhiCountingLadders } from "@/lib/addons/ladders";
 import { getPool, withTransaction } from "@/lib/db";
-import { logRuntimeEvent } from "@/lib/log";
+import { logRuntimeEvent, normalizeLogThrowable } from "@/lib/log";
 
 import { PHIS_STAFF_NOTICE_OCCASION, phisStaffNoticeMailArea, readPhisThreadsAreas } from "./occasion";
 import { escapePhisNoticeMarkdown, renderPhisNoticeForThread } from "./render";
@@ -48,7 +51,8 @@ import { findPhiCoreNoticeTopic, type PhisNoticeTopic } from "./topics";
  *   now declares a higher severity (a new message, unread again), or reopens a resolved one with a new message.
  * - **resolve** writes the closing lines, flags it Resolved and archives the thread.
  * - **mail** (`staff_notice`): on opening, reopening and escalating to a Warning or an Error, a reopening at
- *   most once a day; on resolving where the opening was mailed. Info is a thread only. Written to the outbox
+ *   most once a day; again once a day while it stays open (`remindOpenPhisNotices`); on resolving where the
+ *   opening was mailed. Info is a thread only. Written to the outbox
  *   in the same transaction as the notice, to everybody it addresses then, each with the Area its link opens
  *   for them; the drain sends.
  */
@@ -60,7 +64,7 @@ function refuse(message: string): never {
 }
 
 /** A reopening mails the audience at most once in this long. */
-const REOPEN_MAIL_INTERVAL_MS = 24 * 60 * 60 * 1000;
+const REOPEN_MAIL_INTERVAL_MS = PHIS_NOTICE_MAIL_INTERVAL_HOURS * 60 * 60 * 1000;
 /** The longest path a `path` value may be, as an occasion's. */
 const PATH_MAX_LENGTH = 1024;
 
@@ -121,7 +125,7 @@ async function readCountingLadders(siteId: number) {
  */
 async function enqueueNoticeMail(
   db: Pick<PoolClient, "query">,
-  input: { siteId: number; threadId: number; messageId: number; counting: readonly string[] },
+  input: { siteId: number; threadId: number; messageId: number; counting: readonly string[]; reminder?: boolean },
 ) {
   const recipients = await listPhisNoticeAddressees(db, input);
   if (recipients.length === 0) return 0;
@@ -131,9 +135,11 @@ async function enqueueNoticeMail(
       siteId: input.siteId,
       occasion: PHIS_STAFF_NOTICE_OCCASION,
       recipient: { userId },
-      params: { threadId: input.threadId, messageId: input.messageId, area: phisStaffNoticeMailArea({ coreRoleFlags, threadsAreas }) },
+      params: { threadId: input.threadId, messageId: input.messageId, area: phisStaffNoticeMailArea({ coreRoleFlags, threadsAreas }),
+        ...(input.reminder ? { reminder: true } : {}) },
       // One row per person and message: the key is unique per Site, not per recipient.
-      dedupeKey: `notice:${input.threadId}:${input.messageId}:${userId}`,
+      // A reminder repeats a message on purpose; `claimPhisNoticeReminder` is what lets it out once a day.
+      dedupeKey: input.reminder ? null : `notice:${input.threadId}:${input.messageId}:${userId}`,
     });
   }
   return recipients.length;
@@ -309,6 +315,37 @@ export async function resolvePhisNotice(
     return resolveLocked(client, topic, { siteId: input.siteId, key, params, counting });
   });
   return notice ? projectPhisNoticeState(notice) : null;
+}
+
+/**
+ * Mails every open Warning and Error to those it addresses now, once a day while it stays open, whoever sent it
+ * (owner 2026-12-25): the first mail is read once and forgotten, the cause is still there. No message is written
+ * and nobody's unread moves. Called by `notifications.deliver`; never throws, one notice failing is logged and
+ * the others go on. Answers how many notices were mailed again.
+ */
+export async function remindOpenPhisNotices(): Promise<number> {
+  let reminded = 0;
+  try {
+    const counting = new Map<number, readonly string[]>();
+    for (const { siteId, threadId } of await listPhisNoticesDueForReminder(getPool())) {
+      try {
+        if (!counting.has(siteId)) counting.set(siteId, await readCountingLadders(siteId));
+        reminded += await withTransaction(async (client) => {
+          const claimed = await claimPhisNoticeReminder(client, threadId);
+          if (!claimed) return 0;
+          await enqueueNoticeMail(client, { siteId, threadId, messageId: claimed.messageId, counting: counting.get(siteId)!, reminder: true });
+          return 1;
+        });
+      } catch (error) {
+        logRuntimeEvent("error", "notice.reminder_failed", {
+          message: "An open notice could not be mailed again.", error: normalizeLogThrowable(error), meta: { siteId, threadId },
+        });
+      }
+    }
+  } catch (error) {
+    logRuntimeEvent("error", "notice.reminder_failed", { message: "The open notices could not be read.", error: normalizeLogThrowable(error) });
+  }
+  return reminded;
 }
 
 /** One sender's open notices on a Site, oldest first. */

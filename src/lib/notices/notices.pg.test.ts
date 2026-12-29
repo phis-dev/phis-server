@@ -76,7 +76,7 @@ import { buildPhisAddonNoticesCapability } from "@/lib/addons/notices-capability
 import { PHI_CORE_ACCOUNTING_LADDER } from "@/lib/authorization";
 
 import { composePhisStaffNoticeMail } from "./occasion";
-import { raisePhiCoreNotice, resolvePhiCoreNotice } from "./raise";
+import { raisePhiCoreNotice, remindOpenPhisNotices, resolvePhiCoreNotice } from "./raise";
 
 async function claimRole(site: PhiTestSite, userId: number, flags: number) {
   const pool = await requirePhiTestDatabase();
@@ -323,6 +323,49 @@ describe("notices", () => {
     expect(await composePhisStaffNoticeMail({
       siteId: site.id, siteName: "Shop", params: first!.params, locale: "en", recipientName: "Ann", publicBaseUrl: "https://shop.invalid",
     })).toMatchObject({ drop: expect.any(String) });
+  });
+
+  it("mails an open Warning again once a day, and neither an Info nor a resolved one", async () => {
+    const pool = await requirePhiTestDatabase();
+    const site = await createPhiTestSite("notices-reminder");
+    await person(site, PhiBaseRole.Admin);
+    const holder = await person(site, PhiBaseRole.Staff);
+    await grant(site, holder, ADDON, 1, 1);
+    const notices = capability(site);
+    await notices.raise({ topic: "series-missing", params: { kind: "invoice", waiting: "2", settings: "/admin/x" } });
+    await notices.raise({ topic: "series-missing", key: "gone", params: { kind: "invoice", waiting: "2", settings: "/admin/x" } });
+    await notices.resolve({ topic: "series-missing", key: "gone", params: { issued: "2" } });
+    await notices.raise({ topic: "admins-only", params: {} });
+    const before = (await mails(site)).length;
+    const aDayPasses = () => pool.query(
+      `UPDATE phis.thread_notices SET first_raised_at = first_raised_at - INTERVAL '25 hours', last_mailed_at = last_mailed_at - INTERVAL '25 hours' WHERE site_id = $1`, [site.id]);
+
+    await remindOpenPhisNotices();
+    expect(await mails(site)).toHaveLength(before);
+
+    await aDayPasses();
+    await notices.raise({ topic: "series-missing", params: { kind: "invoice", waiting: "7", settings: "/admin/x" } });
+    // Two runs at once, as two instances would: one mail.
+    await Promise.all([remindOpenPhisNotices(), remindOpenPhisNotices()]);
+    await remindOpenPhisNotices();
+    const sent = (await mails(site)).slice(before);
+    expect(sent.map((row) => row.recipient_user_id)).toEqual([holder]);
+    expect(await composePhisStaffNoticeMail({
+      siteId: site.id, siteName: "Shop", params: sent[0]!.params, locale: "en", recipientName: "Ann", publicBaseUrl: "https://shop.invalid",
+    })).toMatchObject({
+      subject: "Still open: Invoices cannot be issued (invoice)",
+      text: expect.stringContaining("This still needs a person at Shop:\n\n7 sales wait"),
+    });
+
+    // The next day once more, then its resolve is mailed and nothing follows.
+    await aDayPasses();
+    await remindOpenPhisNotices();
+    expect(await mails(site)).toHaveLength(before + 2);
+    await notices.resolve({ topic: "series-missing", params: { issued: "7" } });
+    expect(await mails(site)).toHaveLength(before + 3);
+    await aDayPasses();
+    await remindOpenPhisNotices();
+    expect(await mails(site)).toHaveLength(before + 3);
   });
 
   it("refuses what the topic does not declare, a bad key or value, beyond its limits, and an unverified hook", async () => {

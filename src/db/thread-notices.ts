@@ -3,7 +3,7 @@ import "server-only";
 import type { PoolClient } from "pg";
 
 import { PHI_CORE_ROLE_PROVIDER_ID, PhiBaseRole } from "@phis/contracts/access";
-import { PhisNoticeFlag, type PhisNoticeSeverityValue, type PhisNoticeState } from "@phis/contracts/notices";
+import { PhisNoticeFlag, PhisNoticeSeverity, type PhisNoticeSeverityValue, type PhisNoticeState } from "@phis/contracts/notices";
 import { PhiGroupMembershipFlags } from "@phis/contracts/site-groups";
 import { PhisThreadKind, PhisThreadStatus } from "@phis/contracts/threads";
 
@@ -676,6 +676,44 @@ export async function listOpenPhisNoticesOfTopic(db: DbQueryable, providerId: st
     [providerId, topic],
   );
   return rows.map(mapNotice);
+}
+
+/** Everybody a notice addresses is mailed about it at most once in this long: a reopening, and again while it stays open. */
+export const PHIS_NOTICE_MAIL_INTERVAL_HOURS = 24;
+
+const REMINDER_DUE_SQL = `(notice.flags & ${PhisNoticeFlag.Resolved}) = 0 AND notice.severity > ${PhisNoticeSeverity.Info}
+  AND COALESCE(notice.last_mailed_at, notice.first_raised_at) <= NOW() - INTERVAL '${PHIS_NOTICE_MAIL_INTERVAL_HOURS} hours'`;
+
+/**
+ * The open Warnings and Errors of every Site and sender whose audience was last mailed a day ago or longer.
+ * Bounded by the open limit per sender and Site.
+ */
+export async function listPhisNoticesDueForReminder(db: DbQueryable): Promise<{ siteId: number; threadId: number }[]> {
+  const { rows } = await db.query<{ site_id: number; thread_id: number }>(
+    `SELECT notice.site_id, notice.thread_id FROM phis.thread_notices notice WHERE ${REMINDER_DUE_SQL} ORDER BY notice.site_id, notice.thread_id`,
+  );
+  return rows.map((row) => ({ siteId: row.site_id, threadId: row.thread_id }));
+}
+
+/**
+ * Takes one notice's reminder of today, on the caller's transaction: `last_mailed_at` moves, and the message of
+ * its current raise is answered for the mail. Null where it was resolved or mailed since it was listed.
+ */
+export async function claimPhisNoticeReminder(db: DbQueryable, threadId: number): Promise<{ messageId: number } | null> {
+  const { rows } = await db.query<{ message_id: number }>(
+    `UPDATE phis.thread_notices AS notice
+     SET last_mailed_at = NOW()
+     FROM (
+       SELECT message.id AS message_id FROM phis.thread_messages message
+       WHERE message.thread_id = $1 AND message.meta #>> '{notice,event}' IN ${RAISE_EVENTS_SQL}
+       ORDER BY message.id DESC
+       LIMIT 1
+     ) current_message
+     WHERE notice.thread_id = $1 AND ${REMINDER_DUE_SQL}
+     RETURNING current_message.message_id`,
+    [threadId],
+  );
+  return rows[0] ? { messageId: rows[0].message_id } : null;
 }
 
 /** The notice of one thread, or null where the thread carries none. */
