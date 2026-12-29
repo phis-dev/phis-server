@@ -79,6 +79,16 @@ describe("translation change markers through /api/v1/tr and /api/v1/site", () =>
     return response.json();
   }
 
+  async function stored(msgs: string[], extra: Record<string, unknown> = {}): Promise<{ translations: Array<string | null> }> {
+    const response = await translate(new Request("http://phis.test/api/v1/tr", {
+      method: "POST",
+      headers: headers(),
+      body: JSON.stringify({ locale: "de", msgs, ctx: "Web UI label", stored: true, ...extra }),
+    }));
+    expect(response.status).toBe(200);
+    return response.json();
+  }
+
   async function storedTranslation(msg: string) {
     const pool = await requirePhiTestDatabase();
     const { rows } = await pool.query<{ msg_id: number; translation: string }>(
@@ -178,5 +188,41 @@ describe("translation change markers through /api/v1/tr and /api/v1/site", () =>
 
     expect(await storedTranslation("Outage probe")).toBeNull();
     expect(await markers()).toEqual(before);
+  });
+
+  it("answers a stored read from the store alone: what is held, null for the rest, no provider asked", async () => {
+    provider.mockImplementation((msgs) => Response.json({ translations: msgs.map((msg) => `DE ${msg}`) }));
+    await tr("Held probe");
+    provider.mockClear();
+
+    expect(await stored(["Missing probe", "Held probe", "Missing probe"])).toEqual({ translations: [null, "DE Held probe", null] });
+    // Another context is another message, and another format another context.
+    expect(await stored(["Held probe"], { format: "html" })).toEqual({ translations: [null] });
+    expect(provider).not.toHaveBeenCalled();
+    expect(await storedTranslation("Missing probe")).toBeNull();
+  });
+
+  it("records the message it lacks, and answers the translation somebody then writes, with the marker moved", async () => {
+    expect(await stored(["Later probe"])).toEqual({ translations: [null] });
+    const before = await markers();
+    const pool = await requirePhiTestDatabase();
+    const { rows: [message] } = await pool.query<{ id: number }>("SELECT id FROM phis.tr_site_msg WHERE site_id = $1 AND msg = 'Later probe'", [site.id]);
+    expect(message).toBeDefined();
+    await pool.query("INSERT INTO phis.tr_site_lang (msg_id, locale, translation) VALUES ($1, 'de', 'Geprüft')", [message!.id]);
+    expect((await markers()).site).not.toBe(before.site);
+    expect(await stored(["Later probe"])).toEqual({ translations: ["Geprüft"] });
+  });
+
+  it("answers a text in the Site's language as written, and a foreign text from its external unit", async () => {
+    expect(await stored(["As written"], { locale: "en" })).toEqual({ translations: ["As written"] });
+    expect(await stored(["Haftung"], { locale: "en", sourceLocale: "de" })).toEqual({ translations: [null] });
+    provider.mockImplementation((msgs) => Response.json({ translations: msgs.map((msg) => `EN ${msg}`) }));
+    await translate(new Request("http://phis.test/api/v1/tr", {
+      method: "POST", headers: headers(),
+      body: JSON.stringify({ locale: "en", sourceLocale: "de", msgs: ["Haftung"], ctx: "Web UI label" }),
+    }));
+    provider.mockClear();
+    expect(await stored(["Haftung"], { locale: "en", sourceLocale: "de" })).toEqual({ translations: ["EN Haftung"] });
+    expect(provider).not.toHaveBeenCalled();
   });
 });

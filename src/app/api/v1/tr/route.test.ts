@@ -20,6 +20,7 @@ const mocks = vi.hoisted(() => ({
   getPhisConfigSync: vi.fn(),
   global: vi.fn(),
   site: vi.fn(),
+  stored: vi.fn(),
   /** SHA-256 hex of each active key -> its Site, as `phis.site_credentials` holds them. */
   keys: new Map<string, string>(),
   sites: new Map<string, { id: number; key: string; sourceLocale: string }>([
@@ -58,6 +59,7 @@ vi.mock("@/lib/translations", () => ({
   translateWithCache: async (input: { msg: string }) => (await mocks.global([input.msg], input))[0],
   translateBatchWithCache: async (input: { msgs: string[] }) => mocks.global(input.msgs, input),
   translateSiteTextsWithCache: async (input: { msgs: string[] }) => mocks.site(input.msgs, input),
+  readStoredSiteTranslations: async (input: { msgs: string[] }) => mocks.stored(input.msgs, input),
 }));
 
 const { POST } = await import("./route");
@@ -105,6 +107,30 @@ describe("POST /api/v1/tr with a Site's key", () => {
     expect(response.status).toBe(200);
     expect(await response.json()).toEqual({ translations: ["site:Welcome"] });
     expect(mocks.site).toHaveBeenCalledWith(["Welcome"], expect.objectContaining({ siteId: 1 }));
+    expect(mocks.global).not.toHaveBeenCalled();
+  });
+
+  it("answers what the Site's store holds and asks nobody else where the batch says stored", async () => {
+    mocks.stored.mockResolvedValue(["Haftung", null]);
+    const response = await ask("alpha-key", { locale: "de", msgs: ["Liability", "Scope"], format: "html", stored: true }, "alpha");
+    expect(response.status).toBe(200);
+    expect(await response.json()).toEqual({ translations: ["Haftung", null] });
+    expect(mocks.stored).toHaveBeenCalledWith(["Liability", "Scope"], expect.objectContaining({ siteId: 1, locale: "de", format: "html" }));
+    expect(mocks.site).not.toHaveBeenCalled();
+    expect(mocks.global).not.toHaveBeenCalled();
+  });
+
+  it("holds nothing for a locale the installation does not translate", async () => {
+    const response = await ask("alpha-key", { locale: "fr", msgs: ["Scope"], stored: true }, "alpha");
+    expect(await response.json()).toEqual({ translations: [null] });
+  });
+
+  it("refuses stored without a Site, for a single message and as anything but a boolean", async () => {
+    expect((await ask("alpha-key", { locale: "de", msgs: ["Scope"], stored: true })).status).toBe(400);
+    expect((await ask("alpha-key", { locale: "de", msg: "Scope", stored: true }, "alpha")).status).toBe(400);
+    expect((await ask("alpha-key", { locale: "de", msgs: ["Scope"], stored: "yes" }, "alpha")).status).toBe(400);
+    expect(mocks.stored).not.toHaveBeenCalled();
+    expect(mocks.site).not.toHaveBeenCalled();
     expect(mocks.global).not.toHaveBeenCalled();
   });
 

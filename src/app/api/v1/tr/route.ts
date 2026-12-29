@@ -13,6 +13,7 @@ import {
 import { resolvePhisTranslationWriteMode } from "@/lib/translation-write-mode";
 import { PHIS_APP_HEADER, PHIS_SITE_KEY_HEADER } from "@/lib/constants/http-headers";
 import {
+  readStoredSiteTranslations,
   trackTranslationStandIns,
   translateBatchWithCache,
   translateSiteTextsWithCache,
@@ -27,6 +28,8 @@ type TranslationPayload = {
   hash?: string | null;
   sourceLocale?: string | null;
   format?: "text" | "html" | null;
+  /** Only what the Site's store holds: a message without a translation is answered `null`, no provider asked. */
+  stored?: boolean | null;
 };
 
 function validatePayload(payload: TranslationPayload) {
@@ -78,6 +81,7 @@ function validateBatchPayload(payload: TranslationPayload) {
   const ctx = payload?.ctx ?? "";
   const sourceLocale = payload?.sourceLocale ?? null;
   const format = payload?.format ?? "text";
+  const stored = payload?.stored ?? false;
 
   if (
     typeof locale !== "string" ||
@@ -85,10 +89,11 @@ function validateBatchPayload(payload: TranslationPayload) {
     msgs.some((msg) => typeof msg !== "string") ||
     typeof ctx !== "string" ||
     (format !== "text" && format !== "html") ||
+    typeof stored !== "boolean" ||
     (sourceLocale !== undefined && sourceLocale !== null && typeof sourceLocale !== "string")
   ) {
     return NextResponse.json(
-      { error: "locale must be a string, msgs must be a string array, and format must be text or html." },
+      { error: "locale must be a string, msgs must be a string array, format must be text or html, and stored must be a boolean." },
       { status: 400 },
     );
   }
@@ -102,7 +107,7 @@ function validateBatchPayload(payload: TranslationPayload) {
     );
   }
 
-  return { locale, msgs, ctx, sourceLocale, format };
+  return { locale, msgs, ctx, sourceLocale, format, stored };
 }
 
 /**
@@ -281,15 +286,18 @@ async function handleBatchTranslation(request: Request, payload: TranslationPayl
   if (validated instanceof NextResponse) {
     return validated;
   }
-  const { locale, msgs, sourceLocale, format } = validated;
+  const { locale, msgs, sourceLocale, format, stored } = validated;
+  // The global store answers whoever asks it; what a text may not be read without is a Site's to say.
+  if (stored && !caller.explicitSiteKey) {
+    return NextResponse.json({ error: "stored reads a Site's own store, and this request names no Site." }, { status: 400 });
+  }
   const prepared = await prepareTranslation(request, caller, validated.ctx, locale);
   if (prepared.error) {
     return prepared.error;
   }
   if (!prepared.localeAllowed) {
-    return NextResponse.json(
-      { translations: msgs.map((msg) => (typeof msg === "string" ? msg : "")) },
-    );
+    // Source text for a locale nobody configured; asked for what is held, that is nothing.
+    return NextResponse.json({ translations: stored ? msgs.map(() => null) : msgs });
   }
   const { tokenMode, explicitSiteKey } = caller;
   const { ctx, normalizedLocale, write } = prepared;
@@ -300,6 +308,21 @@ async function handleBatchTranslation(request: Request, payload: TranslationPayl
         ? await resolveSiteFromHeaders(request.headers)
         : null;
     const effectiveSourceLocale = sourceLocale?.trim() || site?.sourceLocale || PHI_CANONICAL_SOURCE_LOCALE;
+    if (stored && site) {
+      // `null` is the answer, not a stand-in: it holds until the store changes, which moves the Site's marker.
+      return NextResponse.json({
+        translations: await readStoredSiteTranslations({
+          siteId: site.id,
+          locale,
+          sourceLocale: effectiveSourceLocale,
+          canonicalLocale: site.sourceLocale,
+          availableLocales: site.availableLocales,
+          msgs,
+          ctx,
+          format,
+        }),
+      });
+    }
     const { value: translations, standIn } = await trackTranslationStandIns(async () => site
       ? await translateSiteTextsWithCache({
           siteId: site.id,
@@ -369,5 +392,8 @@ export async function POST(request: Request) {
     return handleBatchTranslation(request, payload);
   }
 
+  if (payload.stored) {
+    return NextResponse.json({ error: "stored is answered per message of a msgs batch." }, { status: 400 });
+  }
   return handleTranslation(request, payload);
 }

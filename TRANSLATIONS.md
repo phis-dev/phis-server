@@ -109,6 +109,11 @@ exactly what the Site proxy refuses to do, which is to overwrite a choice nobody
   Set. A Site's key and the operator's token are not counted. A refused request answers `429` with `Retry-After`, which a
   CDN step reads as "not held there": it falls through to its own provider rather than failing.
 - A target locale outside `translation.supportedLocales` answers with the source text.
+- `"stored": true` in a `msgs` batch that names a Site answers only what that Site's store holds: `null` in
+  the place of a message without a translation, and no provider is asked. It is for texts nobody may read in
+  an unreviewed translation (terms, a privacy notice): the reader decides what to show instead. A message in
+  the Site's language that the store does not know is recorded, so `phis translations export --missing` lists
+  it. `null` is not `provisional`: it holds until the store changes, and that moves the Site's change marker.
 
 ### Dynamic values
 

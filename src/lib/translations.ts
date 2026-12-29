@@ -943,3 +943,68 @@ export async function translateSiteTextsWithCache(input: SiteBatchTranslationInp
     ? translateSiteBatchWithCache({ ...batch, sourceLocale: canonicalLocale, create })
     : translateExternalSiteBatchWithCache({ ...batch, canonicalLocale, recordedMessages });
 }
+
+/**
+ * What the Site's store holds for each message in `locale`, and nothing else: no provider is asked and no
+ * translation is written. The answer is per message, in order; `null` where the store holds none.
+ *
+ * For texts nobody may read in an unreviewed translation -- terms, a privacy notice -- so that the caller can
+ * show the text as written instead. Which rows are read is `translateSiteTextsWithCache`'s choice: the Site
+ * path for a text in the Site's language, the external path for one in another. A message of the Site path
+ * that the store does not know yet is recorded, so that `phis translations export --missing` lists it for
+ * whoever translates it; an external text cannot be, because its unit begins with a translation.
+ */
+export async function readStoredSiteTranslations(input: SiteBatchTranslationInput & {
+  canonicalLocale: string;
+  availableLocales?: readonly string[];
+}): Promise<Array<string | null>> {
+  const offered = input.availableLocales ?? await readSiteAvailableLocales(input.siteId);
+  const locale = requirePhiTranslationLocale(resolveSiteLocale({
+    requestedLocale: input.locale,
+    defaultLocale: offered[0] ?? input.locale,
+    availableLocales: offered,
+  }).locale);
+  const sourceLocale = requirePhiTranslationLocale(input.sourceLocale);
+  const canonicalLocale = requirePhiTranslationLocale(input.canonicalLocale);
+  const msgs = input.msgs.map((msg) => msg.trim());
+  if (sameLocale(locale, sourceLocale)) {
+    return msgs;
+  }
+  const external = !sameLocale(sourceLocale, canonicalLocale);
+  const ctx = buildTranslationCacheContext({
+    ctx: input.ctx?.trim() ?? "",
+    format: normalizeTranslationFormat(input.format),
+    external,
+  });
+  // An empty message has nothing to hold and is answered as it is.
+  const unique = Array.from(new Set(msgs.filter(Boolean)));
+  const units = external
+    ? await findSiteExternalTranslationUnitsByContext({
+        siteId: input.siteId,
+        locale: sourceLocale,
+        entries: unique.map((source) => ({ source, ctx, sourceHash: computeExternalSourceHash(source) })),
+      })
+    : (await resolveSiteMessageIds(input.siteId, unique.map((msg) => ({ msg, ctx }))))
+        .map((msgId) => (typeof msgId === "number" ? { msgId, canonicalMsg: null } : msgId));
+  const held = new Map<string, string>();
+  const placed = units.flatMap((unit, index) => {
+    const msg = unique[index]!;
+    if (unit instanceof Error) {
+      recordSkippedMessage(unit, { stage: "readStoredSiteTranslations", locale, ctx, siteId: input.siteId, msg });
+      return [];
+    }
+    return unit ? [{ msg, ...unit }] : [];
+  });
+  if (external && sameLocale(locale, canonicalLocale)) {
+    for (const unit of placed) {
+      if (unit.canonicalMsg) held.set(unit.msg, unit.canonicalMsg);
+    }
+  } else {
+    const translations = await getSiteTranslations(placed.map((unit) => unit.msgId), locale);
+    for (const unit of placed) {
+      const translation = translations.get(unit.msgId);
+      if (translation?.trim()) held.set(unit.msg, translation);
+    }
+  }
+  return msgs.map((msg) => (msg ? held.get(msg) ?? null : msg));
+}
