@@ -337,8 +337,12 @@ describe("notices", () => {
     await notices.resolve({ topic: "series-missing", key: "gone", params: { issued: "2" } });
     await notices.raise({ topic: "admins-only", params: {} });
     const before = (await mails(site)).length;
-    const aDayPasses = () => pool.query(
-      `UPDATE phis.thread_notices SET first_raised_at = first_raised_at - INTERVAL '25 hours', last_mailed_at = last_mailed_at - INTERVAL '25 hours' WHERE site_id = $1`, [site.id]);
+    const aDayPasses = async () => {
+      await pool.query(
+        `UPDATE phis.thread_notices SET first_raised_at = first_raised_at - INTERVAL '25 hours', last_mailed_at = last_mailed_at - INTERVAL '25 hours' WHERE site_id = $1`, [site.id]);
+      // The daily mail's outbox key names its day.
+      await pool.query(`UPDATE phis.notification_outbox SET dedupe_key = dedupe_key || ':earlier' WHERE site_id = $1`, [site.id]);
+    };
 
     await remindOpenPhisNotices();
     expect(await mails(site)).toHaveLength(before);

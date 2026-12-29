@@ -14,3 +14,10 @@ export const PHI_NOTIFICATION_FLAG_DROPPED = 1 << 1;
 
 /** How often one row is tried before it is left alone. A bad address must not be retried forever. */
 export const PHI_NOTIFICATION_MAX_ATTEMPTS = 8;
+
+/**
+ * What the outbox key of a notice's daily mail begins with. Such a mail given up is not counted for
+ * `notifications-undeliverable`: the notice's first mail to that address was, and counting the daily ones
+ * would let that notice keep itself open by its own mails.
+ */
+export const PHIS_NOTICE_REMINDER_DEDUPE_PREFIX = "notice-reminder:";

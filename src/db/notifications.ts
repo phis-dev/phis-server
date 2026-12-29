@@ -2,7 +2,7 @@ import "server-only";
 
 import type { PoolClient } from "pg";
 
-import { PHI_NOTIFICATION_FLAG_DROPPED, PHI_NOTIFICATION_MAX_ATTEMPTS } from "@/lib/constants/notifications";
+import { PHI_NOTIFICATION_FLAG_DROPPED, PHI_NOTIFICATION_MAX_ATTEMPTS, PHIS_NOTICE_REMINDER_DEDUPE_PREFIX } from "@/lib/constants/notifications";
 import { getPool } from "@/lib/db";
 
 type DbQueryable = Pick<PoolClient, "query">;
@@ -387,7 +387,7 @@ export async function markPhiNotificationDropped(id: string, reason: string) {
 }
 
 /**
- * The mails of every Site the outbox gave up on within the last 24 hours, by Site, for
+ * The mails of every Site the outbox gave up on within the last 24 hours, the daily mails of open notices apart, by Site, for
  * `notifications-undeliverable` (`src/lib/notices/core-conditions.ts`).
  */
 export async function readPhiGivenUpMailCounts(): Promise<Map<number, number>> {
@@ -403,8 +403,9 @@ export async function readPhiGivenUpMailCounts(): Promise<Map<number, number>> {
        AND attempts >= $1::int
        AND next_attempt_at <= NOW()
        AND next_attempt_at > NOW() - INTERVAL '24 hours'
+       AND NOT starts_with(COALESCE(dedupe_key, ''), $2)
      GROUP BY site_id`,
-    [PHI_NOTIFICATION_MAX_ATTEMPTS],
+    [PHI_NOTIFICATION_MAX_ATTEMPTS, PHIS_NOTICE_REMINDER_DEDUPE_PREFIX],
   );
   return new Map(rows.map((row) => [row.site_id, row.failed]));
 }

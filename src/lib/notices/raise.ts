@@ -33,6 +33,7 @@ import {
 } from "@/db/thread-notices";
 import { readAvailablePhisProviderIds } from "@/lib/addons/capability-snapshot";
 import { listPhiCountingLadders } from "@/lib/addons/ladders";
+import { PHIS_NOTICE_REMINDER_DEDUPE_PREFIX } from "@/lib/constants/notifications";
 import { getPool, withTransaction } from "@/lib/db";
 import { logRuntimeEvent, normalizeLogThrowable } from "@/lib/log";
 
@@ -138,8 +139,10 @@ async function enqueueNoticeMail(
       params: { threadId: input.threadId, messageId: input.messageId, area: phisStaffNoticeMailArea({ coreRoleFlags, threadsAreas }),
         ...(input.reminder ? { reminder: true } : {}) },
       // One row per person and message: the key is unique per Site, not per recipient.
-      // A reminder repeats a message on purpose; `claimPhisNoticeReminder` is what lets it out once a day.
-      dedupeKey: input.reminder ? null : `notice:${input.threadId}:${input.messageId}:${userId}`,
+      // A reminder repeats the message on another day.
+      dedupeKey: input.reminder
+        ? `${PHIS_NOTICE_REMINDER_DEDUPE_PREFIX}${input.threadId}:${input.messageId}:${userId}:${new Date().toISOString().slice(0, 10)}`
+        : `notice:${input.threadId}:${input.messageId}:${userId}`,
     });
   }
   return recipients.length;

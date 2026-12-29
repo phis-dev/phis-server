@@ -13,6 +13,7 @@ import {
 } from "../../../test/pg/harness";
 import { readPhiAddonEventBacklog } from "@/db/addon-events";
 import { readPhiGivenUpMailCounts } from "@/db/notifications";
+import { PHIS_NOTICE_REMINDER_DEDUPE_PREFIX } from "@/lib/constants/notifications";
 
 import {
   PHI_ADDON_EVENTS_STALLED_NOTICE,
@@ -112,10 +113,10 @@ describe("Core's condition notices", () => {
 
   it("notifications-undeliverable: counts the mails given up within a day, not one in flight or older", async () => {
     const pool = await requirePhiTestDatabase();
-    const mail = (attempts: number, nextAttempt: string) => pool.query(
-      `INSERT INTO phis.notification_outbox (site_id, occasion, flags, recipient_address, locale, attempts, next_attempt_at, last_error)
-       VALUES ($1, 'pgtest.undeliverable', 0, 'who@example.invalid', 'en', $2, NOW() + $3::interval, 'refused')`,
-      [site.id, attempts, nextAttempt],
+    const mail = (attempts: number, nextAttempt: string, dedupeKey: string | null = null) => pool.query(
+      `INSERT INTO phis.notification_outbox (site_id, occasion, flags, recipient_address, locale, attempts, next_attempt_at, last_error, dedupe_key)
+       VALUES ($1, 'pgtest.undeliverable', 0, 'who@example.invalid', 'en', $2, NOW() + $3::interval, 'refused', $4)`,
+      [site.id, attempts, nextAttempt, dedupeKey],
     );
     await mail(8, "-1 hour");
     await mail(8, "-2 hours");
@@ -123,6 +124,8 @@ describe("Core's condition notices", () => {
     await mail(8, "+20 minutes");
     await mail(8, "-30 hours");
     await mail(5, "-1 hour");
+    // The daily mail of a notice still open: a notice about mails would otherwise keep itself open.
+    await mail(8, "-1 hour", `${PHIS_NOTICE_REMINDER_DEDUPE_PREFIX}1:1:1:2026-12-29`);
 
     const failed = new Map([...(await readPhiGivenUpMailCounts())].filter(([siteId]) => siteId === site.id));
     expect(failed.get(site.id)).toBe(3);
