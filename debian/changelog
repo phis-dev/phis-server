@@ -1,3 +1,21 @@
+phis (0.18.2-1) unstable; urgency=medium
+
+  * Languages: a Site may offer a region (de-CH, pt-BR) of any language the
+    installation supports; one that may not be offered is refused by name.
+    phis locale list|add|del changes the installation's languages, and
+    phis translations import --not-offered stores a Site's texts before
+    the Site offers the language. Portuguese without a region is Brazilian.
+  * Translations: a text can be read only in translations that exist; the
+    global store and the mirror answer such reads too.
+  * Billing: a number series goes on behind the highest number its template
+    already gave on the Site, so a prefix can be switched away from and back.
+  * Add-on events: in order per subject instead of per Add-on. An event that
+    fails holds only what follows about the same payment, person or thread.
+  * Notices: an open Warning or Error is mailed to its audience again once a
+    day until it is resolved. Notices already open are mailed at the start.
+
+ -- Marius Schumacher <marius.schumacher@phisys.com>  Tue, 29 Dec 2026 20:30:00 +0000
+
 phis (0.18.1-1) unstable; urgency=medium
 
   * Fix: the rendered build unit of a Site loads the Site's key, so
