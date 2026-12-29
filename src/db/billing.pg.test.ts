@@ -20,6 +20,7 @@ import { SITE_FLAG_ACTIVE } from "@/lib/site-flags";
 import {
   allowPhisBillingSource, readPhisBillingDocument, setPhisBillingRetentionYears, takePhisBillingSerial,
 } from "./billing.mts";
+import { listPendingPhisAddonEvents } from "./addon-events";
 import { ensureEntitlementSubject } from "./entitlements.mts";
 import { readPhisPayment, readPhisPaymentProfile } from "./payments.mts";
 import { syncPhisPaymentSubscriptionPeriodDocument } from "./payment-subscriptions.mts";
@@ -129,6 +130,34 @@ describe("billing:v1 documents and number series", () => {
       const closed = await closePhisBillingSeriesById(site.id, second.id);
       expect(closed!.flags & PhisBillingNumberSeriesFlag.Closed).toBeTruthy();
       expect(await refusal(editPhisBillingSeries(site.id, second.id, { label: "Changed" }, [ISSUER]))).toBe("invalid_state");
+    });
+
+    it("goes on behind the highest number a template gave before, whatever stood in between", async () => {
+      const add = (template: string, reset: "none" | "yearly", replaces?: string) => createPhisBillingSeries(site.id,
+        { key: "back", label: "Back", template, reset, kinds: ["invoice"], sources: [ISSUER], replaces }, [ISSUER]);
+      const first = await add("BK-{YYYY}-{xxx}", "yearly");
+      for (const at of ["2025-03-01", "2026-03-01", "2026-04-01"]) await issue({ series: "back", issuedAt: `${at}T10:00:00Z` });
+      const other = await add("OTHER-{xxx}", "none", first.id);
+      expect(other.next).toBe("OTHER-001");
+      await issue({ series: "back" });
+      const back = await add("BK-{YYYY}-{xxx}", "yearly", other.id);
+      // Each year on its own, a year never numbered in from 1.
+      expect((await issue({ series: "back", issuedAt: "2026-05-01T10:00:00Z" })).number).toBe("BK-2026-003");
+      expect((await issue({ series: "back", issuedAt: "2025-05-01T10:00:00Z" })).number).toBe("BK-2025-002");
+      expect((await issue({ series: "back", issuedAt: "2027-05-01T10:00:00Z" })).number).toBe("BK-2027-001");
+      // Without a reset all its years are one, so it goes on behind every one of them; the preview says the same.
+      expect(await previewPhisBillingSeries(site.id, { template: "BK-{YYYY}-{xxx}", reset: "none" })).toEqual({ next: `BK-${new Date().getUTCFullYear()}-004` });
+      const endless = await add("BK-{YYYY}-{xxx}", "none", back.id);
+      expect(endless.next).toBe(`BK-${new Date().getUTCFullYear()}-004`);
+      expect((await issue({ series: "back", issuedAt: "2026-06-01T10:00:00Z" })).number).toBe("BK-2026-004");
+      // And back to a yearly one: behind the endless one only in the years it numbered in.
+      const yearly = await add("BK-{YYYY}-{xxx}", "yearly", endless.id);
+      expect((await issue({ series: "back", issuedAt: "2026-07-01T10:00:00Z" })).number).toBe("BK-2026-005");
+      expect((await issue({ series: "back", issuedAt: "2025-07-01T10:00:00Z" })).number).toBe("BK-2025-003");
+      await closePhisBillingSeriesById(site.id, yearly.id);
+      const pool = await requirePhiTestDatabase();
+      const { rows } = await pool.query("SELECT number FROM phis.billing_documents WHERE site_id = $1 AND number LIKE 'BK-%' GROUP BY number HAVING COUNT(*) > 1", [site.id]);
+      expect(rows).toEqual([]);
     });
 
     it("lets a used series only gain kinds", async () => {
@@ -568,6 +597,15 @@ describe("billing:v1 documents and number series", () => {
         [site.id, document.id]);
       expect(rows.map(row => row.addon_id)).toEqual([ISSUER, SELLER]);
       expect(rows[0]).toMatchObject({ subject_kind: "billing-document", payload: { documentId: document.id, reference: "S-EVENT", version: 1 } });
+    });
+
+    it("delivers a document and what corrects it on one line", async () => {
+      const invoice = await issue({ reference: "S-LINE" });
+      const credit = await issue({ kind: "credit-note", correctsId: invoice.id, reference: "S-LINE" });
+      const lines = (await listPendingPhisAddonEvents({ addonId: SELLER, siteId: site.id, limit: 1000 }))
+        .filter(row => [invoice.id, credit.id].includes(row.payload.documentId as string)).map(row => row.line);
+      expect(lines.length).toBeGreaterThan(1);
+      expect(new Set(lines)).toEqual(new Set([`document:${invoice.id}`]));
     });
 
     it("owes it nothing to an Add-on the Site has disabled", async () => {

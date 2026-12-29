@@ -102,6 +102,43 @@ export async function lockPhisBillingSeriesKey(db: Db, siteId: number, key: stri
   await db.query("SELECT pg_advisory_xact_lock(hashtextextended($1, 0))", [JSON.stringify(["billing-series", siteId, key])]);
 }
 
+/**
+ * Where numbering by a template goes on, per counter period: behind the highest number any series of the Site
+ * gave under the same template ($2), so a template a Site comes back to never prints a number twice. A series
+ * that never started over ($3 `none`) counted all its years as one, so it stands for each year it numbered in,
+ * and a new one that never starts over goes on behind every year. $1 Site, $4 time zone.
+ */
+const TEMPLATE_CONTINUATION_SQL = `SELECT period_year, MAX(next_value) AS next_value
+  FROM (
+    SELECT CASE WHEN $3::text = 'none' THEN 0 ELSE c.period_year END AS period_year, c.next_value
+    FROM phis.billing_number_series s
+    JOIN phis.billing_number_counters c ON c.series_id = s.id
+    WHERE s.site_id = $1 AND s.template = $2 AND NOT ($3::text = 'yearly' AND s.reset = 'none')
+    UNION ALL
+    SELECT EXTRACT(YEAR FROM d.issued_at AT TIME ZONE $4)::smallint, c.next_value
+    FROM phis.billing_number_series s
+    JOIN phis.billing_number_counters c ON c.series_id = s.id
+    JOIN phis.billing_documents d ON d.site_id = s.site_id AND d.series_id = s.id
+    WHERE s.site_id = $1 AND s.template = $2 AND $3::text = 'yearly' AND s.reset = 'none'
+  ) earlier
+  GROUP BY period_year`;
+
+type TemplateContinuation = { siteId: number; template: string; reset: PhisBillingNumberSeriesReset; timeZone: string };
+const continuationParams = (input: TemplateContinuation) => [input.siteId, input.template, input.reset, input.timeZone];
+
+/** The serial a new series of this template would begin with in one counter period, read and not reserved. */
+export async function peekPhisBillingTemplateSerial(db: Db, input: TemplateContinuation & { periodYear: number }): Promise<bigint> {
+  const { rows } = await db.query<{ next_value: string }>(
+    `SELECT next_value::text FROM (${TEMPLATE_CONTINUATION_SQL}) continuation WHERE period_year = $5`, [...continuationParams(input), input.periodYear]);
+  return BigInt(rows[0]?.next_value ?? "1");
+}
+
+/** Begins a new series, which has no counters yet, behind the numbers its template already gave on the Site. */
+export async function continuePhisBillingTemplate(db: Db, seriesId: string, input: TemplateContinuation) {
+  await db.query(`INSERT INTO phis.billing_number_counters (series_id, period_year, next_value)
+    SELECT $5::uuid, period_year, next_value FROM (${TEMPLATE_CONTINUATION_SQL}) continuation`, [...continuationParams(input), seriesId]);
+}
+
 export async function insertPhisBillingSeries(db: Db, series: Omit<PhisStoredBillingSeries, "createdAt" | "closedAt" | "flags">) {
   await db.query(`INSERT INTO phis.billing_number_series (id, site_id, key, label, template, reset, kinds) VALUES ($1, $2, $3, $4, $5, $6, $7)`,
     [series.id, series.siteId, series.key, series.label, series.template, series.reset, phisBillingKindsToBits(series.kinds)]);

@@ -6,7 +6,8 @@ import {
 } from "@phis/contracts/billing";
 
 import {
-  closePhisBillingSeries, insertPhisBillingSeries, listPhisBillingSeries, lockPhisBillingSeriesKey, peekPhisBillingSerial, peekPhisBillingSerials, readOpenPhisBillingSeriesByKey,
+  closePhisBillingSeries, continuePhisBillingTemplate, insertPhisBillingSeries, listPhisBillingSeries, lockPhisBillingSeriesKey, peekPhisBillingSerial, peekPhisBillingSerials,
+  peekPhisBillingTemplateSerial, readOpenPhisBillingSeriesByKey,
   readPhisBillingSeries, updatePhisBillingSeries, writePhisBillingSeriesSources, type PhisStoredBillingSeries,
 } from "../../db/billing.mts";
 import { withPoolTransaction } from "../db-transaction.ts";
@@ -56,11 +57,14 @@ function readTemplate(template: unknown, reset: PhisBillingNumberSeriesReset) {
   catch (error) { throw new PhisBillingError("invalid_input", error instanceof PhisBillingTemplateError ? error.message : "The template is refused."); }
 }
 
-/** The number a template would give the next issue now, from the series' counter where it has one. */
+/** The number a template would give the next issue now: from the series' counter, or, for a new series, behind what the template gave before. */
 async function nextNumber(db: Db, siteId: number, template: unknown, reset: PhisBillingNumberSeriesReset, seriesId: string | null, timeZone: string) {
   const parts = readTemplate(template, reset);
   const calendar = phisBillingCalendarOf(new Date(), timeZone);
-  const serial = seriesId ? await peekPhisBillingSerial(db, seriesId, phisBillingCounterYear(reset, calendar)) : BigInt(1);
+  const periodYear = phisBillingCounterYear(reset, calendar);
+  const serial = seriesId
+    ? await peekPhisBillingSerial(db, seriesId, periodYear)
+    : await peekPhisBillingTemplateSerial(db, { siteId, template: template as string, reset, timeZone, periodYear });
   return renderPhisBillingNumber(parts, serial, calendar);
 }
 
@@ -84,7 +88,7 @@ export async function listPhisBillingSeriesOf(pool: Pool, siteId: number, timeZo
     serials.get(`${entry.id}:${phisBillingCounterYear(entry.reset, calendar)}`) ?? BigInt(1), calendar)));
 }
 
-/** What `preview` answers: the next number of a template now, or the rule it breaks. */
+/** What `preview` answers: the number a new series of a template would begin with now, or the rule it breaks. */
 export async function previewPhisBillingSeriesOf(pool: Pool, siteId: number, timeZone: string, input: { template: unknown; reset: unknown }): Promise<{ next: string }> {
   const reset = readReset(input?.reset);
   return { next: await nextNumber(pool, siteId, input.template, reset, null, timeZone) };
@@ -92,7 +96,8 @@ export async function previewPhisBillingSeriesOf(pool: Pool, siteId: number, tim
 
 /**
  * A new series; with `replaces`, the open series of the same key is closed in the same step -- the way a
- * used template is changed. At most one open series per key. `issuers` are the installed Add-ons whose
+ * used template is changed. At most one open series per key. A template the Site has numbered by before goes on
+ * behind the highest number it gave. `issuers` are the installed Add-ons whose
  * manifest declares `billing.issues`, the only ones a series may name.
  */
 export async function createPhisBillingSeriesOf(pool: Pool, siteId: number, timeZone: string,
@@ -117,6 +122,7 @@ export async function createPhisBillingSeriesOf(pool: Pool, siteId: number, time
     }
     const id = randomUUID();
     await insertPhisBillingSeries(db, { id, siteId, key: input.key as string, label, template: input.template as string, reset, kinds, sources });
+    await continuePhisBillingTemplate(db, id, { siteId, template: input.template as string, reset, timeZone });
     return seriesRecord(db, (await readPhisBillingSeries(db, siteId, id))!, timeZone);
   });
 }

@@ -1566,6 +1566,10 @@ merchant's own, issued by Add-ons -- and shows a person all of theirs and Admin 
   the template; the number at the serial's minimum width fits 40 characters. Once a series numbered a
   document (`Used`) its key, template and reset never change and its kinds only grow; a new template is a new
   series of the same key that closes the old one in the same step (`replaces`). At most one open series per key.
+  A template any series of the Site has numbered by before goes on behind the highest number it gave, per
+  counter period, so a prefix can be switched away from and back to without a number appearing twice; the
+  preview shows that number. A series without a reset counted all its years as one: a yearly series that follows
+  it goes on behind it in each year it numbered in.
 - **Customer numbers** (owner 2026-12-16, for 0.15). The key `customer` (`PHIS_BILLING_CUSTOMER_NUMBER_SERIES_KEY`)
   is the Site's customer number series: the same template, counter, `Used` and versioning, but it numbers
   people, not documents -- no kinds, no sources (`invalid_input` otherwise; a database check holds `kinds = 0`
