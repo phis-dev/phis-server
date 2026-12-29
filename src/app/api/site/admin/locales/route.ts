@@ -11,7 +11,10 @@ import {
 import { requireSiteAdminOnlyApiContext } from "@/lib/guards/site-admin-api";
 import {
   filterSiteTranslationTargetLocales,
+  listPhiLocaleChoices,
+  PhiSiteLocaleRefusal,
   resolvePhiLocaleCapability,
+  resolvePhiOfferableLocale,
   resolveSiteLocale,
 } from "@/lib/locale";
 import { logRuntimeEvent } from "@/lib/log";
@@ -45,8 +48,9 @@ function buildLocaleLabel(code: string) {
   }
 }
 
-function buildConfiguredLocales() {
-  return getConfiguredTranslationSupportedLocalesSync().map((code) => ({
+/** What the Site can choose from: the installation's languages with their regions, for the Admin's form and `phis-site`. */
+function buildPlatformLocales() {
+  return listPhiLocaleChoices(getConfiguredTranslationSupportedLocalesSync()).map((code) => ({
     code,
     label: buildLocaleLabel(code),
   }));
@@ -56,10 +60,10 @@ function resolveTranslationTargetLocales(
   sourceLocale: string,
   availableLocales: readonly { code: string; label: string }[],
 ) {
-  const supportedLocales = new Set(getConfiguredTranslationSupportedLocalesSync());
+  const supportedLocales = getConfiguredTranslationSupportedLocalesSync();
   return filterSiteTranslationTargetLocales(
     sourceLocale,
-    availableLocales.filter((option) => supportedLocales.has(option.code)),
+    availableLocales.filter((option) => resolvePhiOfferableLocale(option.code, supportedLocales)),
   );
 }
 
@@ -106,7 +110,7 @@ export async function GET(request: NextRequest) {
       availableLocales: config.availableLocales,
       targetLocales,
     },
-    platformLocales: buildConfiguredLocales(),
+    platformLocales: buildPlatformLocales(),
     selectedLocale: resolvedLocale?.locale ?? null,
     translations,
   });
@@ -129,14 +133,17 @@ export async function PATCH(request: NextRequest) {
   const action = normalizeString(body.action);
 
   if (action === "site-locales") {
-    const requestedDefaultLocale = normalizeString(body.defaultLocale);
-    const defaultLocale = resolvePhiLocaleCapability(requestedDefaultLocale)?.locale ?? "";
-    const availableLocales = normalizeLocaleArray(body.availableLocales);
-    const updated = await updateSiteLocales({
-      siteId: site.id,
-      defaultLocale: defaultLocale || config.defaultLocale,
-      availableLocales,
-    });
+    let updated: Awaited<ReturnType<typeof updateSiteLocales>>;
+    try {
+      updated = await updateSiteLocales({
+        siteId: site.id,
+        defaultLocale: normalizeString(body.defaultLocale) || config.defaultLocale,
+        availableLocales: normalizeLocaleArray(body.availableLocales),
+      });
+    } catch (error) {
+      if (!(error instanceof PhiSiteLocaleRefusal)) throw error;
+      return NextResponse.json({ error: error.message }, { status: 400 });
+    }
 
     logRuntimeEvent("info", "site.locales.updated", {
       area: "admin",

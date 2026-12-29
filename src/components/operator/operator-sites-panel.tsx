@@ -117,17 +117,22 @@ function SiteEditorModal({
   site,
   labels,
   allowedLocales,
+  localeChoices,
   error,
   onClose,
 }: {
   mode: "create" | "settings";
   site?: SiteListRecord | null;
   labels: OperatorSitesLabels;
+  /** The installation's languages: what a new Site starts with. */
   allowedLocales: string[];
+  /** Those and their regions: what can be chosen. */
+  localeChoices: string[];
   error: string | null;
   onClose: () => void;
 }) {
   const isSettings = mode === "settings" && Boolean(site);
+  const localeOptions = localeChoices.map((locale) => ({ value: locale, label: locale.toUpperCase() }));
   const [defaultLocale, setDefaultLocale] = useState(
     site?.defaultLocale ?? allowedLocales[0] ?? "en",
   );
@@ -227,10 +232,7 @@ function SiteEditorModal({
                   label={labels.defaultLocale}
                   labelAddon={<FieldHelpBadge helpText={labels.defaultLocaleHelp} />}
                   value={defaultLocale}
-                  options={allowedLocales.map((locale) => ({
-                    value: locale,
-                    label: locale.toUpperCase(),
-                  }))}
+                  options={localeOptions}
                   onChange={(nextLocale) => {
                     setDefaultLocale(nextLocale);
                     setSelectedLocales((current) =>
@@ -245,10 +247,7 @@ function SiteEditorModal({
                 label={labels.availableLocales}
                 labelAddon={<FieldHelpBadge helpText={labels.availableLocalesHelp} />}
                 value={Array.from(new Set([defaultLocale, ...selectedLocales]))}
-                options={allowedLocales.map((locale) => ({
-                  value: locale,
-                  label: locale.toUpperCase(),
-                }))}
+                options={localeOptions}
                 placeholder={labels.localeSelectionPlaceholder}
                 onChange={(nextLocales) => {
                   setSelectedLocales(Array.from(new Set([defaultLocale, ...nextLocales])));
@@ -483,6 +482,7 @@ export function OperatorSitesPanel({
   mode,
   webServer,
   allowedLocales,
+  localeChoices,
   siteSettings,
   coreDirectories,
   error,
@@ -497,7 +497,10 @@ export function OperatorSitesPanel({
   sites: SiteListRecord[];
   mode: OperationalMode;
   webServer: PhiStageWebServer;
+  /** The installation's languages: what a new Site starts with. */
   allowedLocales: string[];
+  /** Those and their regions: what can be chosen. */
+  localeChoices: string[];
   siteSettings: SiteDeploymentSettings;
   /** The Core's directories a Site's unit hides from the Site (the stage root, the Local media roots). */
   coreDirectories: SiteUnitCoreDirectories;
@@ -657,6 +660,7 @@ export function OperatorSitesPanel({
           mode="create"
           labels={labels}
           allowedLocales={allowedLocales}
+          localeChoices={localeChoices}
           error={error}
           onClose={() => setShowCreateModal(false)}
         />
@@ -702,6 +706,7 @@ export function OperatorSitesPanel({
           site={settingsSite}
           labels={labels}
           allowedLocales={allowedLocales}
+          localeChoices={localeChoices}
           error={initialAction === "settings" ? error : null}
           onClose={() => setSettingsSiteId(null)}
         />

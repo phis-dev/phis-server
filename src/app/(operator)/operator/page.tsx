@@ -16,6 +16,7 @@ import { getPhisConfigSync, isBootstrapEnabled } from "@/lib/config";
 import { listSites } from "@/db/sites";
 import { listLocalMediaStorageRoots } from "@/db/media-storage-settings";
 import { trGlobalLabelSet } from "@/lib/landing-tr";
+import { listPhiLocaleChoices, listPhiOfferableLocales, resolvePhiLocaleBase } from "@/lib/locale";
 import { getOperatorSession } from "@/lib/operator-auth";
 import {
   readOperatorOverviewSnapshot,
@@ -144,6 +145,7 @@ export default async function OperatorPage({
 
   if (section === "sites") {
     const config = getPhisConfigSync();
+    const supportedLocales = getConfiguredTranslationSupportedLocalesSync();
     const [sitesLabels, sites, localMediaRoots] = await Promise.all([
       trGlobalLabelSet(OPERATOR_SITES_LABELS, WEB_UI_LABEL_CONTEXT),
       listSites(),
@@ -156,7 +158,8 @@ export default async function OperatorPage({
         sites={sites}
         mode={resolveOperationalMode()}
         webServer={resolveStageWebServer()}
-        allowedLocales={getConfiguredTranslationSupportedLocalesSync()}
+        allowedLocales={listPhiOfferableLocales(supportedLocales)}
+        localeChoices={listPhiLocaleChoices(supportedLocales)}
         siteSettings={config.sites ?? {}}
         coreDirectories={{
           stageRoot: getDefaultServerPhiRoot(),
@@ -189,7 +192,8 @@ export default async function OperatorPage({
         sites.flatMap((site) => [
           site.defaultLocale,
           ...site.availableLocales.map((locale) => locale.code),
-        ]),
+          // The installation's list names languages: a Site's `pt-BR` holds `pt`.
+        ].map(resolvePhiLocaleBase)),
       ),
     ).sort();
     const sourceOptions = Array.from(

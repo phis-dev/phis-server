@@ -1,5 +1,6 @@
 import { isPhiRecord } from "../helpers/record.ts";
 import { sanitizePhiPersistedHtml } from "../html.ts";
+import { resolvePhiOfferableLocale } from "../locale.ts";
 import { normalizePhiTimeZone } from "../helpers/time-zone.ts";
 import { hasPhiControlCharacters } from "../helpers/control-characters.ts";
 import { PHI_SITE_NAME_CONTROL_CHARACTERS } from "../helpers/site-name.ts";
@@ -261,7 +262,7 @@ export function planPhisSiteImport(
   }
 
   // Settings and translations as the Site's own settings would take them.
-  const supported = new Set(target.locales.supported);
+  const supported = (locale: string) => Boolean(resolvePhiOfferableLocale(locale, target.locales.supported));
   const offered = new Set([target.sourceLocale, ...target.locales.available]);
   if (parts.settings) {
     const incoming = parts.settings;
@@ -270,18 +271,18 @@ export function planPhisSiteImport(
     else if (hasPhiControlCharacters(incoming.name.trim())) blockers.push(`settings: ${PHI_SITE_NAME_CONTROL_CHARACTERS}`);
     if (!incoming.supportEmail.trim()) blockers.push("settings: the support address is empty.");
     const locales = [...new Set([incoming.defaultLocale, ...incoming.availableLocales])];
-    const unsupported = locales.filter((locale) => !supported.has(locale)).sort();
+    const unsupported = locales.filter((locale) => !supported(locale)).sort();
     if (unsupported.length > 0) {
       blockers.push(
         `settings: ${unsupported.join(", ")} ${unsupported.length === 1 ? "is" : "are"} not among the installation's ` +
-        `translation.supportedLocales (${[...supported].join(", ")}).`,
+        `translation.supportedLocales (${target.locales.supported.join(", ")}).`,
       );
     }
     locales.forEach((locale) => offered.add(locale));
   }
   if (parts.translations) {
     const foreign = [...new Set(parts.translations.entries.flatMap((entry) => Object.keys(entry.translations)))]
-      .filter((locale) => locale !== target.sourceLocale && (!offered.has(locale) || !supported.has(locale)))
+      .filter((locale) => locale !== target.sourceLocale && (!offered.has(locale) || !supported(locale)))
       .sort();
     if (foreign.length > 0) {
       blockers.push(

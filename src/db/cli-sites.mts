@@ -6,7 +6,7 @@ import { PHIS_BILLING_CUSTOMER_NUMBER_SERIES_KEY } from "@phis/contracts/billing
 
 import { withPoolTransaction } from "../lib/db-transaction.ts";
 import { readPhiSiteName } from "../lib/helpers/site-name.ts";
-import { resolvePhiSupportedLocaleCode } from "../lib/locale.ts";
+import { selectPhiSiteLocales } from "../lib/locale.ts";
 import { insertPhisBillingSeries } from "./billing.mts";
 import { setSiteMediaLimitWithDb } from "./media-space-quota.mts";
 import { SITE_FLAG_ACTIVE } from "../lib/site-flags.ts";
@@ -379,21 +379,26 @@ export async function addPhiCliSiteLocale(pool: Pool, siteKey: string, locale: s
  * `phis site locale del` share. `supportedLocales` is the installation's `translation.supportedLocales`
  * as the caller reads it.
  *
- * Every code is normalised and must be supported; the default is always among the available ones (it is
- * put first). Taking a locale out of the list deletes nothing: its translations and the content written in
- * it stay in the stores, and putting it back brings them back.
+ * What may be stored is `selectPhiSiteLocales`' to say: a locale the Site may not offer is refused by name,
+ * one it holds already is kept, and the default is put first. Taking a locale out of the list deletes
+ * nothing: its translations and the content written in it stay in the stores, and putting it back brings
+ * them back.
  */
 export async function writePhiSiteLocalesWithDb(
   db: Pick<PoolClient, "query">,
   input: { siteId: number; defaultLocale: string; availableLocales: readonly string[]; supportedLocales: readonly string[] },
 ) {
-  const supported = new Set(input.supportedLocales);
-  const normalize = (code: string) => resolvePhiSupportedLocaleCode(code, input.supportedLocales);
-  const defaultLocale = normalize(input.defaultLocale);
-  if (!defaultLocale) {
-    throw new Error(`The default locale must be one of translation.supportedLocales (${[...supported].join(", ")}).`);
+  const { rows: [held] } = await db.query<{ default_locale: string; available_locales: string[] | null }>(
+    "SELECT default_locale, available_locales FROM phis.sites WHERE id = $1",
+    [input.siteId],
+  );
+  if (!held) {
+    throw new Error("Site not found.");
   }
-  const availableLocales = [...new Set([defaultLocale, ...input.availableLocales.map(normalize).filter(Boolean)])];
+  const { defaultLocale, availableLocales } = selectPhiSiteLocales({
+    ...input,
+    heldLocales: [held.default_locale, ...(held.available_locales ?? [])],
+  });
   const { rows } = await db.query<{ key: string }>(
     `UPDATE phis.sites
      SET default_locale = $2,

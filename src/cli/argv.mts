@@ -109,6 +109,9 @@ export const PHIS_COMMAND_FLAGS: Record<string, FlagSpec> = {
   "site enable": { key: S },
   "site disable": { key: S },
   "site del": { key: S, force: B },
+  "locale list": {},
+  "locale add": { locale: S },
+  "locale del": { locale: S },
   "site locale add": { key: S, locale: S },
   "site locale del": { key: S, locale: S },
   "site member add": { site: S, email: S, "first-name": S, "last-name": S, "api-base-url": S },
@@ -340,7 +343,7 @@ export const PHIS_COMMAND_FLAGS: Record<string, FlagSpec> = {
   "translations usage": { "unused-for": S, site: S, examples: S },
   "translations status": { site: S, locale: S },
   "translations export": { locale: S, site: S, missing: B, out: S },
-  "translations import": { file: S, site: S, add: B, overwrite: B, "replace-source": B, "dry-run": B },
+  "translations import": { file: S, site: S, add: B, overwrite: B, "replace-source": B, "not-offered": B, "dry-run": B },
   "maintain": { list: B, task: S, "dry-run": B },
   "licenses check": { package: S },
 

@@ -24,13 +24,13 @@ import {
   writePhiRuntimeConfigSync,
 } from "@/lib/config-files";
 import { resetPhisConfigCache } from "@/lib/config";
+import { findPhiSiteLocalesOutside } from "@/lib/locale";
 import { getOperatorSession } from "@/lib/operator-auth";
 import { isPhiSecretReference } from "@/lib/secrets/reference";
 import { PHIS_TOKEN_HEADER } from "@/lib/constants/http-headers";
 import { PHIS_TRANSLATION_WRITE_WINDOW_MAX_MS } from "@/lib/translation-write-mode";
 import {
   getConfiguredMirrorBaseUrlSync,
-  getConfiguredTranslationSupportedLocalesSync,
   normalizeTranslationMode,
   resolveTranslationLocaleSourceState,
 } from "@/lib/translation-locale-options";
@@ -188,10 +188,10 @@ function normalizeLocaleList(values: string[]) {
 }
 
 function resolveSiteAvailableLocales(formData: FormData, defaultLocale: string) {
-  const allowedLocales = new Set(getConfiguredTranslationSupportedLocalesSync());
+  // Not filtered here: the write refuses a locale the Site may not offer, by name.
   const selectedLocales = normalizeLocaleList(
     formData.getAll("siteAvailableLocales").map((value) => String(value ?? "")),
-  ).filter((value) => allowedLocales.has(value));
+  );
 
   return Array.from(new Set([defaultLocale, ...selectedLocales]));
 }
@@ -498,25 +498,10 @@ export async function updateOperatorSupportedLocales(formData: FormData) {
       error instanceof Error && error.message ? error.message : "Translation mode check failed.";
     redirect(buildTranslationsHref({ error: message, mode }));
   }
-  const sites = await listSites();
-  const blockedLocales = new Map<string, string[]>();
-
-  for (const site of sites) {
-    const usedLocales = new Set([
-      site.defaultLocale,
-      ...site.availableLocales.map((locale) => locale.code),
-    ]);
-
-    for (const locale of usedLocales) {
-      if (supportedLocales.includes(locale)) {
-        continue;
-      }
-
-      const siteNames = blockedLocales.get(locale) ?? [];
-      siteNames.push(site.name);
-      blockedLocales.set(locale, siteNames);
-    }
-  }
+  const blockedLocales = findPhiSiteLocalesOutside(supportedLocales, (await listSites()).map((site) => ({
+    label: site.name,
+    locales: [site.defaultLocale, ...site.availableLocales.map((locale) => locale.code)],
+  })));
 
   if (blockedLocales.size > 0) {
     const message = Array.from(blockedLocales.entries())

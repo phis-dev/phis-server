@@ -16,6 +16,7 @@ import {
   writePhiRuntimeConfigSync,
 } from "@/lib/config-files";
 import { resetPhisConfigCache } from "@/lib/config";
+import { listPhiOfferableLocales, readPhiCatalogLocale } from "@/lib/locale";
 import { logRuntimeEvent } from "@/lib/log";
 import { fillPhiRuntimeKeys } from "@/lib/runtime-keys";
 import { requirePhisOperatorSurface } from "@/lib/operator-surfaces";
@@ -176,16 +177,9 @@ function buildDatabaseUri({
 }
 
 function buildAvailableLocales(defaultLocale: string) {
-  const mergedConfig = readMergedPhiConfigSync();
-  const configuredLocales =
-    (
-      mergedConfig.translation?.supportedLocales ??
-      mergedConfig.translation?.allowedLocales ??
-      []
-    ).map((value) => value.trim().toLowerCase()) ??
-    [];
-
-  return [...new Set([defaultLocale, ...configuredLocales].filter(Boolean))];
+  const { translation } = readMergedPhiConfigSync();
+  // Only what a Site can offer: nobody chose these one by one, so one the catalog lacks is no reason to stop.
+  return [...new Set([defaultLocale, ...listPhiOfferableLocales(translation?.supportedLocales ?? translation?.allowedLocales ?? [])])];
 }
 
 export async function createPlatformSuperUser(
@@ -427,7 +421,7 @@ export async function saveInitialSites(
     });
   }
   if (createCustomSite) {
-    const defaultLocale = siteDefaultLocale || "en";
+    const defaultLocale = readPhiCatalogLocale(siteDefaultLocale) || "en";
     const mailHost = buildMailHost(siteHostname, siteBaseUrl);
     if (!mailHost) {
       redirect(buildSiteStepHref(locale, "A valid hostname or public base URL is required."));

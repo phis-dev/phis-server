@@ -3,7 +3,7 @@ import "server-only";
 import { getPool, withTransaction } from "@/lib/db";
 import { getPhisConfigSync } from "@/lib/config";
 import { resolvePhiSiteSourceLocale } from "@/lib/config-files";
-import { PHI_CANONICAL_SOURCE_LOCALE, resolvePhiLocaleCapability, resolvePhiSupportedLocaleCode } from "@/lib/locale";
+import { PHI_CANONICAL_SOURCE_LOCALE, resolvePhiLocaleCapability, selectPhiSiteLocales } from "@/lib/locale";
 import { SITE_FLAG_ACTIVE } from "@/lib/site-flags";
 import { clearSiteConfigCache } from "@/db/site-config";
 import {
@@ -223,22 +223,6 @@ function buildLocaleOptions(codes: string[]) {
   }));
 }
 
-function normalizeConfiguredSiteLocaleCode(input: string) {
-  return resolvePhiSupportedLocaleCode(input, getConfiguredTranslationSupportedLocalesSync());
-}
-
-function normalizeSiteLocaleCodes(defaultLocale: string, availableLocales: string[]) {
-  const normalizedDefaultLocale = normalizeConfiguredSiteLocaleCode(defaultLocale);
-  const normalizedAvailableLocales = availableLocales
-    .map(normalizeConfiguredSiteLocaleCode)
-    .filter(Boolean);
-
-  return {
-    defaultLocale: normalizedDefaultLocale,
-    availableLocales: Array.from(new Set([normalizedDefaultLocale, ...normalizedAvailableLocales].filter(Boolean))),
-  };
-}
-
 export async function getSiteByKey(input: string) {
   const key = normalizePhiSiteKey(input);
   if (!key) {
@@ -347,19 +331,21 @@ function readPhiSiteFields(input: {
   defaultLocale: string;
   availableLocales: string[];
   supportEmail: string;
-}) {
+}, heldLocales: readonly string[] = []) {
   const name = input.name.trim() ? readPhiSiteName(input.name) : "";
   const hostname = normalizeHostname(input.hostname);
   const publicBaseUrl = input.publicBaseUrl.trim();
-  const { defaultLocale, availableLocales } = normalizeSiteLocaleCodes(
-    input.defaultLocale,
-    input.availableLocales,
-  );
   const supportEmail = normalizePhiEmail(input.supportEmail);
 
-  if (!name || !hostname || !publicBaseUrl || !defaultLocale || !supportEmail) {
+  if (!name || !hostname || !publicBaseUrl || !input.defaultLocale.trim() || !supportEmail) {
     throw new Error("Please complete all site fields.");
   }
+  const { defaultLocale, availableLocales } = selectPhiSiteLocales({
+    defaultLocale: input.defaultLocale,
+    availableLocales: input.availableLocales,
+    supportedLocales: getConfiguredTranslationSupportedLocalesSync(),
+    heldLocales,
+  });
 
   try {
     new URL(publicBaseUrl);
@@ -419,16 +405,15 @@ export async function updateSiteSettings(input: {
   if (!Number.isInteger(siteId) || siteId <= 0) {
     throw new Error("A valid site id is required.");
   }
-  const { name, hostname, publicBaseUrl, defaultLocale, availableLocales, supportEmail, mailHost } =
-    readPhiSiteFields(input);
 
   const pool = getPool();
   const existing = await pool.query<{
     key: string;
     hostname: string;
     default_locale: string;
+    available_locales: string[] | null;
   }>(
-    `SELECT key, hostname, default_locale
+    `SELECT key, hostname, default_locale, available_locales
      FROM phis.sites
      WHERE id = $1
      LIMIT 1`,
@@ -440,7 +425,9 @@ export async function updateSiteSettings(input: {
     throw new Error("Site not found.");
   }
 
-  if (previous.default_locale !== defaultLocale) {
+  const { name, hostname, publicBaseUrl, defaultLocale, availableLocales, supportEmail, mailHost } =
+    readPhiSiteFields(input, [previous.default_locale, ...(previous.available_locales ?? [])]);
+  if (resolvePhiLocaleCapability(previous.default_locale)?.locale !== defaultLocale) {
     throw new Error("The default locale cannot be changed after a site has been created.");
   }
 

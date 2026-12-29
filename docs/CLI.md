@@ -154,7 +154,7 @@ changed, so a CLI command that changes `phis-runtime.json` (`db bootstrap`, `ins
 | --- | --- |
 | An administrative database connection, passed in | `db bootstrap` — it creates what every row below already expects to exist |
 | Configuration files only | `config`, `operator`, `secret init-key`, `addon list|check|install|upgrade|enable|disable|remove|forget`, `site config set|add|del` (also read the Site row, so a database), `transport`, `licenses check` |
-| `database.uri` (serving role) | `schema check|apply`, all `site` commands except `config set|add|del`, `addon reconcile|site|config|role|owner|storage|job`, `storage`, `secret set|check|list|del`, `auth`, `media check`, `page list|reset`, `translations usage|status|export|import`, `maintain`, `payment profile`, `tax`, `instance` |
+| `database.uri` (serving role) | `schema check|apply`, all `site` commands except `config set|add|del`, `addon reconcile|site|config|role|owner|storage|job`, `storage`, `secret set|check|list|del`, `auth`, `media check`, `page list|reset`, `locale list|del`, `translations usage|status|export|import`, `maintain`, `payment profile`, `tax`, `instance` |
 | `database.migrationUri` (migration role) | `schema drop --force`, `addon migrate`, `addon purge` |
 | `secrets.encryptionKey` | `secret set|check`, `auth import-secrets`, `auth provider add|set` with `--secret-file`, `storage` commands that reach a Provider credential, `addon purge` and `addon storage --sweep|--recount` on a Site with an external store, `payment profile probe|enable`, `tax profile probe|enable`, `tax sources add|probe|sync` and `tax rates import` of an Add-on that needs credentials, and `maintain --task payments` (they reach the Provider's credential) |
 | `api.internalToken` (the operator's token; route class `operator`) | `addon job`, `addon command`, `mail drain`, `media import`, `site export|import|member add|role set`, `area`, `theme use` (running server). Never copied into a Site, and refused by every route of a Site's own |
@@ -169,7 +169,7 @@ the public names. A command marked *(site)* concerns one Site's own administrati
 operator's alone. What runs on a Site's host is `phis-site`'s. `phis <command> --help` prints the command's usage, its host and its flags.
 
 <!-- commands-by-host:start -->
-**core** (214): `config`, `config paths`, `config validate`, `config init-keys`, `setup enable`, `setup disable`, `setup status`, `install`, `schema check`, `schema apply`, `schema drop`, `db drop`, `stage remove`, `db bootstrap`, `site list`, `site add`, `site set`, `site enable`, `site disable`, `site del`, `site locale add` (site), `site locale del` (site), `site member add` (site), `site role set` (site), `site export` (site), `site import` (site), `area show` (site), `area modules` (site), `area set` (site), `area revert` (site), `theme use` (site), `site admin` (site), `site user`, `user delete` (site), `user reset-second-factor` (site), `site customer-numbers assign`, `site credential issue`, `site credential rotate`, `site credential revoke`, `site credential list`, `site credential add`, `site token issue`, `site token list`, `site token revoke`, `site builds list`, `site builds forget`, `site well-known set` (site), `site well-known list` (site), `site well-known remove` (site), `site config set source`, `site config set user`, `site config set limits`, `site config set instances`, `site config add`, `site config del`, `site config systemd`, `site config slice`, `site config build`, `site config polkit`, `site config host`, `site config bundle`, `site config docker-compose`, `site config runtime`, `addon list`, `addon check`, `addon install`, `addon upgrade`, `addon migrate`, `addon enable`, `addon disable`, `addon reconcile`, `addon remove`, `addon purge`, `addon forget`, `addon requests list`, `addon requests answer`, `addon requests decline`, `addon site`, `addon config` (site), `grant show` (site), `grant set` (site), `grant remove` (site), `grant team` (site), `addon owner`, `addon storage`, `addon job`, `addon jobs`, `addon commands`, `addon command`, `addon users`, `addon access-log`, `mail drain`, `email test`, `storage list`, `storage add`, `storage set`, `storage use`, `storage disable`, `storage enable`, `storage del`, `storage cors`, `storage probe`, `cdn attach`, `cdn detach`, `cdn publish`, `cdn list`, `cdn withdraw`, `cdn check`, `cdn access`, `cdn grants`, `cdn import-hosts list`, `cdn import-hosts add`, `cdn import-hosts remove`, `payment profile list`, `payment profile add`, `payment profile set`, `payment profile probe`, `payment profile enable`, `payment profile retire`, `payment settlements retry`, `payment refund settle`, `product list` (site), `product show` (site), `product release`, `product lock`, `product unlock`, `product withdraw`, `product deliverer release`, `billing source list`, `billing source allow`, `billing source deny`, `billing series list`, `billing series preview`, `billing series add`, `billing series edit`, `billing series close`, `billing documents list`, `billing documents retry`, `tax profile list`, `tax profile add`, `tax profile set`, `tax profile probe`, `tax profile enable`, `tax profile disable`, `tax profile retire`, `tax profile grant`, `tax profile revoke`, `tax registrations list`, `tax registrations add`, `tax registrations end`, `tax rates list`, `tax rates propose`, `tax rates changes`, `tax rates confirm`, `tax rates reject`, `tax rates import`, `tax sources list`, `tax sources add`, `tax sources remove`, `tax sources order`, `tax sources probe`, `tax sources sync`, `tax sources schedule`, `tax journal`, `tax report`, `entitlement source list`, `entitlement source allow`, `entitlement source deny`, `entitlement list` (site), `entitlement grant` (site), `entitlement revoke` (site), `entitlement delivery` (site), `entitlement group-rule list` (site), `entitlement group-rule set` (site), `entitlement group-rule remove` (site), `secret init-key`, `secret set`, `secret check`, `secret list`, `secret del`, `secret export`, `secret rotate-key`, `secret reencrypt`, `secret drop-previous-keys`, `secret instance list`, `secret instance create`, `secret instance replace`, `secret instance withdraw`, `secret instance delete`, `secret instance grant`, `secret instance revoke`, `auth restore-preset` (site), `auth import-secrets`, `auth provider add` (site), `auth provider set` (site), `operator list`, `operator add`, `operator passwd`, `operator enable`, `operator disable`, `operator del`, `media check`, `media import` (site), `page list` (site), `page reset` (site), `translations usage`, `translations status` (site), `translations export` (site), `translations import` (site), `maintain`, `licenses check` (site), `instance list`, `instance drain`, `instance prune`
+**core** (217): `config`, `config paths`, `config validate`, `config init-keys`, `setup enable`, `setup disable`, `setup status`, `install`, `schema check`, `schema apply`, `schema drop`, `db drop`, `stage remove`, `db bootstrap`, `site list`, `site add`, `site set`, `site enable`, `site disable`, `site del`, `locale list`, `locale add`, `locale del`, `site locale add` (site), `site locale del` (site), `site member add` (site), `site role set` (site), `site export` (site), `site import` (site), `area show` (site), `area modules` (site), `area set` (site), `area revert` (site), `theme use` (site), `site admin` (site), `site user`, `user delete` (site), `user reset-second-factor` (site), `site customer-numbers assign`, `site credential issue`, `site credential rotate`, `site credential revoke`, `site credential list`, `site credential add`, `site token issue`, `site token list`, `site token revoke`, `site builds list`, `site builds forget`, `site well-known set` (site), `site well-known list` (site), `site well-known remove` (site), `site config set source`, `site config set user`, `site config set limits`, `site config set instances`, `site config add`, `site config del`, `site config systemd`, `site config slice`, `site config build`, `site config polkit`, `site config host`, `site config bundle`, `site config docker-compose`, `site config runtime`, `addon list`, `addon check`, `addon install`, `addon upgrade`, `addon migrate`, `addon enable`, `addon disable`, `addon reconcile`, `addon remove`, `addon purge`, `addon forget`, `addon requests list`, `addon requests answer`, `addon requests decline`, `addon site`, `addon config` (site), `grant show` (site), `grant set` (site), `grant remove` (site), `grant team` (site), `addon owner`, `addon storage`, `addon job`, `addon jobs`, `addon commands`, `addon command`, `addon users`, `addon access-log`, `mail drain`, `email test`, `storage list`, `storage add`, `storage set`, `storage use`, `storage disable`, `storage enable`, `storage del`, `storage cors`, `storage probe`, `cdn attach`, `cdn detach`, `cdn publish`, `cdn list`, `cdn withdraw`, `cdn check`, `cdn access`, `cdn grants`, `cdn import-hosts list`, `cdn import-hosts add`, `cdn import-hosts remove`, `payment profile list`, `payment profile add`, `payment profile set`, `payment profile probe`, `payment profile enable`, `payment profile retire`, `payment settlements retry`, `payment refund settle`, `product list` (site), `product show` (site), `product release`, `product lock`, `product unlock`, `product withdraw`, `product deliverer release`, `billing source list`, `billing source allow`, `billing source deny`, `billing series list`, `billing series preview`, `billing series add`, `billing series edit`, `billing series close`, `billing documents list`, `billing documents retry`, `tax profile list`, `tax profile add`, `tax profile set`, `tax profile probe`, `tax profile enable`, `tax profile disable`, `tax profile retire`, `tax profile grant`, `tax profile revoke`, `tax registrations list`, `tax registrations add`, `tax registrations end`, `tax rates list`, `tax rates propose`, `tax rates changes`, `tax rates confirm`, `tax rates reject`, `tax rates import`, `tax sources list`, `tax sources add`, `tax sources remove`, `tax sources order`, `tax sources probe`, `tax sources sync`, `tax sources schedule`, `tax journal`, `tax report`, `entitlement source list`, `entitlement source allow`, `entitlement source deny`, `entitlement list` (site), `entitlement grant` (site), `entitlement revoke` (site), `entitlement delivery` (site), `entitlement group-rule list` (site), `entitlement group-rule set` (site), `entitlement group-rule remove` (site), `secret init-key`, `secret set`, `secret check`, `secret list`, `secret del`, `secret export`, `secret rotate-key`, `secret reencrypt`, `secret drop-previous-keys`, `secret instance list`, `secret instance create`, `secret instance replace`, `secret instance withdraw`, `secret instance delete`, `secret instance grant`, `secret instance revoke`, `auth restore-preset` (site), `auth import-secrets`, `auth provider add` (site), `auth provider set` (site), `operator list`, `operator add`, `operator passwd`, `operator enable`, `operator disable`, `operator del`, `media check`, `media import` (site), `page list` (site), `page reset` (site), `translations usage`, `translations status` (site), `translations export` (site), `translations import` (site), `maintain`, `licenses check` (site), `instance list`, `instance drain`, `instance prune`
 
 **edge** (14): `proxy config`, `proxy tls`, `site config nginx`, `site config apache`, `site config caddy`, `cdn nginx`, `cdn tls`, `cdn rotate-secret`, `api nginx`, `api tls`, `transport nginx`, `transport apache`, `transport caddy`, `transport tls`
 <!-- commands-by-host:end -->
@@ -503,7 +503,7 @@ Creates a Site.
 | `--time-zone` | no | The IANA zone the Site's dates and times are shown in, e.g. `Europe/Berlin`; `UTC` when absent. Stored in its canonical spelling. |
 | `--media-quota-bytes` | no | The operator's limit on the Site's whole media library in bytes (see `site set`); none when absent. JSON `mediaQuotaBytes`. |
 
-Every locale must be listed in `translation.supportedLocales` (default: `["en"]`).
+Every locale must be of a language listed in `translation.supportedLocales` (default: `["en"]`).
 
 The time zone is one for the server render and the browser: both format the same instant with it, so
 the text a page is hydrated against is the text the reader sees. The host's own zone plays no part.
@@ -518,7 +518,7 @@ be made or is wrong is a warning (JSON `directoryProblems`), and the Site stays 
 ### `phis site set --key <site key> [--name] [--hostname] [--public-base-url] [--support-email] [--time-zone] [--default-locale] [--users-access-log-days] [--billing-quota-bytes] [--billing-quota-objects] [--billing-retention-years] [--media-quota-bytes] [--email-proofs-per-day]`
 
 Updates the given fields; at least one is required. `--default-locale <l>` makes `l` the default locale
-and adds it to the available ones (it must be in `translation.supportedLocales`); the source language
+and adds it to the available ones (it must be of a language in `translation.supportedLocales`); the source language
 stays the installation's (`sites.overrides`). A change reaches every running instance of Core within two
 seconds, without a restart: the database moves the Site's change marker, and each instance drops its cached
 rows of a Site whose marker moved (`src/db/site-cache-signal.ts`) -- a new public base URL reaches mails,
@@ -572,10 +572,31 @@ carries `blockedBy`, a list of `{ table, rows }` (`rows` is null where only the 
 Removing a Site in the operator console is refused under the same condition and names this command; it
 removes no stored object itself.
 
+### `phis locale list`
+
+The languages the Sites of this installation may choose from (`translation.supportedLocales`), each with the
+Sites that offer it or a region of it. Reads only. Needs `database.uri`. `--json`:
+`{ ok, action: "locale.list", locales: [{ locale, sites }] }`.
+
+### `phis locale add --locale <language>`
+
+Adds a language to `translation.supportedLocales` in `phis-runtime.json`; the operator console's Translations
+page writes the same list. The list names languages without a region: `pt`, and a Site may then offer `pt`,
+`pt-BR` or `pt-PT`, chosen in the Admin, with `phis-site locale add` or here. No Site offers the language by that alone (`phis site locale add`, or `phis-site locale
+add` for the Site itself). A running Core reads the changed file with the next request, without a restart. The
+language must be one PhiS knows; whether the translation provider serves it is not asked. `--json`:
+`{ ok, action, locale, locales }`, for `del` as well.
+
+### `phis locale del --locale <language>`
+
+Takes a language out of the list. Refused, as the operator console refuses it, while a Site offers it or a
+region of it (named), and while the installation or a Site is written in it. Nothing is deleted: its
+translations stay in the stores. Needs `database.uri`.
+
 ### `phis site locale add --key <site key> --locale <locale>`
 
-Adds a locale to the Site's available locales. The locale must be in
-`translation.supportedLocales`.
+Adds a locale to the Site's available locales: a language in `translation.supportedLocales`, or a region or
+script of one (`pt` allows `pt-BR`). It is stored in the catalog's spelling (`zh` becomes `zh-Hans`).
 
 ### `phis site locale del --key <site key> --locale <locale>`
 
@@ -2205,14 +2226,14 @@ Writes the store's messages with what each holds for `--locale` as a JSON file (
 those without a translation. To stdout, or to `--out`, which must be a new file. `extern` units (a source
 in a language other than the canonical one) are left out. Reads only. Needs `database.uri`.
 
-### `phis translations import --file <file.json> [--site <site key>] [--add] [--overwrite] [--replace-source] [--dry-run]`
+### `phis translations import --file <file.json> [--site <site key>] [--add] [--overwrite] [--replace-source] [--not-offered] [--dry-run]`
 
 Writes a file's translations into the store it was exported from (the file names it; `--site` must say
 the same). An entry with `translation: null` is skipped. Refused, each with its reason, and exit `1`: a
 message the store no longer holds, a source that changed since the export (the hash and the text are
 compared), an empty translation, one whose placeholders (`%n`, `%1`, `{name}`) differ from the source's,
 and for an `html` unit one whose tags differ. A translation the store already holds is kept unless
-`--overwrite`. Into a Site's store only a locale the Site offers is written: any other file is refused with the Site's locales named, exit `1`, nothing written. One transaction; `--dry-run` rolls it back and reports what it would write. It is an
+`--overwrite`. Into a Site's store only a locale the Site offers is written: any other file is refused with the Site's locales named, exit `1`, nothing written -- unless `--not-offered` says that the texts are stored ahead: nobody reads them until the Site offers the locale, and from then on no provider is asked for them. One transaction; `--dry-run` rolls it back and reports what it would write. It is an
 editor's write, so the change markers move and every Site reads the new texts. Needs `database.uri`.
 TRANSLATIONS.md, "Translating through a file".
 

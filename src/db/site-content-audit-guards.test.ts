@@ -22,8 +22,6 @@ vi.mock("@/db/site-revision-scopes", async (importOriginal) => ({
 }));
 vi.mock("@/db/site-config", () => ({ clearSiteConfigCache: vi.fn() }));
 
-import { resolvePhiSupportedLocaleCode } from "@/lib/locale";
-
 import { publishSiteNavigationRevision } from "./site-navigation";
 import { discardSiteKeyedDraftRevisionWithDb, SITE_REVISION_TABLES } from "./site-revision-scopes";
 import { publishSiteThemeRevision } from "./site-theme";
@@ -130,22 +128,5 @@ describe("the global message store", () => {
     expect(fills[0]![1]).toEqual(["de", [1], ["Eins"]]);
     // Create, read, mark the fill, fill.
     expect(mocks.query).toHaveBeenCalledTimes(4);
-  });
-});
-
-/* A Site reads back in the catalog's spellings, which a write has to recognise. */
-describe("a locale under the installation's spelling", () => {
-  it.each([
-    ["zh-Hans", "zh"],
-    ["nb", "no"],
-    ["DE", "de"],
-    ["fr", ""],
-    ["zh-CN", "zh"],
-    ["de-CH", ""],
-    ["de_DE", ""],
-    ["en-US", ""],
-    ["de-XY", ""],
-  ])("%s is %j", (input, expected) => {
-    expect(resolvePhiSupportedLocaleCode(input, ["en", "de", "zh", "no"])).toBe(expected);
   });
 });

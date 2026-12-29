@@ -97,7 +97,7 @@ not a property of the repository, so they are untracked and an absent one reads 
 | `deepl.formality` | `prefer_more` or `prefer_less`: one address form (German Sie or du) for every translation. Absent, DeepL decides per sentence. |
 | `translation.mode` | `deepl`, `cdn+deepl`, `add-on`, or `none`. See [TRANSLATIONS.md](./TRANSLATIONS.md). |
 | `translation.sourceLocale` | Installation fallback for a Site source locale. |
-| `translation.supportedLocales` | Locales the installation offers. `translation.allowedLocales` is read when `supportedLocales` is absent. |
+| `translation.supportedLocales` | Languages the Sites may choose from, without a region: `pt` lets a Site offer `pt-BR`. `phis locale add|del` and the operator console write it. `translation.allowedLocales` is read when `supportedLocales` is absent. |
 | `translation.mirrorBaseUrl` | The API host the `cdn+deepl` mode asks first (default `https://api.phis.dev`). It mirrors this server's own routes, and is asked with `api.phisCdnPublicToken`. A server address, never a Site's: a Site's proxy routes replace a public token with the internal one. |
 | `translation.allowPublicReads`, `translation.allowPublicWrites` | Whether a public-token request may read from `/api/v1/tr` and `/api/v1/locales`, and whether it may write translations through `/api/v1/tr`. A write reaches messages the catalogue already holds; adding new ones needs the window below. |
 | `translation.allowPublicWritesUntil` | When the window for adding new global messages closes, as an ISO timestamp. Absent is closed. Opened from the operator UI for ten minutes at a time, by an application naming itself in `x-phis-app` ([TRANSLATIONS.md](./TRANSLATIONS.md)). |

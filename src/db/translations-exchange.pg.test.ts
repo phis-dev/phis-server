@@ -48,6 +48,16 @@ describe("translations through a file, against PostgreSQL", () => {
     await dropPhiTestSites();
   });
 
+  it("stores a locale ahead that the Site does not offer, only when told so", async () => {
+    const pool = getPool();
+    const exported = await exportPhiTranslations(pool, { locale: "ja", siteKey: site.key });
+    const file = { ...exported, entries: exported.entries.filter((entry) => entry.msg === "Save").map((entry) => ({ ...entry, translation: "保存" })) };
+    await expect(importPhiTranslations(pool, file, { siteKey: site.key })).rejects.toThrow(/ja is not one of the Site/u);
+    expect((await importPhiTranslations(pool, file, { siteKey: site.key, notOffered: true })).counts.written).toBe(1);
+    expect((await readPhiTranslationStatus(pool, { siteKey: site.key })).locales).toContainEqual({ locale: "ja", translated: 1, missing: 2 });
+    await pool.query("DELETE FROM phis.tr_site_lang WHERE locale = 'ja' AND msg_id IN (SELECT id FROM phis.tr_site_msg WHERE site_id = $1)", [site.id]);
+  });
+
   it("exports what is missing, imports it, and keeps what is already there", async () => {
     const pool = getPool();
     const exported = await exportPhiTranslations(pool, { locale: "fr", siteKey: site.key, missing: true });

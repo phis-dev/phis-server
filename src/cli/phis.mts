@@ -52,7 +52,8 @@ import {
   updatePhiCliSite,
   writePhiSiteLocalesWithDb,
 } from "../db/cli-sites.mts";
-import { PHI_CANONICAL_SOURCE_LOCALE, resolvePhiLocaleBase } from "../lib/locale.ts";
+import { readPhiCatalogLocale, resolvePhiOfferableLocale } from "../lib/locale.ts";
+import { readPhiCliSupportedLocales, runPhisLocaleCommand } from "./locales.mts";
 import {
   grantPhiCliSiteAdmin,
   listPhiCliSiteAdmins,
@@ -563,6 +564,11 @@ Usage:
                          object would stay behind, and otherwise only lists them. Billing document
                          files are listed and always stay. Where rows the database keeps (payments, tax records)
                          refer to the Site, both forms list them and delete nothing. --force disables the Site first.
+  phis locale list
+  phis locale add --locale|-l <language>
+                         The languages every Site of this installation may choose from
+                         (translation.supportedLocales); a running Core reads the change at once.
+  phis locale del --locale|-l <language>   not one a Site offers or is written in; deletes no translation
   phis site locale add --key|-k <site key> --locale|-l <locale>
   phis site locale del --key|-k <site key> --locale|-l <locale>   deletes no translation; not the default locale
   phis site member add --site <site key> --email <email> [--first-name <n> --last-name <n>] --api-base-url <url>
@@ -803,7 +809,9 @@ ${PHIS_AUTH_PROVIDER_USAGE}
   phis translations usage [--unused-for <days, e.g. 90d>] [--site <site key>] [--examples <n>]
   phis translations status [--site <site key>] [--locale <code>[,<code>...]]
   phis translations export --locale <code> [--site <site key>] [--missing] [--out <file.json>]
-  phis translations import --file <file.json> [--site <site key>] [--add] [--overwrite] [--replace-source] [--dry-run]
+  phis translations import --file <file.json> [--site <site key>] [--add] [--overwrite] [--replace-source] [--not-offered] [--dry-run]
+                         --not-offered: into a Site's store also for a locale the Site does not offer
+                         yet; nobody reads the texts until it does.
                          --replace-source: an entry whose key the store holds with other words (changed
                          after the first 50 characters) replaces that message's text, takes the file's
                          answer and drops the message's answers in every other locale.
@@ -1403,14 +1411,14 @@ async function createSite(flags: FlagMap, json: boolean) {
   const hostname = normalizeHostname(getRequiredFlag(flags, "hostname"));
   const publicBaseUrl = getRequiredFlag(flags, "public-base-url");
   const sourceLocale = getRequiredFlag(flags, "source-locale").toLowerCase();
-  const defaultLocale = getRequiredFlag(flags, "default-locale").toLowerCase();
+  const requestedDefaultLocale = getRequiredFlag(flags, "default-locale").toLowerCase();
   const supportEmail = normalizePhiEmail(getSiteSupportEmailFlag(flags, true) ?? "");
   const timeZone = readTimeZoneFlag(flags) ?? "UTC";
   const mediaQuotaBytes = readQuotaFlag(flags, "media-quota-bytes") ?? null;
-  const availableLocales = Array.from(
+  const requestedLocales = Array.from(
     new Set(
       [
-        defaultLocale,
+        requestedDefaultLocale,
         ...(
           getOptionalFlag(flags, "available-locales")
             ?.split(",")
@@ -1421,7 +1429,7 @@ async function createSite(flags: FlagMap, json: boolean) {
     ),
   );
 
-  if (!key || !name || !hostname || !publicBaseUrl || !sourceLocale || !defaultLocale || !supportEmail) {
+  if (!key || !name || !hostname || !publicBaseUrl || !sourceLocale || !requestedDefaultLocale || !supportEmail) {
     throw new Error("Please complete all site fields.");
   }
 
@@ -1449,13 +1457,17 @@ async function createSite(flags: FlagMap, json: boolean) {
   }
 
   const supportedLocales = getSupportedLocales();
-  const unsupportedLocales = Array.from(new Set([sourceLocale, ...availableLocales]))
-    .filter((locale) => !supportedLocales.includes(locale));
+  const unsupportedLocales = [
+    ...(supportedLocales.includes(sourceLocale) ? [] : [sourceLocale]),
+    ...requestedLocales.filter((locale) => !resolvePhiOfferableLocale(locale, supportedLocales)),
+  ];
   if (unsupportedLocales.length > 0) {
     throw new Error(
       `Locales not available in translation.supportedLocales: ${unsupportedLocales.join(", ")}`,
     );
   }
+  const defaultLocale = readPhiCatalogLocale(requestedDefaultLocale);
+  const availableLocales = [...new Set(requestedLocales.map(readPhiCatalogLocale))];
 
   const mailHost = buildMailHost(hostname, publicBaseUrl);
   if (!mailHost) {
@@ -2887,7 +2899,7 @@ async function updateSiteFields(flags: FlagMap, json: boolean) {
       siteId: updated.id,
       defaultLocale: defaultLocaleFlag,
       availableLocales: [defaultLocaleFlag, ...updated.availableLocales],
-      supportedLocales: readCliSupportedSiteLocales(),
+      supportedLocales: readPhiCliSupportedLocales(readCliMergedConfig()),
     });
 
   if (json) {
@@ -3090,13 +3102,6 @@ async function runSiteCredentialCommand(action: string | undefined, flags: FlagM
   }
 }
 
-/** The locales a Site may offer: `translation.supportedLocales` by base language, and the source language. */
-function readCliSupportedSiteLocales() {
-  const translation = readCliMergedConfig().translation;
-  const configured = translation?.supportedLocales ?? translation?.allowedLocales ?? [PHI_CANONICAL_SOURCE_LOCALE];
-  return [...new Set([PHI_CANONICAL_SOURCE_LOCALE, ...configured.map((value: string) => resolvePhiLocaleBase(value)).filter(Boolean)])];
-}
-
 /**
  * `phis site locale del`: the locale leaves the ones the Site offers. Nothing is deleted -- its
  * translations and the content written in it stay, and `site locale add` brings them back. The default
@@ -3104,7 +3109,8 @@ function readCliSupportedSiteLocales() {
  */
 async function deleteSiteLocale(flags: FlagMap, json: boolean) {
   const siteKey = getRequiredFlag(flags, "key").toLowerCase();
-  const locale = getRequiredFlag(flags, "locale").toLowerCase();
+  const given = getRequiredFlag(flags, "locale");
+  const locale = readPhiCatalogLocale(given) || given;
   const site = await getPhiCliSiteByKey(getPool(), siteKey);
   if (!site) {
     throw new Error(`Site ${siteKey} does not exist.`);
@@ -3119,7 +3125,7 @@ async function deleteSiteLocale(flags: FlagMap, json: boolean) {
     siteId: site.id,
     defaultLocale: site.defaultLocale,
     availableLocales: site.availableLocales.filter((code) => code !== locale),
-    supportedLocales: readCliSupportedSiteLocales(),
+    supportedLocales: readPhiCliSupportedLocales(readCliMergedConfig()),
   });
   if (json) {
     printJson({ ok: true, action: "site.locale.del", key: updated.key, locale, availableLocales: updated.availableLocales });
@@ -3130,25 +3136,14 @@ async function deleteSiteLocale(flags: FlagMap, json: boolean) {
 
 async function addSiteLocale(flags: FlagMap, json: boolean) {
   const siteKey = getRequiredFlag(flags, "key").toLowerCase();
-  const locale = getRequiredFlag(flags, "locale").toLowerCase();
+  const given = getRequiredFlag(flags, "locale");
+  const supportedLocales = readPhiCliSupportedLocales(readCliMergedConfig());
+  const locale = resolvePhiOfferableLocale(given, supportedLocales);
   if (!locale) {
-    throw new Error("Missing --locale.");
-  }
-
-  const supportedLocales = Array.from(
-    new Set(
-      (
-        readCliMergedConfig().translation?.supportedLocales ??
-        readCliMergedConfig().translation?.allowedLocales ??
-        []
-      )
-        .map((entry: string) => entry.trim().toLowerCase())
-        .filter(Boolean),
-    ),
-  );
-
-  if (!supportedLocales.includes(locale)) {
-    throw new Error(`Locale ${locale} is not available in translation.supportedLocales.`);
+    throw new Error(
+      `${given} is not a locale of a language in translation.supportedLocales (${supportedLocales.join(", ")}); ` +
+      "phis locale add adds a language.",
+    );
   }
 
   const updated = await addPhiCliSiteLocale(getPool(), siteKey, locale);
@@ -3914,6 +3909,17 @@ async function main() {
     return;
   }
 
+  if (group === "locale" && (command === "list" || command === "add" || command === "del")) {
+    const result = await runPhisLocaleCommand(
+      { pool: getPool, configRoot },
+      command,
+      command === "list" ? "" : getRequiredFlag(flags, "locale"),
+    );
+    if (json) printJson({ ok: true, ...result.answer });
+    else for (const line of result.lines) console.log(line);
+    return;
+  }
+
   if (group === "site" && command === "locale") {
     const localeAction = remaining[0]?.trim().toLowerCase();
     if (localeAction === "add") {
@@ -4500,11 +4506,16 @@ async function main() {
     const filePath = getRequiredFlag(flags, "file");
     const add = flags.has("add");
     const replaceSource = flags.has("replace-source");
+    const notOffered = flags.has("not-offered");
+    if (notOffered && !getOptionalFlag(flags, "site")) {
+      throw new Error("--not-offered is for a Site's store (--site); the global store takes every locale.");
+    }
     const file = readPhiTranslationExchangeFile(readFileSync(filePath, "utf8"), { add, replaceSource });
     const result = await importPhiTranslations(getPool(), file, {
       siteKey: getOptionalFlag(flags, "site") ?? null,
       add,
       replaceSource,
+      notOffered,
       overwrite: flags.has("overwrite"),
       dryRun: flags.has("dry-run"),
     });

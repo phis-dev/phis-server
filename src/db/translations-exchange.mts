@@ -278,6 +278,9 @@ function readPhiTranslationCreationProblems(file: PhiTranslationExchangeFile) {
  * Refused instead: a translation into the canonical source language, a message holding a protected external
  * variant, a product's text (its supplier's `register` replaces it), one that content versions read as their
  * own text (replacing it would rewrite them), and a second, different source for a key the run replaced.
+ *
+ * With `notOffered`, a Site's store also takes a locale the Site does not offer: its texts are stored ahead
+ * and nobody reads them until the Site offers it.
  */
 export async function importPhiTranslations(pool: Pool, file: PhiTranslationExchangeFile, options: {
   siteKey?: string | null;
@@ -285,6 +288,7 @@ export async function importPhiTranslations(pool: Pool, file: PhiTranslationExch
   dryRun?: boolean;
   add?: boolean;
   replaceSource?: boolean;
+  notOffered?: boolean;
 }): Promise<PhiTranslationImportResult> {
   const locale = requirePhiTranslationLocale(file.locale);
   if (options.add) {
@@ -304,8 +308,9 @@ export async function importPhiTranslations(pool: Pool, file: PhiTranslationExch
       if (store.name !== file.store) {
         throw new PhiTranslationImportRefusal(`The file was exported from the store "${file.store}", not "${store.name}"; name that store.`);
       }
-      if (store.siteId != null) {
-        // As the editor's translation route does: only a locale the Site offers is written into its store.
+      if (store.siteId != null && !options.notOffered) {
+        // As the editor's translation route does: only a locale the Site offers is written into its store,
+        // unless the caller says that this one is stored ahead (`notOffered`).
         const { rows: [site] } = await client.query<{ default_locale: string; available_locales: string[] | null }>(
           "SELECT default_locale, available_locales FROM phis.sites WHERE id = $1", [store.siteId],
         );

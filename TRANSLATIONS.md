@@ -594,6 +594,8 @@ global store without `--site`, a Site's with it; `phis translations status` says
 - Placeholders and, for an `html` unit, tags must be the source's: a translation that drops `%n` or a
   tag would render broken text wherever the message is read.
 - Into a Site's store an import writes only a locale the Site offers (as the editor does); any other file is refused before anything is written.
+  `--not-offered` lifts that on the command line, to store a language before it is offered: the first visitor
+  then reads the reviewed texts, and no provider fills them in between.
 - What the store holds is kept unless `--overwrite`, so an import never replaces an editor's
   translation by accident.
 - An import is an editor's write, not a fill: it moves the change markers like any edit, and every Site

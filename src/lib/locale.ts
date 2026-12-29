@@ -200,20 +200,94 @@ export function resolvePhiLocaleCapability(locale: string | null | undefined): P
 }
 
 /**
- * The installation's own spelling of a locale among `supportedLocales`, or "" where it serves none.
+ * The catalog's own spelling of a locale it names itself (`zh-CN` is `zh-Hans`, `de_ch` is `de-CH`), or "".
  *
- * A Site is read back in the catalog's spellings (`zh-Hans`, `nb`) while the installation may name the
- * same language `zh` or `no`; a write has to recognise the one as the other.
+ * Exact names and aliases only, unlike `resolvePhiLocaleCapability`: a region the catalog does not know is
+ * not quietly taken for its language.
  */
-export function resolvePhiSupportedLocaleCode(input: string, supportedLocales: readonly string[]) {
-  const normalized = input.trim().toLowerCase().replace(/_/g, "-");
-  if (supportedLocales.includes(normalized)) {
-    return normalized;
+export function readPhiCatalogLocale(input: string) {
+  return PHI_LOCALE_CAPABILITY_BY_KEY.get(normalizeLocaleKey(input))?.locale ?? "";
+}
+
+/**
+ * The locale a Site may offer under this name, in the catalog's spelling, or "" where it may not.
+ *
+ * `translation.supportedLocales` names languages; a Site may offer one of them or any region or script the
+ * catalog has of it (`pt` allows `pt-BR`, `zh` allows `zh-Hans`). Every check of a Site's locales against
+ * the installation asks here, so that none compares the two spellings as written.
+ */
+export function resolvePhiOfferableLocale(input: string, supportedLocales: readonly string[]) {
+  const locale = readPhiCatalogLocale(input);
+  const language = resolvePhiLocaleCapability(locale)?.language;
+  return language && supportedLocales.some((code) => resolvePhiLocaleCapability(code)?.language === language) ? locale : "";
+}
+
+/** The installation's languages as a Site is offered them: in the catalog's spelling, without those it lacks. */
+export function listPhiOfferableLocales(supportedLocales: readonly string[]) {
+  return [...new Set(supportedLocales.map((code) => resolvePhiOfferableLocale(code, supportedLocales)).filter(Boolean))];
+}
+
+/**
+ * Everything a Site may choose from: each of the installation's languages, followed by the regions and
+ * scripts the catalog has of it. What `resolvePhiOfferableLocale` accepts, as a list.
+ */
+export function listPhiLocaleChoices(supportedLocales: readonly string[]) {
+  return [...new Set(listPhiOfferableLocales(supportedLocales).flatMap((code) => {
+    const language = resolvePhiLocaleCapability(code)?.language;
+    return [code, ...PHI_LOCALE_CAPABILITY_INPUTS.filter((entry) => entry.language === language).map((entry) => entry.locale)];
+  }))];
+}
+
+/** A Site's locales that name one the installation does not support; nothing was written. */
+export class PhiSiteLocaleRefusal extends Error {}
+
+/**
+ * A Site's locales as they are stored: in the catalog's spelling, the default first.
+ *
+ * One the Site may not offer is refused by name rather than left out. `heldLocales` are the Site's own
+ * until now and are kept even where the installation no longer supports them: saving its name or another
+ * locale must not take one away.
+ */
+export function selectPhiSiteLocales(input: {
+  defaultLocale: string;
+  availableLocales: readonly string[];
+  supportedLocales: readonly string[];
+  heldLocales?: readonly string[];
+}) {
+  const held = new Set((input.heldLocales ?? []).map(readPhiCatalogLocale).filter(Boolean));
+  const refused = new Set<string>();
+  const take = (code: string) => {
+    const locale = resolvePhiOfferableLocale(code, input.supportedLocales);
+    if (locale) return locale;
+    const own = readPhiCatalogLocale(code);
+    if (held.has(own)) return own;
+    refused.add(code.trim());
+    return "";
+  };
+  const defaultLocale = take(input.defaultLocale);
+  const availableLocales = [...new Set([defaultLocale, ...input.availableLocales.map(take)])];
+  if (refused.size > 0) {
+    throw new PhiSiteLocaleRefusal(
+      `${[...refused].map((code) => `"${code}"`).join(", ")}: not a locale of a language in translation.supportedLocales ` +
+      `(${input.supportedLocales.join(", ")}); nothing was written.`,
+    );
   }
-  // Exact keys and aliases only: with the language-subtag fallback `de-CH` would be stored as `de`.
-  const named = (code: string) => PHI_LOCALE_CAPABILITY_BY_KEY.get(normalizeLocaleKey(code))?.locale;
-  const capability = named(normalized);
-  return (capability && supportedLocales.find((code) => named(code) === capability)) || "";
+  return { defaultLocale, availableLocales };
+}
+
+/** The Sites' locales a list of languages would leave without support, each with the Sites that use it. */
+export function findPhiSiteLocalesOutside(
+  supportedLocales: readonly string[],
+  sites: readonly { label: string; locales: readonly string[] }[],
+) {
+  const outside = new Map<string, string[]>();
+  for (const site of sites) {
+    for (const locale of new Set(site.locales)) {
+      if (resolvePhiOfferableLocale(locale, supportedLocales)) continue;
+      outside.set(locale, [...(outside.get(locale) ?? []), site.label]);
+    }
+  }
+  return outside;
 }
 
 /**
