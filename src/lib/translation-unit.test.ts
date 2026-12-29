@@ -9,7 +9,7 @@ vi.mock("@/lib/config", async (importOriginal) => ({
   getPhisConfigSync: mocks.getPhisConfigSync,
 }));
 
-const { requestPhisTranslationUnit } = await import("@/lib/translation-unit");
+const { requestCdnStoredTranslations, requestPhisTranslationUnit } = await import("@/lib/translation-unit");
 
 /*
  * The CDN step, which is a request to somebody else's installation and therefore the one request whose
@@ -90,6 +90,22 @@ describe("the CDN step of cdn+deepl", () => {
       succeeded: false,
       outcome: "unconfigured",
     });
+  });
+
+  it("asks a stored read for what the mirror holds, and tells a miss from a mirror it could not ask", async () => {
+    const input = { locale: "de", msgs: ["one", "two"], sourceLocale: "en", format: "text" as const };
+    const fetchMock = answerWith({ translations: ["eins", null] });
+    await expect(requestCdnStoredTranslations(input)).resolves.toEqual(["eins", null]);
+    const [, init] = fetchMock.mock.calls[0] as unknown as [string, RequestInit];
+    expect(JSON.parse(String(init.body))).toMatchObject({ msgs: ["one", "two"], stored: true });
+
+    answerWith({ error: "Too many requests." }, false);
+    await expect(requestCdnStoredTranslations(input)).resolves.toBeNull();
+
+    configure({ translation: { mode: "deepl" } });
+    const unasked = answerWith({ translations: ["eins", "zwei"] });
+    await expect(requestCdnStoredTranslations(input)).resolves.toBeUndefined();
+    expect(unasked).not.toHaveBeenCalled();
   });
 
   it("never shows a private text to the mirror", async () => {

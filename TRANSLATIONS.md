@@ -110,11 +110,17 @@ exactly what the Site proxy refuses to do, which is to overwrite a choice nobody
   Set. A Site's key and the operator's token are not counted. A refused request answers `429` with `Retry-After`, which a
   CDN step reads as "not held there": it falls through to its own provider rather than failing.
 - A target locale outside `translation.supportedLocales` answers with the source text.
-- `"stored": true` in a `msgs` batch that names a Site answers only what that Site's store holds: `null` in
-  the place of a message without a translation, and no provider is asked. It is for texts nobody may read in
-  an unreviewed translation (terms, a privacy notice): the reader decides what to show instead. A message in
-  the Site's language that the store does not know is recorded, so `phis translations export --missing` lists
-  it. `null` is not `provisional`: it holds until the store changes, and that moves the Site's change marker.
+- `"stored": true` in a `msgs` batch answers only what the store holds -- the Site's where the request names
+  one, else the global one: `null` in the place of a message without a translation, and no provider is asked.
+  It is for texts nobody may read in an unreviewed translation (terms, a privacy notice): the reader decides
+  what to show instead. It is what the node flag `PhiCmsFlags.StoredTranslationsOnly` asks with. A message in
+  the store's own language that it does not know is recorded, so `phis translations export --missing` lists
+  it. `null` is not `provisional`: it holds until the store changes, and that moves the change marker.
+  The global store answers `stored` for texts in its canonical language only (`400` otherwise). In mode
+  `cdn+deepl` it asks the CDN, with `stored` as well, for what it lacks, and keeps what the CDN holds; a CDN
+  that could not be asked makes the answer `provisional`. A public request reads the store and nothing else.
+- A text bound to a content record (`resolvedContent`) is read from the Site's store alone, whatever the node
+  says: its value is the held translation, else the source.
 
 ### Dynamic values
 

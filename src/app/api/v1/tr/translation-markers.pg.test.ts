@@ -225,4 +225,29 @@ describe("translation change markers through /api/v1/tr and /api/v1/site", () =>
     expect(await stored(["Haftung"], { locale: "en", sourceLocale: "de" })).toEqual({ translations: ["EN Haftung"] });
     expect(provider).not.toHaveBeenCalled();
   });
+
+  it("answers a stored read of the global store, and records what it lacks there", async () => {
+    const pool = await requirePhiTestDatabase();
+    const msg = `Global stored probe ${site.key}`;
+    const read = async () => {
+      const response = await translate(new Request("http://phis.test/api/v1/tr", {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({ locale: "de", msgs: [msg], ctx: "Web UI label", stored: true }),
+      }));
+      expect(response.status).toBe(200);
+      return response.json();
+    };
+    provider.mockClear();
+    try {
+      expect(await read()).toEqual({ translations: [null] });
+      const { rows: [message] } = await pool.query<{ id: number }>("SELECT id FROM phis.tr_msg WHERE msg = $1", [msg]);
+      expect(message).toBeDefined();
+      await pool.query("INSERT INTO phis.tr_lang (msg_id, locale, translation) VALUES ($1, 'de', 'Geprüft')", [message!.id]);
+      expect(await read()).toEqual({ translations: ["Geprüft"] });
+      expect(provider).not.toHaveBeenCalled();
+    } finally {
+      await pool.query("DELETE FROM phis.tr_msg WHERE msg = $1", [msg]);
+    }
+  });
 });

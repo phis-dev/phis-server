@@ -13,6 +13,7 @@ import {
 import { resolvePhisTranslationWriteMode } from "@/lib/translation-write-mode";
 import { PHIS_APP_HEADER, PHIS_SITE_KEY_HEADER } from "@/lib/constants/http-headers";
 import {
+  readStoredGlobalTranslations,
   readStoredSiteTranslations,
   trackTranslationStandIns,
   translateBatchWithCache,
@@ -28,7 +29,7 @@ type TranslationPayload = {
   hash?: string | null;
   sourceLocale?: string | null;
   format?: "text" | "html" | null;
-  /** Only what the Site's store holds: a message without a translation is answered `null`, no provider asked. */
+  /** Only what the store holds: a message without a translation is answered `null`, no provider asked. */
   stored?: boolean | null;
 };
 
@@ -287,9 +288,12 @@ async function handleBatchTranslation(request: Request, payload: TranslationPayl
     return validated;
   }
   const { locale, msgs, sourceLocale, format, stored } = validated;
-  // The global store answers whoever asks it; what a text may not be read without is a Site's to say.
-  if (stored && !caller.explicitSiteKey) {
-    return NextResponse.json({ error: "stored reads a Site's own store, and this request names no Site." }, { status: 400 });
+  // Texts in another language are kept as units a provider made; in the global store nobody reads those as reviewed.
+  if (
+    stored && !caller.explicitSiteKey && sourceLocale?.trim()
+    && resolvePhiLocaleBase(sourceLocale) !== resolvePhiLocaleBase(PHI_CANONICAL_SOURCE_LOCALE)
+  ) {
+    return NextResponse.json({ error: `stored reads the global store for texts written in ${PHI_CANONICAL_SOURCE_LOCALE}.` }, { status: 400 });
   }
   const prepared = await prepareTranslation(request, caller, validated.ctx, locale);
   if (prepared.error) {
@@ -322,6 +326,11 @@ async function handleBatchTranslation(request: Request, payload: TranslationPayl
           format,
         }),
       });
+    }
+    if (stored) {
+      const { value: translations, standIn } = await trackTranslationStandIns(() =>
+        readStoredGlobalTranslations({ locale, msgs, ctx, write, format }));
+      return NextResponse.json({ translations, ...(standIn ? { provisional: true } : {}) });
     }
     const { value: translations, standIn } = await trackTranslationStandIns(async () => site
       ? await translateSiteTextsWithCache({

@@ -293,13 +293,35 @@ function logProviderFallback(input: {
  * next step whole. The mirrored contract has no per-entry answer, and inventing one here would be
  * inventing a contract with somebody else's service.
  */
-async function requestCdnTranslations(input: {
+async function requestCdnTranslations(input: CdnTranslationRequest): Promise<string[] | null> {
+  const translations = await postCdnTranslations(input);
+  return translations && translations.map((entry) => String(entry ?? ""));
+}
+
+/**
+ * What the CDN holds for each of the platform's messages, `null` where it holds none: the CDN step of a
+ * `stored` read, which asks for translations that exist and has none made. The whole answer is `null` where
+ * the CDN could not be asked, and `undefined` where this installation has no CDN step.
+ */
+export async function requestCdnStoredTranslations(
+  input: CdnTranslationRequest,
+): Promise<Array<string | null> | null | undefined> {
+  if (getConfiguredTranslationMode() !== "cdn+deepl") {
+    return undefined;
+  }
+  const translations = await postCdnTranslations(input, true).catch(() => null);
+  return translations && translations.map((entry) => (typeof entry === "string" && entry.trim() ? entry : null));
+}
+
+type CdnTranslationRequest = {
   locale: string;
   msgs: string[];
   ctx?: string;
   sourceLocale?: string;
   format: PhisTranslationUnitFormat;
-}): Promise<string[] | null> {
+};
+
+async function postCdnTranslations(input: CdnTranslationRequest, stored = false): Promise<unknown[] | null> {
   const baseUrl = (getPhisConfigSync().translation?.mirrorBaseUrl?.trim() || "").replace(/\/+$/, "");
   if (!baseUrl) {
     return null;
@@ -318,6 +340,7 @@ async function requestCdnTranslations(input: {
       ctx: input.ctx?.trim() || undefined,
       sourceLocale: input.sourceLocale?.trim() || undefined,
       ...(input.format !== "text" ? { format: input.format } : {}),
+      ...(stored ? { stored: true } : {}),
     }),
     cache: "no-store",
   });
@@ -336,7 +359,7 @@ async function requestCdnTranslations(input: {
   if (data.translations.length !== input.msgs.length) {
     return null;
   }
-  return data.translations.map((entry) => String(entry ?? ""));
+  return data.translations;
 }
 
 /** The configured address form, or nothing where the config names none DeepL knows. */

@@ -9,6 +9,8 @@ const mocks = vi.hoisted(() => ({
   getTranslations: vi.fn(),
   upsertSiteTranslations: vi.fn(),
   upsertTranslations: vi.fn(),
+  recordGlobalMessages: vi.fn(),
+  requestCdnStoredTranslations: vi.fn(),
   requestPhisTranslationUnit: vi.fn(),
   logRuntimeEvent: vi.fn(),
   offered: vi.fn(() => ["en", "de", "fr", "es", "it", "ja"]),
@@ -30,6 +32,7 @@ vi.mock("@/db/translations", async (importOriginal) => ({
   findSiteExternalTranslationUnitsByContext: mocks.findSiteExternalTranslationUnitsByContext,
   getSiteTranslations: mocks.getSiteTranslations,
   getTranslations: mocks.getTranslations,
+  recordGlobalMessages: mocks.recordGlobalMessages,
   upsertSiteTranslations: mocks.upsertSiteTranslations,
   upsertTranslations: async (...args: unknown[]) => {
     mocks.upsertTranslations(...args);
@@ -41,6 +44,7 @@ vi.mock("@/lib/translation-unit", async (importOriginal) => {
   const original = await importOriginal<typeof import("@/lib/translation-unit")>();
   return {
     ...original,
+    requestCdnStoredTranslations: mocks.requestCdnStoredTranslations,
     // The configured mode unless a test named one.
     getConfiguredTranslationMode: () => (mocks.translationMode.getMockImplementation()
       ? mocks.translationMode()
@@ -57,7 +61,7 @@ vi.mock("@/lib/log", async (importOriginal) => ({
   logRuntimeEvent: mocks.logRuntimeEvent,
 }));
 
-const { trackTranslationStandIns, translateBatchWithCache, translateSiteBatchWithCache, translateSiteTextsWithCache } =
+const { readStoredGlobalTranslations, trackTranslationStandIns, translateBatchWithCache, translateSiteBatchWithCache, translateSiteTextsWithCache } =
   await import("@/lib/translations");
 
 /*
@@ -482,5 +486,43 @@ describe("translateSiteTextsWithCache", () => {
     })).resolves.toEqual(["Danke"]);
     expect(mocks.getSiteTranslations).toHaveBeenLastCalledWith([9], "de");
     for (const [, locale] of mocks.getSiteTranslations.mock.calls) expect(locale).not.toBe("it");
+  });
+});
+
+describe("readStoredGlobalTranslations", () => {
+  const read = (extra: Partial<Parameters<typeof readStoredGlobalTranslations>[0]> = {}) => trackTranslationStandIns(() =>
+    readStoredGlobalTranslations({ locale: "de", msgs: ["Scope", "", "Liability"], ctx: "", write: "extend", ...extra }));
+
+  beforeEach(() => {
+    vi.resetAllMocks();
+    // Held under the hash the read asked with.
+    mocks.getTranslations.mockImplementation(async (_locale: string, entries: Array<{ msg: string; hash: string }>) =>
+      new Map(entries.filter((entry) => entry.msg === "Scope").map((entry) => [entry.hash, "Geltungsbereich"])));
+  });
+
+  it("answers what is held and null for the rest, makes no translation and records what it lacks", async () => {
+    await expect(read()).resolves.toEqual({ value: ["Geltungsbereich", "", null], standIn: false });
+    expect(mocks.requestPhisTranslationUnit).not.toHaveBeenCalled();
+    expect(mocks.recordGlobalMessages).toHaveBeenCalledWith("", [expect.objectContaining({ msg: "Liability" })]);
+  });
+
+  it("takes and keeps what the CDN holds", async () => {
+    mocks.requestCdnStoredTranslations.mockResolvedValue(["Haftung"]);
+    await expect(read()).resolves.toEqual({ value: ["Geltungsbereich", "", "Haftung"], standIn: false });
+    expect(mocks.requestCdnStoredTranslations).toHaveBeenCalledWith(expect.objectContaining({ msgs: ["Liability"] }));
+    expect(mocks.upsertTranslations).toHaveBeenCalledWith("de", "", [expect.objectContaining({ msg: "Liability", translation: "Haftung" })]);
+    expect(mocks.recordGlobalMessages).not.toHaveBeenCalled();
+  });
+
+  it("is a stand-in where the CDN could not be asked", async () => {
+    mocks.requestCdnStoredTranslations.mockResolvedValue(null);
+    await expect(read()).resolves.toEqual({ value: ["Geltungsbereich", "", null], standIn: true });
+  });
+
+  it("only reads for a caller that may not extend the store, and answers the source language as written", async () => {
+    await expect(read({ write: "none" })).resolves.toEqual({ value: ["Geltungsbereich", "", null], standIn: false });
+    await expect(read({ locale: "en" })).resolves.toEqual({ value: ["Scope", "", "Liability"], standIn: false });
+    expect(mocks.requestCdnStoredTranslations).not.toHaveBeenCalled();
+    expect(mocks.recordGlobalMessages).not.toHaveBeenCalled();
   });
 });

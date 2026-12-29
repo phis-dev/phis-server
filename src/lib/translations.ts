@@ -14,6 +14,7 @@ import {
   getSiteTranslations,
   getTranslations,
   readTranslationChangeMarkers,
+  recordGlobalMessages,
   upsertSiteTranslations,
   upsertTranslations,
 } from "@/db/translations";
@@ -22,6 +23,7 @@ import {
   getConfiguredTranslationMode,
   normalizeBatchMessages,
   readDeepLFormality,
+  requestCdnStoredTranslations,
   requestPhisTranslationUnit,
 } from "@/lib/translation-unit";
 import { getConfiguredTranslationSupportedLocalesSync } from "@/lib/translation-locale-options";
@@ -1004,6 +1006,65 @@ export async function readStoredSiteTranslations(input: SiteBatchTranslationInpu
     for (const unit of placed) {
       const translation = translations.get(unit.msgId);
       if (translation?.trim()) held.set(unit.msg, translation);
+    }
+  }
+  return msgs.map((msg) => (msg ? held.get(msg) ?? null : msg));
+}
+
+/**
+ * `readStoredSiteTranslations` for the platform's own messages, written in its canonical language: what the
+ * global store holds for each in `locale`, `null` for the rest, and none is made.
+ *
+ * An installation that fetches the platform's translations from the CDN (`cdn+deepl`) holds only what a page
+ * asked for already, so what is missing here is asked there first, for what it holds in turn; a CDN that
+ * could not be asked makes the answer a stand-in, because its `null` says nothing. Only a caller that may
+ * extend the store (`write`) reaches the CDN and records the message it lacks for whoever translates it.
+ */
+export async function readStoredGlobalTranslations(input: Omit<BatchTranslationInput, "sourceLocale">): Promise<Array<string | null>> {
+  const locale = requirePhiTranslationLocale(input.locale);
+  const msgs = input.msgs.map((msg) => msg.trim());
+  if (sameLocale(locale, PHI_CANONICAL_SOURCE_LOCALE)) {
+    return msgs;
+  }
+  const format = normalizeTranslationFormat(input.format);
+  const ctx = buildTranslationCacheContext({ ctx: input.ctx?.trim() ?? "", format });
+  const entries = Array.from(new Set(msgs.filter(Boolean))).map((msg) => ({ msg, hash: computeTranslationHash(msg) }));
+  const translations = await getTranslations(locale, entries, ctx);
+  const held = new Map<string, string>();
+  const missing = entries.filter((entry) => {
+    const value = translations.get(entry.hash);
+    if (value instanceof Error) {
+      recordSkippedMessage(value, { stage: "readStoredGlobalTranslations", locale, ctx, msg: entry.msg });
+      return false;
+    }
+    if (value?.trim()) {
+      held.set(entry.msg, value);
+      return false;
+    }
+    return true;
+  });
+  if (missing.length > 0 && (input.write ?? "extend") === "extend") {
+    const fromCdn = await requestCdnStoredTranslations({
+      locale,
+      msgs: missing.map((entry) => entry.msg),
+      ctx: getProviderTranslationContext(input.ctx),
+      sourceLocale: PHI_CANONICAL_SOURCE_LOCALE,
+      format,
+    });
+    if (fromCdn === null) {
+      recordTranslationStandIn();
+    }
+    const fetched = missing.flatMap((entry, index) => {
+      const translation = fromCdn?.[index];
+      return translation && !(format === "html" && readHtmlTranslationAnswerDefect(entry.msg, translation))
+        ? [{ ...entry, translation }]
+        : [];
+    });
+    fetched.forEach((entry) => held.set(entry.msg, entry.translation));
+    await storeGlobalTranslations(locale, ctx, fetched);
+    const unknown = missing.filter((entry) => !held.has(entry.msg));
+    if (unknown.length > 0) {
+      await recordGlobalMessages(ctx, unknown);
     }
   }
   return msgs.map((msg) => (msg ? held.get(msg) ?? null : msg));

@@ -289,6 +289,17 @@ export async function readTranslationChangeMarkers(siteId: number) {
   };
 }
 
+/** Records messages of one context in the global store, without a translation; one it holds already stays. */
+export async function recordGlobalMessages(ctx: string, entries: ReadonlyArray<{ msg: string; hash: string }>) {
+  await getPool().query(
+    `INSERT INTO phis.tr_msg (msg, msg_hash, ctx)
+     SELECT input.msg, decode(input.hash, 'hex'), $3
+     FROM unnest($1::text[], $2::text[]) AS input(msg, hash)
+     ON CONFLICT (msg_hash, ctx) DO NOTHING`,
+    [entries.map((entry) => entry.msg), entries.map((entry) => normalizePhiMessageHash(entry.hash)), ctx],
+  );
+}
+
 /**
  * Stores what a provider answered for messages of one context and locale, creating missing messages: a
  * statement each to create and read them and one transaction for the fill, however many there are.
@@ -306,13 +317,7 @@ export async function upsertTranslations(
   const database = getPool();
   const normalized = entries.map((entry) => ({ ...entry, hash: normalizePhiMessageHash(entry.hash) }));
   const hashes = normalized.map((entry) => entry.hash);
-  await database.query(
-    `INSERT INTO phis.tr_msg (msg, msg_hash, ctx)
-     SELECT input.msg, decode(input.hash, 'hex'), $3
-     FROM unnest($1::text[], $2::text[]) AS input(msg, hash)
-     ON CONFLICT (msg_hash, ctx) DO NOTHING`,
-    [normalized.map((entry) => entry.msg), hashes, ctx],
-  );
+  await recordGlobalMessages(ctx, normalized);
   const { rows } = await database.query<{ id: number; msg: string; msg_hash: string }>(
     `SELECT id, msg, encode(msg_hash, 'hex') AS msg_hash
      FROM phis.tr_msg
