@@ -971,7 +971,22 @@ an entry in `eventHandlers` on the runtime. One handler per event: two would nee
 define, and an Add-on wanting two things to happen can do both in one function where the order is
 visible.
 
-Delivery is in order and stops at the first event that fails; there is no attempt ceiling. Where the
+**Order.** Events about the same subject arrive in the order they happened, and an event that fails holds the
+later ones about its subject; events about other subjects go on. There is no attempt ceiling. What belongs
+together counts as one subject:
+
+- a subscription, the payments made for it and the billing documents of either;
+- a payment outside a subscription and its documents; a document without a sale and what corrects it;
+- everything about one person (`user.*`, `entitlement.changed`);
+- one thread, one product, one Asset slot, one secret instance;
+- everything one Add-on emits, as Core cannot tell its subjects apart.
+
+A handler may not assume anything about the order across subjects: read the present state through the
+capability the event belongs to. An event that keeps failing is tried again after everything that can still
+arrive, and several take turns. One drain ends after 20 failures (3 where a request's commit started it) and at
+a handler that does not finish in time, so an Add-on whose outside system is down is not asked once per subject.
+
+Where the
 oldest event an enabled Add-on is owed on a Site waits for longer than its threshold, Core tells the Site's
 Admins with its notice `addon-events-stalled` (an Error, key the Add-on, values the Add-on's id, the number
 waiting and the threshold in minutes), judged after every run of `addon-events.deliver`. It follows the number
@@ -1004,7 +1019,7 @@ facts?, dedupeKey? })`, from a job, a verified hook or a request handler. The ru
 - **Emitting is a write to the outbox and nothing more.** Core reads the installed manifests for every
   enabled Add-on whose `eventHandlers` names the id, writes one `phis.addon_event_outbox` row per
   listener that is asked for and configured on this Site, and delivers them the way it delivers its own
-  events: after the fact, in key order, retried until they arrive. Nobody listening is zero rows, not an
+  events: after the fact, in key order per emitter, retried until they arrive. Nobody listening is zero rows, not an
   error. `audience: "self"` keeps the event to the emitter, for an Add-on that hands work to its own
   handler after the fact; the default, `"stage"`, is every Add-on of the Site, because the operator
   installed each of them.
@@ -1034,8 +1049,8 @@ to it, which is what stops an echo.
 Core writes the row in the transaction that caused it (`phis.addon_event_outbox`) and dispatches after
 the commit. The request that caused it tries once and reports nothing -- the person was writing a
 message, not operating an integration -- and `phis addon job run` drains what is still owed before the
-job it was asked for. Delivery is in key order and stops at the first failure for that Add-on and Site,
-because events about one thread are a sequence and applying them out of order leaves a state that never
+job it was asked for. Delivery is in key order per subject ("Order" above), because events about one thread
+are a sequence and applying them out of order leaves a state that never
 happened. One drain at a time per Add-on and Site, across every instance of Core: the drain holds a
 database advisory lock for its length, and a drain that finds it taken leaves the rows to the one that
 holds it. Without that, the after-commit attempt on one instance and the `addon-events.deliver` job on

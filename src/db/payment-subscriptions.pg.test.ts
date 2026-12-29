@@ -5,6 +5,7 @@ import { PhisPaymentEngine } from "@/lib/payments/engine";
 import { runDuePhisPaymentSubscriptions } from "@/lib/payments/runtime";
 import { addPhisPaymentIntervals } from "@/lib/payments/schedule";
 import { SITE_FLAG_ACTIVE } from "@/lib/site-flags";
+import { listPendingPhisAddonEvents } from "./addon-events";
 import { readPhisPaymentProfile, recordPhisPaymentProfileFeatures, setPhisPaymentProfileEnabled, writePhisPaymentProfile } from "./payments.mts";
 import { closePhiTestPool, createPhiTestSite, dropPhiTestSites, requirePhiTestDatabase, type PhiTestSite } from "../../test/pg/harness";
 import { StoringProvider } from "../../test/pg/payment-storing-provider";
@@ -123,6 +124,11 @@ describe("subscriptions on Core's own schedule", () => {
     const { rows } = await (await requirePhiTestDatabase()).query<{ n: string }>(
       "SELECT count(*) AS n FROM phis.addon_event_outbox WHERE subscription_id = $1 AND subject_kind = 'subscription' AND event = 'payment.changed'", [active.id]);
     expect(Number(rows[0]!.n)).toBeGreaterThanOrEqual(2);
+    // The payment that starts it and the subscription itself are delivered on one line.
+    const lines = (await listPendingPhisAddonEvents({ addonId: CONSUMER, siteId: site.id, limit: 1000 }))
+      .filter((row) => row.subscriptionId === active.id || row.paymentId === created.payment!.payment.id).map((row) => [row.subjectKind, row.line]);
+    expect(new Set(lines.map(([kind]) => kind))).toEqual(new Set(["payment", "subscription"]));
+    expect(new Set(lines.map(([, line]) => line))).toEqual(new Set([`subscription:${active.id}`]));
   });
 
   it("ends without ever running when its first payment is never made", async () => {

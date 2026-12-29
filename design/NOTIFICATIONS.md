@@ -157,8 +157,8 @@ instance.
 The shape to copy is already built and is not a mail mechanism at all: `phis.addon_event_outbox`
 ([src/db/addon-events.ts](../src/db/addon-events.ts)) with its delivery in
 [src/lib/addons/event-delivery.ts](../src/lib/addons/event-delivery.ts). A row is written in the same
-transaction as the event that caused it, delivery happens afterwards, strictly in order, stopping at the
-first failure for that Add-on and Site, and there are two chances to drain: the triggering request, best
+transaction as the event that caused it, delivery happens afterwards, in order per subject, a failure
+holding the later events of its subject, and there are two chances to drain: the triggering request, best
 effort, and the next job run.
 
 A Core notification outbox is that, once, for every sender:

@@ -13,6 +13,7 @@ import {
   type PhiTestSite,
 } from "../../test/pg/harness";
 import { createThread, addThreadMessage, setThreadStatus } from "./threads";
+import { listPendingPhisAddonEvents } from "./addon-events";
 import { deleteResourceLink, upsertResourceLink } from "./resource-links";
 import { buildPhisAddonThreadsCapability } from "@/lib/addons/threads-capability";
 import { PhisThreadMessageFlag } from "@phis/contracts/threads";
@@ -335,5 +336,35 @@ describe("the Add-on event outbox", () => {
 
     // What it wrote out, or what a person wrote, is not its to change.
     expect(await threads.amendImported({ externalRef: "gh-comment-1", message: "No." })).toBe(false);
+  });
+
+  it("orders per subject: untried lines first, then the failed ones by how often they were tried, without the held ones", async () => {
+    const pool = await requirePhiTestDatabase();
+    const site = await createPhiTestSite("events-order");
+    await enablePhiTestAddonForSite(site, ADDON_ID);
+    const owe = async (kind: string, event: string, payload: Record<string, unknown>, attempts = 0) => (await pool.query<{ id: string }>(
+      `INSERT INTO phis.addon_event_outbox (site_id, addon_id, event, subject_kind, payload, attempts, emitter)
+       VALUES ($1, $2, $3, $4, $5::jsonb, $6, $7) RETURNING id`,
+      [site.id, ADDON_ID, event, kind, JSON.stringify(payload), attempts, kind === "emitted" ? ADDON_ID : null],
+    )).rows[0]!.id;
+    const often = await owe("product", "product.changed", { productId: "@a/b:often" }, 9);
+    const seldom = await owe("product", "product.changed", { productId: "@a/b:seldom" }, 2);
+    const person = await owe("user", "user.registered", { subject: "S1" });
+    const afterOften = await owe("product", "product.changed", { productId: "@a/b:often" });
+    const held = await owe("entitlement", "entitlement.changed", { subject: "S1", product: "@a/b:c" });
+    const said = await owe("emitted", `${ADDON_ID}:one`, { facts: {} });
+    const saidNext = await owe("emitted", `${ADDON_ID}:two`, { facts: {} });
+    const asset = await owe("asset", "asset.changed", { table: "t", ownerId: "1", slot: "cover" });
+
+    const all = await listPendingPhisAddonEvents({ addonId: ADDON_ID, siteId: site.id });
+    expect(all.map((row) => row.id)).toEqual([person, held, said, saidNext, asset, seldom, often, afterOften]);
+    const lineOf = (id: string) => all.find((row) => row.id === id)!.line;
+    // Everything about one person is one line, as is everything one Add-on emits.
+    expect(lineOf(held)).toBe(lineOf(person));
+    expect(lineOf(saidNext)).toBe(lineOf(said));
+    expect(new Set(all.map((row) => row.line)).size).toBe(5);
+
+    const rest = await listPendingPhisAddonEvents({ addonId: ADDON_ID, siteId: site.id, heldLines: [lineOf(person), lineOf(often)] });
+    expect(rest.map((row) => row.id)).toEqual([said, saidNext, asset, seldom]);
   });
 });

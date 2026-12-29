@@ -14,7 +14,7 @@ import "server-only";
 export function schedulePhisAddonEventDelivery(siteId: number) {
   void (async () => {
     const { drainPhisAddonEventsForSite } = await import("./event-delivery.ts");
-    await drainPhisAddonEventsForSite(siteId);
+    await drainPhisAddonEventsForSite(siteId, { afterCommit: true });
   })().catch(() => {
     // `drainPhisAddonEventsForSite` logs its own failures; what is left here is the import itself
     // failing, which would mean this build has no Add-on machinery at all.

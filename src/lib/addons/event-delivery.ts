@@ -9,7 +9,6 @@ import type {
   PhisSecretInstanceChangeAction } from "./contract.ts";
 import { buildPhisAddonCapabilities } from "./capabilities.ts";
 import { getPhisAddonInstalledManifest, readPhisAddonServability } from "./installed.ts";
-import { } from "./manifest.ts";
 import { verifyPhisAddonRegistryState } from "./registry-state.ts";
 import {
   listPendingPhisAddonEvents,
@@ -49,6 +48,13 @@ const EVENT_TIMEOUT_MS = 15_000;
 const EVENT_BATCH_SIZE = 200;
 /** How many batches one holder of the delivery lock takes before it leaves the rest to the next trigger. */
 const EVENT_MAX_BATCHES = 10;
+/**
+ * How many events may fail before a drain leaves the rest to the next one. A failed event holds only its own
+ * line, so an Add-on whose outside system is down would otherwise be asked once per line; the lines take turns
+ * (`listPendingPhisAddonEvents`). Fewer after a request's commit, which is about the event it just wrote.
+ */
+const EVENT_MAX_FAILURES = 20;
+const EVENT_MAX_FAILURES_AFTER_COMMIT = 3;
 
 async function readSite(siteId: number) {
   return getSiteIdentityById(siteId);
@@ -192,13 +198,16 @@ async function invokeEventHandler(input: {
 /**
  * Delivers what one Add-on is owed on one Site.
  *
- * Strictly in order, and it stops at the first failure. Events about one thread are a sequence -- a
- * message, then a status, then the link going away -- and delivering the later ones while an earlier
- * one is still owed would leave the Add-on holding a state that never happened.
+ * In order per line, what an event is about (`PhisAddonEventRow.line`): events about one thread are a
+ * sequence -- a message, then a status, then the link going away -- and delivering the later ones while an
+ * earlier one is still owed would leave the Add-on holding a state that never happened. An event that fails
+ * holds the later ones of its line; the other lines go on. `failed` is how many events failed now, or how
+ * many wait where the Add-on takes none at the moment.
  */
 export async function deliverPhisAddonEvents(input: {
   addonId: string;
   siteId: number;
+  maxFailures?: number;
 }): Promise<{ delivered: number; failed: number }> {
   /*
    * One drain at a time per Add-on and Site, across every instance (withPhisAddonEventDeliveryLock).
@@ -211,39 +220,41 @@ export async function deliverPhisAddonEvents(input: {
   const first = await drain();
   if (!first) return { delivered: 0, failed: 0 };
   // A row committed between the holder's last read and its unlock: its own trigger found the lock taken.
-  const again = first.handled > 0 && first.failed === 0 && (await listPendingPhisAddonEvents({ ...input, limit: 1 })).length > 0
+  const again = first.ended && (await listPendingPhisAddonEvents({ ...input, heldLines: first.held, limit: 1 })).length > 0
     ? await drain()
     : null;
   return { delivered: first.delivered + (again?.delivered ?? 0), failed: first.failed + (again?.failed ?? 0) };
 }
 
 async function deliverPhisAddonEventsLocked(
-  input: { addonId: string; siteId: number },
+  input: { addonId: string; siteId: number; maxFailures?: number },
   holdUntil: (running: Promise<unknown>) => void,
-): Promise<{ delivered: number; failed: number; handled: number }> {
-  const { addonId, siteId } = input;
+): Promise<{ delivered: number; failed: number; held: string[]; ended: boolean }> {
+  const { addonId, siteId, maxFailures = EVENT_MAX_FAILURES } = input;
+  /** Nothing taken: the rows stay owed. */
+  const left = (waiting: number) => ({ delivered: 0, failed: waiting, held: [], ended: false });
   let pending = await listPendingPhisAddonEvents({
     addonId,
     siteId,
     limit: EVENT_BATCH_SIZE,
   });
   if (pending.length === 0) {
-    return { delivered: 0, failed: 0, handled: 0 };
+    return left(0);
   }
 
   const entry = getPhisAddonInstalledManifest()[addonId];
   if (!entry || (entry.flags & PhisAddonInstallationFlag.Enabled) === 0) {
     // Not installed here, or switched off. The rows stay owed: a release that is rolled forward again
     // should find its events, and a release rolled back should not silently lose them.
-    return { delivered: 0, failed: pending.length, handled: 0 };
+    return left(pending.length);
   }
   if (readPhisAddonServability(entry) !== "ok") {
-    return { delivered: 0, failed: pending.length, handled: 0 };
+    return left(pending.length);
   }
   // A build whose schema is not migrated yet, or that the registry does not describe, handles no event:
   // the rows stay owed, as they do for an Add-on switched off.
   if (await verifyPhisAddonRegistryState(entry, siteId) !== "ready") {
-    return { delivered: 0, failed: pending.length, handled: 0 };
+    return left(pending.length);
   }
 
   const declared = new Map(
@@ -251,18 +262,19 @@ async function deliverPhisAddonEventsLocked(
   );
   const site = await readSite(siteId);
   if (!site) {
-    return { delivered: 0, failed: pending.length, handled: 0 };
+    return left(pending.length);
   }
 
   let runtime: Awaited<ReturnType<typeof entry.load>> | null = null;
 
 
   let delivered = 0;
-  let handled = 0;
+  /** The lines whose event failed in this drain. */
+  const held = new Set<string>();
   for (let batch = 1; ; batch += 1) {
-    let batchDelivered = 0;
     for (const row of pending) {
-      handled += 1;
+      if (held.has(row.line)) continue;
+      let overran = false;
       const handlerName = declared.get(row.event);
       if (!handlerName) {
         /*
@@ -291,10 +303,12 @@ async function deliverPhisAddonEventsLocked(
           handler,
           manifest: entry.manifest,
           manifestDigest: entry.manifestDigest,
-          overran: holdUntil,
+          overran: (running) => {
+            overran = true;
+            holdUntil(running);
+          },
         });
         await markPhisAddonEventDelivered(row.id);
-        batchDelivered += 1;
         delivered += 1;
       } catch (error) {
         const message = error instanceof Error ? error.message : "The event handler failed.";
@@ -305,32 +319,34 @@ async function deliverPhisAddonEventsLocked(
           pluginKey: addonId,
           meta: { event: row.event, threadId: row.threadId, attempts: row.attempts + 1 },
         });
-        // In order means in order: what follows this row waits for the next run.
-        return { delivered, failed: pending.length - batchDelivered, handled };
+        // What follows on this line waits for the next run; the other lines go on.
+        held.add(row.line);
+        // A handler still running, or too many failures: the system behind the Add-on is slow or down.
+        if (overran || held.size >= maxFailures) return { delivered, failed: held.size, held: [...held], ended: false };
       }
     }
 
     // What was written while this batch ran -- an emit to itself, a second message -- is owed now too.
     if (batch >= EVENT_MAX_BATCHES) break;
-    pending = await listPendingPhisAddonEvents({ addonId, siteId, limit: EVENT_BATCH_SIZE });
+    pending = await listPendingPhisAddonEvents({ addonId, siteId, heldLines: [...held], limit: EVENT_BATCH_SIZE });
     if (pending.length === 0) break;
   }
 
-  return { delivered, failed: 0, handled };
+  return { delivered, failed: held.size, held: [...held], ended: true };
 }
 
 /**
  * Drains everything owed on one Site, for every Add-on that is owed something.
  *
- * This is the after-commit attempt. It never throws and never reports: the person whose message caused
+ * The scheduled run, and the after-commit attempt (`afterCommit`). It never throws and never reports: the person whose message caused
  * it was writing a message, not operating an integration, and a third party being unreachable is not
  * their failure to hear about. What it does not get through stays in the outbox.
  */
-export async function drainPhisAddonEventsForSite(siteId: number) {
+export async function drainPhisAddonEventsForSite(siteId: number, options: { afterCommit?: boolean } = {}) {
   try {
     const addonIds = await listPhisAddonEventAddonIds(siteId);
     for (const addonId of addonIds) {
-      await deliverPhisAddonEvents({ addonId, siteId });
+      await deliverPhisAddonEvents({ addonId, siteId, ...(options.afterCommit ? { maxFailures: EVENT_MAX_FAILURES_AFTER_COMMIT } : {}) });
     }
   } catch (error) {
     logRuntimeEvent("error", "addon.event.drain_failed", {

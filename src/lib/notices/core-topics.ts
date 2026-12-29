@@ -49,7 +49,7 @@ export const PHI_CORE_NOTICE_TOPICS: readonly PhiCoreNoticeTopicDescriptor[] = [
     subject: { text: "Events for %1 are not delivered", parameters: ["addon"] },
     lines: [
       { text: "%1 events wait for %2; the oldest has waited for more than %3 minutes.", parameters: ["waiting", "addon", "minutes"] },
-      { text: "Events are delivered in order, so none after the first that fails arrives. The Add-on's handler fails, or the Add-on cannot run on this Site." },
+      { text: "An event that fails holds back the later ones about the same payment, person or conversation; the others are delivered. The Add-on's handler fails, or the Add-on cannot run on this Site." },
       { text: "The server log names the error (addon.event.failed). Nothing is lost: once the cause is fixed the events are delivered." },
     ],
     resolved: [{ text: "The events for %1 were delivered.", parameters: ["addon"] }],

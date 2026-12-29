@@ -34,6 +34,8 @@ export type PhisAddonEventRow = {
   subscriptionId: string | null;
   payload: Record<string, unknown>;
   attempts: number;
+  /** What the event is about, for the order of delivery (`ADDON_EVENT_LINE_SQL`): one line is delivered in order. */
+  line: string;
   /** The Add-on that emitted this event, for an `emitted` subject; null on Core's own events. */
   emitter: string | null;
   /** How many handlers the chain had passed through when this row was written. */
@@ -57,6 +59,7 @@ type OutboxRow = {
   hop: number;
   dedupe_key: string | null;
   created_at: string | Date;
+  line: string;
 };
 
 const OUTBOX_COLUMNS =
@@ -74,6 +77,7 @@ function mapOutboxRow(row: OutboxRow): PhisAddonEventRow {
     threadId: row.thread_id,
     payload: row.payload ?? {},
     attempts: row.attempts,
+    line: row.line,
     emitter: row.emitter,
     hop: row.hop,
     dedupeKey: row.dedupe_key,
@@ -151,7 +155,44 @@ export async function enqueuePhisAddonThreadEventWithDb(
 }
 
 /**
- * What is still owed, for one Add-on on one Site, oldest first.
+ * What an outbox row is about: the line it is delivered in order on (SERVER_ADDONS.md, Events). A failed event
+ * holds the later ones of its line and no others.
+ *
+ * What belongs together shares a line: a subscription, the payments made for it and the documents of either; a
+ * payment and its documents; a document and what corrects it; everything about one person. An event an Add-on
+ * emitted says nothing Core can tell subjects apart by, so everything one emitter says is one line. Read when
+ * the row is delivered rather than stored with it, from links that are written with what they link.
+ */
+const ADDON_EVENT_LINE_SQL = `CASE owed.subject_kind
+    WHEN 'thread' THEN 'thread:' || owed.thread_id
+    WHEN 'subscription' THEN 'subscription:' || owed.subscription_id
+    WHEN 'payment' THEN COALESCE(
+      (SELECT 'subscription:' || (payment.record->>'subscriptionId') FROM phis.payments payment WHERE payment.id = owed.payment_id),
+      'payment:' || owed.payment_id)
+    WHEN 'billing-document' THEN COALESCE(
+      (SELECT COALESCE(
+         'subscription:' || COALESCE(document.subscription_id::text, corrected.subscription_id::text, payment.record->>'subscriptionId'),
+         'payment:' || payment.id,
+         'document:' || COALESCE(document.corrects_id, document.id))
+       FROM phis.billing_documents document
+       LEFT JOIN phis.billing_documents corrected ON corrected.id = document.corrects_id
+       LEFT JOIN phis.payments payment ON payment.id = COALESCE(document.payment_id, corrected.payment_id)
+       WHERE document.id = (owed.payload->>'documentId')::uuid),
+      'document:' || (owed.payload->>'documentId'))
+    WHEN 'user' THEN 'person:' || (owed.payload->>'subject')
+    WHEN 'entitlement' THEN 'person:' || (owed.payload->>'subject')
+    WHEN 'product' THEN 'product:' || (owed.payload->>'productId')
+    WHEN 'asset' THEN 'asset:' || jsonb_build_array(owed.payload->'table', owed.payload->'ownerId', owed.payload->'slot')::text
+    WHEN 'secret-instance' THEN 'secret-instance:' || (owed.payload->>'id')
+    WHEN 'emitted' THEN 'emitter:' || owed.emitter
+  END`;
+
+/**
+ * What is still owed, for one Add-on on one Site, without the lines `heldLines` names.
+ *
+ * Lines whose first owed event was never tried come first, oldest event first; then the lines that failed
+ * before, the least often tried first. So an event that keeps failing is tried after everything that can still
+ * arrive, and many of them take turns. Within a line the order is always the key's.
  *
  * Ordered by the key and not by the timestamp: two events written in one transaction share a moment,
  * and an integration applying them in the wrong order would leave the older state as the current one.
@@ -159,17 +200,30 @@ export async function enqueuePhisAddonThreadEventWithDb(
 export async function listPendingPhisAddonEvents(input: {
   addonId: string;
   siteId: number;
+  heldLines?: readonly string[];
   limit?: number;
 }): Promise<PhisAddonEventRow[]> {
   const { rows } = await getPool().query<OutboxRow>(
-    `SELECT ${OUTBOX_COLUMNS}
-     FROM phis.addon_event_outbox
-     WHERE addon_id = $1
-       AND site_id = $2
-       AND delivered_at IS NULL
-     ORDER BY id ASC
-     LIMIT $3::int`,
-    [input.addonId, input.siteId, Math.max(1, Math.min(input.limit ?? 200, 1000))],
+    `WITH pending AS (
+       SELECT owed.*, COALESCE(${ADDON_EVENT_LINE_SQL}, 'event:' || owed.id) AS line
+       FROM phis.addon_event_outbox owed
+       WHERE owed.addon_id = $1
+         AND owed.site_id = $2
+         AND owed.delivered_at IS NULL
+     ),
+     ranked AS (
+       SELECT pending.*,
+              FIRST_VALUE(pending.attempts) OVER first_owed AS line_attempts,
+              FIRST_VALUE(pending.id) OVER first_owed AS line_first_id
+       FROM pending
+       WHERE pending.line <> ALL($3::text[])
+       WINDOW first_owed AS (PARTITION BY pending.line ORDER BY pending.id)
+     )
+     SELECT ${OUTBOX_COLUMNS}, line
+     FROM ranked
+     ORDER BY line_attempts, CASE WHEN line_attempts > 0 THEN line_first_id ELSE 0 END, id
+     LIMIT $4::int`,
+    [input.addonId, input.siteId, [...(input.heldLines ?? [])], Math.max(1, Math.min(input.limit ?? 200, 1000))],
   );
   return rows.map(mapOutboxRow);
 }

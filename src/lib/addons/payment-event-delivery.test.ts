@@ -11,12 +11,12 @@ vi.mock("./installed.ts", () => ({ getPhisAddonInstalledManifest: () => ({ "@tes
 vi.mock("./registry-state.ts", () => ({ verifyPhisAddonRegistryState: async () => state.active ? "ready" : "hidden" }));
 vi.mock("./capabilities.ts", () => ({ buildPhisAddonCapabilities: (...args: unknown[]) => state.build(...args as []) }));
 vi.mock("@/db/sites", () => ({ getSiteIdentityById: async () => ({ id: 1, key: "demo", timeZone: "Europe/Zurich" }) }));
-vi.mock("@/db/addon-events", () => ({ listPendingPhisAddonEvents: async () => state.pending, markPhisAddonEventDelivered: (id: string) => {
+vi.mock("@/db/addon-events", () => ({ listPendingPhisAddonEvents: async ({ heldLines = [] }: { heldLines?: string[] }) => state.pending.filter((row) => !heldLines.includes((row as { line: string }).line)), markPhisAddonEventDelivered: (id: string) => {
     state.pending = state.pending.filter((row) => (row as { id: string }).id !== id);
     state.delivered(id);
   },
   markPhisAddonEventFailed: (...args: unknown[]) => state.failed(...args), listPhisAddonEventAddonIds: async () => [],
-  withPhisAddonEventDeliveryLock: async (_addonId: string, _siteId: number, body: () => Promise<unknown>) => state.lockHeld ? null : body() }));
+  withPhisAddonEventDeliveryLock: async (_addonId: string, _siteId: number, body: (holdUntil: () => void) => Promise<unknown>) => state.lockHeld ? null : body(() => undefined) }));
 vi.mock("@/lib/log", () => ({ logRuntimeEvent: vi.fn() }));
 
 describe("owner Payment outbox delivery", () => {
@@ -26,7 +26,7 @@ describe("owner Payment outbox delivery", () => {
       eventHandlers: [{ id: "payment", event: "payment.changed", handler: "changed" }, { id: "thread", event: "thread.status.changed", handler: "changed" }, { id: "asset", event: "asset.changed", handler: "changed" }] };
     state.entry = { flags: 1, manifest, manifestDigest: digestPhisAddonManifest(manifest), load: async () => ({ phisAddon: { manifest, eventHandlers: { changed: state.handler } } }) };
     state.pending = [{ id: "receipt-1", siteId: 1, addonId: manifest.addonId, event: "payment.changed", subjectKind: "payment", paymentId: "payment-1", threadId: null,
-      payload: { reference: "order-1", version: 3, operationId: "operation-1", refundId: null }, attempts: 0 }];
+      payload: { reference: "order-1", version: 3, operationId: "operation-1", refundId: null }, attempts: 0, line: "payment:payment-1" }];
     state.active = true; state.lockHeld = false; state.handler.mockReset(); state.build.mockClear(); state.failed.mockClear(); state.delivered.mockClear();
   });
   it("leaves the rows to the drain that holds the lock", async () => {
@@ -78,5 +78,46 @@ describe("owner Payment outbox delivery", () => {
     state.pending = [{ id: "thread-receipt", event: "thread.status.changed", subjectKind: "thread", paymentId: null, threadId: 42, payload: {}, attempts: 0 }];
     await deliverPhisAddonEvents({ addonId: "@test/consumer", siteId: 1 });
     expect(state.handler.mock.calls[0]![0].subject).toEqual({ kind: "thread", threadId: 42, messageId: null });
+  });
+  describe("order", () => {
+    const row = (id: string, line: string) => ({ id, line, siteId: 1, addonId: "@test/consumer", event: "thread.status.changed", subjectKind: "thread", threadId: Number(id), payload: {}, attempts: 0 });
+    const tried = () => state.handler.mock.calls.map(([context]) => (context as PhisAddonEventContext).deliveryId);
+    const deliver = (maxFailures?: number) => deliverPhisAddonEvents({ addonId: "@test/consumer", siteId: 1, ...(maxFailures ? { maxFailures } : {}) });
+    const failing = (...ids: string[]) => state.handler.mockImplementation(async (context: PhisAddonEventContext) => {
+      if (ids.includes(context.deliveryId)) throw new Error("No such subscription");
+    });
+
+    it("holds what follows a failed event on its own line and delivers the others", async () => {
+      state.pending = [row("1", "a"), row("2", "b"), row("3", "a"), row("4", "b")];
+      failing("1");
+      expect(await deliver()).toEqual({ delivered: 2, failed: 1 });
+      expect(tried()).toEqual(["1", "2", "4"]);
+      expect(state.pending.map((entry) => (entry as { id: string }).id)).toEqual(["1", "3"]);
+      // Once the cause is gone the line goes on where it stopped, in order.
+      state.handler.mockReset();
+      expect(await deliver()).toEqual({ delivered: 2, failed: 0 });
+      expect(tried()).toEqual(["1", "3"]);
+    });
+
+    it("ends a drain after as many failures as it may have", async () => {
+      state.pending = ["1", "2", "3", "4"].map((id) => row(id, id));
+      failing("1", "2", "3", "4");
+      expect(await deliver(2)).toEqual({ delivered: 0, failed: 2 });
+      expect(tried()).toEqual(["1", "2"]);
+    });
+
+    it("ends a drain at a handler that does not finish", async () => {
+      vi.useFakeTimers();
+      try {
+        state.pending = [row("1", "a"), row("2", "b")];
+        state.handler.mockImplementation(() => new Promise(() => undefined));
+        const result = deliver();
+        await vi.advanceTimersByTimeAsync(15_000);
+        expect(await result).toEqual({ delivered: 0, failed: 1 });
+        expect(tried()).toEqual(["1"]);
+      } finally {
+        vi.useRealTimers();
+      }
+    });
   });
 });
