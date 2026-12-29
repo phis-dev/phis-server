@@ -35,7 +35,8 @@ Rules:
 - Locale identifiers use BCP-47-style values, for example `de-DE`, `de-CH`, `en-US`, `en-GB`, `es-419`,
   `zh-Hans`, `zh-Hant`, `pt-BR`, and `pt-PT`.
 - A stored Site locale is not an external provider target. DeepL receives the resolved target
-  (`de-CH -> DE`, `en -> EN-GB`, `en-US -> EN-US`, `pt-BR -> PT-BR`, `zh-Hans -> ZH-HANS`); Intl and
+  (`de-CH -> DE`, `en -> EN-GB`, `en-US -> EN-US`, `pt -> PT-BR`, `pt-PT -> PT-PT`, `zh-Hans -> ZH-HANS`); `pt` without
+  a region is Brazilian Portuguese, as in Unicode, and the European one is named `pt-PT`; Intl and
   `<html lang>` receive the effective locale; label sets use the fallback chain (`de-CH -> de -> en`).
 - Locale validation, DeepL targets, direction, and fallback chains are derived only from the capability
   table in `@phis/server`. Widgets and Sites never carry their own table.

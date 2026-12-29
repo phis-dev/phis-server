@@ -1,6 +1,6 @@
 import { describe, expect, it } from "vitest";
 
-import { isPhiSameWrittenLanguage, resolveSiteLocale, resolveSiteLocaleCapabilities } from "./locale";
+import { isPhiSameWrittenLanguage, resolveDeepLTargetLang, resolveSiteLocale, resolveSiteLocaleCapabilities } from "./locale";
 
 /*
  * A Site process answers a request that names its locale from `localeCapabilities` instead of asking
@@ -23,6 +23,20 @@ describe("a Site's locale capabilities", () => {
         availableLocales: available,
       });
       expect(resolved).toEqual({ ...capability, requestedLocale: capability.locale, source: "requested" });
+    }
+  });
+});
+
+/* Unicode's reading, which `Intl` formats `pt` by: a provider asked for the European one would mix the two. */
+describe("Portuguese without a region", () => {
+  it("is the Brazilian one, and the European one has to be named", () => {
+    expect(["pt", "pt-BR", "pt-PT"].map(resolveDeepLTargetLang)).toEqual(["PT-BR", "PT-BR", "PT-PT"]);
+    expect(new Intl.Locale("pt").maximize().region).toBe("BR");
+  });
+
+  it("serves every Portuguese reader of a Site that offers it alone", () => {
+    for (const browserLocale of ["pt", "pt-BR", "pt-PT"]) {
+      expect(resolveSiteLocale({ browserLocale, defaultLocale: "en", availableLocales: ["en", "pt"] }).locale).toBe("pt");
     }
   });
 });

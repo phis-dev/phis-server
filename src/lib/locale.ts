@@ -76,7 +76,8 @@ const PHI_LOCALE_CAPABILITY_INPUTS = [
   { locale: "nb-NO", language: "nb", region: "NO", direction: "ltr", intlLocale: "nb-NO", deeplTargetLang: "NB", aliases: ["no-NO"] },
   { locale: "nl", language: "nl", direction: "ltr", intlLocale: "nl", deeplTargetLang: "NL" },
   { locale: "pl", language: "pl", direction: "ltr", intlLocale: "pl", deeplTargetLang: "PL" },
-  { locale: "pt", language: "pt", direction: "ltr", intlLocale: "pt", deeplTargetLang: "PT-PT" },
+  // Without a region Portuguese is the Brazilian one, as Unicode (CLDR) and so `Intl` have it; the European one is `pt-PT`.
+  { locale: "pt", language: "pt", direction: "ltr", intlLocale: "pt", deeplTargetLang: "PT-BR" },
   { locale: "pt-BR", language: "pt", region: "BR", direction: "ltr", intlLocale: "pt-BR", deeplTargetLang: "PT-BR" },
   { locale: "pt-PT", language: "pt", region: "PT", direction: "ltr", intlLocale: "pt-PT", deeplTargetLang: "PT-PT" },
   { locale: "ro", language: "ro", direction: "ltr", intlLocale: "ro", deeplTargetLang: "RO" },
